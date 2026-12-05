@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Build and stage complete Firestorm service launchers at an immutable path."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+TARGETS = ("migrate", "firestorm", "dispatch", "runner", "firestorm-mcp", "activate_release")
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def stage(destination: Path, build: Path) -> None:
+    links = build / "links"
+    links.mkdir(exist_ok=True)
+    source = links / "bin/projects/firestorm"
+    staging = destination.with_name(f".{destination.name}.staging-{os.getpid()}")
+    subprocess.run(
+        [
+            "bazel",
+            f"--output_base={build / 'output'}",
+            "build",
+            "--remote_download_all",
+            f"--symlink_prefix={links}/",
+            *(f"//projects/firestorm:{target}" for target in TARGETS),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    staging.mkdir(mode=0o700)
+    try:
+        copied_files: dict[Path, Path] = {}
+
+        def copy_runfile(src: str, dst: str) -> str:
+            original = Path(src).resolve()
+            if original in copied_files:
+                os.link(copied_files[original], dst)
+            else:
+                shutil.copy2(src, dst)
+                copied_files[original] = Path(dst)
+            return dst
+
+        for target in TARGETS:
+            shutil.copy2(source / target, staging / target)
+            shutil.copytree(
+                source / f"{target}.runfiles",
+                staging / f"{target}.runfiles",
+                symlinks=False,
+                copy_function=copy_runfile,
+            )
+            manifest = []
+            for line in (source / f"{target}.runfiles_manifest").read_text().splitlines():
+                logical, separator, _ = line.partition(" ")
+                if not separator:
+                    raise ValueError(f"malformed {target} runfiles manifest entry: {line}")
+                staged_path = staging / f"{target}.runfiles" / logical
+                if not staged_path.exists():
+                    raise FileNotFoundError(staged_path)
+                manifest.append(f"{logical} {staged_path}")
+            (staging / f"{target}.runfiles_manifest").write_text("\n".join(manifest) + "\n")
+        launcher_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key
+            not in {
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "RUNFILES_DIR",
+                "RUNFILES_MANIFEST_FILE",
+                "JAVA_RUNFILES",
+            }
+        }
+        for target in TARGETS:
+            subprocess.run([str(staging / target), "--help"], check=True, stdout=subprocess.DEVNULL, env=launcher_env)
+        for target in TARGETS:
+            manifest_path = staging / f"{target}.runfiles_manifest"
+            manifest_path.write_text(manifest_path.read_text().replace(str(staging), str(destination)))
+        staging.rename(destination)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path, help="new release directory; must not exist")
+    args = parser.parse_args()
+    destination = args.destination.expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Unrelated Bazel builds must not replace launcher or runfiles inputs while we copy them.
+    build = ROOT / ".tmp/firestorm-release-build"
+    build.mkdir(parents=True, exist_ok=True)
+    with (build / "stage.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if destination.exists():
+            parser.error(f"release already exists: {destination}")
+        stage(destination, build)
+    print(destination)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        print(f"release build or launcher check failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc

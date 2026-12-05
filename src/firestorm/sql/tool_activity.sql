@@ -1,0 +1,86 @@
+-- name: accepted-resumption-proposals
+SELECT
+    command_id,
+    result,
+    created_at
+FROM assignment_proposal
+WHERE
+    job_id = :job_id AND state = 'accepted'
+    AND json_array_length(json_extract(result, '$.resumptions')) > 0
+ORDER BY created_at, command_id;
+
+-- name: accepted-commission-proposals
+SELECT
+    command_id,
+    result
+FROM assignment_proposal
+WHERE
+    job_id = :job_id AND state = 'accepted'
+    AND json_array_length(json_extract(result, '$.commissions')) > 0
+ORDER BY created_at, command_id;
+
+-- name: insert-commission-consultation-event!
+INSERT INTO event (job_id, session_id, kind, body)
+VALUES (:job_id, :session_id, 'consultation', :body);
+
+-- name: count-tool-calls?
+SELECT COUNT(*) AS calls FROM event
+WHERE
+    session_id = :session_id AND kind = 'tool_execution_start'
+    AND seq > :since_seq AND seq <= :cursor;
+
+-- name: latest-user-message-seq?
+SELECT COALESCE(MAX(seq), 0) AS marker FROM event
+WHERE
+    session_id = :session_id AND seq <= :cursor AND kind = 'message_end'
+    AND COALESCE(json_extract(body, '$.role'), json_extract(body, '$.message.role')) = 'user';
+
+-- name: latest-event-seq?
+SELECT COALESCE(MAX(seq), 0) AS cursor FROM event
+WHERE session_id = :session_id;
+
+-- name: console-events-page
+SELECT
+    seq,
+    job_id,
+    session_id,
+    kind,
+    length(CAST(body AS BLOB)) AS body_bytes,
+    CASE WHEN length(CAST(body AS BLOB)) <= 65536 THEN body ELSE substr(body, 1, 512) END AS body_preview,
+    json_extract(body, '$.toolCallId') AS tool_call_id,
+    json_extract(body, '$.toolName') AS tool_name
+FROM event
+WHERE
+    session_id = :session_id
+    AND kind NOT IN ('message_update', 'tool_execution_update')
+    AND (:before IS NULL OR seq < :before)
+ORDER BY seq DESC
+LIMIT :page_size;
+
+-- name: pending-tool-calls
+SELECT
+    json_extract(start.body, '$.toolCallId') AS id,
+    json_extract(start.body, '$.toolName') AS name,
+    CAST(strftime('%s', start.created_at) AS INTEGER) AS started_epoch
+FROM event AS start
+WHERE
+    start.session_id = :session_id
+    AND start.seq <= :cursor
+    AND start.kind = 'tool_execution_start'
+    AND start.seq > (
+        SELECT COALESCE(MAX(seq), 0) FROM event
+        WHERE
+            session_id = :session_id AND seq <= :cursor
+            AND kind IN ('agent_settled', 'pi_process_exited')
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM event AS finish
+        WHERE
+            finish.session_id = start.session_id
+            AND finish.kind IN ('tool_execution_end', 'tool_cancel_confirmed')
+            AND finish.seq > start.seq
+            AND finish.seq <= :cursor
+            AND json_extract(finish.body, '$.toolCallId') = json_extract(start.body, '$.toolCallId')
+    )
+ORDER BY start.seq DESC
+LIMIT 8;

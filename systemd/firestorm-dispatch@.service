@@ -1,0 +1,17 @@
+[Unit]
+Description=Firestorm dispatcher (%i)
+After=network.target firestorm-tmux@%i.service firestorm-web@%i.service
+Requires=firestorm-tmux@%i.service
+Wants=firestorm-web@%i.service
+
+[Service]
+Type=simple
+Environment=FIRESTORM_SCHEMA_MANAGED=1
+EnvironmentFile=%h/.config/firestorm/%i.env
+ExecStartPre=/usr/bin/env ${FIRESTORM_MIGRATE_BIN} --instance-root ${FIRESTORM_INSTANCE_ROOT} --web-state ${FIRESTORM_STATE}
+ExecStart=/usr/bin/env ${FIRESTORM_DISPATCH_BIN} --config ${FIRESTORM_CONFIG}
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

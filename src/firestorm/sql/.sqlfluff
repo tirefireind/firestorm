@@ -1,0 +1,9 @@
+[sqlfluff]
+# Keep the 55 KB watch/dispatch.sql spec in the lint run.
+large_file_skip_byte_limit = 60000
+
+[sqlfluff:templater:placeholder]
+# Use numeric examples where the default bare names are SQL keywords.
+after = 0
+before = 0
+limit = 1

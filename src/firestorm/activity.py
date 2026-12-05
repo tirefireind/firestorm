@@ -1,0 +1,99 @@
+"""Small public activity projection from Pi's durable event stream."""
+
+from __future__ import annotations
+
+from typing import Any
+
+ACTIVITY_EVENTS = (
+    "runner_started",
+    "runner_ready",
+    "command_intent",
+    "agent_start",
+    "turn_start",
+    "message_start",
+    "message_update",
+    "message_end",
+    "tool_execution_start",
+    "tool_execution_update",
+    "tool_execution_end",
+    "agent_end",
+    "agent_settled",
+    "auto_retry_start",
+    "compaction_start",
+    "compaction_end",
+    "pi_process_exited",
+    "rpc_protocol_error",
+)
+
+
+def activity_for_event(event: dict[str, Any]) -> dict[str, str] | None:
+    kind = event.get("type")
+    if kind == "runner_started":
+        return {"phase": "starting", "label": "Starting Pi"}
+    if kind == "runner_ready":
+        return {"phase": "idle", "label": "Ready"}
+    if kind == "command_intent":
+        return {"phase": "starting", "label": "Sending request"}
+    if kind == "agent_start":
+        return {"phase": "active", "label": "Request active"}
+    if kind == "turn_start":
+        return {"phase": "waiting", "label": "Waiting for model…"}
+    if kind == "message_start":
+        role = event.get("message", {}).get("role") if isinstance(event.get("message"), dict) else None
+        return {"phase": "waiting", "label": "Waiting for model…"} if role == "assistant" else None
+    if kind == "message_update":
+        update = event.get("assistantMessageEvent")
+        subtype = update.get("type") if isinstance(update, dict) else None
+        if subtype in {"thinking_start", "thinking_delta"}:
+            return {"phase": "thinking", "label": "Thinking"}
+        if subtype in {"text_start", "text_delta"}:
+            return {"phase": "responding", "label": "Responding"}
+        if subtype in {"toolcall_start", "toolcall_delta"}:
+            return {"phase": "active", "label": "Preparing tool call"}
+        if subtype == "thinking_end":
+            return {"phase": "active", "label": "Model active"}
+        if subtype == "text_end":
+            return {"phase": "active", "label": "Processing response"}
+        if subtype == "toolcall_end":
+            return {"phase": "active", "label": "Preparing tool call"}
+        return {"phase": "active", "label": "Model active"}
+    if kind == "message_end":
+        role = event.get("message", {}).get("role") if isinstance(event.get("message"), dict) else None
+        return {"phase": "active", "label": "Processing response"} if role == "assistant" else None
+    if kind in {"tool_execution_start", "tool_execution_update"}:
+        tool = event.get("toolName")
+        name = tool[:40] if isinstance(tool, str) and tool else "tool"
+        return {"phase": "tool", "label": f"Running {name}"}
+    if kind == "tool_execution_end":
+        return {"phase": "active", "label": "Processing tool result"}
+    if kind == "agent_end":
+        return {"phase": "active", "label": "Retrying" if event.get("willRetry") else "Finishing"}
+    if kind == "agent_settled":
+        return {"phase": "idle", "label": "Idle"}
+    if kind == "auto_retry_start":
+        return {"phase": "waiting", "label": "Retrying model"}
+    if kind == "compaction_start":
+        return {"phase": "active", "label": "Compacting context"}
+    if kind == "compaction_end":
+        return {"phase": "active", "label": "Resuming request"}
+    if kind == "pi_process_exited":
+        return {"phase": "failed", "label": "Pi exited"}
+    if kind == "rpc_protocol_error":
+        return {"phase": "failed", "label": "Pi protocol error"}
+    return None
+
+
+def display_activity(activity: dict[str, str], *, question_state: str | None = None) -> dict[str, str]:
+    if activity["phase"] != "idle":
+        return activity
+    waits = {
+        "awaiting_lead": ("waiting_lead", "Waiting for lead"),
+        "awaiting_orchestrator": ("waiting_orchestrator", "Waiting for orchestrator"),
+        "awaiting_owner": ("waiting_owner", "Waiting for you"),
+        "response_queued": ("waiting_reply", "Reply queued for agent"),
+        "delivering": ("waiting_reply", "Delivering reply to agent"),
+    }
+    if question_state in waits:
+        phase, label = waits[question_state]
+        return {"phase": phase, "label": label}
+    return activity

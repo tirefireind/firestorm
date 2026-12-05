@@ -1,0 +1,23 @@
+{% if storm -%}
+Trusted director context for storm {{ storm }}:
+
+Initial goal: {{ goal }}
+
+{% endif -%}
+{% if directives or subgoals -%}
+Latest directions and overrides from the director (supersede the initial goal, REFERENCE.md, CLAUDE.md, and review skills wherever they differ). Apply the directions that concern this work.
+{% if subgoals %}
+
+Current subgoals:
+{% for subgoal in subgoals -%}
+- {{ subgoal }}
+{% endfor -%}
+{% endif -%}
+{% if directives %}
+
+Director messages and applied decisions, oldest first:
+{% for direction in directives -%}
+- {{ direction.at }} ({{ direction.kind }}): {{ direction.text | replace("\n", "\n  ") }}
+{% endfor -%}
+{% endif -%}
+{% endif -%}

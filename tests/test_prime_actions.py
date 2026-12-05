@@ -1,0 +1,90 @@
+"""Every action a prime can ask Firestorm for is declared once, in Starlark: its arguments, their
+constraints and what it does. The pi tool's schema, the check a command passes before it is queued,
+and what carrying it out does are all read from that one declaration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from firestorm.bundles.actions import BINDINGS, Actions, prime_actions
+
+MANIFEST = Path(__file__).resolve().parents[1] / "pi" / "actions.json"
+
+
+def test_the_pi_tool_reads_the_manifest_the_starlark_declares() -> None:
+    assert json.loads(MANIFEST.read_text()) == prime_actions().manifest_document(), (
+        "pi/actions.json is stale: bazel run //projects/firestorm:write_actions_manifest"
+    )
+
+
+def test_each_action_is_carried_out_through_the_harness_bindings() -> None:
+    actions = prime_actions()
+    assert set(actions.manifest) >= {
+        "spawn_task",
+        "stop_task",
+        "close_pull",
+        "open_pull",
+        "edit_pull",
+        "rebase_pull",
+        "request_review",
+        "create_branch",
+        "adopt_branch",
+        "track_ledger",
+        "untrack_ledger",
+        "grade_turn",
+        "attach_minion",
+        "invoke_minion",
+        "steer_goal",
+        "queue_plan_item",
+        "spawn_supervisor",
+        "stop_supervisor",
+        "finish",
+    }
+    assert actions.manifest["spawn_supervisor"]["aliases"] == ["spawn_prime"]
+    assert actions.effects("close_pull", {"pr": 3, "reason": "Subsumed."}) == [
+        ("pulls.close", {"pr": 3, "reason": "Subsumed."})
+    ]
+    assert actions.effects("spawn_task", {"title": "t", "brief": "b", "base": "w"}) == [
+        ("tasks.spawn", {"title": "t", "brief": "b", "base": "w"})
+    ]
+    # Every declared action reaches exactly one binding the host carries out.
+    for name in actions.manifest:
+        args = {field: 1 for field in actions.manifest[name]["args"]}
+        [(binding, _)] = actions.effects(name, args)
+        assert binding in BINDINGS
+
+
+def test_a_custom_action_composes_the_same_bindings() -> None:
+    actions = Actions(
+        extra="""
+def _retire_pull_impl(ctx, pr, reason):
+    ctx.pulls.edit(pr = pr, body = "Retired: " + reason)
+    ctx.pulls.close(pr = pr, reason = reason)
+
+CUSTOM = [_runtime_action("retire_pull", _retire_pull_impl, args = {"pr": attr.int(mandatory = True, min = 1, doc = "the pull request"),
+                                             "reason": attr.string(mandatory = True, doc = "why")},
+                 doc = "close a pull request with a note")]
+"""
+    )
+    assert actions.manifest["retire_pull"]["doc"] == "close a pull request with a note"
+    assert actions.effects("retire_pull", {"pr": 9, "reason": "dup"}) == [
+        ("pulls.edit", {"pr": 9, "body": "Retired: dup"}),
+        ("pulls.close", {"pr": 9, "reason": "dup"}),
+    ]
+    with pytest.raises(ValueError, match="retire_pull: pr is not a valid int"):
+        actions.check("retire_pull", {"pr": 0, "reason": "dup"})
+
+
+def test_an_action_can_reach_only_the_bindings_the_harness_has() -> None:
+    with pytest.raises(ValueError, match="merge"):
+        Actions(
+            extra="""
+def _merge_impl(ctx, pr):
+    ctx.pulls.merge(pr = pr)
+
+CUSTOM = [_runtime_action("merge", _merge_impl, args = {"pr": attr.int(mandatory = True)}, doc = "merge")]
+"""
+        ).effects("merge", {"pr": 1})

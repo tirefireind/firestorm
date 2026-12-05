@@ -1,0 +1,95 @@
+{% set duty = report.prime_duty %}
+{% set total = duty.rollup %}
+{% set phases = [
+  ('streaming', 'Model streaming'),
+  ('before_output', 'Before first output'),
+  ('occupied', 'Tools and other work'),
+  ('settled_idle', 'Settled idle'),
+  ('unavailable_or_unknown', 'Unavailable or unknown')
+] %}
+{% macro minutes(seconds) %}{{ '%.1f'|format(seconds / 60) }} min{% endmacro %}
+{% macro clock(at) %}<time datetime="{{ at }}">{{ at[:16]|replace("T", " ") }}</time>{% endmacro %}
+<section class="prime-duty" aria-labelledby="prime-duty-title">
+  <h2 id="prime-duty-title">Prime duty</h2>
+  <p class="muted">{{ clock(total.start_utc) }} to {{ clock(total.end_utc) }} · UTC · ten-minute windows</p>
+  <ul class="duty-legend">
+    {% for key, label in phases %}
+    {% set percent = 100 * total[key ~ '_s'] / total.elapsed_s %}
+    <li><span class="duty-swatch duty-{{ key }}" aria-hidden="true"></span>
+      <strong>{% if 0 < percent < 0.1 %}&lt;0.1{% else %}{{ '%.1f'|format(percent) }}{% endif %}%</strong> {{ label }}</li>
+    {% endfor %}
+  </ul>
+  <div class="duty-chart" aria-hidden="true">
+    {% for bin in duty.windows %}
+    <div class="duty-bin" style="flex-grow:{{ bin.elapsed_s }}"
+      title="{{ bin.start_utc }} UTC&#10;{% for key, label in phases %}{{ label }} {{ minutes(bin[key ~ '_s']) }}&#10;{% endfor %}Wakes completed {{ bin.wakes_completed }}&#10;Idle with an outstanding decision {{ minutes(bin.decision_idle_s) }}">
+      {% for key, label in phases %}
+      <span class="duty-{{ key }}" style="flex-grow:{{ bin[key ~ '_s'] }}"></span>
+      {% endfor %}
+    </div>
+    {% endfor %}
+  </div>
+  <dl class="duty-rollup">
+    <div><dt>Wakes completed / started</dt><dd>{{ total.wakes_completed }} / {{ total.wakes_started }}</dd></div>
+    <div><dt>Model calls completed</dt><dd>{{ total.calls_completed }}</dd></div>
+    <div><dt>Wait-grade-only wakes</dt><dd>{{ total.wait_grade_only_wakes }} · {{ minutes(total.wait_grade_only_s) }}</dd></div>
+    <div><dt>Read-and-grade-only subset</dt><dd>{{ total.read_grade_wait_wakes }} · {{ minutes(total.read_grade_wait_s) }}</dd></div>
+    <div><dt>Idle with outstanding decision</dt><dd>{{ minutes(total.decision_idle_s) }}</dd></div>
+    <div><dt>Verified wait or hold</dt><dd>{{ minutes(total.verified_wait_s) }}</dd></div>
+    <div><dt>Unknown decision coverage</dt><dd>{{ minutes(total.decision_unknown_s) }}</dd></div>
+  </dl>
+  {% if duty.last_evidenced_decision %}
+  {% set decision = duty.last_evidenced_decision %}
+  <p><strong>Oldest evidenced decision</strong> · {{ minutes(decision.age_s) }} as of {{ clock(decision.observed_at) }} UTC · {{ decision.scope }}</p>
+  {% endif %}
+  <p class="muted">Wake outcomes use self-reported grades and recorded tool calls. Decision coverage uses observed scoped handoffs and storm holds.</p>
+  <details class="duty-windows">
+    <summary>Ten-minute details</summary>
+    <div class="duty-table">
+      <table>
+        <thead><tr>
+          <th scope="col">UTC start</th>
+          {% for key, label in phases %}<th scope="col">{{ label }}</th>{% endfor %}
+          <th scope="col">Wakes completed / started</th><th scope="col">Read-and-grade-only</th>
+          <th scope="col">Oldest decision</th><th scope="col">Idle with decision</th>
+          <th scope="col">Verified wait or hold</th><th scope="col">Unknown decision coverage</th>
+        </tr></thead>
+        <tbody>
+          {% for bin in duty.windows %}<tr>
+            <th scope="row">{{ clock(bin.start_utc) }}</th>
+            {% for key, label in phases %}<td>{{ minutes(bin[key ~ '_s']) }}</td>{% endfor %}
+            <td>{{ bin.wakes_completed }} / {{ bin.wakes_started }}</td>
+            <td>{{ bin.read_grade_wait_wakes }} · {{ minutes(bin.read_grade_wait_s) }}</td>
+            <td title="{{ bin.oldest_decision or '' }}">{{ minutes(bin.oldest_decision_s) if bin.oldest_decision_s is not none else '—' }}</td>
+            <td>{{ minutes(bin.decision_idle_s) }}</td>
+            <td>{{ minutes(bin.verified_wait_s) }}</td>
+            <td>{{ minutes(bin.decision_unknown_s) }}</td>
+          </tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+<style>
+.prime-duty { margin: .5rem 0 1.5rem; padding: 1rem; border: 1px solid var(--tfi-light-grey); border-radius: .4rem; }
+.effectiveness .prime-duty h2 { margin: 0 0 .25rem; }
+.duty-legend, .duty-rollup { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; padding: 0; }
+.duty-legend { list-style: none; font-size: .85rem; }
+.duty-legend li::before { display: none; }
+.duty-swatch { display: inline-block; width: .7rem; height: .7rem; border-radius: 2px; }
+.duty-streaming { background: #387d79; }
+.duty-before_output { background: #6088be; }
+.duty-occupied { background: #c77a3f; }
+.duty-settled_idle { background: #c7cec1; }
+.duty-unavailable_or_unknown { background: repeating-linear-gradient(135deg, #878988 0 2px, #a5a9a6 2px 5px); }
+.duty-chart { display: flex; gap: 1px; height: 6rem; overflow: hidden; margin: .5rem 0; }
+.duty-bin { display: flex; flex-direction: column-reverse; flex-basis: 0; min-width: 0; }
+.duty-bin > span { flex-basis: 0; min-height: 0; }
+.duty-bin:hover { outline: 1px solid currentColor; z-index: 1; }
+.duty-rollup div { flex: 1 0 9rem; }
+.duty-rollup dt { color: var(--tfi-dark-grey); font-size: .8rem; }
+.duty-rollup dd { margin: .2rem 0 0; font-weight: 600; }
+.duty-windows summary { cursor: pointer; }
+.duty-table { overflow-x: auto; }
+.duty-table th[scope="row"] { white-space: nowrap; }
+</style>

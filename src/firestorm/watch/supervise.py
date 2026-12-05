@@ -1,0 +1,2572 @@
+"""A `supervisor` source: a head agent the director talks to, working toward one goal by
+asking Firestorm for implementers and for supervisors under it.
+
+The head is one long Pi session. It writes no code and runs no tests: its tools read
+what Firestorm sees and ask for things, and every ask is carried out here, by this
+loop, with the forge credential the head never holds. Each tick this loop
+
+- carries out what the head asked for: a task for an implementer, a supervisor under
+  it, a branch, a pull request opened or edited, a message to or the stopping of an
+  implementer, or its own finish;
+- runs the tasks through the mending machinery, so each task is one implementer on
+  one branch, opening one pull request against the base the head named, and a change
+  request, a conflict or red CI at that pull request's head brings the same
+  implementer's session back to it;
+- merges a pull request into one of the head's own branches once a reviewer other
+  than its author has approved its head and CI there is green, forgiven failures
+  included. Never into the trusted branch: what reaches trunk is the director's;
+- starts the head, or continues its session after its runner was lost; and
+- tells the head, once it has settled, everything that happened since it last heard.
+  It is never nudged: settled is waiting.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import hashlib
+import json
+import logging
+import re
+from collections import Counter
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from importlib.resources import files
+from typing import Any
+
+import jinja2
+
+from firestorm import storms
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
+from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
+from firestorm.bundles.manifest import Bundle, digest
+from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.stormfile import DEFS
+from firestorm.bundles.prompt_fragments import fragment
+from firestorm.bundles.mirror import mirror, mirror_text
+from firestorm.burndown_list import hotspots as list_hotspots
+from firestorm.burndown_list import label as list_label
+from firestorm.burndown_list import sync as sync_burndown_list
+from firestorm.flows.ledgers import LedgerError
+from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
+from firestorm.runtime.activation import prime_harness_digests
+from firestorm.trackers.tattle import TattleError
+from firestorm.watch import commands, cross_storm
+from firestorm.watch.checkout import CheckoutError, legacy_refresh_branch
+from firestorm.watch.config import SUPERVISOR_BUCKETS, SupervisorAllocation, WatchConfig, bucket_name
+from firestorm.watch.duty_records import observe_decision
+from firestorm.watch.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
+from firestorm.watch.incidents import ExternalIncidents
+from firestorm.watch.ledger_tracking import LedgerTracking
+from firestorm.watch.mend import Mending
+from firestorm.watch.mend_policy import FAILING
+from firestorm.watch.midden import Span
+from firestorm.watch.policy import verdicts_at_head
+from firestorm.watch.scheduler import Request
+from firestorm.watch.spare_search import SpareSearches
+from firestorm.watch.trusted_refresh import TrustedRefreshes
+from firestorm.watch.watchdog import Watchdog
+from firestorm.watch.worklist import TattleWorklist, WorklistItem, row_covered, tattle_item
+
+log = logging.getLogger(__name__)
+
+HEAD, IMPLEMENTER = "supervisor", "mender"
+#: A prime's model auditor: its runner role, its prompt, and how long one audit may run.
+AUDITOR = "watchdog"
+AUDITOR_TEMPLATE = files("firestorm").joinpath("templates", "prompts", "watchdog.md.j2")
+AUDIT_BUDGET = timedelta(minutes=15)
+#: Combined CI states a merge may follow: `warning` is a run whose failures were all forgiven.
+#: How much of what happened one message to the head carries; the rest waits for the next.
+MAX_EVENTS = 40
+#: Who a blocked plan item waits on, by its tattle `awaits`: the head is the plan's orchestrator.
+WAITS_ON = {"orchestrator": "you", "owner": "the director"}
+#: A plan item still blocked on the head or the director is raised again this long after it was last raised.
+PLAN_REMINDER = timedelta(hours=4)
+
+
+_SUPERVISION = "//projects/firestorm/defs:supervision.star"
+
+
+@lru_cache(maxsize=1)
+def _packaged_supervision() -> FlowHost:
+    source = DEFS.joinpath("supervision.star").read_text()
+    key = digest(source)
+    return FlowHost(Bundle({"modules": {_SUPERVISION: key}}, {key: source}))
+
+
+def _parse(text: str) -> datetime:
+    """A recorded time: ISO 8601 with Z or an offset, or SQLite's CURRENT_TIMESTAMP (UTC); the epoch if none."""
+    text = (text or "").strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text) if text else datetime.min
+    except ValueError:
+        parsed = datetime.min
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _stamp(now: datetime) -> str:
+    return now.astimezone(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class HeadCase:
+    """A running head, as the service's collection loop sees a case."""
+
+    activation_id: str
+    started_at: str
+    session_root: str
+    slot: int = -1
+    kind: str = "head"
+
+
+class Records:
+    """A supervisor's durable memory, beside its tasks' cases in the dispatch database."""
+
+    def __init__(self, store: Any) -> None:
+        self.db, self.q = store.db, store.q
+
+    def heads(self, watch_id: str) -> list[Any]:
+        return self.q.supervisor_heads(watch_id=watch_id).fetchall()
+
+    def head(self, activation_id: str) -> Any:
+        return self.q.supervisor_head(activation_id=activation_id)
+
+    def start_head(self, watch_id: str, activation_id: str, session_root: str, now: datetime, goal_digest: str) -> None:
+        with self.db:
+            self.q.insert_supervisor_head(
+                activation_id=activation_id,
+                watch_id=watch_id,
+                session_root=session_root,
+                started_at=_stamp(now),
+                goal_digest=goal_digest,
+            )
+
+    def audits(self, watch_id: str) -> list[Any]:
+        return self.q.watchdog_audits(watch_id=watch_id).fetchall()
+
+    def audit(self, activation_id: str) -> Any:
+        return self.q.watchdog_audit(activation_id=activation_id)
+
+    def start_audit(self, watch_id: str, activation_id: str, alarm_key: str, now: datetime) -> None:
+        with self.db:
+            self.q.insert_watchdog_audit(
+                activation_id=activation_id, watch_id=watch_id, alarm_key=alarm_key, started_at=_stamp(now)
+            )
+
+    def finish_audit(self, activation_id: str, state: str, detail: str, now: datetime) -> None:
+        with self.db:
+            self.q.finish_watchdog_audit(
+                activation_id=activation_id, state=state, detail=detail[:600], finished_at=_stamp(now)
+            )
+
+    def goal_loop(self, watch_id: str) -> Any:
+        return self.q.goal_loop(watch_id=watch_id)
+
+    def put_goal_loop(
+        self, watch_id: str, payload: dict[str, Any], now: datetime, *, priority_handoff: str = ""
+    ) -> None:
+        with self.db:
+            self.q.put_goal_loop(
+                watch_id=watch_id,
+                grade=payload["grade"],
+                summary=payload["summary"].strip(),
+                focus_ledgers=json.dumps(payload.get("focus_ledgers", [])),
+                focus_items=json.dumps(payload.get("focus_items", [])),
+                graded_at=_stamp(now),
+                priority_handoff=priority_handoff,
+            )
+
+    def finish_head(self, activation_id: str, state: str, detail: str, now: datetime) -> None:
+        with self.db:
+            self.q.finish_supervisor_head(
+                activation_id=activation_id, state=state, detail=detail[:600], finished_at=_stamp(now)
+            )
+
+    def tasks(self, watch_id: str) -> list[Any]:
+        return self.q.supervisor_tasks(watch_id=watch_id).fetchall()
+
+    def task(self, watch_id: str, task: int) -> Any:
+        return self.q.supervisor_task(watch_id=watch_id, task=task)
+
+    def add_task(
+        self,
+        watch_id: str,
+        *,
+        title: str,
+        brief: str,
+        base: str,
+        now: datetime,
+        pr: int | None = None,
+        allow_new_tests: bool = False,
+        supersedes: int | None = None,
+        incident: int | None = None,
+        incident_identity: str = "",
+        item: str = "",
+        rows: list[str] | tuple[str, ...] = (),
+    ) -> int:
+        with self.db:
+            number = max((row.task for row in self.tasks(watch_id)), default=0) + 1
+            self.q.insert_supervisor_task(
+                watch_id=watch_id, task=number, title=title, brief=brief, base=base, created_at=_stamp(now), pr=pr
+            )
+            if item or rows:
+                for row_label in rows or ("",):
+                    self.q.insert_task_slice(
+                        watch_id=watch_id, task=number, item=item, row_label=row_label, base_ref=base
+                    )
+            if allow_new_tests:
+                self.q.allow_supervisor_task_tests(watch_id=watch_id, task=number)
+            if incident is not None:
+                self.q.route_external_incident(watch_id=watch_id, id=incident, task=number)
+            if supersedes is not None:
+                self.q.close_supervisor_task(
+                    watch_id=watch_id,
+                    task=supersedes,
+                    state="superseded",
+                    detail=f"superseded by task {number} on #{pr}",
+                    closed_at=_stamp(now),
+                )
+                self.q.transfer_pending_rebase(watch_id=watch_id, predecessor=supersedes, successor=number, pr=pr)
+            if incident_identity:
+                self.q.mark_task_incident(watch_id=watch_id, task=number, identity=incident_identity)
+        return number
+
+    def set_task_pr(self, watch_id: str, task: int, pr: int) -> None:
+        with self.db:
+            self.q.set_supervisor_task_pr(watch_id=watch_id, task=task, pr=pr)
+
+    def close_task(self, watch_id: str, task: int, state: str, detail: str, now: datetime) -> None:
+        with self.db:
+            self.q.close_supervisor_task(
+                watch_id=watch_id, task=task, state=state, detail=detail[:600], closed_at=_stamp(now)
+            )
+
+    def merged_after_close(self, watch_id: str, task: int, detail: str, now: datetime) -> None:
+        with self.db:
+            self.q.merge_closed_supervisor_task(
+                watch_id=watch_id, task=task, detail=detail[:600], closed_at=_stamp(now)
+            )
+
+    def branches(self, watch_id: str) -> list[Any]:
+        return self.q.supervisor_branches(watch_id=watch_id).fetchall()
+
+    def add_branch(self, watch_id: str, branch: str, base: str, sha: str, now: datetime) -> None:
+        with self.db:
+            self.q.insert_supervisor_branch(
+                watch_id=watch_id, branch=branch, base=base, sha=sha, created_at=_stamp(now)
+            )
+
+    def event(self, watch_id: str, text: str, now: datetime, *, ambient: bool = False) -> None:
+        """Something for the head to hear. An ambient one, a minion's own step, never wakes it alone."""
+        with self.db:
+            self.q.insert_supervisor_event(watch_id=watch_id, at=_stamp(now), text=text[:4000], ambient=int(ambient))
+
+    def events(self, watch_id: str) -> list[Any]:
+        return self.q.supervisor_events(watch_id=watch_id).fetchall()
+
+    def wake_events(self, watch_id: str) -> list[Any]:
+        events = self.q.undelivered_supervisor_events(watch_id=watch_id).fetchall()
+        for index, event in enumerate(events):
+            if not event.ambient:
+                # Keep recent context without letting routine updates hide an action past the page limit.
+                start = max(0, index - MAX_EVENTS // 2) if index >= MAX_EVENTS else 0
+                return events[start : start + MAX_EVENTS]
+        return []
+
+    def delivered(self, watch_id: str, seq: int, now: datetime) -> None:
+        with self.db:
+            self.q.deliver_supervisor_events(watch_id=watch_id, seq=seq, at=_stamp(now))
+
+    def signature(self, watch_id: str, pr: int) -> str | None:
+        row = self.q.supervisor_pull(watch_id=watch_id, pr=pr)
+        return row.signature if row else None
+
+    def put_signature(self, watch_id: str, pr: int, signature: str) -> None:
+        with self.db:
+            self.q.put_supervisor_pull(watch_id=watch_id, pr=pr, signature=signature)
+
+    def followed(self, watch_id: str) -> list[int]:
+        """The pull requests it has told the head about. A row under a pull request's negated
+        number holds the last refusal to merge it instead, so the head hears each refusal once."""
+        return [row.pr for row in self.q.followed_pulls(watch_id=watch_id).fetchall()]
+
+    def children(self, watch_id: str) -> list[Any]:
+        return self.q.supervisor_children(watch_id=watch_id).fetchall()
+
+    def put_child(self, watch_id: str, child: str, state: str, now: datetime) -> None:
+        with self.db:
+            self.q.put_supervisor_child(watch_id=watch_id, child=child, created_at=_stamp(now), state=state)
+
+
+class TaskItems:
+    """A supervisor's open tasks, as the items the mending machinery works through."""
+
+    def __init__(self, owner: "Supervising") -> None:
+        self.owner = owner
+
+    def open_spans(self, ref: str) -> tuple[str, list[Span]]:
+        owner = self.owner
+        sha = owner.checkout.fetch_ref(ref)
+        return sha, [
+            Span(
+                id=row.task,
+                label=row.title,
+                open_sha="",
+                opened_at=datetime.fromisoformat(row.created_at),
+                opened_by="supervisor",
+                active=True,
+                reason=row.brief,
+                base=row.base,
+                pr=row.pr,
+                allow_new_tests=bool(row.allow_new_tests),
+            )
+            for row in owner.records.tasks(owner.config.id)
+            if row.state == "open"
+        ]
+
+    def pr_of(self, task: int) -> int | None:
+        row = self.owner.records.task(self.owner.config.id, task)
+        return row.pr if row else None
+
+    def base_of(self, task: int) -> str | None:
+        row = self.owner.records.task(self.owner.config.id, task)
+        return row.base if row else None
+
+    def signal(self, _sha: str, _label: str) -> None:
+        return None
+
+    def commit_url(self, sha: str) -> str:
+        config = self.owner.config
+        return f"{config.forgejo_url.rstrip('/')}/{config.repo}/src/commit/{sha}"
+
+
+def approved_at_head(pr: PullRequest, reviews: list[Any], equivalents: set[str] | frozenset[str] = frozenset()) -> bool:
+    """An independent approval stands at this head, with no independent request for changes."""
+    independent = [review for review in reviews if review.user != pr.author]
+    at_head = verdicts_at_head(independent, pr.head_sha, equivalents)
+    states = {review.state for review in at_head.values()}
+    return "APPROVED" in states and "REQUEST_CHANGES" not in states
+
+
+class Supervising:
+    owed = "an outcome"
+
+    def __init__(self, service: Any, config: WatchConfig) -> None:
+        self.service = service
+        self.records = Records(service.store)
+        self.tasks = Mending(service, config, items=TaskItems(self), role=IMPLEMENTER)
+        self.tasks.rebases.report = lambda text, now: self.records.event(self.config.id, text, now, ambient=True)
+        self.forgejo, self.checkout = self.tasks.forgejo, self.tasks.checkout
+        self.refreshes = TrustedRefreshes(self)
+        self.searches = SpareSearches(self)
+        self.incidents = ExternalIncidents(self)
+        self.ledgers = LedgerTracking(service.store, self.checkout, self.forgejo)
+        self.root = service.instance_root / "watch" / service.job_id
+        self._offered: list[Request] = []
+        self._announced_allocation: str | None = None
+        self._announced_limits: tuple[int, dict[str, int]] | None = None
+        #: The subgoals the head was last told, so a restated list is told as superseding the old.
+        self._told_subgoals: tuple[str, ...] | None = None
+        self._worklist = TattleWorklist(service.instance_root / "ledgers" / service.job_id / "plan.jsonl")
+        #: Heads already stopped for a changed goal, so each is logged once.
+        self._redriven: set[str] = set()
+        #: When the run's Efficacy Scorecard was last sampled.
+        self._efficacy_at: datetime | None = None
+        self.tasks.offer = lambda requests, _now: self._offered.extend(
+            self._told_when_started(request) for request in requests
+        )
+
+    @property
+    def config(self) -> WatchConfig:
+        return self.service.config
+
+    # -- the service's view of what runs --------------------------------------
+
+    def _heads_running(self) -> list[HeadCase]:
+        return [
+            HeadCase(activation_id=row.activation_id, started_at=row.started_at, session_root=row.session_root)
+            for row in self.records.heads(self.config.id)
+            if row.state == "running"
+        ]
+
+    def running(self) -> list[Any]:
+        return [*self._heads_running(), *self.tasks.running(), *self.refreshes.running(), *self.searches.running()]
+
+    def shut_down(self, now: datetime) -> None:
+        """The storm is stopped: no rebase of its tasks goes on, and none of its pull requests stays held."""
+        label = self.config.policy.hold_label
+        for row in self.records.tasks(self.config.id):
+            if row.state != "open":
+                continue
+            self.tasks.rebases.cancel(row.task, now)
+            if row.pr:
+                try:
+                    if label in self.forgejo.pull(row.pr).labels:
+                        self.forgejo.remove_label(row.pr, label)
+                except ForgejoError as exc:
+                    log.warning("could not release %s's hold on #%s: %s", self.config.id, row.pr, exc)
+
+    @staticmethod
+    def _is_head(case: Any) -> bool:
+        return getattr(case, "kind", "") == "head"
+
+    def role_of(self, case: Any) -> str:
+        if case.kind == SEARCH:
+            return SEARCH
+        return self._head_role if self._is_head(case) else IMPLEMENTER
+
+    @property
+    def _head_role(self) -> str:
+        return INTERACTIVE_IMPLEMENTER if self.config.interactive else HEAD
+
+    def keeps_alive(self, case: Any) -> bool:
+        return self._is_head(case)
+
+    def request_class(self, case: Any) -> str:
+        if case.kind == SEARCH:
+            return "new"
+        return "unblock" if self._is_head(case) or case.kind == "trusted_refresh" else self.tasks.request_class(case)
+
+    def result(self, activation_id: str) -> dict[str, Any] | None:
+        if self.records.head(activation_id) or self.searches.case(activation_id):
+            return None
+        return self.tasks.result(activation_id)
+
+    def retire(self, item: int) -> None:
+        self.tasks.retire(item)
+
+    def release(self, _now: datetime) -> list[dict[str, Any]]:
+        return []
+
+    def free(self, activation_id: str) -> None:
+        if search := self.searches.case(activation_id):
+            self.checkout.remove_worktree(self.checkout.slot(search.slot))
+        elif refresh := self.refreshes.case(activation_id):
+            self.checkout.remove_worktree(self.checkout.slot(refresh.slot))
+        elif not self.records.head(activation_id):
+            self.tasks.free(activation_id)
+            case = self.tasks.cases.case(activation_id)
+            row = self.records.task(self.config.id, case.span) if case and case.kind == "repair" else None
+            if row and row.state == "stopped" and not row.pr:
+                detail = self._stopped_wip(row.task)
+                self.records.event(self.config.id, f"Task {row.task}: {detail}.", datetime.now(timezone.utc))
+        elif not self._heads_running():
+            self.checkout.remove_worktree(self.root / "head")
+
+    def session_root_of(self, activation_id: str) -> str | None:
+        head = self.records.head(activation_id)
+        if self.searches.case(activation_id):
+            return None
+        if head is None:
+            return self.tasks.session_root_of(activation_id)
+        return head.session_root if head.session_root != activation_id else None
+
+    def finish(self, activation_id: str, state: str, *, now: datetime, **fields: Any) -> None:
+        if self.records.head(activation_id):
+            self.records.finish_head(activation_id, state, str(fields.get("detail", "")), now)
+        elif self.records.audit(activation_id):
+            self.records.finish_audit(activation_id, state, str(fields.get("detail", "")), now)
+        elif self.searches.case(activation_id):
+            self.searches.finish(activation_id, state, str(fields.get("detail", "")), now)
+        elif refresh := self.refreshes.case(activation_id):
+            self.refreshes.finish_resolver(refresh, str(fields.get("detail", state)), now)
+        else:
+            self.tasks.finish(activation_id, state, now=now, **fields)
+
+    async def deliver(self, case: Any, answer: dict[str, Any], now: datetime) -> dict[str, Any]:
+        if case.kind == "trusted_refresh":
+            return await self.refreshes.collect(case, answer, now)
+        result = await self.tasks.deliver(case, answer, now)
+        self._told_task(case, result, now)
+        return result
+
+    async def abandoned(self, case: Any, now: datetime, detail: str) -> dict[str, Any]:
+        if self._is_head(case):
+            # Its session is kept: the next sweep starts a runner that continues it.
+            return await self.service.close(case.activation_id, "lost", now, detail=detail)
+        if case.kind in ("trusted_refresh", SEARCH):
+            return await self.service.close(case.activation_id, "failed", now, detail=detail)
+        result = await self.tasks.abandoned(case, now, detail)
+        self._told_task(case, result, now)
+        return result
+
+    def _told_task(self, case: Any, result: dict[str, Any], now: datetime) -> None:
+        state = result.get("state")
+        if state == "running":
+            return
+        if getattr(case, "kind", "") == "rebase":
+            return  # The rebase operation already reported its result.
+        if case.kind == "repair" and state == "opened" and result.get("pr"):
+            self.records.set_task_pr(self.config.id, case.span, result["pr"])
+        what = "a follow-up" if getattr(case, "kind", "") == "follow_up" else "its implementer"
+        pr = f" #{result['pr']} ({result.get('pr_url')})" if result.get("pr") else ""
+        said = f"Task {case.span} ({case.label}): {what} finished {state}{pr}. "
+        if case.kind == "repair" and state == "no_fix" and not self.tasks.items.pr_of(case.span):
+            # Nothing is left to follow up: the task is over, and its token is the head's again.
+            self.records.close_task(self.config.id, case.span, "no_fix", result.get("detail", ""), now)
+            said += "The task is closed and its token is free. "
+            streak = self._no_fix_streak()
+            if streak >= 2:
+                said += (
+                    f"{streak} tasks in a row have ended without a pull request. Keep new changes tied to a "
+                    "mergeable pull request on your working branch. Dispatch attribution, restacking and finishing "
+                    "directly on an existing pull request with spawn_task and its pr number. For a shared test "
+                    "failure, group one working-branch repair by test target and failure signature. "
+                )
+        if getattr(case, "kind", "") == "follow_up" and state == "no_change":
+            # Nothing runs on it now and Firestorm starts nothing more at this head: the director's turn holds
+            # no token. The pull request stays open, for a restack, a takeover with spawn_task, or close_pull.
+            self.records.close_task(self.config.id, case.span, "no_change", result.get("detail", ""), now)
+            said += (
+                f"The task is closed and its finisher token is free; #{case.pr} stays open: take it over with "
+                "spawn_task {pr}, or close it with close_pull if it is redundant. "
+            )
+        # A follow-up that pushed is its minion's step; what it opened, or could not do, is the head's.
+        pushed = getattr(case, "kind", "") == "follow_up" and state == "updated"
+        self.records.event(self.config.id, said + result.get("detail", ""), now, ambient=pushed)
+
+    def _told_when_started(self, request: Request) -> Request:
+        """Tell the head when Firestorm itself goes back to one of its tasks' pull requests: a follow-up
+        leases the pull request while it works."""
+        if request.request_class not in ("follow_up", "unblock"):
+            return request
+
+        async def start(slot: int, now: datetime) -> dict[str, Any]:
+            started = await request.start(slot, now)
+            activation = started.get("activation_id")
+            if activation:
+                task = request.key.removeprefix("span:")
+                if self.service.store.q.rebase_for_activation(activation_id=activation):
+                    said = f"Firestorm started a rebase of task {task}'s pull request: {request.reason}."
+                else:
+                    case = self.tasks.cases.case(activation)
+                    said = (
+                        f"Firestorm started a follow-up on task {task}'s pull request #{case.pr if case else '?'}: "
+                        f"{request.reason}. It leases the pull request while that session works."
+                    )
+                self.records.event(self.config.id, said, now, ambient=True)
+            return started
+
+        return replace(request, start=start)
+
+    def _stopped_wip(self, task: int) -> str:
+        sha = self.tasks.wip_sha(task)
+        if sha:
+            return f"saved unpublished work at {self.tasks.wip_ref(task)} ({sha[:10]})"
+        return "there were no unpublished edits to save"
+
+    def _worked_pull(self, task: int) -> int | None:
+        """The task's pull request, if it is open and its minion is working it or waiting on it."""
+        job = self.config.id
+        row = self.records.task(job, task)
+        cases = self.tasks.cases.for_span(job, task)
+        prs = [case.pr for case in cases if case.pr]
+        pr = (row.pr if row else None) or (prs[-1] if prs else None)
+        observed = next(
+            (obs for obs in self.service.store.q.mend_observations(watch_id=job).fetchall() if obs.span == task), None
+        )
+        if pr is None or observed is None:
+            return None
+        if observed.turn == "director":
+            if self._parked_task(task):
+                return None
+        elif observed.turn not in ("review", "settling", "mender"):
+            return None
+        try:
+            open_ = self.forgejo.pull(pr).state == "open"
+        except ForgejoError:
+            return None
+        return pr if open_ else None
+
+    def _parked_task(self, task: int) -> bool:
+        """A director turn can hand off a PR once its former minion has fully released the work."""
+        job = self.config.id
+        if not any(
+            row.span == task and row.turn == "director"
+            for row in self.service.store.q.mend_observations(watch_id=job).fetchall()
+        ):
+            return False
+        pending = self.service.stopping | self.service.unreleased
+        return not any(
+            case.state == "running" or case.activation_id in pending for case in self.tasks.cases.for_span(job, task)
+        )
+
+    def _steer_goal(self, payload: dict[str, Any]) -> str:
+        """Restate another prime's goal: it is re-driven on a fresh session with it. A prime never
+        restates its own; that is the director's."""
+        job = payload["job"]
+        if job == self.config.id:
+            raise ValueError("a prime does not restate its own goal; the director does")
+        if self.service.web_store.conversation_for_job(job):
+            raise ValueError(f"{job} is a conversation")
+        if not commands.set_job_goal(
+            self.service.web_store,
+            job,
+            payload["goal"],
+            note=f"{self.config.id} restated the goal: {payload['reason']}",
+        ):
+            raise ValueError(f"{job} is not a prime with a goal")
+        return f"restated {job}'s goal: its prime starts again on a fresh session with it"
+
+    def _queue_plan_item(self, payload: dict[str, Any]) -> str:
+        """Queue an item on another prime's plan ledger, in this prime's name."""
+        job = payload["job"]
+        if job == self.config.id:
+            raise ValueError("queue items on your own plan with your ledger tools")
+        if not self.service.web_store.job(job) or self.service.web_store.conversation_for_job(job):
+            raise ValueError(f"there is no storm {job}")
+        if commands.job_goal(self.service.web_store, job) is None:
+            raise ValueError(f"{job} is not a prime with a plan")
+        event = {
+            "event": "queued",
+            "item": payload["item"],
+            "depends": list(payload.get("depends", [])),
+            "done": payload["done"],
+        }
+        for field in ("note", "rows"):
+            if payload.get(field):
+                event[field] = payload[field]
+        superseded = list(payload.get("supersedes") or [])
+        # What it absorbs is checked before anything is written, then dropped in its favour.
+        dropped = cross_storm.discards(self, job, superseded, f"superseded by {payload['item']}", payload["item"])
+        cross_storm.plan_write(self, job, [event, *dropped], f"queue-{self.config.id}-{payload['item']}")
+        return f"queued {payload['item']} on {job}'s plan" + (
+            f", superseding {', '.join(superseded)}" if superseded else ""
+        )
+
+    def _goal_loop_lines(self) -> list[str]:
+        """The last grade, tracked ledger counts, and focus items."""
+        row = self.records.goal_loop(self.config.id)
+        lines = [
+            f"Your last grade: {row.grade}: {row.summary}"
+            if row
+            else "No recorded grade yet. Close this turn with grade_turn."
+        ]
+        focus = json.loads(row.focus_ledgers) if row else []
+        found = {"ledgers": self.ledgers.status(self.config.id), "timeline": self.ledgers.timeline(self.config.id)}
+        split = goal_loop_ledgers(tracked_rows(found), [self.config.trusted_ref], focus)
+        shown = sorted(
+            (ledger for group in split.values() for ledger in group if ledger["state"] == "tracked"),
+            key=lambda ledger: ledger["name"],
+        )
+        debt = self._debt_rows()
+        if shown:
+            lines.append("Your tracked ledger counts (scope comes from your goal):")
+            lines += [
+                (
+                    f"- {ledger['name']}: {ledger['count']} (start {ledger['baseline']}, Δ {ledger['delta']:+d})"
+                    if ledger["delta"] is not None
+                    else f"- {ledger['name']}: not yet sampled"
+                )
+                + (
+                    f"; hotspots: {self._hotspots({ledger['name']: debt[ledger['name']]}, 3)}"
+                    if ledger["active"] and debt.get(ledger["name"])
+                    else ""
+                )
+                for ledger in shown
+            ]
+        else:
+            lines.append(self._wake_text("no_ledgers"))
+        items = json.loads(row.focus_items) if row else []
+        if items:
+            lines.append(f"Your focus items: {', '.join(items)}")
+        return lines + self._convergence_warning(debt)
+
+    def exempted_rows(self, ref: str | None = None) -> set[str]:
+        refs = {ref} if ref is not None else (self._own_branches() - {self.config.trusted_ref})
+        rows = [
+            r for r in self.service.store.q.ledger_row_exemptions(watch_id=self.config.id).fetchall() if r.ref in refs
+        ]
+        return {r.row_label for r in rows} | {f"{r.ledger_name}:{r.row_label}" for r in rows if ":" not in r.row_label}
+
+    def _open_task_slices(self) -> list[Any]:
+        return [
+            s
+            for s in self.service.store.q.open_task_slices(watch_id=self.config.id).fetchall()
+            if not self._parked_task(s.task)
+        ]
+
+    def _covered_task_rows(self) -> set[str]:
+        refs = self._own_branches() - {self.config.trusted_ref}
+        slices = [s for s in self._open_task_slices() if s.base_ref in refs]
+        covered = {s.row_label for s in slices if s.row_label}
+        whole = {s.item for s in slices if s.item and not s.row_label}
+        if whole:
+            try:
+                covered.update(u for e in self._plan_items() if e.get("id") in whole for u in (e.get("rows") or ()))
+            except (OSError, RuntimeError, TattleError, ValueError, KeyError):
+                pass
+        return covered
+
+    def unexempted_debt(self) -> dict[str, list[str]]:
+        refs = self._own_branches() - {self.config.trusted_ref}
+        by_ledger: dict[str, set[str]] = {}
+        for r in self.service.store.q.ledger_row_exemptions(watch_id=self.config.id).fetchall():
+            if r.ref in refs:
+                by_ledger.setdefault(r.ledger_name, set()).add(r.row_label)
+        return {
+            n: rem
+            for n, rows in self._debt_rows().items()
+            if (rem := [r for r in rows if not row_covered(n, r, by_ledger.get(n, ()))])
+        }
+
+    def unaccounted_debt(self, *, exclude_scope: set[str] | None = None) -> dict[str, list[str]]:
+        covered = self._covered_task_rows() | (exclude_scope or set())
+        return {
+            n: rem
+            for n, rows in self.unexempted_debt().items()
+            if (rem := [r for r in rows if not row_covered(n, r, covered)])
+        }
+
+    def unaccounted_rows_count(self, *, exclude_scope: set[str] | None = None) -> int:
+        return sum(len(rows) for rows in self.unaccounted_debt(exclude_scope=exclude_scope).values())
+
+    def _has_free_implementer_capacity(self) -> bool:
+        try:
+            self._require_token("implementer", after_reservations=True)
+            return len(self.tasks.running()) < self.config.slots
+        except ValueError:
+            return False
+
+    def _owner_answered_consultation(self, consultation_id: str | None) -> dict[str, Any] | None:
+        web = self.service.web_store
+        c = web.consultation_by_id(consultation_id) if consultation_id else None
+        if (
+            not c
+            or c["job_id"] != self.config.id
+            or c["state"] not in {"response_queued", "delivering", "discussing", "resolved", "applied"}
+        ):
+            return None
+        return (
+            c
+            if any(
+                m["role"] == "owner" and m["kind"] in {"reply", "option"} and m["revision"] == c["revision"]
+                for m in web.consultation_messages(consultation_id)
+            )
+            else None
+        )
+
+    def is_authenticated_hold(self, item_id: str) -> bool:
+        """True only when backed by an open owner consultation or a resolved owner hold/deferral on plan:<item>."""
+        store, job, ref = self.service.web_store, self.config.id, f"plan:{item_id}"
+        active = ([cur] if (cur := store.consultation(job)) else []) + [
+            dict(r._asdict()) if hasattr(r, "_asdict") else r.__dict__
+            for h in self._heads_running()
+            for r in store.q.active_session_consultations(session_id=h.activation_id).fetchall()
+        ]
+        for q in active:
+            if q.get("state") in {"awaiting_owner", "response_queued", "delivering", "discussing"} and (
+                ref in json.loads(q.get("evidence_refs") or "[]") or q.get("blocked_scope") in {item_id, ref}
+            ):
+                return True
+        for reply in store.recent_owner_consultation_decisions(job, limit=32):
+            q = (
+                store.consultation_by_id(reply["consultation_id"])
+                if reply["state"] in {"applied", "resolved", "discussing"}
+                else None
+            )
+            if (
+                not q
+                or reply["question_revision"] != q["revision"]
+                or (
+                    ref not in json.loads(q.get("evidence_refs") or "[]")
+                    and q.get("blocked_scope") not in {item_id, ref}
+                )
+            ):
+                continue
+            dec = json.loads(q["decision"]) if reply["kind"] == "option" and q.get("decision") else {}
+            direction = f"{dec.get('authorized_action', '')} {reply['option']} {reply['message']}"
+            if not re.search(r"\b(?:hold|defer|pause|stop)\b", direction, re.I):
+                continue
+            cond = re.search(r"#(\d+)\b", direction)
+            if cond and (sig := self.records.signature(job, int(cond[1]))) and json.loads(sig)[0] != "open":
+                continue
+            return True
+        return False
+
+    def _debt_rows(self) -> dict[str, list[str]]:
+        """Each tracked debt ledger's rows now, on the prime's own branches: its burndown list."""
+        return self.ledgers.debt_rows(self.config.id, self._own_branches() - {self.config.trusted_ref})
+
+    def smallest_debt_ledger(self, debt: dict[str, list[str]]) -> str | None:
+        """Prefer the smallest remaining in-scope ledger, with the prime's focus breaking a tie."""
+        grade = self.records.goal_loop(self.config.id)
+        focus = json.loads(grade.focus_ledgers) if grade else []
+        first = focus[0] if focus else None
+        return min(
+            (name for name, rows in debt.items() if rows), key=lambda n: (len(debt[n]), n != first, n), default=None
+        )
+
+    def task_ledgers(self, tasks: list[Any], names: set[str]) -> dict[int, set[str]]:
+        """Resolve exact ledger and plan-item references in briefs, including earlier work on the same PR."""
+        try:
+            items = self._plan_items()
+        except (OSError, RuntimeError, TattleError, ValueError, KeyError):
+            items = []
+        plan = {item["id"]: {label.partition(":")[0] for label in item.get("rows", [])} & names for item in items}
+        linked: dict[int, set[str]] = {}
+        pulls: dict[int, set[str]] = {}
+        for task in tasks:
+            refs = set(re.findall(r"[a-z0-9][a-z0-9_-]*", f"{task.title} {task.brief}".lower()))
+            ledgers = (refs & names).union(*(plan.get(ref, set()) for ref in refs))
+            linked[task.task] = ledgers
+            if task.pr is not None:
+                pulls.setdefault(task.pr, set()).update(ledgers)
+        return {task.task: linked[task.task] | pulls.get(task.pr, set()) for task in tasks}
+
+    def _prioritize_tasks(self) -> None:
+        if not self._offered:
+            return
+        debt = self._debt_rows()
+        first = self.smallest_debt_ledger(debt)
+        if first is None:
+            return
+        tasks = self.records.tasks(self.config.id)
+        linked = self.task_ledgers(tasks, {first})
+        for request in self._offered:
+            task = request.key.removeprefix("span:")
+            if task.isdecimal() and first in linked.get(int(task), ()):
+                request.priority = -10
+
+    @staticmethod
+    def _hotspots(debt: dict[str, list[str]], limit: int) -> str:
+        """The targets holding the most rows across `debt`, by the row labels plan items map onto."""
+        found = sorted(
+            (
+                (list_label(name, spot), count)
+                for name, rows in debt.items()
+                for spot, count in list_hotspots(rows, limit)
+            ),
+            key=lambda pair: -pair[1],
+        )
+        return ", ".join(f"{spot} ({count})" for spot, count in found[:limit])
+
+    def _sync_burndown_list(self) -> None:
+        """The plan's acceptance rows, from the tracked debt ledgers, whenever there is a plan to couple."""
+        plan = self.service.instance_root / "ledgers" / self.config.id / "plan.jsonl"
+        if plan.is_file():
+            try:
+                sync_burndown_list(plan.with_name("plan.rows.json"), self._debt_rows())
+            except OSError as exc:
+                log.warning("could not write %s's burndown list: %s", self.config.id, exc)
+
+    def zero_delta_run(self) -> list[str]:
+        """The longest run of merges onto one of the prime's branches that retired no tracked debt row."""
+        runs = [
+            self.ledgers.zero_delta_merges(self.config.id, ref)
+            for ref in sorted(self._own_branches())
+            if ref != self.config.trusted_ref
+        ]
+        return max(runs, key=len, default=[])
+
+    def _wake_text(self, kind: str, **facts: Any) -> str:
+        return fragment("prime_wake", self.service.bound.bundle, kind=kind, **facts).strip()
+
+    def _convergence_warning(self, debt: dict[str, list[str]]) -> list[str]:
+        """From the second merge in a row that moved no burndown count: the plan has wandered from the list."""
+        run = self.zero_delta_run()
+        if len(run) < 2:
+            return []
+        return [self._wake_text(
+            "convergence",
+            merge_count=len(run),
+            commits=", ".join(sha[:10] for sha in run[:4]),
+            spots=self._hotspots(debt, 3),
+        )]
+
+    def _standing(self) -> str:
+        """What closes every wake: the current objective, subgoals, and grading instructions."""
+        return self._wake_text(
+            "standing",
+            goal=self.config.goal,
+            subgoals=self.config.subgoals,
+            restated=self._told_subgoals is not None and self._told_subgoals != self.config.subgoals,
+        )
+
+    def _present(self) -> str:
+        """What stands now: the tokens in use, every open task with its pull request, token and Firestorm's
+        turn for it, the head's grade and focus, and the plan's frontier."""
+        return "\n".join(
+            [
+                self._allocation_guidance().splitlines()[0],
+                f"Minions attached: {', '.join(self.config.minions) or 'none'}; the review watch serves every prime.",
+                *self._goal_loop_lines(),
+                *self._task_lines(titles=False),
+                *self.refreshes.pending(),
+                *self.incidents.lines(),
+                *self._plan_frontier(),
+                *self._burned_down(),
+            ]
+        )
+
+    def _plan_items(self) -> list[dict[str, Any]]:
+        return self._worklist.raw_items()
+
+    def _worklist_items(self) -> list[WorklistItem]:
+        return [tattle_item(row) for row in self._plan_items()]
+
+    def _burned_down(self) -> list[str]:
+        """Once a storm with a burndown list has nothing left on it, nothing open and no plan item open: done."""
+        debt = self._debt_rows()
+        rows = self.service.instance_root / "ledgers" / self.config.id / "plan.rows.json"
+        if not debt and not rows.is_file():
+            return []
+        if (
+            self.unexempted_debt()
+            or self.refreshes.pending()
+            or any(row.state == "open" for row in self.records.tasks(self.config.id))
+        ):
+            return []
+        try:
+            items = self._plan_items()
+        except (OSError, RuntimeError, TattleError, ValueError, KeyError):
+            items = []
+        if any(item["status"] not in ("integrated", "discarded") for item in items):
+            return []
+        return [self._wake_text("burned_down")]
+
+    def _resurrected(self, previous: Any) -> bool:
+        """Whether a storm whose head finished has work again: played since, a restated goal, something it was
+        told, a new plan item, or a tracked ledger grown since. A storm that has none is settled as done."""
+        store, job = self.service.web_store, self.config.id
+        since = _parse(previous.finished_at or previous.started_at)
+        state = (store.job(job) or {}).get("state")
+        played = state not in (storms.DONE, None) and _parse(str((store.job(job) or {}).get("updated_at"))) > since
+        # A head from before heads recorded their goal has no digest: that is no restated goal.
+        work = (
+            played
+            or bool(previous.goal_digest)
+            and previous.goal_digest != self._goal_digest()
+            or any(
+                _parse(row.at) > since and not row.ambient and not row.text.startswith("You asked finish")
+                for row in self.records.events(job)
+            )
+            or any(
+                _parse(event.get("ts") or "") > since for event in self._plan_events() if event.get("event") == "queued"
+            )
+            or self.ledgers.grew_since(job, since)
+        )
+        if not work:
+            if state not in (storms.DONE, *storms.HELD):
+                storms.finish(store, job)  # finished before storms could be done: settle it now
+            return False
+        if state == storms.DONE:
+            storms.resume(store, job)
+        return True
+
+    def _plan_events(self) -> list[dict[str, Any]]:
+        plan = self.service.instance_root / "ledgers" / self.config.id / "plan.jsonl"
+        if not plan.is_file():
+            return []
+        events = []
+        for line in plan.read_text().splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+        return events
+
+    def _task_lines(self, *, titles: bool) -> list[str]:
+        """List open assignments and the open pull requests that lost their assignment."""
+        job = self.config.id
+        seen = {row.span: row for row in self.service.store.q.mend_observations(watch_id=job).fetchall()}
+        rows = self.records.tasks(job)
+        lines = []
+        for row in rows:
+            if row.state != "open":
+                continue
+            cases = self.tasks.cases.for_span(job, row.task)
+            prs = [case for case in cases if case.pr]
+            pr = row.pr or (prs[-1].pr if prs else None)
+            observed = seen.get(row.task)
+            turn = observed.turn if observed else "mender"
+            token = (
+                "waiting, no token"
+                if turn == "director" or (pr and turn in ("review", "settling"))
+                else "finisher"
+                if pr
+                else "implementer"
+            )
+            lines.append(
+                f"- task {row.task} ({token})"
+                + (f" #{pr}" if pr else "")
+                + (f" {row.title} (against {row.base})" if titles else "")
+                + f": {turn}, {observed.reason if observed else 'not yet observed'}"
+            )
+        latest_by_pull = {row.pr: row for row in rows if row.pr is not None}
+        for pr, row in latest_by_pull.items():
+            if row.state == "no_change":
+                signature = self.records.signature(job, pr)
+                if signature and json.loads(signature)[0] == "open":
+                    lines.append(f"- #{pr} (unassigned, no token) stays open after task {row.task} ended no_change")
+        closed = Counter(row.state for row in rows if row.state != "open")
+        if closed:
+            others = "".join(
+                f", {count} {state}" for state, count in sorted(closed.items()) if state not in ("merged", "stopped")
+            )
+            lines.append(f"Closed tasks: {closed['merged']} merged, {closed['stopped']} stopped{others} (omitted)")
+        return lines or ["- no open tasks"]
+
+    def _plan_frontier(self) -> list[str]:
+        """The plan's frontier: the work to finish first (claimed, blocked, in review) and the head of the
+        work to start, never what has been integrated."""
+        plan = self.service.instance_root / "ledgers" / self.config.id / "plan.jsonl"
+        if not plan.is_file():
+            return []
+        try:
+            items = self._plan_items()
+        except (OSError, RuntimeError, TattleError, ValueError, KeyError) as exc:
+            return [f"Your plan: unreadable: {exc}"[:300]]
+        assigned_tasks: dict[str, list[int]] = {}
+        for s in self._open_task_slices():
+            if s.item and s.task not in assigned_tasks.setdefault(s.item, []):
+                assigned_tasks[s.item].append(s.task)
+        # Tattle ranks every live item by how actionable it is (started work, the director's slips and
+        # newly unblocked work first); a dependency that is not done discounts an item, never hides it.
+        # While merges retire nothing, a side quest sinks further than tattle's own row-stall puts it.
+        stalled = len(self.zero_delta_run()) >= 2
+        ranked = sorted(
+            (item for item in items if item.get("status") not in ("integrated", "discarded")),
+            key=lambda item: (
+                -(float(item.get("score") or 0) - (15 if stalled and item.get("burndown") == "unmapped" else 0))
+            ),
+        )
+        by = {
+            status: [item for item in ranked if item.get("status") == status]
+            for status in ("claimed", "blocked", "review")
+        }
+        landed = sum(1 for item in items if item.get("status") == "integrated")
+        dropped = sum(1 for item in items if item.get("status") == "discarded")
+        finish = [
+            f"- {item['id']} (@{item.get('holder', '?')}"
+            + (f", sha {item['sha'][:10]}" if item.get("sha") else "")
+            + ")"
+            for item in by["claimed"]
+        ]
+        finish += [
+            f"- {item['id']} (waits on {WAITS_ON.get((item.get('block') or {}).get('awaits'), 'its worker')}): "
+            f"{((item.get('block') or {}).get('blocker') or 'blocked')[:160]}"
+            for item in by["blocked"]
+        ]
+        finish += [
+            f"- {item['id']} (in review"
+            + (f", sha {item['sha'][:10]}" if item.get("sha") else "")
+            + f", {len(item.get('checkpoints') or [])} ckpts)"
+            for item in by["review"][:8]
+        ]
+        if len(by["review"]) > 8:
+            finish.append(f"- and {len(by['review']) - 8} more in review")
+        open_items = [item for item in ranked if item.get("status") in ("ready", "waiting")]
+
+        def start_line(item: dict[str, Any]) -> str:
+            notes = [f"lane={item['lane']}"] if item.get("lane") else []
+            tags = (
+                (["resumable"] + ([f"sha {item['sha'][:10]}"] if item.get("sha") else []))
+                if item.get("resumable")
+                else []
+            )
+            if reserved := assigned_tasks.get(item["id"]):
+                tags.append(
+                    f"assigned to task {reserved[0]}"
+                    if len(reserved) == 1
+                    else f"assigned to tasks {', '.join(map(str, reserved))}"
+                )
+            if item.get("unmet"):
+                tags.append(f"waits on {', '.join(item['unmet'])}")
+            if item.get("burndown") == "unmapped":
+                tags.append("unmapped")
+            return (
+                f"- {item['id']}"
+                + (f" [{' '.join(notes)}]" if notes else "")
+                + (f" ({', '.join(tags)})" if tags else "")
+                + f": {(item.get('done') or '')[:140]}"
+            )
+
+        next_items = open_items[:5]
+        if next_items and all(item["status"] == "waiting" for item in next_items):
+            independent = next((item for item in open_items[5:] if item["status"] == "ready"), None)
+            if independent is not None:
+                next_items[-1] = independent
+        start = [start_line(item) for item in next_items]
+        # Tattle marks what sits at the bottom of the stack; three or more is a tree to prune, as its
+        # ledger_read and ledger_queue say too.
+        stale = sorted((item for item in ranked if item.get("stale")), key=lambda item: float(item.get("score") or 0))
+        nudge = (
+            [
+                f"! Tree hygiene: {len(stale)} stale open items sit at the bottom of the stack ("
+                + ", ".join(item["id"] for item in stale[:6])
+                + (f", +{len(stale) - 6} more" if len(stale) > 6 else "")
+                + "). Call ledger_discard({items: [...], reason, superseded_by?}) to prune obsolete or subsumed work."
+            ]
+            if len(stale) >= 3
+            else []
+        )
+        return [
+            "Your plan: use the rankings to finish and start work within your assigned objective.",
+            "Finish first:",
+            *(finish or ["- nothing claimed, blocked or in review"]),
+            "Start next:",
+            *(start or ["- nothing open"]),
+            f"({max(0, len(open_items) - 5)} more open, {landed} integrated"
+            + (f", {dropped} discarded" if dropped else "")
+            + " omitted)",
+            *nudge,
+        ]
+
+    def _no_fix_streak(self) -> int:
+        """How many of the head's most recently closed tasks ended without a pull request, in a row.
+        A task the head stopped itself neither extends the run nor breaks it."""
+        closed = sorted(
+            (row for row in self.records.tasks(self.config.id) if row.closed_at),
+            key=lambda row: row.closed_at,
+            reverse=True,
+        )
+        streak = 0
+        for row in closed:
+            if row.state == "stopped":
+                continue
+            if row.state != "no_fix":
+                break
+            streak += 1
+        return streak
+
+    # -- a sweep ---------------------------------------------------------------
+
+    async def sweep(self, now: datetime, summary: dict[str, Any]) -> None:
+        config = self.config
+        if self.service.conversation or config.interactive:
+            if self.service.web_store.job(config.id)["state"] == storms.DONE:
+                for head in self._heads_running():
+                    await self.service.close(
+                        head.activation_id, "finished", now, detail="director closed the conversation"
+                    )
+                self.service.offer([], now)
+                return
+            if config.apex:
+                await self._carry_queued_commands(now)
+                await self._wake(now)
+            head = self._head_request()
+            self.service.offer([head] if head else [], now)
+            return
+        await self._carry_queued_commands(now)
+        await self._tend_auditors(now)
+        self._offered = []
+        await self._follow_pulls(now)
+        self.incidents.route(now)
+        await self.tasks.sweep(now, summary)
+        try:
+            for text in self.ledgers.sample(config.id, now, trusted_ref=config.trusted_ref):
+                self.records.event(config.id, text, now)
+            self._sync_burndown_list()
+        except (CheckoutError, ForgejoError, LedgerError) as exc:
+            self.records.event(config.id, f"Firestorm could not sample a tracked ledger: {exc}"[:600], now)
+        self._prioritize_tasks()
+        self._remind_plan(now)
+        await self._end_if_stopped(now)
+        await self._watch_efficacy(now)
+        await self._redrive(now)
+        await self._wake(now)
+        head = self._head_request()
+        await self.searches.yield_if_reserved(now)
+        search = self.searches.request()
+        self.service.offer(([head] if head else []) + self._offered + ([search] if search else []), now)
+
+    async def _carry_queued_commands(self, now: datetime) -> None:
+        config = self.config
+        for command in self.service.web_store.take_supervisor_commands(config.id):
+            audited = command["action"].removeprefix(commands.WATCHDOG_PREFIX)
+            try:
+                if self.service.conversation and command["action"] not in commands.CONVERSATION_ACTIONS:
+                    raise ValueError(f"{command['action']} is unavailable in this conversation")
+                if audited != command["action"]:
+                    # The auditor's own action, only as far as the authority its prime's source gave it.
+                    said = await Watchdog(self, thresholds=self.config.watchdog_thresholds).act(
+                        config.watchdog_authority or "advise", audited, command["payload"], now
+                    )
+                else:
+                    said = await self._carry_out(command["action"], command["payload"], now)
+            except (ForgejoError, CheckoutError, ValueError, LedgerError, KeyError, TypeError) as exc:
+                said = str(exc) if str(exc).startswith("refused") else f"refused: {exc}"
+            finally:
+                commands.settle(self.service.web_store, command["id"])
+            if audited == command["action"]:
+                actor = "The director asked" if command["activation_id"] == commands.EXTERNAL_APEX else "You asked"
+                self.records.event(
+                    config.id,
+                    f"{actor} {command['action']} ({command['id']}): {said}",
+                    now,
+                    ambient=not (self.service.conversation or said.startswith("refused") or "WARNING:" in said),
+                )
+                continue
+            try:
+                await self._send(
+                    command["activation_id"],
+                    f"You asked {audited} ({command['id']}): {said}",
+                    f"watchdog:{command['id']}",
+                )
+            except ValueError as exc:
+                log.warning("could not tell the auditor of %s: %s", config.id, exc)
+            if not said.startswith("refused"):
+                self.records.event(config.id, f"The efficacy watchdog asked {audited}: {said}", now)
+
+    @staticmethod
+    def _reminder(item: dict[str, Any], asked: datetime | None = None) -> str:
+        block, ref = item["block"], item["id"]
+        blocked = datetime.fromisoformat(block["ts"].replace("Z", "+00:00")) if block.get("ts") else None
+        then = f" Next: {block['next']}" if block.get("next") else ""
+        if block["awaits"] == "orchestrator":
+            text = (
+                f"Your plan's {ref} has been blocked on you since its revision {item.get('lastSeq')}: "
+                f"{block['blocker']}{then} Nothing else moves it: unblock it, fold it into the item doing its "
+                "work, or close it."
+            )
+        elif asked is not None and blocked is not None and asked >= blocked:
+            # Asked already. An expired question is still asked: its answer reaches the head when it comes.
+            text = (
+                f"Your plan's {ref} is blocked on the director (revision {item.get('lastSeq')}): "
+                f"{block['blocker']}{then} You asked them at {asked:%Y-%m-%d %H:%M} UTC, and their answer "
+                "reaches you as a message whenever it comes, even after the question expires. Do not ask "
+                "again: plan around it until then."
+            )
+        else:
+            text = (
+                f"Your plan's {ref} is blocked on the director (revision {item.get('lastSeq')}): "
+                f"{block['blocker']}{then} For a decision only they can make, ask them with firestorm_consult "
+                f"and include plan:{ref} in evidence_refs."
+            )
+        if block["awaits"] == "owner":
+            text += (
+                " For CI attribution, base-vs-candidate tests or PR restacks, clear the owner wait "
+                "and dispatch a minion directly with spawn_task."
+            )
+        return text[:1500]
+
+    def _remind_plan(self, now: datetime) -> None:
+        """Raise each plan item that waits on the head or the director when it blocks, and again while it
+        stays blocked."""
+        try:
+            items = self._plan_items()
+            blocked = [
+                item
+                for item in items
+                if item.get("status") == "blocked" and (item.get("block") or {}).get("awaits") in WAITS_ON
+            ]
+            if not blocked:
+                return
+            texts = [
+                self._reminder(
+                    item,
+                    self.service.web_store.last_asked_owner(self.config.id, item["id"])
+                    if item["block"]["awaits"] == "owner"
+                    else None,
+                )
+                for item in blocked
+            ]
+        except (OSError, RuntimeError, TattleError, ValueError, KeyError) as exc:
+            texts = [f"Firestorm could not read your plan: {exc}"[:600]]
+        last = {row.text: row.at for row in self.records.events(self.config.id)}
+        for text in texts:
+            if text not in last or now - datetime.fromisoformat(last[text]) >= PLAN_REMINDER:
+                self.records.event(self.config.id, text, now)
+
+    def _own_branches(self) -> set[str]:
+        return {row.branch for row in self.records.branches(self.config.id)}
+
+    def _branch_namespace(self) -> str:
+        prefix = self.config.policy.branch_prefix
+        parent, slash, _ = prefix.rpartition("/")
+        return parent + slash if slash else prefix
+
+    def _is_task_branch(self, name: str) -> bool:
+        return name.startswith(self.config.policy.branch_prefix)
+
+    def _task_of(self, head_ref: str) -> int | None:
+        found = re.match(re.escape(self.config.policy.branch_prefix) + r"(\d+)-", head_ref)
+        return int(found.group(1)) if found else None
+
+    def _link_task_pull(self, pr: PullRequest) -> None:
+        task = self._task_of(pr.head_ref)
+        if task is None or pr.author != self.config.login or pr.head_repo != pr.base_repo:
+            return
+        row = self.records.task(self.config.id, task)
+        if row is not None and row.pr is None and row.base == pr.base_ref:
+            self.records.set_task_pr(self.config.id, task, pr.number)
+            self.tasks.clear_wip(task)
+
+    async def _follow_pulls(self, now: datetime) -> None:
+        """Tell the head what changed on every pull request it has a stake in, and merge
+        into its own branches what is approved and green."""
+        config, own = self.config, self._own_branches()
+        history = self.records.tasks(config.id)
+        tasks = {row.task: row for row in history if row.state == "open"}
+        assigned = {row.pr: row for row in tasks.values() if row.pr is not None}
+        no_change_pulls = {row.pr: row.task for row in history if row.state == "no_change" and row.pr is not None}
+        no_change_branches = {row.task for row in history if row.state == "no_change" and row.pr is None}
+        opened = {
+            pr.number: pr
+            for pr in self.forgejo.open_pulls()
+            if (pr.base_ref in own or pr.head_ref in own or self._is_task_branch(pr.head_ref) or pr.number in assigned)
+        }
+        known = self.records.followed(config.id)
+        if config.rebase and config.rebase.automatic:
+            parents = {self._task_of(row.base) for row in tasks.values()}
+            known = {*known, *(row.pr for row in history if row.task in parents and row.pr is not None)}
+        for number in known:
+            if number not in opened:
+                try:
+                    opened[number] = self.forgejo.pull(number)
+                except ForgejoError:
+                    continue
+        for pr in opened.values():
+            if pr.head_repo == pr.base_repo == config.repo:
+                if pr.head_ref in own or self._is_task_branch(pr.head_ref):
+                    self.tasks.rebases.observe(pr.head_ref, pr.head_sha, now)
+                if pr.base_ref in own or self._is_task_branch(pr.base_ref):
+                    self.tasks.rebases.observe(pr.base_ref, pr.base_sha, now)
+        refresh_targets = await self.refreshes.sweep(opened, now)
+        for number in sorted(opened):
+            pr = opened[number]
+            if legacy_refresh_branch(pr.head_ref):
+                continue  # Legacy merge-refresh PRs are excluded from automatic landing.
+            if pr.merged:
+                self._retarget_children(pr, opened, tasks, assigned, own, now)
+            if pr.state == "open" or pr.merged:
+                self._link_task_pull(pr)
+            if pr.state == "open" and not pr.merged:
+                self._release_idle_hold(pr, own, now)
+            state = "merged" if pr.merged else pr.state
+            mergeable = (
+                pr.mergeable
+                if state != "open" or pr.mergeable
+                else self.checkout.pull_merges_cleanly(pr, config.trusted_ref)
+            )
+            reviews = self.forgejo.reviews(pr.number) if state == "open" else []
+            ci_state = self.forgejo.ci(pr.head_sha)[0] if state == "open" else ""
+            equivalents = (
+                self.service.store.equivalent_heads(config.repo_key, pr.number, pr.head_sha) if reviews else set()
+            )
+            selected = verdicts_at_head(
+                [review for review in reviews if review.user != pr.author],
+                pr.head_sha,
+                equivalents,
+                select=self.service.bound.review_verdicts,
+            )
+            verdicts = sorted((user, review.state) for user, review in selected.items())
+            origin = self._task_of(pr.head_ref)
+            task = assigned.get(pr.number) or tasks.get(origin)
+            states = {review.state for review in selected.values()}
+            approved = "APPROVED" in states and "REQUEST_CHANGES" not in states
+            if approved and self.service.bound.review_verdicts:
+                approved = approved_at_head(pr, reviews, equivalents)
+            managed = (
+                state == "open"
+                and "mend" in config.minions
+                and task is not None
+                and (task.base == pr.base_ref or (pr.base_ref in own and self._is_task_branch(task.base)))
+                and pr.author == config.login
+                and pr.head_repo == pr.base_repo == config.repo
+            )
+            needs_restack = managed and (
+                self.tasks.rebases.tracked_state(pr) == "contained" or self.tasks.rebases.automatic(pr, now)
+            )
+            unassigned = (
+                state == "open"
+                and task is None
+                and pr.author == config.login
+                and pr.head_repo == pr.base_repo == config.repo
+                and pr.base_ref in own
+                and pr.base_ref != config.trusted_ref
+            )
+            unassigned_approved = unassigned and approved and self._is_task_branch(pr.head_ref) and not pr.wip
+            no_change = unassigned and (pr.number in no_change_pulls or origin in no_change_branches)
+            orphan_restack = (
+                unassigned_approved
+                and "mend" in config.minions
+                and config.policy.hold_label not in pr.labels
+                and self.tasks.rebases.automatic(pr, now)
+            )
+            if orphan_restack:
+                span = no_change_pulls.get(pr.number, origin)
+                if (
+                    span is not None
+                    and not any(case.pr == pr.number for case in self.tasks.running())
+                    and self.tasks.rebases.restack_unassigned(span, pr, now)
+                ):
+                    continue  # Recheck approval, CI and mergeability at the published head on the next sweep.
+            owned_base = pr.base_repo == config.repo and pr.base_ref in own and pr.base_ref != config.trusted_ref
+            held = config.policy.hold_label in pr.labels
+            restacking = needs_restack or orphan_restack or self.tasks.rebases.pending(pr.number)
+            # Applied policy can defer a merge inside the host's authorization and readiness fences.
+            can_land = (
+                config.merge_mode == "auto" and state == "open" and not pr.wip and owned_base
+                and mergeable and not held and not restacking
+            )
+            phase = self._decision(
+                "merge_phase",
+                mode=config.merge_mode,
+                open=state == "open" and not pr.wip,
+                owned_base=owned_base,
+                mergeable=mergeable,
+                held=held,
+                restacking=restacking,
+                approved=approved,
+                ci=ci_state,
+            )
+            item = f"pr:{pr.number}"
+            self.service.store.record_pipeline_wait(config.id, item, phase, now)
+            # Every sweep, not only on a change: a merge the forge refused is tried again.
+            if (
+                phase == "merge_wait"
+                and can_land
+                and approved
+                and ci_state in GREEN
+                and pr.base_ref not in refresh_targets
+                and not self.refreshes.waiting_for_base(pr)
+                and pr.mergeable
+                and await self._maybe_merge(pr, ci_state, now)
+            ):
+                self.service.store.record_pipeline_wait(config.id, item, None, now)
+                self._retarget_children(pr, opened, tasks, assigned, own, now)
+                continue
+            before = self.records.signature(config.id, pr.number)
+            previous = json.loads(before) if before is not None else None
+            if previous and previous[0] in ("merged", "closed"):
+                continue  # Already told it ended.
+            same_head = previous is not None and previous[1] == pr.head_sha
+            warned = same_head and len(previous) > 5 and previous[5]
+            follow_unassigned = no_change or unassigned_approved
+            needs_attention = follow_unassigned and (mergeable is False or orphan_restack)
+            alert = needs_attention and not warned
+            # Remember the alert through an inconclusive merge check, until a clean check or a new head.
+            alerted = needs_attention or (warned and follow_unassigned and mergeable is None)
+            signature = json.dumps([state, pr.head_sha, mergeable, verdicts, ci_state, alerted])
+            if before == signature:
+                continue
+            if state == "merged":
+                await self._close_tasks_of(pr, now)
+            self.records.put_signature(config.id, pr.number, signature)
+            said = f"#{pr.number} {pr.title} ({pr.head_ref} into {pr.base_ref}) is {state} at {pr.head_sha[:10]}" + (
+                f"; CI {ci_state}; "
+                + {True: "mergeable", False: "conflicts with its base", None: "mergeability is still being checked"}[
+                    mergeable
+                ]
+                + (
+                    f"; verdicts at head: {', '.join(f'{user} {verdict}' for user, verdict in verdicts)}"
+                    if verdicts
+                    else "; no verdict at head yet"
+                )
+                if state == "open"
+                else ""
+            )
+            if state == "merged":
+                landed = pr.merge_commit_sha
+                if not landed:
+                    try:
+                        landed = self.forgejo.branch_head(pr.base_ref)
+                    except ForgejoError:
+                        pass
+                said = (
+                    f"#{pr.number} {pr.title} ({pr.head_ref} into {pr.base_ref}) is merged at "
+                    f"{(landed or pr.head_sha)[:10]} (head {pr.head_sha[:10]})"
+                )
+            ambient = managed
+            if follow_unassigned:
+                old_verdicts = {tuple(item) for item in previous[3]} if same_head else set()
+                terminal_ci = ci_state in GREEN + FAILING and (not same_head or ci_state != previous[4])
+                changes_requested = any(
+                    verdict == "REQUEST_CHANGES" and (user, verdict) not in old_verdicts for user, verdict in verdicts
+                )
+                ambient = not (terminal_ci or changes_requested or alert)
+                if alert:
+                    if mergeable is True:
+                        said += ". Its base history changed and it needs a restack"
+                    said += (
+                        f". Assign a restack with spawn_task {{pr: {pr.number}, base: {pr.base_ref}, …}} "
+                        f"or close it with close_pull {{pr: {pr.number}, reason}} if it is obsolete."
+                    )
+            self.records.event(config.id, said, now, ambient=ambient)
+
+    def _retarget_children(
+        self,
+        parent: PullRequest,
+        pulls: dict[int, PullRequest],
+        tasks: dict[int, Any],
+        assigned: dict[int, Any],
+        own: set[str],
+        now: datetime,
+    ) -> None:
+        """Move an owned stacked assignment onto the working branch after its parent lands."""
+        config = self.config
+        rebase = self.tasks.rebases
+        if (
+            not config.rebase
+            or not config.rebase.automatic
+            or "mend" not in config.minions
+            or parent.base_ref not in own
+            or parent.author != config.login
+            or parent.base_repo != config.repo
+            or parent.head_repo != config.repo
+            or not self._is_task_branch(parent.head_ref)
+        ):
+            return
+        busy = {case.pr for case in self.tasks.running()}
+        for number, child in pulls.items():
+            row = assigned.get(number) or tasks.get(self._task_of(child.head_ref))
+            if (
+                row is None
+                or row.base != parent.head_ref
+                or number in busy
+                or not rebase.allowed(child)
+                or child.base_ref not in (parent.head_ref, parent.base_ref)
+                or config.policy.hold_label in child.labels
+            ):
+                continue
+            # Remember the parent first so a retry can still find the old fork after Forgejo retargets.
+            rebase.observe(parent.base_ref, parent.head_sha, now)
+            try:
+                if child.base_ref != parent.base_ref:
+                    live = self.forgejo.pull(number)
+                    if not rebase.allowed(live) or (live.head_sha, live.base_ref) != (child.head_sha, child.base_ref):
+                        continue
+                    child = self.forgejo.edit_pull(number, base=parent.base_ref)
+                if child.base_ref != parent.base_ref:
+                    continue
+            except ForgejoError as exc:
+                log.warning("could not retarget #%s after #%s landed: %s", number, parent.number, exc)
+                continue
+            with self.service.store.db:
+                self.service.store.q.retarget_supervisor_tasks(
+                    watch_id=config.id, base=parent.base_ref, previous=parent.head_ref, pr=number, task=row.task
+                )
+            pulls[number] = child
+            self.records.event(
+                config.id,
+                f"Retargeted #{number} onto {parent.base_ref} after #{parent.number} merged.",
+                now,
+                ambient=True,
+            )
+
+    def _decision(self, name: str, **facts: Any) -> Any:
+        bound = self.service.bound
+        ref = (bound.target or {}).get("decisions", {}).get(name)
+        if ref:
+            if getattr(self, "_decision_bundle", None) is not bound.bundle:
+                self._decision_bundle = bound.bundle
+                self._decision_host = FlowHost(bound.bundle)
+            return self._decision_host.call(ref, record(**facts))
+        return _packaged_supervision().call(
+            {"kind": "function", "label": _SUPERVISION, "name": name},
+            record(**facts),
+        )
+
+    def _release_idle_hold(self, pr: PullRequest, own: set[str], now: datetime) -> None:
+        """Firestorm holds a task's pull request with the hold label while a session of its own works
+        on it, and releases it when that session ends. A hold with no such session under it, whoever
+        set it, stops the reviewers and the follow-ups for good: release it. Only on this head's own
+        pull requests into its own branches; anyone else's hold is theirs."""
+        label = self.config.policy.hold_label
+        owns_label = "mend" in self.config.minions and label in pr.labels
+        owns_pull = pr.base_repo == self.config.repo and pr.author == self.config.login and pr.base_ref in own
+        if not owns_label or not owns_pull or self.service.store.pull_held(self.config.repo_key, pr.number):
+            return
+        working = any(
+            getattr(case, "pr", None) == pr.number or getattr(case, "branch", None) == pr.head_ref
+            for case in self.tasks.running()
+        )
+        rebasing = self.tasks.rebases.pending(pr.number)
+        if working or rebasing or not self._decision(
+            "release_orphan_hold",
+            enabled=owns_label,
+            labelled=True,
+            owned_pull=owns_pull,
+            working=working,
+            rebasing=rebasing,
+        ):
+            return
+        try:
+            self.forgejo.remove_label(pr.number, label)
+        except ForgejoError as exc:
+            log.warning("could not release the %s hold on #%s: %s", label, pr.number, exc)
+            return
+        self.records.event(
+            self.config.id,
+            f"Released the {label} hold on #{pr.number}: no session of Firestorm's is working on it.",
+            now,
+            ambient=True,
+        )
+
+    async def _maybe_merge(self, pr: PullRequest, ci_state: str, now: datetime) -> bool:
+        """Try to merge an approved, green and unheld pull request. True once it is merged."""
+        if self.service.store.pull_held(self.config.repo_key, pr.number):
+            return False
+        try:
+            live = self.forgejo.pull(pr.number)
+            if (
+                (live.head_sha, live.base_sha, live.base_ref) != (pr.head_sha, pr.base_sha, pr.base_ref)
+                or live.state != "open"
+                or live.wip
+                or self.config.policy.hold_label in live.labels
+            ):
+                return False
+            self.forgejo.merge(
+                pr.number,
+                head_sha=pr.head_sha,
+                style=self.forgejo.default_merge_style(),
+                message=f"Merge #{pr.number}: {pr.title}\n\nApproved at {pr.head_sha} with CI {ci_state}; "
+                f"merged by supervisor {self.config.id}.",
+            )
+        except ForgejoError as exc:
+            failure = f"Merging #{pr.number} into {pr.base_ref} failed: {exc}"[:600]
+            # Said once per head and reason, not every sweep it is retried.
+            if self.records.signature(self.config.id, -pr.number) != failure:
+                self.records.put_signature(self.config.id, -pr.number, failure)
+                self.records.event(self.config.id, failure, now)
+            return False
+        # Where it landed too: a squash merge makes a new commit, which the head never appears in.
+        try:
+            landed = self.forgejo.branch_head(pr.base_ref)
+        except ForgejoError:
+            landed = None
+        self.records.event(
+            self.config.id,
+            f"Merged #{pr.number} into {pr.base_ref}: approved at its head "
+            f"{pr.head_sha[:10]} and CI {ci_state}." + (f" It landed on it as {landed[:10]}." if landed else ""),
+            now,
+        )
+        await self._close_tasks_of(pr, now)
+        self.records.put_signature(self.config.id, pr.number, json.dumps(["merged", pr.head_sha, True, [], ci_state]))
+        return True
+
+    async def _close_tasks_of(self, pr: PullRequest, now: datetime) -> None:
+        """A merged pull request finishes the task that opened it, and any it was handed to."""
+        job, opened_by = self.config.id, self._task_of(pr.head_ref)
+        mine = [
+            row
+            for row in self.records.tasks(job)
+            if row.task == opened_by
+            or row.pr == pr.number
+            or any(case.pr == pr.number for case in self.tasks.cases.for_span(job, row.task))
+        ]
+        spans = {row.task for row in mine}
+        detail = f"#{pr.number} merged into {pr.base_ref}"
+        self.tasks.rebases.cancel_pull(pr.number, now)
+        for case in self.tasks.running():
+            if case.span in spans or case.pr == pr.number:
+                await self.service.close(case.activation_id, "no_change", now, detail=detail)
+        for row in mine:
+            self.tasks.clear_wip(row.task)
+            if row.state == "open":
+                self.records.close_task(self.config.id, row.task, "merged", detail, now)
+        if mine and not any(row.state in ("open", "merged") for row in mine):
+            # Stopped while its pull request was open, which merged anyway: that is the run's merge.
+            self.records.merged_after_close(self.config.id, mine[-1].task, detail, now)
+        self.searches.on_pull_merged(pr.base_ref)
+
+    def _rerun_ci(self, payload: dict[str, Any], own: set[str], now: datetime) -> str:
+        config = self.config
+        pr = self.forgejo.pull(payload["pr"])
+        if (
+            pr.state != "open"
+            or pr.merged
+            or pr.base_repo != config.repo
+            or pr.base_ref == config.trusted_ref
+            or pr.base_ref not in own
+        ):
+            raise ValueError(f"#{pr.number} must be open into one of your working branches")
+        reason = payload["reason"].strip()
+        if not reason:
+            raise ValueError("rerun_ci needs the evidence for a transient infrastructure failure")
+        key = dict(watch_id=config.id, pr=pr.number, head_sha=pr.head_sha)
+        repeat = (
+            f"CI was already rerun once at {pr.head_sha[:10]}. "
+            "Investigate the persistent failure or consult the director."
+        )
+        store = self.service.store
+        if store.q.supervisor_ci_rerun(**key):
+            raise ValueError(repeat)
+        state, contexts = self.forgejo.ci(pr.head_sha)
+        if state != "failure":
+            raise ValueError(f"CI on #{pr.number} at {pr.head_sha[:10]} is {state}")
+        runs = failed_action_runs(config.forgejo_url, config.repo, contexts)
+        if not runs:
+            raise ValueError(f"no failed Forgejo Actions run links at {pr.head_sha[:10]}")
+        live = self.forgejo.pull(pr.number)
+        if (
+            live.state != "open"
+            or live.merged
+            or (live.head_sha, live.base_repo, live.base_ref) != (pr.head_sha, pr.base_repo, pr.base_ref)
+        ):
+            raise ValueError(f"#{pr.number} changed while finding its failed CI runs")
+        # Reserve before sending writes. A partial or uncertain Forgejo response still consumes this attempt.
+        with store.db:
+            if not store.q.reserve_supervisor_ci_rerun(
+                **key, run_ids=json.dumps(runs), reason=reason, created_at=_stamp(now)
+            ):
+                raise ValueError(repeat)
+        for run in runs:
+            self.forgejo.rerun_action_run(run)
+        return f"reran CI runs {', '.join(map(str, runs))} for #{pr.number} at {pr.head_sha[:10]}"
+
+    def _dismiss_review(self, payload: dict[str, Any], own: set[str]) -> str:
+        pr = self.forgejo.pull(payload["pr"])
+        if pr.base_ref not in own or pr.base_ref in (self.config.trusted_ref, "trunk"):
+            raise ValueError(f"#{pr.number} is into {pr.base_ref}, outside your working branches")
+        if pr.state != "open" or pr.merged:
+            raise ValueError(f"#{pr.number} is not open")
+        review_id = payload.get("review_id")
+        reviews = [
+            review
+            for review in self.forgejo.reviews(pr.number)
+            if review.state == "REQUEST_CHANGES"
+            and not review.dismissed
+            and (review_id is None or review.id == review_id)
+        ]
+        if not reviews:
+            return f"no matching active change requests on #{pr.number}"
+        if any(re.search(r"\bP0\b", review.body) for review in reviews):
+            if not self._owner_answered_consultation(payload.get("consultation_id")):
+                raise ValueError(
+                    f"Refused to dismiss review on #{pr.number}: the review contains a P0 finding, "
+                    "which may only be dismissed with the director's permission. Ask the director "
+                    "with firestorm_consult first, then pass the answered consultation_id to dismiss_review."
+                )
+        for review in reviews:
+            self.forgejo.dismiss_review(pr.number, review.id, reason=payload["reason"])
+        return f"dismissed review {', '.join(str(review.id) for review in reviews)} on #{pr.number}"
+
+    def _exempt_ledger_rows(self, payload: dict[str, Any], now: datetime) -> str:
+        ref, name, consultation_id = payload["ref"], payload["name"], payload.get("consultation_id")
+        if ref not in self._own_branches() or ref == self.config.trusted_ref:
+            raise ValueError(f"refused: {ref} is not an owned working branch")
+        if (ref, name) not in {
+            (r["ref"], r["name"]) for r in self.ledgers.status(self.config.id) if r["state"] == "tracked"
+        }:
+            raise ValueError(f"refused: ledger {name} is not tracked on {ref}")
+        if not self._owner_answered_consultation(consultation_id):
+            raise ValueError(
+                f"refused: exempt_ledger_rows requires an owner-answered consultation for {self.config.id}"
+            )
+        rows = list(dict.fromkeys(payload["rows"]))
+        with self.records.db:
+            for row_label in rows:
+                self.service.store.q.insert_ledger_row_exemption(
+                    watch_id=self.config.id,
+                    ref=ref,
+                    ledger_name=name,
+                    row_label=row_label,
+                    consultation_id=consultation_id,
+                    reason=payload["reason"],
+                    created_at=_stamp(now),
+                )
+        return f"exempted {len(rows)} row(s) on {name} ({ref}) under consultation {consultation_id}"
+
+    @property
+    def allocation(self) -> SupervisorAllocation:
+        allocation = self.config.allocation
+        assert allocation is not None
+        return allocation
+
+    def _require_token(self, bucket: str, *, after_reservations: bool = False) -> None:
+        job = self.config.id
+        reservations = (
+            self.service.web_store.wq.supervisor_assignment_reservations(job_id=job).fetchall()
+            if after_reservations
+            else ()
+        )
+        usage = self.service.store.supervisor_usage(job)
+        for row in reservations:
+            if reserved := commands.assignment_bucket(row.action, json.loads(row.payload)):
+                usage[reserved] += 1
+        reason = self.allocation.hold_reason(bucket, usage)
+        if reason:
+            raise ValueError(reason)
+
+    def _allocation_guidance(self) -> str:
+        allocation = self.allocation
+        usage = self.service.store.supervisor_usage(self.config.id)
+        buckets = ", ".join(
+            f"{bucket_name(role)} {usage[role]}/{allocation.limits[role]}" for role in SUPERVISOR_BUCKETS
+        )
+        return self._wake_text(
+            "allocation", used=sum(usage.values()), capacity=allocation.tokens, buckets=buckets,
+            reserved=allocation.reserves_finisher(usage),
+        )
+
+    # -- what the head asked for -------------------------------------------------
+
+    async def _carry_out(self, action: str, payload: dict[str, Any], now: datetime) -> str:
+        """An action as its Starlark implementation has it: each harness binding it calls, carried out in
+        order by what owns it."""
+        actions = prime_actions() if self.service.conversation else for_job(self.service.instance_root, self.config.id, template=self.config.template, invoke=True)
+        said = [await self._bound(BINDINGS[binding], args, now) for binding, args in actions.effects(action, payload)]
+        return "; ".join(said) if said else f"{action} asked for nothing"
+
+    async def _bound(self, action: str, payload: dict[str, Any], now: datetime) -> str:
+        """One harness binding, by the action that has always carried it out."""
+        config, own = self.config, self._own_branches()
+        if action == "refresh_trusted_ref":
+            return self.refreshes.request(payload["branch"])
+        if action == "record_external_incident":
+            return self.incidents.record(payload, now)
+        if action == "track_ledger":
+            return self.ledgers.track(config.id, config.trusted_ref, own, payload, now)
+        if action == "untrack_ledger":
+            if payload.get("exempt"):
+                return self._exempt_ledger_rows(payload, now)
+            return self.ledgers.untrack(config.id, payload, now)
+        if action == "rerun_ci":
+            return self._rerun_ci(payload, own, now)
+        if action == "grade_turn":
+            tracked = {item["name"] for item in self.ledgers.status(config.id) if item["state"] == "tracked"}
+            unknown = [name for name in payload.get("focus_ledgers", []) if name not in tracked]
+            if unknown:
+                raise ValueError(
+                    f"focus_ledgers names {', '.join(unknown)}, which this prime does not track; "
+                    "name ledgers you track with track_ledger"
+                )
+            self.records.put_goal_loop(config.id, payload, now)
+            unaccounted = self.unaccounted_debt()
+            unaccounted_count = sum(len(rows) for rows in unaccounted.values())
+            if payload["grade"] == "verified_wait" and unaccounted_count > 0 and self._has_free_implementer_capacity():
+                detail = ", ".join(f"{name}: {len(rows)}" for name, rows in sorted(unaccounted.items()))
+                observe_decision(
+                    self.service.store,
+                    config.id,
+                    source="premature_victory_gate",
+                    scope=detail,
+                    kind="outstanding",
+                    label=f"verified_wait with {unaccounted_count} unaccounted debt rows ({detail})",
+                    now=now,
+                    max_gap_s=2 * config.interval_seconds,
+                )
+                return f"recorded your grade, verified_wait, with WARNING: {unaccounted_count} unaccounted debt row(s) remain ({detail}) while implementer capacity is free; dispatch work or record owner-answered exempt_ledger_rows"
+            return f"recorded your grade, {payload['grade']}, and your focus"
+        if action in cross_storm.ACTIONS:
+            return cross_storm.carry_out(self, action, payload, now)
+        if action == "steer_goal":
+            return self._steer_goal(payload)
+        if action == "queue_plan_item":
+            return self._queue_plan_item(payload)
+        if action == "attach_minion":
+            from firestorm.watch.commands import (  # noqa: PLC0415 -- commands imports watch peers
+                MINION_KINDS,
+                attach_minion,
+            )
+
+            kind, attached = attach_minion(
+                self.service.web_store,
+                config.id,
+                payload["minion"],
+                note=f"{config.id} attached the {payload['minion']} minion",
+                instance_root=self.service.instance_root,
+            )
+            return f"attached the {kind} minion: {MINION_KINDS[kind]['attached']}. Attached: {', '.join(attached) or 'none'}"
+        if action == "spawn_task" and "mend" not in config.minions:
+            raise ValueError(f"no mend minion is attached to {config.id}; attach_minion mend first")
+        if action == "rebase_pull":
+            if config.rebase is None:
+                raise ValueError("this workflow has no rebase fragment")
+            pr = self.forgejo.pull(payload["pr"])
+            if not self.tasks.rebases.allowed(pr):
+                raise ValueError(f"#{pr.number} is not an eligible open pull request for this job")
+            row = next(
+                (
+                    row
+                    for row in self.records.tasks(config.id)
+                    if row.state == "open"
+                    and row.base == pr.base_ref
+                    and (row.pr == pr.number or row.task == self._task_of(pr.head_ref))
+                ),
+                None,
+            )
+            if row is None:
+                raise ValueError(f"#{pr.number} needs an existing assignment before it can be rebased")
+            base = self.forgejo.branch_head(pr.base_ref)
+            if not base:
+                raise ValueError("pull request base is unavailable")
+            operation = self.tasks.rebases.remember(row.task, pr, base, now, requested=True)
+            return f"rebase of #{pr.number} at {pr.head_sha[:10]} onto {base[:10]} is {operation.state}"
+        if action == "request_review":
+            pr = self.forgejo.pull(payload["pr"])
+            if pr.state != "open":
+                raise ValueError(f"#{pr.number} is not an open pull request")
+            reviewer = next(
+                (job["id"] for job in self.service.web_store.jobs() if job["tracker"] == f"forgejo:{config.repo}"), None
+            )
+            if reviewer is None:
+                raise ValueError(f"no review watch covers {config.repo}")
+            self.service.store.request_review(
+                reviewer,
+                pr.number,
+                requester=config.id,
+                agent_id=f"head:{config.id}",
+                note=payload.get("note", ""),
+                now=now,
+            )
+            self.service.web_store.submit_watch_trigger(
+                reviewer,
+                source=f"supervisor:{config.id}",
+                reason=f"{config.id} asked for a review of #{pr.number}",
+                retry=[pr.number],
+            )
+            return f"review of #{pr.number} is queued with {reviewer}"
+        if action == "spawn_task":
+            if legacy_refresh_branch(payload["base"]):
+                raise ValueError("trusted-ref refresh branches are reserved for Firestorm")
+            if self.forgejo.branch_head(payload["base"]) is None:
+                raise ValueError(f"there is no branch {payload['base']}")
+            handed = payload.get("pr")
+            identity = self.incidents.finisher_identity(payload, own)
+            if identity and (task := self.incidents.active_assignment(identity)):
+                return f"task {task.task} already owns this incident for #{handed}"
+            existing = None
+            self._require_token("finisher" if handed is not None else "implementer", after_reservations=bool(identity))
+            if handed is not None:
+                pr = self.forgejo.pull(handed)
+                if legacy_refresh_branch(pr.head_ref):
+                    raise ValueError(
+                        f"#{pr.number} is on a retired refresh branch; assign independent changes on a working branch"
+                    )
+                if pr.author != config.login:
+                    raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
+                if pr.state != "open" or pr.base_ref != payload["base"]:
+                    raise ValueError(f"#{pr.number} is not an open pull request into {payload['base']}")
+                existing = next(
+                    (
+                        row
+                        for row in self.records.tasks(config.id)
+                        if row.state == "open" and (row.pr == handed or row.task == self._task_of(pr.head_ref))
+                    ),
+                    None,
+                )
+                if existing is not None and not self._parked_task(existing.task):
+                    raise ValueError(f"#{handed} already belongs to open task {existing.task}")
+            slice_item = payload.get("item") or ""
+            slice_rows = list(dict.fromkeys(payload.get("rows") or ()))
+            if slice_item or slice_rows:
+                wanted_rows = set(slice_rows)
+                for s in self._open_task_slices():
+                    if s.base_ref != payload["base"] or (existing is not None and s.task == existing.task):
+                        continue
+                    if (
+                        slice_item
+                        and s.item == slice_item
+                        and (not s.row_label or not wanted_rows or s.row_label in wanted_rows)
+                    ):
+                        raise ValueError(
+                            f"refused: slice overlaps open task {s.task} on {slice_item} ({payload['base']})"
+                        )
+                    if s.row_label and s.row_label in wanted_rows:
+                        raise ValueError(
+                            f"refused: row {s.row_label} already reserved by open task {s.task} on {payload['base']}"
+                        )
+            task = self.records.add_task(
+                config.id,
+                title=payload["title"],
+                brief=payload["brief"],
+                base=payload["base"],
+                now=now,
+                pr=handed,
+                allow_new_tests=payload.get("allow_new_tests", False),
+                supersedes=existing.task if existing is not None else None,
+                incident_identity=identity,
+                item=slice_item,
+                rows=slice_rows,
+            )
+            self.searches.converted(task, payload["base"], payload["brief"], payload["title"])
+            if handed is not None:
+                return f"task {task} takes over #{handed}; an implementer starts on it when a slot is free"
+            return f"task {task} is queued against {payload['base']}; an implementer starts on it when a slot is free"
+        if action == "stop_task":
+            working = self._worked_pull(payload["task"])
+            if working is not None:
+                raise ValueError(
+                    f"task {payload['task']}'s pull request #{working} is open and its minion is working it; "
+                    "a pull request waiting on CI or a review holds no token. If it is redundant, "
+                    f"subsumed or abandoned, close it with close_pull {{pr: {working}, reason}}, which "
+                    "stops the task too."
+                )
+            row = self.records.task(config.id, payload["task"])
+            if row is None or row.state != "open":
+                raise ValueError(f"task {payload['task']} is not open")
+            self.tasks.rebases.cancel(row.task, now)
+            for case in self.tasks.running():
+                if case.span == row.task:
+                    await self.service.close(case.activation_id, "failed", now, detail=f"stopped: {payload['reason']}")
+            self.records.close_task(config.id, row.task, "stopped", payload["reason"], now)
+            said = f"task {row.task} is stopped"
+            if row.pr:
+                return said
+            pending = self.service.stopping | self.service.unreleased
+            if any(case.activation_id in pending for case in self.tasks.cases.for_span(config.id, row.task)):
+                return f"{said}; waiting to save unpublished work at {self.tasks.wip_ref(row.task)}"
+            return f"{said}; {self._stopped_wip(row.task)}"
+        if action == "create_branch":
+            name, start = payload["branch"], payload.get("start", config.trusted_ref)
+            if not name.startswith(self._branch_namespace()) or name == config.trusted_ref or legacy_refresh_branch(name):
+                raise ValueError(f"a branch the head makes is under {self._branch_namespace()}")
+            if self.forgejo.branch_head(name) is not None:
+                raise ValueError(f"{name} already exists")
+            sha = self.forgejo.create_branch(name, start)
+            self.records.add_branch(config.id, name, start, sha, now)
+            return f"created {name} from the forge's {start} at {sha[:10]}; pull requests into it merge here"
+        if action == "adopt_branch":
+            name = payload["branch"]
+            if not name.startswith(self._branch_namespace()) or name == config.trusted_ref or legacy_refresh_branch(name):
+                raise ValueError(f"a branch the head adopts is under {self._branch_namespace()}")
+            sha = self.forgejo.branch_head(name)
+            if sha is None:
+                raise ValueError(f"there is no branch {name}")
+            self.records.add_branch(config.id, name, "(adopted)", sha, now)
+            return f"adopted {name} at {sha[:10]}; pull requests into it merge here"
+        if action == "open_pull":
+            if payload["head"] not in own and not self._is_task_branch(payload["head"]):
+                raise ValueError(f"{payload['head']} is not a branch this prime made")
+            pr = self.forgejo.open_pull(
+                head=payload["head"], base=payload["base"], title=payload["title"], body=payload["body"]
+            )
+            return f"opened #{pr.number} ({pr.html_url})"
+        if action == "edit_pull":
+            pr = self.forgejo.pull(payload["pr"])
+            if pr.author != config.login:
+                raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
+            self.forgejo.edit_pull(pr.number, title=payload.get("title"), body=payload.get("body"))
+            if payload.get("body") is not None and pr.head_ref in own and pr.base_ref not in own:
+                return (
+                    f"edited #{pr.number}. Update the integration description only when a tracked ledger reaches zero, "
+                    "the goal's scope changes, or you are ready to finish."
+                )
+            return f"edited #{pr.number}"
+        if action == "dismiss_review":
+            if config.apex:
+                raise ValueError("dismiss_review is for the prime that owns the pull request's target branch")
+            return self._dismiss_review(payload, own)
+        if action == "close_pull":
+            # Only the prime's own component pull requests: opened by its login, into a branch it made or
+            # adopted. Never one into the trusted ref, and never anyone else's.
+            pr = self.forgejo.pull(payload["pr"])
+            if pr.author != config.login:
+                raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
+            if pr.base_ref not in own or pr.base_ref == config.trusted_ref:
+                raise ValueError(f"#{pr.number} is into {pr.base_ref}, not one of your branches")
+            if pr.state != "open":
+                raise ValueError(f"#{pr.number} is not open")
+            self.forgejo.comment(pr.number, f"Closed by supervisor {config.id}: {payload['reason']}")
+            if config.policy.hold_label in pr.labels:
+                self.forgejo.remove_label(pr.number, config.policy.hold_label)
+            self.forgejo.close_pull(pr.number)
+            # The task on it, by its record, its minion's cases or its branch: stopped, so its token and
+            # its open-pull-request slot are free now.
+            stopped = []
+            for row in self.records.tasks(config.id):
+                if row.state != "open" or not (
+                    row.pr == pr.number
+                    or row.task == self._task_of(pr.head_ref)
+                    or any(case.pr == pr.number for case in self.tasks.cases.for_span(config.id, row.task))
+                ):
+                    continue
+                self.tasks.rebases.cancel(row.task, now)
+                for case in self.tasks.running():
+                    if case.span == row.task:
+                        await self.service.close(
+                            case.activation_id,
+                            "failed",
+                            now,
+                            detail=f"stopped: #{pr.number} closed: {payload['reason']}",
+                        )
+                self.records.close_task(config.id, row.task, "stopped", payload["reason"], now)
+                stopped.append(row.task)
+            return (
+                f"closed #{pr.number}"
+                + (f" and stopped task {', '.join(map(str, stopped))}" if stopped else "")
+                + "; its branch and commits stay on the forge"
+            )
+        if action == "spawn_supervisor":
+            self._require_token("supervisor")
+            # A child works on part of its parent's plan: it reads that plan and the parent's checkout too.
+            readable = payload.get("readable") or [str(path) for path in config.readable_paths]
+            readable = list(
+                dict.fromkeys(
+                    [*readable, str(self.service.instance_root / "ledgers" / config.id), str(self.root / "head")]
+                )
+            )
+            made = commands.create_supervisor(
+                self.service.web_store,
+                name=payload["name"],
+                title=payload["title"],
+                goal=payload["goal"],
+                parent=config.id,
+                readable=readable,
+                instance_root=self.service.instance_root,
+            )
+            self.records.put_child(config.id, made["job_id"], "running", now)
+            return f"started prime {made['job_id']}; you hear when it finishes"
+        if action == "stop_supervisor":
+            started = {row.child: row.state for row in self.records.children(config.id)}
+            if started.get(payload["name"]) != "running":
+                raise ValueError(f"{payload['name']} is not a running prime you started")
+            self.records.put_child(config.id, payload["name"], "stopped", now)
+            return f"stopped prime {payload['name']}: its token is yours again ({payload['reason']})"
+        if action == "finish":
+            if self.refreshes.pending():
+                raise ValueError("the trusted-ref refresh is still in flight")
+            remaining = self.unexempted_debt()
+            if remaining:
+                detail = ", ".join(f"{name}: {len(rows)}" for name, rows in sorted(remaining.items()))
+                raise ValueError(
+                    f"refused: cannot finish with {sum(len(rows) for rows in remaining.values())} open unexempted "
+                    f"debt row(s) ({detail}); retire them or record owner-answered exempt_ledger_rows first"
+                )
+            for head in self._heads_running():
+                await self.service.close(head.activation_id, "finished", now, detail=payload["summary"])
+            if config.parent:
+                self.records.event(config.parent, f"Prime {config.id} finished: {payload['summary']}", now)
+                self.records.put_child(config.parent, config.id, "finished", now)
+            # Done: it runs nothing and holds no token until new work resurrects it.
+            storms.finish(self.service.web_store, config.id)
+            return "finished"
+        raise ValueError(f"unknown action {action}")
+
+    # -- the head ----------------------------------------------------------------
+
+    async def _watch_efficacy(self, now: datetime) -> None:
+        """Sample the run's Efficacy Scorecard at its configured interval, at no model cost. A new alarm is
+        recorded as a finding with its dossier as the evidence, and the director is told."""
+        if (
+            self._efficacy_at is not None
+            and now - self._efficacy_at < timedelta(seconds=self.config.watchdog_every_seconds)
+        ):
+            return
+        if not self._heads_running() and any(row.state == "finished" for row in self.records.heads(self.config.id)):
+            return  # A finished prime has no run left to land.
+        self._efficacy_at = now
+        watchdog = Watchdog(self, thresholds=self.config.watchdog_thresholds)
+        try:
+            sample = watchdog.sample(now)
+            if sample.wake:
+                dossier = watchdog.dossier(sample.card)
+                for alarm in sample.fresh:
+                    if alarm["name"] in ("priority_stall", "premature_victory_stall"):
+                        self.records.event(self.config.id, f"{alarm['detail']} {alarm['recommendation']}", now)
+                await watchdog.act(
+                    "advise",
+                    "report_finding",
+                    {
+                        "severity": (
+                            "warning"
+                            if all(alarm["name"] == "priority_stall" for alarm in sample.fresh)
+                            else "needs_director"
+                        ),
+                        "summary": "\n".join(f"{alarm['name']}: {alarm['detail']}" for alarm in sample.fresh),
+                        "evidence": dossier,
+                        "recommendation": "\n".join(alarm["recommendation"] for alarm in sample.fresh),
+                    },
+                    now,
+                )
+                if self.config.watchdog_authority:
+                    await self._start_auditor(sample.key, dossier, now)
+        except (CheckoutError, ForgejoError, LedgerError, TattleError, OSError, ValueError, KeyError) as exc:
+            log.warning("could not sample the efficacy of %s: %s", self.config.id, exc)
+
+    async def _start_auditor(self, alarm_key: str, dossier: str, now: datetime) -> None:
+        """Wake the prime's model auditor on a new alarm: a bounded session, handed the dossier and told
+        its authority. One runs at a time."""
+        config = self.config
+        if any(row.state == "running" for row in self.records.audits(config.id)):
+            return
+        authority = config.watchdog_authority
+        prompt = (
+            jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
+            .from_string(AUDITOR_TEMPLATE.read_text())
+        )
+        bound = self.service.bound
+        prompt = bound.templates.get(AUDITOR, prompt).render(job=config.id, authority=authority, dossier=dossier)
+        actor = bound.actors.get(AUDITOR) or {
+            **bound.actors[HEAD],
+            "budget": {**bound.actors[HEAD]["budget"], "max_elapsed_seconds": 900},
+        }
+        attempt = len(self.records.audits(config.id)) + 1
+        activation_id = self.service.activation_id("wd", 0, hashlib.sha256(alarm_key.encode()).hexdigest(), attempt)
+
+        def record(**packet: Any) -> None:
+            self.records.start_audit(config.id, activation_id, alarm_key, now)
+            with self.service.store.db:
+                self.service.store.q.insert_packet(
+                    activation_id=activation_id,
+                    graph_revision=packet["graph_revision"],
+                    persona_revision=packet["persona_revision"],
+                    actor=json.dumps(packet["actor"], sort_keys=True),
+                    prompt=packet["prompt"],
+                )
+
+        # It reads what the prime reads, as the prime's model; it holds no forge credential.
+        reason = await self.service.launch(
+            activation_id=activation_id,
+            task_ref=f"watchdog:{config.id}",
+            tasking=f"efficacy audit: {alarm_key}",
+            worktree=self.root / "head",
+            context={},
+            record=record,
+            forge=None,
+            now=now,
+            role=AUDITOR,
+            actor_override=actor,
+            prompt_override=prompt,
+        )
+        if reason:
+            log.warning("could not wake the auditor of %s: %s", config.id, reason)
+
+    async def _tend_auditors(self, now: datetime) -> None:
+        """An auditor's session ends when it settles, or when it outlasts its budget."""
+        for row in self.records.audits(self.config.id):
+            if row.state != "running":
+                continue
+            try:
+                summary = await self.service.driver(
+                    self.service.instance_root / "driver" / row.activation_id / "driver.sock"
+                ).summary()
+            except (OSError, ConnectionError, RuntimeError):
+                await self.service.close(row.activation_id, "lost", now, detail="its runner is gone")
+                continue
+            if summary.get("agent_phase") == "settled" and not summary.get("is_streaming"):
+                await self.service.close(row.activation_id, "finished", now, detail="the audit settled")
+            elif now - datetime.fromisoformat(row.started_at) >= AUDIT_BUDGET:
+                await self.service.close(row.activation_id, "failed", now, detail="over its budget")
+
+    def _stopped_by_parent(self) -> bool:
+        parent = self.config.parent
+        return bool(parent) and any(
+            row.child == self.config.id and row.state == "stopped" for row in self.records.children(parent)
+        )
+
+    async def _end_if_stopped(self, now: datetime) -> None:
+        """A parent stopped this supervisor: its head ends, as if it had finished, and is not restarted."""
+        if not self._stopped_by_parent():
+            return
+        for head in self._heads_running():
+            await self.service.close(head.activation_id, "finished", now, detail="stopped by its parent prime")
+
+    def _head_request(self) -> Request | None:
+        if self._stopped_by_parent():
+            return None
+        heads = self.records.heads(self.config.id)
+        if any(row.state == "running" for row in heads):
+            return None
+        previous = heads[-1] if heads else None
+        # Only the latest head says whether the storm is done; new work since it finished resurrects it.
+        if previous is not None and previous.state == "finished" and not self._resurrected(previous):
+            return None
+
+        async def start(slot: int, now: datetime) -> dict[str, Any]:
+            if self.service.conversation and self.service.web_store.job(self.config.id)["state"] in (
+                storms.DONE,
+                storms.STOPPED,
+                storms.ARCHIVED,
+                storms.PAUSED,
+            ):
+                return {"activation_id": None, "reason": "the conversation is closed or paused"}
+            try:
+                return await self._start_head(previous, now)
+            except CheckoutError as exc:
+                return {"activation_id": None, "reason": f"checkout failed: {exc}"[:300]}
+
+        return Request(
+            job_id=self.config.id,
+            key="head",
+            request_class="unblock",
+            role=self._head_role,
+            reason="the head is not running" if previous else "the head has not started",
+            start=start,
+        )
+
+    def _state(self) -> str:
+        """What a starting or resumed head is handed: what is open, never what has finished; the ledgers
+        that matter; the plan's frontier; and its objective, subgoals and rubric."""
+        config = self.config
+        branches = [f"- {row.branch} (from {row.base} at {row.sha[:10]})" for row in self.records.branches(config.id)]
+        children = [f"- {row.child} [{row.state}]" for row in self.records.children(config.id)]
+        seen = mirror(
+            self.service.instance_root,
+            config.id,
+            title=(self.service.web_store.job(config.id) or {}).get("title"),
+            minions=config.minions,
+            template=config.template,
+            repository=(config.forgejo_url.rstrip("/"), config.repo),
+            invoke=True,
+        )
+        return "\n".join(
+            [
+                *([mirror_text(seen)] if seen else []),
+                self._allocation_guidance(),
+                "",
+                "Your branches:",
+                *(branches or ["- none"]),
+                "Your tasks:",
+                *self._task_lines(titles=True),
+                *self.incidents.lines(),
+                "Primes under you:",
+                *(children or ["- none"]),
+                *self._goal_loop_lines(),
+                *self._plan_frontier(),
+                "",
+                self._standing(),
+            ]
+        )
+
+    def _goal_digest(self) -> str:
+        return hashlib.sha256(self.config.goal.encode()).hexdigest()
+
+    async def _redrive(self, now: datetime) -> None:
+        """Stop a head that was given a goal that no longer stands. The next sweep starts it on a
+        fresh session with the goal as it is now; continuing the old conversation would keep what
+        it decided under the old goal. A head started before goals were recorded counts as stale."""
+        for head in self._heads_running():
+            if self.records.head(head.activation_id).goal_digest != self._goal_digest():
+                if await self.service.stop(head.activation_id) and head.activation_id not in self._redriven:
+                    self._redriven.add(head.activation_id)
+                    log.info(
+                        "the goal of %s changed: stopping its head %s to start it afresh",
+                        self.config.id,
+                        head.activation_id,
+                    )
+
+    async def _start_head(self, previous: Any, now: datetime) -> dict[str, Any]:
+        config = self.config
+        conversation = self.service.conversation
+        if previous is not None and (previous.state == "rotated" or previous.goal_digest != self._goal_digest()):
+            previous = None  # A fresh session reads the current goal, plan and tasks.
+        trunk_sha = self.checkout.fetch_ref(config.trusted_ref)
+        self.service.workspace(0, trunk_sha, role=HEAD)
+        worktree = self.root / "head"
+        branch = f"{config.policy.branch_prefix}work"
+        worktree = (
+            self.checkout.checkout_session(worktree, branch, trunk_sha)
+            if config.interactive
+            else self.checkout.checkout_at(worktree, trunk_sha)
+        )
+        if config.interactive:
+            self.records.add_branch(config.id, branch, config.trusted_ref, trunk_sha, now)
+        root = previous.session_root if previous else ""
+        saved = self.service.saved_session(root) if root else None
+        attempt = len(self.records.heads(config.id)) + 1
+        activation_id = self.service.activation_id("sv", 0, trunk_sha, attempt)
+        context = dict(
+            job=config.id,
+            title=config.title,
+            goal=config.goal,
+            parent=config.parent,
+            repo=config.repo,
+            forge_url=config.forgejo_url,
+            trusted_ref=config.trusted_ref,
+            trusted_sha=trunk_sha,
+            checkout=str(worktree),
+            readable=[str(path) for path in config.readable_paths],
+            branch_prefix=config.policy.branch_prefix,
+            login=config.login,
+            slots=config.slots,
+            resumed=bool(saved),
+            state="" if conversation or config.interactive else self._state(),
+        )
+        # It is told its subgoals as they stand now; a later restatement is told as superseding them.
+        self._told_subgoals = config.subgoals
+
+        def record(**packet: Any) -> None:
+            self.records.start_head(config.id, activation_id, root or activation_id, now, self._goal_digest())
+            with self.service.store.db:
+                self.service.store.q.insert_packet(
+                    activation_id=activation_id,
+                    graph_revision=packet["graph_revision"],
+                    persona_revision=packet["persona_revision"],
+                    actor=json.dumps(packet["actor"], sort_keys=True),
+                    prompt=packet["prompt"],
+                )
+
+        actor, prompt, forge, system_prompt = None, None, None, None
+        if config.interactive:
+            actor = dict(self.service.bound.actors[IMPLEMENTER])
+            # The task actor's elapsed budget would expire while the director is away between turns.
+            actor["budget"] = {key: limit for key, limit in actor["budget"].items() if key != "max_elapsed_seconds"}
+            prompt = self._conversation_text("implementer", context, branch=branch)
+            forge = {
+                "token": self.tasks.token,
+                "host": config.forgejo_url,
+                "repo": config.repo,
+                "user": config.login,
+                "name": config.author_name,
+                "email": config.author_email,
+            }
+        elif config.initial_prompt is not None:
+            system_prompt = self._conversation_text("apex_system", context)
+            prompt = self._conversation_text("apex_resume", context) if saved else config.initial_prompt
+        elif conversation:
+            system_prompt = self._conversation_text("investigation_system", context)
+            prompt = self._conversation_text("investigation_resume", context) if saved else config.goal
+        reason = await self.service.launch(
+            activation_id=activation_id,
+            task_ref=f"goal:{config.id}",
+            tasking=config.title or config.id,
+            worktree=worktree,
+            context=context,
+            record=record,
+            forge=forge,
+            now=now,
+            role=self._head_role,
+            actor_override=actor,
+            model_override=config.chat_model,
+            prompt_override=prompt,
+            system_prompt=system_prompt,
+            resume=(root, saved) if saved else None,
+        )
+        if reason:
+            return {"activation_id": None, "reason": reason}
+        if not conversation and not config.interactive:
+            self._announced_allocation = self._allocation_guidance()
+        return {
+            "activation_id": activation_id,
+            "reason": "the head continues its session" if saved else "the head started",
+        }
+
+    def _conversation_text(self, kind: str, context: dict[str, Any], **extra: Any) -> str:
+        return fragment(
+            "prime_conversation", self.service.bound.bundle, kind=kind, **context, **extra
+        ).strip()
+
+    async def _send(self, activation_id: str, message: str, key: str) -> None:
+        try:
+            await self.service.messenger(activation_id).send_message(key, message)
+        except (OSError, ConnectionError, RuntimeError) as exc:
+            raise ValueError(f"the runner did not take the message: {exc}") from exc
+
+    def _consultation_scopes(self, session_id: str) -> set[str]:
+        scopes: set[str] = set()
+        for c in self.service.web_store.q.active_session_consultations(session_id=session_id).fetchall():
+            if c.blocked_scope:
+                scopes.add(c.blocked_scope)
+            for ref in json.loads(c.evidence_refs or "[]"):
+                if ref.startswith(("plan:", "ledger:")):
+                    scopes.add(ref.partition(":")[2])
+        if scopes:
+            try:
+                by_id = {item["id"]: tuple(item.get("rows") or ()) for item in self._plan_items()}
+                scopes.update(u for item_id in list(scopes) for u in by_id.get(item_id, ()))
+            except (OSError, RuntimeError, TattleError, ValueError, KeyError):
+                pass
+        return scopes
+
+    def _idle(self, head: HeadCase) -> bool:
+        """Whether nothing the head started is still going: a settled head in that state waits for
+        nothing, unless an open consultation covers all remaining unaccounted debt (or no capacity is free)."""
+        config = self.config
+        if self._offered or self.tasks.running() or self.refreshes.pending():
+            return False
+        waiting = {row.turn for row in self.service.store.q.mend_observations(watch_id=config.id).fetchall()}
+        if waiting - {"director", "out_of_scope"}:
+            return False
+        if any(row.state == "running" for row in self.records.children(config.id)):
+            return False
+        if not self.service.web_store.has_open_consultation_for_session(head.activation_id):
+            return True
+        scopes = self._consultation_scopes(head.activation_id)
+        return self.unaccounted_rows_count(exclude_scope=scopes) > 0 and self._has_free_implementer_capacity()
+
+    async def _wake(self, now: datetime) -> None:
+        """Tell a settled head everything that happened since it last heard, and wake one that
+        has stalled with nothing in flight, once for each stall."""
+        heads = self._heads_running()
+        if not heads:
+            return
+        activation = heads[0].activation_id
+        driver = self.service.driver(self.service.instance_root / "driver" / activation / "driver.sock")
+        try:
+            summary = await driver.summary()
+        except (OSError, ConnectionError, RuntimeError):
+            return
+        if summary.get("agent_phase") != "settled" or summary.get("is_streaming"):
+            return
+        if await self._refresh_head_harness(activation, driver, now):
+            return
+        if self.service.conversation:
+            await self._tell_head(activation, self.records.wake_events(self.config.id), now)
+            return
+        guidance, limits = self._allocation_guidance(), (self.allocation.tokens, dict(self.allocation.limits))
+        if self._announced_allocation != guidance:
+            # Tokens moving as work starts and ends is told with the next wake; the director changing
+            # the limits is the head's to act on.
+            self.records.event(self.config.id, guidance, now, ambient=self._announced_limits in (None, limits))
+            self._announced_allocation, self._announced_limits = guidance, limits
+        if self._told_subgoals is not None and self._told_subgoals != self.config.subgoals:
+            updated = "The director updated your subgoals."
+            pending = self.records.q.undelivered_supervisor_events(watch_id=self.config.id).fetchall()
+            if not any(row.text == updated for row in pending):
+                self.records.event(self.config.id, updated, now)
+        events = self.records.wake_events(self.config.id)
+        # A summit, with no minion attached, dispatches nothing: it waits quietly for the director.
+        if not events and self.config.minions and self._idle(heads[0]):
+            last = self.service.store.q.last_actionable_supervisor_event(watch_id=self.config.id)
+            idle_text = self._wake_text("idle", unaccounted="")
+            if last is None or not last.text.startswith(idle_text):
+                unaccounted = self.unaccounted_debt()
+                detail = ", ".join(f"{name}: {len(rows)}" for name, rows in sorted(unaccounted.items()))
+                text = self._wake_text("idle", unaccounted=detail)
+                self.records.event(self.config.id, text, now)
+                events = self.records.wake_events(self.config.id)
+        if events and await self._tell_head(
+            activation, events, now, f"\n\nWhat stands now:\n{self._present()}\n\n{self._standing()}"
+        ):
+            self._told_subgoals = self.config.subgoals
+
+    async def _tell_head(self, activation: str, events: list[Any], now: datetime, context: str = "") -> bool:
+        if not events:
+            return False
+        message = "Firestorm, since you last heard:\n" + "\n".join(f"- [{row.at[:16]}] {row.text}" for row in events)
+        try:
+            result = await self.service.messenger(activation).send_notice(
+                f"wake:{self.config.id}:{events[-1].seq}", message + context
+            )
+        except (OSError, ConnectionError, RuntimeError):
+            return False
+        if result.get("status") != "accepted":
+            return False
+        self.records.delivered(self.config.id, events[-1].seq, now)
+        return True
+
+    async def _refresh_head_harness(self, activation: str, driver: Any, now: datetime) -> bool:
+        """Retire only a settled head that can be proved to have a different tool binding."""
+        reader = getattr(self.service.manager, "prime_harness", None)
+        try:
+            previous = reader(activation) if reader else None
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if previous is None:
+            return False
+        current = prime_harness_digests(actions=self.service.bound.actions_manifest)
+        if not any(old and new and old != new for old, new in zip(previous, current, strict=True)):
+            return False
+        if self.records.head(activation).goal_digest != self._goal_digest():
+            return False  # The goal-change path owns this head's retirement.
+        store = self.service.web_store
+        if (
+            store.has_open_consultation_for_session(activation)
+            or store.pending_session_messages(activation)
+            or store.tool_activity_snapshot(activation)["pending"]
+        ):
+            return False
+        # Hold the old runner through the activator's resident-runner verification.
+        try:
+            with (self.service.instance_root / "release.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                stopped = await asyncio.wait_for(driver.stop_after_settled(activation), timeout=5)
+                if stopped.get("status") != "accepted":
+                    return False
+                await self.service.close(
+                    activation,
+                    "rotated",
+                    now,
+                    stop_accepted=True,
+                    detail="the bound Firestorm tool harness changed",
+                )
+        except (OSError, RuntimeError, ValueError):
+            return False
+        log.info("rotated settled prime %s on %s after its tool harness changed", activation, self.config.id)
+        return True

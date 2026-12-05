@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Capture a Firestorm page through the project's Chromium render workflow."""
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url", help="page URL, normally a local Firestorm job/session view")
+    parser.add_argument("output", type=Path, help="PNG under a project .tmp/<session>/ directory")
+    parser.add_argument("--width", type=int, default=1440)
+    parser.add_argument("--height", type=int, default=1400)
+    parser.add_argument("--setup", type=Path, help="JavaScript to initialize the loaded page before capture")
+    parser.add_argument("--hover", help="CSS selector to hover before capture")
+    args = parser.parse_args()
+    if args.width < 320 or args.height < 240 or args.width > 4096 or args.height > 4096:
+        parser.error("capture dimensions must be between 320×240 and 4096×4096")
+    chromium = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+    if not chromium:
+        parser.error("Chromium is required for Firestorm renders")
+    output = args.output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = [chromium, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+               "--hide-scrollbars", f"--window-size={args.width},{args.height}"]
+    with TemporaryDirectory(prefix="chromium-", dir=output.parent, ignore_cleanup_errors=True) as profile:
+        command.append(f"--user-data-dir={profile}")
+        if args.setup or args.hover:
+            node = shutil.which("node")
+            if not node:
+                parser.error("interactive renders require Node with WebSocket support")
+            script = Path(__file__).resolve().with_suffix(".mjs")
+            with subprocess.Popen([*command, "--remote-debugging-port=0", "about:blank"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as browser:
+                try:
+                    result = subprocess.run(
+                        [node, str(script), profile, args.url, str(output), str(args.width), str(args.height),
+                         str(args.setup.resolve()) if args.setup else "", args.hover or ""],
+                        capture_output=True, text=True, timeout=45, check=False)
+                finally:
+                    try:
+                        browser.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        browser.terminate()
+        else:
+            result = subprocess.run(
+                [*command, "--virtual-time-budget=1500", f"--screenshot={output}", args.url],
+                capture_output=True, text=True, timeout=45, check=False)
+    if result.returncode or not output.is_file():
+        print(result.stderr[-2000:] or f"Chromium exited {result.returncode} without a PNG", file=sys.stderr)
+        return 1
+    print(output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

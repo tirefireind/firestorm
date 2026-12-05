@@ -1,0 +1,243 @@
+"""Drive applied decision hooks through their Python harness and bundled Starlark."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from firestorm.bundles.binding import applied_chart
+from firestorm.bundles.manifest import build_stormfile, read, write
+from firestorm.bundles.runtime import FlowHost, record
+from firestorm.watch.efficacy import Activity, Thresholds, scorecard
+from firestorm.watch.forgejo import Review
+from firestorm.watch.policy import verdicts_at_head
+
+FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light" / "Stormfile"
+NOW = datetime(2026, 12, 4, 12, tzinfo=UTC)
+
+
+@pytest.fixture(scope="module")
+def applied(tmp_path_factory):
+    bundle = read(write(build_stormfile(FIXTURE), tmp_path_factory.mktemp("decision-bundle")))
+    [flowset] = bundle.manifest["flowsets"]
+    hooks = {}
+    for target in flowset["flows"]:
+        for name, reference in target["decisions"].items():
+            # The three mend targets share an adapter and should point to the same hook.
+            key = (target["adapter"], name)
+            assert hooks.setdefault(key, reference) == reference
+    assert hooks.keys() == {
+        ("review", "turn"),
+        ("review", "verdicts_at_head"),
+        ("mend", "turn"),
+        ("prime", "merge_phase"),
+        ("prime", "release_orphan_hold"),
+        ("rebase", "conflict_phase"),
+        ("watchdog", "score"),
+        ("watchdog", "wake"),
+        ("watchdog", "cooldown_seconds"),
+    }
+    return bundle, hooks
+
+
+def test_review_turn_machine_uses_the_policy_and_returns_runtime_paths(applied) -> None:
+    bundle, hooks = applied
+    chart = applied_chart(bundle, hooks["review", "turn"])
+    policy = {"quiet_seconds": 120}
+    waiting = chart.decide({"head_age_seconds": 119}, policy)
+    assert (waiting["turn"], waiting["dispatch"]) == ("settling", False)
+    assert chart.trace(waiting).path == ("scope", "wait_hold", "wait_quiet")
+    ready = chart.decide({"head_age_seconds": 120}, policy)
+    assert (ready["turn"], ready["dispatch"]) == ("reviewer", True)
+    assert chart.trace(ready).path == ("scope", "wait_hold", "wait_quiet", "review")
+
+
+def test_mend_turn_machine_uses_the_burnin_limit_and_returns_runtime_paths(applied) -> None:
+    bundle, hooks = applied
+    chart = applied_chart(bundle, hooks["mend", "turn"])
+    item = {"pulls": [{"number": 41, "state": "merged", "changed_seconds_ago": 120}]}
+    waiting = chart.decide(item, {"burnin_seconds": 121})
+    assert (waiting["turn"], waiting["dispatch"]) == ("burnin", False)
+    assert chart.trace(waiting).path == ("scope", "open", "burnin")
+    escalated = chart.decide(item, {"burnin_seconds": 119})
+    assert (escalated["turn"], escalated["dispatch"]) == ("director", False)
+    assert chart.trace(escalated).path == ("scope", "open", "burnin")
+
+
+def test_review_verdict_hook_maps_observed_evidence_back_to_forge_reviews(applied) -> None:
+    bundle, hooks = applied
+    host = FlowHost(bundle)
+    approval = Review(
+        id=1,
+        user="critic",
+        state="APPROVED",
+        commit_id="old-head",
+        dismissed=False,
+        body="Reviewed.",
+        submitted_at=NOW,
+        html_url="",
+    )
+
+    def select(*args):
+        return host.call(hooks["review", "verdicts_at_head"], *args)
+
+    assert verdicts_at_head([approval], "rebased-head", {"old-head"}, select=select) == {"critic": approval}
+    assert verdicts_at_head([approval], "rebased-head", set(), select=select) == {}
+
+
+@pytest.mark.parametrize(
+    ("adapter", "hook", "facts", "expected"),
+    [
+        (
+            "prime",
+            "merge_phase",
+            {
+                "mode": "auto",
+                "open": True,
+                "owned_base": True,
+                "mergeable": True,
+                "held": False,
+                "restacking": False,
+                "approved": True,
+                "ci": "success",
+            },
+            "merge_wait",
+        ),
+        (
+            "prime",
+            "merge_phase",
+            {
+                "mode": "director",
+                "open": True,
+                "owned_base": True,
+                "mergeable": True,
+                "held": False,
+                "restacking": False,
+                "approved": True,
+                "ci": "success",
+            },
+            None,
+        ),
+        (
+            "prime",
+            "release_orphan_hold",
+            {"enabled": True, "labelled": True, "owned_pull": True, "working": False, "rebasing": False},
+            True,
+        ),
+        (
+            "prime",
+            "release_orphan_hold",
+            {"enabled": True, "labelled": True, "owned_pull": True, "working": False, "rebasing": True},
+            False,
+        ),
+        ("rebase", "conflict_phase", {"conflicts": [], "resolver_available": False}, "publish"),
+        ("rebase", "conflict_phase", {"conflicts": ["src/file.py"], "resolver_available": True}, "resolve"),
+        ("rebase", "conflict_phase", {"conflicts": ["src/file.py"], "resolver_available": False}, "escalate"),
+    ],
+)
+def test_native_decision_functions_receive_records_and_return_policy_choices(
+    applied, adapter, hook, facts, expected
+) -> None:
+    bundle, hooks = applied
+    assert FlowHost(bundle).call(hooks[adapter, hook], record(**facts)) == expected
+
+
+def test_watchdog_scores_observed_activity_and_suppresses_a_recent_alarm(applied) -> None:
+    bundle, hooks = applied
+    host = FlowHost(bundle)
+
+    def decide(name, *args):
+        return host.call(hooks["watchdog", name], *args)
+
+    card = scorecard(
+        now=NOW,
+        last_merge=None,
+        window_start=NOW - timedelta(hours=1),
+        activities=[Activity(8, "no_fix", NOW - timedelta(minutes=30), NOW - timedelta(minutes=5))],
+        held=[],
+        tokens=2,
+        plan=[],
+        expired_consultations=0,
+        on_branch=lambda _: False,
+        branch_base=None,
+        thresholds=Thresholds(dry_spin_tasks=1),
+        decide=decide,
+    )
+    assert card.dry_tasks == [8]
+    assert [alarm["name"] for alarm in card.alarms] == ["dry_spin"]
+    first = decide("wake", card.as_dict(), [])
+    assert first["keys"] == ["dry_spin:8"]
+    assert first["fresh"][0]["target"] == "8"
+    assert decide("cooldown_seconds") == 7200
+    assert decide("wake", card.as_dict(), first["keys"])["fresh"] == []
+
+
+def test_custom_decisions_use_the_pinned_import_after_source_changes(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence.star"
+    evidence.write_text("def eligible(facts):\n    return facts.score >= 4\n")
+    (tmp_path / "policy.star").write_text(
+        """
+load(":evidence.star", "eligible")
+
+def scope(facts):
+    if not eligible(facts):
+        return step.out_of_scope("score too low")
+    return dispatch
+
+def dispatch(facts):
+    return step.dispatch(turn = "reviewer", reason = "score accepted")
+
+admission = storm.machine(name = "admission", entry = scope, decision = True)
+"""
+    )
+    (tmp_path / "rule.star").write_text(
+        """
+load(":evidence.star", "eligible")
+
+def complete(ctx):
+    ctx.actions.done(ctx.item.number)
+
+def accept(facts):
+    return eligible(facts)
+
+pull = storm.rule(
+    name = "tested_pull",
+    implementation = storm.function(":rule.star", "complete"),
+    attrs = {"repo": attr.repo(mandatory = True), "identity": attr.identity(mandatory = True)},
+    decisions = {
+        "accept": storm.function(":rule.star", "accept"),
+        "admission": storm.machine_ref(":policy.star", "admission"),
+    },
+)
+"""
+    )
+    stormfile = tmp_path / "Stormfile"
+    stormfile.write_text(
+        """
+load(":rule.star", "pull")
+
+repo = storm.repo(name = "example", forge = "https://forge.invalid", repo = "org/example",
+                  clone = "ssh://forge.invalid/org/example.git")
+reviewer = storm.identity(login = "critic", token = storm.env_secret("REVIEW_TOKEN"))
+watch = pull(name = "pulls", repo = repo, identity = reviewer)
+storm.apply([storm.flowset(name = "local", flows = [watch], triggers = [
+    storm.trigger(watch, source.forgejo_pulls(repo, reviewer), on = [storm.timer(duration.minutes(1))]),
+])])
+"""
+    )
+    directory = write(build_stormfile(stormfile), tmp_path / "bundle")
+    evidence.write_text("def eligible(facts):\n    return False\n")
+    bundle = read(directory)
+    [flowset] = bundle.manifest["flowsets"]
+    [watch] = flowset["flows"]
+    hooks = watch["decisions"]
+    host = FlowHost(bundle)
+    chart = applied_chart(bundle, hooks["admission"])
+
+    assert host.call(hooks["accept"], record(score=4)) is True
+    rejected = chart.decide({"score": 3})
+    assert (rejected["turn"], chart.trace(rejected).path) == ("out_of_scope", ("scope",))
+    accepted = chart.decide({"score": 4})
+    assert accepted["dispatch"] and chart.trace(accepted).path == ("scope", "dispatch")

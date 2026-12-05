@@ -1,0 +1,438 @@
+"""A built bundle: a Stormfile's flowsets as one hermetic, content-addressed manifest.
+
+Building resolves what the Stormfile only named. Every prompt and module source becomes a
+layer addressed by its SHA-256. Every secret becomes a marker (`<SECRET:env:NAME>`,
+`<SECRET:1password:op://...>`) the host resolves at launch, so a built bundle is safe to commit
+and cache. Every actor bundle's prompt is checked against the inputs its rule declares it passes.
+The manifest's id is the SHA-256 of its canonical bytes: the same Stormfile and prompts
+always build the same id.
+
+Installing writes a bundle into an instance's store and points its flowsets at it, once every
+secret it names resolves on this host. No secret's value is ever written.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from importlib.resources import files
+from pathlib import Path
+from typing import Any
+
+import jinja2
+from jinja2 import meta
+from starlark import StarlarkError
+
+from firestorm.bundles.stormfile import (
+    HOST_ONLY_ENV,
+    LEGACY_PRELUDE,
+    PRELUDE,
+    Evaluation,
+    StormfileError,
+    evaluate,
+    library_loader,
+    machine_prelude,
+    model_ref,
+)
+
+#: Where a PromptRef that is not beside the Stormfile resolves: Firestorm's packaged prompts. A
+#: Traversable, as every packaged file is read: firestorm is a namespace package.
+TEMPLATES = files("firestorm").joinpath("templates")
+_JINJA = jinja2.Environment(autoescape=False)
+
+
+class BundleError(ValueError):
+    """What is wrong with a Stormfile or a bundle, every problem at once."""
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("\n".join(problems))
+        self.problems = problems
+
+
+def digest(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def marker(secret: Mapping[str, Any]) -> str:
+    return f"<SECRET:{secret['source']}:{secret['ref']}>"
+
+
+@dataclass
+class Bundle:
+    manifest: dict[str, Any]
+    #: Layer text by digest: every prompt and module source the manifest names.
+    layers: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def manifest_id(self) -> str:
+        return "sha256:" + hashlib.sha256(canonical(self.manifest)).hexdigest()
+
+
+def _pins(pins: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+    """`critic=openai/gpt-6.1-sol` or `critic.model=...`: the model an actor bundle is built with."""
+    return {name.removesuffix(".model"): model_ref(ref) for name, ref in pins.items()}
+
+
+def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> Bundle:
+    layers: dict[str, str] = {}
+    problems: list[str] = []
+    pinned = _pins(pins or {})
+
+    def layer(text: str) -> str:
+        key = digest(text)
+        layers[key] = text
+        return key
+
+    def resolve(node: Any, where: str) -> Any:
+        if isinstance(node, list):
+            return [resolve(item, where) for item in node]
+        if not isinstance(node, dict):
+            return node
+        kind = node.get("kind")
+        if kind == "secret":
+            return marker(node)
+        if kind == "flow":
+            where = node["name"]
+        resolved = {key: resolve(value, where) for key, value in node.items()}
+        if kind == "prompt":
+            local, packaged = evaluation.directory / node["path"], TEMPLATES.joinpath(*Path(node["path"]).parts)
+            path = local if local.is_file() else packaged
+            if not path.is_file():
+                problems.append(f"{where}: PromptRef {node['path']} is neither beside the Stormfile nor packaged")
+            else:
+                resolved["digest"] = layer(path.read_text())
+        elif kind == "skill":
+            # Read from the project's repository at its trusted branch when the bundle is applied.
+            resolved["digest"] = None
+        elif kind == "actor_bundle" and node["name"] in pinned:
+            resolved["model"] = pinned[node["name"]]
+        return resolved
+
+    flowsets = [resolve(flowset, flowset["name"]) for flowset in evaluation.flowsets]
+    names = [flow["name"] for flowset in flowsets for flow in flowset["flows"]]
+    if len(names) != len(set(names)):
+        problems.append("flow target names must be unique across a bundle")
+    for flowset in flowsets:
+        problems.extend(_trigger_problems(flowset))
+        for flow in flowset["flows"]:
+            problems.extend(_contract_problems(flow, layers))
+            problems.extend(_action_problems(flow))
+            problems.extend(_decision_problems(flow, evaluation.modules))
+    if problems:
+        raise BundleError(problems)
+    from firestorm.bundles.prompt_fragments import packaged_fragments  # noqa: PLC0415 -- composition reads bundle layers
+
+    secrets = sorted({text for text in _strings(flowsets) if text.startswith("<SECRET:")})
+    manifest = {
+        "version": 1,
+        "modules": {label: layer(text) for label, text in sorted(evaluation.modules.items())},
+        "prelude": layer(PRELUDE),
+        "machine_prelude": layer(machine_prelude()),
+        "prompt_fragments": {name: layer(text) for name, text in packaged_fragments().items()},
+        "flowsets": flowsets,
+        "secrets": secrets,
+    }
+    manifest["layers"] = sorted(layers)
+    return Bundle(manifest=manifest, layers=layers)
+
+
+def _trigger_problems(flowset: Mapping[str, Any]) -> list[str]:
+    from firestorm.bundles.binding import trigger_config  # noqa: PLC0415 -- reuse the dispatcher transport validation
+
+    flows = {flow["name"]: flow for flow in flowset["flows"]}
+    problems, seen = [], set()
+    for trigger in flowset["triggers"]:
+        name = trigger["target"]
+        target, source = flows.get(name), trigger.get("source")
+        if name in seen:
+            problems.append(f"{name}: declare one trigger with all its schedules")
+            continue
+        seen.add(name)
+        if target is None or not isinstance(source, dict):
+            problems.append(f"{name}: a trigger needs an applied target and a source")
+            continue
+        adapter = target.get("adapter")
+        kind = source.get("kind")
+        pull_source = adapter == "review" or (adapter is None and target.get("implementation") is not None)
+        mend_source = adapter == "mend" and kind in ("midden_flakes", "sinbin_entries")
+        if not ((pull_source and kind == "forgejo_pulls") or mend_source):
+            problems.append(f"{name}: {kind!r} is not a supported source for this rule")
+            continue
+        schedules = trigger.get("on")
+        if not isinstance(schedules, list) or not schedules or any(
+            not _supported_schedule(source, event, pull_source) for event in schedules
+        ):
+            problems.append(f"{name}: trigger schedules need positive timers or webhooks for the same pull source")
+            continue
+        active_within = source.get("active_within")
+        if active_within is not None and not _positive_duration(active_within):
+            problems.append(f"{name}: active_within must be a positive duration")
+            continue
+        repo, identity = target["attr"].get("repo") or {}, target["attr"].get("identity") or {}
+        same_project = (source.get("project"), source.get("forge")) == (repo.get("repo"), repo.get("forge"))
+        if not same_project or (pull_source and source.get("credential") != identity.get("token")):
+            problems.append(f"{name}: target and trigger must use the same repository and identity")
+            continue
+        try:
+            trigger_config(target, trigger)
+        except (KeyError, TypeError, ValueError) as exc:
+            problems.append(f"{name}: invalid trigger: {exc}")
+    return problems
+
+
+def _positive_duration(duration: Any) -> bool:
+    return (
+        isinstance(duration, dict)
+        and duration.get("kind") == "duration"
+        and type(duration.get("seconds")) is int
+        and duration["seconds"] > 0
+    )
+
+
+def _supported_schedule(source: dict[str, Any], event: Any, pull_source: bool) -> bool:
+    if not isinstance(event, dict):
+        return False
+    if event.get("kind") == "timer":
+        return _positive_duration(event.get("every"))
+    if not (pull_source and event.get("kind") == "webhook"):
+        return False
+    if any(event.get(field) != source.get(field) for field in ("repo", "project", "forge")):
+        return False
+    events = event.get("events")
+    return isinstance(events, list) and bool(events) and all(isinstance(name, str) and bool(name.strip()) for name in events)
+
+
+def _decision_problems(flow: Mapping[str, Any], modules: dict[str, str]) -> list[str]:
+    problems = []
+    for ref in flow.get("decisions", {}).values():
+        if ref["kind"] != "machine_ref":
+            continue
+        from firestorm.statechart import StateChart  # noqa: PLC0415 -- statechart also uses the shared module loader
+
+        label, name = ref["label"], ref["name"]
+        try:
+            chart = StateChart.from_source(modules[label], name, filename=label, modules=modules)
+            errors = chart.verify_completeness()
+        except (KeyError, ValueError, SyntaxError, StarlarkError) as exc:
+            errors = [str(exc)]
+        problems.extend(f"{flow['name']}: {label} {name}: {error}" for error in errors)
+    return problems
+
+
+def bundle_loader(bundle: Bundle) -> Any:
+    """Load a bundle's code and DSL as they were pinned at build time."""
+    manifest = bundle.manifest
+    sources = {label: bundle.layers[key] for label, key in manifest["modules"].items()}
+    return library_loader(
+        sources,
+        prelude=bundle.layers.get(manifest.get("prelude"), LEGACY_PRELUDE),
+        chart_prelude=bundle.layers.get(manifest.get("machine_prelude")),
+    )
+
+
+def _action_problems(flow: Mapping[str, Any]) -> list[str]:
+    """A target's own actions are beside every prime's, never in place of one."""
+    from firestorm.bundles.actions import prime_actions  # noqa: PLC0415 -- the actions read limits from the bridge
+
+    every = {*prime_actions().manifest, *prime_actions().aliases}
+    return [
+        f"{flow['name']}: its action {name} is one every prime already has; name it something else"
+        for name in sorted(flow.get("actions") or {})
+        if name in every
+    ]
+
+
+def _contract_problems(flow: Mapping[str, Any], layers: Mapping[str, str]) -> list[str]:
+    """Every variable an actor's prompt uses is one its rule passes it."""
+    problems = []
+    inputs = flow["inputs"]
+    contracts = []
+    host_secrets = {f"<SECRET:env:{key}>" for key in HOST_ONLY_ENV}
+    for name, value in actor_contracts(flow["attr"]):
+        contracts.append((name, value["name"], value["template"]))
+        for key, secret in value["env"].items():
+            if key in HOST_ONLY_ENV or (isinstance(secret, str) and secret in host_secrets):
+                problems.append(f"{flow['name']}: {value['name']}'s {key} would forward host-only credentials")
+    if protocol := flow["attr"].get("report_protocol"):
+        contracts.append(("workflow_options.reviewers.actor", "review report protocol", protocol))
+    for name, actor, template in contracts:
+        if "adapter" not in flow and "." in name and name not in inputs:
+            # Legacy bundles stored reviewer dictionaries without their contract.
+            continue
+        text = layers.get(template.get("digest") or "")
+        if text is None:
+            continue  # Already a problem: the template was not found.
+        try:
+            used = meta.find_undeclared_variables(_JINJA.parse(text))
+        except jinja2.TemplateError as exc:
+            problems.append(f"{flow['name']}: {actor}'s template {template['path']}: {exc}")
+            continue
+        passed = set(inputs.get(name, []))
+        missing = sorted(used - passed)
+        if missing:
+            problems.append(
+                f"{flow['name']}: {actor}'s template {template['path']} uses {', '.join(missing)}, "
+                f"which {flow['rule']} does not pass its {name}"
+            )
+    return problems
+
+
+def actor_contracts(node: Any, path: str = "") -> Iterator[tuple[str, dict[str, Any]]]:
+    """Each actor and the attr path that declares its prompt variables."""
+    if isinstance(node, list):
+        for item in node:
+            yield from actor_contracts(item, path)
+    elif isinstance(node, dict):
+        if node.get("kind") == "actor_bundle":
+            yield path, node
+        else:
+            wrapped = node.keys() == {"kind", "fields"} and node["kind"] in ("starlark_struct", "starlark_dict")
+            fields = node["fields"] if wrapped else node
+            for field, value in fields.items():
+                yield from actor_contracts(value, f"{path}.{field}" if path else field)
+
+
+def _strings(node: Any):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for item in node:
+            yield from _strings(item)
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _strings(value)
+
+
+def build_stormfile(stormfile: Path, *, pins: Mapping[str, str] | None = None) -> Bundle:
+    try:
+        evaluation = evaluate(stormfile)
+    except StormfileError as exc:
+        raise BundleError([str(exc)]) from exc
+    return build(evaluation, pins=pins)
+
+
+def check(stormfile: Path) -> list[str]:
+    """Every problem with a Stormfile: its evaluation, its references, its prompts' contracts."""
+    try:
+        build_stormfile(stormfile)
+    except BundleError as exc:
+        return exc.problems
+    return []
+
+
+def write(bundle: Bundle, directory: Path) -> Path:
+    """A bundle on disk: `manifest.json` and one file per layer, named by its digest."""
+    layers = directory / "layers"
+    layers.mkdir(parents=True, exist_ok=True)
+    for key, text in bundle.layers.items():
+        (layers / key.removeprefix("sha256:")).write_text(text)
+    _write_atomically(
+        directory / "manifest.json",
+        json.dumps({"manifest_id": bundle.manifest_id, **bundle.manifest}, indent=1, sort_keys=True),
+    )
+    return directory
+
+
+def read(directory: Path) -> Bundle:
+    """A bundle written by `write`, checked against its own digests."""
+    stored = json.loads((directory / "manifest.json").read_text())
+    claimed = stored.pop("manifest_id")
+    bundle = Bundle(
+        manifest=stored,
+        layers={key: (directory / "layers" / key.removeprefix("sha256:")).read_text() for key in stored["layers"]},
+    )
+    problems = [f"layer {key} does not match its digest" for key, text in bundle.layers.items() if digest(text) != key]
+    if bundle.manifest_id != claimed:
+        problems.append(f"the manifest is {bundle.manifest_id}, not the {claimed} it claims")
+    if problems:
+        raise BundleError(problems)
+    return bundle
+
+
+def op_read(ref: str) -> bool:
+    """Whether 1Password can read a reference on this host. The value is discarded."""
+    try:
+        return subprocess.run(["op", "read", ref], capture_output=True, timeout=60, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def provisioned_secrets(instance: Path) -> set[str]:
+    """The environment variables the instance's own services are given at run time (from systemd
+    credentials, say), as its config.json declares them: names, never values."""
+    try:
+        names = json.loads((instance / "config.json").read_text()).get("provisioned_secrets", [])
+    except (OSError, ValueError):
+        return set()
+    return {name for name in names if isinstance(name, str)}
+
+
+def install(
+    bundle: Bundle,
+    instance: Path,
+    *,
+    environ: Mapping[str, str],
+    read_1password: Callable[[str], bool] | None = op_read,
+    now: datetime | None = None,
+) -> Path:
+    """Install a bundle into an instance's store and point its flowsets at it, once every secret it
+    names resolves: in this host's environment, or among those the instance's services are provisioned
+    with. `read_1password=None` leaves 1Password references unchecked."""
+    problems = []
+    provisioned = provisioned_secrets(instance)
+    for text in bundle.manifest["secrets"]:
+        source, ref = text.removeprefix("<SECRET:").removesuffix(">").split(":", 1)
+        if source == "env" and not environ.get(ref) and ref not in provisioned:
+            problems.append(f"{text} does not resolve: no {ref} in the host's environment")
+        elif source == "1password" and read_1password is not None and not read_1password(ref):
+            problems.append(f"{text} does not resolve: 1Password cannot read it")
+    if problems:
+        raise BundleError(problems)
+    store = instance / "bundles"
+    destination = write(bundle, store / bundle.manifest_id.removeprefix("sha256:"))
+    at = (now or datetime.now(timezone.utc)).isoformat()
+    for flowset in bundle.manifest["flowsets"]:
+        activate(instance, flowset["name"], bundle.manifest_id, at)
+    return destination
+
+
+def activate(instance: Path, flowset: str, manifest_id: str, at: str, *, expected: str | None = None) -> None:
+    """Point one flowset at an installed bundle, serializing concurrent publishers."""
+    active = instance / "bundles" / "active"
+    active.mkdir(parents=True, exist_ok=True)
+    pointer = active / f"{flowset}.json"
+    with (active / ".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if expected is not None and (
+            not pointer.is_file() or json.loads(pointer.read_text())["manifest_id"] != expected
+        ):
+            raise BundleError(["the applied bundle changed; read its current manifest before revising"])
+        _write_atomically(pointer, json.dumps({"manifest_id": manifest_id, "installed_at": at}, sort_keys=True))
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """KEY=VALUE lines, as systemd's EnvironmentFile reads them; comments and blanks skipped."""
+    values = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.{os.getpid()}")
+    partial.write_text(text + "\n")
+    partial.replace(path)

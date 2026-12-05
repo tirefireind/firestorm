@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from firestorm.driver.scheduler import DispatchStore
+from firestorm.ops.migrate import migrate_databases
+from firestorm.store import Store
+
+
+def test_managed_services_require_prepared_schemas(tmp_path: Path) -> None:
+    instance_root = tmp_path / "instance"
+    web_state = tmp_path / "web" / "state.sqlite3"
+    with pytest.raises(RuntimeError, match="web schema is not prepared: it lacks job"):
+        Store(web_state, migrate=False)
+    with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks watch"):
+        DispatchStore(instance_root / "dispatch.sqlite3", migrate=False)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(migrate_databases, instance_root, web_state) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=10)
+
+    web = Store(web_state, migrate=False)
+    dispatch = DispatchStore(instance_root / "dispatch.sqlite3", migrate=False)
+    try:
+        web.register_job("watch-a", "Watch A", "forgejo:owner/repo")
+        dispatch.watches.ensure("watch-a")
+    finally:
+        web.db.close()
+        dispatch.db.close()
+
+    migrate_databases(instance_root, web_state)
+    web = Store(web_state, migrate=False)
+    dispatch = DispatchStore(instance_root / "dispatch.sqlite3", migrate=False)
+    try:
+        assert web.job("watch-a") is not None
+        assert dispatch.watches.q.watch_row(watch_id="watch-a") is not None
+    finally:
+        web.db.close()
+        dispatch.db.close()
+
+
+def test_managed_services_open_a_newer_schema(tmp_path: Path) -> None:
+    instance_root = tmp_path / "instance"
+    web_state = tmp_path / "web.sqlite3"
+    migrate_databases(instance_root, web_state)
+    for path, table in ((web_state, "job"), (instance_root / "dispatch.sqlite3", "watch")):
+        db = sqlite3.connect(path)
+        db.execute(f"ALTER TABLE {table} ADD COLUMN from_a_newer_release TEXT")
+        db.execute("PRAGMA user_version=99")
+        db.commit()
+        db.close()
+    # Both schemas are reconciled, not versioned: a newer one only adds, and an older reader opens it.
+    Store(web_state, migrate=False).db.close()
+    dispatch = DispatchStore(instance_root / "dispatch.sqlite3", migrate=False)
+    try:
+        dispatch.watches.ensure("watch-a")
+        assert dispatch.watches.q.watch_row(watch_id="watch-a") is not None
+    finally:
+        dispatch.db.close()
+    migrate_databases(instance_root, web_state)

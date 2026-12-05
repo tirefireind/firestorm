@@ -1,0 +1,13 @@
+[Unit]
+Description=Firestorm runner tmux server (%i)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=%h/.config/firestorm/%i.env
+ExecStartPre=/usr/bin/mkdir -p ${FIRESTORM_TMUX_DIR}
+ExecStart=/usr/bin/tmux -S ${FIRESTORM_TMUX_SOCKET} -f /dev/null new-session -d -s firestorm-hold -n hold /usr/bin/sleep infinity
+ExecStop=/usr/bin/tmux -S ${FIRESTORM_TMUX_SOCKET} kill-server
+
+[Install]
+WantedBy=default.target

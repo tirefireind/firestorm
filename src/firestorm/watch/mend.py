@@ -1,0 +1,692 @@
+"""A `midden_flake_spans` / `sinbin_ledger` repair and follow-up source."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+
+from firestorm.bundles.prompt_fragments import director_context, fragment
+from firestorm.watch.checkout import CheckoutError
+from firestorm.watch.ci_triage import TriageResult, classify_ci_failure
+from firestorm.watch.config import MEND, SUPERVISE, WatchConfig, resolve_credential
+from firestorm.watch.forgejo import ForgejoError, PullRequest, failed_action_runs
+from firestorm.watch.ledger import LedgerItems
+from firestorm.watch.mend_policy import (
+    CONFLICT,
+    FAILING,
+    REBASE,
+    SETTLING,
+    MendDecision,
+    MendView,
+    RepairPull,
+    Verdict,
+    branch,
+    claims,
+    decide,
+    holds_pull,
+    scope,
+)
+from firestorm.watch.midden import MiddenError, Span
+from firestorm.watch.policy import verdicts_at_head
+from firestorm.watch.rebase import Rebasing
+from firestorm.watch.scheduler import Request
+
+_NEW_TEST = re.compile(
+    r"\b(?:add|write|create|include|introduce)\s+(?:(?:a|an|one|new|focused|targeted)\s+)*"
+    r"(?:regression|unit)\s+tests?\b",
+    re.IGNORECASE,
+)
+_RESTRICT_TEST = re.compile(r"\b(?:no|not|never|avoid|without|don['’]t)\b", re.IGNORECASE)
+
+
+def _requests_new_test(brief: str) -> bool:
+    for sentence in re.split(r"[.;!?\n]", brief):
+        if (request := _NEW_TEST.search(sentence)) and not _RESTRICT_TEST.search(sentence[: request.start()]):
+            return True
+    return False
+
+
+class Mending:
+    owed = "an outcome"
+
+    def __init__(self, service: Any, config: WatchConfig, *, items: Any = None, role: str | None = None) -> None:
+        self.service = service
+        #: The role repairs are activations of: the source's first unless it starts several.
+        self.role = role or config.role
+        #: Where a sweep's requests go: the scheduler, unless an owning source gathers them first.
+        self.offer = service.offer
+        self.token = resolve_credential(config.credential, service.environ)
+        self.forgejo = service.forge(config, self.token)
+        # A pull request from another account is one this source will never find again.
+        login = self.forgejo.whoami()
+        if login != config.login:
+            raise ValueError(f"the credential authenticates as {login!r}, not {config.login!r}")
+        self.checkout = service.checkout_for(config, service.instance_root / "watch" / service.job_id)
+        # Where the items come from: midden's flake spans, a sinbin ledger in the repository,
+        # or what the source that owns this machinery hands it.
+        self.items = (
+            items
+            if items is not None
+            else service.midden(config, resolve_credential(config.midden_credential, service.environ))
+            if config.kind == MEND
+            else LedgerItems(self.checkout, config.ledger_path, config.forgejo_url, config.repo)
+        )
+        self.cases = service.store.mends
+        self.rebases = Rebasing(self)
+        self._failed_ci: dict[tuple[int, str], tuple[list[dict[str, str]], list[int]]] = {}
+        self._ci_triage: dict[tuple[int, str], TriageResult] = {}
+
+    @property
+    def config(self) -> WatchConfig:
+        return self.service.config
+
+    def running(self) -> list[Any]:
+        return self.cases.running(self.config.id)
+
+    def result(self, activation_id: str) -> dict[str, Any] | None:
+        return self.service.web_store.repair_for_activation(activation_id)
+
+    def retire(self, span: int) -> None:
+        self.cases.retire(self.config.id, span)
+
+    def finish(self, activation_id: str, state: str, *, now: datetime, **fields: Any) -> None:
+        case = self.cases.case(activation_id)
+        self.cases.finish_case(activation_id, state, now=now, **fields)
+        if case is not None and case.kind == REBASE:
+            row = self.service.store.q.rebase_for_activation(activation_id=activation_id)
+            if row is not None and row.state == "running":
+                self.rebases.finish(row, "escalated", fields.get("detail") or "rebase activation stopped", now)
+
+    def release(self, _now: datetime) -> list[dict[str, Any]]:
+        return []
+
+    def wip_ref(self, span: int) -> str:
+        return f"refs/firestorm/wip/{self.config.id}/span-{span}"
+
+    def wip_sha(self, span: int) -> str | None:
+        return self.checkout.wip_sha(self.wip_ref(span))
+
+    def clear_wip(self, span: int) -> None:
+        self.checkout.clear_wip(self.wip_ref(span))
+
+    def _wip_spans(self, span: Span) -> list[int]:
+        prefix = re.escape(f"refs/firestorm/wip/{self.config.id}/span-")
+        # A prime can name an earlier task's saved ref explicitly in a new brief.
+        referenced = (int(number) for number in re.findall(prefix + r"([1-9][0-9]{0,18})\b", span.reason))
+        return list(dict.fromkeys([span.id, *referenced]))
+
+    def free(self, activation_id: str) -> None:
+        """Preserve a stopped repair's unpublished work before letting its slot go."""
+        case = self.cases.case(activation_id)
+        if case is None or any(other.slot == case.slot for other in self.running()):
+            return
+        slot = self.checkout.slot(case.slot)
+        if case.kind == "repair":
+            published = case.pr or getattr(self.items, "pr_of", lambda _span: None)(case.span)
+            if published:
+                self.clear_wip(case.span)
+            else:
+                self.checkout.save_wip(slot, case.trunk_sha, self.wip_ref(case.span))
+        self.checkout.remove_worktree(slot)
+
+    def session_root_of(self, activation_id: str) -> str | None:
+        """The activation whose Pi session a follow-up continued, where it continued one."""
+        case = self.cases.case(activation_id)
+        return case.session_root if case is not None and case.session_root else None
+
+    # -- sweeping -----------------------------------------------------------
+
+    def base(self, span: Span) -> str:
+        """The branch this item's repair is cut from and opened against."""
+        return span.base or self.config.trusted_ref
+
+    def _is_repair(self, pr: PullRequest, bases: set[str] | None = None) -> bool:
+        return pr.author == self.config.login and pr.base_ref in (bases or {self.config.trusted_ref})
+
+    def _repair_pulls(self, span: Span, opened: list[PullRequest], now: datetime) -> list[RepairPull]:
+        """Every pull request that set out to repair this span: the open ones the forge
+        shows on the span's branch, and the ones earlier menders reported, as they are now.
+        An open one is read in full: its reviews, its CI and whether it merges cleanly."""
+        policy = self.config.policy
+        found = {pr.number: pr for pr in opened if claims(pr.head_ref, span, policy)}
+        if span.pr and span.pr not in found:
+            found[span.pr] = self.forgejo.pull(span.pr)
+        for case in self.cases.for_span(self.config.id, span.id):
+            if case.pr and case.pr not in found:
+                found[case.pr] = self.forgejo.pull(case.pr)
+        pulls = []
+        for pr in sorted(found.values(), key=lambda pr: pr.number):
+            state = "merged" if pr.merged else "open" if pr.state == "open" else "closed"
+            if state in {"open", "merged"} and self._is_repair(pr, {self.base(span)}):
+                self.clear_wip(span.id)
+            seen = {}
+            if state == "open":
+                equivalents = self.service.store.equivalent_heads(self.config.repo_key, pr.number, pr.head_sha)
+                verdicts = verdicts_at_head(
+                    self.forgejo.reviews(pr.number),
+                    pr.head_sha,
+                    equivalents,
+                    select=self.service.bound.review_verdicts,
+                )
+                ci_state, contexts = self.forgejo.ci(pr.head_sha)
+                if ci_state in FAILING and callable(getattr(self.forgejo, "failed_job_logs", None)):
+                    run_ids = failed_action_runs(self.config.forgejo_url, self.config.repo, contexts)
+                    if run_ids:
+                        self._failed_ci[(pr.number, pr.head_sha)] = (contexts, run_ids)
+                seen = dict(
+                    head_sha=pr.head_sha,
+                    mergeable=not self.rebases.has_conflict(pr),
+                    labels=pr.labels,
+                    verdicts=tuple(Verdict(item.user, item.state, pr.head_sha) for item in verdicts.values()),
+                    ci_state=ci_state,
+                    ci_logs=(pr.number, pr.head_sha) in self._failed_ci,
+                    active_hold=self.service.store.pull_held(self.config.repo_key, pr.number),
+                    head_seen_at=self.service.store.observe_head(self.config.id, pr.number, pr.head_sha, now),
+                )
+                if self.config.kind == SUPERVISE and self.config.rebase and self._is_repair(pr, {self.base(span)}):
+                    state_at_head = self.rebases.tracked_state(pr)
+                    if state_at_head in ("contained", "escalated"):
+                        seen["restack"] = state_at_head
+                    elif state_at_head in (None, "pending", "stale") and self.rebases.automatic(pr, now):
+                        self.rebases.remember(span.id, pr, pr.base_sha, now)
+                        seen["restack"] = "pending"
+            pulls.append(
+                RepairPull(
+                    number=pr.number,
+                    state=state,
+                    head_ref=pr.head_ref,
+                    changed_at=pr.closed_at or pr.updated_at,
+                    **seen,
+                )
+            )
+        return pulls
+
+    def _turn(self, span: Span, pulls: list[RepairPull], cases: list[MendView], now: datetime) -> MendDecision:
+        config = self.config
+        chart = self.service.bound.turn_chart
+        pending = self.rebases.queued(span.id, pulls, now)
+
+        def evaluate() -> MendDecision:
+            return decide(span, pulls, cases, now=now, policy=config.policy, pending_rebase=pending, chart=chart)
+
+        decision = evaluate()
+        if decision.action != "inspect_ci":
+            return decision
+        for i, pr in enumerate(pulls):
+            if pr.number == decision.pr and pr.state == "open":
+                break
+        else:
+            raise ValueError("mend decision requested CI for a pull that is not open")
+        self.service.store.record_decision(
+            config.id, f"span:{span.id}", pr.head_sha, decision.trace, now, phase="inspect"
+        )
+
+        contexts, run_ids = self._failed_ci[(pr.number, pr.head_sha)]
+        triage = classify_ci_failure(contexts, self.forgejo.failed_job_logs(run_ids))
+        self._ci_triage[(pr.number, pr.head_sha)] = triage
+        q = self.service.store.q
+        reran = q.supervisor_ci_rerun(watch_id=config.id, pr=pr.number, head_sha=pr.head_sha) is not None
+        pulls[i] = replace(pr, ci=triage, ci_rerun=reran)
+        decision = evaluate()
+        if decision.action != "rerun_ci":
+            return decision
+
+        live = self.forgejo.pull(pr.number)
+        if (
+            self.service.store.pull_held(config.repo_key, pr.number)
+            or live.state != "open"
+            or live.merged
+            or live.head_sha != pr.head_sha
+            or holds_pull(live, now=now, policy=config.policy)
+        ):
+            return replace(decision, reason="CI rerun deferred after the pull changed or was held", action="")
+        with self.service.store.db:
+            reserved = q.reserve_supervisor_ci_rerun(
+                watch_id=config.id,
+                pr=pr.number,
+                head_sha=pr.head_sha,
+                run_ids=json.dumps(run_ids),
+                reason=triage.summary[:300],
+                created_at=now.astimezone(UTC).isoformat(),
+            )
+        if not reserved:
+            pulls[i] = replace(pulls[i], ci_rerun=True)
+            return evaluate()
+        for run_id in run_ids:
+            try:
+                self.forgejo.rerun_action_run(run_id)
+            except ForgejoError:
+                pass
+        self.service.store.record_transition(
+            config.id, "mend_turn", f"span:{span.id}", SETTLING, "ci_triage_rerun", now, tier="classical"
+        )
+        return decision
+
+    async def sweep(self, now: datetime, summary: dict[str, Any]) -> None:
+        config, policy = self.config, self.config.policy
+        self._failed_ci.clear()
+        self._ci_triage.clear()
+        trunk_sha, spans = self.items.open_spans(config.trusted_ref)
+        summary["open"] = len(spans)
+        bases = {self.base(span) for span in spans} | {config.trusted_ref}
+        opened = [
+            pr
+            for pr in self.forgejo.open_pulls()
+            if self._is_repair(pr, bases) and pr.head_ref.startswith(policy.branch_prefix)
+        ]
+        observations, ready = [], []
+        for span in spans:
+            pulls = []
+            decision = scope(span, policy=policy, chart=self.service.bound.turn_chart)
+            if decision is None:
+                pulls = self._repair_pulls(span, opened, now)
+                cases = self.cases.views(config.id, span.id)
+                decision = self._turn(span, pulls, cases, now)
+            observations.append(
+                {
+                    "span": span.id,
+                    "label": span.label,
+                    "open_sha": span.open_sha,
+                    "turn": decision.turn,
+                    "reason": decision.reason,
+                    "trace": decision.trace,
+                    "decision_revision": next(
+                        (pr.head_sha for pr in reversed(pulls) if pr.state == "open"), span.open_sha
+                    ),
+                }
+            )
+            if decision.dispatch:
+                ready.append((span, decision, observations[-1]))
+        # Autonomous repair sources cap open pull requests. SupervisorAllocation
+        # admits supervisor tasks before this sweep, using its own assignment tokens.
+        limit = policy.max_open_pull_requests
+        if config.kind != SUPERVISE and limit is not None and len(opened) >= limit:
+            for _span, decision, observation in ready:
+                if decision.pr is None:
+                    observation["reason"] = (
+                        f"{decision.reason}; held: {len(opened)} repair pull requests are "
+                        f"open, and new repairs wait below {limit}"
+                    )
+            ready = [item for item in ready if item[1].pr is not None]
+        self.cases.replace_observations(config.id, observations, now)
+        self.offer([self._request(span, decision, trunk_sha) for span, decision, _ in ready], now)
+
+    def request_class(self, case: Any) -> str:
+        """A reviewer waiting on an answer is nearest to trunk; then a conflict or red CI; then new work."""
+        if case.kind not in ("follow_up", REBASE):
+            return "new"
+        return "unblock" if "changes_requested" in case.needs.split(",") else "follow_up"
+
+    def _request(self, span: Span, decision: MendDecision, judged_sha: str) -> Request:
+        async def start(slot: int, now: datetime) -> dict[str, Any]:
+            try:
+                if decision.pr is None:
+                    started = await self._repair(span, judged_sha, slot, now)
+                else:
+                    started = await self._follow_up(span, decision, slot, now)
+            except CheckoutError as exc:
+                started = {"activation_id": None, "reason": f"checkout failed: {exc}"[:300]}
+            self.cases.note(self.config.id, span.id, started["reason"])
+            return started
+
+        request_class = (
+            "new" if decision.pr is None else "unblock" if "changes_requested" in decision.needs else "follow_up"
+        )
+        return Request(
+            job_id=self.config.id,
+            key=f"span:{span.id}",
+            request_class=request_class,
+            role=self.role,
+            reason=decision.reason,
+            start=start,
+            note=lambda said: self.cases.note(self.config.id, span.id, said),
+        )
+
+    def _signal(self, sha: str, label: str) -> dict[str, Any] | None:
+        """What the detector measured about how this test fails. Evidence for the mender,
+        so its absence is no reason not to start."""
+        try:
+            return self.items.signal(sha, label)
+        except MiddenError:
+            return None
+
+    def _context(self, span: Span, name: str, trunk_sha: str, judged_sha: str, **mode: Any) -> dict[str, Any]:
+        config = self.config
+        earlier = self.cases.for_span(config.id, span.id)
+        wip_ref, wip_sha = "", None
+        if not mode.get("follow_up"):
+            for task in self._wip_spans(span):
+                wip_ref = self.wip_ref(task)
+                wip_sha = self.checkout.wip_sha(wip_ref)
+                if wip_sha:
+                    break
+        wip = (
+            f"Firestorm saved unpublished work at {wip_ref} ({wip_sha}). Inspect it with "
+            f"`git log {trunk_sha}..{wip_sha}` and inspect the patches before applying relevant "
+            "commits in order with `git cherry-pick -n`. Keep your changes based on the current base.\n\n"
+            if wip_sha
+            else ""
+        )
+        test_policy = (
+            "open"
+            if config.kind == MEND or span.allow_new_tests or _requests_new_test(span.reason)
+            else "existing_first"
+        )
+        return dict(
+            test_policy=test_policy,
+            repo=config.repo,
+            span=span.id,
+            label=span.label,
+            branch=name,
+            trusted_ref=self.base(span),
+            trusted_sha=trunk_sha,
+            judged_sha=judged_sha,
+            brief=span.reason,
+            wip_sha=wip_sha,
+            wip=wip,
+            goal=config.goal,
+            subgoals=config.subgoals,
+            director_directives=self.service.web_store.director_directives(config.id)
+            if config.kind == SUPERVISE
+            else [],
+            open_sha=span.open_sha,
+            opened_at=span.opened_at.isoformat() if span.opened_at else "",
+            opened_by=span.opened_by,
+            reason=span.reason,
+            absorbed=span.absorbed,
+            signal=self._signal(judged_sha, span.label),
+            midden_url=self.items.commit_url(judged_sha),
+            item_url=self.items.commit_url(judged_sha),
+            ledger_path=config.ledger_path,
+            attempts=[
+                {"attempt": case.attempt, "kind": case.kind, "state": case.state, "pr": case.pr, "detail": case.detail}
+                for case in earlier
+                if case.state != "retired"
+            ],
+            skill=config.skill,
+            login=config.login,
+            author_name=config.author_name,
+            author_email=config.author_email,
+            push_url=f"{config.forgejo_url.rstrip('/')}/{config.repo}.git",
+            hold_label=config.policy.hold_label,
+            **{"branch_sha": None, "follow_up": None, "resumed": False, **mode},
+        )
+
+    def _implementation_instructions(self, context: dict[str, Any]) -> str:
+        if self.config.kind != SUPERVISE:
+            return ""
+        bundle = self.service.bound.bundle
+        return director_context(bundle, context["director_directives"], context["subgoals"]) + fragment(
+            "implementer", bundle, test_policy=context["test_policy"]
+        )
+
+    def _forge_account(self) -> dict[str, str]:
+        config = self.config
+        return {
+            "token": self.token,
+            "host": config.forgejo_url,
+            "repo": config.repo,
+            "user": config.login,
+            "name": config.author_name,
+            "email": config.author_email,
+        }
+
+    async def _repair(self, span: Span, judged_sha: str, slot: int, now: datetime) -> dict[str, Any]:
+        config, policy = self.config, self.config.policy
+        pending = self.service.stopping | self.service.unreleased
+        if any(
+            case.activation_id in pending
+            for task in self._wip_spans(span)
+            for case in self.cases.for_span(config.id, task)
+        ):
+            return {"activation_id": None, "reason": "waiting for the earlier repair's workspace to be saved"}
+        # The head the mender starts from is the forge's, which may be ahead of the one midden judged.
+        trunk_sha = self.checkout.fetch_ref(self.base(span))
+        name = branch(span, policy)
+        self.service.workspace(slot, trunk_sha, role=self.role, branch=name)
+        worktree = self.checkout.prepare_slot(slot, trunk_sha)
+        # A branch left by an attempt that opened no pull request: this one starts from the head,
+        # and is told where the forge's copy is so its push can replace it knowingly.
+        self.checkout.drop_branch(name)
+        context = self._context(span, name, trunk_sha, judged_sha, branch_sha=self.checkout.remote_branch(name))
+        attempt = len(self.cases.for_span(config.id, span.id)) + 1
+        activation_id = self.service.activation_id("mn", span.id, trunk_sha, attempt)
+        reason = await self.service.launch(
+            activation_id=activation_id,
+            task_ref=f"span:{span.id}@{trunk_sha}",
+            tasking=f"Repair {span.label} (flake span {span.id})",
+            worktree=worktree,
+            context=context,
+            now=now,
+            record=lambda **packet: self.cases.start_case(
+                activation_id=activation_id,
+                watch_id=config.id,
+                span=span.id,
+                label=span.label,
+                branch=name,
+                trunk_sha=trunk_sha,
+                attempt=attempt,
+                slot=slot,
+                now=now,
+                **packet,
+            ),
+            forge=self._forge_account(),
+            role=self.role,
+            test_policy=context["test_policy"],
+            test_base=trunk_sha,
+            prompt_prefix=self._implementation_instructions(context)
+            + ("" if "wip" in self.service.bound.inputs[self.role] else context["wip"]),
+        )
+        if reason:
+            return {"activation_id": None, "reason": reason}
+        return {"activation_id": activation_id, "reason": f"repair started in slot {slot}"}
+
+    async def _follow_up(self, span: Span, decision: MendDecision, slot: int, now: datetime) -> dict[str, Any]:
+        config = self.config
+        root = self.cases.latest_session(config.id, span.id, decision.pr)
+        if root and await self.service.alive(root):
+            if not await self.service.stop(root):
+                self.service.stopping.add(root)
+            return {"activation_id": None, "reason": f"{decision.reason}; waiting for its repair session to stop"}
+        if self.service.store.pull_held(config.repo_key, decision.pr):
+            return {"activation_id": None, "reason": "pull request held by another activation"}
+        pr = self.forgejo.pull(decision.pr)
+        if pr.state != "open" or pr.merged:
+            return {"activation_id": None, "reason": "pull request closed during the sweep"}
+        if holds_pull(pr, now=now, policy=config.policy):
+            return {"activation_id": None, "reason": "pull request held in the forge"}
+        fetched = self.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
+        if fetched.head_sha != pr.head_sha:
+            return {"activation_id": None, "reason": "head moved during the sweep"}
+        restack = REBASE in decision.needs
+        if restack or (config.rebase and config.rebase.automatic and CONFLICT in decision.needs):
+            if config.kind == SUPERVISE:
+                fetched = self.rebases.with_fork(pr, fetched, now)
+            result = await self.rebases.start(span, pr, fetched, slot, now, explicit=decision.requested_rebase)
+            if result is not None:
+                return result
+            if restack:
+                return {"activation_id": None, "reason": "rebase request is stale or already handled"}
+        self.service.workspace(slot, pr.head_sha, role=self.role, branch=pr.head_ref)
+        worktree = self.checkout.prepare_slot(slot, pr.head_sha)
+        self.checkout.drop_branch(pr.head_ref)
+        reviews = [review for review in self.forgejo.reviews(pr.number) if review.user != config.login]
+        ci_state, contexts = self.forgejo.ci(pr.head_sha)
+        saved = self.service.saved_session(root)
+        triage = self._ci_triage.get((pr.number, pr.head_sha))
+        context = self._context(
+            span,
+            pr.head_ref,
+            fetched.trusted_sha,
+            span.open_sha,
+            resumed=bool(saved),
+            follow_up={
+                "pr": pr.number,
+                "url": pr.html_url,
+                "title": pr.title,
+                "head_sha": pr.head_sha,
+                "base_sha": fetched.base_sha,
+                "merge_base": fetched.merge_base,
+                "needs": list(decision.needs),
+                "mergeable": not self.rebases.has_conflict(pr),
+                "ci_state": ci_state,
+                "ci_contexts": contexts[:24],
+                **(
+                    {"failed_targets": list(triage.failed_targets), "ci_triage": triage.summary}
+                    if triage and triage.failed_targets
+                    else {}
+                ),
+                "rebase": self.rebases.escalation(pr, fetched.base_sha),
+                "reviews": [
+                    {
+                        "user": r.user,
+                        "state": r.state,
+                        "commit_id": r.commit_id,
+                        "at_head": r.commit_id == pr.head_sha,
+                        "body": r.body[:6000],
+                    }
+                    for r in reviews[-6:]
+                ],
+            },
+        )
+        attempt = len(self.cases.for_span(config.id, span.id)) + 1
+        activation_id = self.service.activation_id("mn", span.id, pr.head_sha, attempt)
+        reason = await self.service.launch(
+            activation_id=activation_id,
+            task_ref=f"span:{span.id}@{pr.head_sha}",
+            tasking=f"Follow up #{pr.number}: {span.label} (flake span {span.id})",
+            worktree=worktree,
+            context=context,
+            now=now,
+            resume=(root, saved) if saved else None,
+            hold_pull=pr.number,
+            record=lambda **packet: self.cases.start_case(
+                activation_id=activation_id,
+                watch_id=config.id,
+                span=span.id,
+                label=span.label,
+                branch=pr.head_ref,
+                trunk_sha=fetched.trusted_sha,
+                attempt=attempt,
+                slot=slot,
+                now=now,
+                kind="follow_up",
+                pr=pr.number,
+                head_sha=pr.head_sha,
+                needs=decision.needs,
+                session_root=root if saved else "",
+                **packet,
+            ),
+            forge=self._forge_account(),
+            role=self.role,
+            prompt_prefix=self._implementation_instructions(context)
+            + (
+                f"CI triage failed targets: {', '.join(triage.failed_targets[:8])}.\n\n"
+                if triage and triage.failed_targets
+                else ""
+            ),
+            test_policy=context["test_policy"],
+            test_base=fetched.head_sha,
+            test_target=fetched.base_sha,
+        )
+        if reason:
+            return {"activation_id": None, "reason": reason}
+        how = "continuing its repair session" if saved else "in a fresh session"
+        return {"activation_id": activation_id, "reason": f"follow-up on #{pr.number} started in slot {slot}, {how}"}
+
+    # -- what becomes of an outcome ------------------------------------------
+
+    async def deliver(self, case: Any, repair: dict[str, Any], now: datetime) -> dict[str, Any]:
+        if case.kind == REBASE:
+            return await self.rebases.collect(case, repair, repair["summary"], now)
+        if case.kind == "follow_up":
+            return await self._delivered_follow_up(case, repair, now)
+        if repair["outcome"] == "no_fix":
+            return await self.service.close(case.activation_id, "no_fix", now, detail=repair["summary"])
+        try:
+            pr = self.forgejo.pull(repair["pr"])
+        except ForgejoError as exc:
+            # Left running: the outcome is durable and the next tick asks the forge again.
+            return {"activation_id": case.activation_id, "state": "running", "detail": str(exc)[:300]}
+        wrong = (
+            "it was opened by " + pr.author
+            if pr.author != self.config.login
+            else "it targets " + pr.base_ref
+            if pr.base_ref != self._base_of(case)
+            else "it is closed"
+            if pr.state != "open" and not pr.merged
+            else ""
+        )
+        if wrong:
+            return await self.service.close(
+                case.activation_id, "failed", now, detail=f"#{pr.number} is not this repair: {wrong}"
+            )
+        return await self.service.close(
+            case.activation_id, "opened", now, pr=pr.number, pr_url=pr.html_url, detail=repair["summary"]
+        )
+
+    def _base_of(self, case: Any) -> str:
+        """The base a case's repair was to be opened against. An item source whose items name
+        their own bases says which, durably: a case may be collected before any sweep has run."""
+        lookup = getattr(self.items, "base_of", None)
+        return (lookup(case.span) if lookup else None) or self.config.trusted_ref
+
+    async def _delivered_follow_up(self, case: Any, repair: dict[str, Any], now: datetime) -> dict[str, Any]:
+        """Whatever the mender says, the pull request's head says whether it pushed."""
+        if repair["outcome"] == "pull_request" and repair["pr"] != case.pr:
+            return await self.service.close(
+                case.activation_id, "failed", now, detail=f"a follow-up on #{case.pr} reported #{repair['pr']}"
+            )
+        try:
+            pr = self.forgejo.pull(case.pr)
+        except ForgejoError as exc:
+            return {"activation_id": case.activation_id, "state": "running", "detail": str(exc)[:300]}
+        moved = pr.head_sha != case.head_sha
+        if moved and pr.state == "open":
+            return await self.service.close(case.activation_id, "updated", now, detail=repair["summary"])
+        if repair["outcome"] == "no_fix" and not moved:
+            return await self.service.close(case.activation_id, "no_change", now, detail=repair["summary"])
+        return await self.service.close(
+            case.activation_id,
+            "failed",
+            now,
+            detail=(
+                f"#{case.pr} is {'merged' if pr.merged else pr.state}"
+                if pr.state != "open"
+                else f"reported a push, but #{case.pr} is still at {case.head_sha[:10]}"
+            ),
+        )
+
+    async def abandoned(self, case: Any, now: datetime, detail: str) -> dict[str, Any]:
+        """A mender that stopped without an outcome may still have done the work: the
+        forge says whether a pull request stands on its branch, or moved."""
+        if case.kind == REBASE:
+            return await self.rebases.collect(case, None, detail, now)
+        try:
+            if case.kind == "follow_up":
+                pr = self.forgejo.pull(case.pr)
+                if pr.state == "open" and pr.head_sha != case.head_sha:
+                    return await self.service.close(
+                        case.activation_id, "updated", now, detail=f"#{case.pr} moved on the forge; {detail}"
+                    )
+                return await self.service.close(case.activation_id, "failed", now, detail=detail)
+            found = [
+                pr
+                for pr in self.forgejo.open_pulls()
+                if self._is_repair(pr, {self._base_of(case)}) and pr.head_ref == case.branch
+            ]
+        except ForgejoError:
+            found = []
+        if found:
+            return await self.service.close(
+                case.activation_id,
+                "opened",
+                now,
+                pr=found[-1].number,
+                pr_url=found[-1].html_url,
+                detail=f"pull request found on the forge; {detail}",
+            )
+        return await self.service.close(case.activation_id, "failed", now, detail=detail)

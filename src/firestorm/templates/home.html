@@ -1,0 +1,153 @@
+{% extends "shell.html" %}
+{% block title %}New session · Firestorm{% endblock %}
+{% block heading %}New session{% endblock %}
+{% block main %}
+{% set before, after = ask.split('{}') %}
+<section class="composer-stage">
+<h1 class="composer-ask">{{ before }}<span class="composer-project">{{ project }}</span>{{ after }}</h1>
+<form class="composer" id="composer">
+<input type="hidden" name="project" value="{{ project }}">
+<input type="hidden" name="mode" value="prime">
+<textarea name="task" required rows="4" placeholder="Describe a task, or a goal to drive to the end" aria-label="Task"></textarea>
+<details class="composer-more"><summary>+ Readable paths</summary><textarea name="readable" rows="2" placeholder="One path per line the agent may read outside its checkout"></textarea></details>
+<div class="composer-bar">
+<div class="composer-settings">
+<div class="composer-options">
+<button type="button" class="composer-chip project-pick-open" title="The repository the agent works in"><span>{{ project }}</span><span aria-hidden="true">▾</span></button>
+<button type="button" class="composer-chip role-pick-open" title="How the agent works"><span>{{ modes['prime']['label'] }}</span><span aria-hidden="true">▾</span></button>
+</div>
+<div class="composer-options composer-model-options">
+<select name="model" class="composer-chip" aria-label="Model and provider" title="{{ default_chat_model.provider }}/{{ default_chat_model.model }}">
+  <option value="{{ default_chat_model.provider }}/{{ default_chat_model.model }}">{{ default_chat_model.provider }}/{{ default_chat_model.model }}</option>
+</select>
+<select name="thinking" class="composer-chip" aria-label="Effort" title="Reasoning effort for this conversation">
+  {% for effort in effort_levels %}<option value="{{ effort }}"{% if effort == default_chat_model.thinking %} selected{% endif %}>{{ 'Extra high' if effort == 'xhigh' else effort|capitalize }} effort</option>{% endfor %}
+</select>
+</div>
+</div>
+<button type="submit">Start</button>
+</div>
+<p class="composer-status muted" role="status"></p>
+</form>
+</section>
+{% if storms %}<section class="storm-cards" aria-label="Storms"><h2>Storms in {{ project }}</h2><ul>{% for storm in storms %}<li><a href="/jobs/{{ storm['id']|urlencode }}">{{ storm['title'] }}</a> <span class="activity activity-{{ 'live' if storm['live'] else storm['activity']|replace(' ', '-') }}">{{ storm['activity'] }}</span>{% if storm['grade'] %} <span class="grade grade-{{ storm['grade'] }}" title="{{ storm['summary'] or '' }}">{{ storm['grade'] }}</span>{% endif %}{% if storm['delta'] is not none %} <span class="burndown-delta" title="Change in its active burndown ledgers since tracking began">Δ {{ '%+d'|format(storm['delta']) }}</span>{% endif %}</li>{% endfor %}</ul></section>{% endif %}
+<dialog class="composer-modal project-pick" aria-labelledby="project-pick-title"><div class="modal-body">
+<h2 id="project-pick-title">Pick a project</h2>
+<div class="project-list" role="menu">
+{% for item in projects %}{% if item['error'] %}<a role="menuitemradio" aria-disabled="true" aria-checked="false" class="project-broken"><span>{{ item['name'] }}</span><small>{{ item['error'] }}</small></a>{% else %}<a role="menuitemradio" aria-checked="{{ 'true' if item['name'] == project else 'false' }}" href="/?project={{ item['name']|urlencode }}" data-project="{{ item['name'] }}"><span>{{ item['name'] }}</span><small>{{ item['path'] or item['forge'] }} · {{ item['trusted_ref'] }}</small></a>{% endif %}{% endfor %}
+</div>
+<div class="modal-actions"><button type="button" class="modal-secondary project-add-open">+ Add project…</button><button type="button" class="modal-secondary modal-close">Close</button></div>
+</div></dialog>
+<dialog class="composer-modal role-pick" aria-labelledby="role-pick-title"><div class="modal-body">
+<h2 id="role-pick-title">How should it work?</h2>
+<div class="project-list" role="menu">
+{% for mode, shape in modes.items() %}<a role="menuitemradio" href="#" aria-checked="{{ 'true' if mode == 'prime' else 'false' }}" data-mode="{{ mode }}"><span>{{ shape['label'] }}</span><small>{{ shape['does'] }}</small></a>{% endfor %}
+</div>
+<div class="modal-actions"><button type="button" class="modal-secondary modal-close">Close</button></div>
+</div></dialog>
+<dialog class="composer-modal project-add" aria-labelledby="project-add-title"><form method="dialog" class="modal-body project-add-form">
+<h2 id="project-add-title">Add a project</h2>
+<label>Checkout <input name="path" required placeholder="/home/you/src/repository" autocomplete="off" spellcheck="false"><small>A path on the Firestorm host. Its repository, forge and trusted branch are read from the checkout's origin; agents work in a clone of their own, never in it.</small></label>
+<p class="project-add-status muted" role="status"></p>
+<div class="modal-actions"><button type="button" class="modal-secondary modal-close">Cancel</button><button type="submit">Add project</button></div>
+</form></dialog>
+{% endblock %}
+{% block scripts %}<script>
+(() => {
+  const form = document.querySelector('#composer'), field = form.elements.project;
+  const chip = document.querySelector('.project-pick-open');
+  const picker = document.querySelector('.project-pick'), adder = document.querySelector('.project-add');
+  const adding = adder.querySelector('form'), input = adding.elements;
+  const items = [...picker.querySelectorAll('[data-project]')];
+  const roleChip = document.querySelector('.role-pick-open'), roles = document.querySelector('.role-pick');
+  const modes = [...roles.querySelectorAll('[data-mode]')];
+  const modelPicker = form.elements.model;
+  async function refreshModels() {
+    try {
+      const response = await fetch('/api/models', {cache: 'no-store'});
+      if (!response.ok) return;
+      const {models} = await response.json(), selected = modelPicker.value;
+      if (!models.length) return;
+      const groups = new Map();
+      for (const model of models) {
+        if (!groups.has(model.provider)) {
+          const group = document.createElement('optgroup');
+          group.label = model.provider;
+          groups.set(model.provider, group);
+        }
+        const id = `${model.provider}/${model.model}`;
+        groups.get(model.provider).append(new Option(id, id));
+      }
+      modelPicker.replaceChildren(...groups.values());
+      modelPicker.value = selected;
+    } catch {
+      // The default remains usable if Pi's catalog cannot be loaded.
+    }
+  }
+  modelPicker.addEventListener('change', () => { modelPicker.title = modelPicker.value; });
+  void refreshModels();
+  // Either modal closes from its own button, from Escape, or from a click on the cape around it.
+  for (const modal of [picker, adder, roles]) {
+    modal.addEventListener('click', event => { if (event.target === modal) modal.close(); });
+    for (const button of modal.querySelectorAll('.modal-close')) button.addEventListener('click', () => modal.close());
+  }
+  chip.addEventListener('click', () => picker.showModal());
+  roleChip.addEventListener('click', () => roles.showModal());
+  // Pick how the agent works in place: the chip and the form follow it.
+  for (const item of modes) item.addEventListener('click', event => {
+    event.preventDefault();
+    form.elements.mode.value = item.dataset.mode;
+    roleChip.querySelector('span').textContent = item.querySelector('span').textContent;
+    for (const other of modes) other.setAttribute('aria-checked', String(other === item));
+    roles.close();
+  });
+  // Pick a project in place: the question, the chip, the form and the address all follow it.
+  function pick(name) {
+    field.value = name;
+    chip.querySelector('span').textContent = name;
+    document.querySelector('.composer-project').textContent = name;
+    for (const item of items) item.setAttribute('aria-checked', String(item.dataset.project === name));
+    history.replaceState(null, '', `/?project=${encodeURIComponent(name)}`);
+    picker.close();
+  }
+  for (const item of items) item.addEventListener('click', event => { event.preventDefault(); pick(item.dataset.project); });
+  picker.querySelector('.project-add-open').addEventListener('click', () => {
+    picker.close();
+    adder.showModal();
+    input.path.focus();
+  });
+  adding.addEventListener('submit', async event => {
+    event.preventDefault();
+    const status = adding.querySelector('.project-add-status');
+    status.textContent = 'Adding…';
+    try {
+      const response = await fetch('/api/projects', {method: 'POST', headers: {'content-type': 'application/json'},
+        body: JSON.stringify(Object.fromEntries(new FormData(adding)))});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'could not add it');
+      location.href = `/?project=${encodeURIComponent(result.project.name)}`;
+    } catch (error) { status.textContent = `Could not add the project: ${error.message}`; }
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const status = form.querySelector('.composer-status'), data = new FormData(form);
+    const modelId = String(data.get('model')), separator = modelId.indexOf('/');
+    const chatModel = {provider: modelId.slice(0, separator), model: modelId.slice(separator + 1), thinking: data.get('thinking')};
+    form.querySelector('button[type=submit]').disabled = true;
+    status.textContent = 'Starting…';
+    try {
+      const response = await fetch('/api/agents', {method: 'POST', headers: {'content-type': 'application/json'},
+        body: JSON.stringify({task: data.get('task'), project: data.get('project'), mode: data.get('mode'),
+          chat_model: chatModel,
+          readable: String(data.get('readable') || '').split('\n').map(line => line.trim()).filter(Boolean)})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'could not start it');
+      location.assign(result.url);
+    } catch (error) {
+      status.textContent = `Could not start: ${error.message}`;
+      form.querySelector('button[type=submit]').disabled = false;
+    }
+  });
+  form.elements.task.addEventListener('keydown', event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) form.requestSubmit(); });
+})();
+</script>{% endblock %}

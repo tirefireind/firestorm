@@ -1,0 +1,40 @@
+{% if kind == "idle" -%}
+Nothing of yours is in flight: no implementer running or queued, no pull request of yours waiting on review or CI, no prime under you working, and no question to the director open. Dispatch the next work, ask the director with firestorm_consult if you need a decision, or finish.{% if unaccounted %} Unaccounted open debt rows remain: {{ unaccounted }}.{% endif %}
+{% elif kind == "no_ledgers" -%}
+Your tracked ledgers: none; if your goal is measured by ledgers, track_ledger them on your working branch.
+{% elif kind == "convergence" -%}
+CONVERGENCE WARNING: Your last {{ merge_count }} merges ({{ commits }}{% if merge_count > 4 %}, ...{% endif %}) retired 0 tracked burndown rows. Check which ledgers and plan items serve your objective. Prioritize the changes that retire in-scope debt and the steps required to unblock them. Prune obsolete tasks with ledger_discard.{% if spots %} Tracked hotspots for reference: {{ spots }}.{% endif %}
+{% elif kind == "burned_down" -%}
+The tracked burndown rows and plan are clear. Verify that the assigned objective and its completion criteria are met, then call finish {summary}.
+{% elif kind == "allocation" -%}
+You have {{ used }}/{{ capacity }} assignment tokens in use ({{ buckets }}).{% if reserved %} The pool reserves one token for a finisher.{% endif %}
+Finish existing work first. Pending requests hold tokens. After stopping a task, wait for Firestorm to confirm the stop before requesting a replacement. Review, CI and conflict follow-ups reuse the task's token. Use spawn_task with pr to spend a finisher token on an unassigned pull request. Close abandoned or completed report-only tasks with stop_task to free their tokens. Spend an implementer token on a new pull request or a prime token on a child goal only when doing so advances the goal without delaying a finish.
+{% elif kind == "standing" -%}
+{% if restated -%}
+Your subgoals were restated. The subgoals below supersede any earlier ones: adjust this turn to them and drop work that only served the old ones.
+
+{% endif -%}
+<objective>
+{{ goal }}
+</objective>
+
+{% if subgoals -%}
+<subgoals>
+{% for subgoal in subgoals -%}
+{{ loop.index }}. {{ subgoal }}
+{% endfor -%}
+</subgoals>
+
+{% endif -%}
+Grade the current turn after acting and before you end it, including turns prompted directly by the director.
+- Continuation: this goal persists across turns. Ship useful partial changes as the branch moves toward it.
+- Progress: record progress for an aligned merge, in-scope ledger rows retired since the previous grade, or aligned work this turn dispatched or unblocked. Examples include spawn_task, rerun_ci, close_pull, dismiss_review and rebase_pull when they move the objective forward.
+- Verified wait: check that aligned tasks or pull requests are in flight, or that an open consultation holds them, and that there is no safe independent work to dispatch.
+- No progress: status narration or plan edits alone leave the work unchanged. Take the next concrete action when one is available.
+- Focus: Apply the goal's scope before ranking or dispatching work. Name in focus_ledgers only nonzero ledgers that directly measure the work assigned in your objective, current subgoals or director's directions. Use remaining count only among in-scope ledgers: favor finishing the smallest nonzero ledger or owner family while keeping required enabling work moving. Auxiliary counters and ledgers owned by a different effort are context. Retire the underlying debt and cite its actual removal when counting progress.
+- Fidelity: an action is aligned when it advances the assigned objective or is required to unblock an in-scope change.
+- The grade also records the leading ledger's handoff. Keep the grade for independent progress accurate when that handoff is uncovered. Use the named next action to repair the gap.
+- Blocked: record a concrete blocker when no aligned action can move. Track repeatable external blockers with their repair target and run evidence. Consult the director when an actual permission, priority, or policy decision is needed.
+- Hygiene: prune obsolete, subsumed or out-of-scope plan items with ledger_discard (superseded_by the item that absorbed them); never integrate them at nothing or rewrite their done to say superseded.
+Record the grade with grade_turn {grade, summary, focus_ledgers?, focus_items?}: the in-scope ledgers (up to five) and plan items (up to eight) you are driving now.
+{% endif -%}
