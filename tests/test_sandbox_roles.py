@@ -1,0 +1,189 @@
+"""Every role Firestorm starts runs inside a sandbox and receives only its declared checks and manifests."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from firestorm.bundles.personas import ALL_ROLES
+from firestorm.runtime.activation import ActivationManager
+from firestorm.runtime.runner_host import RunnerHost, sandbox_kind
+from firestorm.runtime.runner_main import _parser
+from firestorm.runtime.worker_checks import default_ship_when_green_packet
+
+
+def _manager(tmp_path):
+    manager = ActivationManager(instance_root=tmp_path / "instance", runner_command=["runner"])
+    launched = {}
+    manager.tmux = type(
+        "Tmux",
+        (),
+        {
+            "session_name": staticmethod(lambda activation_id: activation_id),
+            "launch": lambda self, **kwargs: launched.update(kwargs),
+        },
+    )()
+    return manager, launched
+
+
+def _required(aid: str) -> list[str]:
+    return [
+        "--activation-id",
+        aid,
+        "--cwd",
+        "c",
+        "--session-dir",
+        "s",
+        "--journal",
+        "j",
+        "--control-socket",
+        "c.sock",
+        "--events-socket",
+        "v.sock",
+        "--activation-token-file",
+        "t",
+    ]
+
+
+def _host(tmp_path, activation_id: str, role: str, **extra) -> RunnerHost:
+    return RunnerHost(
+        activation_id=activation_id,
+        role=role,
+        cwd=tmp_path,
+        session_dir=tmp_path / "s",
+        journal_path=tmp_path / "j.jsonl",
+        control_socket=tmp_path / "c.sock",
+        events_socket=tmp_path / "v.sock",
+        bazel_cache_dir=tmp_path / "cache",
+        **extra,
+    )
+
+
+@pytest.mark.parametrize("role", [role for role in ALL_ROLES if role != "worker"])
+def test_every_role_runs_sandboxed(role: str) -> None:
+    assert sandbox_kind(role) is not None
+
+
+def test_a_primes_auditor_reads_as_its_prime_does() -> None:
+    assert sandbox_kind("watchdog") == sandbox_kind("supervisor")
+    assert sandbox_kind("search") == "supervisor"
+
+
+def test_a_primes_auditor_launches_as_its_watch_starts_it(tmp_path) -> None:
+    manager, launched = _manager(tmp_path)
+    manager.launch(
+        activation_id="wd-1",
+        cwd=tmp_path,
+        role="watchdog",
+        task_ref="watchdog:sv-x",
+        bazel_cache_dir=tmp_path / "cache",
+        readable_paths=[tmp_path / "book"],
+    )
+    command = launched["command"]
+    assert command[command.index("--role") + 1] == "watchdog"
+    [tools] = [part for part in command if part.startswith("--pi-arg=read")]
+    assert tools.startswith("--pi-arg=read,grep,find,ls,firestorm_log,firestorm_look,firestorm_watchdog")
+    assert not any(
+        "bash" in part or "firestorm_supervise" in part for part in command if part.startswith("--pi-arg=read")
+    )
+    assert str(tmp_path / "book") in command
+    _host(tmp_path, "wd-1", "watchdog", readable_paths=(tmp_path / "book",))
+
+
+def test_worker_checks_and_command_guard_reach_pi_and_translate_ship_when_green(tmp_path) -> None:
+    manager, launched = _manager(tmp_path)
+    base = "a" * 40
+    path = tmp_path / "tools" / "focused" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("# Focused work\n")
+    guard_json = json.dumps({"linear_git": True, "exclude_build_tags": ["gpu"]})
+    manager.launch(
+        activation_id="mn-1",
+        cwd=tmp_path,
+        role="mender",
+        task_ref="span:1@x",
+        bazel_cache_dir=tmp_path / "cache",
+        ship_when_green=True,
+        guard_json=guard_json,
+        test_policy="existing_first",
+        test_base=base,
+        skill_paths=(path.relative_to(tmp_path),),
+    )
+    cmd = launched["command"]
+    assert "--ship-when-green" not in cmd
+    assert cmd[cmd.index("--worker-checks") + 1] == default_ship_when_green_packet()
+    assert cmd[cmd.index("--command-guard") + 1] == guard_json
+    assert "--pi-arg=--no-skills" in cmd
+    assert cmd[cmd.index("--pi-arg=--skill") + 1] == f"--pi-arg={path}"
+    policy = cmd.index("--test-policy")
+    assert cmd[policy : policy + 4] == ["--test-policy", "existing_first", "--test-base", base]
+    manager.launch(
+        activation_id="mn-2", cwd=tmp_path, role="mender", task_ref="span:2@x", bazel_cache_dir=tmp_path / "cache"
+    )
+    assert "--worker-checks" not in launched["command"] and "--command-guard" not in launched["command"]
+    assert "--pi-arg=--no-skills" in launched["command"] and "--pi-arg=--skill" not in launched["command"]
+
+    parsed = _parser().parse_args(
+        [*_required("mn-1"), "--worker-checks", default_ship_when_green_packet(), "--command-guard", guard_json]
+    )
+    assert parsed.worker_checks == default_ship_when_green_packet() and parsed.command_guard == guard_json
+    assert not _parser().parse_args(_required("mn-1")).worker_checks
+
+    env = _host(tmp_path, "mn-1", "mender", ship_when_green=True, guard_json=guard_json).pi_environment()
+    assert "FIRESTORM_SHIP_WHEN_GREEN" not in env
+    rules = json.loads(env["FIRESTORM_WORKER_CHECKS"])["rules"]
+    assert any("--runs_per_test" in r["match"] for r in rules) and any(
+        "--flaky_test_attempts" in r["match"] for r in rules
+    )
+    assert json.loads(env["FIRESTORM_COMMAND_GUARD"]) == {"linear_git": True, "exclude_build_tags": ["gpu"]}
+    env_policy = _host(tmp_path, "mn-1", "mender", test_policy="existing_first", test_base=base).pi_environment()
+    assert (env_policy["FIRESTORM_TEST_POLICY"], env_policy["FIRESTORM_TEST_BASE"]) == ("existing_first", base)
+    assert "FIRESTORM_WORKER_CHECKS" not in _host(tmp_path, "mn-1", "mender").pi_environment()
+
+
+def test_a_heads_own_actions_reach_its_tool_whole_from_the_runner(tmp_path) -> None:
+    manifest = tmp_path / "actions.json"
+    manifest.write_text('{"version": 1, "actions": {"retire_pull": {}}}')
+    manager, launched = _manager(tmp_path)
+    manager.launch(
+        activation_id="sv-1",
+        cwd=tmp_path,
+        role="supervisor",
+        task_ref="goal:sv-x",
+        bazel_cache_dir=tmp_path / "cache",
+        actions_manifest=manifest,
+    )
+    assert launched["command"][launched["command"].index("--actions-manifest") + 1] == str(manifest)
+    with pytest.raises(ValueError, match="for a supervisor's head"):
+        manager.launch(
+            activation_id="mn-1",
+            cwd=tmp_path,
+            role="mender",
+            task_ref="span:1@x",
+            bazel_cache_dir=tmp_path / "cache",
+            actions_manifest=manifest,
+        )
+    assert _parser().parse_args([*_required("sv-1"), "--actions-manifest", str(manifest)]).actions_manifest == manifest
+    assert (
+        _host(tmp_path, "sv-1", "supervisor", actions_manifest=manifest).pi_environment()["FIRESTORM_ACTIONS_MANIFEST"]
+        == manifest.read_text()
+    )
+
+
+def test_the_interactive_implementer_can_build_and_edit_without_storm_control(tmp_path) -> None:
+    manager, launched = _manager(tmp_path)
+    manager.launch(
+        activation_id="im-1",
+        cwd=tmp_path,
+        role="implementer",
+        task_ref="goal:sv-x",
+        bazel_cache_dir=tmp_path / "cache",
+        forge_file=tmp_path / "forge.json",
+    )
+    command = launched["command"]
+    tools = next(part.removeprefix("--pi-arg=").split(",") for part in command if part.startswith("--pi-arg=read"))
+    assert {"bash", "edit", "write", "firestorm_look", "firestorm_consult", "firestorm_ci_diagnostics"} <= set(tools)
+    assert "firestorm_supervise" not in tools and "firestorm_submit_repair" not in tools
+    assert "--worker-checks" not in command and "--ship-when-green" not in command
+    assert sandbox_kind("implementer") == "source"

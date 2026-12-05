@@ -1,0 +1,5 @@
+#!/bin/sh
+# Firestorm's agents' bazel: every invocation, from any process in the sandbox, is checked as the agent's
+# own bazel commands are (pi/src/bazel_guard.ts), then run by the real bazel further down PATH.
+here=$(dirname "$(readlink -f "$0")")
+exec "${FIRESTORM_NODE:-node}" "$here/../src/bazel_shim.ts" "$@"

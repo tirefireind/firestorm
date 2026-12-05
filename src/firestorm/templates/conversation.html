@@ -1,0 +1,97 @@
+{% extends "shell.html" %}
+{% block title %}{{ conversation['title'] }} · Firestorm{% endblock %}
+{% block head_title %}
+<h1 class="masthead-title">{{ conversation['title'] }}</h1>
+<nav class="masthead-nav">
+  {% if not closed %}<button type="button" id="close-conversation">Close conversation</button>{% endif %}
+</nav>
+{% endblock %}
+{% block main %}
+<div class="conversation-meta">
+  <p>{{ role }} · {% if closed %}{{ 'Closing…' if session and session['status'] in ('running', 'unknown') else 'Closed' }}
+    {% elif conversation['state'] == 'paused' %}Paused{% elif session %}{{ session['status']|capitalize }}{% else %}Queued{% endif %}</p>
+  {% if storms %}
+  <form id="conversation-storm">
+    <label for="storm-membership">Storm</label>
+    <select id="storm-membership" name="storm_id">
+      <option value="">Independent</option>
+      {% for storm in storms %}
+      <option value="{{ storm['id'] }}"{% if storm['id'] == conversation['storm_id'] %} selected{% endif %}>{{ storm['title'] }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" disabled>Save</button>
+  </form>
+  {% endif %}
+  {% if history or focused_session %}
+  <details class="conversation-history">
+    <summary>Sessions</summary>
+    <ul>
+      {% if focused_session %}<li><a href="/conversations/{{ conversation['id']|urlencode }}">Latest session</a></li>{% endif %}
+      {% for activation in history %}<li>
+        <a href="/conversations/{{ conversation['id']|urlencode }}?{{ {'session': activation['id']}|urlencode }}">{{ activation['started_at'] }} · {{ activation['status'] }}</a>
+      </li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</div>
+<p id="conversation-status" class="muted" role="status" hidden></p>
+{% if transcript_url %}
+<iframe class="conversation-frame" title="Conversation with {{ conversation['title'] }}" src="{{ transcript_url }}"></iframe>
+{% elif not closed %}
+<p class="muted">Waiting for an agent.</p>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+const conversationId = {{ conversation['id']|tojson }};
+const api = `/api/conversations/${encodeURIComponent(conversationId)}`;
+const closeButton = document.querySelector('#close-conversation');
+const stormForm = document.querySelector('#conversation-storm');
+const status = document.querySelector('#conversation-status');
+
+async function updateConversation(button, action, url, options) {
+  button.disabled = true;
+  status.hidden = true;
+  try {
+    const response = await fetch(url, options);
+    if (!response.ok) throw new Error((await response.json()).error || `Unable to ${action}`);
+    location.reload();
+  } catch (error) {
+    status.textContent = error.message;
+    status.hidden = false;
+    button.disabled = false;
+  }
+}
+
+closeButton?.addEventListener('click', () => updateConversation(closeButton, 'close the conversation', `${api}/close`, {method: 'POST'}));
+if (stormForm) {
+  const storm = stormForm.elements.storm_id;
+  const save = stormForm.querySelector('button');
+  const original = storm.value;
+  storm.addEventListener('change', () => { save.disabled = storm.value === original; });
+  stormForm.addEventListener('submit', event => {
+    event.preventDefault();
+    updateConversation(save, 'change the storm', api, {
+      method: 'PATCH', headers: {'content-type': 'application/json'}, body: JSON.stringify({storm_id: storm.value || null})
+    });
+  });
+}
+
+const owner = {{ conversation['job_id']|tojson }};
+const initial = {{ (session['id'] if session else none)|tojson }};
+const wasArchived = {{ (session is not none and session['status'] == 'archived')|tojson }};
+const wasClosed = {{ closed|tojson }};
+const focused = {{ focused_session|tojson }};
+const terminal = new Set({{ ['archived', 'done', 'stopped']|tojson }});
+if (!wasClosed || (initial && !wasArchived)) {
+  liveFeed(`/ws/jobs/${encodeURIComponent(owner)}/sessions`, {message: packet => {
+    if (packet.type !== 'sessions') return;
+    const id = focused || packet.current_session_id;
+    const current = packet.sessions.find(session => session.id === id);
+    if (id !== initial || Boolean(current?.status === 'archived') !== wasArchived || terminal.has(packet.job_state) !== wasClosed) {
+      location.reload();
+    }
+  }});
+}
+</script>
+{% endblock %}

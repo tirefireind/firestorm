@@ -1,0 +1,16 @@
+/* Firestorm is a viewport-sized operations UI; keep TireFire's type and colors. */
+body {
+  max-width: none;
+  margin: 0;
+}
+
+/* TireFire's reset zeroes every element's padding and gives back only `ul`'s, so an `ol`'s markers
+   hang outside whatever box holds it (a chat message, a ledger's rows). Give numbered lists room. */
+ol {
+  padding-left: 2em;
+}
+
+.pane-close {
+  min-width: 2.4rem;
+  font-size: .8rem;
+}

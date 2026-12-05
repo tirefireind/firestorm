@@ -1,0 +1,2 @@
+# Inline SQL left in Firestorm: calls to .execute/.executemany/.executescript per file.
+# REMOVE-ONLY. tests/test_inline_sql.py holds it; lower a count when you move its SQL into anosqlc.

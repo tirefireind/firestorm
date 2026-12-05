@@ -1,0 +1,207 @@
+"""Separate bounded dispatcher commands from owner chat and event access."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+
+class RunnerRejected(RuntimeError):
+    """The runner explicitly declined a command before accepting it."""
+
+
+class RunnerSuspended(RunnerRejected):
+    """A worker message is durable in web state and awaits an execution permit."""
+
+
+class DriverClient:
+    """Only the runner's bounded operational interface is available here."""
+
+    def __init__(self, driver_socket: Path) -> None:
+        self.driver_socket = driver_socket
+
+    async def _request(self, socket_path: Path, request: dict[str, Any]) -> dict[str, Any]:
+        reader, writer = await asyncio.open_unix_connection(socket_path)
+        try:
+            writer.write(json.dumps(request, ensure_ascii=False).encode() + b"\n")
+            await writer.drain()
+            line = await reader.readline()
+            if not line:
+                raise ConnectionError("runner closed the command socket without a response")
+            return json.loads(line)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def summary(self) -> dict[str, Any]:
+        """Read the deliberately bounded driver projection, never the event stream."""
+        result = await self._request(self.driver_socket, {"operation": "summary"})
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner summary failed"))
+        return result["summary"]
+
+    async def start_activation(
+        self,
+        *,
+        activation_id: str,
+        role: str,
+        task_ref: str | None,
+        task_revision: int | None = None,
+        message: str,
+    ) -> dict[str, Any]:
+        """Submit the one bounded initial prompt to an activation-bound runner."""
+        result = await self._request(
+            self.driver_socket,
+            {
+                "operation": "start_activation",
+                "command_id": f"initial:{activation_id}",
+                "role": role,
+                "task_ref": task_ref,
+                "task_revision": task_revision,
+                "message": message,
+            },
+        )
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner rejected activation start"))
+        return result
+
+    async def initial_status(self) -> dict[str, Any]:
+        """Read only the initial command disposition from the bounded driver socket."""
+        result = await self._request(self.driver_socket, {"operation": "initial_status"})
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner initial status failed"))
+        return {"status": result["status"], "result": result.get("result")}
+
+    async def stop_after_settled(self, activation_id: str) -> dict[str, Any]:
+        """Ask the bound runner to end only after its last accepted turn settles."""
+        result = await self._request(
+            self.driver_socket,
+            {
+                "operation": "stop_after_settled",
+                "command_id": f"stop:{activation_id}",
+            },
+        )
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner rejected stop request"))
+        return {"command_id": result["command_id"], "status": result["status"]}
+
+    async def interrupt_activation(
+        self,
+        *,
+        activation_id: str,
+        outcome: str,
+        role: str,
+        task_ref: str | None,
+        task_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Fence a bound activation and ask Pi to clear queued work and abort its turn."""
+        result = await self._request(
+            self.driver_socket,
+            {
+                "operation": "interrupt_activation",
+                "command_id": f"interrupt:{activation_id}",
+                "outcome": outcome,
+                "role": role,
+                "task_ref": task_ref,
+                "task_revision": task_revision,
+            },
+        )
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner rejected interrupt request"))
+        return {"command_id": result["command_id"], "status": result["status"]}
+
+
+class RunnerClient(DriverClient):
+    """Owner-facing client with full event tail and message delivery access."""
+
+    def __init__(self, control_socket: Path, events_socket: Path, driver_socket: Path | None = None) -> None:
+        super().__init__(driver_socket or control_socket.with_name("driver.sock"))
+        self.control_socket = control_socket
+        self.events_socket = events_socket
+
+    async def snapshot(self) -> dict[str, Any]:
+        result = await self._request(self.control_socket, {"operation": "snapshot"})
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner snapshot failed"))
+        return result["snapshot"]
+
+    async def context_usage(self) -> dict[str, Any] | None:
+        return (await self.context_details()).get("context_usage")
+
+    async def context_details(self) -> dict[str, Any]:
+        result = await self._request(self.control_socket, {"operation": "context_usage"})
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner context usage failed"))
+        return result
+
+    async def send_message(
+        self, command_id: str, message: str, attachments: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        result = await self._request(
+            self.control_socket,
+            {
+                "operation": "send_message",
+                "command_id": command_id,
+                "message": message,
+                "attachments": attachments or [],
+            },
+        )
+        if not result.get("ok"):
+            error = result.get("error", "runner command failed")
+            if any(
+                reason in error
+                for reason in (
+                    "activation budget reached; no new Pi command accepted",
+                    "activation runner is interrupted; no new Pi command accepted",
+                    "activation runner is not running",
+                )
+            ):
+                raise RunnerRejected(error)
+            if "storm execution is suspended" in error:
+                raise RunnerSuspended(error)
+            raise RuntimeError(error)
+        return result
+
+    async def send_notice(self, command_id: str, message: str) -> dict[str, Any]:
+        result = await self._request(
+            self.control_socket,
+            {
+                "operation": "send_notice",
+                "command_id": command_id,
+                "message": message,
+            },
+        )
+        if not result.get("ok"):
+            if result.get("error") == "unsupported operation":
+                # Existing runners stay up across a dispatcher release.
+                return await self.send_message(command_id, message)
+            raise RuntimeError(result.get("error", "runner rejected Firestorm update"))
+        return result
+
+    async def cancel_tool_call(self, command_id: str, tool_call_id: str) -> dict[str, Any]:
+        result = await self._request(
+            self.control_socket,
+            {
+                "operation": "cancel_tool_call",
+                "command_id": command_id,
+                "tool_call_id": tool_call_id,
+            },
+        )
+        if not result.get("ok"):
+            raise RunnerRejected(result.get("error", "runner rejected tool cancellation"))
+        return result
+
+    async def tail(self, after: int = 0) -> AsyncIterator[dict[str, Any]]:
+        # Tool output can exceed asyncio's 64 KiB default line limit.
+        reader, writer = await asyncio.open_unix_connection(self.events_socket, limit=(24 << 20) + 1)
+        writer.write(json.dumps({"operation": "tail", "after": after}).encode() + b"\n")
+        await writer.drain()
+        try:
+            while line := await reader.readline():
+                yield json.loads(line)
+        finally:
+            writer.close()
+            await writer.wait_closed()

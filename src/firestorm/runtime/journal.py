@@ -1,0 +1,104 @@
+"""Append-only activation event journal with monotonically ordered records."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+class EventJournal:
+    """One process writer and multiple replay readers for a single activation."""
+
+    def __init__(self, path: Path, activation_id: str) -> None:
+        self.path = path
+        self.activation_id = activation_id
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._sequence = self._recover_tail()
+        os.chmod(self.path, 0o600)
+
+    def _recover_tail(self) -> int:
+        if not self.path.exists():
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+            return 0
+        last_sequence = 0
+        good_offset = 0
+        with self.path.open("r+b") as stream:
+            while line := stream.readline():
+                if not line.endswith(b"\n"):
+                    stream.truncate(good_offset)
+                    break
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"corrupt journal record at byte {good_offset}") from exc
+                expected = last_sequence + 1
+                if event.get("activation_id") != self.activation_id or event.get("sequence") != expected:
+                    raise ValueError(f"invalid journal identity or sequence at byte {good_offset}")
+                last_sequence = expected
+                good_offset = stream.tell()
+        return last_sequence
+
+    @staticmethod
+    def _timestamp() -> str:
+        return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+    def append(self, event: dict[str, Any], *, durable: bool = False) -> dict[str, Any]:
+        with self._lock:
+            self._sequence += 1
+            record = {
+                **event,
+                "activation_id": self.activation_id,
+                "sequence": self._sequence,
+                "recorded_at": self._timestamp(),
+            }
+            line = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+            previous_size = os.fstat(fd).st_size
+            try:
+                view = memoryview(line)
+                while view:
+                    view = view[os.write(fd, view) :]
+                if durable:
+                    os.fsync(fd)
+            except BaseException:
+                # A full filesystem can leave half a JSON record behind. Keep
+                # the old tail readable so the runner and web feed can resume.
+                os.ftruncate(fd, previous_size)
+                self._sequence -= 1
+                raise
+            finally:
+                os.close(fd)
+            return record
+
+    @property
+    def sequence(self) -> int:
+        return self._sequence
+
+    def read_after(self, sequence: int, *, limit: int = 256) -> list[dict[str, Any]]:
+        records = []
+        with self.path.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break  # Another thread is still appending this record.
+                record = json.loads(line)
+                if record["sequence"] > sequence:
+                    records.append(record)
+                    if len(records) >= limit:
+                        break
+        return records
+
+    def iter_after(self, sequence: int) -> Iterator[dict[str, Any]]:
+        with self.path.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                record = json.loads(line)
+                if record["sequence"] > sequence:
+                    yield record

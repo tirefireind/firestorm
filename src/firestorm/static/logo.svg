@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512" role="img" aria-label="firestorm">
+  <!-- TireFire livery, in marge's lane vocabulary. A firestorm is a fire big enough
+       to make its own weather, so the mark is a fire whirl: agent lanes wound into
+       one leaning column, red at the top heating down through orange to amber, whose
+       last lane turns and runs down into the floor — the one landing all that churn
+       is for. The flung embers are the work the storm spins off; the favicon drops
+       them, because at 16px they read as dirt. -->
+
+  <!-- floor -->
+  <rect x="6" y="88" width="88" height="3" rx="1.5" fill="#171426"/>
+
+  <!-- the whirl, widest at the top, leaning back over its own foot -->
+  <g fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#bb2d2e" d="M10,14 H86"/>
+    <path stroke="#bb2d2e" d="M27,26 H85"/>
+    <path stroke="#ca4f1f" d="M36,38 H80"/>
+    <path stroke="#ca4f1f" d="M39,50 H69"/>
+    <path stroke="#eeb922" d="M38,62 H56"/>
+    <!-- touchdown -->
+    <path stroke="#eeb922" d="M44,74 H38 Q36,74 36,77 V86"/>
+  </g>
+
+  <!-- embers -->
+  <circle cx="80" cy="62" r="4" fill="#eeb922"/>
+  <circle cx="18" cy="42" r="4" fill="#ca4f1f"/>
+  <circle cx="68" cy="78" r="3" fill="#bb2d2e"/>
+</svg>

@@ -1,0 +1,396 @@
+# Workflow sources and their watches
+
+A campaign works a Tattle queue. A workflow may instead declare a **source**: where its work comes from. The dispatcher polls a source on its schedule, or sooner when something outside asks, and starts the agents that what it finds calls for. There are five kinds. `forgejo_pull_requests` gets every reviewable pull request reviewed, and most of this page is about it. `midden_flake_spans` gets every test that midden holds a flake span for repaired: see [Mending flake spans](#mending-flake-spans). `sinbin_ledger` works through a repository's [sinbin](https://git.tirefireind.us/arrdem/source/src/branch/trunk/projects/sinbin) ledger the same way: see [Burning down a ledger](#burning-down-a-ledger). `chit_frontier` reads chit's dispatch frontier and starts nothing: see [Reading chit's frontier](#reading-chits-frontier). `supervisor` starts a head agent the director talks to, which works toward a goal through implementers and supervisors under it: see [Supervisors](#supervisors).
+
+The service that drives a source is its *watch*, which is the name its console page, API and MCP tools carry. For Stormfile jobs, the applied workflow names the minions and their actor settings. See [Configuration](#configuration).
+
+Forgejo is the source of truth. A watch keeps only what the forge cannot tell it: when it first saw each head, which review activations it started, and how they ended. Delete its tables and the next sweep reaches the same decisions, less the debounce it had already waited out.
+
+## Whose turn
+
+Each sweep sorts every open pull request, in this order:
+
+| Forge state | Turn | The watch |
+| --- | --- | --- |
+| Outside `scope`: below `min_pr`, off a non-empty `only_pulls` list, carries an `exclude_labels` label, opened more than `max_age_hours` ago, or untouched for `active_within_hours` | out of scope | ignores it without a further forge call |
+| `WIP:` title or draft | author | waits |
+| Carries a `hold.labels` label, and has had activity within `hold.expires_hours` | author | waits: someone is changing the branch |
+| Verdict from `login` at the current head | author (changes requested) or director (approved) | is done until a push |
+| `verdict.max_change_requests` change requests at distinct heads, none at this one | director | stops: the loop diverged |
+| A review activation running for this head | reviewer | waits; one review per head at a time |
+| The last review at this head ended `no_verdict`, or `held` by a dry run | director | stops until a push |
+| The last review at this head failed | reviewer | retries after `retry.after_seconds`, doubling per attempt to `retry.cap_seconds`, and gives up at `retry.attempts` |
+| Head first seen, and pull request last changed, less than `ready.quiet_seconds` ago | settling | waits |
+| Otherwise | reviewer | starts a review if a slot is free |
+
+### Holding reviewers off a branch in flux
+
+A watch reviews any head it can as soon as it can, which is the point of it. Someone changing a branch needs a way to say "not yet" that costs one call and cannot be forgotten forever. That is a hold label (`hold.labels`, for example `wip`): while a pull request carries one, it is the author's turn and no review starts.
+
+- **It gates starting a review, not landing one.** A review already running when the label appears is still posted if the head has not moved. It is bound to the commit it read, and it is what the author is about to want.
+- **It is a lease.** The label holds while the forge has seen activity on the pull request within `hold.expires_hours` (12 by default). Working renews it: a push or a comment. A label left by a session that died lapses, and the pull request is reviewed again with the lapse named in the reason. Set `hold.expires_hours` to `None` for a hold that never lapses.
+- **It is not `WIP:`.** A `WIP:` title makes the forge treat the pull request as a draft, and is for work that has never been ready. A hold label leaves the title, the reviews and the merge queue's view alone.
+
+A verdict counts only at the commit it names. An approval of a superseded head authorizes nothing, so a push puts the pull request back in the reviewer's turn.
+
+`/watches/{id}` shows this table with how long each pull request has been in its turn, and the reviews with links to their sessions and posted reviews. `/api/watches/{id}` is the same as JSON.
+
+## A review
+
+The watch owns a bare clone and `slots` fixed worktrees under `<instance_root>/watch/<id>/`. Nothing touches a person's checkout. For a pull request it fetches three commits (the head, the base, and the trusted branch), checks the head out in a free slot, and starts a `critic` activation there. A slot's path never changes, so Bazel's output base for it stays warm from one review to the next.
+
+The critic is a Pi agent told to follow the repository's own review skill as a dry run, reading the skill and the rules it names with `git show <trusted commit>:<path>` so a pull request cannot rewrite the rules it is judged by. It runs in a bubblewrap namespace with:
+
+- its checkout writable, and the watch's Bazel cache;
+- the clone's Git store read-only apart from its own worktree's index, so it can read history and cannot move a ref;
+- each `readable` path read-only;
+- the reviewer account's forge token, as `FORGEJO_TOKEN` with `FORGEJO_HOST` and `FORGEJO_REPO`, so `fj` works unconfigured.
+
+The token is there to read: pull request threads and CI logs, so the critic can see whether the change caused a failure. The critic is told not to write with it, and the watch still does the posting, but nothing technical stops a critic that holds the reviewer's token from posting as the reviewer. Set `agent_credential` to `False` to withhold it.
+
+The watch writes the credential to a private file in the activation's directory for the runner to read once, and removes it when the review ends. It never appears on a command line or in the journal.
+
+It finishes by calling `firestorm_submit_review` with `approve`, `request_changes` or `no_verdict`. Firestorm refuses a verdict that names another pull request or head than the one assigned.
+
+### CI is not the critic's call
+
+A review is of the change, and its verdict is posted whatever CI says. Whether the tests pass is CI's and the merge queue's to say, and what a red run means is automated forgiveness's to decide. The watch does not wait for CI to finish before it reviews, and does not hold a verdict for it. A critic may read a failing log, where there is one, for one purpose: to learn whether the change caused the failure, which is a blocking finding like any other. It lists the failing labels it could not tie to the change in `ci_unrelated`, which says nothing about the verdict and shows where forgiveness has a gap.
+
+## Posting
+
+The watch then posts the review itself, with `commit_id` set to the reviewed head. Before posting it re-reads the pull request and discards the verdict as `stale` if it is closed, merged, back in `WIP:`, at another head, retargeted, or stacked on a parent that moved. The trusted branch advancing does not stale a verdict: the diff is unchanged and the merge queue retests against the new base. A failed POST leaves the verdict saved and is retried on the next tick without a second review.
+
+A critic that ends its turn without a verdict is nudged up to `retry.nudges` times and then failed. One whose runner vanishes or whose budget runs out is failed. `no_verdict` is final for that head: it means the reviewer finished and could not decide, which a retry would not change.
+
+## Triggering
+
+```sh
+curl -X POST http://<console>/api/watches/<id>/trigger -d '{"source":"cli","reason":"marge merged #1201"}'
+```
+
+The dispatcher sweeps on its next tick. Requests that arrive before it does coalesce into one sweep. The endpoint also accepts a Forgejo webhook delivery as is; point a repository webhook at it to review on push instead of on the next interval.
+
+Set `FIRESTORM_WATCH_SECRET` in the web console's environment to require either `Authorization: Bearer <secret>` or a webhook HMAC (`X-Forgejo-Signature` / `X-Gitea-Signature`). The console's "Sweep now" button sends neither, so it stops working once a secret is set.
+
+To have the watch try again on pull requests it has given up on (`no_verdict`, exhausted failures, a stale or held verdict), name them:
+
+```sh
+curl -X POST http://<console>/api/watches/<id>/trigger -d '{"source":"cli","retry":[1211,1215]}'
+```
+
+The given-up attempts stay on record as `retired` and stop counting against the head. A posted verdict is never retried, and a webhook delivery cannot carry `retry`.
+
+### From another agent
+
+The console serves the same things as MCP tools at `/mcp` (streamable HTTP, stateless), so an agent working on a pull request can find out where it stands without a person relaying it:
+
+| Tool | Answers |
+| --- | --- |
+| `overview` | What jobs exist, and for each watch: last sweep, pull requests or flake spans per turn, reviews or repairs running. |
+| `watch` | Whose turn every in-scope pull request is and why, and recent reviews; for a mending watch, the same for flake spans and repairs. |
+| `pull_request` | Why one pull request has or has not been reviewed: its turn, and every review run on it. |
+| `flake_span` | Where one flake span stands: its turn, every repair attempted on it with the pull request each became, and every follow-up on that pull request. |
+| `sessions`, `session`, `transcript` | Which agents are running; what one produced and spent; what it was told, said and did. |
+| `trigger_sweep` | Asks a watch to sweep now, optionally retrying given-up pull requests or flake spans. The only tool that writes. |
+
+```sh
+claude mcp add --transport http firestorm http://127.0.0.1:8766/mcp          # on the LAN
+claude mcp add --transport http firestorm https://firestorm.tirefireind.us/mcp \
+  --header "Authorization: Bearer $ARSTOTZKA_TOKEN"                            # anywhere else
+```
+
+The endpoint adds no authorization of its own. Through the public host every call has passed arstotzka, and a trigger records the caller as `mcp:<user>`; on the LAN it is as open as the rest of the console and records `mcp:lan`. Nothing in it messages an agent, changes a verdict or touches a branch. Firestorm's own agents are started with MCP off and cannot call it.
+
+A sweep also starts by itself when a review finishes and the last sweep left reviewable pull requests waiting for a slot.
+
+## Mending flake spans
+
+Midden holds a `ci/flake` span for every test known to fail on trunk: opened by a hunter, or absorbed by the suite's judge when the test first failed there. CI forgives that failure on every branch until the span closes, which is what keeps a yellow trunk from turning every branch red and also what lets the failure sit there. A `midden_flake_spans` source is the other half: each sweep reads midden's worklist of spans still in effect at the trusted branch's head and starts a `mender` on each that is its turn.
+
+| What midden and the forge show | Turn | The watch |
+| --- | --- | --- |
+| Outside `scope`: off a non-empty `only_spans` list, a label no `labels` glob matches, or one an `exclude_labels` glob does | out of scope | ignores it |
+| Midden cannot tell whether the span is in effect (the walk reached history it has not read) | out of scope | ignores it: nothing is repaired on an unknown, as nothing is forgiven on one |
+| An open pull request by `login`, against the trusted branch, on the span's branch | see [Following a repair up](#following-a-repair-up) | follows it until it is ready to merge |
+| A repair pull request merged less than `repair.burnin_days` ago | burnin | waits for burn-in on trunk to close the span |
+| A repair pull request merged longer ago than that, and the span is still open | director | stops: the repair did not hold, or burn-in is not running |
+| A repair activation running for this span | mender | waits; one repair per span at a time |
+| The span opened less than `scope.min_age_hours` ago | settling | waits: burn-in may close it by itself |
+| `repair.max_pull_requests` repair pull requests closed unmerged | director | stops |
+| The last mender found nothing to repair | director | stops until an operator retries the span |
+| The last repair failed | mender | retries after `retry.after_seconds`, doubling per failure to `retry.cap_seconds`, and gives up at `retry.attempts` |
+| Otherwise | mender | starts a repair if a slot is free, oldest span first |
+
+A span's branch is `repair.branch_prefix`, the span's id and the test's name: `arrdem/flake-14-repository-wall-clock-gate`. That name is the claim. An open pull request on it is the span's repair whether this dispatcher started it, an earlier one did, or a person opened it under the same account, so losing the watch's tables costs nothing but the memory of merged repairs.
+
+### A repair
+
+The watch owns a bare clone and `slots` fixed checkouts, as a review watch does, but its own: under `<instance_root>/watch/<job>/`. For a span it fetches the trusted branch's head, puts a free slot there, and starts a `mender`.
+
+The mender is a Pi agent told to follow the repository's own rules and its test repair skill, read with `git show <trusted commit>:<path>`. Its packet is what midden knows: the label, the span and why it was opened, the CI run that an absorbed span came from, the flake detector's last `ci/flake-signal` for the label, and what earlier attempts on the span came to. It is told to find the cause, repair it without retries, quarantine tags or longer waits, prove it the way the skill says, and open one pull request, ready for review, from the span's branch.
+
+It runs in a bubblewrap namespace like a critic's, with two differences. Its clone is writable, because a commit and a branch are objects and refs in it. And it holds the author account's forge token: Git commits as `repair.author_name` and pushes to the forge over HTTPS as `login`, and `fj` is authenticated, all from its process environment. It holds no midden credential.
+
+It finishes by calling `firestorm_submit_repair` with `pull_request` and the number, or `no_fix` and what it found. The watch then asks the forge. A pull request counts when it is open, by `login` and against the trusted branch; anything else fails the attempt. A mender that stops without an outcome is treated the same way: if a pull request stands on its branch the repair is recorded as opened, and otherwise as failed.
+
+From there the pull request is an ordinary one: a review watch on the same repository reviews it, and the merge queue lands it once CI passes or is forgiven. Nothing here closes it. A repair pull request someone else closes unmerged puts the span back in the mender's turn, up to `repair.max_pull_requests`.
+
+### Following a repair up
+
+Until a repair pull request merges, each sweep reads it in full: every reviewer's latest verdict, CI at its head, and whether it merges cleanly into its base.
+
+| The pull request | Turn | The watch |
+| --- | --- | --- |
+| A follow-up is running on it | mender | waits |
+| It carries `follow_up.hold_label`, and has had activity within `follow_up.hold_hours` | author | waits: someone is changing it |
+| A change request at its head from anyone but `login`; or a conflict with its base; or CI failing at its head, once a reviewer has given a verdict there or the head has waited `follow_up.verdict_wait_hours` | mender | starts a follow-up |
+| The follow-up at this head pushed nothing | director | stops until the head moves |
+| Follow-ups at this head keep failing | mender | retries with the backoff, and gives up at `retry.attempts` |
+| `follow_up.max_rounds` follow-ups at earlier heads | director | stops: it is not converging |
+| Approved at its head, CI `success` or `warning` | director | is done: it is ready for the merge queue |
+| Otherwise | review | waits for CI or a reviewer |
+
+A follow-up continues the Pi session of the repair that opened the pull request, so the mender comes back with everything it learned; when that session is gone it starts afresh with the pull request and the records. It runs in a slot put at the pull request's head, told what is outstanding: the reviews, the failing CI checks, the conflict. It answers each blocking finding by changing it or by saying with evidence why not, pushes to the same branch (with `--force-with-lease` after a rebase), replies once on the pull request, and reports `pull_request` or `no_fix`.
+
+While it works the watch labels the pull request `follow_up.hold_label` (`wip`), so a review watch that holds on that label waits for the push instead of reviewing half of it, and removes the label when the follow-up ends, however it ends. The forge decides what happened: if the head moved, the follow-up `updated` the pull request, whatever the mender said; if it did not, `no_fix` is `no_change` and a claimed push is a failure. The next review then starts on the new head.
+
+A follow-up runs ahead of new repairs: finishing a repair that is already in review is worth more than starting another. Queueing an approved repair for merge stays with the director.
+
+### It never writes to midden
+
+The watch reads the worklist and the detector's signals and nothing else, and its client has no call that opens, closes or edits a span. A span closes when trunk's burn-in sees the test hold up under the repaired inputs. That is the only evidence a repair worked, and a watch or a mender that closed a span would be attributing failures by hand.
+
+### Options of a `midden_flake_spans` source
+
+`forge`, `repo`, `clone`, `login`, `credential`, `every_seconds`, `slots` (default `1`), `trusted_ref`, `skill` (default `.claude/skills/test-repair/SKILL.md`), `readable`, `enabled` and the `retry` group mean what they do for a review source, with `login` and `credential` naming the account repairs are committed, pushed and opened as. `agent_credential` cannot be turned off: the mender opens its own pull request.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `midden` | required | The midden's URL. |
+| `midden_credential` | required | Where its token is: `env:NAME` or an `op://` reference. Only the dispatcher reads it. |
+| `midden_forge` | `tirefire` | Midden's name for the forge the repository is on. |
+| `role` | required | `mender`. |
+| `scope.labels`, `scope.exclude_labels` | none | Globs over the Bazel label. With `labels`, only matching spans are mended. |
+| `scope.only_spans` | none | Span ids to confine the source to. For trying a prompt or a model on one span. |
+| `scope.min_age_hours` | `0` | Leave a span alone until it is this old. |
+| `repair.branch_prefix` | `arrdem/flake-` | Start of every repair branch; ends in `/` or `-`. |
+| `repair.author_name`, `repair.author_email` | `login`, `login@claude.ai` | The commit author. |
+| `repair.max_pull_requests` | `2` | Repair pull requests closed unmerged before the span is the director's. |
+| `repair.burnin_days` | `3` | How long a merged repair may wait for the span to close. |
+| `repair.max_open` | `6` | Repair pull requests open at once before new repairs wait. |
+| `retry.attempts` | `3` | Failed repairs, or failed follow-ups at one head, before the span is the director's. |
+| `follow_up.max_rounds` | `3` | Follow-ups on one pull request, each at a different head, before it is the director's. |
+| `follow_up.hold_label` | `wip` | The label held on a pull request while a follow-up works on it. |
+| `follow_up.hold_hours` | `12` | How long someone else's hold label holds without activity. |
+| `follow_up.verdict_wait_hours` | `4` | How long a head with failing CI waits for a review before it is followed up anyway. |
+
+The packaged workflow is `charts/mend.star`, which makes the job `cl-mend`. Its dispatcher needs `FIRESTORM_MIDDEN_TOKEN` and `FIRESTORM_AUTHOR_TOKEN` in its environment.
+
+## Burning down a ledger
+
+A sinbin ledger is a remove-only list of the violations a repository still tolerates. A `sinbin_ledger` source reads it at the trusted branch's head, from its own clone, and treats each entry as one item: a mender repairs it in one pull request, the follow-up loop above carries that pull request to merge, and the item is done when the entry is gone from the ledger at trunk. Nothing here edits a ledger; the repair's own pull request lowers it, as the repository's CI requires.
+
+Everything else is a `midden_flake_spans` source's: the turns, the branch claim, the work-in-progress limit, follow-ups. An entry has no number of its own, so Firestorm gives it one from a hash of its key; that number names its branch and its rows, and `only_spans` confines a source to a few.
+
+The packaged `charts/isolated.star` (job `cl-isolated`) works through contact-light's `tools/ci/isolated/isolated-tests.sinbin`, the tests still allowed an isolated CI worker. Its mender is told to find why each test needed a worker to itself, repair that, prove it under contention on shared workers, and lower the ledger. That is a different job from repairing a flake, so the workflow names its own starting prompt:
+
+```python
+persona_template("mender", "prompts/isolated.md.j2")
+```
+
+A `persona_template(role, template)` declaration picks the packaged prompt a role's persona starts from when the job is made; after that, the persona's own revisions are what run.
+
+Options are a `midden_flake_spans` source's, without `midden`, `midden_credential`, `midden_forge` and `scope.min_age_hours`, and with:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `ledger` | required | The ledger's path in the repository, read at `trusted_ref`. |
+| `repair.branch_prefix` | `arrdem/ledger-` | Start of every repair branch. |
+
+## Reading chit's frontier
+
+chit keeps a repository's tickets in a shared tree, and beside it its operational record, the sqlite database its frontier is served from. A `chit_frontier` source asks chit itself, through the installed `chit` with `--root` on that shared tree, which tickets are ready (`chit ready --json`), which an operator holds (`--held`) and which a charter that is not yet locked withholds (`--blocked`). What the frontier is and its order are chit's: the furthest-along ticket first, then what each would set free. So is keeping the tree and the record current: Firestorm keeps no clone or copy of either. It keeps the reading, ranked in chit's order, with the tree's head commit and when each ticket last changed turn or status.
+
+It is read only: nothing here claims, edits or publishes a ticket. A read chit fails, or answers with something other than a list of tickets, is the sweep's error; the last good reading stands.
+
+The source starts no agent, so its workflow names no role, binds no persona and declares no input manifest, workspace or tool timeouts. The packaged `charts/deliver.star` (job `cl-deliver`) reads contact-light's tickets. The watch page lists the frontier; MCP's `overview` counts it by turn and `watch` returns it in full.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `repo` | required | The repository the tickets are for; it names the job's tracker. |
+| `root` | required | The shared chit tree's path (`~` allowed). |
+| `every_seconds` | 300 | How often to read it. |
+| `scope.milestones` | `[]` | Milestones to read, each asked of chit with `-m`. None: chit's own focus, its active milestones. |
+| `enabled` | `True` | Whether it is read at all. |
+
+A `role`, `slots`, a credential or any option a dispatching source takes is refused.
+
+## Supervisors
+
+A supervisor is a head agent working toward one goal: the director's, or one a supervisor above it wrote. It orchestrates and never implements. It has no shell and no editor; it reads a checkout of trunk and its readable paths, sees what Firestorm sees, and asks Firestorm for things. Firestorm carries every ask out with credentials the head never holds and tells it what came of it. There is no automatic dispatch: what runs, runs because a head asked.
+
+Start one from the jobs page ("Start a supervisor": a name, a title, the goal, readable paths), or `POST /api/supervisors {"name", "title", "goal", "readable"}`. It becomes job `sv-<name>` with its own goal, readable paths, and branch namespace (`arrdem/sv-<name>-`). Its watch page links the head's session; talk to it there.
+
+The head has two tools. `firestorm_look` reads what the MCP endpoint serves (`overview`, `watch`, `pull_request`, `flake_span`, `sessions`, `session`, `transcript`). `firestorm_supervise` asks for one thing:
+
+| Action | What Firestorm does |
+| --- | --- |
+| `spawn_task {title, brief, base}` | Queues a task. An implementer (a mender with `prompts/implementer.md.j2`) cuts `arrdem/sv-<name>-<task>-<slug>` from `base`, does what the brief says, and opens one pull request into `base`. A change request, a conflict or red CI at its head brings the same session back, as for a flake repair. |
+| `spawn_supervisor {name, title, goal, readable?}` | Starts `sv-<name>` under this one; it reads what this one reads by default. This one hears when it finishes. |
+| `stop_supervisor {name, reason}` | Stops a supervisor this head started. Its token is free at once, and its head ends on its next sweep and is not restarted. |
+| `stop_task {task, reason}` | Stops a running implementer and closes its task. A head cannot message a running implementer: the goal, the brief (at most 400 characters) and the forge are what it works from. |
+| `create_branch {branch, start?}` | Makes a branch under `arrdem/` at the forge's current head of `start` (trunk by default). It becomes one of the head's own branches. |
+| `adopt_branch {branch}` | Makes an existing branch under `arrdem/` one of the head's own, to resume work begun before it: pull requests into it then merge here. |
+| `spawn_task {title, brief, base, pr}` | With `pr`, the task takes over that open pull request into `base`, opened by `login`, instead of opening its own: its implementer works the pull request's branch once on the brief (need `brief`), and after that it is followed up like any task's. Its merge closes the task. |
+| `open_pull {head, base, title, body}` / `edit_pull {pr, title?, body?}` | Opens a pull request from one of its branches, into any base; edits one `login` opened. |
+| `finish {summary}` | Stops the head. The supervisor above it hears the summary. A finished head is not restarted. |
+
+Firestorm checks each request before queueing it. Assignment requests reserve a token while queued or being applied. If the requested bucket is full, the head receives an immediate refusal and can still message or stop an existing task. The dispatcher checks capacity again when it processes a reservation and reports any refusal to the head.
+
+Each sweep also follows every pull request the supervisor has a stake in: one into or from its branches, or on a task branch. The head hears each change: a push, a verdict at the head, CI, a conflict, a merge. A pull request into one of the head's own branches is **merged by the loop**, at exactly the head that was judged, when a reviewer other than its author has approved that head, nobody's latest verdict there asks for changes, it merges cleanly, and CI is `success` or `warning` (every failure forgiven). Never one into the trusted branch: a pull request into trunk is the director's to merge, whoever approved it. `cl-review` reviews every open pull request, whatever its base, so a task's pull request is reviewed with nothing more.
+
+The head is one long session. It is never nudged when it settles: settled is waiting. When something has happened and it is settled, the loop batches the changes into a Firestorm update. The console shows updates as expandable notices and Pi records them as automated context. If its runner is lost, the next sweep starts another that continues the same session.
+
+Options are a `sinbin_ledger` source's without `ledger` and `scope`, and with `goal` (required, at most 32768 characters), `title` and `parent` (the job of the supervisor it answers to). `slots` is how many of its implementers run at once; the instance policy bounds every supervisor together, and the head holds one instance slot while it lives.
+
+Set `allocation = {"tokens": 4, "implementer": 3, "finisher": 2, "supervisor": 1}` in the job's workflow to limit its open assignments. The three buckets share the token total. A new task takes an implementer token, an assignment to an existing pull request takes a finisher token, and a child supervisor takes a supervisor token. When the pool has at least two tokens and the finisher bucket is enabled, one token is reserved for a finisher until that bucket is in use.
+
+A task holds its token while queued, running, waiting for review or CI, or waiting for a follow-up. Follow-ups reuse the task's token and the default scheduler puts them ahead of new work. A merge or `stop_task` releases the token. Child supervisors release theirs on `finish`. Close report-only tasks once their reports are in.
+
+Edit and save the job's workflow to change the caps while the head is running. The dispatcher applies the current limits to new assignments and sends the head its allocation when it settles. Raising the limit makes room immediately. Lowering it lets open assignments finish while holding new ones that would exceed the caps. `tokens = 0` pauses new assignments. If omitted, the total defaults to `slots`, the implementer and finisher ceilings default to the total, and the child supervisor ceiling defaults to one or the total, whichever is lower.
+
+On a host that provides `OP_SERVICE_ACCOUNT_TOKEN` through `~/.zshenv`, set
+`FIRESTORM_INHERIT_OP_SESSION=1` in the dispatcher environment. Firestorm starts implementer
+runners through zsh and passes that variable into their sandboxes. Contact Light implementers
+use it to resolve `op://vault/item/field` as `EMB_TOKEN`
+when running the repository's `cohesion homes` command in their own checkout.
+
+## Rebase workflow
+
+Add `rebase = rebase_workflow(sinbin_ledgers = ["tools/godot/stepping/stepping.sinbin"])`
+to a mending, ledger, or supervisor source to attach the Git, Terra, and publication stages.
+The source offers conflicts through its usual follow-up queue. A supervisor can call
+`rebase_pull {pr}` for a PR assigned to one of its open tasks, including a mergeable PR
+whose base advanced. Set `automatic = False` inside the fragment to use only explicit calls.
+Both paths use the existing assignment and share a durable record keyed by PR, head, and base.
+
+Firestorm tries an isolated Git rebase and resolves conflicts in allowlisted remove-only
+sinbin ledgers by taking the lower count for each entry. Changed comments, additions,
+increases, and other conflicts require a fresh, bounded Terra handoff. Terra prepares a
+local candidate. Firestorm checks the candidate's base, commit count, changed paths,
+and whitespace, rechecks the live PR, and publishes with an exact-head lease. The
+updated PR goes through the usual review and CI. A failed or declined rebase leaves the
+standard follow-up eligible under its existing policy.
+
+## Admission: one queue for every source
+
+A source's sweep does not start what it finds. It offers each item as a request, classed by how near it is to trunk, and one scheduler in the dispatcher admits requests from every job:
+
+| Class | What it is |
+| --- | --- |
+| `unblock` | answer a reviewer: a follow-up on a pull request with a change request at its head |
+| `review` | review a pull request that is the reviewer's turn |
+| `follow_up` | repair a conflict or red CI on an open pull request |
+| `new` | start new work: a repair, a burndown |
+
+Every tick it admits the waiting requests in the order the instance policy gives the classes, oldest first within a class, while the instance has agent slots and compute to spare, the request's job has a free slot of its own, and the policy's `admit()` hook does not hold it. A slot freed by a finished activation is filled from the queue on the next tick. A job's requests are replaced by its next sweep, and a request re-checks what it needs when it starts.
+
+The **instance policy** is one Starlark file, versioned and edited at `/instance` like a job's graph; its first revision is the packaged `charts/instance.star`:
+
+```python
+capacity(slots = 6, compute = 8)       # agents at once, and the compute units they may hold
+cost("critic", compute = 1)            # what one activation of a role holds; unnamed roles cost 1
+cost("mender", compute = 2)
+priority(["unblock", "review", "follow_up", "new"])
+
+def admit(request, usage):             # optional: None admits, a string is why it waits
+    return None
+```
+
+`request` has `job`, `key`, `class`, `role`, `compute` and `waited_seconds`; `usage` has `slots`, `compute`, `slots_used`, `compute_used` and `running` (agents running per class). A revision that does not load is refused when it is saved; the dispatcher keeps the last one that did and reports the fault on the page. `/instance` and `/api/instance` show the policy and the queue: each waiting request, its class, and why it waits. So does the MCP `overview` tool.
+
+A source may also cap its own work in progress. A `midden_flake_spans` source starts no new repair while `repair.max_open` of its pull requests are open; following them up is not limited.
+
+## Configuration
+
+The storm's workflow page shows its graph and links to the applied bundle. The bundle declares the minions, actor prompts and models, resource contracts, and worker capacity. A review minion uses its `slots`. A task minion uses `slots` and `max_open`. A prime also has its assignment token allocation.
+
+Use `GET /api/bundles` to retrieve the current manifest ID. Use `POST /api/bundles/capacity` to revise capacity for one registered target. Send `flowset`, `target`, `expected_manifest_id`, `slots`, and a revision `note`. A task minion or a prime can also take `max_open`, where zero allows any number of open pull requests. A prime can take an `allocation` with `tokens`, `implementer`, `finisher`, and `prime` limits. A prime's change applies to its own invocation.
+
+### Runner secrets
+
+A source can select provisioned credentials by role and environment variable. For example, the Contact Light supervisor workflow grants its `mender` role the service-account credential it uses with `op read`:
+
+```python
+runner_secrets = {
+    "mender": {"OP_SERVICE_ACCOUNT_TOKEN": "op-service-account"},
+},
+```
+
+Provision the named secret on the dispatcher user unit with
+`LoadCredentialEncrypted=runner-op-service-account:/path/to/encrypted-credential`
+in its `[Service]` section. Use `systemd-creds --user --name=runner-op-service-account encrypt`
+to provision or replace it, then restart the dispatcher to load the new credential.
+Use the `runner-` prefix for credentials intended for workflow runners. Firestorm reads
+the selected entries from the dispatcher's systemd credential directory and supplies
+them to the new runner's sandbox. Workflow revisions store names only. An unavailable
+credential prevents the requesting role's launch and reports the missing name.
+
+### Changing it
+
+Apply a Stormfile with `firestorm-bundle apply`. Use `POST /api/bundles/actor` to revise an applied actor's prompt, model, or limits. The dispatcher picks up an applied revision on its next tick. Running activations retain their original actor settings and prompt.
+
+### Making the job
+
+A job is made from a packaged workflow once, on request: the jobs page offers each packaged workflow that declares a source and is not yet a job, or
+
+```sh
+curl -X POST http://<console>/api/jobs -d '{"chart":"review"}'   # or "mend"
+```
+
+The job takes its name from the workflow. Applying a bundle with a target of that name supplies its actor settings and capacity.
+
+The dispatcher makes no job and is told about none. Each tick it drives every job in web state whose tracker is a forge, so a job made in the console starts being swept without a restart, and an instance reviews nothing it was not asked to. Its JSON for an instance that only reviews is two keys, and a `watches` key in it is refused:
+
+```json
+{"instance_root": "~/.cache/firestorm-review", "web_state": "~/.cache/firestorm-review/state.sqlite3"}
+```
+
+Reviewing or mending a second repository today means packaging another chart, since the job takes the workflow's name.
+
+### Options of a `forgejo_pull_requests` source
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `forge`, `repo` | required | The Forgejo instance and `owner/name`. |
+| `clone` | required | Where the watch's own clone fetches from. The dispatcher's environment must be able to authenticate to it. |
+| `login` | required | The account reviews post as. A revision whose credential authenticates as anyone else does not run: a review under another login is one neither the watch nor a merge queue will ever see. |
+| `credential` | required | Where that account's token is, never the token: `env:NAME` for a variable in the dispatcher's environment, or an `op://` reference the dispatcher reads with `op read`. The workflow is stored in web state and shown in the console, so it only ever names the secret. |
+| `role` | required | The persona started for each item. `critic` is the one a source may feed. |
+| `every_seconds` | `300` | Sweep cadence; at least 30. |
+| `slots` | `2` | Concurrent reviews, and review worktrees. |
+| `trusted_ref` | `trunk` | Branch whose tip supplies the review rules. |
+| `skill` | `.claude/skills/pr-review/SKILL.md` | The review skill's path in the repository. |
+| `scope.active_within_hours` | none | Only pull requests the forge has seen activity on within this many hours: a push, a comment, a review or a label change. The usual scope for a repository with a backlog, since a pull request someone returns to comes back into scope by itself. The watch's own review counts as activity, which only delays the pull request leaving scope. |
+| `scope.max_age_hours`, `scope.min_pr`, `scope.exclude_labels` | none, `0`, none | Other limits on scope, all applied together. |
+| `scope.only_pulls` | none | Pull request numbers to confine the watch to. For trying a model or a prompt on one pull request before the rest. |
+| `hold.labels` | none | Labels that hold reviewers off while fresh. |
+| `hold.expires_hours` | `12` | How long a hold survives without activity on the pull request; `None` for never. |
+| `ready.quiet_seconds` | `300` | How long a head must sit still before it is reviewed. CI is not waited for. |
+| `verdict.max_change_requests` | `3` | Rounds before the loop is handed to the director. |
+| `verdict.sign` | `True` | End each posted review with the job, activation, model and workflow revision. |
+| `verdict.dry_run` | `False` | Record verdicts and post nothing. Saving a revision with it off posts every held verdict whose pull request has not moved since, at the next sweep. |
+| `retry.attempts`, `retry.nudges`, `retry.after_seconds`, `retry.cap_seconds` | `4`, `2`, `1800`, `21600` | Failure handling. |
+| `readable` | none | Paths, absolute or starting `~`, mounted read-only for the critic. |
+| `agent_credential` | `True` | Give each critic the reviewer's forge token to read with. |
+| `enabled` | `True` | A disabled source is neither swept nor collected. |
+
+## Running one
+
+A watch needs three processes: the web console, the runner tmux server and the dispatcher. `systemd/` has templates for each.
+
+Start the tmux server from its own unit, before the dispatcher, as `firestorm-tmux@.service` does. libtmux will otherwise start one from inside the dispatcher on first launch, and that server hands every runner the dispatcher's own launcher environment. The runner then exits before it writes a journal, and the watch reports `launch failed: runner did not become ready`.
+
+The dispatcher's environment needs whatever the source's `credential` names (the variable, or a signed-in `op`), `FIRESTORM_RUNNER_BIN`, `FIRESTORM_BRIDGE_URL` pointing at the console, and whatever `clone` authenticates with (for SSH, `SSH_AUTH_SOCK`). The first review of a repository clones it and checks out a slot, Git LFS objects included, before the agent starts.
+
+A watch reads verdicts and triggers from web state directly and calls the forge from the dispatcher. A dispatcher whose config sets `web_state_socket`, `landlock` or `tmux_broker_socket` therefore runs no source, and says so when it starts; run sources in their own instance until those boundaries learn about them.

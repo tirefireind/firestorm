@@ -1,0 +1,114 @@
+"""A prime that starts bare and brings its minions online by reference: the catalog it reads, a
+minion attached without losing its conversation, and a minion invoked on one item."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from starlette.applications import Starlette
+from starlette.routing import Route
+from starlette.testclient import TestClient
+from test_supervise import WORKING, Rig, pull
+
+from firestorm import app as app_module
+from firestorm.watch import commands
+
+
+def bare(rig: Rig) -> str:
+    """The rig's prime, revised to start with no minion attached, and started."""
+    graph = rig.web.graph_bundle("sv-netauth")
+    rig.web.add_graph_bundle(
+        "sv-netauth",
+        expected_revision=graph["revision"],
+        persona_refs=graph["persona_refs"],
+        source=graph["source"].replace("    follow_up =", "    minions = [],\n    follow_up =", 1),
+        note="A bare prime",
+    )
+    return rig.start()
+
+
+def test_a_bare_prime_reads_its_catalog_and_attaches_a_minion_without_losing_its_session(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    head = bare(rig)
+    catalog = {entry["name"]: entry for entry in commands.minion_catalog(rig.web, "sv-netauth")}
+    assert {name: entry["attached"] for name, entry in catalog.items()} == {
+        "mend": False,
+        "rebase": False,
+        "review": True,
+    }
+    rig.ask(head, "create_branch", branch=WORKING)
+    # Nothing implements a task until a mend minion is attached: refused before it is queued.
+    with pytest.raises(ValueError, match="no mend minion is attached to sv-netauth; attach_minion mend first"):
+        rig.ask(head, "spawn_task", title="Task", brief="b", base=WORKING)
+    rig.ask(head, "attach_minion", minion="mend")
+    rig.tick(10)
+    rig.settle(head)
+    rig.tick(20)
+    assert "attached the mend minion: spawn_task and invoke_minion mend now start implementers" in rig.told(head)
+    assert 'minions = ["mend"],' in rig.web.graph_bundle("sv-netauth")["source"]
+    assert head not in rig.runners.stopped  # the same session, its conversation whole
+    assert commands.minion_catalog(rig.web, "sv-netauth")[0]["attached"]
+    # Attached, it is invoked on one item: an implementer starts on the task.
+    rig.ask(head, "invoke_minion", minion="mend", title="Task", brief="b", base=WORKING)
+    rig.tick(60)
+    assert [launch["role"] for launch in rig.runners.launched].count("mender") == 1
+
+
+def test_a_minion_is_invoked_only_once_attached_and_review_always_serves(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    head = bare(rig)
+    rig.forgejo.pulls[1401] = pull(1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude")
+    with pytest.raises(ValueError, match="no rebase minion is attached to sv-netauth; attach_minion rebase first"):
+        rig.ask(head, "invoke_minion", minion="rebase", pr=1401)
+    with pytest.raises(ValueError, match="invoke_minion rebase takes pr"):
+        rig.ask(head, "invoke_minion", minion="rebase", title="x")
+    # The review watch serves every prime: invoking it asks it to review a pull request now.
+    rig.ask(head, "invoke_minion", minion="review", pr=1401, note="It moves the ledger by one row.")
+    [stored] = [row for row in rig.web.wq.pending_supervisor_commands(job_id="sv-netauth").fetchall()]
+    assert (stored.action, json.loads(stored.payload)) == (
+        "request_review",
+        {"pr": 1401, "note": "It moves the ledger by one row."},
+    )
+    with pytest.raises(ValueError, match="there is no minion called tester; the catalog has mend, rebase, review"):
+        rig.ask(head, "attach_minion", minion="tester")
+
+
+def test_the_console_lists_the_catalog_and_attaches_by_reference(tmp_path: Path, monkeypatch) -> None:
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    commands.create_supervisor(runtime.store, name="bare", title="Bare", goal="A goal.")
+    graph = runtime.store.graph_bundle("sv-bare")
+    runtime.store.add_graph_bundle(
+        "sv-bare",
+        expected_revision=graph["revision"],
+        persona_refs=graph["persona_refs"],
+        source=graph["source"].replace("    follow_up =", "    minions = [],\n    follow_up =", 1),
+        note="A bare prime",
+    )
+    client = TestClient(
+        Starlette(
+            routes=[
+                route
+                for route in app_module.app.routes
+                if isinstance(route, Route) and route.path in ("/api/minions/catalog", "/api/jobs/{job_id}/minions")
+            ]
+        )
+    )
+    try:
+        listed = client.get("/api/minions/catalog", params={"job": "sv-bare"}).json()
+        assert [(entry["name"], entry["attached"]) for entry in listed["minions"]] == [
+            ("mend", False),
+            ("rebase", False),
+            ("review", True),
+        ]
+        attached = client.post("/api/jobs/sv-bare/minions", json={"minion": "rebase"})
+        assert attached.status_code == 200 and attached.json()["minions"] == ["rebase"]
+        assert client.post("/api/jobs/sv-bare/minions", json={"minion": "rebase"}).json()["minions"] == ["rebase"]
+        refused = client.post("/api/jobs/sv-bare/minions", json={"minion": "nothing"})
+        assert refused.status_code == 409 and "no minion called nothing" in refused.json()["error"]
+    finally:
+        runtime.store.db.close()

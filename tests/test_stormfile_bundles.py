@@ -1,0 +1,441 @@
+"""A Stormfile builds into a hermetic, content-addressed bundle: its flows as data, its prompts as
+layers, its secrets as markers, every prompt checked against what its rule passes it. It holds no goal:
+it is a set of templates a job is invoked from, and the job brings its goal."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from firestorm.bundles.binding import standing_targets
+from firestorm.bundles.cli import main
+from firestorm.bundles.manifest import BundleError, build_stormfile, check, install, read, write
+from firestorm.bundles.prompt_fragments import fragment
+from firestorm.bundles.stormfile import StormfileError, evaluate
+
+FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light"
+STORMFILE = FIXTURE / "Stormfile"
+SECRETS = {
+    "FIRESTORM_AUTHOR_TOKEN": "author-value",
+    "FIRESTORM_REVIEWER_TOKEN": "reviewer-value",
+    "FIRESTORM_MIDDEN_TOKEN": "midden-value",
+}
+
+
+def _flows(bundle) -> dict[str, dict]:
+    [flowset] = bundle.manifest["flowsets"]
+    return {flow["name"]: flow for flow in flowset["flows"]}
+
+
+def _project(tmp_path: Path, stormfile: str) -> Path:
+    """A Stormfile of its own, loading Firestorm's rule library."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "Stormfile").write_text(stormfile)
+    return tmp_path / "Stormfile"
+
+
+REVIEW_ONLY = """
+load("//projects/firestorm/defs:minions.star", "review_minion")
+REPO = git_repo(name = "r", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
+REVIEWER = forge_identity(login = "reviewer", token = env_secret("REVIEWER_TOKEN"))
+critic = actor_bundle(name = "critic", role = "critic", model = ModelRef("openai/gpt-6.1-sol"),
+                      template = PromptRef("prompts/critic.md.j2"))
+review = review_minion(name = "review", repo = REPO, critic = critic, identity = REVIEWER{extra})
+apply([flowset(name = "small", flows = [review])])
+"""
+
+
+def test_the_contact_light_stormfile_builds_to_its_flows_as_data() -> None:
+    bundle = build_stormfile(STORMFILE)
+    flows = _flows(bundle)
+    assert sorted(flows) == ["cl-isolated", "cl-mend", "cl-prime", "cl-rebase", "cl-review", "cl-tasks", "cl-watchdog"]
+    assert {name: flow["rule"] for name, flow in flows.items()} == {
+        "cl-rebase": "rebase_minion",
+        "cl-review": "review_minion",
+        "cl-mend": "mend_minion",
+        "cl-isolated": "mend_minion",
+        "cl-tasks": "mend_minion",
+        "cl-prime": "prime",
+        "cl-watchdog": "watchdog_minion",
+    }
+    # Ref edges are by name; the rebaser's default resolver is a bundle of its own.
+    tasks = flows["cl-tasks"]["attr"]
+    assert (tasks["review_ref"], tasks["rebase_ref"], tasks["merge"]) == (
+        {"ref": "cl-review"},
+        {"ref": "cl-rebase"},
+        "auto",
+    )
+    assert flows["cl-mend"]["attr"]["rebase_ref"] is None
+    assert flows["cl-rebase"]["attr"]["resolver"]["model"]["model"] == "gpt-6.1-terra"
+    assert flows["cl-rebase"]["attr"]["resolver"]["model"]["tier"] == "fast"
+    assert flows["cl-prime"]["attr"]["head"]["model"]["tier"] == "apex"
+    assert flows["cl-review"]["attr"]["critic"]["model"]["tier"] == "workhorse"
+    # A prime's allocation names its own bucket for primes under it.
+    assert flows["cl-prime"]["attr"]["allocation"]["buckets"] == {"implementer": 8, "finisher": 8, "prime": 1}
+    assert flows["cl-prime"]["attr"]["head"]["template"]["path"] == "prompts/prime.md.j2"
+    # The triggers and the view came through.
+    [flowset] = bundle.manifest["flowsets"]
+    assert [trigger["target"] for trigger in flowset["triggers"]] == ["cl-review", "cl-mend", "cl-isolated"]
+    assert [view["name"] for view in flowset["views"]] == ["cl-deliver"]
+
+
+def test_a_bundle_is_content_addressed_and_holds_no_secret(tmp_path: Path) -> None:
+    first, again = build_stormfile(STORMFILE), build_stormfile(STORMFILE)
+    assert first.manifest_id == again.manifest_id and first.manifest_id.startswith("sha256:")
+    text = json.dumps(first.manifest)
+    assert "<SECRET:env:FIRESTORM_AUTHOR_TOKEN>" in text
+    assert "<SECRET:1password:op://vault/item/field>" in text
+    assert '"secret"' not in text  # every secret is a marker, none a reference the sandbox could follow
+    # A changed template is a different bundle.
+    copy = tmp_path / "contact_light"
+    shutil.copytree(FIXTURE, copy, copy_function=shutil.copyfile)  # runfiles are read-only
+    stormfile = copy / "Stormfile"
+    stormfile.write_text(stormfile.read_text().replace("tokens = 16,", "tokens = 12,"))
+    assert build_stormfile(stormfile).manifest_id != first.manifest_id
+
+
+def test_runtime_policies_are_pinned_with_the_watched_targets() -> None:
+    bundle = build_stormfile(STORMFILE)
+    flows = _flows(bundle)
+    assert flows["cl-prime"]["attachments"] == {"minion_ref": "mend", "rebase_ref": "rebase"}
+    assert flows["cl-mend"]["attr"]["burnin"]["seconds"] == 3 * 86400
+    for flow in (flows["cl-review"], flows["cl-mend"]):
+        turn = flow["decisions"]["turn"]
+        assert turn["kind"] == "machine_ref"
+        assert bundle.manifest["modules"][turn["label"]] in bundle.layers
+    assert bundle.manifest["prelude"] in bundle.layers
+    assert bundle.manifest["machine_prelude"] in bundle.layers
+    assert all("reflexes" not in flow and "secrets" not in flow for flow in flows.values())
+
+
+def test_prime_instruction_templates_are_content_addressed(tmp_path: Path) -> None:
+    bundle = read(write(build_stormfile(STORMFILE), tmp_path / "bundle"))
+    pinned = bundle.manifest["prompt_fragments"]
+    assert pinned["prime_wake"] in bundle.layers
+    assert pinned["prime_conversation"] in bundle.layers
+    assert "Unaccounted open debt rows remain: foo: 2." in fragment(
+        "prime_wake", bundle, kind="idle", unaccounted="foo: 2",
+    )
+    assert "Continue from the conversation above." in fragment("prime_conversation", bundle, kind="apex_resume")
+
+
+def test_a_project_can_apply_a_custom_rule_and_pin_its_functions(tmp_path: Path) -> None:
+    (tmp_path / "flow.star").write_text(
+        "def run(ctx):\n"
+        "    return ctx.attr.options.greeting\n\n"
+        "def identity(pr):\n"
+        "    return str(pr.number)\n\n"
+        "def resource(ctx):\n"
+        "    return ctx.item.head\n"
+    )
+    (tmp_path / "rules.star").write_text(
+        """
+custom = storm.rule(
+    name = "custom", implementation = storm.function(":flow.star", "run"),
+    key = storm.function(":flow.star", "identity"),
+    resources = {"starting_head": storm.function(":flow.star", "resource")},
+    attrs = {
+        "repo": attr.repo(mandatory = True),
+        "identity": attr.identity(mandatory = True),
+        "options": attr.object(),
+    },
+)
+""",
+    )
+    stormfile = _project(
+        tmp_path,
+        """
+load(":rules.star", "custom")
+repo = storm.repo(name = "r", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
+reviewer = storm.identity(login = "reviewer", token = storm.env_secret("REVIEWER_TOKEN"))
+custom_pull = custom(
+    name = "custom-pull", repo = repo, identity = reviewer,
+    options = struct(greeting = "hi", literal = {"kind": "starlark_struct", "fields": {"a": 1}}),
+)
+apply([flowset(name = "custom", flows = [custom_pull], triggers = [
+    storm.trigger(custom_pull, source.forgejo_pulls(repo, reviewer), on = [storm.timer(duration.minutes(1))]),
+])])
+""",
+    )
+    bundle = build_stormfile(stormfile)
+    target = _flows(bundle)["custom-pull"]
+    assert target["rule"] == "custom" and target["adapter"] is None
+    assert target["implementation"] == {"kind": "function", "label": ":flow.star", "name": "run"}
+    assert target["key"]["name"] == "identity"
+    assert target["resources"]["starting_head"] == {"kind": "function", "label": ":flow.star", "name": "resource"}
+    assert target["attr"]["options"] == {
+        "kind": "starlark_struct",
+        "fields": {
+            "greeting": "hi",
+            "literal": {"kind": "starlark_dict", "fields": {"kind": "starlark_struct", "fields": {"a": 1}}},
+        },
+    }
+    assert bundle.layers[bundle.manifest["modules"][":flow.star"]].startswith("def run(ctx):")
+    flow_source = tmp_path / "flow.star"
+    flow_source.write_text(
+        flow_source.read_text().replace("def run(ctx):\n    return ctx.attr.options.greeting", 'run = "not callable"')
+    )
+    assert check(stormfile) == [":flow.star run must be a function"]
+
+
+def test_flowset_pipeline_hooks_configure_the_applied_watch(tmp_path: Path) -> None:
+    (tmp_path / "transforms.star").write_text("""
+def add_slot(target):
+    attributes = target["attr"]
+    return dict(target, attr = dict(attributes, slots = attributes["slots"] + 1))
+
+def double_slots(target):
+    attributes = target["attr"]
+    return dict(target, attr = dict(attributes, slots = attributes["slots"] * 2))
+""")
+    declarations = REVIEW_ONLY.format(extra="").split("apply([flowset", 1)[0]
+    stormfile = _project(
+        tmp_path,
+        'load(":transforms.star", "add_slot", "double_slots")\n'
+        + declarations
+        + """
+smoke = review_minion(name = "smoke", repo = REPO, critic = critic, identity = REVIEWER, slots = 1)
+apply([flowset(
+    name = "small",
+    flows = [review, smoke],
+    triggers = [
+        storm.trigger(target, source.forgejo_pulls(REPO, REVIEWER), on = [storm.timer(duration.minutes(1))])
+        for target in [review, smoke]
+    ],
+    pipeline = [add_slot, double_slots],
+)])
+""",
+    )
+    instance = tmp_path / "instance"
+    install(build_stormfile(stormfile), instance, environ={"REVIEWER_TOKEN": "test-token"})
+
+    targets = standing_targets(instance)
+    assert {name: config.slots for name, (config, _) in targets.items()} == {"review": 8, "smoke": 4}
+
+
+def test_nested_reviewer_prompt_is_checked_and_critic_is_optional(tmp_path: Path) -> None:
+    options = """
+    workflow = storm.function("//projects/firestorm/defs:review.star", "review_workflow"),
+    workflow_options = struct(reviewers = [struct(name = "schema", actor = critic)]),
+"""
+    source = REVIEW_ONLY.format(extra="," + options).replace(", critic = critic", "")
+    stormfile = _project(tmp_path, source.replace('PromptRef("prompts/critic.md.j2")', 'PromptRef("local.md.j2")'))
+    local = tmp_path / "local.md.j2"
+    local.write_text("Check {{ novelty.files }} and {{ mispelled }}.")
+    [problem] = check(stormfile)
+    assert "local.md.j2 uses mispelled, which review_minion does not pass its workflow_options.reviewers.actor" in problem
+    local.write_text("Check {{ novelty.files }}.")
+    flow = _flows(build_stormfile(stormfile))["review"]
+    assert flow["attr"]["critic"] is None
+    profile = flow["attr"]["workflow_options"]["fields"]["reviewers"][0]
+    assert profile["kind"] == "starlark_struct"
+    assert profile["fields"]["actor"]["template"]["digest"].startswith("sha256:")
+    assert flow["attr"]["report_protocol"]["digest"].startswith("sha256:")
+    stormfile.write_text(source.replace('name = "schema"', 'name = "with spaces"'))
+    assert "reviewer name" in check(stormfile)[0]
+
+
+@pytest.mark.parametrize(
+    "source,schedule,error",
+    [
+        ("source.forgejo_pulls(REPO, REVIEWER)", "storm.timer(duration.minutes(0))", "need positive timers"),
+        ('source.sinbin_entries(REPO, path = "ledger")', "storm.timer(duration.minutes(1))", "not a supported source"),
+        ("source.forgejo_pulls(REPO, other)", "storm.timer(duration.minutes(1))", "same repository and identity"),
+    ],
+)
+def test_bad_trigger_cannot_be_installed(tmp_path: Path, source: str, schedule: str, error: str) -> None:
+    built = REVIEW_ONLY.format(extra="").replace(
+        'apply([flowset(name = "small", flows = [review])])',
+        'other = storm.identity(login = "other", token = storm.env_secret("OTHER_TOKEN"))\n'
+        f'watch = storm.trigger(review, {source}, on = [{schedule}])\n'
+        'apply([flowset(name = "small", flows = [review], triggers = [watch])])',
+    )
+    assert error in check(_project(tmp_path, built))[0]
+
+
+@pytest.mark.parametrize(
+    "key,secret",
+    [("OP_SERVICE_ACCOUNT_TOKEN", "OTHER_TOKEN"), ("RENAMED", "OP_CONNECT_TOKEN")],
+)
+def test_actor_cannot_forward_host_password_manager_credentials(tmp_path: Path, key: str, secret: str) -> None:
+    source = REVIEW_ONLY.format(extra="").replace(
+        'template = PromptRef("prompts/critic.md.j2")',
+        f'template = PromptRef("prompts/critic.md.j2"), env = {{"{key}": env_secret("{secret}")}}',
+    )
+    assert "forward host-only 1Password credentials" in check(_project(tmp_path, source))[0]
+
+
+def test_a_prompt_using_what_its_rule_does_not_pass_fails_the_check(tmp_path: Path) -> None:
+    stormfile = _project(tmp_path, REVIEW_ONLY.format(extra=""))
+    # A prompt beside the Stormfile is taken before Firestorm's packaged one of the same name.
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "critic.md.j2").write_text("Review #{{ pr }}. The plan: {{ head_plan }}.")
+    [problem] = check(stormfile)
+    assert problem == (
+        "review: critic's template prompts/critic.md.j2 uses head_plan, which review_minion does not pass its critic"
+    )
+    # Firestorm's own critic prompt is within what the rule passes.
+    (tmp_path / "prompts" / "critic.md.j2").unlink()
+    assert check(stormfile) == []
+
+
+@pytest.mark.parametrize(
+    "extra,complaint",
+    [
+        (', slots = "three"', "review (review_minion): slots must be a int"),
+        (", cadence = 5", "review (review_minion) takes no cadence"),
+        (", identity = REVIEWER", "repeated named argument"),
+    ],
+)
+def test_a_target_is_checked_against_its_rule(tmp_path: Path, extra: str, complaint: str) -> None:
+    with pytest.raises(StormfileError, match=re.escape(complaint)):
+        evaluate(_project(tmp_path, REVIEW_ONLY.format(extra=extra)))
+
+
+def test_a_mandatory_attr_and_a_ref_of_the_wrong_rule_are_refused(tmp_path: Path) -> None:
+    missing = REVIEW_ONLY.format(extra="").replace(", identity = REVIEWER", "")
+    with pytest.raises(StormfileError, match="review \\(review_minion\\) needs identity"):
+        evaluate(_project(tmp_path, missing))
+    wrong = REVIEW_ONLY.format(extra="").replace(
+        'apply([flowset(name = "small", flows = [review])])',
+        'load("//projects/firestorm/defs:minions.star", "mend_minion")\n'
+        'mend = mend_minion(name = "m", repo = REPO, mender = critic, identity = REVIEWER, review_ref = review,\n'
+        '                   rebase_ref = review, branch_prefix = "x-")\n'
+        'apply([flowset(name = "small", flows = [review, mend])])',
+    )
+    with pytest.raises(StormfileError, match="m \\(mend_minion\\): rebase_ref must be a rebase_minion target"):
+        evaluate(_project(tmp_path, wrong))
+
+
+def test_apply_installs_once_every_secret_resolves_and_writes_none(tmp_path: Path) -> None:
+    bundle = build_stormfile(STORMFILE)
+    instance = tmp_path / "instance"
+    with pytest.raises(BundleError, match="no FIRESTORM_MIDDEN_TOKEN in the host's environment"):
+        install(bundle, instance, environ={**SECRETS, "FIRESTORM_MIDDEN_TOKEN": ""}, read_1password=lambda _: True)
+    with pytest.raises(BundleError, match="1Password cannot read it"):
+        install(bundle, instance, environ=SECRETS, read_1password=lambda _: False)
+    assert not (instance / "bundles").exists()
+    installed = install(bundle, instance, environ=SECRETS, read_1password=lambda _: True)
+    assert installed == instance / "bundles" / bundle.manifest_id.removeprefix("sha256:")
+    assert read(installed).manifest_id == bundle.manifest_id
+    pointer = json.loads((instance / "bundles" / "active" / "contact-light.json").read_text())
+    assert pointer["manifest_id"] == bundle.manifest_id
+    written = "".join(path.read_text() for path in instance.rglob("*") if path.is_file())
+    assert not any(value in written for value in SECRETS.values())
+
+
+def test_a_written_bundle_is_checked_against_its_digests_when_read(tmp_path: Path) -> None:
+    bundle = build_stormfile(STORMFILE)
+    written = write(bundle, tmp_path / "bundle")
+    layer = next(path for path in (written / "layers").iterdir())
+    layer.write_text("Something else entirely.")
+    with pytest.raises(BundleError, match="does not match its digest"):
+        read(written)
+
+
+def test_the_cli_checks_builds_and_applies(tmp_path: Path, capsys, monkeypatch) -> None:
+    assert main(["check", str(STORMFILE)]) == 0
+    assert (
+        main(["build", str(STORMFILE), "-o", str(tmp_path / "bundle"), "--pin", "critic.model=openai/gpt-6-luna"]) == 0
+    )
+    built = capsys.readouterr().out.strip()
+    bundle = read(tmp_path / "bundle")
+    assert bundle.manifest_id == built
+    assert _flows(bundle)["cl-review"]["attr"]["critic"]["model"]["model"] == "gpt-6-luna"
+    env = tmp_path / "firestorm.env"
+    env.write_text("".join(f"{key}={value}\n" for key, value in SECRETS.items()))
+    for key in SECRETS:
+        monkeypatch.delenv(key, raising=False)
+    assert (
+        main(
+            [
+                "apply",
+                str(tmp_path / "bundle"),
+                "--instance",
+                str(tmp_path / "instance"),
+                "--env-file",
+                str(env),
+                "--skip-1password",
+            ]
+        )
+        == 0
+    )
+    assert (tmp_path / "instance" / "bundles" / "active" / "contact-light.json").is_file()
+    bad = _project(tmp_path / "bad", REVIEW_ONLY.format(extra=", cadence = 5"))
+    assert main(["check", str(bad)]) == 1
+    assert "takes no cadence" in capsys.readouterr().err
+
+
+def test_prompts_resolve_when_firestorm_spans_several_directories(tmp_path: Path) -> None:
+    """firestorm is a namespace package: a deployment may put more than one portion of it on the path,
+    and a packaged prompt is still found in whichever portion holds it."""
+
+    # Another portion with templates of its own, as a release beside a source tree has.
+    (tmp_path / "firestorm" / "templates").mkdir(parents=True)
+    code = (
+        "import sys; from pathlib import Path; from firestorm.bundles.manifest import build_stormfile; "
+        "build_stormfile(Path(sys.argv[1])); print('built')"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])}
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(STORMFILE)], env=env, capture_output=True, text=True, timeout=120, check=False
+    )
+    assert done.stdout.strip() == "built", done.stderr[-2000:]
+
+
+def test_a_watchdog_minion_audits_primes_by_the_authority_it_is_given(tmp_path: Path) -> None:
+    watchdog = _flows(build_stormfile(STORMFILE))["cl-watchdog"]
+    attr = watchdog["attr"]
+    # It names no prime itself: the prime template points at it, and it audits every storm invoked from that.
+    assert (attr["targets"], attr["authority"], attr["every"]["seconds"]) == ([], "redrive", 900)
+    assert _flows(build_stormfile(STORMFILE))["cl-prime"]["attr"]["watchdog_ref"] == {"ref": "cl-watchdog"}
+    assert attr["auditor"]["template"]["path"] == "prompts/watchdog.md.j2"
+    # Only a prime is audited.
+    over_minion = STORMFILE.read_text().replace(
+        "    auditor = watchdog_bundle,\n", "    auditor = watchdog_bundle,\n    targets = [cl_mend],\n"
+    )
+    with pytest.raises(
+        StormfileError, match=re.escape("cl-watchdog (watchdog_minion): targets must be a list of prime targets")
+    ):
+        evaluate(_project(tmp_path / "over-minion", over_minion))
+
+
+def test_a_stormfile_is_a_set_of_templates_and_holds_no_goal(tmp_path: Path) -> None:
+    """A prime is a template a storm is invoked from: its goal, title and working branch are the storm's, so
+    none of them can be written in a Stormfile, and its task minion's branches follow whichever storm runs it."""
+    flows = _flows(build_stormfile(STORMFILE))
+    prime = flows["cl-prime"]["attr"]
+    assert not {"goal", "title", "working_branch", "integration_pr"} & set(prime)
+    assert flows["cl-tasks"]["attr"]["branch_prefix"] == ""
+    with_goal = STORMFILE.read_text().replace(
+        '    name = "cl-prime",\n', '    name = "cl-prime",\n    goal = "Do it.",\n'
+    )
+    with pytest.raises(StormfileError, match="cl-prime \\(prime\\) takes no goal"):
+        evaluate(_project(tmp_path / "with-goal", with_goal))
+    with_ref = STORMFILE.read_text().replace(
+        '    name = "cl-prime",\n', '    name = "cl-prime",\n    title = GoalRef("g.md"),\n'
+    )
+    with pytest.raises(StormfileError, match="GoalRef"):
+        evaluate(_project(tmp_path / "with-ref", with_ref))
+
+
+def test_apply_counts_a_secret_the_instance_is_provisioned_with(tmp_path: Path) -> None:
+    """An instance's services may be given their tokens at run time (systemd credentials its wrapper exports),
+    not by the shell that applies a bundle: its config.json names those, and they resolve."""
+    bundle = build_stormfile(STORMFILE)
+    instance = tmp_path / "instance"
+    instance.mkdir()
+    with pytest.raises(BundleError, match="no FIRESTORM_AUTHOR_TOKEN in the host's environment"):
+        install(bundle, instance, environ={}, read_1password=None)
+    (instance / "config.json").write_text(
+        json.dumps({"instance_root": str(instance), "provisioned_secrets": sorted(SECRETS)})
+    )
+    installed = install(bundle, instance, environ={}, read_1password=None)
+    assert read(installed).manifest_id == bundle.manifest_id

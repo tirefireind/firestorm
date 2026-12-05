@@ -1,0 +1,1554 @@
+{
+ "actions": {
+  "adopt_branch": {
+   "aliases": [],
+   "args": {
+    "branch": {
+     "default": "",
+     "doc": "the existing branch",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "an existing branch under arrdem/ becomes yours"
+  },
+  "answer_consultation": {
+   "aliases": [],
+   "args": {
+    "consultation_id": {
+     "default": "",
+     "doc": "the consultation ID to answer or ignore",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "expected_revision": {
+     "default": 0,
+     "doc": "the observed consultation revision",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "ignore": {
+     "default": false,
+     "doc": "dismiss the question without choosing an option",
+     "mandatory": false,
+     "type": "bool"
+    },
+    "job": {
+     "default": "",
+     "doc": "the storm or conversation owning the consultation",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "message": {
+     "default": "",
+     "doc": "reply or dismissal note for the asking session",
+     "kind": "text",
+     "mandatory": false,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "option_id": {
+     "default": "",
+     "doc": "selected structured option ID",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: answer or dismiss an open consultation on another storm or conversation"
+  },
+  "archive_storm": {
+   "aliases": [],
+   "args": {
+    "job": {
+     "default": "",
+     "doc": "the other storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: archive another storm that runs nothing: its checkouts go, its ledgers and history stay"
+  },
+  "attach_minion": {
+   "aliases": [],
+   "args": {
+    "minion": {
+     "default": "",
+     "doc": "a minion's name from firestorm_look minions: mend, rebase, review, or an applied bundle's minion target",
+     "kind": "minion",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "bring a minion from firestorm_look minions online for your job, keeping this session"
+  },
+  "cancel_storm": {
+   "aliases": [],
+   "args": {
+    "job": {
+     "default": "",
+     "doc": "the other storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: stop another storm: every agent it runs is stopped, its rebases cancelled and its pull requests' holds released"
+  },
+  "close_conversation": {
+   "aliases": [],
+   "args": {
+    "job": {
+     "default": "",
+     "doc": "the conversation ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "session_id": {
+     "default": "",
+     "doc": "an optional runner session ID in this conversation",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: close a conversation"
+  },
+  "close_pull": {
+   "aliases": [],
+   "args": {
+    "pr": {
+     "default": 0,
+     "doc": "your pull request to close",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "close a redundant, subsumed or abandoned pull request you opened into one of your branches (never trunk); the task on it stops and its slot is freed, and its branch stays"
+  },
+  "create_branch": {
+   "aliases": [],
+   "args": {
+    "branch": {
+     "default": "",
+     "doc": "the new branch, under arrdem/",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "start": {
+     "default": "",
+     "doc": "the branch to start it from; trunk by default",
+     "kind": "branch",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "a branch under arrdem/ from the forge's head of start (trunk by default); pull requests into your branches merge when a reviewer approves their head and CI is green"
+  },
+  "create_storm": {
+   "aliases": [],
+   "args": {
+    "goal": {
+     "default": "",
+     "doc": "its whole goal",
+     "kind": "goal",
+     "mandatory": true,
+     "max_len": 32768,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "name": {
+     "default": "",
+     "doc": "a short lowercase slug; the storm is sv-<name>",
+     "kind": "slug",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{1,39}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "subgoals": {
+     "default": [],
+     "doc": "its first numbered subgoals",
+     "kind": "subgoals",
+     "mandatory": false,
+     "max_len": 16,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "type": "string_list"
+    },
+    "template": {
+     "default": "",
+     "doc": "the prime template to invoke; the project's by default",
+     "kind": "template",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "title": {
+     "default": "",
+     "doc": "one line",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: start a new independent storm, sv-<name>, from the project's prime template, with its own goal and subgoals; it shares the project's review and rebase minions"
+  },
+  "discard_plan_items": {
+   "aliases": [],
+   "args": {
+    "items": {
+     "default": [],
+     "doc": "the plan items to discard",
+     "kind": "items",
+     "mandatory": true,
+     "max_len": 16,
+     "min_len": 1,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "type": "string_list"
+    },
+    "job": {
+     "default": "",
+     "doc": "the other storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why they are dropped",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "superseded_by": {
+     "default": "",
+     "doc": "the item that absorbed them",
+     "kind": "item",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: drop obsolete or absorbed items from another storm's plan"
+  },
+  "dismiss_review": {
+   "aliases": [],
+   "args": {
+    "consultation_id": {
+     "default": "",
+     "doc": "the director-answered consultation authorizing dismissal of a P0 review",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "pr": {
+     "default": 0,
+     "doc": "the pull request being reviewed",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "reason": {
+     "default": "",
+     "doc": "why the review should be dismissed",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "review_id": {
+     "default": 0,
+     "doc": "dismiss only this review; omit to dismiss all active change requests",
+     "kind": "number",
+     "mandatory": false,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    }
+   },
+   "doc": "dismiss change requests on a pull request into one of this prime's own working branches; for P0, ask the director for permission and pass the answered consultation ID"
+  },
+  "edit_pull": {
+   "aliases": [],
+   "args": {
+    "body": {
+     "default": "",
+     "doc": "the pull request description",
+     "kind": "text",
+     "mandatory": false,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "pr": {
+     "default": 0,
+     "doc": "the pull request to edit",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "title": {
+     "default": "",
+     "doc": "one line",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "change the title, the body or both of a pull request you opened"
+  },
+  "exempt_ledger_rows": {
+   "aliases": [],
+   "args": {
+    "consultation_id": {
+     "default": "",
+     "doc": "the owner-answered consultation authorizing these exemptions",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "name": {
+     "default": "",
+     "doc": "the ledger's name",
+     "kind": "ledger_name",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[A-Za-z0-9_-]{1,64}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why these rows are exempt",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "ref": {
+     "default": "",
+     "doc": "the working branch the ledger is tracked on",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "rows": {
+     "default": [],
+     "doc": "the ledger rows authorized for exemption",
+     "kind": "rows",
+     "mandatory": true,
+     "max_len": 64,
+     "min_len": 1,
+     "pattern": "[^\\s\",]{1,200}",
+     "type": "string_list"
+    }
+   },
+   "doc": "record owner-authorized residual row exemptions for a tracked ledger; requires an owner-answered consultation_id for this job"
+  },
+  "finish": {
+   "aliases": [],
+   "args": {
+    "summary": {
+     "default": "",
+     "doc": "what you achieved and what is left, for whoever you answer to",
+     "kind": "text",
+     "mandatory": true,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "you are done, and whoever you answer to hears it"
+  },
+  "grade_turn": {
+   "aliases": [],
+   "args": {
+    "focus_items": {
+     "default": [],
+     "doc": "1-8 plan item slugs you are driving now",
+     "kind": "focus_items",
+     "mandatory": false,
+     "max_len": 8,
+     "min_len": 1,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "type": "string_list"
+    },
+    "focus_ledgers": {
+     "default": [],
+     "doc": "1-5 tracked ledger names you are driving now",
+     "kind": "focus_ledgers",
+     "mandatory": false,
+     "max_len": 5,
+     "min_len": 1,
+     "pattern": "[A-Za-z0-9_-]{1,64}",
+     "type": "string_list"
+    },
+    "grade": {
+     "default": "",
+     "doc": "this turn\u2019s outcome after your actions",
+     "kind": "grade",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": null,
+     "strip": false,
+     "type": "string",
+     "values": [
+      "progress",
+      "verified_wait",
+      "no_progress",
+      "blocked"
+     ]
+    },
+    "summary": {
+     "default": "",
+     "doc": "one line, at most 240 characters, of what moved or what you are waiting on",
+     "kind": "summary",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,240}",
+     "strip": true,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "close every turn, including direct messages from the director, by recording this turn\u2019s outcome and the in-scope ledgers and plan items you are driving now"
+  },
+  "invoke_minion": {
+   "aliases": [],
+   "args": {
+    "allow_new_tests": {
+     "default": false,
+     "doc": "mend: permit new regression or unit tests when this task requires them",
+     "mandatory": false,
+     "type": "bool"
+    },
+    "base": {
+     "default": "",
+     "doc": "mend: the branch to start from",
+     "kind": "branch",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "brief": {
+     "default": "",
+     "doc": "mend: at most 400 characters, as for spawn_task",
+     "kind": "brief",
+     "mandatory": false,
+     "max_len": 400,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "minion": {
+     "default": "",
+     "doc": "an attached minion's name",
+     "kind": "minion",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "note": {
+     "default": "",
+     "doc": "review: your account for the reviewer",
+     "kind": "text",
+     "mandatory": false,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "pr": {
+     "default": 0,
+     "doc": "its item's pull request",
+     "kind": "number",
+     "mandatory": false,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "title": {
+     "default": "",
+     "doc": "mend: one line",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "invoke an attached minion on one item: mend {title, brief, base, pr?, allow_new_tests?} is spawn_task, rebase {pr} is rebase_pull, review {pr, note?} is request_review"
+  },
+  "open_pull": {
+   "aliases": [],
+   "args": {
+    "base": {
+     "default": "",
+     "doc": "the branch to open it into",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "body": {
+     "default": "",
+     "doc": "the pull request description",
+     "kind": "text",
+     "mandatory": true,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "head": {
+     "default": "",
+     "doc": "the branch with the changes",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "title": {
+     "default": "",
+     "doc": "one line",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "open a pull request from a branch you made"
+  },
+  "pause_storm": {
+   "aliases": [],
+   "args": {
+    "job": {
+     "default": "",
+     "doc": "the other storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: pause another storm: it admits no new work and wakes no prime; what is running finishes its turn"
+  },
+  "queue_plan_item": {
+   "aliases": [],
+   "args": {
+    "depends": {
+     "default": [],
+     "doc": "items it waits on",
+     "kind": "items",
+     "mandatory": false,
+     "max_len": 16,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "type": "string_list"
+    },
+    "done": {
+     "default": "",
+     "doc": "what makes the item done",
+     "kind": "text",
+     "mandatory": true,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "item": {
+     "default": "",
+     "doc": "the plan item's slug",
+     "kind": "item",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "job": {
+     "default": "",
+     "doc": "the other prime's storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "note": {
+     "default": "",
+     "doc": "the item's note",
+     "kind": "text",
+     "mandatory": false,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "rows": {
+     "default": [],
+     "doc": "the burndown rows it advances, from that plan's list",
+     "kind": "rows",
+     "mandatory": false,
+     "max_len": 16,
+     "min_len": null,
+     "pattern": "[^\\s\",]{1,200}",
+     "type": "string_list"
+    },
+    "supersedes": {
+     "default": [],
+     "doc": "open items on that plan it absorbs: each is discarded, superseded by it",
+     "kind": "items",
+     "mandatory": false,
+     "max_len": 16,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "type": "string_list"
+    }
+   },
+   "doc": "the director's apex session only: queue an item on another prime's plan"
+  },
+  "rebase_pull": {
+   "aliases": [],
+   "args": {
+    "pr": {
+     "default": 0,
+     "doc": "an assigned pull request to rebase",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    }
+   },
+   "doc": "rebase an assigned pull request via the job's rebase workflow"
+  },
+  "record_external_incident": {
+   "aliases": [],
+   "args": {
+    "finisher_task": {
+     "default": 0,
+     "doc": "existing live task on this PR that handles the same repair",
+     "kind": "number",
+     "mandatory": false,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "head_sha": {
+     "default": "",
+     "doc": "full head commit of that run",
+     "kind": null,
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[0-9a-f]{40}([0-9a-f]{24})?",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "incident_key": {
+     "default": "",
+     "doc": "stable cause key, independent of run or head",
+     "kind": "slug",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{1,39}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "pr": {
+     "default": 0,
+     "doc": "pull request where the failure was seen",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "repair_base": {
+     "default": "",
+     "doc": "owned branch authorized to take the repair",
+     "kind": "branch",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "repair_path": {
+     "default": "",
+     "doc": "repository-relative repair path",
+     "kind": null,
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,199}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "repair_repo": {
+     "default": "",
+     "doc": "repository that owns the repair",
+     "kind": null,
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[A-Za-z0-9_.-]{1,60}/[A-Za-z0-9_.-]{1,60}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "run": {
+     "default": 0,
+     "doc": "latest evidence run number",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "summary": {
+     "default": "",
+     "doc": "repeatable failure and the repair needed",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "record a repeatable external failure and its repair target. Reuse the same key across runs and heads. Supply repair_base only when your storm is authorized to assign the repair on its owned branch"
+  },
+  "refresh_trusted_ref": {
+   "aliases": [],
+   "args": {
+    "branch": {
+     "default": "",
+     "doc": "your working branch that should contain the trusted ref",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "rebase your owned working branch onto the current trusted ref. Firestorm pins both heads, replays outstanding working commits and lease-checks publication. The existing integration PR keeps its review and CI workflow at the new head"
+  },
+  "request_review": {
+   "aliases": [],
+   "args": {
+    "note": {
+     "default": "",
+     "doc": "your account for the reviewer, who checks it: what the change is for and what evidence exists. Never ask for a verdict",
+     "kind": "text",
+     "mandatory": false,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "pr": {
+     "default": 0,
+     "doc": "the pull request to review",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    }
+   },
+   "doc": "give the review watch a reason for exceptional prioritization or evidence it cannot infer from the pull request"
+  },
+  "rerun_ci": {
+   "aliases": [],
+   "args": {
+    "pr": {
+     "default": 0,
+     "doc": "the pull request with the failed run",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "reason": {
+     "default": "",
+     "doc": "evidence that the failure was transient and outside the pull request's changes",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "rerun failed Forgejo Actions runs once at the unchanged head of an open pull request into your working branch, after a mender confirms an external infrastructure or fetch transient"
+  },
+  "resume_storm": {
+   "aliases": [],
+   "args": {
+    "job": {
+     "default": "",
+     "doc": "the other storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: resume a paused, stopped or done storm"
+  },
+  "send_storm_message": {
+   "aliases": [],
+   "args": {
+    "job": {
+     "default": "",
+     "doc": "the other storm or conversation ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "message": {
+     "default": "",
+     "doc": "what to tell it",
+     "kind": "text",
+     "mandatory": true,
+     "max_len": 60000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "session_id": {
+     "default": "",
+     "doc": "target session ID when messaging a specific runner directly",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: message a storm in any project by its ID, or address a conversation"
+  },
+  "spawn_supervisor": {
+   "aliases": [
+    "spawn_prime"
+   ],
+   "args": {
+    "goal": {
+     "default": "",
+     "doc": "its whole goal, as you were given yours",
+     "kind": "goal",
+     "mandatory": true,
+     "max_len": 32768,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "name": {
+     "default": "",
+     "doc": "a short lowercase slug; its job is sv-<name>",
+     "kind": "slug",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{1,39}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "readable": {
+     "default": [],
+     "doc": "absolute paths outside the repository it may read; yours by default",
+     "kind": "paths",
+     "mandatory": false,
+     "max_len": 16,
+     "min_len": null,
+     "pattern": "(/.*|~(/.*)?)",
+     "type": "string_list"
+    },
+    "title": {
+     "default": "",
+     "doc": "one line",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: a prime under you, with its own goal; it reads your plan and your checkout"
+  },
+  "spawn_task": {
+   "aliases": [],
+   "args": {
+    "allow_new_tests": {
+     "default": false,
+     "doc": "permit new regression or unit tests when this task requires them",
+     "mandatory": false,
+     "type": "bool"
+    },
+    "base": {
+     "default": "",
+     "doc": "the branch to start from and to open the pull request into",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "brief": {
+     "default": "",
+     "doc": "at most 400 characters: the plan item, the files or classes and the ledger rows this task moves; its implementer is given your goal and the repository's rules itself",
+     "kind": "brief",
+     "mandatory": true,
+     "max_len": 400,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "incident_key": {
+     "default": "",
+     "doc": "same stable incident key, when the finisher owns that repair",
+     "kind": "slug",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{1,39}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "item": {
+     "default": "",
+     "doc": "worklist item id this slice covers",
+     "kind": "item",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "pr": {
+     "default": 0,
+     "doc": "an open pull request to take over",
+     "kind": "number",
+     "mandatory": false,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "repair_path": {
+     "default": "",
+     "doc": "same repository-relative incident repair path",
+     "kind": null,
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,199}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "rows": {
+     "default": [],
+     "doc": "acceptance or ledger row labels this slice covers",
+     "kind": "rows",
+     "mandatory": false,
+     "max_len": 64,
+     "min_len": null,
+     "pattern": "[^\\s\",]{1,200}",
+     "type": "string_list"
+    },
+    "title": {
+     "default": "",
+     "doc": "one line",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "an implementer cuts a branch from base, does its part of your goal and opens one pull request into base, or with pr, finishes that open pull request into base instead; it is given your goal and the repository's rules, so brief names only the plan item, the files or classes and the ledger rows it moves"
+  },
+  "start_conversation": {
+   "aliases": [],
+   "args": {
+    "mode": {
+     "default": "",
+     "doc": "conversation or storm mode",
+     "kind": "mode",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": null,
+     "strip": false,
+     "type": "string",
+     "values": [
+      "implementer",
+      "investigate",
+      "summit",
+      "prime"
+     ]
+    },
+    "model": {
+     "default": "",
+     "doc": "optional provider/model override for the conversation",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "project": {
+     "default": "",
+     "doc": "repository owner/name, defaulting to this session's project",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "readable": {
+     "default": [],
+     "doc": "additional readable host paths",
+     "kind": "paths",
+     "mandatory": false,
+     "max_len": 16,
+     "min_len": null,
+     "pattern": "(/.*|~(/.*)?)",
+     "type": "string_list"
+    },
+    "task": {
+     "default": "",
+     "doc": "opening task or prompt for the conversation/storm",
+     "kind": "goal",
+     "mandatory": true,
+     "max_len": 32768,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: start an interactive implementer, investigation, or Apex conversation, or start a prime storm"
+  },
+  "steer_goal": {
+   "aliases": [],
+   "args": {
+    "goal": {
+     "default": "",
+     "doc": "the other prime's restated goal",
+     "kind": "goal",
+     "mandatory": true,
+     "max_len": 32768,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "job": {
+     "default": "",
+     "doc": "the other prime's storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: restate another prime's goal, which starts it again on a fresh session (never your own)"
+  },
+  "steer_subgoals": {
+   "aliases": [],
+   "args": {
+    "add": {
+     "default": "",
+     "doc": "a subgoal to add at the end",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "job": {
+     "default": "",
+     "doc": "the other storm ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "remove": {
+     "default": 0,
+     "doc": "the number of a subgoal to remove",
+     "kind": "number",
+     "mandatory": false,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "subgoals": {
+     "default": [],
+     "doc": "the whole new list",
+     "kind": "subgoals",
+     "mandatory": false,
+     "max_len": 16,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "type": "string_list"
+    }
+   },
+   "doc": "the director's apex session only: restate another storm's numbered subgoals without restarting it: replace them, add one or remove one by its number"
+  },
+  "stop_supervisor": {
+   "aliases": [
+    "stop_prime"
+   ],
+   "args": {
+    "name": {
+     "default": "",
+     "doc": "its job's name, sv-<name> without the sv-",
+     "kind": "slug",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{1,39}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the director's apex session only: stop a prime you started, freeing its token"
+  },
+  "stop_task": {
+   "aliases": [],
+   "args": {
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "task": {
+     "default": 0,
+     "doc": "the task number",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    }
+   },
+   "doc": "stop a task, freeing its token; a task whose pull request is open and worked is closed with close_pull instead"
+  },
+  "track_ledger": {
+   "aliases": [],
+   "args": {
+    "ledger": {
+     "check": "ledger",
+     "default": null,
+     "doc": "{name, path, format: text|json|toml, reader: sinbin|lines|table|entries|custom, options?, done?, source?}: a list of rows your goal burns down to zero; a custom reader is Starlark defining rows(content) that returns one key per row",
+     "kind": "ledger",
+     "mandatory": true,
+     "type": "object"
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "ref": {
+     "default": "",
+     "doc": "the branch the ledger is tracked on",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "track a ledger your goal burns down, on one of your branches (or the trusted ref, for comparison): Firestorm measures it now, as its baseline, and again whenever that ref moves, and tells you each change with the commits it is credited to; never track one outside your goal, or one expected to grow"
+  },
+  "untrack_ledger": {
+   "aliases": [],
+   "args": {
+    "name": {
+     "default": "",
+     "doc": "the ledger's name",
+     "kind": "ledger_name",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[A-Za-z0-9_-]{1,64}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "reason": {
+     "default": "",
+     "doc": "why",
+     "kind": "line",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "ref": {
+     "default": "",
+     "doc": "the branch the ledger is tracked on",
+     "kind": "branch",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,119}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "stop tracking a ledger"
+  }
+ },
+ "version": 1
+}

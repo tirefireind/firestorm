@@ -1,0 +1,229 @@
+load("//projects/firestorm/defs:minions.star", "mend_minion", "prime", "rebase_minion", "review_minion", "watchdog_minion")
+
+# Contact Light, as the firestorm-review instance works on it. Four flat sections, read top to
+# bottom: loads; repositories, mounts and identities; actor bundles; minions, supervisors,
+# triggers and the one storm.apply. Every call builds a value; nothing runs until storm.apply() names it.
+
+# ── 1. Repositories, Mounts & Identities ─────────────────────────────
+REPO = storm.repo(
+    name = "contact-light",
+    forge = "https://git.tirefireind.us",
+    repo = "contact-light/source",
+    clone = "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+    trusted_ref = "trunk",
+)
+
+BOOK = storm.mount("/home/user/Documents/hobby/contact-light/docs", read_only = True)
+CHIT = storm.mount("/home/user/Documents/hobby/contact-light/chit", read_only = True)
+
+AUTHOR = storm.identity(
+    login = "claude",
+    token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"),
+    name = "claude",
+    email = "claude@claude.ai",
+)
+
+REVIEWER = storm.identity(
+    login = "claude-reviewer",
+    token = storm.env_secret("FIRESTORM_REVIEWER_TOKEN"),
+)
+
+# ── 2. Actor Bundles (Versioned Persona + Model + Env + Budget) ──────
+critic_bundle = storm.actor(
+    name = "critic",
+    role = "critic",
+    model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/critic.md.j2"),
+    skill = storm.skill(REPO, ".claude/skills/pr-review/SKILL.md"),
+    budget = storm.budget(elapsed = duration.hours(2)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.minutes(15)},
+)
+
+flake_mender_bundle = storm.actor(
+    name = "flake-mender",
+    role = "mender",
+    model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/mender.md.j2"),
+    skill = storm.skill(REPO, ".claude/skills/test-repair/SKILL.md"),
+    budget = storm.budget(elapsed = duration.hours(6)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+
+isolated_mender_bundle = storm.actor(
+    name = "isolated-mender",
+    role = "mender",
+    model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/isolated.md.j2"),
+    skill = storm.skill(REPO, ".claude/skills/test-repair/SKILL.md"),
+    budget = storm.budget(elapsed = duration.hours(6)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+
+implementer_bundle = storm.actor(
+    name = "implementer",
+    role = "mender",
+    model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
+    template = PromptRef("prompts/implementer.md.j2"),
+    # Resolved on the host at launch time; the sandbox never holds OP_SERVICE_ACCOUNT_TOKEN.
+    env = {
+        "EMB_TOKEN": storm.onepassword("op://vault/item/field"),
+    },
+    budget = storm.budget(elapsed = duration.hours(6)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+
+prime_bundle = storm.actor(
+    name = "prime",
+    role = "prime",
+    model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "apex"),
+    template = storm.prompt("prompts/prime.md.j2"),
+    timeouts = {"default": duration.minutes(2)},
+)
+
+watchdog_bundle = storm.actor(
+    name = "watchdog",
+    role = "watchdog",
+    model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/watchdog.md.j2"),
+    budget = storm.budget(elapsed = duration.minutes(15)),
+)
+
+# ── 3. Minions & Primes ─────────────────────────────────────────────
+cl_rebase = rebase_minion(
+    name = "cl-rebase",
+    repo = REPO,
+    identity = AUTHOR,
+    sinbin_ledgers = [
+        "tools/godot/stepping/stepping.sinbin",
+        "tools/ci/middle-local/middle-local.sinbin",
+        "tools/godot/state/state.sinbin",
+    ],
+)
+
+cl_review = review_minion(
+    name = "cl-review",
+    repo = REPO,
+    critic = critic_bundle,
+    identity = REVIEWER,
+    mounts = [BOOK],
+    slots = 3,
+    quiet = duration.minutes(5),
+    max_change_requests = 3,
+)
+
+cl_mend = mend_minion(
+    name = "cl-mend",
+    repo = REPO,
+    mender = flake_mender_bundle,
+    identity = AUTHOR,
+    review_ref = cl_review,
+    mounts = [BOOK],
+    branch_prefix = "arrdem/flake-",
+    slots = 3,
+    max_pull_requests = 2,
+    burnin = duration.days(3),
+    merge = "director",
+)
+
+cl_isolated = mend_minion(
+    name = "cl-isolated",
+    repo = REPO,
+    mender = isolated_mender_bundle,
+    identity = AUTHOR,
+    review_ref = cl_review,
+    mounts = [BOOK],
+    branch_prefix = "arrdem/isolated-",
+    slots = 2,
+    max_open = 4,
+    max_pull_requests = 2,
+    burnin = duration.days(1),
+    merge = "director",
+)
+
+# The prime storms' auditor. A prime template points at it with watchdog_ref, so it audits every storm
+# invoked from that template; it names none itself.
+cl_watchdog = watchdog_minion(
+    name = "cl-watchdog",
+    auditor = watchdog_bundle,
+    every = duration.minutes(15),
+    dry_spin_tasks = 5,
+    max_idle_token_hours = 2,
+    max_item_events = 12,
+    authority = "redrive",
+)
+
+# The task minion of every storm invoked from cl_prime: same mend_minion rule, wired to cl_rebase and
+# cl_review, auto-merging into the storm's working branch. Its tasks branch as arrdem/<job>-<item>-<slug>.
+cl_task_minion = mend_minion(
+    name = "cl-tasks",
+    repo = REPO,
+    mender = implementer_bundle,
+    identity = AUTHOR,
+    review_ref = cl_review,
+    rebase_ref = cl_rebase,
+    mounts = [BOOK, CHIT],
+    slots = 6,
+    max_open = 12,
+    max_follow_ups = 5,
+    merge = "auto",
+)
+
+# The project's prime storm template. A storm is invoked from it with its own goal, subgoals, title and
+# working branch (sv-no-sim-godot is one); none of those belong here.
+cl_prime = prime(
+    name = "cl-prime",
+    repo = REPO,
+    head = prime_bundle,
+    minion_ref = cl_task_minion,
+    review_ref = cl_review,
+    rebase_ref = cl_rebase,
+    watchdog_ref = cl_watchdog,
+    mounts = [BOOK, CHIT],
+    allocation = storm.allocation(tokens = 16, implementer = 8, finisher = 8, prime = 1),
+)
+
+# ── 4. Triggers, Views & Apply ───────────────────────────────────────
+triggers = [
+    storm.trigger(
+        target = cl_review,
+        source = source.forgejo_pulls(
+            REPO,
+            identity = REVIEWER,
+            active_within = duration.hours(72),
+            exclude_labels = ["stale: needs rework", "do not merge"],
+        ),
+        on = [storm.timer(every = duration.minutes(5)), storm.webhook(REPO, events = ["pull_request", "pull_request_review"])],
+    ),
+    storm.trigger(
+        target = cl_mend,
+        source = source.midden_flakes(
+            REPO,
+            url = "https://midden.tirefireind.us",
+            token = storm.env_secret("FIRESTORM_MIDDEN_TOKEN"),
+        ),
+        on = [storm.timer(every = duration.minutes(15))],
+    ),
+    storm.trigger(
+        target = cl_isolated,
+        source = source.sinbin_entries(REPO, path = "tools/ci/isolated/isolated-tests.sinbin"),
+        on = [storm.timer(every = duration.minutes(15))],
+    ),
+]
+
+views = [
+    storm.view(
+        name = "cl-deliver",
+        source = source.chit_frontier(CHIT),
+        every = duration.minutes(5),
+        doc = "Deliver every ready Contact Light chit ticket to trunk",
+    ),
+]
+
+contact_light = storm.flowset(
+    name = "contact-light",
+    flows = [cl_rebase, cl_review, cl_mend, cl_isolated, cl_watchdog, cl_task_minion, cl_prime],
+    triggers = triggers,
+    views = views,
+)
+
+storm.apply([contact_light])

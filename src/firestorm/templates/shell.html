@@ -1,0 +1,129 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{% block title %}Firestorm{% endblock %}</title><link rel="icon" type="image/svg+xml" href="/app/favicon.svg"><link rel="stylesheet" href="/static/tfi.css"><link rel="stylesheet" href="/app/layout.css"><link rel="stylesheet" href="/app/notifications.css"><link rel="stylesheet" href="/app/shell.css?v={{ shell_css_version }}"><script src="/app/live.js"></script><script defer src="/app/notifications.js"></script>{% block head %}{% endblock %}</head>
+<body class="shell">
+{% macro entry(title, kind, activity, live, attention, href, selected) -%}
+<a href="{{ href }}"{% if selected %} aria-current="page"{% endif %}>
+  <span class="flow-title">{{ title }}</span>
+  <span class="flow-meta">{{ kind }} · <span class="activity activity-{{ 'live' if live else activity|replace(' ', '-') }}">{{ activity }}</span></span>
+  <span class="flow-attention" title="Needs you"{% if not attention %} hidden{% endif %}>{{ attention or '' }}</span>
+</a>
+{%- endmacro %}
+{% macro conversation_row(conversation) -%}
+<li class="sidebar-entry sidebar-conversation{% if conversation['selected'] %} selected{% endif %}{% if not conversation['active'] %} inactive{% endif %}"
+    data-flow-id="{{ conversation['job_id'] }}" data-search="{{ (conversation['title'] ~ ' ' ~ conversation['id'] ~ ' ' ~ conversation['role'])|lower }}">
+  {{ entry(conversation['title'], conversation['role'], conversation['activity'], conversation['live'],
+           conversation['attention'], '/conversations/' ~ conversation['id']|urlencode, conversation['selected']) }}
+</li>
+{%- endmacro %}
+{% macro agent_rows(flow) -%}
+{% if flow['agents'] %}<ul class="sidebar-agents">
+  {% for agent in flow['agents'] %}<li class="{% if agent['selected'] %}selected{% endif %}{% if agent['under'] %} under{% endif %}"
+      data-search="{{ (agent['name'] ~ ' ' ~ agent['persona'] ~ ' ' ~ agent['role'])|lower }}">
+    <a href="/jobs/{{ flow['id']|urlencode }}?session={{ agent['id']|urlencode }}"{% if agent['selected'] %} aria-current="page"{% endif %}>
+      {{ agent['role'] }} <small>{{ agent['name'] }}</small>
+    </a>
+  </li>{% endfor %}
+</ul>{% endif %}
+{%- endmacro %}
+<aside class="sidebar" aria-label="Projects, storms and conversations">
+<a class="sidebar-brand" href="/"><img src="/app/favicon.svg" alt=""> FIRESTORM</a>
+{% set current = nav['projects']|selectattr('selected')|first|default(none) %}
+<a class="sidebar-new" href="/{% if current %}?{{ {'project': current['name']}|urlencode }}{% endif %}">+ New</a>
+<input class="sidebar-search" type="search" placeholder="Search storms and agents" aria-label="Search storms and agents">
+<nav class="sidebar-projects">
+{% for project in nav['projects'] %}
+<section class="sidebar-project{% if project['selected'] %} open{% endif %}" data-project="{{ project['name'] }}">
+  <h2><a href="/?{{ {'project': project['name']}|urlencode }}">{{ project['name'] }}</a>{% if project['live'] %}<span class="live-dot" title="{{ project['live'] }} live agents"></span>{% endif %}</h2>
+  <ul>
+    {% for flow in project['flows'] %}
+    {% set expanded = flow['selected'] or flow['conversations']|selectattr('selected')|list %}
+    <li class="sidebar-entry sidebar-flow{% if flow['selected'] %} selected{% endif %}{% if not flow['active'] %} inactive{% endif %}"
+        data-flow-id="{{ flow['id'] }}" data-search="{{ (flow['title'] ~ ' ' ~ flow['id'] ~ ' ' ~ flow['family'])|lower }}">
+      {{ entry(flow['title'], flow['family'], flow['activity'], flow['live'], flow['attention'],
+               '/jobs/' ~ flow['id']|urlencode, flow['selected']) }}
+      {% if flow['selected'] or flow['agents'] or flow['conversations'] %}
+      <button type="button" class="sidebar-expander" aria-label="Agents in {{ flow['title'] }}"
+              aria-expanded="{{ 'true' if expanded else 'false' }}" aria-controls="agents-{{ flow['id'] }}">
+        <span aria-hidden="true">›</span>
+      </button>
+      {% endif %}
+      {% if flow['selected'] and flow['state'] != 'archived' %}
+      <button type="button" class="sidebar-archive" data-flow-id="{{ flow['id'] }}"
+              data-confirm="Archive storm {{ flow['title'] }}? Its checkouts are removed; its ledgers and history stay."
+              {% if flow['live'] %}hidden{% endif %}>Archive storm</button>
+      {% endif %}
+      {% if flow['selected'] or flow['agents'] or flow['conversations'] %}
+      <div class="sidebar-children" id="agents-{{ flow['id'] }}"{% if not expanded %} hidden{% endif %}>
+        {% if flow['selected'] %}{% block flow_agents scoped %}{{ agent_rows(flow) }}{% endblock %}
+        {% else %}{{ agent_rows(flow) }}{% endif %}
+        {% if flow['conversations'] %}
+        <ul class="sidebar-agents sidebar-attached">{% for conversation in flow['conversations'] %}{{ conversation_row(conversation) }}{% endfor %}</ul>
+        {% endif %}
+      </div>
+      {% endif %}
+    </li>
+    {% endfor %}
+    {% for conversation in project['conversations'] %}{{ conversation_row(conversation) }}{% endfor %}
+  </ul>
+  {% if project['inactive'] %}<button type="button" class="sidebar-inactive-toggle" data-count="{{ project['inactive'] }}">Show {{ project['inactive'] }} inactive</button>{% endif %}
+</section>
+{% else %}<p class="muted">No projects yet.</p>{% endfor %}
+</nav>
+<footer class="sidebar-foot"><a href="/jobs">All storms and packaged workflows</a><br><a href="/instance">Instance policy and admission queue</a></footer>
+</aside>
+<main class="pane">
+<header class="masthead pane-head">{% block head_title %}<span class="pane-title">{% block heading %}{% endblock %}</span>{% endblock %}</header>
+{% block main %}{% endblock %}
+</main>
+<script>
+const sidebar = document.querySelector('.sidebar-projects');
+document.querySelector('.sidebar-search').addEventListener('input', ({target}) => {
+  const needle = target.value.trim().toLowerCase();
+  sidebar.classList.toggle('searching', Boolean(needle));
+  for (const row of sidebar.querySelectorAll('[data-search]')) {
+    row.hidden = Boolean(needle) && !row.dataset.search.includes(needle) &&
+      !Array.from(row.querySelectorAll('[data-search]')).some(child => child.dataset.search.includes(needle));
+  }
+  for (const project of sidebar.querySelectorAll('.sidebar-project')) {
+    project.hidden = Boolean(needle) && !project.querySelector(':scope > ul > .sidebar-entry:not([hidden])');
+  }
+});
+for (const button of sidebar.querySelectorAll('.sidebar-inactive-toggle')) {
+  const project = button.closest('.sidebar-project');
+  const key = `firestorm.sidebar.inactive.${project.dataset.project}`;
+  const show = open => {
+    project.classList.toggle('show-inactive', open);
+    button.textContent = `${open ? 'Hide' : 'Show'} ${button.dataset.count} inactive`;
+    localStorage.setItem(key, open ? '1' : '0');
+  };
+  show(localStorage.getItem(key) === '1');
+  button.addEventListener('click', () => show(!project.classList.contains('show-inactive')));
+}
+for (const button of sidebar.querySelectorAll('.sidebar-archive')) {
+  button.addEventListener('click', async () => {
+    if (!confirm(button.dataset.confirm)) return;
+    const response = await fetch(`/api/jobs/${encodeURIComponent(button.dataset.flowId)}/lifecycle`, {
+      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({action: 'archive'})
+    });
+    if (response.ok) location.reload();
+    else button.textContent = (await response.json()).error || 'Could not archive';
+  });
+}
+for (const button of sidebar.querySelectorAll('.sidebar-expander')) {
+  const children = document.getElementById(button.getAttribute('aria-controls'));
+  const entry = button.closest('.sidebar-flow');
+  const key = `firestorm.sidebar.folded.${entry.dataset.flowId}`;
+  const show = open => {
+    children.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
+  };
+  const saved = localStorage.getItem(key);
+  if (saved !== null && !children.querySelector('[aria-current=page]')) show(saved === '0');
+  button.addEventListener('click', () => {
+    const open = children.hidden;
+    show(open);
+    localStorage.setItem(key, open ? '0' : '1');
+  });
+}
+</script>
+{% block scripts %}{% endblock %}
+</body></html>

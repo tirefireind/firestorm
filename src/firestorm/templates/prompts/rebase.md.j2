@@ -1,0 +1,8 @@
+Finish a rebase candidate for task {{ task }}, PR #{{ pr }} in {{ repo }}.
+Original head {{ head_sha }}. Target base {{ base_sha }}.
+Git stopped with these unresolved paths: {{ conflicts|join(', ') }}. Inspect all three index stages and preserve the pull request's intended changes. Read the repository's directions, resolve only the restack, and run the relevant checks. Stage resolved files and use {{ git_continue }}. Leave a clean, completed restack in this checkout. Firestorm handles publication. If semantic judgment or a required check blocks completion, report what you found so the owning implementer can take over.
+
+Task brief (context):
+{{ brief }}
+
+Submit with firestorm_submit_repair and span {{ task }}. For a completed local candidate, use pull_request with pr {{ pr }}; use no_fix if you cannot produce a candidate. Include the checks you ran and stop after submitting.
