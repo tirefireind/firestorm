@@ -227,8 +227,18 @@ class Forgejo:
             if row.get(field)
         }
 
+    def _run_id(self, run: int) -> int:
+        """The global id of this repository's run number `run`. Commit statuses link a run by
+        its repo-local number, but Forgejo's run routes take the global id."""
+        data = self._call("GET", f"{self._repo}/actions/runs", query={"run_number": run, "limit": 1})
+        rows = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not rows or not isinstance(rows[0], dict) or not isinstance(rows[0].get("id"), int):
+            raise ForgejoError(f"{self.repo} has no Actions run #{run}")
+        return rows[0]["id"]
+
     def actions_jobs(self, run: int) -> list[dict[str, Any]]:
-        data = self._call("GET", f"{self._repo}/actions/runs/{run}/jobs")
+        """The jobs of this repository's run number `run`."""
+        data = self._call("GET", f"{self._repo}/actions/runs/{self._run_id(run)}/jobs")
         if isinstance(data, dict):
             data = data.get("jobs", data.get("workflow_runs"))
         if not isinstance(data, list) or not all(isinstance(job, dict) for job in data):
@@ -255,8 +265,9 @@ class Forgejo:
             )
         return ci_verdict(list(contexts.values())), list(contexts.values())
 
-    def rerun_action_run(self, run_id: int) -> None:
-        self._call("POST", f"{self._repo}/actions/runs/{run_id}/rerun")
+    def rerun_action_run(self, run: int) -> None:
+        """Rerun every job of this repository's finished run number `run`."""
+        self._call("POST", f"{self._repo}/actions/runs/{self._run_id(run)}/rerun")
 
     def _call_text(self, path: str, *, max_bytes: int = 262_144) -> str:
         try:

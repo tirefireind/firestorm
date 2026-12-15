@@ -1423,6 +1423,25 @@ def test_a_head_asks_for_a_review_and_the_review_watch_takes_it_up_now(tmp_path:
     )
 
 
+def test_forge_run_routes_take_the_run_number_from_status_links(monkeypatch):
+    forge = Forgejo("https://forge.example", "o/r", "fixture-token")
+    calls = []
+    runs = {7265: 99001}
+
+    def call(method, path, *, query=None, body=None):
+        calls.append((method, path))
+        if path == "/repos/o/r/actions/runs":
+            found = runs.get(query["run_number"])
+            return {"total_count": int(bool(found)), "workflow_runs": [{"id": found}] if found else []}
+        return [{"id": 5, "status": "failure"}]
+
+    monkeypatch.setattr(forge, "_call", call)
+    assert forge.actions_jobs(7265) == [{"id": 5, "status": "failure"}]
+    assert calls[-1] == ("GET", "/repos/o/r/actions/runs/99001/jobs")
+    with pytest.raises(ForgejoError, match="no Actions run #4"):
+        forge.actions_jobs(4)
+
+
 @pytest.mark.parametrize("uncertain", [False, True])
 def test_rerun_ci_is_bound_to_failed_forge_runs_and_one_attempt_per_head(tmp_path: Path, monkeypatch, uncertain: bool):
     rig = Rig(tmp_path)
@@ -1447,8 +1466,12 @@ def test_rerun_ci_is_bound_to_failed_forge_runs_and_one_attempt_per_head(tmp_pat
     forge = Forgejo(host, config.repo, "fixture-token")
     requests = []
 
-    def post(method, path):
+    def post(method, path, *, query=None, body=None):
         requests.append((method, path))
+        if method == "GET":
+            # Run number 7265 (from the status URL) is global run id 99001.
+            assert query == {"run_number": 7265, "limit": 1}
+            return {"total_count": 1, "workflow_runs": [{"id": 99001, "index_in_repo": 7265}]}
         if uncertain:
             raise ForgejoError("timed out waiting for CI")
 
@@ -1458,14 +1481,17 @@ def test_rerun_ci_is_bound_to_failed_forge_runs_and_one_attempt_per_head(tmp_pat
     rig.ask(prime, "rerun_ci", pr=foreign.number, reason=reason)
     rig.ask(prime, "rerun_ci", pr=owned.number, reason=reason)
     rig.tick(20)
-    assert requests == [("POST", f"/repos/{config.repo}/actions/runs/7265/rerun")]
+    assert requests == [
+        ("GET", f"/repos/{config.repo}/actions/runs"),
+        ("POST", f"/repos/{config.repo}/actions/runs/99001/rerun"),
+    ]
     assert rig.forgejo.pulls[owned.number].head_sha == owned.head_sha
     assert approved_at_head(owned, rig.forgejo.reviews(owned.number))
     row = rig.dispatch.watches.q.supervisor_ci_rerun(watch_id=config.id, pr=owned.number, head_sha=owned.head_sha)
     assert json.loads(row.run_ids) == [7265]
     rig.ask(prime, "rerun_ci", pr=owned.number, reason=reason)
     rig.tick(30)
-    assert len(requests) == 1
+    assert [r for r in requests if r[0] == "POST"] == [("POST", f"/repos/{config.repo}/actions/runs/99001/rerun")]
     first, allowed, repeat = [
         event for event in rig.service.work.records.events(config.id) if "You asked rerun_ci" in event.text
     ]
