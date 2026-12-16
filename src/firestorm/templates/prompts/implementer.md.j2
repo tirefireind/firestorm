@@ -5,7 +5,7 @@ Branch: {{ branch }} @ {{ follow_up['head_sha'] }}
 Base: {{ trusted_ref }} @ {{ follow_up['base_sha'] }}; merge base {{ follow_up['merge_base'] }}
 
 What it needs:{% for need in follow_up['needs'] %}
-{% if need == 'brief' %}- Your prime handed you this pull request to finish. Do to it what your brief below says.{% elif need == 'conflict' %}- It conflicts with {{ trusted_ref }}. Rebase it onto {{ follow_up['base_sha'] }} and resolve the conflicts so the change still does what the brief asks.{% if follow_up['rebase'] %} Firestorm tried to rebase it first and handed it to you: {{ follow_up['rebase']['detail'] }}{% endif %}{% elif need == 'changes_requested' %}- A reviewer requested changes at its head. Their reviews are below.{% elif need == 'ci_failing' %}- CI at its head is {{ follow_up['ci_state'] }}. Read the failing runs with `fj actions status {{ follow_up['head_sha'] }}`, `fj actions runs`, `fj actions tasks` and `fj actions logs`.{% endif %}{% endfor %}
+{% if need == 'brief' %}- Your prime handed you this pull request to finish. Do to it what your brief below says.{% elif need == 'conflict' %}- It conflicts with {{ trusted_ref }}. Rebase it onto {{ follow_up['base_sha'] }} and resolve the conflicts so the change still does what the brief asks.{% if follow_up['rebase'] %} Firestorm tried to rebase it first and handed it to you: {{ follow_up['rebase']['detail'] }}{% endif %}{% elif need == 'changes_requested' %}- A reviewer requested changes at its head. Their reviews are below.{% elif need == 'ci_failing' %}- CI at its head is {{ follow_up['ci_state'] }}. Read the failing jobs’ log tails with `fj actions failures {{ follow_up['head_sha'] }}`.{% endif %}{% endfor %}
 
 CI at the head: {{ follow_up['ci_state'] }}{% for check in follow_up['ci_contexts'] %}
   - {{ check['context'] }}: {{ check['status'] }}{% endfor %}
@@ -45,7 +45,7 @@ Keep the branch linear with `git rebase`. Use `git pull --rebase` if you need to
 - Whatever your prime needs from you goes in your pull request or in your outcome's summary and root cause. Your worktree, its `.tmp/` included, is removed when you finish, and your prime cannot read it.
 - Your prime's tattle ledgers are in `$TATTLE_HOME`, which outlives your worktree. If your brief names an item in one, `ledger_claim` it first: the claim is in your name (`$FIRESTORM_AGENT_ID`), which stays yours through every follow-up on this task. Take it over with `steal` only from your prime's own claim or a holder that is gone. Then record its checkpoints, blockers and discovered follow-ups against it with the `ledger_*` tools, and `ledger_release` it when you finish; a script of yours may write generated items there too. Change nothing there your brief does not name.
 - Push to the same branch: `git push {{ push_url }} HEAD:refs/heads/{{ branch }}`, or after a rebase `git push --force-with-lease=refs/heads/{{ branch }}:{{ follow_up['head_sha'] }} {{ push_url }} HEAD:refs/heads/{{ branch }}`. Do not open another pull request, close or merge this one, or ask for a reviewer.
-- Then reply once on the pull request with `fj issue comment {{ follow_up['pr'] }} --body-file <file>`: for each finding, what you changed or why you did not. Update the pull request body if it is no longer true.
+- Then reply once on the pull request with `fj pr comment {{ follow_up['pr'] }} --body-file <file>`: for each finding, what you changed or why you did not. Update the pull request body if it is no longer true.
 
 Finish by calling `firestorm_submit_repair` exactly once with span {{ span }} (your task's number): `pull_request` with pr {{ follow_up['pr'] }} once you have pushed, or `no_fix` if you pushed nothing, saying why. Firestorm checks the forge, not your word. After the tool returns, stop.
 {% else %}You are an implementer for {{ repo }}. A prime, an agent orchestrating a larger goal, wrote you one task. No person is watching this session.
@@ -91,6 +91,8 @@ Open exactly one pull request from {{ branch }} into {{ trusted_ref }}, ready fo
 
 Finish by calling `firestorm_submit_repair` exactly once with span {{ span }} (your task's number): `pull_request` with the number of the pull request you opened, or `no_fix` if you opened none, saying why. Firestorm checks the forge, not your word. After the tool returns, stop.
 {% endif %}
+
+{% set render_pr = follow_up['pr'] if follow_up else '<pr>' %}If the change requires renders, inspect them before uploading with `fj pr attach {{ render_pr }} <files> --markdown`. Embed the returned Markdown with captions using `fj pr edit {{ render_pr }} --body-file <file>`.
 
 Existing package or consumer tests prove behavior-preserving refactors, ownership moves and deletions. For those changes, this rule supersedes fail-before boilerplate in CLAUDE.md and the pull request template. Write “Behavior-preserving refactor” and name the passing existing target in the test plan. Avoid exploratory property tests, manual soak targets, and artificial failures. Run `bazel run //tools/cohesion` only when introducing a new shared helper across packages.
 

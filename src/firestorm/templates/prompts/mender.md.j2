@@ -6,7 +6,7 @@ Base: {{ trusted_ref }} @ {{ follow_up['base_sha'] }}; merge base {{ follow_up['
 Flake span {{ span }}: {{ label }}, opened at {{ open_sha }}. Reason recorded on the span: {{ reason or 'none' }}
 
 What it needs:{% for need in follow_up['needs'] %}
-{% if need == 'conflict' %}- It conflicts with {{ trusted_ref }}. Rebase it onto {{ follow_up['base_sha'] }} and resolve the conflicts so the repair still does what it did.{% if follow_up['rebase'] %} Firestorm tried to rebase it first and handed it to you: {{ follow_up['rebase']['detail'] }}{% endif %}{% elif need == 'changes_requested' %}- A reviewer requested changes at its head. Their reviews are below.{% elif need == 'ci_failing' %}- CI at its head is {{ follow_up['ci_state'] }}. Read the failing runs with `fj actions status {{ follow_up['head_sha'] }}`, `fj actions runs`, `fj actions tasks` and `fj actions logs`.{% endif %}{% endfor %}
+{% if need == 'conflict' %}- It conflicts with {{ trusted_ref }}. Rebase it onto {{ follow_up['base_sha'] }} and resolve the conflicts so the repair still does what it did.{% if follow_up['rebase'] %} Firestorm tried to rebase it first and handed it to you: {{ follow_up['rebase']['detail'] }}{% endif %}{% elif need == 'changes_requested' %}- A reviewer requested changes at its head. Their reviews are below.{% elif need == 'ci_failing' %}- CI at its head is {{ follow_up['ci_state'] }}. Read the failing jobs’ log tails with `fj actions failures {{ follow_up['head_sha'] }}`.{% endif %}{% endfor %}
 
 CI at the head: {{ follow_up['ci_state'] }}{% for check in follow_up['ci_contexts'] %}
   - {{ check['context'] }}: {{ check['status'] }}{% endfor %}
@@ -30,7 +30,7 @@ How to work, beside the repository's rules (`git show {{ trusted_sha }}:CLAUDE.m
 - For CI: a failure your change caused is yours to fix. A failure you find nothing tying to your change is not; do not retry it, skip it or quarantine it, and name it in your outcome.
 - The repair rules are unchanged: no retries, `flaky = True`, quarantine or exclusion tags, longer timeouts or relaxed waits, and no weakening of what a test asserts. Prove what you change the way the skill says.
 - Push to the same branch. Add commits and push with `git push {{ push_url }} HEAD:refs/heads/{{ branch }}`. If you rebased, push with `git push --force-with-lease=refs/heads/{{ branch }}:{{ follow_up['head_sha'] }} {{ push_url }} HEAD:refs/heads/{{ branch }}`. Do not open another pull request, close this one, merge it, queue it, or ask for a reviewer.
-- Then reply once on the pull request with `fj issue comment {{ follow_up['pr'] }} --body-file <file>`: for each finding, what you changed, or why you did not. Update the pull request body if what it says is no longer true.
+- Then reply once on the pull request with `fj pr comment {{ follow_up['pr'] }} --body-file <file>`: for each finding, what you changed, or why you did not. Update the pull request body if what it says is no longer true.
 
 Finish by calling `firestorm_submit_repair` exactly once with span {{ span }}:
 
@@ -68,7 +68,7 @@ What Firestorm has already done, and where this session differs from the reposit
 - Your working directory is a dedicated checkout at {{ trusted_sha }} with nothing else in it. It is your worktree: do not create another one and do not look for a root checkout. Cut your branch here with `git switch -c {{ branch }}`.
 - Git already commits as {{ author_name }} <{{ author_email }}>. `fj` is on your PATH and authenticated as {{ login }} for this repository, through `FORGEJO_TOKEN`, `FORGEJO_HOST` and `FORGEJO_REPO`; where a skill wraps `fj` in `op run`, call plain `fj`. Push with `git push {{ push_url }} HEAD:refs/heads/{{ branch }}`. The remote named `origin` cannot be reached from here.
 - The flake span tracks this work. Do not take, create or edit a chit ticket. Name `flake span {{ span }}` and the test label in the pull request title or body.
-- You hold no midden credential and need none. Never open, close or edit a span: this one closes by itself when burn-in on {{ trusted_ref }} sees the test hold up after your repair merges. To see how the test failed in CI, read the logs of the runs that failed it with `fj actions runs`, `fj actions tasks` and `fj actions logs`.
+- You hold no midden credential and need none. Never open, close or edit a span: this one closes by itself when burn-in on {{ trusted_ref }} sees the test hold up after your repair merges. Read CI failure logs with `fj actions failures {{ judged_sha }}`.
 - A repair removes the cause. Do not add a retry, `flaky = True`, a quarantine or exclusion tag, a longer timeout or a relaxed wait, and do not delete the test or weaken what it asserts. If the test's premise is wrong, say what the premise was and rebuild the test from the promise it should check. If production code is wrong, fix it and keep the test that shows it.
 - Prove it the way the skill says. Reproduce the failure first: for an intermittent one, repeated fresh runs on shared workers until you have seen it fail, or the CI logs when it will not reproduce here. Then show the repaired target passing the same repeats. Keep the commands and the counts.
 - Keep the change to this one test's cause. Another failing test you notice is not yours to repair here; name it in your outcome.
