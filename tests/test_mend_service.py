@@ -867,7 +867,7 @@ def test_a_change_request_brings_the_same_mender_back_to_its_branch_until_the_re
     assert "- A reviewer requested changes at its head." in prompt
     assert "Blocking: `tools/wall_clock/gate_test.py:40` still sleeps for the clock." in prompt
     assert f"git push --force-with-lease=refs/heads/{BRANCH}:{head} https://forge/o/r.git" in prompt
-    assert "fj issue comment 1301" in prompt and "with pr 1301 once you have pushed" in prompt
+    assert "fj pr comment 1301" in prompt and "with pr 1301 once you have pushed" in prompt
     # Reviewers are held off locally via PULL_HOLD without mutating Forgejo labels.
     assert rig.forgejo.labelled == []
     assert rig.service.store.pull_held(rig.service.config.repo_key, 1301)
