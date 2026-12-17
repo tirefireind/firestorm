@@ -49,14 +49,27 @@ class RunnerDiagnostics:
         self.reader = reader
         self.runner_label = runner_label
 
-    @classmethod
-    def from_environment(cls, environ: Mapping[str, str]) -> RunnerDiagnostics | None:
+    @staticmethod
+    def _config(environ: Mapping[str, str]) -> dict[str, Any] | None:
         if not (path := environ.get("FIRESTORM_CI_DIAGNOSTICS_CONFIG")):
             return None
         config = json.loads(Path(path).read_text())
-        forge = config.pop("forge")
-        if urlparse(forge).scheme != "https" or not urlparse(forge).hostname:
+        forge = urlparse(config["forge"])
+        if forge.scheme != "https" or not forge.hostname:
             raise ValueError("CI diagnostics requires an HTTPS Forgejo URL")
+        return config
+
+    @classmethod
+    def configured_for(cls, environ: Mapping[str, str], forge: str, repo: str) -> bool:
+        """Select the tool for the configured repository without loading the bridge's credentials."""
+        config = cls._config(environ)
+        return config is not None and (config["forge"].rstrip("/"), config["repo"]) == (forge.rstrip("/"), repo)
+
+    @classmethod
+    def from_environment(cls, environ: Mapping[str, str]) -> RunnerDiagnostics | None:
+        if (config := cls._config(environ)) is None:
+            return None
+        forge = config.pop("forge")
         credentials = Path(environ["CREDENTIALS_DIRECTORY"])
         token = (credentials / "forgejo-reviewer").read_text().strip()
         return cls(Forgejo(forge, config.pop("repo"), token, timeout=8), **config)

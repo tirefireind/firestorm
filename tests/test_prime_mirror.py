@@ -4,8 +4,10 @@ the instance's applied bundle, on starting, on resuming and whenever it looks.""
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 from pathlib import Path
+from xml.etree import ElementTree
 
 from starlette.requests import Request
 
@@ -28,9 +30,10 @@ def applied(instance: Path, tmp_path: Path) -> None:
 
 def test_a_prime_sees_itself_and_what_each_of_its_minions_does(tmp_path: Path) -> None:
     instance = tmp_path / "instance"
-    assert mirror(instance, "sv-no-sim-godot", invoke=True) is None  # nothing applied: no mirror
+    repo = ("https://git.tirefireind.us", "contact-light/source")
+    assert mirror(instance, "sv-no-sim-godot", repository=repo, invoke=True) is None  # nothing applied: no mirror
     applied(instance, tmp_path)
-    seen = mirror(instance, "sv-no-sim-godot", invoke=True)
+    seen = mirror(instance, "sv-no-sim-godot", repository=repo, invoke=True)
     assert seen["ascii"].startswith("prime sv-no-sim-godot (from cl-prime)")
     assert seen["dot"].startswith("digraph firestorm {")
     [tasks, review, rebase] = seen["contracts"]
@@ -53,7 +56,7 @@ def test_a_prime_sees_itself_and_what_each_of_its_minions_does(tmp_path: Path) -
     # A minion is no prime, and a job the bundle does not declare has no mirror; any prime storm is one
     # invoked from the template.
     assert mirror(instance, "cl-mend") is None and mirror(instance, "cl-elsewhere") is None
-    assert mirror(instance, "sv-elsewhere", invoke=True)["ascii"].startswith("prime sv-elsewhere (from cl-prime)")
+    assert mirror(instance, "sv-elsewhere", repository=repo, invoke=True)["ascii"].startswith("prime sv-elsewhere (from cl-prime)")
 
 
 def test_every_applied_target_draws_its_self_graph_for_the_console(tmp_path: Path) -> None:
@@ -61,6 +64,7 @@ def test_every_applied_target_draws_its_self_graph_for_the_console(tmp_path: Pat
     contracts, the actor bundles it runs and its declaration."""
 
     instance = tmp_path / "instance"
+    repo = ("https://git.tirefireind.us", "contact-light/source")
     assert self_graph(instance, "cl-review") is None
     applied(instance, tmp_path)
     review = self_graph(instance, "cl-review")
@@ -70,10 +74,16 @@ def test_every_applied_target_draws_its_self_graph_for_the_console(tmp_path: Pat
     assert review["contracts"][0].startswith("cl-review (review_minion) reviews eligible pull requests")
     assert "critic" in review["actors"]
     assert review["target"]["name"] == "cl-review"
-    prime = self_graph(instance, "sv-no-sim-godot", invoke=True)
+    assert review["nodes"]["trigger:cl-review"]["scope"] == "trigger:cl-review"
+    assert any(node["kind"] == "policy" for node in review["nodes"].values())
+    if drawn:
+        svg = ElementTree.fromstring(review["svg"])
+        groups = svg.findall(".//{*}g[@class='node']")
+        assert {group.find("{*}title").text for group in groups} == set(review["nodes"])
+    prime = self_graph(instance, "sv-no-sim-godot", repository=repo, invoke=True)
     assert prime["rule"] == "prime" and "cl-tasks" in prime["dot"]
     assert not drawn or "cl-tasks" in prime["svg"].replace("&#45;", "-")  # Graphviz escapes hyphens
-    assert prime["contracts"] == mirror(instance, "sv-no-sim-godot", invoke=True)["contracts"]
+    assert prime["contracts"] == mirror(instance, "sv-no-sim-godot", repository=repo, invoke=True)["contracts"]
 
 
 def test_the_workflow_page_draws_the_applied_graph(tmp_path: Path, monkeypatch) -> None:
@@ -83,7 +93,17 @@ def test_the_workflow_page_draws_the_applied_graph(tmp_path: Path, monkeypatch) 
     runtime = app_module.Runtime()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
     commands.create_supervisor(
-        runtime.store, name="no-sim-godot", title="No simulation in Godot", goal="g", mode="summit"
+        runtime.store,
+        name="no-sim-godot",
+        title="No simulation in Godot",
+        goal="g",
+        mode="summit",
+        project={
+            "name": "contact-light/source",
+            "forge": "https://git.tirefireind.us",
+            "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+            "trusted_ref": "trunk",
+        },
     )
 
     def page(path: str, view, **params) -> str:
@@ -111,11 +131,24 @@ def test_the_workflow_page_draws_the_applied_graph(tmp_path: Path, monkeypatch) 
         assert 'id="graph-editor"' not in workflow and "Persona pointers" not in workflow
         settings = page("/jobs/sv-no-sim-godot/settings", app_module.job_settings_view)
         assert "Edit graph Starlark" not in settings and "/personas/mender/bundle" not in settings
-        persona_url = "/jobs/sv-no-sim-godot/personas/mender/bundle"
-        assert not page(persona_url, app_module.persona_bundle_view, role="mender")
         graph = workflow.split('class="self-graph"')[1]
         drawing = "<svg" if shutil.which("dot") else "prime sv-no-sim-godot"
         assert drawing in graph and "cl-tasks (mend_minion) is started by your spawn_task" in graph
-        assert drawing in page("/jobs/sv-no-sim-godot", app_module.job_view).split('class="self-graph"')[1]
+        overview = page("/jobs/sv-no-sim-godot", app_module.job_view).split('class="self-graph"')[1]
+        assert drawing in overview
+        for details in (graph, overview):
+            assert 'data-job-id="sv-no-sim-godot" data-events-url="/api/events"' in details
+            assert 'id="drawer"' in details and 'aria-controls="drawer"' in details
+            assert 'id="graph-node-inspector"' not in details
+            assert 'src="/app/graph_inspector.js"' in details
+            metadata = json.loads(details.split("data-graph-metadata>", 1)[1].split("</script>", 1)[0])
+            assert metadata["nodes"]["cl-tasks"]["scope"] == "actor:mend"
+            assert {node for edge in metadata["edges"] for node in (edge["from"], edge["to"])} <= metadata["nodes"].keys()
+        runtime.store.register_bundle_job(
+            "cl-review", "Review watch", "forgejo:contact-light/source",
+            project="contact-light/source", forge="https://git.tirefireind.us",
+        )
+        standing = page("/jobs/cl-review", app_module.job_view, job_id="cl-review")
+        assert 'data-job-id="cl-review" data-events-url="/api/events"' in standing
     finally:
         runtime.store.db.close()

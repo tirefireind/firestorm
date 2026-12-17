@@ -203,7 +203,7 @@ def read_telemetry(path: Path | None, store: Any, job_id: str, *, now: datetime 
         if review.kind == REVIEW and review.repo_key == config.repo_key:
             reviewers.append(job["id"])
     now = now or datetime.now(timezone.utc)
-    with closing(read_only(path)) as db:
+    with closing(read_only(path, database="dispatch")) as db:
         try:
             watch = WatchStore(db, migrate=False)
             tasks = [

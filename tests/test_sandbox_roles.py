@@ -155,7 +155,7 @@ def test_a_heads_own_actions_reach_its_tool_whole_from_the_runner(tmp_path) -> N
         actions_manifest=manifest,
     )
     assert launched["command"][launched["command"].index("--actions-manifest") + 1] == str(manifest)
-    with pytest.raises(ValueError, match="for a supervisor's head"):
+    with pytest.raises(ValueError, match="for a supervisor or interactive chat"):
         manager.launch(
             activation_id="mn-1",
             cwd=tmp_path,
@@ -171,6 +171,14 @@ def test_a_heads_own_actions_reach_its_tool_whole_from_the_runner(tmp_path) -> N
     )
 
 
+def test_ci_diagnostics_runner_flag_reaches_only_source_roles(tmp_path) -> None:
+    args = _parser().parse_args([*_required("cr-1"), "--ci-diagnostics"])
+    assert _host(tmp_path, "cr-1", "critic", ci_diagnostics=args.ci_diagnostics).pi_environment()[
+        "FIRESTORM_CI_DIAGNOSTICS"
+    ] == "1"
+    assert _host(tmp_path, "wd-1", "watchdog", ci_diagnostics=True).pi_environment()["FIRESTORM_CI_DIAGNOSTICS"] == "0"
+
+
 def test_the_interactive_implementer_can_build_and_edit_without_storm_control(tmp_path) -> None:
     manager, launched = _manager(tmp_path)
     manager.launch(
@@ -183,7 +191,16 @@ def test_the_interactive_implementer_can_build_and_edit_without_storm_control(tm
     )
     command = launched["command"]
     tools = next(part.removeprefix("--pi-arg=").split(",") for part in command if part.startswith("--pi-arg=read"))
-    assert {"bash", "edit", "write", "firestorm_look", "firestorm_consult", "firestorm_ci_diagnostics"} <= set(tools)
-    assert "firestorm_supervise" not in tools and "firestorm_submit_repair" not in tools
+    assert {
+        "bash",
+        "edit",
+        "write",
+        "firestorm_look",
+        "firestorm_supervise",
+        "firestorm_bundles",
+        "firestorm_consult",
+    } <= set(tools)
+    assert "firestorm_ci_diagnostics" not in tools
+    assert "firestorm_submit_repair" not in tools
     assert "--worker-checks" not in command and "--ship-when-green" not in command
     assert sandbox_kind("implementer") == "source"

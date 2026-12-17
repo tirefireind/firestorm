@@ -1,0 +1,51 @@
+{% extends "shell.html" %}
+{% set sidebar_page = "Events" %}
+{% set storm_tab = "Events" %}
+{% block title %}Events · Firestorm{% endblock %}
+{% block head_title %}{% if job %}{% include "storm_nav.html" %}{% else %}{{ super() }}{% endif %}{% endblock %}
+{% block heading %}Events{% endblock %}
+{% block main %}
+<section class="events-page" aria-label="Firestorm event stream">
+  <h1>Event stream</h1>
+  <p class="muted">Newest first. Expand a row for the recorded trigger, Starlark path, and related work.</p>
+  {% set filters_on = [filters.project, filters.job_id, filters.node, filters.include_noop]|select|list|length %}
+  {#- On a phone the form folds behind this; a desktop never shows it. -#}
+  <button type="button" class="events-filter-toggle" aria-expanded="false" aria-controls="events-filters">Filters{% if filters_on %} · {{ filters_on }} on{% endif %}</button>
+  <form class="events-filters" id="events-filters" method="get" action="/events">
+    {% if filters.kind %}<input type="hidden" name="kind" value="{{ filters.kind }}">{% endif %}
+    {% if filters.limit != 60 %}<input type="hidden" name="limit" value="{{ filters.limit }}">{% endif %}
+    <label>Project <input name="project" maxlength="300" placeholder="owner/repo" value="{{ filters.project or '' }}"></label>
+    <label>Storm <input name="job_id" maxlength="300" placeholder="storm ID" value="{{ filters.job_id or '' }}"></label>
+    <label>Node <input name="node" maxlength="300" placeholder="node or role" value="{{ filters.node or '' }}"></label>
+    <label class="events-noop"><input type="checkbox" name="include_noop" value="1"{% if filters.include_noop %} checked{% endif %}> Show $0 no-op sweeps</label>
+    <button type="submit">Apply / refresh</button><a href="/events">Clear</a>
+  </form>
+  <script>(()=>{const toggle=document.querySelector('.events-filter-toggle'),form=document.querySelector('#events-filters');toggle.addEventListener('click',()=>{const open=!form.classList.contains('is-open');form.classList.toggle('is-open',open);toggle.setAttribute('aria-expanded',String(open))})})()</script>
+  <nav class="events-chips" aria-label="Event kinds">
+    {% for chip in chips %}<a href="{{ chip.href }}"{% if chip.kind == filters.kind %} aria-current="true"{% endif %}>{{ chip.kind or 'all' }}</a>{% endfor %}
+  </nav>
+  {% if error %}<p class="needs-you" role="alert">{{ error }}</p>{% endif %}
+  <div class="event-rows">
+    {% for event in events %}
+    <details class="event-row" id="{{ event.id }}">
+      <summary>
+        <time datetime="{{ event.at }}" title="{{ event.at }} (UTC)">{{ event.at[:19]|replace('T', ' ') }}</time>
+        <span class="event-kind event-kind-{{ event.kind }}">{{ 'no-op' if event.noop else event.kind }}</span>
+        <span class="event-summary" title="{{ event.summary }}">{{ event.summary }}</span>
+        <small class="event-scope muted">{{ event.job_id or event.project or '' }}</small>
+      </summary>
+      <div class="event-detail">
+        <ol class="event-cause">
+          {% for trigger in event.triggers %}<li><strong>Trigger</strong> · {{ trigger.source }}{% if trigger.reason %} · {{ trigger.reason }}{% endif %}</li>{% endfor %}
+          {% set decision = event.decision or (event.detail if event.kind == 'decision' else none) %}
+          {% if decision %}<li><strong>$0 Starlark decision</strong> · {{ decision.chart }} · <code>{{ decision.path|join(' → ') }}</code> · {{ decision.exit }}{% if decision.effect %} / {{ decision.effect }}{% endif %}{% if decision.revision %} · <code>{{ decision.revision[:12] }}</code>{% endif %}</li>{% endif %}
+          {% if event.session_url or event.pr_url or event.review_url %}<li><strong>{{ 'Dispatch' if event.kind == 'dispatch' else 'Related work' }}</strong>{% if event.session_url %} · <a href="{{ event.session_url }}">Session</a>{% endif %}{% if event.pr_url %} · <a href="{{ event.pr_url }}">PR{% if event.pr %} #{{ event.pr }}{% endif %}</a>{% endif %}{% if event.review_url %} · <a href="{{ event.review_url }}">Posted review</a>{% endif %}</li>{% endif %}
+        </ol>
+        {% if event.job_id %}<a href="/jobs/{{ event.job_id|urlencode }}">{{ event.job_id }}</a> · {% endif %}<span class="muted">{{ event.source }}{% if event.project %} · {{ event.project }}{% endif %}</span>
+        <dl class="event-fields">{% for key, value in event.detail.items() if value is not none and value != '' and key not in ('path', 'triggers', 'decision', 'chart') %}<div><dt>{{ key|replace('_', ' ') }}</dt><dd>{{ value if value is string else value|tojson }}</dd></div>{% endfor %}</dl>
+      </div>
+    </details>
+    {% else %}{% if not error %}<p class="muted">No events match these filters.</p>{% endif %}{% endfor %}
+  </div>
+</section>
+{% endblock %}

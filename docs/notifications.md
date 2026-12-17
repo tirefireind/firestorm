@@ -2,6 +2,18 @@
 
 Firestorm stores one in-app notification for each agent question revision before returning the consultation ID to Pi. A substantive agent follow-up creates a new revision and notification. The visible inbox includes only the current revision while it awaits the owner; earlier unread records remain in SQLite for audit but stop asking for attention after a reply or decision. The dispatcher also stores one incident per observed Pi assistant error journal sequence, and one when a previously running or waiting runner is confirmed absent or dead in tmux. Each incident links to the owner's session view. Every console page subscribes to `/ws/notifications` and receives the current inbox from SQLite. The browser reconnects after a web restart; the tab title shows the current attention count. Marking an item read changes only its owner read state, not the consultation decision, incident, or delivery history. Pi error text stays in the full owner journal and never enters the bounded dispatcher summary or notification payload.
 
+An agent can also call `firestorm_notify(title, body, severity="info")` using `info`, `warning`, or `error`. It records an inbox item and an `agent_notification` event and returns the notification ID without parking the agent or creating a consultation. These messages are in-app only; use `firestorm_consult` for a decision.
+
+## Scheduled wakes
+
+`firestorm_wake_in(seconds, reason, key?)` records a self-wake in SQLite and returns its ID, key, and UTC due time. Delays are clamped to 10 seconds–24 hours. Reusing a key in the same job replaces the pending wake; `firestorm_cancel_wake(key)` accepts either the key or the returned ID. A replacement has its own ID, so cancelling an old ID does not cancel the replacement.
+
+On or after the due time, dispatch queues `[Scheduled wake] <reason>` through the runner's durable message outbox and records an `agent_wake_fired` event in the same transaction. A settled head gets a new turn; if the head needs a runner, it goes through normal scheduler admission. A paused job retains its timers; End chat, Stop, and Archive cancel them. Timers do not resurrect completed worker assignments. The runner uses the same command ID on retries. After the old runner stops accepting commands, a queued wake or a claim with no command intent in its journal can follow the agent to a replacement runner. If the journal cannot show whether Pi received a claimed wake, Firestorm does not replay it; it posts a warning in the bell and `/events` instead. Scheduled notices are never treated as director instructions.
+
+The conversation's **Waiting on…** panel shows pending timers, live child work, unanswered consultations, and registered watches such as review repair. The same snapshot is available at `GET /api/conversations/{id}/wakes`. The panel hides when there are no waits. Child work uses the same parent link as the sidebar, falling back to the recorded starter for older conversations without a parent link.
+
+## External webhook
+
 An optional external JSON webhook is delivered by the dispatcher. To enable it, add this top-level field to the dispatch JSON and restart only the dispatch service:
 
 ```json

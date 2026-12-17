@@ -43,17 +43,126 @@ _SCHEMA = Draft202012Validator(
 )
 
 
-def validate_report(report: Any) -> dict[str, Any]:
-    error = next(_SCHEMA.iter_errors(report), None)
+_LENS_SCHEMA = Draft202012Validator(
+    {
+        "type": "object",
+        "required": ["lens", "verdict_hint", "summary", "findings"],
+        "additionalProperties": False,
+        "properties": {
+            "lens": {"type": "string", "pattern": r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\Z"},
+            "verdict_hint": {"enum": ["approve", "request_changes", "no_verdict"]},
+            "summary": {**_TEXT, "maxLength": 600},
+            "findings": {
+                "type": "array",
+                "maxItems": 24,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["severity", "file", "line", "title", "claim", "reproduction"],
+                    "properties": {
+                        "severity": {"enum": ["P0", "P1", "P2", "P3"]},
+                        "file": {**_TEXT, "maxLength": 1024},
+                        "line": {**_LINE, "maximum": 2**31 - 1},
+                        "title": {**_TEXT, "maxLength": 200},
+                        "claim": _TEXT,
+                        "reproduction": {"anyOf": [_TEXT, {"type": "null"}]},
+                    },
+                },
+            },
+        },
+    }
+)
+
+
+ACCEPTANCE_ACTOR = "firestorm/acceptance"
+
+_DEFICIENCY = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["file", "line", "required", "actual", "evidence", "acceptance_condition"],
+    "properties": {
+        "file": {**_TEXT, "maxLength": 1024},
+        "line": {**_LINE, "maximum": 2**31 - 1},
+        **{field: _TEXT for field in ("required", "actual", "evidence", "acceptance_condition")},
+    },
+}
+_ACCEPTANCE_VARIANTS = {
+    "accepted": ("evidence", _TEXT),
+    "rejected": ("deficiencies", {"type": "array", "minItems": 1, "maxItems": 12, "items": _DEFICIENCY}),
+    "inconclusive": ("missing_verification", _TEXT),
+    "needs_decision": ("decision_needed", _TEXT),
+}
+_ACCEPTANCE_SCHEMA = Draft202012Validator(
+    {
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["lens", "acceptance_verdict", "summary", field],
+                "properties": {
+                    "lens": {"const": "acceptance"},
+                    "acceptance_verdict": {"const": verdict},
+                    "summary": {**_TEXT, "maxLength": 600},
+                    field: specification,
+                },
+            }
+            for verdict, (field, specification) in _ACCEPTANCE_VARIANTS.items()
+        ],
+    }
+)
+
+
+def validate_acceptance_report(report: Any) -> dict[str, Any]:
+    _validate(_ACCEPTANCE_SCHEMA, report)
+    field, _ = _ACCEPTANCE_VARIANTS[report["acceptance_verdict"]]
+    if not report["summary"].strip() or (field != "deficiencies" and not report[field].strip()):
+        raise ValueError("acceptance report text must not be blank")
+    for finding in report.get("deficiencies", []):
+        file = finding["file"]
+        _check_path(file)
+        if PurePosixPath(file).as_posix() != file or type(finding["line"]) is not int:
+            raise ValueError("acceptance deficiencies need a canonical file path and an integer line")
+        if any(not value.strip() for value in finding.values() if isinstance(value, str)):
+            raise ValueError("acceptance deficiency text must not be blank")
+    return report
+
+
+def _validate(schema: Draft202012Validator, report: Any) -> None:
+    error = next(schema.iter_errors(report), None)
     if error:
         field = ".".join(map(str, error.path)) or "report"
         raise ValueError(f"invalid review report at {field}: {error.message[:220]}")
     if len(json.dumps(report).encode()) > 60_000:
         raise ValueError("review report exceeds 60000 bytes")
+
+
+def _check_path(file: str) -> None:
+    path = PurePosixPath(file)
+    if path.is_absolute() or ".." in path.parts or not path.parts or any(ord(c) < 32 for c in file):
+        raise ValueError("review findings must name repository-relative paths")
+
+
+def validate_report(report: Any) -> dict[str, Any]:
+    if isinstance(report, dict) and "acceptance_verdict" in report:
+        return validate_acceptance_report(report)
+    if isinstance(report, dict) and "lens" in report:
+        _validate(_LENS_SCHEMA, report)
+        if not report["summary"].strip():
+            raise ValueError("review lens summary must not be blank")
+        for finding in report["findings"]:
+            _check_path(finding["file"])
+            if PurePosixPath(finding["file"]).as_posix() != finding["file"]:
+                raise ValueError("review lens findings must use canonical file paths")
+            if type(finding["line"]) is not int:
+                raise ValueError("review lens finding line must be an integer")
+            for field in ("title", "claim", "reproduction"):
+                if finding[field] is not None and not finding[field].strip():
+                    raise ValueError(f"review lens finding {field} must not be blank")
+        return report
+
+    _validate(_SCHEMA, report)
     for finding in report["findings"]:
-        path = PurePosixPath(finding["path"])
-        if path.is_absolute() or ".." in path.parts or not path.parts or any(ord(c) < 32 for c in finding["path"]):
-            raise ValueError("review findings must name repository-relative paths")
+        _check_path(finding["path"])
         if finding["end_line"] < finding["start_line"]:
             raise ValueError("review finding ends before its start line")
     return {"checks": [], "limitations": [], **report}

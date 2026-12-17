@@ -6,15 +6,26 @@ CREATE TABLE job (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, tracker TEXT NOT NULL,
     state TEXT NOT NULL, dispatch_managed INTEGER NOT NULL DEFAULT 0,
     project TEXT, project_forge TEXT,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    parent_job_id TEXT,
+    title_pinned INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    state_changed_at TEXT,
+    worktree_collected_at TEXT
 );
 CREATE TABLE conversation (
     id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE,
     project TEXT NOT NULL, forge TEXT NOT NULL, mode TEXT NOT NULL,
     storm_id TEXT, launch TEXT,
+    wake_requested INTEGER NOT NULL DEFAULT 0,
+    reopen_prompt TEXT, workspace_branch TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX conversation_by_storm ON conversation (storm_id);
+-- Kept with the execution owner so promotion and demotion cannot replace it.
+CREATE TABLE job_assignment (
+    job_id TEXT PRIMARY KEY NOT NULL REFERENCES job (id),
+    original_assignment TEXT NOT NULL
+);
 CREATE TABLE agent_session (
     id TEXT PRIMARY KEY, job_id TEXT NOT NULL, persona TEXT NOT NULL,
     daemon TEXT NOT NULL,
@@ -43,8 +54,9 @@ CREATE TABLE consultation (
 CREATE TABLE reply (
     idempotency_key TEXT PRIMARY KEY, consultation_id TEXT NOT NULL,
     message TEXT NOT NULL, status TEXT NOT NULL,
-    attachments TEXT NOT NULL DEFAULT '[]'
+    attachments TEXT NOT NULL DEFAULT '[]', delivery_session_id TEXT
 );
+CREATE INDEX reply_by_status ON reply (status, consultation_id);
 CREATE TABLE session_message (
     idempotency_key TEXT PRIMARY KEY, session_id TEXT NOT NULL,
     message TEXT NOT NULL, status TEXT NOT NULL,
@@ -115,5 +127,6 @@ CREATE TABLE agent_identity (
 );
 CREATE TABLE project_checkout (
     path TEXT PRIMARY KEY,
+    stormfile_path TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

@@ -5,13 +5,17 @@ version = "0.0.0"
 description = "Agent execution and consultation console prototype"
 requires-python = ">=3.12"
 dependencies = [
+    "aiosql>=15.0",
     "anosqlc-migrate @ git+https://github.com/tirefireind/anosqlc.git#subdirectory=migrate",
     "anosqlc-runtime @ git+https://github.com/tirefireind/anosqlc.git#subdirectory=runtime",
+    "anyio>=4.5",
     "jinja2",
     "jsonschema",
     "libtmux>=0.62,<0.63",
     # The /mcp endpoint (firestorm.lookout): FastMCP over streamable HTTP.
     "mcp>=1.0",
+    "prometheus-client>=0.20",
+    "pyyaml",
     "starlark-pyo3>=2.24.0",
     "starlette>=0.40",
     "tfi-livery @ git+https://github.com/tirefireind/livery.git",

@@ -11,6 +11,35 @@ from pathlib import Path
 from typing import Any
 
 
+def retired_command_outcomes(path: Path, activation_id: str, command_ids: set[str]) -> dict[str, str] | None:
+    """Read a fenced runner's journal without mutating it. None means absence cannot be proven."""
+    outcomes: dict[str, str] = {}
+    sequence = 0
+    try:
+        with path.open("rb") as stream:
+            for sequence, line in enumerate(stream, 1):
+                if not line.endswith(b"\n"):
+                    return None
+                event = json.loads(line)
+                if (
+                    not isinstance(event, dict)
+                    or event.get("activation_id") != activation_id
+                    or event.get("sequence") != sequence
+                ):
+                    return None
+                command_id = event.get("command_id")
+                if not isinstance(command_id, str) or command_id not in command_ids:
+                    continue
+                if event.get("type") == "command_intent":
+                    outcomes[command_id] = "unconfirmed"
+                elif event.get("type") in ("command_result", "command_uncertain"):
+                    status = event.get("status")
+                    outcomes[command_id] = status if status in ("accepted", "rejected") else "unconfirmed"
+    except (OSError, ValueError):
+        return None
+    return outcomes if sequence else None
+
+
 class EventJournal:
     """One process writer and multiple replay readers for a single activation."""
 

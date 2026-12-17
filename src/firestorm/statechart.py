@@ -399,6 +399,24 @@ class DecisionTrace:
     path: tuple[str, ...]
     exit: str
     action: str
+    observation_json: str | None = None
+
+
+def validate_turn_result(result: dict[str, Any]) -> None:
+    """The shared live/shadow contract for review and mend decision slots.
+
+    A generic machine exit (for example step.reject) is not a valid suppression.
+    Do not default missing fields to false or coerce non-boolean dispatch values.
+    """
+    for key, kind in (("turn", str), ("reason", str), ("dispatch", bool)):
+        if key not in result or type(result[key]) is not kind:
+            raise ValueError(f"invalid turn decision result: {key} must be {kind.__name__}")
+
+
+class _DecisionResult(dict[str, Any]):
+    """Keep replay inputs beside a result, without changing its public Starlark fields."""
+
+    observation_json: str
 
 
 class StateChart:
@@ -486,10 +504,29 @@ class StateChart:
         raw_args = list(args)
         if self.arity > len(raw_args):
             raw_args.extend({} for _ in range(self.arity - len(raw_args)))
+        # Snapshot before evaluation: callers may reuse or mutate their observations afterwards.
+        # Current turn charts take (facts, effective policy/prior_state); preserve every argument
+        # and the explicit entry point, including for machines with another arity.
+        observation = json.loads(json.dumps(
+            {
+                "version": 2,
+                "facts": raw_args[0] if raw_args else {},
+                "prior_state": raw_args[1] if len(raw_args) > 1 else {},
+                "additional_args": raw_args[2:],
+                "arity": len(raw_args),
+                "start": start,
+            },
+            allow_nan=False,
+        ))
         result = self._frozen.call("firestorm_trampoline_run", self.name, raw_args, start)
         if not isinstance(result, dict) or result.get("state") not in self.states | {"out_of_scope"}:
             raise ValueError(f"machine {self.name!r} settled in undeclared state {result!r}")
-        return result
+        observation["outcome"] = result
+        captured = _DecisionResult(result)
+        # Starlark can observe mapping iteration order (including nested mappings).
+        # Canonical key sorting would change the inputs relative to the live evaluation.
+        captured.observation_json = json.dumps(observation, separators=(",", ":"), allow_nan=False)
+        return captured
 
     def call(self, symbol: str, *args: Any) -> Any:
         """Invoke a pure helper using the same frozen chart definition as the trampoline."""
@@ -505,6 +542,7 @@ class StateChart:
             tuple(result["path"]),
             result["_exit"],
             result.get("action", ""),
+            getattr(result, "observation_json", None),
         )
 
     def verify_completeness(self) -> list[str]:

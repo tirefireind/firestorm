@@ -15,7 +15,7 @@ from firestorm._health_queries import Queries as HealthQueries
 from firestorm._queries import Queries as ConsoleQueries
 from websockets.sync.client import connect
 
-from firestorm.connections import read_only
+from firestorm.connections import Database, read_only
 
 
 def process_identity(pid: int) -> tuple[int, int]:
@@ -108,16 +108,16 @@ def clean_exited_sessions(instance_root: Path, before_owners: dict[int, str], af
     return clean
 
 
-def sqlite_health(path: Path) -> None:
-    with closing(read_only(path)) as db:
+def sqlite_health(path: Path, *, database: Database) -> None:
+    with closing(read_only(path, database=database)) as db:
         if HealthQueries(db).quick_check().quick_check != "ok":
             raise RuntimeError(f"SQLite quick_check failed: {path}")
 
 
 def cursors(web_state: Path, dispatch_state: Path) -> tuple[dict[str, int], dict[str, int]]:
-    sqlite_health(web_state)
-    sqlite_health(dispatch_state)
-    with closing(read_only(web_state)) as db:
+    sqlite_health(web_state, database="web")
+    sqlite_health(dispatch_state, database="dispatch")
+    with closing(read_only(web_state, database="web")) as db:
         web = {row.id: row.runner_cursor for row in ConsoleQueries(db).session_cursors().fetchall()}
     return web, {}
 

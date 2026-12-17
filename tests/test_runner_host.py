@@ -21,15 +21,17 @@ import firestorm.runtime.pi_rpc as pi_rpc_module
 import firestorm.runtime.runner_host as runner_host_module
 from firestorm import storms
 from firestorm.app import Runtime
-from firestorm.runtime import control_sandbox
+from firestorm.driver import main as dispatch
+from firestorm.runtime import control_sandbox, runner_main
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal
-from firestorm.runtime.pi_rpc import PiRpcProcess
-from firestorm.runtime.runner_client import DriverClient, RunnerClient
+from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
+from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
 from firestorm.runtime.runner_host import RunnerHost, run_host
 from firestorm.runtime.suspension import suspension_clock
+from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
 from firestorm.store import Store
 
 FAKE_PI = Path(__file__).with_name("fake_pi.py")
@@ -532,7 +534,94 @@ def test_pi_rpc_keeps_reading_after_large_and_malformed_records(
     asyncio.run(exercise())
 
 
-def test_driver_stop_survives_client_restart_and_records_pi_exit(tmp_path: Path) -> None:
+def test_an_uncertain_opening_does_not_fence_later_owner_messages(tmp_path, monkeypatch):
+    async def exercise():
+        root = tmp_path / "chat"
+        monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+        runtime = Runtime()
+        runtime.store.register_conversation_config(
+            "chat", "Chat", "implementer", defaults={},
+            options=dict(forge="https://forge", repo="o/r", clone="ssh://forge/o/r.git", login="claude",
+                         credential="env:AUTHOR", role="supervisor", interactive=True, goal="Chat", minions=[]),
+        )
+        runtime.store.register_activation(
+            activation_id="chat-1", job_id="chat", role="supervisor", task_ref="goal:chat", tasking="Chat"
+        )
+        host = RunnerHost(
+            activation_id="chat-1", role="supervisor", task_ref="goal:chat", cwd=tmp_path,
+            bazel_cache_dir=tmp_path / "cache",
+            session_dir=root / "pi-session", journal_path=root / "events.jsonl", control_socket=root / "control.sock",
+            events_socket=root / "events.sock", executable=str(FAKE_PI),
+        )
+        await host.start()
+        client = RunnerClient(root / "control.sock", root / "events.sock")
+        initial = asyncio.Event()
+        lose_reply = asyncio.Event()
+        rpc = host.rpc.command
+
+        async def lose_opening_response(kind, *, request_id=None, **fields):
+            result = await rpc(kind, request_id=request_id, **fields)
+            if request_id == "initial:chat-1":
+                assert result["success"]
+                initial.set()
+                await lose_reply.wait()
+                raise TimeoutError("lost prompt response")
+            return result
+
+        monkeypatch.setattr(host.rpc, "command", lose_opening_response)
+        launch = asyncio.create_task(client.start_activation(
+            activation_id="chat-1", role="supervisor", task_ref="goal:chat", message="Start the adapter."
+        ))
+        try:
+            await asyncio.wait_for(initial.wait(), 5)
+            assert (await client.initial_status())["status"] == "sending"
+            assert (await runtime.message("chat-1", "Continue with tests.", "followup", []))["status"] == "queued"
+            await runtime._deliver_pending_session_messages("chat-1", client)
+            assert runtime.store.q.session_message(idempotency_key="followup").status == "queued"
+            lose_reply.set()
+            assert (await asyncio.wait_for(launch, 5))["status"] == "uncertain"
+            assert (await client.initial_status())["status"] == "uncertain"
+            for _ in range(2):
+                await runtime._deliver_pending_session_messages("chat-1", client)
+            assert runtime.store.q.session_message(idempotency_key="followup").status == "accepted"
+            assert [event["command_id"] for event in host.journal.iter_after(0) if event["type"] == "command_intent"] == [
+                "initial:chat-1", "followup",
+            ]
+        finally:
+            lose_reply.set()
+            await asyncio.gather(launch, return_exceptions=True)
+            await host.close()
+            runtime.store.db.close()
+
+    asyncio.run(exercise())
+
+
+def test_rpc_deadline_includes_a_stalled_stdin_drain():
+    async def exercise():
+        async def stalled_drain():
+            await asyncio.Future()
+
+        rpc = PiRpcProcess.__new__(PiRpcProcess)
+        rpc.process = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=lambda _: None, drain=stalled_drain))
+        rpc.pending = {}
+        rpc._writer_lock = asyncio.Lock()
+        # Use an outer deadline that raises a different error if PiRpcProcess has no drain deadline.
+        task = asyncio.create_task(rpc.command("prompt", message="with attachment", timeout=0.01))
+        try:
+            done, _ = await asyncio.wait({task}, timeout=1)
+            assert task in done
+            with pytest.raises(TimeoutError):
+                task.result()
+            assert not rpc.pending and not rpc._writer_lock.locked()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("hibernate", [False, True])
+def test_driver_stop_survives_client_restart_and_records_pi_exit(tmp_path: Path, hibernate: bool) -> None:
     async def exercise() -> None:
         root = tmp_path / "mender-stop"
         settings = dict(
@@ -576,13 +665,25 @@ def test_driver_stop_survives_client_restart_and_records_pi_exit(tmp_path: Path)
             assert host.rpc.process.pid == pi_pid and host.rpc.process.returncode is None
             with pytest.raises(RuntimeError, match="already started"):
                 await RunnerHost(**settings).start()
-            assert await client.stop_after_settled("mender-stop") == {
-                "command_id": "stop:mender-stop",
-                "status": "accepted",
-            }
+            settled = (await client.summary())["settled_sequence"]
+            if hibernate:
+                with pytest.raises(RuntimeError, match="did not stay idle"):
+                    await client.stop_after_settled("mender-stop", hibernate_at=settled - 1)
+            pi = host.rpc.process
+            result = (
+                await _stop_waiting_for_compaction(
+                    client, "mender-stop", hibernate_at=settled if hibernate else None
+                )
+            )
+            command_id = "hibernate:mender-stop" if hibernate else "stop:mender-stop"
+            assert result == {"command_id": command_id, "status": "accepted"}
+            assert not _compactions(host)  # A tiny conversation needs no summarization call.
             await asyncio.wait_for(task, timeout=5)
+            assert pi.returncode == 0
+            assert not client.control_socket.exists() and not client.driver_socket.exists()
             marker = json.loads((root / "exit.json").read_text())
             assert marker["activation_id"] == "mender-stop" and marker["pi_returncode"] == 0
+            assert marker["stop_command_id"] == command_id
             events = list(host.journal.iter_after(0))
             assert events[-1]["type"] == "runner_stopped" and marker["journal_sequence"] == events[-1]["sequence"]
             with pytest.raises(RuntimeError, match="stopped activation cannot start"):
@@ -592,6 +693,422 @@ def test_driver_stop_survives_client_restart_and_records_pi_exit(tmp_path: Path)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    asyncio.run(exercise())
+
+
+def test_interrupt_stops_an_active_critic_pi_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner_host_module, "prepare_critic_sandbox", lambda *a, **kw: None)
+
+    async def exercise() -> None:
+        root = tmp_path / "critic"
+        task_ref = "pr:42@" + "a" * 40
+        host = RunnerHost(
+            activation_id="critic",
+            role="critic",
+            task_ref=task_ref,
+            bazel_cache_dir=Path("cache"),
+            cwd=tmp_path,
+            session_dir=root / "pi-session",
+            journal_path=root / "events.jsonl",
+            control_socket=root / "control.sock",
+            events_socket=root / "events.sock",
+            executable=str(FAKE_PI),
+        )
+        task = asyncio.create_task(run_host(host))
+        try:
+            for _ in range(200):
+                if (root / "driver.sock").exists():
+                    break
+                await asyncio.sleep(0.01)
+            client = RunnerClient(root / "control.sock", root / "events.sock")
+            started = await client.start_activation(
+                activation_id="critic",
+                role="critic",
+                task_ref=task_ref,
+                task_revision=None,
+                message="hold until interrupted",
+            )
+            assert started["status"] == "accepted"
+            pi = host.rpc.process
+            with pytest.raises(RuntimeError, match="Pi turn is not settled"):
+                await client.stop_after_settled("critic")
+            result = await client.interrupt_activation(
+                activation_id="critic",
+                outcome="cancelled",
+                role="critic",
+                task_ref=task_ref,
+            )
+            assert result["status"] == "confirmed"
+            assert (await client.summary())["agent_phase"] == "settled"
+            assert (await client.stop_after_settled("critic"))["status"] == "accepted"
+            await asyncio.wait_for(task, timeout=5)
+            assert pi.returncode == 0
+            events = list(host.journal.iter_after(0))
+            assert any(e["type"] == "agent_settled" and e.get("aborted") for e in events)
+            assert any(e["type"] == "runner_interrupt_confirmed" and e["outcome"] == "cancelled" for e in events)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_a_restored_runner_waits_for_the_wake_message_without_a_model_turn(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        root = tmp_path / "resumed"
+        host = RunnerHost(
+            activation_id="resumed",
+            role="supervisor",
+            task_ref="goal:conversation",
+            bazel_cache_dir=Path("cache"),
+            cwd=tmp_path,
+            session_dir=tmp_path / "previous" / "pi-session",
+            journal_path=root / "events.jsonl",
+            control_socket=root / "control.sock",
+            events_socket=root / "events.sock",
+            executable=str(FAKE_PI),
+            extra_args=("--session-id", "fake-session"),
+            start_idle=True,
+        )
+        await host.start()
+        client = RunnerClient(root / "control.sock", root / "events.sock")
+        try:
+            summary = await client.summary()
+            assert summary["agent_phase"] == "idle" and summary["start_idle"]
+            assert (await client.initial_status())["status"] == "absent"
+            before = list(host.journal.iter_after(0))
+            assert sum(event["type"] == "runner_ready" and event.get("start_idle") for event in before) == 1
+            assert not any(event["type"] in {"agent_start", "activation_prompt"} for event in before)
+            initial_sequence = (await client.summary())["settled_sequence"]
+            assert initial_sequence > 0
+            assert (await client.send_message("queued-1", "Wake up"))["status"] == "accepted"
+            for _ in range(200):
+                if (await client.summary())["settled_sequence"] > initial_sequence:
+                    break
+                await asyncio.sleep(0.01)
+            after = list(host.journal.iter_after(0))
+            assert [event["message"] for event in after if event["type"] == "owner_message"] == ["Wake up"]
+            assert sum(event["type"] == "agent_start" for event in after) == 1
+
+        finally:
+            await host.close()
+
+    asyncio.run(exercise())
+
+
+async def _stop_waiting_for_compaction(
+    client: DriverClient, activation_id: str, *, hibernate_at: int | None = None
+) -> dict:
+    async with asyncio.timeout(5):
+        while (result := await client.stop_after_settled(activation_id, hibernate_at=hibernate_at))[
+            "status"
+        ] == "compacting":
+            await asyncio.sleep(0.01)
+        return result
+
+
+async def _wait_for_runner(check):
+    async with asyncio.timeout(5):
+        while not (result := check()):
+            await asyncio.sleep(0.005)
+        return result
+
+
+def _compactions(host: RunnerHost, kind: str = "finished") -> list[dict]:
+    return [event for event in host.journal.iter_after(0) if event["type"] == f"auto_compaction_{kind}"]
+
+
+def _compaction_settings(tmp_path: Path, *, delay: float, hang: bool = False, tokens: int = 150_000) -> dict:
+    root = tmp_path / "runner"
+    return dict(
+        activation_id="chat",
+        cwd=tmp_path,
+        session_dir=root / "pi-session",
+        journal_path=root / "events.jsonl",
+        control_socket=root / "control.sock",
+        events_socket=root / "events.sock",
+        executable=str(FAKE_PI),
+        extra_args=(f"--fake-context-tokens={tokens}", *(("--fake-compact-hangs",) if hang else ())),
+        idle_compaction_seconds=delay,
+        allow_restart=True,
+    )
+
+
+async def _start_chat(host: RunnerHost, text: str = "Investigate the checkout") -> RunnerClient:
+    client = RunnerClient(host.control_socket, host.events_socket)
+    result = await client.start_activation(activation_id="chat", role="supervisor", task_ref=None, message=text)
+    assert result["status"] == "accepted"
+    return client
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_conversation_runner_starts_ready_without_an_initial_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, follow_up: bool
+) -> None:
+    async def exercise() -> None:
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=0), start_idle=True)
+        await host.start()
+        try:
+            client = RunnerClient(host.control_socket, host.events_socket)
+            summary = await client.summary()
+            assert summary["activation_started"] and summary["agent_phase"] == "idle"
+            assert not summary["is_streaming"]
+            assert await client.initial_status() == {"status": "absent", "result": None}
+            with pytest.raises(RuntimeError, match="does not take an initial prompt"):
+                await client.start_activation(
+                    activation_id="chat", role="supervisor", task_ref=None, message="Original launch prompt"
+                )
+            assert host._unprompted_watchdog is None
+            assert not any(e["type"] == "agent_start" for e in host.journal.iter_after(0))
+
+            if follow_up:
+                assert (await client.send_message("follow-up", "Please check the status."))["status"] == "accepted"
+                await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "settled")
+            assert not any(e.get("command_id") == "initial:chat" for e in host.journal.iter_after(0))
+            assert (await client.stop_after_settled("chat"))["status"] == "accepted"
+        finally:
+            await host.close()
+
+    monkeypatch.setattr(runner_host_module, "UNPROMPTED_TIMEOUT_SECONDS", 0)
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("tokens", "status", "error"),
+    [
+        (65_535, "skipped", None),
+        (65_536, "failed", "Summarizer failed"),
+        (150_000, "failed", "Nothing to compact"),
+        (150_000, "timed_out", None),
+    ],
+)
+def test_idle_compaction_checks_each_context_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokens: int, status: str, error: str | None
+) -> None:
+    async def exercise() -> None:
+        delay = 0.05
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=delay, hang=status == "timed_out", tokens=tokens))
+        await host.start()
+        try:
+            rpc = host.rpc
+            command = rpc.command
+            checks = []
+            attempts = []
+
+            async def track_command(kind, **kwargs):
+                if kind == "get_session_stats" and asyncio.current_task() is host._compaction_task:
+                    checks.append(host._context_sequence)
+                elif kind == "compact":
+                    # The host deadline and abort grace, not the ordinary RPC timeout, govern compaction.
+                    assert kwargs.get("timeout", 30) is None
+                    attempts.append(host._context_sequence)
+                    if error:
+                        return {"success": False, "error": error}
+                return await command(kind, **kwargs)
+
+            monkeypatch.setattr(rpc, "command", track_command)
+            client = await _start_chat(host)
+
+            async def assert_checked_once(count: int) -> None:
+                await _wait_for_runner(lambda: len(checks) >= count and host._compaction_task is None)
+                assert checks[-1] == host._compaction_checked == host._context_sequence
+                assert host._idle_timer is None
+                await asyncio.sleep(3 * delay)
+                assert len(checks) == count
+                assert len(attempts) == (0 if status == "skipped" else count)
+
+            await assert_checked_once(1)
+            if status == "skipped":
+                assert not _compactions(host)
+            else:
+                [done] = _compactions(host)
+                assert done["status"] == status
+                if error:
+                    assert done["error"] == error
+            assert (await client.send_message("new-context", "Keep going"))["status"] == "accepted"
+            await assert_checked_once(2)
+            assert checks[0] < checks[1]
+        finally:
+            await host.close()
+
+    if status == "timed_out":
+        monkeypatch.setattr(runner_host_module, "COMPACTION_TIMEOUT_SECONDS", 0.25)
+    asyncio.run(exercise())
+
+
+def test_pi_compaction_events_do_not_rearm_idle_timer(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=3600))
+        await host.start()
+        try:
+            await _start_chat(host)
+            await _wait_for_runner(lambda: host._idle_timer)
+            timer = host._idle_timer
+            await host._on_pi_event({"type": "compaction_start", "reason": "manual"})
+            await host._on_pi_event({"type": "compaction_end", "reason": "manual", "aborted": True})
+            assert host._idle_timer is timer and not timer.cancelled()
+        finally:
+            await host.close()
+
+    asyncio.run(exercise())
+
+
+def test_idle_compaction_is_once_per_context_even_across_host_restart(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        settings = _compaction_settings(tmp_path, delay=0.12)
+        host = RunnerHost(**settings)
+        await host.start()
+        try:
+            client = await _start_chat(host, "hold until interrupted")
+            await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "running")
+            await asyncio.sleep(0.16)
+            assert not _compactions(host, "started")
+            settled_at = time.monotonic()
+            await host.rpc.command("abort")  # Fake Pi settles the held turn now.
+            await _wait_for_runner(lambda: _compactions(host))
+            assert time.monotonic() - settled_at >= settings["idle_compaction_seconds"]
+            [first] = _compactions(host)
+            assert (first["reason"], first["status"], first["estimatedTokensAfter"]) == ("idle", "succeeded", 75_000)
+            await asyncio.sleep(0.16)
+            assert _compactions(host) == [first]
+        finally:
+            await host.close()
+
+        # Both test hosts use this test's PID. A real restart has a dead prior PID.
+        host.driver_socket.with_name("birth.json").unlink()
+        restarted = RunnerHost(**settings)
+        await restarted.start()
+        try:
+            await asyncio.sleep(0.16)
+            assert _compactions(restarted) == [first]
+            assert (await client.send_message("new-turn", "Now review your findings"))["status"] == "accepted"
+            await _wait_for_runner(lambda: len(_compactions(restarted)) == 2)
+            second = _compactions(restarted)[-1]
+            assert second["context_sequence"] > first["context_sequence"] and second["reason"] == "idle"
+        finally:
+            await restarted.close()
+
+    asyncio.run(exercise())
+
+
+def test_live_detach_waits_for_settlement_then_compacts_without_stopping(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=3600))
+        await host.start()
+        try:
+            client = await _start_chat(host, "hold until interrupted")
+            await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "running")
+            await client.compact_detached("chat")
+            assert not _compactions(host, "started")
+            await host.rpc.command("abort")
+            [done] = await _wait_for_runner(lambda: _compactions(host))
+            assert (done["reason"], done["status"]) == ("detach", "succeeded")
+            await client.compact_detached("chat")
+            assert (await client.summary())["phase"] == "running"
+            assert (await client.send_message("after-detach", "new turn"))["status"] == "accepted"
+            await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "settled")
+            assert _compactions(host) == [done]
+        finally:
+            await host.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("hang", [False, True])
+def test_stop_compacts_before_acknowledging_and_does_not_hang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hang: bool
+) -> None:
+    async def exercise() -> None:
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=3600, hang=hang))
+        await host.start()
+        serving = asyncio.create_task(host.serve())
+        try:
+            client = await _start_chat(host)
+            await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "settled")
+            assert (await client.stop_after_settled("chat"))["status"] == "compacting"
+            assert (await _stop_waiting_for_compaction(client, "chat"))["status"] == "accepted"
+            await asyncio.wait_for(serving, timeout=1)
+            [done] = _compactions(host)
+            assert done["reason"] == "detach"
+            assert done["status"] == ("timed_out" if hang else "succeeded")
+            [stopped] = [event for event in host.journal.iter_after(0) if event["type"] == "runner_stop_requested"]
+            assert done["sequence"] < stopped["sequence"]
+        finally:
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+            await host.close()
+        with pytest.raises(OSError):
+            await client.stop_after_settled("chat")
+
+    if hang:
+        monkeypatch.setattr(runner_host_module, "COMPACTION_TIMEOUT_SECONDS", 0.25)
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("abort_mode", ["hangs", "ack-only"])
+def test_unconfirmed_compaction_keeps_stop_pending_until_pi_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abort_mode: str
+) -> None:
+    async def exercise() -> None:
+        settings = _compaction_settings(tmp_path, delay=3600, hang=True)
+        settings["extra_args"] += (f"--fake-compact-abort-{abort_mode}",)
+        host = RunnerHost(**settings)
+        task = asyncio.create_task(run_host(host))
+        closing, allow_exit = asyncio.Event(), asyncio.Event()
+        try:
+            await _wait_for_runner(host.driver_socket.is_socket)
+            rpc = host.rpc
+            close_pi = rpc.close
+
+            async def hold_pi_open(*, timeout):
+                closing.set()
+                await allow_exit.wait()
+                await close_pi(timeout=timeout)
+
+            monkeypatch.setattr(rpc, "close", hold_pi_open)
+            client = await _start_chat(host)
+            await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "settled")
+            assert (await client.stop_after_settled("chat"))["status"] == "compacting"
+            await asyncio.wait_for(closing.wait(), timeout=5)
+            [result] = _compactions(host)
+            assert (result["status"], result["recovery"]) == ("timed_out", "stopping_runner")
+            assert rpc.process.returncode is None
+            assert (await client.stop_after_settled("chat"))["status"] == "compacting"
+            assert not task.done()
+
+            allow_exit.set()
+            await asyncio.wait_for(task, timeout=5)
+            assert rpc.process.returncode is not None
+            with pytest.raises(OSError):
+                await client.stop_after_settled("chat")
+        finally:
+            allow_exit.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(runner_host_module, "COMPACTION_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(runner_host_module, "COMPACTION_ABORT_TIMEOUT_SECONDS", 0.25)
+    asyncio.run(exercise())
+
+
+def test_a_prompt_arriving_during_compaction_is_delivered_after_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    async def exercise() -> None:
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=3600, hang=True))
+        await host.start()
+        try:
+            client = await _start_chat(host)
+            await client.compact_detached("chat")
+            await _wait_for_runner(lambda: _compactions(host, "started"))
+            assert (await client.send_message("follow-up", "Please continue"))["status"] == "accepted"
+            [done] = _compactions(host)
+            [prompt] = [event for event in host.journal.iter_after(0) if event.get("type") == "owner_message"]
+            assert done["status"] == "timed_out" and done["sequence"] < prompt["sequence"]
+        finally:
+            await host.close()
+
+    monkeypatch.setattr(runner_host_module, "COMPACTION_TIMEOUT_SECONDS", 0.25)
     asyncio.run(exercise())
 
 
@@ -737,8 +1254,133 @@ def test_runner_passes_persisted_images_and_bridge_env_to_pi(tmp_path: Path, mon
     asyncio.run(exercise())
 
 
-def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
+def test_queued_mixed_uploads_keep_their_own_transcript_attachments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def exercise() -> None:
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+
+        def save_artifact(name: str, mime: str, data: bytes) -> dict:
+            artifact_id = hashlib.sha256(data).hexdigest() + Path(name).suffix
+            (artifacts / artifact_id).write_bytes(data)
+            return {"id": artifact_id, "name": name, "mime_type": mime}
+
+        notes = save_artifact("notes.md", "text/markdown", b"# The same notes")
+        screenshots = [save_artifact(f"{n}.png", "image/png", b"\x89PNG\r\n\x1a\n" + str(n).encode()) for n in (1, 2)]
+        host = RunnerHost(
+            activation_id="activation-queued-uploads",
+            cwd=tmp_path,
+            session_dir=tmp_path / "pi-session",
+            artifact_root=artifacts,
+            journal_path=tmp_path / "events.jsonl",
+            control_socket=tmp_path / "control.sock",
+            events_socket=tmp_path / "events.sock",
+            executable=str(FAKE_PI),
+        )
+        await host.start()
+        original_command = host.rpc.command
+        queued = []
+
+        async def queue_steer(kind, **fields):
+            if kind != "steer":
+                return await original_command(kind, **fields)
+            queued.append(fields)
+            return {"success": True, "data": {"disposition": "queued"}}
+
+        monkeypatch.setattr(host.rpc, "command", queue_steer)
+        try:
+            await host._on_pi_event({"type": "agent_start"})
+            client = RunnerClient(tmp_path / "control.sock", tmp_path / "events.sock")
+            for screenshot in screenshots:
+                result = await client.send_message(screenshot["name"], "Review this", [notes, screenshot])
+                assert result["status"] == "accepted"
+            assert len(queued) == 2
+            await host._on_pi_event({"type": "queue_update", "steering": [fields["message"] for fields in queued]})
+            for fields, screenshot in zip(queued, screenshots, strict=True):
+                assert base64.b64decode(fields["images"][0]["data"]) == (artifacts / screenshot["id"]).read_bytes()
+                # Pi can resize screenshots before echoing the prompt back.
+                content = [
+                    {"type": "text", "text": fields["message"] + "\n\n[Image resized by Pi]"},
+                    {**fields["images"][0], "data": base64.b64encode(b"resized").decode()},
+                ]
+                for event_type in ("message_start", "message_end"):
+                    await host._on_pi_event({"type": event_type, "message": {"role": "user", "content": content}})
+            events = host.journal.read_after(0)
+            queue = next(event for event in events if event["type"] == "queue_update")
+            assert queue["steering"] == ["Review this", "Review this"]
+            for event_type in ("message_start", "message_end"):
+                echoes = [e for e in events if e["type"] == event_type and e.get("message", {}).get("role") == "user"]
+                assert [[a["id"] for a in e["attachments"]] for e in echoes] == [
+                    [notes["id"], screenshot["id"]] for screenshot in screenshots
+                ]
+                assert all(e["message"]["content"][0]["text"] == "Review this" for e in echoes)
+        finally:
+            await host.close()
+
+    asyncio.run(exercise())
+
+
+def test_dispatcher_launch_delivers_text_attachment_from_separate_web_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance_root = tmp_path / "dispatch"
+    web_state = tmp_path / "web" / "state.sqlite3"
+    config = tmp_path / "dispatch.json"
+    config.write_text(json.dumps({"instance_root": str(instance_root), "web_state": str(web_state)}))
+    monkeypatch.setenv("FIRESTORM_STATE", str(web_state))
+    monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(instance_root / "activations"))
+    monkeypatch.setenv("FIRESTORM_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("FIRESTORM_RUNNER_BIN", "test-runner")
+    monkeypatch.delenv("FIRESTORM_SCHEMA_MANAGED", raising=False)
+    commands = []
+
+    def capture_launch(_tmux, *, activation_id, command, **_kwargs):
+        commands.append(command)
+        return TmuxActivation(activation_id, "test", None, (), True)
+
+    async def launch_test_session(service):
+        service.manager.launch(
+            activation_id="buer-001", cwd=tmp_path, pi=str(FAKE_PI), bazel_cache_dir=tmp_path / "cache"
+        )
+        return {"collected": 0, "sweep": 0}
+
+    monkeypatch.setattr(TmuxSessionManager, "launch", capture_launch)
+    monkeypatch.setattr(dispatch.WatchService, "run_once", launch_test_session)
+    monkeypatch.setattr(runner_host_module, "sandbox_kind", lambda _role: None)
+
+    async def exercise() -> None:
+        runtime = Runtime()
+        _register_demo_job(runtime.store)
+
+        async def send_upload(host: RunnerHost) -> None:
+            await host.start()
+            try:
+                notes = base64.b64encode("Dispatch attachment: café\n".encode()).decode()
+                result = await runtime.message(
+                    "buer-001",
+                    "Read these notes",
+                    "dispatch-attachment",
+                    [{"name": "notes.md", "mime_type": "", "data": notes}],
+                )
+                assert result == {"status": "accepted", "duplicate": False}, runtime.store.events("buer-001")
+            finally:
+                await host.close()
+
+        try:
+            monkeypatch.setattr(runner_main, "run_host", send_upload)
+            assert await dispatch._run(SimpleNamespace(config=config, once=True, interval=1)) == 0
+            ([_, *argv],) = commands
+            await runner_main._run(runner_main._parser().parse_args(argv))
+        finally:
+            runtime.store.db.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("message", "include_image"), [("Review this proof", True), ("", False)])
+def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str, include_image: bool
 ) -> None:
     async def exercise() -> None:
         state_root = tmp_path / "state"
@@ -763,9 +1405,40 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
         try:
             await runtime.start_runner_tails()
             image_data = b"\x89PNG\r\n\x1a\nweb-to-runner"
-            uploads = [{"name": "proof.png", "mime_type": "image/png", "data": base64.b64encode(image_data).decode()}]
-            result = await runtime.message("buer-001", "Review this proof", "web-runner-command", uploads)
+            notes = "# Notes\nUTF-8: café 雪\n"
+            uploads = [{"name": 'draft "notes".md', "mime_type": "", "data": base64.b64encode(notes.encode()).decode()}]
+            if include_image:
+                uploads.append(
+                    {"name": "proof.png", "mime_type": "image/png", "data": base64.b64encode(image_data).decode()}
+                )
+            command = host.rpc.command
+            on_event = host.rpc.on_event
+            sent = []
+
+            async def record_command(kind, **fields):
+                if kind in {"prompt", "steer"}:
+                    sent.append(fields)
+                return await command(kind, **fields)
+
+            async def echo_with_resize_hint(event):
+                user = event.get("message", {})
+                if include_image and event["type"] == "message_end" and user.get("role") == "user":
+                    user["content"][0]["text"] += "\n\n[Image resized by Pi]"
+                await on_event(event)
+
+            monkeypatch.setattr(host.rpc, "command", record_command)
+            monkeypatch.setattr(host.rpc, "on_event", echo_with_resize_hint)
+            result = await runtime.message("buer-001", message, "web-runner-command", uploads)
             assert result["status"] == "accepted"
+            (fields,) = sent
+            prefix = message or "Attached files:"
+            assert fields["message"].startswith(
+                f'{prefix}\n\n<attached_file name="draft &quot;notes&quot;.md">\n{notes}\n</attached_file>'
+            )
+            if include_image:
+                assert fields["images"] == [{"type": "image", "data": uploads[1]["data"], "mimeType": "image/png"}]
+            else:
+                assert "images" not in fields
             for _ in range(100):
                 seen = [
                     event
@@ -777,7 +1450,16 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
                 if seen:
                     break
                 await asyncio.sleep(0.01)
-            assert seen and seen[-1]["attachments"][0]["name"] == "proof.png"
+            assert seen
+            assert [item["name"] for item in seen[-1]["attachments"]] == [upload["name"] for upload in uploads]
+            expected_content = [{"type": "text", "text": message}]
+            if include_image:
+                expected_content.append({"type": "image", "mimeType": "image/png"})
+            assert seen[-1]["message"]["content"] == expected_content
+            assert "<attached_file" not in json.dumps(seen[-1])
+            text_artifact = runtime.store.artifact(seen[-1]["attachments"][0]["id"])
+            assert text_artifact["mime_type"] == "text/markdown"
+            assert Path(text_artifact["path"]).read_text() == notes
 
             first_cursor = runtime.store.session("buer-001")["runner_cursor"]
             pi_pid = host.rpc.process.pid
@@ -785,7 +1467,7 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
             runtime.store.db.close()
             runtime = Runtime()
             await runtime.start_runner_tails()
-            duplicate = await runtime.message("buer-001", "Review this proof", "web-runner-command", uploads)
+            duplicate = await runtime.message("buer-001", message, "web-runner-command", uploads)
             assert duplicate == {"status": "accepted", "duplicate": True}
             await asyncio.sleep(0.05)
             assert runtime.store.session("buer-001")["runner_cursor"] >= first_cursor
@@ -955,16 +1637,184 @@ def test_control_sandbox_fails_closed_without_bubblewrap(tmp_path: Path, monkeyp
         prepare_control_sandbox(tmp_path / "session", str(FAKE_PI))
 
 
-def test_firestorm_notice_uses_pi_extension_and_legacy_wake_is_distinct(tmp_path: Path) -> None:
-    async def exercise() -> None:
+def test_pi_writer_rechecks_mailbox_deadline_after_lock_wait():
+    async def exercise():
+        written = []
+
+        class Input:
+            def write(self, data):
+                written.append(data)
+
+            async def drain(self):
+                pass
+
+        rpc = PiRpcProcess.__new__(PiRpcProcess)
+        rpc.process = SimpleNamespace(stdin=Input(), returncode=None)
+        rpc.pending = {}
+        rpc._writer_lock = asyncio.Lock()
+        await rpc._writer_lock.acquire()
+        deadline = time.time() + 0.03
+        task = asyncio.create_task(rpc.command("prompt", request_id="expired", expires_at=deadline, message="late"))
+        await asyncio.sleep(0.06)
+        rpc._writer_lock.release()
+        with pytest.raises(CommandExpired):
+            await task
+        assert not written and not rpc.pending
+
+    asyncio.run(exercise())
+
+
+def test_mailbox_deadline_does_not_reject_already_accepted_replay(tmp_path: Path):
+    async def exercise():
         host = RunnerHost(
-            activation_id="notice-test",
+            activation_id="deadline-replay",
             cwd=tmp_path,
             session_dir=tmp_path / "pi",
             journal_path=tmp_path / "events.jsonl",
-            control_socket=tmp_path / "control.sock",
-            events_socket=tmp_path / "events.sock",
+            control_socket=tmp_path / "c.sock",
+            events_socket=tmp_path / "e.sock",
         )
+        calls = []
+
+        async def command(kind, **fields):
+            calls.append(kind)
+            return {"success": True}
+
+        host.rpc = SimpleNamespace(command=command)
+        host._phase = "running"
+        deadline = time.time() + 1
+        request = {"command_id": "accepted", "message": "on time", "expires_at": deadline}
+        assert (await host.send_message(request))["status"] == "accepted"
+        assert host.driver_summary()["pending_messages"] is True
+        # Reconstruct the journal as after a runner restart, then keep it compacting.
+        recovered = RunnerHost(
+            activation_id="deadline-replay",
+            cwd=tmp_path,
+            session_dir=tmp_path / "pi",
+            journal_path=tmp_path / "events.jsonl",
+            control_socket=tmp_path / "c.sock",
+            events_socket=tmp_path / "e.sock",
+        )
+        recovered.rpc, recovered._phase = host.rpc, "running"
+        assert recovered.driver_summary()["pending_messages"] is True
+        blocked = asyncio.create_task(asyncio.Event().wait())
+        recovered._compaction_task = blocked
+
+        # Move only the admission clock; the async scheduling clock remains untouched.
+        class PastDeadline:
+            @staticmethod
+            def now(tz):
+                from datetime import datetime  # noqa: PLC0415 -- test clock
+
+                return datetime.fromtimestamp(deadline + 1, tz)
+
+        original_datetime = runner_host_module.datetime
+        runner_host_module.datetime = PastDeadline
+        try:
+            assert (await asyncio.wait_for(recovered.send_message(request), timeout=0.1))["status"] == "accepted"
+            assert calls == ["prompt"]
+        finally:
+            runner_host_module.datetime = original_datetime
+            blocked.cancel()
+            await asyncio.gather(blocked, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("late_start", [False, True])
+def test_uncertain_idle_prompt_recovers_without_misattributing_the_next_turn(tmp_path: Path, late_start: bool) -> None:
+    async def exercise() -> None:
+        root = tmp_path / "runner"
+        options = dict(
+            activation_id="prompt-timeout",
+            cwd=tmp_path,
+            session_dir=root / "pi",
+            journal_path=root / "events.jsonl",
+            control_socket=root / "control.sock",
+            events_socket=root / "events.sock",
+            executable=str(FAKE_PI),
+            start_idle=True,
+        )
+        host = RunnerHost(**options)
+        await host.start()
+        task = asyncio.create_task(host.serve())
+        try:
+            command = host.rpc.command
+
+            async def short_prompt_timeout(kind, **fields):
+                return await command(kind, timeout=0.01, **fields)
+
+            host.rpc.command = short_prompt_timeout
+            client = RunnerClient(host.control_socket, host.events_socket)
+            message = "late prompt" if late_start else "unanswered prompt"
+            assert (await client.send_message("ambiguous", message))["status"] == "uncertain"
+            await asyncio.wait_for(task, 2)  # Host must request recovery without a Pi turn settling first.
+            assert (await client.send_message("ambiguous", message))["status"] == "uncertain"
+            with pytest.raises(RunnerSuspended, match="retry causal input"):
+                await client.send_message("next", "fresh input")
+        finally:
+            await host.close()
+
+        events = host.journal.read_after(0)
+        assert [event["command_id"] for event in events if event["type"] == "command_intent"] == ["ambiguous"]
+        assert [event["causal_command_id"] for event in events if event["type"] == "agent_start"] == (
+            ["ambiguous"] if late_start else []
+        )
+        assert RunnerHost(**options)._commands["ambiguous"]["status"] == "uncertain"
+
+        replacement_root = tmp_path / "new"
+        replacement = RunnerHost(
+            **{
+                **options,
+                "activation_id": "replacement",
+                "journal_path": replacement_root / "events.jsonl",
+                "control_socket": replacement_root / "control.sock",
+                "events_socket": replacement_root / "events.sock",
+            }
+        )
+        await replacement.start()
+        try:
+            client = RunnerClient(replacement.control_socket, replacement.events_socket)
+            assert (await client.send_message("next", "fresh input"))["status"] == "accepted"
+            await _wait_for_runner(lambda: replacement.driver_summary()["agent_phase"] == "settled")
+            starts = [event for event in replacement.journal.read_after(0) if event["type"] == "agent_start"]
+            assert [event["causal_command_id"] for event in starts] == ["next"]
+        finally:
+            await replacement.close()
+
+    asyncio.run(exercise())
+
+
+def test_old_resident_runner_cannot_silently_ignore_mailbox_deadline():
+    async def exercise():
+        client = RunnerClient(Path("c.sock"), Path("e.sock"))
+        operations = []
+
+        async def request(path, body):
+            operations.append(body)
+            return {"ok": False, "error": "unsupported operation"}
+
+        client._request = request
+        with pytest.raises(RunnerUnsupported, match="unsupported operation"):
+            await client.send_message("mail", "must not lose TTL", expires_at=time.time() + 1)
+        assert len(operations) == 1 and operations[0]["operation"] == "send_causal_mailbox_message"
+        assert "expires_at" in operations[0]
+
+    asyncio.run(exercise())
+
+
+def test_firestorm_notice_uses_pi_extension_and_legacy_wake_is_distinct(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        host_args = {
+            "activation_id": "notice-test",
+            "cwd": tmp_path,
+            "session_dir": tmp_path / "pi",
+            "journal_path": tmp_path / "events.jsonl",
+            "control_socket": tmp_path / "control.sock",
+            "events_socket": tmp_path / "events.sock",
+            "start_idle": True,
+        }
+        host = RunnerHost(**host_args)
         calls = []
 
         async def command(kind, **fields):
@@ -975,14 +1825,28 @@ def test_firestorm_notice_uses_pi_extension_and_legacy_wake_is_distinct(tmp_path
 
         host.rpc = SimpleNamespace(command=command)
         host._phase = "running"
+        await host._on_pi_event({"type": "agent_settled"})
         text = "Status includes a quote and spaces.\n  New line."
         request = {"command_id": "wake:demo:1", "message": text}
         assert (await host.send_message(request, source="notice"))["status"] == "accepted"
         assert (await host.send_message(request, source="notice"))["status"] == "accepted"
+        assert host.driver_summary()["pending_messages"] is True
+        with pytest.raises(RuntimeError, match="message has not settled"):
+            host.request_stop_after_settled("stop:notice-test")
+        assert RunnerHost(**host_args).driver_summary()["pending_messages"] is True
         [(kind, fields)] = calls
         assert kind == "prompt" and json.loads(fields["message"].split(" ", 1)[1]) == text
         entries = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
-        assert [entry["type"] for entry in entries] == ["command_intent", "firestorm_notice", "command_result"]
+        assert [entry["type"] for entry in entries[1:]] == ["command_intent", "firestorm_notice", "command_result"]
+
+        await host._on_pi_event({"type": "agent_start"})
+        await host._on_pi_event({"type": "agent_settled"})
+        assert host.driver_summary()["pending_messages"] is False
+        # Other slash commands that finish on acknowledgement do not hold the runner open.
+        assert (await host.send_message({"command_id": "other", "message": "/inspect"}))["status"] == "accepted"
+        assert host.driver_summary()["pending_messages"] is False
+        assert RunnerHost(**host_args).driver_summary()["pending_messages"] is False
+        assert host.request_stop_after_settled("stop:notice-test")["status"] == "accepted"
 
     asyncio.run(exercise())
 

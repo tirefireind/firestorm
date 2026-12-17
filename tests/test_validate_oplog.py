@@ -82,8 +82,9 @@ demo = storm.machine(name = "demo", entry = observe, decision = True)
     store.record_decision("test", "item:1", "head", trace, NOW)
 
     report = validate_instance(tmp_path, since="2020-01-01T00:00:00+00:00")
-    assert report["conformance"]["observed_paths"] == 1
-    assert report["conformance"]["observed_transitions"] == {"demo": 1}
+    # Repeated snapshots are observations, not deduplicated paths: both are auditable.
+    assert report["conformance"]["observed_paths"] == 2
+    assert report["conformance"]["observed_transitions"] == {"demo": 2}
     assert report["conformance"]["illegal_transitions"] == []
 
     store.record_decision("test", "item:1", "head", replace(trace, path=("observe", "invented")), NOW)
@@ -98,9 +99,12 @@ def test_decision_trace_migration_preserves_existing_telemetry(tmp_path: Path) -
     with store.db:
         store.db.execute("DROP TABLE decision_chart_trace")
         store.db.execute("DROP TABLE decision_chart_definition")
-        store.db.execute("DELETE FROM anosqlc_migration WHERE name = ?", ("migration_0036_decision_traces",))
+        store.db.execute(
+            "DELETE FROM anosqlc_migration WHERE name IN (?, ?)",
+            ("migration_0036_decision_traces", "migration_0037_decision_observations"),
+        )
     report = validate_instance(tmp_path, since="2020-01-01T00:00:00+00:00")
     assert report["conformance"]["observed_paths"] == 0
-    assert store.q.migrate() == ["migration_0036_decision_traces"]
+    assert store.q.migrate() == ["migration_0036_decision_traces", "migration_0037_decision_observations"]
     assert store.q.migrate() == []
     assert store.q.state_transitions(watch_id="test", since=None).fetchone().to_state == "posted"

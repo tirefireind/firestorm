@@ -16,6 +16,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -27,32 +28,56 @@ from urllib.parse import parse_qs, quote, urlencode
 import jinja2
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
-from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.routing import WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from firestorm.activity import display_activity
-from firestorm.bundles import editing
-from firestorm.bundles.personas import ALL_ROLES
-from firestorm.bundles.binding import applied_job_settings, job_binding
+from firestorm import project_home
+from firestorm.activity import display_activity, sidebar_activity
+from firestorm.bundles import editing, params
+from firestorm.bundles.binding import applied_job_settings, available_templates, resolve
 from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror
+from firestorm.bundles.personas import ALL_ROLES, SOURCE_ROLES
+from firestorm.bundles.reconcile import reconcile_projects, reconcile_status
 from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
+from firestorm.commands_catalog import Command, discover_commands
+from firestorm.events_view import KINDS as EVENT_KINDS
+from firestorm.events_view import EventFilters, read_events
 from firestorm.flow_page import flow_summary, working_refs
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
+from firestorm.http_metrics import MeteredMount as Mount
+from firestorm.http_metrics import MeteredRoute as Route
+from firestorm.http_metrics import RequestMetrics, metrics_listener
 from firestorm.instance import load_policy
+from firestorm.labels import FINDING_QUALITY_NAMESPACE, LABEL_FILTERS, QUALITY_LABELS
 from firestorm.lookout import Lookout
-from firestorm.navigation import CONVERSATION_END_STATES, CONVERSATION_NAMES, navigation
+from firestorm.mailbox_view import snapshot as mailbox_snapshot
+from firestorm.navigation import CONVERSATION_END_STATES, navigation, project_home_url
 from firestorm.overview import render_task_graph, sparkline
 from firestorm.overview import task_queue as build_task_queue
+from firestorm.runtime.attachments import (
+    IMAGE_SIZE_ERROR,
+    IMAGE_SUFFIXES,
+    MAX_ATTACHMENTS,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGE_TOTAL_BYTES,
+    MAX_TEXT_BYTES,
+    TEXT_SIZE_ERROR,
+    TEXT_SUFFIXES,
+    decode_text,
+)
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
+from firestorm.scoreboard import DEFAULT_WINDOW, read_scoreboard, waited
 from firestorm.statechart import StateChart
-from firestorm.store import Store, watched
+from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, PR_REPAIR_MESSAGE_PREFIX, Store, TankBusy, watched
 from firestorm.trackers.tattle import TattleError, packaged_tracker
+from firestorm.watch.briefings import BriefingQuery, read_briefing
 from firestorm.watch.cases import (
     read_burndown,
     read_efficacy,
@@ -60,6 +85,7 @@ from firestorm.watch.cases import (
     read_ledger_rows,
     read_ledgers,
     read_packet,
+    read_project_watches,
     read_queue,
     read_supervisor_usage,
     read_watch_status,
@@ -76,12 +102,13 @@ from firestorm.watch.commands import (
     minion_catalog,
     set_job_goal,
     set_job_subgoals,
-    supervisor_repo,
+    wake_dispatcher,
 )
 from firestorm.watch.duty_records import read as read_prime_duty
+from firestorm.watch.review_subjects import review_subjects
 from firestorm.watch.telemetry import read_telemetry
 from firestorm.watch.web import watch_routes
-from firestorm.workflow import OrchestrationWorkflow, source_charts
+from firestorm.workflow import OrchestrationWorkflow
 from tfi_livery.statics import app as livery_statics
 
 _LOG = logging.getLogger(__name__)
@@ -119,6 +146,7 @@ class Runtime:
             workspace_root / runner_root if runner_root and not runner_root.is_absolute() else runner_root
         )
         self.runner_tasks: dict[str, asyncio.Task[None]] = {}
+        self.runner_polls: dict[str, asyncio.Task[None]] = {}
         self.runner_discovery: asyncio.Task[None] | None = None
         self.journal_stamps: dict[str, tuple[int, int, int]] = {}
         self.reply_locks: dict[str, asyncio.Lock] = {}
@@ -210,13 +238,14 @@ class Runtime:
         self.runner_discovery = asyncio.create_task(self._discover_runners())
 
     async def stop_runner_tails(self) -> None:
-        tasks = [*self.runner_tasks.values()]
+        tasks = [*self.runner_tasks.values(), *self.runner_polls.values()]
         if self.runner_discovery:
             tasks.append(self.runner_discovery)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.runner_tasks.clear()
+        self.runner_polls.clear()
         self.runner_discovery = None
 
     async def _discover_runners(self) -> None:
@@ -226,30 +255,45 @@ class Runtime:
 
     async def _reconcile_runners(self) -> None:
         for session in map(asdict, self.store.q.all_sessions().fetchall()):
-            if session["status"] == "archived":
+            if session["status"] in {"archived", "hibernating", "hibernated"}:
+                if task := self.runner_tasks.pop(session["id"], None):
+                    task.cancel()
+                if poll := self.runner_polls.get(session["id"]):
+                    poll.cancel()
                 self._replay_runner_journal(session["id"])
                 continue
-            client = self.runner_client(session["id"])
-            if client:
-                try:
-                    snapshot = await client.snapshot()
-                    await self._deliver_pending_replies(session["id"], client)
-                    await self._deliver_pending_session_messages(session["id"], client)
-                    await self._deliver_pending_continuations(session["id"], client)
-                    self._replay_runner_journal(session["id"])
-                    snapshot = await client.snapshot()
-                    if not snapshot["is_streaming"] and not self.session_paused(session["id"]):
-                        for command_id in self.store.accepted_inputs_without_turn(
-                            session["id"], snapshot["last_sequence"]
-                        ):
-                            self.store.record_accepted_input_stalled(session["id"], command_id)
-                except (OSError, ConnectionError, RuntimeError):
-                    continue
-                task = self.runner_tasks.get(session["id"])
-                if task is None or task.done():
-                    self.runner_tasks[session["id"]] = asyncio.create_task(self._tail_runner(session["id"], client))
+            sid = session["id"]
+            if client := self.runner_client(sid):
+                if sid not in self.runner_polls:
+                    task = asyncio.create_task(self._poll_runner(sid, client))
+                    self.runner_polls[sid] = task
+                    task.add_done_callback(lambda poll, sid=sid: self._runner_poll_done(sid, poll))
             else:
-                self._replay_runner_journal(session["id"])
+                self._replay_runner_journal(sid)
+
+    async def _poll_runner(self, sid: str, client: RunnerClient) -> None:
+        # Never await socket I/O from the discovery loop, or poll the same outbox concurrently.
+        try:
+            await asyncio.wait_for(client.snapshot(), timeout=5)
+            task = self.runner_tasks.get(sid)
+            if task is None or task.done():
+                self.runner_tasks[sid] = asyncio.create_task(self._tail_runner(sid, client))
+            await self._deliver_pending_replies(sid, client)
+            await self._deliver_pending_session_messages(sid, client)
+            await self._deliver_pending_continuations(sid, client)
+            self._replay_runner_journal(sid)
+            snapshot = await asyncio.wait_for(client.snapshot(), timeout=5)
+            if not snapshot["is_streaming"] and not self.session_paused(sid):
+                for command_id in self.store.accepted_inputs_without_turn(sid, snapshot["last_sequence"]):
+                    self.store.record_accepted_input_stalled(sid, command_id)
+        except (OSError, RuntimeError):
+            pass  # The next pass will reconnect.
+
+    def _runner_poll_done(self, sid: str, poll: asyncio.Task[None]) -> None:
+        if self.runner_polls.get(sid) is poll:
+            self.runner_polls.pop(sid)
+        if not poll.cancelled() and (error := poll.exception()) is not None:
+            _LOG.error("Runner poll failed for %s", sid, exc_info=error)
 
     def _replay_runner_journal(self, session_id: str) -> None:
         """Drain records left after the runner socket vanished during a web restart."""
@@ -284,7 +328,9 @@ class Runtime:
             for item in pending:
                 if self.delivery_blocked(session_id):
                     return
-                c = self.store.consultation_by_id(item["consultation_id"])
+                c = self.store.claim_consultation_reply(session_id, item["idempotency_key"], self.chart)
+                if c is None:
+                    continue
                 state = c["state"]
                 decision = json.loads(c["decision"] or "{}")
                 selected = decision.get("selected_option") if state in {"resolved", "applied"} else None
@@ -293,11 +339,8 @@ class Runtime:
                     message = f"Owner answered your question: {selected['label']}.\n{selected['consequence']}" + (
                         f"\nOwner note: {message}" if message.strip() else ""
                     )
-                if state == "response_queued":
-                    state = self.chart.advance(state, "delivery_started")
-                    self.store.q.move_consultation(state=state, id=c["id"])
-                    self.store.q.set_reply_status(status="sending", idempotency_key=item["idempotency_key"])
-                    self.store.db.commit()
+                if self.store.acceptance_question(c):
+                    message = f"Acceptance question: {c['decision_needed']}\n\n{message}"
                 try:
                     result = await client.send_message(
                         item["idempotency_key"], message, json.loads(item["attachments"])
@@ -325,21 +368,61 @@ class Runtime:
                     )
 
     async def _deliver_pending_session_messages(self, session_id: str, client: RunnerClient) -> None:
-        for item in self.store.pending_session_messages(session_id):
+        pending = self.store.pending_session_messages(session_id)
+        job_id = self.store.session(session_id)["job_id"]
+        if self.store.conversation_for_job(job_id) and (
+            pending or self.store.conversation_wake_pending(job_id)
+        ):
+            initial = (await asyncio.wait_for(client.initial_status(), timeout=5))["status"]
+            if initial == "absent":
+                summary = await asyncio.wait_for(client.summary(), timeout=5)
+                if summary.get("phase") != "running":
+                    return
+                if not summary.get("start_idle"):
+                    if "start_idle" in summary or summary.get("activation_started") is not True:
+                        return
+                    # A resident runner from before the upgrade does not include start_idle
+                    # in its summary. Only the journal can distinguish a quiet resume from
+                    # an opening submitted between the initial-status and summary reads.
+                    ready = self.store.q.runner_ready_mode(session_id=session_id)
+                    if ready is None or not ready.start_idle:
+                        return
+            elif initial not in {"accepted", "uncertain"}:
+                return  # An in-flight or rejected opening must not race a queued message.
+            # An uncertain opening is never replayed; it does not fence subsequent input.
+            self.store.resume_conversation_delivery(job_id, session_id)
+            pending = self.store.pending_session_messages(session_id)
+        for item in pending:
             if self.delivery_blocked(session_id):
                 return
-            self.store.set_session_message_status(item.idempotency_key, "sending")
+            key = item.idempotency_key
+            if key.startswith(PR_REPAIR_MESSAGE_PREFIX):
+                continue  # Dispatch owns repair pickup and its live Forgejo check.
+            if key.startswith(AGENT_WAKE_MESSAGE_PREFIX):
+                claimed = self.store.claim_agent_wake_message(key, session_id)
+            else:
+                claimed = self.store.claim_session_message(key, session_id=session_id)
+            if not claimed:
+                continue
             try:
-                result = await client.send_message(item.idempotency_key, item.message, json.loads(item.attachments))
+                send = (
+                    client.send_notice(key, item.message)
+                    if key.startswith(AGENT_WAKE_MESSAGE_PREFIX)
+                    else client.send_message(key, item.message, json.loads(item.attachments))
+                )
+                result = await asyncio.wait_for(send, timeout=60)
                 status = result.get("status", "uncertain")
+            except asyncio.CancelledError:
+                self.store.finish_session_message_delivery(key, "uncertain", session_id=session_id)
+                raise
             except RunnerSuspended:
                 status = "queued"
             except RunnerRejected:
                 status = "rejected"
             except (OSError, ConnectionError, RuntimeError):
                 status = "uncertain"
-            self.store.set_session_message_status(item.idempotency_key, status)
-            if status != item.status:
+            updated = self.store.finish_session_message_delivery(key, status, session_id=session_id)
+            if updated and status != item.status:
                 await self.emit(
                     session_id,
                     "delivery",
@@ -518,6 +601,7 @@ class Runtime:
         ):
             raise ValueError("Ask for one decision per consultation with at most one plan item reference.")
         self.expire_owner_questions()
+        self._replay_runner_journal(session["id"])
         content = dict(
             title=title.strip(),
             question=question.strip(),
@@ -530,75 +614,96 @@ class Runtime:
             independent_work=json.dumps(normalized["independent_work"]),
             affected_assignments=json.dumps(normalized["affected_assignments"]),
         )
-        open_item = None
-        if session["persona"] == "supervisor":
-            plan = {ref for ref in normalized["evidence_refs"] if ref.startswith("plan:")}
-            same_decision = [
-                row
-                for row in self.store.q.active_session_consultations(session_id=session["id"]).fetchall()
-                if row.decision_needed == content["decision_needed"]
-                and row.blocked_scope == content["blocked_scope"]
-                and {ref for ref in json.loads(row.evidence_refs) if ref.startswith("plan:")} == plan
-            ]
+        with self.store.q.transaction(mode="IMMEDIATE"):
+            if prior := self.store.q.consultation_for_message(idempotency_key=idempotency_key):
+                return prior.consultation_id
+            if self.store.conversation_closed(job_id) or self.store.session(session["id"])["status"] not in {
+                "running",
+                "unknown",
+            }:
+                raise ValueError("question session must be an active agent in this job")
+            open_item = None
+            explicit = None
             if consultation_id is not None or expected_revision is not None:
                 if not isinstance(consultation_id, str) or type(expected_revision) is not int or expected_revision < 1:
-                    raise ValueError("revising a prime's consultation needs its ID and observed revision")
-                row = next((row for row in same_decision if row.id == consultation_id), None)
-                if row is None or row.revision != expected_revision:
-                    raise ValueError("the revision must name the current consultation for this same decision")
-                open_item = asdict(row)
-            elif same_decision:
-                row = same_decision[0]
-                self.store.q.insert_consultation_message(
-                    id=str(uuid.uuid4()),
-                    consultation_id=row.id,
-                    revision=row.revision,
-                    role="agent",
-                    kind="question_retry",
-                    body="{}",
-                    idempotency_key=idempotency_key,
+                    raise ValueError("revising a consultation needs its ID and observed revision")
+                explicit = self.store.consultation_by_id(consultation_id)
+                if (
+                    not explicit
+                    or explicit["revision"] != expected_revision
+                    or not self.store.owns_agent_question(explicit, session["id"])
+                ):
+                    raise ValueError("the revision must name this agent's current consultation")
+            if session["persona"] == "supervisor":
+                plan = {ref for ref in normalized["evidence_refs"] if ref.startswith("plan:")}
+
+                def same_decision(row):
+                    return (
+                        row["decision_needed"] == content["decision_needed"]
+                        and row["blocked_scope"] == content["blocked_scope"]
+                        and {ref for ref in json.loads(row["evidence_refs"]) if ref.startswith("plan:")} == plan
+                    )
+
+                if explicit:
+                    if not same_decision(explicit):
+                        raise ValueError("the revision must name the current consultation for this same decision")
+                    open_item = explicit
+                elif matches := [
+                    row
+                    for row in self.store.q.active_session_consultations(session_id=session["id"])
+                    if same_decision(asdict(row))
+                ]:
+                    row = matches[0]
+                    self.store.q.insert_consultation_message(
+                        id=str(uuid.uuid4()),
+                        consultation_id=row.id,
+                        revision=row.revision,
+                        role="agent",
+                        kind="question_retry",
+                        body="{}",
+                        idempotency_key=idempotency_key,
+                    )
+                    return row.id
+            else:
+                open_item = explicit or self.store.consultation_for_session(session["id"], agent_only=True)
+            if open_item:
+                if open_item["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
+                    raise ValueError("this agent's owner question is being delivered or has already settled")
+                cid = open_item["id"]
+                revision = open_item["revision"] + 1
+                state = (
+                    self.chart.advance(open_item["state"], "agent_followup_owner")
+                    if open_item["state"] in {"awaiting_owner", "discussing"}
+                    else "awaiting_owner"
                 )
-                self.store.db.commit()
-                return row.id
-        else:
-            open_item = self.store.consultation_for_session(session["id"])
-        if open_item:
-            if open_item["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
-                raise ValueError("this agent's owner question is being delivered")
-            cid = open_item["id"]
-            revision = open_item["revision"] + 1
-            state = (
-                self.chart.advance(open_item["state"], "agent_followup_owner")
-                if open_item["state"] in {"awaiting_owner", "discussing"}
-                else "awaiting_owner"
+                self.store.retire_question_notification(cid, open_item["revision"])
+                self.store.q.revise_consultation(id=cid, state=state, revision=revision, **content)
+            else:
+                cid = str(uuid.uuid4())
+                revision = 1
+                state = "awaiting_owner"
+                self.store.q.open_consultation(
+                    id=cid, job_id=job_id, session_id=session["id"], state=state, revision=revision, **content
+                )
+            message_body = {
+                "title": title.strip(),
+                "question": question.strip(),
+                **normalized,
+                "options": normalized_options,
+            }
+            self.store.q.insert_consultation_message(
+                id=str(uuid.uuid4()),
+                consultation_id=cid,
+                revision=revision,
+                role="agent",
+                kind="question",
+                body=json.dumps(message_body),
+                idempotency_key=idempotency_key,
             )
-            self.store.retire_question_notification(cid, open_item["revision"])
-            self.store.q.revise_consultation(id=cid, state=state, revision=revision, **content)
-        else:
-            cid = str(uuid.uuid4())
-            revision = 1
-            state = "awaiting_owner"
-            self.store.q.open_consultation(
-                id=cid, job_id=job_id, session_id=session["id"], state=state, revision=revision, **content
-            )
-        message_body = {
-            "title": title.strip(),
-            "question": question.strip(),
-            **normalized,
-            "options": normalized_options,
-        }
-        self.store.q.insert_consultation_message(
-            id=str(uuid.uuid4()),
-            consultation_id=cid,
-            revision=revision,
-            role="agent",
-            kind="question",
-            body=json.dumps(message_body),
-            idempotency_key=idempotency_key,
-        )
-        self.store.q.notify_owner_of_question(id=str(uuid.uuid4()), consultation_id=cid, revision=revision)
-        self.store.q.job_needs_owner(job_id=job_id)
-        self.store.db.commit()
+            if root := self.store.envelopes.active_root(session["id"]):
+                self.store.envelopes.link(f"consultation:{cid}", root)
+            self.store.q.notify_owner_of_question(id=str(uuid.uuid4()), consultation_id=cid, revision=revision)
+            self.store.q.job_needs_owner(job_id=job_id)
         await self.emit(
             session["id"],
             "consultation",
@@ -624,39 +729,28 @@ class Runtime:
         if not isinstance(note, str) or len(note) > 60000:
             raise ValueError("a note is text of at most 60000 characters")
         note = note.strip()
-        if c["state"] == "ignored":
-            return {"ok": True, "question_state": "ignored"}
-        if c["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
-            raise ValueError("this question is not awaiting an owner response")
-        self._replay_runner_journal(c["session_id"])
-        state = self.chart.advance(c["state"], "owner_ignore")
-        self.store.q.move_consultation(state=state, id=consultation_id)
-        self.store.q.queue_reply_once(
-            idempotency_key=f"ignore:{consultation_id}",
-            consultation_id=consultation_id,
-            message=f"Owner replied to your question without choosing an option:\n{note}"
-            if note
-            else "Owner dismissed this question without selecting an answer. Continue independently; "
-            "ask a narrower question if you still need a decision.",
+        host_owned = self.store.mailbox_question(c) or self.store.q.pr_repair_circuit_for_consultation(
+            consultation_id=consultation_id
         )
-        self.store.retire_question_notification(consultation_id, c["revision"])
-        self._resume_job_if_consultations_clear(c["job_id"])
-        self.store.db.commit()
-        await self.emit(
-            c["session_id"],
-            "consultation",
+        if not host_owned:
+            self._replay_runner_journal(c["session_id"])
+        result = self.store.answer_consultation_durable(
+            job_id=c["job_id"],
             consultation_id=consultation_id,
-            state=state,
-            revision=c["revision"],
-            ignored=True,
+            expected_revision=expected_revision,
+            key=f"ignore:{consultation_id}",
+            ignore=True,
+            message=note,
         )
-        runner = self.runner_client(c["session_id"])
-        if runner:
-            await self._deliver_pending_replies(c["session_id"], runner)
-        return {"ok": True, "question_state": state}
+        if not host_owned:
+            if self.store.conversation_wake_pending(c["job_id"]):
+                wake_dispatcher(self.driver_path.parent if self.driver_path else None)
+            if runner := self.runner_client(c["session_id"]):
+                await self._deliver_pending_replies(c["session_id"], runner)
+        return {"ok": True, "question_state": result["state"]}
 
     def expire_owner_questions(self, *, now: datetime | None = None) -> int:
-        """Retire unanswered owner-facing revisions, including ones already read."""
+        """Retire overdue owner questions subject to the timeout, including ones already read."""
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=self.owner_question_ttl)
         questions = [
             asdict(row)
@@ -704,29 +798,6 @@ class Runtime:
         if not self.store.q.job_owes_owner(job_id=job_id):
             self.store.q.resume_job_from_owner(job_id=job_id)
 
-    async def resolve_consultation_after_result(self, session_id: str) -> None:
-        """A validated role result retires the question that preceded it."""
-        question = self.store.consultation_for_session(session_id)
-        if not question or question["state"] not in {
-            "awaiting_lead",
-            "awaiting_orchestrator",
-            "awaiting_owner",
-            "discussing",
-        }:
-            return
-        if question["state"] in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner"}:
-            state = self.chart.advance(question["state"], "question_superseded")
-        else:
-            state = self.chart.advance(question["state"], "decision_resolved")
-            state = self.chart.advance(state, "assignments_acknowledged")
-        self.store.q.move_consultation(state=state, id=question["id"])
-        self.store.retire_question_notification(question["id"], question["revision"])
-        self._resume_job_if_consultations_clear(question["job_id"])
-        self.store.db.commit()
-        await self.emit(
-            session_id, "consultation", consultation_id=question["id"], state=state, revision=question["revision"]
-        )
-
     async def reply(
         self,
         job_id: str,
@@ -756,103 +827,42 @@ class Runtime:
             ):
                 raise ValueError("idempotency key was reused with a different consultation reply")
             return {"status": existing["status"], "duplicate": True}
-        if self.store.conversation_closed(job_id):
-            raise ValueError("this conversation is closed")
         self.expire_owner_questions()
         c = self.store.consultation_by_id(consultation_id) if consultation_id else self.store.consultation(job_id)
         if not c or c["job_id"] != job_id:
             raise ValueError("consultation does not exist for this job")
         if expected_revision is not None and expected_revision != c["revision"]:
             raise ValueError(f"stale consultation revision; current revision is {c['revision']}")
-        if c["state"] == "expired":
-            raise ValueError("this question expired while awaiting an owner response")
-        if source != "owner" or c["state"] not in {
-            "awaiting_lead",
-            "awaiting_orchestrator",
-            "awaiting_owner",
-            "discussing",
-        }:
+        if source != "owner":
             raise ValueError("this consultation is not accepting an owner response")
-        if option_id:
-            options = json.loads(c["options"])
-            option = next((item for item in options if item["id"] == option_id), None)
-            if not option:
-                raise ValueError("option is not part of the current consultation revision")
-            state = self.chart.advance(c["state"], "structured_option")
-            decision_revision = c["decision_revision"] + 1
-            decision = {
-                "revision": decision_revision,
-                "kind": "option",
-                "option_id": option_id,
-                "question_revision": c["revision"],
-                "owner_message": message,
-                "selected_option": option,
-                "authorized_action": option["label"],
-                "superseded_assumption": c["understanding"],
-                "remaining_constraints": c["blocked_scope"],
-                "affected_assignments": json.loads(c["affected_assignments"]),
-            }
-            self.store.q.queue_reply(
-                idempotency_key=key, consultation_id=c["id"], message=message, attachments=json.dumps(attachments)
-            )
-            self.store.q.insert_consultation_message(
-                id=str(uuid.uuid4()),
-                consultation_id=c["id"],
-                revision=c["revision"],
-                role="owner",
-                kind="option",
-                body=json.dumps({"message": message, "option": option}),
-                idempotency_key=key,
-            )
-            self.store.q.decide_consultation(
-                state=state, decision=json.dumps(decision), decision_revision=decision_revision, id=c["id"]
-            )
-            self.store.retire_question_notification(c["id"], c["revision"])
-            # The decision applies now. The assignments it names travel in it to the asking agent; no
-            # agent acknowledges them back, so the job must not wait on that.
-            state = self.chart.advance(state, "assignments_acknowledged")
-            self.store.q.move_consultation(state=state, id=c["id"])
-            self._resume_job_if_consultations_clear(job_id)
-            self.store.db.commit()
-            await self.emit(
-                c["session_id"],
-                "consultation",
-                consultation_id=c["id"],
-                state=state,
-                decision=decision,
-                decision_revision=decision_revision,
-                revision=c["revision"],
-            )
-            runner = self.runner_client(c["session_id"])
-            if runner:
-                await self._deliver_pending_replies(c["session_id"], runner)
-            return {"status": state, "duplicate": False, "decision_revision": decision_revision}
-        if not message.strip():
-            raise ValueError("free-text reply must not be empty")
-        state = self.chart.advance(c["state"], "owner_reply")
-        self.store.q.queue_reply(
-            idempotency_key=key,
+        result = self.store.answer_consultation_durable(
+            job_id=job_id,
             consultation_id=c["id"],
+            expected_revision=c["revision"],
+            key=key,
+            option_id=option_id,
             message=message,
-            attachments=json.dumps(attachments),
+            attachments=attachments,
         )
-        self.store.q.insert_consultation_message(
-            id=str(uuid.uuid4()),
-            consultation_id=c["id"],
-            revision=c["revision"],
-            role="owner",
-            kind="reply",
-            body=json.dumps({"message": message, "attachments": attachments}),
-            idempotency_key=key,
-        )
-        self.store.q.move_consultation(state=state, id=c["id"])
-        self.store.retire_question_notification(c["id"], c["revision"])
-        self.store.db.commit()
-        await self.emit(c["session_id"], "consultation", consultation_id=c["id"], state=state, revision=c["revision"])
+        state = result["state"]
+        if self.store.mailbox_question(c):
+            return {"status": state, "duplicate": result["duplicate"]}
+        if result["duplicate"]:
+            return {"status": result["status"], "duplicate": True}
+        if self.store.conversation_wake_pending(job_id):
+            wake_dispatcher(self.driver_path.parent if self.driver_path else None)
+        if self.store.acceptance_question(c):
+            return {"status": state if option_id else "queued", "duplicate": False}
+        if result["host_owned"]:
+            return {"status": state, "duplicate": False, "decision_revision": result["decision_revision"]}
+        if option_id:
+            if runner := self.runner_client(c["session_id"]):
+                await self._deliver_pending_replies(c["session_id"], runner)
+            return {"status": state, "duplicate": False, "decision_revision": result["decision_revision"]}
         await self.emit(
             c["session_id"], "delivery", status="saved", detail="owner reply persisted in the consultation outbox"
         )
-        if self.runner_root is None:
+        if self.runner_root is None and not self.store.conversation_for_job(job_id):
             state = self.chart.advance(state, "delivery_started")
             state = self.chart.advance(state, "delivery_accepted")
             self.store.q.move_consultation(state=state, id=c["id"])
@@ -873,13 +883,21 @@ class Runtime:
 
     async def message(self, session_id: str, message: str, key: str, uploads: list[dict[str, Any]]) -> dict[str, Any]:
         session = self.store.session(session_id)
-        if not session or session["status"] != "running":
-            raise ValueError("messages can only be sent to a live agent session")
-        if self.store.conversation_closed(session["job_id"]):
+        if not session or session["status"] not in {"running", "hibernating", "hibernated"}:
+            raise ValueError("messages can only be sent to a live or hibernated agent session")
+        conversation = self.store.conversation_for_job(session["job_id"])
+        if conversation and conversation["state"] in CONVERSATION_END_STATES:
             raise ValueError("this conversation is closed")
+        if not conversation and session["status"] != "running":
+            raise ValueError("this parked session no longer belongs to a conversation; send to a live session")
         if not message.strip() and not uploads:
-            raise ValueError("message or image attachment is required")
+            raise ValueError("message or attachment is required")
         attachments = self._save_uploads(session_id, uploads)
+        if conversation:
+            result = self.store.queue_session_message(session["job_id"], session_id, key, message, attachments)
+            if result["status"] == "queued":
+                wake_dispatcher(self.driver_path.parent if self.driver_path else None)
+            return result
         existing = self.store.q.session_message(idempotency_key=key)
         existing = asdict(existing) if existing else None
         if existing:
@@ -947,43 +965,47 @@ class Runtime:
         return {"status": "observed", "duplicate": False}
 
     def _save_uploads(self, session_id: str, uploads: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not isinstance(uploads, list) or len(uploads) > 4:
-            raise ValueError("attach up to four images per message")
+        if not isinstance(uploads, list) or len(uploads) > MAX_ATTACHMENTS:
+            raise ValueError("attach up to four files per message")
         result = []
-        allowed = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
-        total = 0
+        image_total = 0
         for upload in uploads:
             if not isinstance(upload, dict):
-                raise ValueError("invalid image attachment")
-            name = Path(str(upload.get("name", "image"))).name[:180] or "image"
-            mime_type = str(upload.get("mime_type", "")).lower()
-            if mime_type not in allowed:
-                raise ValueError("images must be PNG, JPEG, WebP, or GIF")
+                raise ValueError("invalid attachment")
+            filename = Path(str(upload.get("name", "attachment"))).name
+            name = filename[:180] or "attachment"
+            suffix = Path(filename).suffix.lower()
+            # The browser MIME is often empty, generic, or platform-dependent for source files.
+            # Normalize recognized text extensions to inert types regardless of what it sent.
+            text_mime = TEXT_SUFFIXES.get(suffix)
+            mime_type = text_mime or str(upload.get("mime_type", "")).lower()
+            if not text_mime and mime_type not in IMAGE_SUFFIXES:
+                raise ValueError("attach a supported UTF-8 text file or a PNG, JPEG, WebP, or GIF image")
+            encoded = upload.get("data", "")
+            limit = MAX_TEXT_BYTES if text_mime else MAX_IMAGE_BYTES
+            if isinstance(encoded, str) and len(encoded) > 4 * ((limit + 2) // 3):
+                raise ValueError(TEXT_SIZE_ERROR if text_mime else IMAGE_SIZE_ERROR)
             try:
-                data = base64.b64decode(upload.get("data", ""), validate=True)
+                data = base64.b64decode(encoded, validate=True)
             except (binascii.Error, ValueError, TypeError) as exc:
-                raise ValueError("invalid image data") from exc
-            total += len(data)
-            if not data or len(data) > 8 * 1024 * 1024 or total > 16 * 1024 * 1024:
-                raise ValueError("images must be under 8 MiB each and 16 MiB total")
-            signatures = {
-                "image/png": b"\x89PNG\r\n\x1a\n",
-                "image/jpeg": b"\xff\xd8\xff",
-                "image/gif": (b"GIF87a", b"GIF89a"),
-                "image/webp": b"RIFF",
-            }
-            signature = signatures[mime_type]
-            valid = (
-                data.startswith(signature)
-                if isinstance(signature, bytes)
-                else any(data.startswith(item) for item in signature)
-            )
-            if mime_type == "image/webp":
-                valid = valid and data[8:12] == b"WEBP"
-            if not valid:
-                raise ValueError("image content does not match its file type")
+                raise ValueError("invalid attachment data") from exc
+            if text_mime:
+                decode_text(data)
+            else:
+                suffix = IMAGE_SUFFIXES[mime_type]
+                image_total += len(data)
+                if not data or len(data) > MAX_IMAGE_BYTES or image_total > MAX_IMAGE_TOTAL_BYTES:
+                    raise ValueError(IMAGE_SIZE_ERROR)
+                signatures = {
+                    "image/png": (b"\x89PNG\r\n\x1a\n",),
+                    "image/jpeg": (b"\xff\xd8\xff",),
+                    "image/gif": (b"GIF87a", b"GIF89a"),
+                    "image/webp": (b"RIFF",),
+                }
+                if not data.startswith(signatures[mime_type]) or (mime_type == "image/webp" and data[8:12] != b"WEBP"):
+                    raise ValueError("image content does not match its file type")
             digest = hashlib.sha256(data).hexdigest()
-            artifact_id = f"{digest}{allowed[mime_type]}"
+            artifact_id = f"{digest}{suffix}"
             path = self.store.artifact_root / artifact_id
             if not path.exists():
                 temp = path.with_suffix(path.suffix + f".{uuid.uuid4().hex}.tmp")
@@ -1019,13 +1041,45 @@ _TEMPLATES = jinja2.Environment(
     autoescape=True,
     loader=jinja2.FunctionLoader(lambda name: files("firestorm").joinpath(f"templates/{name}").read_text()),
 )
+_TEMPLATES.globals.update(upload_images=tuple(IMAGE_SUFFIXES), upload_text_suffixes=tuple(TEXT_SUFFIXES))
 _TEMPLATES.globals["shell_css_version"] = hashlib.sha256(
     files("firestorm").joinpath("static/shell.css").read_bytes()
+).hexdigest()[:12]
+# Scripts and stylesheets under /app change with the console; stamp them so a phone that has
+# visited before doesn't keep yesterday's (the sheet, the bell, the dark palette) until its cache
+# gives up.
+_TEMPLATES.globals["app_asset_version"] = hashlib.sha256(
+    b"".join(
+        path.read_bytes()
+        for path in sorted(files("firestorm").joinpath("static").iterdir(), key=str)
+        if path.name.endswith((".js", ".css"))
+    )
+).hexdigest()[:12]
+# The livery's stylesheet is served unversioned at /static/tfi.css; without this a browser keeps
+# yesterday's kit (and, say, an unstyled menu button) until its cache gives up.
+_TEMPLATES.globals["livery_css_version"] = hashlib.sha256(
+    files("tfi_livery").joinpath("static/tfi.css").read_bytes()
 ).hexdigest()[:12]
 
 
 def render(name: str, **context: Any) -> HTMLResponse:
     return HTMLResponse(_TEMPLATES.get_template(name).render(**context))
+
+
+async def sidebar_fragment(request: Request) -> HTMLResponse:
+    """Render just the project navigation using the caller's current page selection."""
+    query = request.query_params
+    job_id = query.get("job")
+    nav = navigation(
+        runtime.store,
+        job_id=job_id,
+        project=query.get("project"),
+        conversation_id=query.get("conversation"),
+        project_home=query.get("project_home"),
+    )
+    response = render("sidebar_projects.html", nav=nav, live_job=bool(job_id) and query.get("live") == "1")
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 #: The new-session page asks one of these, in its own words; `{}` is the project.
@@ -1039,24 +1093,162 @@ ASKS = (
 )
 
 
+async def events_api(request: Request) -> JSONResponse:
+    try:
+        filters = EventFilters.parse(request.query_params)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    health = request.query_params.get("graph") == "1"
+    graph = _self_graph(filters.job_id, draw=False) if filters.job_id and (filters.node or health) else None
+    return JSONResponse(
+        read_events(runtime.store, runtime.driver_path, filters, graph=graph, health=health),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def scoreboard_view(request: Request) -> HTMLResponse:
+    """How changes are landing: open pull requests by whose turn it is, and the window's landed figures."""
+    board = read_scoreboard(
+        runtime.driver_path, runtime.store, window=request.query_params.get("window", DEFAULT_WINDOW)
+    )
+    return render("scoreboard.html", nav=navigation(runtime.store), board=board)
+
+
+async def scoreboard_json(request: Request) -> JSONResponse:
+    """The scoreboard's figures and rows, for agents and scripts."""
+    board = read_scoreboard(
+        runtime.driver_path, runtime.store, window=request.query_params.get("window", DEFAULT_WINDOW)
+    )
+    return JSONResponse(
+        {**board, "live": [asdict(tile) for tile in board["live"]], "windowed": [asdict(t) for t in board["windowed"]]}
+    )
+
+
+async def watch_briefings_api(request: Request) -> JSONResponse:
+    try:
+        query = BriefingQuery.parse(request.query_params)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(
+        read_briefing(runtime.store, runtime.driver_path, query),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def events_page(request: Request) -> HTMLResponse:
+    error = None
+    try:
+        filters = EventFilters.parse(request.query_params)
+    except ValueError as exc:
+        error, filters = str(exc), EventFilters()
+    graph = _self_graph(filters.job_id, draw=False) if filters.job_id and filters.node else None
+    feed = read_events(runtime.store, runtime.driver_path, filters, graph=graph) if error is None else {"events": []}
+    query = {k: v for k, v in asdict(filters).items() if v and k not in {"kind", "include_noop"}}
+    if filters.include_noop:
+        query["include_noop"] = "1"
+    chips = [
+        {"kind": kind, "href": "/events?" + urlencode({**query, **({"kind": kind} if kind else {})})}
+        for kind in (None, *EVENT_KINDS)
+    ]
+    job = runtime.store.job(filters.job_id) if filters.job_id else None
+    project = filters.project or (job or {}).get("project")
+    storm = job if job and not _standalone_url(job["id"]) else None
+    sidebar = (
+        _storm_sidebar(storm["id"])
+        if storm
+        else {
+            "nav": navigation(runtime.store, project=project),
+            "sidebar_context": {"project": project} if project else {},
+        }
+    )
+    response = render(
+        "events.html", job=storm, filters=filters, events=feed["events"], chips=chips, error=error, **sidebar
+    )
+    if error:
+        response.status_code = 400
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _waiting_questions() -> list[dict[str, Any]]:
+    """Questions awaiting the owner, each with how long it has waited."""
+    now = datetime.now(timezone.utc)
+    return [{**row, "waited": waited(row.get("asked_at"), now)} for row in runtime.store.pending_questions()]
+
+
 async def index(request: Request) -> HTMLResponse:
-    """A new session: a task for an agent, in a project picked from every project it can start in."""
+    """A new session: detached chat by default, or cold-boot onboarding when no projects exist."""
     projects = runtime.store.projects()
-    names = [project["name"] for project in projects if not project.get("error")]
+    valid = [item for item in projects if not item.get("error")]
+    names = [item["name"] for item in valid]
     asked = request.query_params.get("project")
-    project = asked if asked in names else supervisor_repo() if supervisor_repo() in names else names[0]
-    nav = navigation(runtime.store, project=project)
+    project = asked if asked in names else (names[0] if names else None)
+    selected_project = next((item for item in valid if item["name"] == project), None)
+    nav = navigation(runtime.store, project=project, registered_projects=projects)
+    instance = _instance()
+    templates = (
+        available_templates(instance, repository=(selected_project["forge"].rstrip("/"), selected_project["name"]))
+        if instance and selected_project
+        else []
+    )
     return render(
         "home.html",
         nav=nav,
+        sidebar_context={"project": project} if project else {},
         project=project,
+        selected_project=selected_project,
         modes=AGENT_MODES,
+        default_mode="implementer",
+        templates=templates,
         projects=projects,
         ask=random.choice(ASKS),
-        storms=_storm_cards(nav, project),
+        pending_questions=_waiting_questions(),
+        storms=_storm_cards(nav, project) if project else [],
         default_chat_model=DEFAULT_CHAT_MODEL,
         effort_levels=EFFORT_LEVELS,
     )
+
+
+async def commands_api(request: Request) -> JSONResponse:
+    project_name = request.query_params.get("project")
+    session_id = request.query_params.get("session_id")
+    if session_id is not None and project_name is not None:
+        return JSONResponse({"error": "specify project or session_id, not both"}, status_code=400)
+
+    session = None
+    job = None
+    if session_id is not None:
+        session = runtime.store.session(session_id)
+        if not session:
+            return JSONResponse({"error": "session not found"}, status_code=404)
+        job = runtime.store.job(session["job_id"])
+        project_name = job["project"] if job else None
+
+    project = runtime.store.project(project_name) if project_name else None
+    if session_id is None and project_name is not None and (not project or project.get("error")):
+        return JSONResponse({"error": "project not found"}, status_code=404)
+    checkout = None
+    if project and not project.get("error"):
+        forge = job.get("project_forge") if job else None
+        if not forge or forge.rstrip("/") == project["forge"].rstrip("/"):
+            checkout = Path(project["path"])
+    commands = await asyncio.to_thread(
+        discover_commands, checkout, supervisor=bool(session and session["persona"] == "supervisor")
+    )
+    reported: list[Command] = []
+    if session_id and session and session["status"] == "running" and (runner := runtime.runner_client(session_id)):
+        try:
+            reported = await asyncio.wait_for(runner.commands(), timeout=1.5)
+        except (OSError, RuntimeError, ValueError):
+            # Disconnected or older runners can still use the static catalog.
+            pass
+
+    # Reserve console commands; for skills, prefer what actually loaded in Pi over the checkout scan.
+    unique = {command["name"]: command for command in commands if command["kind"] == "command"}
+    for command in reported + commands:
+        unique.setdefault(command["name"], command)
+    catalog = sorted(unique.values(), key=lambda command: (command["kind"], command["name"].casefold()))
+    return JSONResponse(catalog, headers={"Cache-Control": "no-store"})
 
 
 def _storm_cards(nav: dict[str, Any], project: str) -> list[dict[str, Any]]:
@@ -1108,6 +1300,14 @@ async def job_efficacy(request: Request) -> JSONResponse:
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     return JSONResponse(found)
+
+
+async def job_mailbox(request: Request) -> JSONResponse:
+    """Read-only directed queue pressure, actor cycles and causal critical paths."""
+    job_id = request.path_params["job_id"]
+    if not runtime.store.job(job_id):
+        return JSONResponse({"error": "no such job"}, status_code=404)
+    return JSONResponse(mailbox_snapshot(runtime.driver_path, job_id))
 
 
 async def job_telemetry(request: Request) -> JSONResponse:
@@ -1187,7 +1387,7 @@ async def storm_lifecycle(request: Request) -> JSONResponse:
     from firestorm import storms  # noqa: PLC0415
 
     job_id = request.path_params["job_id"]
-    if runtime.store.conversation_for_job(job_id):
+    if not runtime.store.job(job_id) or runtime.store.conversation_for_job(job_id):
         return JSONResponse({"error": "no such storm"}, status_code=404)
     try:
         action = str((await request.json()).get("action") or "")
@@ -1314,11 +1514,35 @@ def _ledger(path: Path) -> dict[str, Any]:
     }
 
 
+def _activation_packet_and_result(session: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    activation_id = session["id"]
+    packet = read_packet(runtime.driver_path, activation_id) if runtime.driver_path else None
+    try:
+        result = runtime.store.activation_result(activation_id, session["persona"])
+    except ValueError:
+        result = None
+    return packet, result
+
+
 async def job_drawer(request: Request) -> JSONResponse:
-    """Beside a conversation: what its job's agents work with, its goal and subgoals, and its live ledgers."""
+    """The selected session's assignment, beside its job's resources, goals and live ledgers."""
     job_id = request.path_params["job_id"]
     if not runtime.store.job(job_id):
         return JSONResponse({"error": f"there is no job {job_id}"}, status_code=404)
+    assignment = None
+    if session_id := request.query_params.get("session"):
+        session = runtime.store.session(session_id)
+        if not session or session["job_id"] != job_id:
+            return JSONResponse({"error": "Activation not found"}, status_code=404)
+        packet, result = _activation_packet_and_result(session)
+        assignment = {
+            "session_id": session_id,
+            "task_ref": session.get("task_ref"),
+            "actor_config": packet.get("actor") if packet else None,
+            "prompt": packet.get("prompt") if packet else None,
+            "result": result,
+            "usage": runtime.store.activation_usage(session_id),
+        }
     try:
         resources = job_resources(runtime.store, job_id, instance_root=_instance())
         goal, subgoals = job_goal(runtime.store, job_id), job_subgoals(runtime.store, job_id)
@@ -1338,6 +1562,7 @@ async def job_drawer(request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "job": job_id,
+            "assignment": assignment,
             "resources": resources,
             "goal": goal,
             "subgoals": subgoals,
@@ -1385,35 +1610,132 @@ async def slip_ledger_item(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "ledger": _ledger(path)})
 
 
-async def add_project(request: Request) -> JSONResponse:
-    """Add a checkout on this host as a project agents can start in."""
+async def projects_view(_: Request) -> HTMLResponse:
+    """Mount, configure, reconcile, or remove host Git checkouts as Firestorm projects."""
+    instance = _instance()
+    statuses = reconcile_status(instance) if instance else {}
+    return render(
+        "projects.html",
+        nav=navigation(runtime.store),
+        projects=runtime.store.projects(),
+        reconcile=statuses,
+    )
+
+
+async def project_home_view(request: Request) -> HTMLResponse:
+    name = f"{request.path_params['owner']}/{request.path_params['repo']}"
+    store = runtime.store
+    projects = store.projects()
+    mounted = next((item for item in projects if item["name"] == name and not item.get("error")), None)
+    if not mounted:
+        return HTMLResponse("Project not mounted", status_code=404)
+
+    nav = navigation(store, project_home=name, registered_projects=projects)
+    section = next(group for group in nav["projects"] if group["name"] == name)
+    flows, chats = project_home.project_scope(section, mounted)
+    owners = {**{flow["id"]: flow for flow in flows}, **{chat["job_id"]: chat for chat in chats}}
+    active = [flow for flow in flows if flow["state"] not in CONVERSATION_END_STATES]
+    watches = read_project_watches(runtime.driver_path, [flow["id"] for flow in active])
+    instance = _instance()
+    reconcile = reconcile_status(instance).get(name, {}) if instance else {}
+    current_filter = request.query_params.get("filter", "all")
+    if current_filter not in project_home.EVENT_FILTERS:
+        current_filter = "all"
+    filters = project_home.event_filters(name, current_filter)
+    feed = read_events(store, runtime.driver_path, filters, job_ids=owners.keys())
+    event_query = {"project": name}
+    if filters.kind:
+        event_query["kind"] = filters.kind
+    if filters.node:
+        event_query["node"] = filters.node
+    return render(
+        "project_home.html",
+        nav=nav,
+        sidebar_context={"project_home": name},
+        project=name,
+        project_url=project_home_url(name),
+        events_url=f"/events?{urlencode(event_query)}",
+        event_filters=project_home.EVENT_FILTERS,
+        current_filter=current_filter,
+        events=project_home.event_rows(feed["events"], owners),
+        selected_project=mounted,
+        reconcile=reconcile,
+        reconcile_time=project_home.timestamp(reconcile.get("reconciled_at")),
+        flows=[
+            {
+                **flow,
+                "turns": watches.get(flow["id"], {}).get("turns", []),
+                "last_sweep": project_home.timestamp(watches.get(flow["id"], {}).get("last_sweep_at")),
+            }
+            for flow in sorted(active, key=lambda flow: -flow["live"])
+        ],
+        chats=project_home.active_chats(chats),
+        questions=[
+            {**row, "owner": owners[row["job_id"]]["title"]}
+            for row in store.pending_questions()
+            if row["job_id"] in owners
+        ],
+        default_chat_model=DEFAULT_CHAT_MODEL,
+        effort_levels=EFFORT_LEVELS,
+    )
+
+
+async def reconcile_projects_api(request: Request) -> JSONResponse:
+    """Trigger immediate trunk Stormfile reconciliation for one or all mounted projects."""
+    instance = _instance()
+    if instance is None:
+        return JSONResponse({"error": "this instance keeps no bundles"}, status_code=404)
+    try:
+        raw = await request.body()
+        body = json.loads(raw) if raw else {}
+        project_name = body.get("project") if isinstance(body, dict) else None
+    except ValueError:
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    results = await asyncio.to_thread(
+        reconcile_projects, runtime.store, instance, fetch=True, project_name=project_name
+    )
+    return JSONResponse({"ok": True, "results": results})
+
+
+async def projects_api(request: Request) -> JSONResponse:
+    """List, mount, update, or remove host checkouts as Firestorm projects."""
+    if request.method == "GET":
+        return JSONResponse({"projects": runtime.store.projects()})
     try:
         body = await request.json()
-        project = runtime.store.add_project(path=str(body.get("path") or ""))
+        if request.method == "POST":
+            project = runtime.store.add_project(
+                path=str(body.get("path") or ""),
+                stormfile_path=str(body.get("stormfile_path") or ""),
+            )
+            return JSONResponse({"ok": True, "project": project})
+        if request.method == "PATCH":
+            project = runtime.store.update_project_stormfile(
+                path=str(body.get("path") or ""),
+                stormfile_path=str(body.get("stormfile_path") or ""),
+            )
+            return JSONResponse({"ok": True, "project": project})
+        if request.method == "DELETE":
+            runtime.store.remove_project(path=str(body.get("path") or ""))
+            return JSONResponse({"ok": True})
     except (TypeError, ValueError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
-    return JSONResponse({"ok": True, "project": project})
+    return JSONResponse({"error": "method not allowed"}, status_code=405)
 
 
 async def jobs_view(_: Request) -> HTMLResponse:
     """Every job in one list, and the packaged workflows that could become one."""
+    from firestorm import storms  # noqa: PLC0415
+
     jobs = []
     for row in runtime.store.jobs():
         job = {**dict(row), "watched": watched(row["tracker"])}
-        if job["dispatch_managed"] and job["state"] != "needs_owner":
-            history = runtime.driver_history(job["id"], limit=1)
-            campaign = history["campaign"] if history else None
-            if campaign is None:
-                job["state"] = "unavailable"
-            elif not campaign["enabled"]:
-                job["state"] = "paused"
-            elif any(session["status"] == "running" for session in runtime.store.sessions(job["id"])):
-                job["state"] = "running"
-            else:
-                job["state"] = "idle"
+        # A storm's lifecycle (paused, stopped, done, archived) lives on its row; otherwise it is
+        # running while any of its sessions is.
+        if job["dispatch_managed"] and job["state"] not in ("needs_owner", *storms.HELD, storms.DONE):
+            job["state"] = "running" if storms.live_sessions(runtime.store, job["id"]) else "idle"
         jobs.append(job)
-    offered = {chart: workflow for chart, workflow in source_charts().items() if not runtime.store.job(workflow.name)}
-    return render("jobs.html", jobs=jobs, offered=offered)
+    return render("jobs.html", jobs=jobs, offered={}, nav=navigation(runtime.store), sidebar_context={})
 
 
 async def create_job(request: Request) -> JSONResponse:
@@ -1431,6 +1753,24 @@ def _standalone_url(job_id: str) -> str | None:
     return f"/conversations/{quote(conversation['id'], safe='')}" if conversation else None
 
 
+def _storm_sidebar(job_id: str, *, live_job: bool = False) -> dict[str, Any]:
+    # Only the overview runs the live session feed. Subpages keep their static
+    # session links when the sidebar fragment refreshes.
+    context = {"job": job_id}
+    if live_job:
+        context["live"] = "1"
+    return {"nav": navigation(runtime.store, job_id=job_id), "sidebar_context": context, "live_job": live_job}
+
+
+def _sidebar_job_sessions(job_id: str, job_state: str | None) -> list[dict[str, Any]]:
+    rows = runtime.store.sessions_with_activity(job_id)
+    for row in rows:
+        if row["status"] == "running" and runtime.session_paused(row["id"], job_state=job_state):
+            row["activity"] = {**row["activity"], "phase": "paused", "label": "Paused", "since": None}
+        row["sidebar_badge"] = sidebar_activity(row["activity"]) if row["status"] != "archived" else None
+    return rows
+
+
 async def job_view(request: Request) -> HTMLResponse:
     job_id = request.path_params["job_id"]
     job = runtime.store.job(job_id)
@@ -1441,7 +1781,14 @@ async def job_view(request: Request) -> HTMLResponse:
     if url := _standalone_url(job_id):
         params = _conversation_query(request, linked)
         return RedirectResponse(f"{url}?{urlencode(params)}" if params else url, status_code=303)
-    sessions = [dict(row) for row in runtime.store.sessions_with_activity(job_id)]
+    sessions = _sidebar_job_sessions(job_id, job["state"])
+    selected_session = next((s for s in sessions if s["id"] == linked), None)
+    pane = None
+    if selected_session:
+        question = request.query_params.get("question")
+        if not question and focus_event is None:
+            question = selected_session["attention_question_id"]
+        pane = await _session_pane(job, selected_session, question=question, focus_event=focus_event)
     queue = runtime.task_queue(job_id, sessions)
     ledgers = runtime.ledger_panel(job_id)
     flow = flow_summary(runtime.store, job_id, sessions, instance_root=_instance())
@@ -1458,12 +1805,13 @@ async def job_view(request: Request) -> HTMLResponse:
     telemetry = read_telemetry(runtime.driver_path, runtime.store, job_id)
     return render(
         "job.html",
+        mailbox=mailbox_snapshot(runtime.driver_path, job_id),
         job=job,
+        fork=runtime.store.fork_metadata(job_id),
         sessions=sessions,
         pipeline=telemetry["summary"] if telemetry and telemetry["tasks"] else None,
         self_graph=_self_graph(job_id),
         storm_live=sum(1 for session in runtime.store.sessions(job_id) if session["status"] in ("running", "unknown")),
-        nav=navigation(runtime.store, job_id=job_id, session_id=linked),
         flow=flow,
         working=working,
         mirrors=mirrors,
@@ -1472,10 +1820,11 @@ async def job_view(request: Request) -> HTMLResponse:
         active_ledgers=split["active"],
         dormant_ledgers=split["dormant"],
         completed_ledgers=split["completed"],
-        linked_session=linked,
+        session_pane=pane,
         ledgers=ledgers,
         task_queue=queue,
         consultation=runtime.store.consultation(job_id),
+        **_storm_sidebar(job_id, live_job=True),
     )
 
 
@@ -1561,7 +1910,7 @@ async def effectiveness_view(request: Request) -> HTMLResponse:
     if result is None:
         return HTMLResponse("Job not found", status_code=404)
     job, report, window = result
-    return render("effectiveness.html", job=job, report=report, window=window)
+    return render("effectiveness.html", job=job, report=report, window=window, **_storm_sidebar(job["id"]))
 
 
 async def effectiveness_json(request: Request) -> JSONResponse:
@@ -1586,6 +1935,43 @@ def _workflow_metrics(workflow: OrchestrationWorkflow, job_id: str) -> dict[str,
     }
 
 
+def _job_params(job_id: str) -> dict[str, Any]:
+    overrides = runtime.store.tunable_overrides(job_id)
+    instance = _instance()
+    found = resolve(instance, job_id, **_invocation(job_id)) if instance and not _standalone_url(job_id) else None
+    return found.param_states(overrides) if found else params.states({}, overrides)
+
+
+async def job_params_api(request: Request) -> JSONResponse:
+    job_id = request.path_params["job_id"]
+    if not runtime.store.job(job_id):
+        return JSONResponse({"error": "job not found"}, status_code=404)
+    if request.method == "PATCH":
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or body.keys() - {"values", "reason", "expires_at"}:
+                raise ValueError("PATCH takes values, optional reason and optional expires_at")
+            schemas = {name: state["schema"] for name, state in _job_params(job_id).items() if state["schema"]}
+            runtime.store.set_tunable_overrides(
+                job_id,
+                schemas,
+                body.get("values"),
+                updated_by="director",
+                reason=body.get("reason", "Director tuned this job"),
+                expires_at=body.get("expires_at"),
+            )
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        wake_dispatcher(_instance())
+    elif request.method == "DELETE":
+        name = request.path_params["param_name"]
+        if name not in _job_params(job_id):
+            return JSONResponse({"error": f"no declared parameter or active override: {name}"}, status_code=404)
+        runtime.store.reset_tunable_override(job_id, name)
+        wake_dispatcher(_instance())
+    return JSONResponse({"job_id": job_id, "params": _job_params(job_id)})
+
+
 async def job_settings_view(request: Request) -> HTMLResponse:
     job_id = request.path_params["job_id"]
     if url := _standalone_url(job_id):
@@ -1595,30 +1981,46 @@ async def job_settings_view(request: Request) -> HTMLResponse:
         return HTMLResponse("Job not found", status_code=404)
     consultation = runtime.store.consultation(job_id)
     drawn = _self_graph(job_id)
-    graph_bundle = None
+    objective, sources = job["title"], {}
+    workflow_svg = drawn["svg"] if drawn else None
+    workflow_svg_tall = drawn.get("svg_tall") if drawn else None
     row = runtime.store.storm_configuration(job_id)
     if row and drawn:
         config = job_settings(runtime.store, job_id, instance_root=_instance())
         objective = config.goal or job["title"]
         sources = {row["source_name"]: {"kind": config.kind, "settings": config}}
-        workflow_svg = drawn["svg"]
-    else:
-        graph_bundle = runtime.store.current_graph_bundle(job_id)
+    elif graph_bundle := runtime.store.current_graph_bundle(job_id):
         workflow = OrchestrationWorkflow()
         workflow.load(source=graph_bundle["source"], personas=graph_bundle["personas"])
+        overrides = runtime.store.tunable_overrides(job_id)
         for entry in workflow.sources.values():
-            entry["settings"] = applied_job_settings(_instance(), replace(entry["settings"], id=job_id))
+            entry["settings"] = applied_job_settings(
+                _instance(), replace(entry["settings"], id=job_id), overrides=overrides
+            )
         objective, sources = workflow.objective, workflow.sources
-        workflow_svg = drawn["svg"] if drawn else workflow.render_svg(_workflow_metrics(workflow, job_id))
+        if not drawn:
+            workflow_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
+    dynamic = _job_params(job_id)
+    unrestricted_model = any(
+        state["schema"] and state["schema"]["kind"] == "model" and state["schema"]["allowed"] is None
+        for state in dynamic.values()
+    )
     return render(
         "job_settings.html",
         job=job,
-        graph_bundle=graph_bundle,
         objective=objective,
         sources=sources,
         self_graph=drawn,
         consultation=consultation,
+        consultation_url=runtime.store.session_url(job_id, consultation["session_id"], consultation["id"])
+        if consultation
+        else None,
         workflow_svg=workflow_svg,
+        workflow_svg_tall=workflow_svg_tall,
+        dynamic_params=dynamic,
+        effort_levels=params.EFFORTS,
+        model_catalog=await runtime.pi_models.available() if unrestricted_model else [],
+        **_storm_sidebar(job_id),
     )
 
 
@@ -1630,62 +2032,6 @@ def _revision_diff(before: str, after: str, prior: int, current: int) -> str:
             fromfile=f"revision {prior}",
             tofile=f"revision {current}",
         )
-    )
-
-
-def _persona_bundle_text(bundle: dict[str, Any]) -> str:
-    return (
-        json.dumps(bundle["config"], indent=2, sort_keys=True)
-        + "\n\n--- Jinja2 template ---\n"
-        + bundle["template_source"]
-    )
-
-
-def _applied_actor(job_id: str, role: str) -> dict[str, Any] | None:
-    instance = _instance()
-    binding = job_binding(instance, job_id, (role,), **_invocation(job_id)) if instance else None
-    return binding["roles"].get(role) if binding else None
-
-
-async def persona_bundle_view(request: Request) -> HTMLResponse:
-    job_id, role = request.path_params["job_id"], request.path_params["role"]
-    job = runtime.store.job(job_id)
-    if job and _applied_actor(job_id, role):
-        return RedirectResponse(f"/jobs/{quote(job_id, safe='')}/workflow", status_code=303)
-    graph = runtime.store.graph_bundle(job_id) if job else None
-    if not job or not graph or role not in graph["persona_refs"]:
-        return HTMLResponse("Persona not found", status_code=404)
-    try:
-        before = int(request.query_params["before"]) if "before" in request.query_params else None
-        history = runtime.store.persona_bundle_history(job_id, role, before=before)
-    except ValueError:
-        return HTMLResponse("Invalid history cursor", status_code=400)
-    graph = runtime.store.current_graph_bundle(job_id)
-    revisions = [
-        {
-            **item,
-            "diff": _revision_diff(
-                _persona_bundle_text(runtime.store.persona_bundle(job_id, role, item["revision"] - 1))
-                if item["revision"] > 1
-                else "",
-                _persona_bundle_text(item),
-                item["revision"] - 1,
-                item["revision"],
-            ),
-        }
-        for item in history
-    ]
-    current = runtime.store.persona_bundle(job_id, role)
-    return render(
-        "persona_bundle.html",
-        job=job,
-        role=role,
-        current=current,
-        selected_revision=graph["persona_refs"][role],
-        revisions=revisions,
-        older_before=history[-1]["revision"] if history and history[-1]["revision"] > 1 else None,
-        before=before,
-        config_json=json.dumps(current["config"], indent=2, sort_keys=True),
     )
 
 
@@ -1705,11 +2051,15 @@ def _invocation(job_id: str) -> dict[str, Any]:
     }
 
 
-def _self_graph(job_id: str) -> dict[str, Any] | None:
+def _self_graph(job_id: str, *, draw: bool = True) -> dict[str, Any] | None:
     """The job as the instance's applied bundle draws it, if one declares it."""
     from firestorm.bundles.mirror import self_graph  # noqa: PLC0415 -- bundles are optional to the console
 
-    return self_graph(runtime.driver_path.parent, job_id, **_invocation(job_id)) if runtime.driver_path else None
+    return (
+        self_graph(runtime.driver_path.parent, job_id, draw=draw, **_invocation(job_id))
+        if runtime.driver_path
+        else None
+    )
 
 
 async def workflow_view(request: Request) -> HTMLResponse:
@@ -1723,10 +2073,11 @@ async def workflow_view(request: Request) -> HTMLResponse:
     workflow_svg = None
     if drawn is None:
         current = runtime.store.current_graph_bundle(job_id)
-        workflow = OrchestrationWorkflow()
-        workflow.load(source=current["source"], personas=current["personas"])
-        workflow_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
-    return render("workflow.html", job=job, self_graph=drawn, workflow_svg=workflow_svg)
+        if current is not None:
+            workflow = OrchestrationWorkflow()
+            workflow.load(source=current["source"], personas=current["personas"])
+            workflow_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
+    return render("workflow.html", job=job, self_graph=drawn, workflow_svg=workflow_svg, **_storm_sidebar(job_id))
 
 
 def _instance_status() -> dict[str, Any]:
@@ -1736,6 +2087,7 @@ def _instance_status() -> dict[str, Any]:
         summary = {
             "slots": policy.slots,
             "compute": policy.compute,
+            "scope": "active_workers",
             "costs": policy.costs,
             "priority": list(policy.order),
             "admit_hook": policy._module is not None,
@@ -1743,7 +2095,13 @@ def _instance_status() -> dict[str, Any]:
     except ValueError as exc:  # Saved revisions load; this only guards an older database.
         summary = {"error": str(exc)}
     queue = read_queue(runtime.driver_path) if runtime.driver_path else None
-    return {"revision": current["revision"], "note": current["note"], "policy": summary, "queue": queue}
+    return {
+        "revision": current["revision"],
+        "note": current["note"],
+        "policy": summary,
+        "queue": queue,
+        "worktree_gc": asdict(runtime.store.q.worktree_gc_summary()),
+    }
 
 
 async def instance_view(request: Request) -> HTMLResponse:
@@ -1766,6 +2124,8 @@ async def instance_view(request: Request) -> HTMLResponse:
     ]
     return render(
         "instance.html",
+        nav=navigation(runtime.store),
+        sidebar_context={},
         status=_instance_status(),
         conversations={row["job_id"]: row for row in runtime.store.conversations()},
         current=runtime.store.instance_bundle(),
@@ -1790,41 +2150,43 @@ async def save_instance_bundle(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, **result})
 
 
-async def save_persona_bundle(request: Request) -> JSONResponse:
-    job_id, role = request.path_params["job_id"], request.path_params["role"]
-    if _applied_actor(job_id, role):
-        return JSONResponse({"error": "Revise this actor in the applied Stormfile bundle."}, status_code=409)
-    try:
-        body = await request.json()
-        result = runtime.store.add_persona_bundle(
-            job_id,
-            role,
-            expected_revision=body["expected_revision"],
-            config=body["config"],
-            template_source=body["template_source"],
-            note=body["note"],
-            select_in_graph=body.get("select_in_graph", True),
-        )
-    except Exception as exc:
-        return JSONResponse({"error": str(exc)[:500]}, status_code=409)
-    return JSONResponse({"ok": True, **result})
-
-
 async def activation_view(request: Request) -> HTMLResponse:
     job_id, activation_id = request.path_params["job_id"], request.path_params["activation_id"]
     job = runtime.store.job(job_id)
     session = runtime.store.session(activation_id) if job else None
     if not job or not session or session["job_id"] != job_id:
         return HTMLResponse("Activation not found", status_code=404)
-    packet = read_packet(runtime.driver_path, activation_id) if runtime.driver_path else None
-    try:
-        result = runtime.store.activation_result(activation_id, session["persona"])
-    except ValueError:
-        result = None
+    packet, result = _activation_packet_and_result(session)
+    activation = {
+        "id": activation_id,
+        "role": session["persona"],
+        "state": session["status"],
+        "trigger": session.get("tasking") or "",
+        "created_at": session["started_at"],
+        "updated_at": session.get("ended_at") or session["started_at"],
+        "policy_revision": packet.get("graph_revision") if packet else None,
+        "persona_revision": None,
+        "persona_bundle_revision": packet.get("persona_revision") if packet else None,
+        "task_ref": session.get("task_ref") or "",
+        "task_revision": None,
+        "worktree": None,
+        "prompt_hash": None,
+        "actor_config": packet.get("actor") if packet else None,
+        "prompt": packet.get("prompt") if packet else None,
+    }
+    detail = {
+        "started_at": session["started_at"],
+        "ended_at": session.get("ended_at"),
+        "candidate": None,
+        "qualification": None,
+        "transitions": [],
+    }
     return render(
         "activation.html",
         job=job,
         session=session,
+        activation=activation,
+        detail=detail,
         packet=packet,
         result=result,
         activity=runtime.store.activation_activity(activation_id),
@@ -1865,44 +2227,52 @@ async def conversation_view(request: Request) -> HTMLResponse:
     if not conversation:
         return HTMLResponse("Conversation not found", status_code=404)
     owner = conversation["job_id"]
-    params = _conversation_query(
-        request, runtime.store.resolve_session(owner, request.query_params.get("session"), _focus_event(request))
-    )
-    if not params.get("session") and params.get("question"):
-        question = runtime.store.consultation_by_id(params["question"])
+    text_only = (runtime.store.conversation_configuration(owner) or {}).get("options", {}).get("text_only", False)
+    focus_event = _focus_event(request)
+    question_id = request.query_params.get("question")
+    focus = runtime.store.resolve_session(owner, request.query_params.get("session"), focus_event)
+    if not focus and question_id:
+        question = runtime.store.consultation_by_id(question_id)
         if question and question["job_id"] == owner:
-            params["session"] = question["session_id"]
-    focus = params.pop("session", None)
+            focus = question["session_id"]
     sessions = runtime.store.sessions(owner)
     focused_session = next((s for s in sessions if s["id"] == focus), None)
     session = focused_session or _conversation_session(conversation, sessions)
-    transcript_url = (
-        f"/sessions/{quote(session['id'], safe='')}?{urlencode({'embed': '1', **params})}" if session else None
-    )
+    job = runtime.store.job(owner)
+    pane = await _session_pane(job, session, question=question_id, focus_event=focus_event) if job and session else None
     nav = navigation(runtime.store, conversation_id=conversation["id"])
-    project = next(section for section in nav["projects"] if section["name"] == conversation["project"])
-    storm_id = conversation["storm_id"]
+    instance = _instance()
+    templates = (
+        available_templates(instance, repository=(conversation["forge"].rstrip("/"), conversation["project"]))
+        if instance
+        else []
+    )
     return render(
         "conversation.html",
         nav=nav,
+        sidebar_context={"conversation": conversation["id"]},
         conversation=conversation,
-        role=CONVERSATION_NAMES[conversation["mode"]],
+        text_only=text_only,
+        waits=runtime.store.conversation_wakes(conversation),
+        fork=runtime.store.fork_metadata(owner),
         session=session,
         history=sorted(
             (s for s in sessions if not session or s["id"] != session["id"]),
             key=lambda s: (s["started_at"], s["id"]),
             reverse=True,
         ),
-        transcript_url=transcript_url,
+        session_pane=pane,
         focused_session=focus if focused_session else None,
         closed=conversation["state"] in CONVERSATION_END_STATES,
-        storms=[
-            flow
-            for flow in project["flows"]
-            if flow["forge"] in (None, conversation["forge"])
-            and (flow["state"] != "archived" or flow["id"] == storm_id)
-        ],
+        templates=templates,
     )
+
+
+async def conversation_wakes(request: Request) -> JSONResponse:
+    conversation = runtime.store.conversation(request.path_params["conversation_id"])
+    if not conversation:
+        return JSONResponse({"error": "Conversation not found"}, status_code=404)
+    return JSONResponse(runtime.store.conversation_wakes(conversation))
 
 
 async def session_view(request: Request) -> HTMLResponse:
@@ -1919,9 +2289,18 @@ async def session_view(request: Request) -> HTMLResponse:
             runtime.store.session_url(job["id"], session_id, request.query_params.get("question"), focus_event),
             status_code=303,
         )
+    # Old embed URLs can still open the transcript without a frame.
+    pane = await _session_pane(job, session, question=request.query_params.get("question"), focus_event=focus_event)
+    return render("session.html", job=job, session_pane=pane)
+
+
+async def _session_pane(
+    job: dict[str, Any], session: dict[str, Any], *, question: str | None, focus_event: int | None
+) -> dict[str, Any]:
+    """Load the transcript, composer and live status for one inline session pane."""
+    session_id = session["id"]
     # A linked message is a point read: the page ends at it, and the live feed brings what came after.
-    requested_question = request.query_params.get("question")
-    focused = runtime.store.consultation_by_id(requested_question) if requested_question else None
+    focused = runtime.store.consultation_by_id(question) if question else None
     focused = (
         {
             key: focused[key]
@@ -1945,7 +2324,6 @@ async def session_view(request: Request) -> HTMLResponse:
     history = runtime.store.console_events_page(session_id, before=focus_event + 1 if focus_event else None)
     if focus_event and not any(item["seq"] == focus_event for item in history["items"]):
         focus_event, history = None, runtime.store.console_events_page(session_id)
-    unstarted_prompt = session["status"] == "unknown" and runtime.store.has_initial_prompt_incident(session_id)
     pending_question = runtime.store.consultation_for_session(session_id)
     question_state = pending_question["state"] if pending_question else None
     pending_question = (
@@ -1965,42 +2343,79 @@ async def session_view(request: Request) -> HTMLResponse:
     paused = session["status"] == "running" and runtime.session_paused(session_id, job_state=job["state"])
     if paused:
         activity = {**activity, "phase": "paused", "label": "Paused", "since": None}
-    work_label = activity["label"] if paused or activity["phase"].startswith("waiting_") else session["status"]
     tool_cancel_available = False
     tool_timeouts = {}
     chat_model = runtime.store.latest_chat_model(session_id)
     if session["status"] == "running" and (runner := runtime.runner_client(session_id)):
         try:
-            snapshot = await runner.snapshot()
+            # Optional metadata must not hold up the stored transcript or console controls.
+            snapshot = await asyncio.wait_for(runner.snapshot(), timeout=0.25)
             tool_cancel_available = "cancel_tool_call" in snapshot.get("capabilities", [])
             tool_timeouts = snapshot.get("tool_timeouts", {})
             chat_model = snapshot.get("chat_model") or chat_model
-        except (OSError, ConnectionError, RuntimeError):
+        except (OSError, RuntimeError):
             pass
-    return render(
-        "session.html",
-        session=session,
-        job=job,
-        permalink=runtime.store.session_url(
+    label_subjects = [{"kind": "session", "ref": session_id, "title": "Session"}]
+    if session["persona"] == "critic" and (review := runtime.store.pr_review_for_activation(session_id)):
+        label_subjects.extend(review_subjects(review))
+    return {
+        "session": session,
+        "job_id": job["id"],
+        "label_subjects": label_subjects,
+        "label_namespace": FINDING_QUALITY_NAMESPACE,
+        "quality_labels": QUALITY_LABELS,
+        "permalink": runtime.store.session_url(
             job["id"],
             session_id if runtime.store.conversation_for_job(job["id"]) else session["agent_name"] or session_id,
         ),
-        events=history["items"],
-        has_earlier=history["has_earlier"],
-        tool_activity=runtime.store.tool_activity_snapshot(session_id),
-        tool_cancel_available=tool_cancel_available,
-        tool_timeouts=tool_timeouts,
-        chat_model=chat_model,
-        activity=activity,
-        work_label=work_label,
-        live=session["status"] == "running",
-        embed=request.query_params.get("embed") == "1",
-        focus_question=bool(focused),
-        focus_event=focus_event,
-        focused_consultation=focused,
-        unstarted_prompt=unstarted_prompt,
-        consultation=pending_question,
-    )
+        "events": history["items"],
+        "next_before": history["next_before"],
+        "has_earlier": history["has_earlier"],
+        "latest_seq": history["latest_seq"],
+        "tool_activity": runtime.store.tool_activity_snapshot(session_id),
+        "tool_cancel_available": tool_cancel_available,
+        "tool_timeouts": tool_timeouts,
+        "chat_model": chat_model,
+        "activity": activity,
+        "live": session["status"] == "running",
+        "parked": session["status"] in {"hibernating", "hibernated"},
+        "messageable": session["status"] == "running"
+        or (session["status"] in {"hibernating", "hibernated"} and not runtime.store.conversation_closed(job["id"])),
+        "focus_event": focus_event,
+        "focused_consultation": focused,
+        "consultation": pending_question,
+    }
+
+
+async def session_labels(request: Request) -> JSONResponse:
+    try:
+        if request.method == "GET":
+            query = request.query_params
+            if len(query.multi_items()) != len(query):
+                raise ValueError("label filters cannot be repeated")
+            return JSONResponse({"labels": runtime.store.list_labels(**dict(query))})
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return JSONResponse({"error": "expected application/json"}, status_code=415)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("expected a JSON label object")  # noqa: TRY004 -- request validation
+        if body.keys() - set(LABEL_FILTERS) - {"note", "metadata", "labeled_by"}:
+            raise ValueError("unexpected label fields")
+        if set(LABEL_FILTERS[2:]) - body.keys():
+            raise ValueError("subject_kind, subject_ref, namespace, and label are required")
+        return JSONResponse(runtime.store.add_label(**body), status_code=201)
+    except (ValueError, RecursionError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def delete_session_label(request: Request) -> JSONResponse:
+    try:
+        removed = runtime.store.delete_label(request.path_params["label_id"])
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if not removed:
+        return JSONResponse({"error": "label not found"}, status_code=404)
+    return JSONResponse({"ok": True})
 
 
 async def session_events(request: Request) -> JSONResponse:
@@ -2008,9 +2423,22 @@ async def session_events(request: Request) -> JSONResponse:
     if not runtime.store.session(session_id):
         return JSONResponse({"error": "session not found"}, status_code=404)
     raw_before = request.query_params.get("before")
+    raw_after = request.query_params.get("after")
+    if raw_after is not None:
+        if raw_before is not None:
+            return JSONResponse({"error": "use either before or after, not both"}, status_code=400)
+        try:
+            after = int(raw_after)
+            if not 0 <= after < 2**63:
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": "after must be a nonnegative event sequence"}, status_code=400)
+        page_size = 80
+        items = runtime.store.console_events_after(session_id, after, limit=page_size + 1)
+        return JSONResponse({"items": items[:page_size], "has_more": len(items) > page_size})
     try:
         before = int(raw_before) if raw_before is not None else None
-        if before is not None and before < 1:
+        if before is not None and not 1 <= before < 2**63:
             raise ValueError
     except ValueError:
         return JSONResponse({"error": "before must be a positive event sequence"}, status_code=400)
@@ -2048,6 +2476,19 @@ async def consultation_view(request: Request) -> HTMLResponse:
     consultation = runtime.store.consultation_by_id(request.path_params["consultation_id"])
     if not consultation:
         return HTMLResponse("Consultation not found", status_code=404)
+    if runtime.store.acceptance_question(consultation):
+        return render(
+            "acceptance_consultation.html",
+            consultation=consultation,
+            clarification=runtime.store.acceptance_clarification(consultation["id"], consultation["job_id"]),
+            nav=navigation(runtime.store, job_id=consultation["job_id"]),
+        )
+    if runtime.store.mailbox_question(consultation):
+        return render(
+            "mailbox_consultation.html",
+            consultation=consultation,
+            nav=navigation(runtime.store, job_id=consultation["job_id"]),
+        )
     return RedirectResponse(
         runtime.store.session_url(consultation["job_id"], consultation["session_id"], consultation["id"]),
         status_code=303,
@@ -2182,6 +2623,45 @@ async def agent_consult(request: Request) -> JSONResponse:
     )
 
 
+async def agent_signal(request: Request) -> JSONResponse:
+    """Activation-scoped timers and notifications; no owner decision or scheduler round trip."""
+    operation = request.path_params["operation"]
+    if operation not in {"wake-in", "cancel-wake", "notify", "withdraw-consultation"}:
+        return JSONResponse({"error": "Unknown agent signal"}, status_code=404)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+    activation_id = body.get("activation_id")
+    roles = ALL_ROLES if operation == "withdraw-consultation" else SOURCE_ROLES
+    _, error = _agent_session(request, activation_id, set(roles))
+    if error:
+        return error
+    key = body.get("idempotency_key")
+    if not isinstance(key, str) or not key or len(key) > 128:
+        return JSONResponse({"error": "idempotency_key is required (up to 128 characters)"}, status_code=400)
+    try:
+        if operation == "wake-in":
+            result = runtime.store.schedule_agent_wake(
+                activation_id, key, body["seconds"], body["reason"], body.get("key")
+            )
+        elif operation == "cancel-wake":
+            result = runtime.store.cancel_agent_wake(activation_id, key, body["key"])
+        elif operation == "withdraw-consultation":
+            result = runtime.store.supersede_agent_question(
+                body["consultation_id"], body["expected_revision"], body["reason"], source_session=activation_id
+            )
+        else:
+            result = runtime.store.post_agent_notification(
+                activation_id, key, body["title"], body["body"], body.get("severity", "info")
+            )
+    except (KeyError, ValueError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(result)
+
+
 async def answer(request: Request) -> JSONResponse:
     body = await request.json()
     try:
@@ -2208,9 +2688,12 @@ async def consultation_reply(request: Request) -> JSONResponse:
         consultation = runtime.store.consultation_by_id(request.path_params["consultation_id"])
         if not consultation:
             return JSONResponse({"error": "consultation not found"}, status_code=404)
+        message = body.get("message", "")
+        if not isinstance(message, str):
+            raise ValueError("message must be text")
         result = await runtime.reply(
             consultation["job_id"],
-            str(body.get("message", "")),
+            message,
             str(body["idempotency_key"]),
             consultation_id=consultation["id"],
             expected_revision=body["expected_revision"],
@@ -2235,6 +2718,17 @@ async def consultation_ignore(request: Request) -> JSONResponse:
             request.path_params["consultation_id"], body["expected_revision"], note=body.get("note", "")
         )
     except (KeyError, ValueError, json.JSONDecodeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    return JSONResponse(result)
+
+
+async def consultation_withdraw(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        result = runtime.store.supersede_agent_question(
+            request.path_params["consultation_id"], body["expected_revision"], body["reason"]
+        )
+    except (KeyError, TypeError, ValueError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
     return JSONResponse(result)
 
@@ -2286,11 +2780,10 @@ async def artifact(request: Request):
     row = runtime.store.artifact(request.path_params["artifact_id"])
     if not row:
         return JSONResponse({"error": "artifact not found"}, status_code=404)
-    return FileResponse(
-        row["path"],
-        media_type=row["mime_type"],
-        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"},
-    )
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"}
+    if row["mime_type"] in TEXT_SUFFIXES.values():
+        headers["Content-Disposition"] = "attachment"
+    return FileResponse(row["path"], media_type=row["mime_type"], headers=headers)
 
 
 #: A feed with nothing to say still speaks this often, so a browser that hears nothing at all knows the
@@ -2357,16 +2850,14 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
         await ws.close(code=4404)
         return
     conversation = runtime.store.conversation_for_job(job_id)
+    include_wakes = bool(conversation and ws.query_params.get("wakes") == "1")
     await ws.accept()
     previous = None
 
     def poll() -> tuple[list[dict[str, Any]], bool]:
         nonlocal previous
         job_state = (runtime.store.job(job_id) or {}).get("state")
-        rows = runtime.store.sessions_with_activity(job_id)
-        for row in rows:
-            if row["status"] == "running" and runtime.session_paused(row["id"], job_state=job_state):
-                row["activity"] = {**row["activity"], "phase": "paused", "label": "Paused", "since": None}
+        rows = _sidebar_job_sessions(job_id, job_state)
         sessions = [
             {
                 key: row[key]
@@ -2386,6 +2877,7 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                     "last_update_epoch",
                     "last_event_seq",
                     "activity",
+                    "sidebar_badge",
                     "attention_count",
                     "attention_question_id",
                     "question_wait_state",
@@ -2432,6 +2924,11 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
             )
         current = _conversation_session(conversation, rows) if conversation else None
         fingerprint.append(("job_state", job_state))
+        waits = (
+            runtime.store.conversation_wakes({**conversation, "state": job_state}) if include_wakes else None
+        )
+        if include_wakes:
+            fingerprint.append(("wakes", waits))
         if fingerprint == previous:
             return [], False
         previous = fingerprint
@@ -2445,6 +2942,7 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                 "sessions": sessions,
                 "task_queue": queue,
                 "goal_loop": loop,
+                **({"wakes": waits} if include_wakes else {}),
             }
         ], False
 
@@ -2452,12 +2950,13 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
 
 
 async def notifications_websocket(ws: WebSocket) -> None:
-    """Push the durable owner inbox to every open console page."""
+    """Push the owner inbox and, for shell pages, invalidate stale project navigation."""
     await ws.accept()
-    previous = None
+    sidebar = ws.query_params.get("sidebar") == "1"
+    previous = previous_sidebar = None
 
     def poll() -> tuple[list[dict[str, Any]], bool]:
-        nonlocal previous
+        nonlocal previous, previous_sidebar
         items = [
             {
                 key: row[key]
@@ -2472,14 +2971,22 @@ async def notifications_websocket(ws: WebSocket) -> None:
                     "state",
                     "url",
                 )
-            }
+            } | ({"severity": row["severity"]} if "severity" in row else {})
             for row in runtime.store.needs_attention()
         ]
         fingerprint = [(item["id"], item["revision"], item["state"]) for item in items]
-        if fingerprint == previous:
-            return [], False
-        previous = fingerprint
-        return [{"type": "notifications", "items": items}], False
+        frames = []
+        if fingerprint != previous:
+            previous = fingerprint
+            frames.append({"type": "notifications", "items": items})
+        if sidebar:
+            attention = Counter(item["job_id"] for item in items)
+            entries = runtime.store.sidebar_entries(), attention
+            if entries != previous_sidebar:
+                previous_sidebar = entries
+                # Also send on connect: the page may predate the first poll or have missed changes.
+                frames.append({"type": "sidebar_changed"})
+        return frames, False
 
     await _serve_feed(ws, poll)
 
@@ -2506,33 +3013,175 @@ async def lifespan(_: Starlette):
 # takes every method the transport uses.
 lookout = Lookout(lambda: runtime)
 
+
+def _tank_cursor(params: Any) -> int:
+    after = int(params.get("after", "0"))
+    if not 0 <= after < 2**63:
+        raise ValueError("Invalid room cursor")
+    return after
+
+
+async def _tank_payload(request: Request) -> dict[str, Any]:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 64 * 1024:
+            raise ValueError("Room request is too large")
+        data.extend(chunk)
+    try:
+        payload = json.loads(data)
+    except ValueError as exc:
+        raise ValueError("Expected a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object")
+    return payload
+
+
+async def tanks_view(_: Request) -> HTMLResponse:
+    return render(
+        "tanks.html",
+        nav=navigation(runtime.store),
+        sidebar_page="Fish tanks",
+        tanks=runtime.store.tanks(),
+        mounts=[project for project in runtime.store.projects() if not project.get("error")],
+        effort_levels=EFFORT_LEVELS,
+    )
+
+
+async def tank_view(request: Request) -> HTMLResponse:
+    tank = runtime.store.tank(request.path_params["tank_id"])
+    if not tank:
+        return HTMLResponse("Tank not found", status_code=404)
+    return render("tank.html", nav=navigation(runtime.store), sidebar_page="Fish tanks", tank=tank)
+
+
+async def tanks_api(request: Request) -> JSONResponse:
+    if request.method == "GET":
+        return JSONResponse({"tanks": runtime.store.tanks()})
+    try:
+        payload = await _tank_payload(request)
+        tank = runtime.store.create_tank(
+            project=payload.get("project"),
+            title=payload.get("title"),
+            members=payload.get("members"),
+            read_only=payload.get("read_only", True),
+            max_rounds_per_prompt=payload.get("max_rounds_per_prompt", 2),
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(tank, status_code=201, headers={"Location": f"/tanks/{tank['id']}"})
+
+
+async def tank_api(request: Request) -> JSONResponse:
+    try:
+        after = _tank_cursor(request.query_params)
+    except ValueError:
+        return JSONResponse({"error": "Invalid room cursor"}, status_code=400)
+    tank = runtime.store.tank(request.path_params["tank_id"], after=after)
+    return JSONResponse(tank) if tank else JSONResponse({"error": "Tank not found"}, status_code=404)
+
+
+async def tank_control(request: Request) -> JSONResponse:
+    tank_id = request.path_params["tank_id"]
+    action = request.url.path.rsplit("/", 1)[-1]
+    result = {"ok": True}
+    try:
+        if action == "messages":
+            payload = await _tank_payload(request)
+            result["seq"] = runtime.store.post_tank_message(tank_id, payload.get("body"))
+        elif action == "round":
+            runtime.store.add_tank_round(tank_id)
+        else:
+            result["state"] = runtime.store.stop_tank(tank_id)
+    except KeyError:
+        return JSONResponse({"error": "Tank not found"}, status_code=404)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409 if isinstance(exc, TankBusy) else 400)
+    wake_dispatcher(runtime.driver_path.parent if runtime.driver_path else None)
+    return JSONResponse(result, status_code=202)
+
+
+async def tank_websocket(ws: WebSocket) -> None:
+    tank_id = ws.path_params["tank_id"]
+    await ws.accept()
+    try:
+        after = _tank_cursor(ws.query_params)
+    except ValueError:
+        await ws.close(code=4400)
+        return
+    if runtime.store.tank_work(tank_id)[0] is None:
+        await ws.close(code=4404)
+        return
+    previous = None
+
+    def poll() -> tuple[list[dict[str, Any]], bool]:
+        nonlocal after, previous
+        tank = runtime.store.tank(tank_id, after=after)
+        if tank is None:
+            return [], False
+        messages = tank.pop("messages")
+        if not messages and tank == previous:
+            return [], False
+        previous = tank
+        if messages:
+            after = messages[-1]["seq"]
+        return [{"type": "tank", **tank, "messages": messages}], len(messages) == 100
+
+    await _serve_feed(ws, poll)
+
+
 app = Starlette(
+    middleware=[Middleware(RequestMetrics)],
     routes=[
         Route("/", index),
+        Route("/projects", projects_view),
+        Route("/projects/{owner}/{repo}", project_home_view),
+        Route("/tanks", tanks_view),
+        Route("/tanks/{tank_id}", tank_view),
+        Route("/api/tanks", tanks_api, methods=["GET", "POST"]),
+        Route("/api/tanks/{tank_id}", tank_api),
+        Route("/api/tanks/{tank_id}/messages", tank_control, methods=["POST"]),
+        Route("/api/tanks/{tank_id}/round", tank_control, methods=["POST"]),
+        Route("/api/tanks/{tank_id}/stop", tank_control, methods=["POST"]),
+        WebSocketRoute("/ws/tanks/{tank_id}", tank_websocket),
         Route("/jobs", jobs_view),
-        Route("/api/projects", add_project, methods=["POST"]),
+        Route("/scoreboard", scoreboard_view),
+        Route("/api/scoreboard", scoreboard_json),
+        Route("/events", events_page),
+        Route("/api/events", events_api),
+        Route("/api/watch-briefings", watch_briefings_api),
+        Route("/api/commands", commands_api),
+        Route("/api/projects", projects_api, methods=["GET", "POST", "PATCH", "DELETE"]),
+        Route("/api/projects/reconcile", reconcile_projects_api, methods=["POST"]),
         Route("/mcp", lookout),
         Route("/jobs/{job_id}", job_view),
         Route("/api/usage", usage_json),
+        Route("/api/sidebar", sidebar_fragment),
         Route("/api/watches/{watch_id}/ledgers/burndown", watch_ledger_burndown),
         Route("/api/watches/{watch_id}/ledgers", watch_ledger_rows),
         Route("/jobs/{job_id}/settings", job_settings_view),
+        Route("/api/jobs/{job_id}/params", job_params_api, methods=["GET", "PATCH"]),
+        Route("/api/jobs/{job_id}/params/{param_name}", job_params_api, methods=["DELETE"]),
         Route("/jobs/{job_id}/effectiveness", effectiveness_view),
         Route("/jobs/{job_id}/workflow", workflow_view),
-        Route("/jobs/{job_id}/personas/{role}/bundle", persona_bundle_view),
         Route("/jobs/{job_id}/activations/{activation_id}", activation_view),
         Route("/conversations/{conversation_id}", conversation_view),
+        Route("/api/conversations/{conversation_id}/wakes", conversation_wakes),
         Route("/sessions/{session_id}", session_view),
         Route("/api/sessions/{session_id}/context-usage", session_context_usage),
         Route("/api/sessions/{session_id}/events", session_events),
         Route("/api/sessions/{session_id}/events/{seq:int}", session_event_detail),
-        Route("/consultations/{consultation_id}", consultation_view),
-        Route("/api/consultations/{consultation_id}", consultation_status),
+        Route("/api/labels", session_labels, methods=["GET", "POST"]),
+        Route("/api/labels/{label_id:int}", delete_session_label, methods=["DELETE"]),
+        # ASGI decodes escaped slashes before routing; old mailbox incidents
+        # stored raw message IDs and must remain accessible at their existing URLs.
+        Route("/consultations/{consultation_id:path}", consultation_view),
+        Route("/api/consultations/{consultation_id:path}", consultation_status),
         Route("/api/jobs/{job_id}/effectiveness", effectiveness_json),
         Route("/api/jobs/{job_id}/lifecycle", storm_lifecycle, methods=["POST"]),
         Route("/api/jobs/{job_id}/mirror", job_mirror),
         Route("/api/jobs/{job_id}/efficacy", job_efficacy),
         Route("/api/jobs/{job_id}/telemetry", job_telemetry),
+        Route("/api/jobs/{job_id}/mailbox", job_mailbox),
         Route("/api/bundles", bundles_json),
         Route("/api/minions/catalog", minion_catalog_json),
         Route("/api/jobs/{job_id}/minions", attach_job_minion, methods=["POST"]),
@@ -2547,12 +3196,13 @@ app = Starlette(
         Route("/instance", instance_view),
         Route("/api/instance", instance_json),
         Route("/api/instance/bundles", save_instance_bundle, methods=["POST"]),
-        Route("/api/jobs/{job_id}/personas/{role}/bundles", save_persona_bundle, methods=["POST"]),
         Route("/api/question", ask, methods=["POST"]),
         Route("/api/agent/consult", agent_consult, methods=["POST"]),
+        Route("/api/agent/signals/{operation}", agent_signal, methods=["POST"]),
         Route("/api/reply", answer, methods=["POST"]),
-        Route("/api/consultations/{consultation_id}/reply", consultation_reply, methods=["POST"]),
-        Route("/api/consultations/{consultation_id}/ignore", consultation_ignore, methods=["POST"]),
+        Route("/api/consultations/{consultation_id:path}/reply", consultation_reply, methods=["POST"]),
+        Route("/api/consultations/{consultation_id:path}/ignore", consultation_ignore, methods=["POST"]),
+        Route("/api/consultations/{consultation_id:path}/withdraw", consultation_withdraw, methods=["POST"]),
         Route("/api/notifications/{notification_id}/read", notification_read, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", send_message, methods=["POST"]),
         Route("/api/sessions/{session_id}/tools/cancel", cancel_tool_call, methods=["POST"]),
@@ -2569,11 +3219,12 @@ app = Starlette(
 
 
 def main() -> None:
-    uvicorn.run(
-        "firestorm.app:app",
-        host=os.environ.get("FIRESTORM_HOST", "127.0.0.1"),
-        port=int(os.environ.get("PORT", "8765")),
-    )
+    with metrics_listener(os.environ.get("FIRESTORM_METRICS_PORT")):
+        uvicorn.run(
+            "firestorm.app:app",
+            host=os.environ.get("FIRESTORM_HOST", "127.0.0.1"),
+            port=int(os.environ.get("PORT", "8765")),
+        )
 
 
 if __name__ == "__main__":

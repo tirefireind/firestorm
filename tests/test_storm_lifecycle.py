@@ -37,9 +37,10 @@ def test_a_storm_pauses_plays_stops_and_archives_and_its_agents_follow(tmp_path:
     assert rig.service.work.running() == []
     assert "wip" not in rig.forgejo.pulls[1401].labels
     # Archived once nothing runs: its checkouts go, its ledgers stay.
-    checkout, ledgers = tmp_path / "watch" / "sv-netauth" / "head", tmp_path / "ledgers" / "sv-netauth"
-    checkout.mkdir(parents=True, exist_ok=True)
-    ledgers.mkdir(parents=True, exist_ok=True)
+    workspace, ledgers = tmp_path / "watch" / "sv-netauth", tmp_path / "ledgers" / "sv-netauth"
+    checkouts = [workspace / "head", workspace / "storm" / "head"]
+    for path in [*checkouts, ledgers]:
+        path.mkdir(parents=True, exist_ok=True)
     # A session still running (its runner not yet gone) holds the storm out of the archive.
     sessions = [session["id"] for session in rig.web.sessions("sv-netauth")]
     for session in sessions:
@@ -49,7 +50,8 @@ def test_a_storm_pauses_plays_stops_and_archives_and_its_agents_follow(tmp_path:
         storms.archive(rig.web, "sv-netauth", tmp_path)
     rig.web.set_session_status(sessions[0], "archived")
     assert storms.archive(rig.web, "sv-netauth", tmp_path) == "archived sv-netauth"
-    assert not checkout.exists() and ledgers.is_dir() and rig.web.job("sv-netauth")["state"] == "archived"
+    assert not any(path.exists() for path in checkouts)
+    assert ledgers.is_dir() and rig.web.job("sv-netauth")["state"] == "archived"
     with pytest.raises(ValueError, match="archived"):
         storms.resume(rig.web, "sv-netauth")
 
@@ -72,6 +74,7 @@ def test_pause_and_play_retain_a_running_workers_identity_and_lease(tmp_path: Pa
     rig.tick(80)
     assert rig.runners.suspended == {head, activation} and not rig.runners.stopped
     assert rig.web.session(activation)["status"] == "running"
+    assert {rig.service.admission_phase(case) for case in rig.service.admission_cases()} == {"paused"}
     assert rig.dispatch.watches.q.held_resources(activation_id=activation).fetchall() == held
     assert scratch.read_text() == "Continue from here."
 

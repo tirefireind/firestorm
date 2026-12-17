@@ -1,10 +1,25 @@
 # Workflow sources and their watches
 
-A campaign works a Tattle queue. A workflow may instead declare a **source**: where its work comes from. The dispatcher polls a source on its schedule, or sooner when something outside asks, and starts the agents that what it finds calls for. There are five kinds. `forgejo_pull_requests` gets every reviewable pull request reviewed, and most of this page is about it. `midden_flake_spans` gets every test that midden holds a flake span for repaired: see [Mending flake spans](#mending-flake-spans). `sinbin_ledger` works through a repository's [sinbin](https://git.tirefireind.us/arrdem/source/src/branch/trunk/projects/sinbin) ledger the same way: see [Burning down a ledger](#burning-down-a-ledger). `chit_frontier` reads chit's dispatch frontier and starts nothing: see [Reading chit's frontier](#reading-chits-frontier). `supervisor` starts a head agent the director talks to, which works toward a goal through implementers and supervisors under it: see [Supervisors](#supervisors).
+A campaign works a Tattle queue. A workflow may instead declare a **source**: where its work comes from. The dispatcher polls a source on its schedule, or sooner when something outside asks, and starts the agents that what it finds calls for. There are five kinds of watch. [Timers](#timers) run classical flows without creating a watch. `forgejo_pull_requests` gets every reviewable pull request reviewed, and most of this page is about it. `midden_flake_spans` gets every test that midden holds a flake span for repaired: see [Mending flake spans](#mending-flake-spans). `sinbin_ledger` works through a repository's [sinbin](https://git.tirefireind.us/arrdem/source/src/branch/trunk/projects/sinbin) ledger the same way: see [Burning down a ledger](#burning-down-a-ledger). `chit_frontier` reads chit's dispatch frontier and starts nothing: see [Reading chit's frontier](#reading-chits-frontier). `supervisor` starts a head agent the director talks to, which works toward a goal through implementers and supervisors under it: see [Supervisors](#supervisors).
 
 The service that drives a source is its *watch*, which is the name its console page, API and MCP tools carry. For Stormfile jobs, the applied workflow names the minions and their actor settings. See [Configuration](#configuration).
 
 Forgejo is the source of truth. A watch keeps only what the forge cannot tell it: when it first saw each head, which review activations it started, and how they ended. Delete its tables and the next sweep reaches the same decisions, less the debounce it had already waited out.
+
+## Timers
+
+A trusted Stormfile can run a classical flow on a timer. Give the rule a concrete `repo` and a Starlark implementation, then put this trigger in its flowset (omit `on`):
+
+```python
+storm.trigger(
+    target = report,
+    source = source.timer("daily-report", duration.days(1), {"topic": "usage"}),
+)
+```
+
+The implementation receives `ctx.event` with `kind = "timer"`, the source name in `source`, the scheduled UTC Unix second as a string in `key`, the actual `observed_at` time, the JSON `payload`, and the pinned `manifest_id`. It must return a JSON result via `ctx.actions.done(result)`. Timer flows cannot start actors, publish, or request host resources.
+
+Ticks align to multiples of the interval since the UTC epoch. The first poll establishes a checkpoint without firing retrospectively. When more than one tick is due, `policy = "coalesce"` (the default) emits the newest tick, `"skip"` drops them all, and `"catch_up"` emits the newest `max_catch_up` ticks in order (default 10, maximum 100). Checkpoints advance past dropped ticks as well. They are scoped to the forge, repository, target and source name. A cadence change starts at the current time without rewinding; a restart resumes the existing checkpoint. The dispatch database keeps the timer receipts and checkpoints together, so committed ticks are not emitted again.
 
 ## Whose turn
 
@@ -58,9 +73,175 @@ A review is of the change, and its verdict is posted whatever CI says. Whether t
 
 ## Posting
 
-The watch then posts the review itself, with `commit_id` set to the reviewed head. Before posting it re-reads the pull request and discards the verdict as `stale` if it is closed, merged, back in `WIP:`, at another head, retargeted, or stacked on a parent that moved. The trusted branch advancing does not stale a verdict: the diff is unchanged and the merge queue retests against the new base. A failed POST leaves the verdict saved and is retried on the next tick without a second review.
+The watch posts the review itself, with `commit_id` set to the reviewed head. It rechecks the pull request before posting; a failed POST leaves the verdict saved for retry without a second review.
+
+When a PR disappears from a complete open-PR snapshot, gets a different head, is retargeted, or no longer has the pinned patch, the watch records the old review as `stale` before cancelling its runner. A technical review continues across a base-only move that leaves its patch unchanged. An acceptance panel certifies the exact head and base together, so a base change retires that whole run, including its old lenses. The case records the cancellation trigger, not an inference about what happened on the forge: for example, an absent PR is `pr_no_longer_observed`, not necessarily closed. The runner records a confirmed interruption as `cancelled`. An obsolete report cannot publish or spend a repair round, even if it was already held for publication when the patch changed.
+
+The watch keeps the slot until shutdown is safe, then admits the latest eligible review normally. This does not block writers or recover tokens already spent. External changes are detected at the next watch observation; Firestorm's own merges also wake the affected repository's review watches.
 
 A critic that ends its turn without a verdict is nudged up to `retry.nudges` times and then failed. One whose runner vanishes or whose budget runs out is failed. `no_verdict` is final for that head: it means the reviewer finished and could not decide, which a retry would not change.
+
+### Forgejo commit statuses and integration auto-merge
+
+The watch publishes `firestorm/review` on the exact head it reviews: pending on dispatch, success on approval, failure on requested changes, and error when it returns no verdict. Firestorm records the last acknowledged status so subsequent sweeps do not repost an unchanged live status. If a status differs at the forge, Firestorm must publish a correction rather than relying on its older acknowledgement. A status publication error does not prevent the watch from dispatching or posting the review itself.
+
+`firestorm/ready` is green only for an open, non-draft PR with a successful technical review, successful `firestorm/acceptance` if that status is present, and explicit repository CI success. Repository CI ignores all `firestorm/*` contexts, so readiness never waits on itself. On branches configured with `auto_merge_bases`, the watch requires a successfully published green `firestorm/ready` as well as the existing exact-head and mergeability checks. Missing, pending, or warning CI never qualifies. Marge does not treat `firestorm/*` lifecycle statuses as repository CI; its native review gate remains independent.
+
+### Routing a posted review back to its owner
+
+Firestorm records ownership by forge, repository and PR number. One job may own any number of PRs. `open_pull` registers the PR it creates. The watch also registers PRs it observes on an assigned branch, including PRs created or updated by shell commands. A writable chat starts with an assigned working branch and can reserve additional branches with `create_branch`; it can use `register_pr` to explicitly register a PR it authored from one of them. Branch naming, a shared Forgejo login, and local Git push reflogs do not establish ownership. For an existing unassigned branch, a trusted caller can explicitly register the PR owner in the store.
+
+`review_minion` calls its `on_verdict` Starlark function after a review is posted. The default ignores unowned PRs and non-change verdicts and asks the owning writable chat to repair the reviewed branch. Supervised tasks keep their own minion lifecycle. A trusted `Stormfile` can override the function with `on_verdict = storm.function(":repair.star", "route")`. The function receives a record with the PR, reviewed head, owner, attempt counts and review text. See [`review_repair.star`](../src/firestorm/defs/review_repair.star) for the effect contract. The facts and decision are stored beside the queue.
+
+For writable-chat PRs, a hard circuit breaker counts repair rounds across heads, watches, and runner sessions. The budget is `max_repairs` if set, otherwise `max_change_requests` (default 3). Older applied bundles may have materialized the previous implicit `max_repairs = 2`; rebuild and reapply those bundles to use the new fallback. A round is counted once when the recipient outbox claims the repair prompt, not when the watch merely queues it. The final allowed repair still gets reviewed. If that review requests changes, Firestorm pauses both reviews and repair prompts for the PR and opens one owner consultation. The `review_repair_circuit_open` event appears in `/events` under Lifecycle.
+
+Choose **Allow 2 more automated repair rounds** to extend the PR's lifetime budget. The publishing watch re-evaluates the blocked verdict with the extended budget if it still matches the PR. The other options leave automation stopped and describe the manual Forgejo action. A push alone does not reset this breaker: Firestorm cannot safely distinguish a human push from a repair-agent push. Other PRs keep their own budgets.
+
+Each owner gets one active repair at a time. Queued parents go before children stacked on them. Only the watch that published a verdict can dispatch its repair, so another watch cannot bypass that watch's pending parent review. A repair published by a standing Stormfile target still requires that target; its saved legacy settings cannot authorize delivery after the target is removed. Any review watch for the repository can release the owner's slot after a push or settled turn, even if the publishing watch is disabled. If a receiver is archived or the publishing watch is disabled, paused, stopped, or archived before outbox pickup, the repair returns to the queue without spending an attempt. Independent repairs can advance, but a stacked child still waits for its queued parent. At outbox pickup it rechecks that the PR still has the last validated base and head. If the base moves, the review watch must verify that it advanced without changing the reviewed patch before allowing delivery. A base that absorbs commits from the PR invalidates the queued repair even if it fast-forwarded and the PR remains mergeable. The verdict remains posted at the same head and does not by itself trigger another review. A closed chat is reopened only for an eligible queued repair; it retains its worktree and launch configuration.
+
+If the publishing watch cannot verify the snapshot after posting, it keeps the route pending and retries without reposting the verdict or spending a repair attempt. Acceptance verdicts require the exact reviewed base at publication and for repair; patch-equivalent base movement is not enough.
+
+[Conflict-rebase prompts](storms.md#host-auto-rebase-into-integration-branches) use the same delivery slot, with one exception to stack ordering: a queued parent conflict prompt cannot run while a child is open, so it does not block that child's review repair.
+
+### Closing finished conversations
+
+After observing a merge, the review watch checks whether the owning implementer conversation can close. Every owned PR must be merged or closed, with at least one merged. If the conversation is busy or has pending input, a consultation, a wake, or repair work, the watch retries on later sweeps. Reopening a conversation acknowledges its existing merges; a subsequent automatic close requires another merge. The transcript and worktree remain available, and `/events` records `conversation_auto_closed` with the merged PR numbers. Workspace collection skips conversations that have been auto-closed until explicitly archived: a merged PR does not prove that later edits or local commits were published. Apex read-only sessions and bounded helpers are not closed by this merge policy.
+
+An Apex can delegate a finite assignment with `start_conversation {mode, task, bounded: true}` (or MCP's `conversation_start` with `bounded=True`). Ad hoc chats remain the default. The helper explicitly calls `finish {summary}` when the assignment is complete. The dispatcher lets the turn settle and parks the runner through the normal hibernation protocol. It retires the conversation only after the exit is journaled and the pending-work checks pass: input and replies, consultations, wakes, actor mail, repairs, owned PRs, and open child jobs can keep it open. Later input or a new turn supersedes the old request; the helper must finish again. The durable `helper_finished` receipt includes the summary, the parent is notified if still running, and auto-close preserves the transcript and local workspace until explicit archive. Closing never changes a PR or remote branch.
+
+For existing hibernated children without finish receipts, see the [separate backlog review plan](hibernated-helper-cleanup.md).
+
+An Apex can use `close_conversation` to close a conversation it started. The action normally requires an idle runner and no pending input, including consultation replies that have not reached the runner. `force` skips those checks but does not allow closing the caller itself or someone else's conversation.
+
+## PR watch briefings in Pi
+
+Use `firestorm_watch_briefing` instead of subscribing to raw review or CI events
+when you want a decision-ready notification. Each briefing comes entirely from
+[recorded event payloads](pr-events.md); the watcher does not fetch the PR,
+run CI queries, or infer a merge from an approval, a closed PR, or a new branch
+tip.
+
+**Default: wake for confirmed merges and explicit blockers on an integration branch**:
+
+```json
+{"name":"source-review-progress","project":"arrdem/source","repo":"arrdem/source","base_ref":"arrdem/firestorm-review","forge":"https://git.tirefireind.us"}
+```
+
+The default `pr_progress` mode requires exact `project`, `repo`, and `base_ref`;
+add `pr` to further restrict it to one PR. A merge alert requires a `pr_merged`
+record with the actual merge commit SHA. A blocker alert requires an explicit
+operator intervention record, not a review result for that revision. The watch
+stays armed unless you set `once: true` to stop after its first alert.
+
+To also wake for **Change pushed**, add `"pr":1139,"include_pushes":true`
+to that call. Only use this on a PR whose new revisions you need to follow. It
+reports the full new head SHA when a later trusted Forgejo snapshot shows that
+the same PR branch changed. The first observation establishes a baseline. An
+ordinary push qualifies; a stale review, rebase attempt or no-op does not.
+
+**Wake once for a verified merge**, for example when waiting for #1139 before a
+separate deploy decision:
+
+```json
+{"name":"release-1139","mode":"outcome_only","project":"arrdem/source","repo":"arrdem/source","base_ref":"arrdem/firestorm-review","pr":1139}
+```
+
+All four filters are required and exact. Add `forge` (the forge URL) if you need
+to distinguish identical repository names on different forges. A briefing
+contains the actual merge commit SHA (which may differ from the PR head on a
+squash), the target branch, and a PR link. It closes the watch after the first
+matching verified merge. Merely seeing a closed PR, or a merge without its
+verified SHA, does not satisfy the watch. This reports the outcome; it doesn't
+deploy anything.
+
+**Wake only when intervention is required**:
+
+```json
+{"name":"source-blockers","mode":"action_required","project":"arrdem/source","repo":"arrdem/source","base_ref":"arrdem/firestorm-review"}
+```
+
+This wakes for an open review/repair circuit breaker, a missing or ineligible
+owner when automation needs one, or a stack that needs a coordinated restack.
+The briefing gives the reason and the affected PR revision. Approvals, CI waits,
+obsolete reviews, successful owner handoffs and automatic rebases aren't alerts.
+The watch stays armed until stopped.
+
+**Opt in to quiet routine updates**:
+
+```json
+{"name":"source-routine","mode":"routine_digest","project":"arrdem/source","interval_seconds":300}
+```
+
+At most one passive message per poll summarizes recorded routine review and
+rebase outcomes. It shows the last persisted result for each PR, including its
+revision and any posted review verdict. Results are ordered by writes, not by
+sweep timestamps. A noisy PR still occupies one line; at most 12 PRs are shown,
+with an omission notice if needed. The digest does not start a turn or
+interrupt an active one, and empty intervals
+produce nothing. It is a summary, not a complete audit log. Digest intervals
+are clamped to 60–3600 seconds (default 300); wake watches poll every 5–60
+seconds (default 15).
+
+Briefings are session-local. Arming starts from a server cursor without
+replaying existing confirmed history. Use `firestorm_unwatch_events` with
+`{"names":["source-blockers"]}` to stop a watch; ending the Pi session stops all
+its watches. `firestorm_watch_events` and `/api/events` remain available with
+unchanged raw subscription semantics, including `kinds`, `sources`, `prs`,
+`job_id`, `project`, and `once` (for example
+`{"name":"review-debug","sources":["review_result"],"project":"arrdem/source"}`).
+Raw matches can still wake Pi and are best reserved for diagnostics.
+
+Clients other than Pi can use `GET /api/watch-briefings` with the same mode and
+scope filters. Omit `cursor` to arm, then pass the returned opaque `cursor` and
+keep the same filters on each poll. Honor `interval_seconds`, read the formatted
+`briefing.content` and structured `briefing.items` when non-null, and stop if
+`done` is true. `briefing.wake` distinguishes a turn-triggering alert from a
+passive digest.
+
+### Migrate the director's `source-review-progress` subscription
+
+The installed `~/.pi/agent/extensions/firestorm-watch.ts` and Firestorm r207
+are not sufficient. The named watch is in the running Pi process, not stored
+on the server. After landing, perform these steps on the director host:
+
+1. Stage and activate a release containing this change on **both web and
+   dispatch**, including both SQLite migrations, using the
+   [release cutover runbook](online-restart.md). The web serves the briefing;
+   the dispatcher's trusted PR snapshots supply head changes. Preflight using
+   the same Firestorm URL the Pi session uses (below uses the default):
+
+   ```sh
+   curl -fsSG http://127.0.0.1:8766/api/watch-briefings \
+     --data-urlencode mode=pr_progress \
+     --data-urlencode project=arrdem/source --data-urlencode repo=arrdem/source \
+     --data-urlencode base_ref=arrdem/firestorm-review --data-urlencode forge=https://git.tirefireind.us
+   ```
+
+   Expect a nonempty `cursor`, `briefing: null`, `done: false`, and a positive
+   `interval_seconds`. Poll again with the same filters plus the returned
+   `cursor`; existing events must not replay. A 404 or an unknown-mode response
+   means the server isn't ready. Check the release identity for both services;
+   the HTTP probe alone doesn't establish what dispatcher is running.
+2. In the director's existing Pi session, call `firestorm_unwatch_events` with
+   `{"names":["source-review-progress"]}` to retire the raw watcher. Back up
+   and replace its loose extension file with `projects/firestorm/pi/extensions/firestorm-watch.ts`
+   from the verified release source. If installing the Pi package instead,
+   remove the loose copy from extension discovery (don't load both copies).
+   At idle, run `/reload` or restart/resume Pi; either clears in-memory watches.
+3. In that same session, arm `firestorm_watch_briefing` with the default JSON
+   above. It should reply `Armed pr_progress briefing` without delivering old
+   history. Do not re-arm the raw `firestorm_watch_events` subscription under
+   this name. If the former watch covered other target branches, explicitly
+   arm a separate briefing for each branch still needed. Add `pr` only if the
+   director wants to narrow to one PR. Arm a separate `routine_digest` for
+   passive review and rebase progress, if desired.
+4. Verify with the next ordinary review and confirmed landing in that scope:
+   the review (including stale or posted approval) can still appear in
+   `/api/events`, but only the confirmed landing should wake Pi, with the
+   exact merge SHA. An explicit blocker should also wake once per recorded
+   blocker; do not manufacture a blocker in production to test this. Arming
+   uses a fresh cursor: check the audit feed for anything that happened during
+   the cutover gap.
 
 ## Triggering
 
@@ -79,6 +260,28 @@ curl -X POST http://<console>/api/watches/<id>/trigger -d '{"source":"cli","retr
 ```
 
 The given-up attempts stay on record as `retired` and stop counting against the head. A posted verdict is never retried, and a webhook delivery cannot carry `retry`.
+
+### Project webhook sources
+
+To receive a delivery as an event instead of requesting a watch sweep, declare a webhook trigger on a completion-only Starlark target with a concrete `repo`:
+
+```starlark
+hook = source.webhook(
+    name = "notice",
+    path = "/api/webhooks/acme/widget/notice",
+    secret_ref = storm.env_secret("WIDGET_WEBHOOK_SECRET"),
+    verify = "hmac_sha256",
+)
+# In the flowset that contains the target:
+# triggers = [storm.trigger(target = receive_notice, source = hook)],
+```
+
+The path must name the target's repository and the source. Only the registered project's trusted, reconciled Stormfile can bind this endpoint. If the project's origin changes, the new origin's trusted ref must be fetched and reconciled before the endpoint accepts deliveries again. `stormfile_path = ""` binds no webhooks. Provision the declared secret in the `firestorm-web` environment (or use `storm.onepassword(...)`); `FIRESTORM_WATCH_SECRET` does not apply. The POST supports one declared verifier:
+
+- `hmac_sha256`: send `X-Hub-Signature-256: sha256=<hex>` or the raw hex in `X-Forgejo-Signature` / `X-Gitea-Signature`. Sign the exact request bytes. Native Forgejo deliveries can send all three headers together; every supplied alias must verify.
+- `bearer`: send `Authorization: Bearer <secret>`.
+
+`202` returns an `event_id` only after the raw body (at most 1 MiB) is committed. The dispatcher picks up pending receipts even after restart, using the bundle pinned at acceptance. In Starlark, `ctx.event` includes `kind = "webhook"`, `source`, `key` (the event ID as a string), `observed_at`, `manifest_id`, and `payload`. `payload_encoding` is `json` for decoded JSON or `base64` for other bodies. The flow may call only `ctx.actions.done` once; success or failure is recorded on the ingress row. A new authenticated POST, including a caller retry, is a new receipt.
 
 ### From another agent
 
@@ -293,13 +496,13 @@ A source's sweep does not start what it finds. It offers each item as a request,
 | `follow_up` | repair a conflict or red CI on an open pull request |
 | `new` | start new work: a repair, a burndown |
 
-Every tick it admits the waiting requests in the order the instance policy gives the classes, oldest first within a class, while the instance has agent slots and compute to spare, the request's job has a free slot of its own, and the policy's `admit()` hook does not hold it. A slot freed by a finished activation is filled from the queue on the next tick. A job's requests are replaced by its next sweep, and a request re-checks what it needs when it starts.
+Every tick the scheduler considers worker requests in the instance policy's class order, then by priority and age. Jobs enforce their own checkout slots and assignment allocations. Idle or paused sessions do not count toward active compute, but they retain their checkout leases and assignment reservations until released. Detached chats and storm heads have dedicated checkouts and bypass worker backpressure; detached chats are considered first. A job's requests are replaced by its next sweep, and a request re-checks what it needs when it starts.
 
 The **instance policy** is one Starlark file, versioned and edited at `/instance` like a job's graph; its first revision is the packaged `charts/instance.star`:
 
 ```python
-capacity(slots = 6, compute = 8)       # agents at once, and the compute units they may hold
-cost("critic", compute = 1)            # what one activation of a role holds; unnamed roles cost 1
+capacity(compute = 8)                 # active worker budget; capacity() disables the ceiling
+cost("critic", compute = 1)            # what one active worker holds; unnamed roles cost 1
 cost("mender", compute = 2)
 priority(["unblock", "review", "follow_up", "new"])
 
@@ -307,9 +510,21 @@ def admit(request, usage):             # optional: None admits, a string is why 
     return None
 ```
 
-`request` has `job`, `key`, `class`, `role`, `compute` and `waited_seconds`; `usage` has `slots`, `compute`, `slots_used`, `compute_used` and `running` (agents running per class). A revision that does not load is refused when it is saved; the dispatcher keeps the last one that did and reports the fault on the page. `/instance` and `/api/instance` show the policy and the queue: each waiting request, its class, and why it waits. So does the MCP `overview` tool.
+The compute ceiling and `admit()` apply to storm minions and standing watch workers, not chats or heads. Legacy `capacity(slots = ..., compute = ...)` revisions still load. The `slots` value remains available to existing hooks, but the scheduler no longer enforces it as an instance cap.
+
+`request` has `job`, `key`, `class`, `role`, `compute`, `priority` and `waited_seconds`; `usage` has `slots` (legacy setting), `compute` (budget), `slots_used` (active workers), `compute_used` and `running` (active workers per class). A revision that does not load is refused when it is saved; the dispatcher keeps the last usable revision and reports the fault. `/instance`, `/api/instance`, and MCP `overview` show the admission queue, active and idle session counts, and per-job checkout and allocation usage separately.
 
 A source may also cap its own work in progress. A `midden_flake_spans` source starts no new repair while `repair.max_open` of its pull requests are open; following them up is not limited.
+
+### Advisory slot tuning
+
+The dispatcher can call the optional `tune(sample)` hook in `instance.star` every 60 seconds, after admission. It costs no model calls and cannot launch work or change an override, the instance compute ceiling, or admission order. Existing instance policy revisions without the hook remain unchanged; an operator can opt in by saving a revision with the packaged hook.
+
+The advisor only samples enabled jobs bound to a successfully reconciled trusted Stormfile. A job needs an integer `storm.param` with explicit `min` and `max` bound solely to its worker `slots`; literals, shared bindings that change other fields or targets, legacy manifests without declaration metadata, and temporary or clamped overrides aren't candidates. An empty `stormfile_path` supplies no candidates. A legacy manifest gains the bounds metadata the next time its Stormfile is compiled.
+
+The packaged hook recommends a one-slot increase after two consecutive samples with at least 80% of worker slots active and queued work held by local slots alone. Both samples must have no recent provider retries, known pricing, and at most 40 credits spent. It recommends one fewer slot after two pressured samples (80 or more credits, at least two retries, or at least 10 seconds of provider backoff) only when neither `unblock` nor `review` work is waiting. Credit spend and provider pressure are per job over five minutes; active ratios and queued priority classes are from the current admission cycle. Unknown worker state suppresses either recommendation.
+
+Recommendations are held to the Stormfile bounds, recorded with the policy revision, both input samples and a reason in `tuner_proposal`, and subject to a ten-minute cooldown per job parameter. Identical advice isn't repeated for an unchanged setting. If an operator's later override matches a recommendation and the signals favor reversing it within 30 minutes of the proposal, the advisor can record a linked rollback recommendation for the previous effective value. It does not apply or reset that value. The latest sample is durable so a dispatcher restart does not discard cooldown or count stale cycles as consecutive.
 
 ## Configuration
 

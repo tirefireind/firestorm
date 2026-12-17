@@ -1,0 +1,334 @@
+/* Shared transcript and composer. Only the log scrolls; controls stay outside it. */
+body.standalone-session {
+  box-sizing: border-box;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  padding: 0 1rem;
+  overflow: hidden;
+}
+
+.session-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+}
+
+.session-labels {
+  font-size: .8rem;
+  padding: .2rem .5rem;
+  max-height: 25vh;
+  overflow: auto;
+}
+.session-labels summary { cursor: pointer; width: max-content; }
+.session-label-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .5rem;
+  margin: .25rem 0;
+}
+.session-label-fields select, .session-label-fields input { max-width: min(70vw, 24rem); }
+.session-label-fields span {
+  border: 1px solid currentColor;
+  border-radius: .35rem;
+  padding: .1rem .2rem;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.session-pane .log-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.session-pane .chat-log {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  box-sizing: border-box;
+  background: var(--tfi-white);
+  padding: .9rem .6rem;
+  margin-bottom: 1rem;
+}
+
+.session-pane .chat-log > * { flex-shrink: 0; }
+.session-pane .chat-log:not(.show-technical) .event-status { display: none; }
+.session-pane .chat-log .msg {
+  margin-bottom: 1rem;
+  display: flex;
+  flex-direction: column;
+  max-width: 80%;
+  align-self: flex-start;
+  text-align: left;
+}
+.session-pane .msg .role { font-size: .75rem; text-transform: uppercase; color: var(--tfi-orange-dark); }
+.session-pane .msg-user .role { color: var(--tfi-blue); }
+.session-pane .chat-log .msg-user { align-self: flex-end; }
+.session-pane .msg-head { display: flex; gap: .6rem; align-items: baseline; }
+.session-pane .msg-user .msg-head { justify-content: flex-end; }
+.session-pane .msg-stamp { font-size: .72rem; color: var(--tfi-dark-grey); text-decoration: none; }
+.session-pane .msg-stamp:hover { text-decoration: underline; }
+.session-pane .msg.permalinked .content { box-shadow: 0 0 0 3px var(--tfi-yellow); }
+.session-pane .msg .content {
+  background: var(--tfi-white);
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 8px;
+  padding: .5rem .8rem;
+  margin-top: .25rem;
+  overflow-wrap: anywhere;
+}
+.session-pane .msg-user .content { border-color: var(--tfi-blue); background: var(--tfi-cream); }
+.session-pane .msg-error .role { color: var(--tfi-red); }
+.session-pane .msg-error .content { border-color: var(--tfi-red); background: var(--tfi-cream); }
+.session-pane .content p, .session-pane .content ol, .session-pane .content ul { margin: .4rem 0; }
+.session-pane .content pre { overflow: auto; background: var(--tfi-cream); padding: .6rem; }
+.session-pane .content code { font-size: .9em; }
+.session-pane .notice {
+  align-self: stretch;
+  border-left: 4px solid var(--tfi-yellow);
+  padding: .6rem 1rem;
+  margin: .5rem 0;
+  background: var(--tfi-cream);
+}
+.session-pane .delivery, .session-pane .event-status {
+  color: var(--tfi-dark-grey);
+  font-size: .8rem;
+  align-self: stretch;
+  text-align: left;
+  margin-inline: 0;
+}
+.session-pane .budget-notice { color: var(--tfi-red); }
+.session-pane .event-status pre {
+  max-width: 100%;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-left: 0;
+}
+.session-pane .jump-bottom {
+  position: absolute;
+  left: 50%;
+  bottom: 1.4rem;
+  transform: translateX(-50%);
+  width: 2rem;
+  height: 2rem;
+  box-sizing: border-box;
+  border: 1px solid var(--tfi-orange-dark);
+  border-radius: 50%;
+  padding: 0;
+  background: var(--tfi-orange);
+  color: var(--tfi-white);
+  box-shadow: 0 1px 5px #0002;
+}
+.session-pane .jump-bottom:not([hidden]) { display: grid; place-items: center; }
+.session-pane .jump-bottom svg { display: block; width: 1.125rem; height: 1.125rem; }
+.session-pane .jump-bottom:hover { background: var(--tfi-orange-dark); }
+.session-pane .muted { color: var(--tfi-dark-grey); }
+.session-pane .composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  padding: .45rem .5rem .4rem;
+  margin-bottom: .5rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 14px;
+  background: var(--tfi-white);
+}
+.session-pane .composer-box:focus-within,
+.session-pane .composer-box.dragging { border-color: var(--tfi-orange); }
+.session-pane .composer-box.dragging { background: var(--tfi-cream); }
+.session-pane .composer-box textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  padding: .35rem .3rem;
+  resize: none;
+  max-height: 30dvh;
+  outline: none;
+}
+.session-pane .composer-toolbar { display: flex; align-items: center; gap: .45rem; min-height: 36px; }
+.session-pane .composer-toolbar .live-indicator { margin: 0 0 0 auto; flex: none; }
+.session-pane :is(.composer-attach, .composer-send) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.session-pane .composer-attach { border: 0; background: transparent; color: var(--tfi-dark-grey); -webkit-tap-highlight-color: transparent; }
+.session-pane .composer-attach:hover { color: var(--tfi-black); background: var(--tfi-cream); }
+.session-pane .composer-send:disabled { opacity: .5; }
+.session-pane :is(.composer-attach, .composer-send) svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.session-pane .context-ring {
+  display: block;
+  width: 22px;
+  height: 22px;
+  flex: none;
+}
+.session-pane .context-ring circle { fill: none; stroke-width: 3; }
+.session-pane .context-ring-track { stroke: var(--tfi-light-grey); }
+.session-pane .context-ring-fill { stroke: var(--tfi-orange-dark); stroke-linecap: round; transition: stroke-dashoffset .3s ease; }
+.session-pane .context-ring[data-known=false] .context-ring-fill { opacity: 0; }
+.session-pane .msg-streaming .content { white-space: pre-wrap; }
+.session-pane .attachment-tray:not([hidden]) { display: flex; flex-wrap: wrap; gap: .35rem; }
+.session-pane :is(.selected-image, .file-chip) {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: .15rem .3rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 5px;
+  background: var(--tfi-white);
+  font-size: .8rem;
+}
+.session-pane .selected-image img { width: 1.4rem; height: 1.4rem; object-fit: cover; border-radius: 2px; }
+.session-pane :is(.selected-image, .file-chip) span { max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-pane :is(.selected-image, .file-chip) button { flex: none; font: inherit; padding: .05rem .35rem; }
+.session-pane .attachment.file-chip { flex-direction: row; }
+.session-pane .attachment {
+  display: inline-flex;
+  flex-direction: column;
+  vertical-align: top;
+  max-width: 220px;
+  margin: .4rem .4rem .1rem 0;
+  font-size: .75rem;
+}
+.session-pane .attachment img {
+  max-width: 220px;
+  max-height: 180px;
+  object-fit: contain;
+  background: var(--tfi-cream);
+}
+.session-pane .attachment span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-pane .tool-event pre { max-height: 40vh; overflow: auto; }
+.session-pane .firestorm-update pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+}
+.session-pane .consultation-card {
+  align-self: stretch;
+  text-align: left;
+  border-left: 4px solid var(--tfi-yellow);
+  padding: .75rem 1rem;
+  margin: .6rem 0;
+  background: var(--tfi-cream);
+  overflow-wrap: anywhere;
+}
+.session-pane .question-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 1rem;
+  margin-bottom: .5rem;
+}
+.session-pane .question-header button { flex: none; }
+.session-pane .question-header strong { display: block; flex: 1; }
+.session-pane .consultation-card p { margin: .45rem 0; }
+.session-pane .consultation-card textarea {
+  display: block;
+  width: 100%;
+  font: inherit;
+  padding: .5rem;
+  border: 1px solid var(--tfi-light-grey);
+  background: var(--tfi-white);
+}
+.session-pane .question-options { margin: .65rem 0; }
+.session-pane .question-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: .55rem 0;
+  border-top: 1px solid var(--tfi-light-grey);
+}
+.session-pane .question-option p { font-size: .85rem; color: var(--tfi-dark-grey); }
+.session-pane .question-option button { flex: none; white-space: nowrap; }
+.session-pane .question-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: .75rem;
+  margin-top: .5rem;
+}
+.session-pane .question-actions textarea { flex: 1; min-width: 0; }
+.session-pane .question-actions button { flex: none; }
+.session-pane .question-feedback { color: var(--tfi-red); }
+.session-pane #composer-status { margin: .1rem 0; }
+.session-pane #composer-status:empty { display: none; }
+.session-pane .suggestion-summary { font-weight: 600; }
+.session-pane .suggestion-summary.recommended { color: var(--tfi-orange-dark); font-weight: 700; }
+.session-pane #tool-count, .session-pane #pending-tools { font-size: .8rem; color: var(--tfi-dark-grey); }
+.session-pane #tool-count[hidden], .session-pane #pending-tools[hidden] { display: none; }
+.session-pane #tool-count { margin: .1rem 0; }
+.session-pane #pending-tools {
+  flex: none;
+  align-self: stretch;
+  overflow-wrap: anywhere;
+  margin: 0 0 .35rem;
+  padding: 0 .25rem .2rem;
+}
+.session-pane .pending-tool {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: .55rem;
+  margin-top: .2rem;
+}
+.session-pane .pending-tool summary { cursor: pointer; }
+.session-pane .pending-tool pre { max-height: 8rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
+.session-pane .pending-tool button { font: inherit; padding: .1rem .35rem; }
+.session-pane .chat-model {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: .78rem;
+  color: var(--tfi-dark-grey);
+}
+
+@media (max-width: 760px) {
+  .session-pane .composer-box {
+    margin-bottom: calc(.4rem + env(safe-area-inset-bottom));
+  }
+  .session-pane .composer-box textarea {
+    field-sizing: content;
+    font-size: max(16px, 1em);
+    min-height: 2.8rem;
+    max-height: 28dvh;
+  }
+  /* Keep the state text accessible while showing only its dot in the phone toolbar. */
+  .session-pane .composer-toolbar .live-indicator { font-size: 0; gap: 0; }
+  .session-pane .composer-toolbar .live-indicator::before { width: .75rem; height: .75rem; }
+  .session-pane .chat-log { padding: .6rem .4rem; margin-bottom: .4rem; }
+  .session-pane .chat-log .msg { max-width: 100%; margin-bottom: .7rem; }
+  .session-pane .chat-log .msg-user { max-width: 88%; }
+}

@@ -18,7 +18,9 @@ from firestorm.bundles.binding import standing_targets
 from firestorm.bundles.cli import main
 from firestorm.bundles.manifest import BundleError, build_stormfile, check, install, read, write
 from firestorm.bundles.prompt_fragments import fragment
+from firestorm.bundles.runtime import FlowHost, record
 from firestorm.bundles.stormfile import StormfileError, evaluate
+from firestorm.watch.config import WatchConfig
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light"
 STORMFILE = FIXTURE / "Stormfile"
@@ -50,6 +52,38 @@ critic = actor_bundle(name = "critic", role = "critic", model = ModelRef("openai
 review = review_minion(name = "review", repo = REPO, critic = critic, identity = REVIEWER{extra})
 apply([flowset(name = "small", flows = [review])])
 """
+
+
+@pytest.mark.parametrize(
+    ("trusted", "base"), [("trunk", "trunk"), ("main", "main"), ("main", "trunk"), ("main", "refs/heads/main")]
+)
+def test_review_auto_merge_refuses_human_gated_branches(tmp_path: Path, trusted: str, base: str) -> None:
+    with pytest.raises(ValueError, match="auto_merge_bases.*human-gated"):
+        WatchConfig(
+            "review", "https://forge", "o/r", "ssh://forge/o/r.git", "env:REVIEWER",
+            trusted_ref=trusted, auto_merge_bases=(base,),
+        )
+    source = REVIEW_ONLY.replace(
+        'clone = "ssh://forge/o/r.git")', f'clone = "ssh://forge/o/r.git", trusted_ref = "{trusted}")'
+    )
+    stormfile = _project(tmp_path, source.format(extra=f', auto_merge_bases = ["{base}"]'))
+    with pytest.raises(BundleError, match="auto_merge_bases.*human-gated"):
+        build_stormfile(stormfile)
+
+
+def test_review_auto_rebase_bases_must_also_be_auto_merge_bases(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="auto_rebase_bases must be a subset"):
+        WatchConfig(
+            "review",
+            "https://forge",
+            "o/r",
+            "ssh://forge/o/r.git",
+            "env:REVIEWER",
+            auto_rebase_bases=("arrdem/integration",),
+        )
+    stormfile = _project(tmp_path, REVIEW_ONLY.format(extra=', auto_rebase_bases = ["arrdem/integration"]'))
+    with pytest.raises(BundleError, match="auto_rebase_bases must be a subset"):
+        build_stormfile(stormfile)
 
 
 def test_the_contact_light_stormfile_builds_to_its_flows_as_data() -> None:
@@ -113,6 +147,24 @@ def test_runtime_policies_are_pinned_with_the_watched_targets() -> None:
     assert bundle.manifest["prelude"] in bundle.layers
     assert bundle.manifest["machine_prelude"] in bundle.layers
     assert all("reflexes" not in flow and "secrets" not in flow for flow in flows.values())
+
+
+def test_a_stormfile_can_pin_its_own_review_repair_policy(tmp_path: Path) -> None:
+    default = build_stormfile(STORMFILE)
+    default_hook = _flows(default)["cl-review"]["attr"]["on_verdict"]
+    assert default_hook["name"] == "on_verdict"
+    assert default.manifest["modules"][default_hook["label"]] in default.layers
+
+    path = _project(tmp_path, REVIEW_ONLY.replace(
+        "{extra}", ', max_repairs = 1, on_verdict = storm.function(":repair.star", "route")',
+    ))
+    (tmp_path / "repair.star").write_text(
+        'def route(facts):\n    if facts.pr != 27:\n        fail("expected PR 27")\n    return {"action": "ignore"}\n',
+    )
+    bundle = build_stormfile(path)
+    attributes = _flows(bundle)["review"]["attr"]
+    assert attributes["max_repairs"] == 1
+    assert FlowHost(bundle).call(attributes["on_verdict"], record(pr=27)) == {"action": "ignore"}
 
 
 def test_prime_instruction_templates_are_content_addressed(tmp_path: Path) -> None:

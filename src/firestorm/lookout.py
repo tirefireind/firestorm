@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
+from anyio import CapacityLimiter, to_thread
 from firestorm._watch_queries import Queries as WatchQueries
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -35,6 +36,8 @@ from starlette.types import Receive, Scope, Send
 
 from firestorm import storms
 from firestorm.connections import read_only
+from firestorm.mailbox_view import snapshot as mailbox_snapshot
+from firestorm.mailbox_view import snapshots as mailbox_snapshots
 from firestorm.statechart import StateChart
 from firestorm.store import watched
 from firestorm.watch import commands, duty_records
@@ -128,7 +131,7 @@ def read_cross_storm_claims(path: Path | None, store: Any, *, watch_ids: set[str
     }
     if path is None or not path.is_file() or not active:
         return empty
-    with closing(read_only(path)) as db:
+    with closing(read_only(path, database="dispatch")) as db:
         try:
             q = WatchQueries(db)
             branch_rows = [r for r in q.all_supervisor_branches().fetchall() if r.watch_id in active]
@@ -230,6 +233,10 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
 
+    # One mailbox scan at a time per Lookout. Each worker opens and closes its own
+    # read-only Dispatch connection; the console Store stays on the event loop.
+    mailbox_reads = CapacityLimiter(1)
+
     def watch_ids() -> list[str]:
         return [row["id"] for row in runtime().store.jobs() if watched(row["tracker"])]
 
@@ -260,35 +267,42 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
             if project is None or row["project"] == project
         ]
 
-    def storm_summary(row: dict[str, Any]) -> dict[str, Any]:
+    def storm_summary(row: dict[str, Any], mailbox: dict[str, Any] | None) -> dict[str, Any]:
         sessions = runtime().store.sessions(row["id"])
         return {
             **{key: row[key] for key in ("id", "title", "tracker", "state", "project", "project_forge")},
             "sessions": len(sessions),
             "running": sum(session["status"] == "running" for session in sessions),
+            "mailbox": mailbox,
         }
 
     @mcp.tool()
-    def storm(job_id: str) -> dict[str, Any]:
+    async def storm(job_id: str) -> dict[str, Any]:
         """Inspect a storm by its ID, including one waiting for its first dispatch."""
         store = runtime().store
         row = store.job(job_id)
         if not row or store.conversation_for_job(job_id):
             raise ValueError(f"no such storm: {job_id}")
-        result = storm_summary(row)
+        mailbox = await to_thread.run_sync(mailbox_snapshot, runtime().driver_path, job_id, limiter=mailbox_reads)
+        result = storm_summary(row, mailbox)
         if goal := commands.job_goal(store, job_id):
             result.update(goal=goal, subgoals=commands.job_subgoals(store, job_id))
         return result
 
     @mcp.tool()
-    def overview() -> dict:
+    async def overview() -> dict:
         """Every job Firestorm knows, with session counts; and for each watch, when and
         why it last swept, any error, its pull requests or flake spans per turn, and
         the reviews or repairs now running."""
-        store = runtime().store
+        current = runtime()
+        store = current.store
+        rows = store.jobs()
+        mailbox = await to_thread.run_sync(
+            mailbox_snapshots, current.driver_path, [row["id"] for row in rows], limiter=mailbox_reads
+        )
         jobs = []
-        for row in store.jobs():
-            job = storm_summary(row)
+        for row in rows:
+            job = storm_summary(row, mailbox[row["id"]] if mailbox is not None else None)
             if watched(row["tracker"]):
                 try:
                     status = watch_status(row["id"], cases=50)
@@ -342,6 +356,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
                     for key in ("policy_revision", "fault", "slots", "compute", "slots_used", "compute_used", "at")
                 }
                 | {
+                    **{key: queue[key] for key in ("activity", "resources") if key in queue},
                     "waiting": [
                         {
                             "job": row["job_id"],
@@ -352,7 +367,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
                             "why": f"{row['reason']}; {row['held']}",
                         }
                         for row in queue["waiting"]
-                    ]
+                    ],
                 }
                 if queue
                 else None
@@ -472,7 +487,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
                     peers.append(peer.id)
         cases, restack = [], None
         if path and path.is_file():
-            with closing(read_only(path)) as db:
+            with closing(read_only(path, database="dispatch")) as db:
                 queries = WatchQueries(db)
                 cases = [asdict(case) for case in queries.cases_for_pull(watch_id=watch_id, pr=number).fetchall()]
                 restack = queries.latest_lookout_rebase(
@@ -515,7 +530,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         session id. A span the last sweep did not see (closed since) has no turn."""
         status = watch_status(watch_id, cases=1)
         turn = next((item for item in status["spans"] if item["span"] == span), None)
-        with closing(read_only(runtime().driver_path)) as db:
+        with closing(read_only(runtime().driver_path, database="dispatch")) as db:
             cases = [
                 asdict(case) for case in WatchQueries(db).mend_cases_for_span(watch_id=watch_id, span=span).fetchall()
             ]
@@ -561,6 +576,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         store = runtime().store
         row = session_row(session_id)
         spent = store.uq.activation_spend(activation_id=session_id)
+        root = store.envelopes.active_root(session_id)
         try:
             result = store.activation_result(session_id, row["persona"])
         except ValueError:
@@ -596,6 +612,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
                 else None
             ),
             "spent": asdict(spent),
+            "plan_envelope": store.envelopes.usage(root) if root else None,
             # The workflow revision that started it: which graph, which prompt, which model.
             "launched_with": (
                 {

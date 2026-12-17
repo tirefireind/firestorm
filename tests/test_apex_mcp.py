@@ -3,18 +3,46 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
 from test_bundle_binding import SECRETS, apply
-from test_supervise import WORKING, Rig
+from test_supervise import DEFAULT_PROJECT, NOW, WORKING, Rig, register_test_project
 
+from firestorm import app as app_module
+from firestorm.bundles import reconcile
 from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.driver import main as dispatch
 from firestorm.mcp import apex_http_app, build_apex
+from firestorm.store import Store
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands
+
+
+def test_external_apex_can_dry_run_but_not_retire_someone_elses_legacy_helper(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    rig.start()
+    runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
+    tools = build_apex(runtime, repository=rig.service.config.repo_key)._tool_manager
+
+    def call(**arguments):
+        return asyncio.run(tools.call_tool("retire_legacy_helper", arguments))
+
+    own = commands.create_agent(rig.web, task="Investigate.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    assert call(conversation_id=own)["head"] is None
+    assert rig.web.job(own)["state"] == "running"
+    for owner, bounded, refusal in [
+        ("other-apex", False, "it started"),
+        (commands.EXTERNAL_APEX, True, "explicit finish receipt"),
+    ]:
+        other = commands.create_agent(rig.web, task="Investigate.", started_by=owner, bounded=bounded)["job_id"]
+        with pytest.raises(Exception, match=refusal):
+            call(conversation_id=other)
 
 
 def test_apex_reads_scoped_storms_and_queues_validated_tasks(tmp_path: Path) -> None:
@@ -24,7 +52,7 @@ def test_apex_reads_scoped_storms_and_queues_validated_tasks(tmp_path: Path) -> 
     rig.ask(head, "create_branch", branch=WORKING)
     rig.tick(5)
     repo = rig.service.config.repo_key
-    other = {**commands.packaged_project(), "name": "another/repo", "clone": "ssh://forge/another/repo.git"}
+    other = {**DEFAULT_PROJECT, "name": "another/repo", "clone": "ssh://forge/another/repo.git"}
     commands.create_supervisor(rig.web, name="other", title="Other scope", goal="Different repository.", project=other)
     runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
     server = build_apex(runtime, repository=repo)
@@ -185,7 +213,251 @@ def test_apex_queues_owner_messages_and_unblocks_a_plan_under_its_revision(tmp_p
     assert call("storm_inspect", job_id=conv_id)["mode"] == "implementer"
     assert call("consultations_list", job_id=conv_id)["consultations"] == []
     assert call("instance_policy")["revision"] >= 1
-    assert call("storm_lifecycle", action="close_conversation", job_id=conv_id)["state"] == "done"
+    assert call("storm_lifecycle", action="close_conversation", job_id=conv_id, force=True)["state"] == "done"
+
+
+def test_apex_captures_owner_sources_and_actors_recall_only_fresh_local_advice(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path)
+    activation, job = rig.start(), "sv-netauth"
+    checkout = tmp_path / "test_project_checkout"
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(checkout), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit() -> str:
+        git("add", "--all")
+        git("-c", "user.name=Tester", "-c", "user.email=test@example.test", "commit", "-m", "Update")
+        return git("rev-parse", "HEAD")
+
+    anchor = checkout / "check.py"
+    anchor.write_text("def check():\n    return 1\n")
+    (checkout / "notes.txt").write_text("Project notes anchor")
+    original_tip = commit()
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{checkout.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", DEFAULT_PROJECT["clone"])
+
+    runtime = app_module.Runtime.__new__(app_module.Runtime)
+    runtime.store, runtime.driver_path = rig.web, rig.dispatch_path
+    runtime.runner_root = tmp_path / "bridge"
+    runtime.owner_question_ttl = 3600
+    runtime.chart = app_module.StateChart("charts/consultation.star")
+    runtime.chart.load()
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    apex = build_apex(runtime, repository=rig.service.config.repo_key)._tool_manager
+
+    def capture(**kwargs):
+        defaults = {"role": "supervisor", "topic": "checks", "body": "Keep this check", "path": "check.py"}
+        return asyncio.run(apex.call_tool("direction_capture", defaults | kwargs))
+
+    def register_token(session: str) -> dict[str, str]:
+        token_file = runtime.runner_root / session / "activation.token"
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text(session + "-token")
+        return {"Authorization": "Bearer " + token_file.read_text()}
+
+    client = TestClient(app_module.app)
+    headers = register_token(activation)
+
+    def recall(session=activation, auth=headers, **kwargs):
+        response = client.post(
+            "/api/agent/directions",
+            json={"activation_id": session, "topic": "checks", "text": "check"} | kwargs,
+            headers=auth,
+        )
+        assert response.status_code == 200, response.text
+        return {kind: [row["id"] for row in rows] for kind, rows in response.json()["result"].items()}
+
+    empty = {"directions": [], "failed_approaches": []}
+    question = asyncio.run(
+        runtime.question(
+            job,
+            "Check",
+            "Retain the check?",
+            session_id=activation,
+            details={
+                "decision_needed": "Keep this check?",
+                "understanding": "It catches a regression.",
+                "unresolved_reason": "It adds runtime.",
+                "options": [
+                    {"id": "retain", "label": "Retain", "consequence": "Preserve coverage", "recommended": True},
+                    {"id": "drop", "label": "Drop", "consequence": "Lose coverage", "recommended": False},
+                ],
+            },
+        )
+    )
+    consult = dict(
+        request_id="lesson", source_kind="consultation", source_ref=question, source_revision=1, symbol="check"
+    )
+    with pytest.raises(Exception, match="owner-resolved consultation"):
+        capture(**consult)
+    rig.web.answer_consultation_durable(
+        job_id=job, consultation_id=question, expected_revision=1, key="answer", option_id="retain"
+    )
+    assert recall() == empty  # Owner decisions are not promoted merely because they exist.
+    with pytest.raises(Exception, match="owner-resolved consultation"):
+        capture(**(consult | {"source_revision": 2}))
+    captured = capture(**consult)
+    assert captured["source"] == {"kind": "consultation", "ref": question, "revision": 1}
+    assert captured["verified_at"] == original_tip
+    assert capture(**consult)["id"] == captured["id"]
+    with pytest.raises(Exception, match="different direction capture"):
+        capture(**consult, body="Different lesson")
+    with pytest.raises(Exception, match="cannot verify direction anchor"):
+        capture(**(consult | {"request_id": "missing", "path": "missing.py"}))
+
+    def owner_message(job_id: str, session_id: str, key: str) -> str:
+        rig.web.queue_director_message(job_id, session_id, key, "Change the check")
+        assert rig.web.claim_session_message(key, session_id=session_id)
+        rig.web.finish_session_message_delivery(key, "accepted")
+        event = rig.web.append(session_id, job_id, "owner_message", {"command_id": key, "message": "Change the check"})
+        return str(event["seq"])
+
+    failed = capture(
+        request_id="failure",
+        source_kind="correction",
+        source_ref=owner_message(job, activation, "correction"),
+        body="Replace the check",
+        rejected_because="It lost coverage",
+        reconsider_if="Coverage is restored",
+    )
+    assert failed["state"] == "rejected" and failed["reconsider_if"] == "Coverage is restored"
+    note = capture(
+        request_id="note",
+        source_kind="recurring_note",
+        source_ref="test-coverage",
+        path="notes.txt",
+        body="Check the coverage report",
+    )
+    assert recall() == {"directions": [note["id"], captured["id"]], "failed_approaches": [failed["id"]]}
+    assert recall(text="replace") == {"directions": [], "failed_approaches": [failed["id"]]}
+
+    other = {
+        **DEFAULT_PROJECT,
+        "name": "another/repo",
+        "clone": DEFAULT_PROJECT["clone"].replace("contact-light/source", "another/repo"),
+    }
+    register_test_project(rig.web, tmp_path / "other-checkout", other)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{checkout.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", other["clone"])
+    commands.create_supervisor(rig.web, name="other", title="Other scope", goal="Different repository.", project=other)
+    rig.web.register_activation(
+        activation_id="other-session", job_id="sv-other", role="supervisor", task_ref="goal:other", tasking="Other"
+    )
+    foreign_message = owner_message("sv-other", "other-session", "foreign-correction")
+    foreign_args = dict(
+        request_id="foreign",
+        source_kind="correction",
+        source_ref=foreign_message,
+        role="supervisor",
+        topic="checks",
+        body="Check the other project",
+        path="notes.txt",
+    )
+    with pytest.raises(Exception, match="not a delivered director message in this project"):
+        capture(**foreign_args)
+    other_apex = build_apex(runtime, repository=f"{other['forge']}/{other['name']}")._tool_manager
+    foreign = asyncio.run(other_apex.call_tool("direction_capture", foreign_args))
+    assert recall("other-session", register_token("other-session")) == {
+        "directions": [foreign["id"]],
+        "failed_approaches": [],
+    }
+    rig.web.register_activation(activation_id="mender", job_id=job, role="mender", task_ref="task:1", tasking="Test")
+    assert recall("mender", register_token("mender")) == empty
+    assert (
+        client.post(
+            "/api/agent/directions",
+            json={"activation_id": activation, "topic": "checks", "role": "critic"},
+            headers=headers,
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/agent/directions", json={"activation_id": activation, "topic": "checks"}, headers={}
+        ).status_code
+        == 401
+    )
+
+    project = rig.web.project(DEFAULT_PROJECT["name"])
+    git("branch", "-m", "temporarily-missing")
+    reconcile.refresh_project_directions(rig.web, project, tmp_path)
+    assert recall() == empty  # A failed refresh withholds advice but does not expire it.
+    assert capture(**consult)["state"] == "active"
+    git("branch", "-m", "trunk")
+    reconcile.refresh_project_directions(rig.web, project, tmp_path)
+    anchor.write_text("def check():\n    return 2\n")
+    assert recall()["failed_approaches"] == [failed["id"]]  # Ignore uncommitted code.
+    new_tip = commit()
+    reconcile.refresh_project_directions(rig.web, project, tmp_path)
+    assert capture(**consult)["expired_at_sha"] == new_tip  # Swept before the next actor lookup.
+    assert recall() == {"directions": [note["id"]], "failed_approaches": []}
+
+
+def test_direction_refresh_timeout_does_not_stall_dispatch(tmp_path: Path, monkeypatch) -> None:
+    web_state = tmp_path / "web.sqlite3"
+    store = Store(web_state)
+    checkout = tmp_path / "checkout"
+    project = register_test_project(store, checkout)
+    anchor = "notes.txt"
+    (checkout / anchor).write_text("Keep this check\n")
+    git = ["git", "-C", str(checkout), "-c", "user.name=Tester", "-c", "user.email=test@example.test"]
+    subprocess.run([*git, "add", anchor], check=True)
+    subprocess.run([*git, "commit", "-qm", "Notes"], check=True)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{checkout.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", project["clone"])
+    source = reconcile.project_direction_source(project, tmp_path, refresh=True)
+    scope = {"role": "supervisor", "topic": "checks"}
+    row_id = store.directions.record(source, **scope, body="Keep this check", path=anchor)
+    assert store.directions.search(source, **scope)[0].id == row_id
+    # A changed clone origin must not reuse the previous origin's readiness marker.
+    replacement = reconcile.project_direction_source({**project, "clone": "ssh://forge/replacement.git"}, tmp_path)
+    assert store.directions.search(replacement, **scope) == []
+    config = tmp_path / "dispatch.json"
+    config.write_text(json.dumps({"instance_root": str(tmp_path), "web_state": str(web_state)}))
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        fetching, mailbox_ran = asyncio.Event(), asyncio.Event()
+        release, finished = Event(), Event()
+
+        def stalled_fetch(*_args, **_kwargs):
+            loop.call_soon_threadsafe(fetching.set)
+            release.wait(10)  # Release the simulated hang only after observing an unrelated dispatch tick.
+            finished.set()
+            raise subprocess.TimeoutExpired("git fetch", 60)
+
+        async def run_mailbox(_host):
+            if fetching.is_set() and not finished.is_set():
+                mailbox_ran.set()
+
+        monkeypatch.setattr(reconcile, "_fetch_mirror", stalled_fetch)
+        monkeypatch.setattr(dispatch.MailboxHost, "run_once", run_mailbox)
+        task = asyncio.create_task(dispatch._run(SimpleNamespace(config=config, once=False, interval=0.01)))
+        try:
+            await asyncio.wait_for(mailbox_ran.wait(), timeout=5)
+            assert not finished.is_set()
+            assert store.directions.search(source, **scope) == []
+            with pytest.raises(ValueError, match="refresh is already in progress"):
+                reconcile.project_direction_source(project, tmp_path, refresh=True)
+            [outcome] = reconcile.reconcile_status(tmp_path).values()
+            assert outcome["status"] == "absent" and outcome["standing_targets"] == []
+        finally:
+            release.set()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    try:
+        asyncio.run(exercise())
+        assert store.directions.search(source, **scope) == []
+        assert store.directions.inspect(source.project, row_id).state == "active"
+    finally:
+        store.db.close()
 
 
 def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_path: Path) -> None:
@@ -206,6 +478,10 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
     assert conversation["id"] == cid and conversation["sessions"] == []
     assert call("conversation_attach", conversation_id=cid, storm_id="sv-netauth")["storm_id"] == "sv-netauth"
     assert call("conversation_attach", conversation_id=cid)["storm_id"] is None
+    child = call("conversation_start", task="Inspect the vertex layout", parent_job_id=started["job_id"])
+    nested = call("conversation_inspect", conversation_id=child["conversation_id"])
+    assert nested["parent_job_id"] == started["job_id"] and nested["storm_id"] is None
+    assert call("conversation_close", conversation_id=child["conversation_id"])["state"] == "done"
 
     rig.web.register_activation(
         activation_id="apex-1",
@@ -229,6 +505,99 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
     with pytest.raises(Exception, match="needs an instance project configuration"):
         asyncio.run(other.call_tool("conversation_start", {"task": "Wrong forge"}))
 
-    assert call("conversation_close", conversation_id=cid)["state"] == "done"
+    with pytest.raises(Exception, match="busy or its runner is unavailable"):
+        call("close_conversation", conversation_id=cid)
+    assert call("close_conversation", conversation_id=cid, force=True)["state"] == "done"
     assert call("conversations_list")["conversations"] == []
-    assert call("conversations_list", include_closed=True)["conversations"][0]["id"] == cid
+    assert {row["id"] for row in call("conversations_list", include_closed=True)["conversations"]} == {
+        cid,
+        child["conversation_id"],
+    }
+
+
+@pytest.mark.parametrize("tool", ["close_conversation", "conversation_close", "storm_lifecycle"])
+def test_all_apex_close_tools_enforce_child_ownership_and_idleness(tmp_path: Path, monkeypatch, tool: str) -> None:
+    rig = Rig(tmp_path)
+    rig.start()
+    apextools = build_apex(
+        SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path), repository=rig.service.config.repo_key
+    )._tool_manager
+    # Use the same runner probe as the rest of the dispatcher tests.
+    idle_probe = commands.idle_conversation_sessions
+
+    async def probe(store, job_id, instance_root, *, driver=None):
+        return await idle_probe(store, job_id, instance_root, driver=rig.runners.driver)
+
+    monkeypatch.setattr(commands, "idle_conversation_sessions", probe)
+
+    def call(name, **arguments):
+        return asyncio.run(apextools.call_tool(name, arguments))
+
+    def close(cid, **kwargs):
+        if tool == "storm_lifecycle":
+            return call(tool, action="close_conversation", job_id=cid, **kwargs)
+        return call(tool, conversation_id=cid, **kwargs)
+
+    child = call("conversation_start", task="Implement a fix.")["conversation_id"]
+    rig.tick(0, service=rig.make(child))
+    [sid] = rig.web.active_conversation_sessions(child)
+    with pytest.raises(Exception, match="conversation is busy"):
+        close(child)
+    assert rig.web.conversation(child)["state"] == "running"
+
+    unrelated = commands.create_agent(rig.web, task="Independent work")["conversation_id"]
+    for force in (False, True):
+        with pytest.raises(Exception, match="only close a conversation it started"):
+            close(unrelated, force=force)
+    assert rig.web.conversation(unrelated)["state"] == "running"
+
+    rig.settle(sid)
+    assert close(child)["state"] == "done"
+
+    forced = call("conversation_start", task="Run another task.")["conversation_id"]
+    rig.tick(1, service=rig.make(forced))
+    assert rig.web.active_conversation_sessions(forced)
+    assert close(forced, force=True)["state"] == "done"
+
+
+def test_external_apex_close_rechecks_mail_accepted_during_idle_probe(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path, apex=True)
+    head = rig.start()
+    external = Store(rig.web.path, migrate=False)
+    apextools = build_apex(
+        SimpleNamespace(store=external, driver_path=rig.dispatch_path), repository=rig.service.config.repo_key
+    )._tool_manager
+
+    def call(name, **arguments):
+        return asyncio.run(apextools.call_tool(name, arguments))
+
+    child = call("conversation_start", task="Implement a fix.")["conversation_id"]
+    rig.tick(1, service=rig.make(child))
+    [sid] = rig.web.active_conversation_sessions(child)
+    rig.settle(sid)
+    rig.settle(head)
+    idle_probe = commands.idle_conversation_sessions
+    mailbox = rig.dispatch.watches.mailbox
+
+    async def probe(store, job_id, instance_root, *, driver=None):
+        assert not mailbox.has_pending(child)
+        idle = await idle_probe(store, job_id, instance_root, driver=rig.runners.driver)
+        assert idle == (sid,)
+        # The dispatcher accepts the send on its own connection before the external close commits.
+        rig.ask(head, "send_storm_message", job=child, message="Arrived during the probe.", message_id="racing-mail")
+        rig.web.submit_watch_trigger(rig.service.job_id, source="test")
+        await rig.service.run_once(now=NOW)
+        assert mailbox.get("racing-mail")["state"] == "queued"
+        return idle
+
+    monkeypatch.setattr(commands, "idle_conversation_sessions", probe)
+    with pytest.raises(Exception, match="pending actor mailbox messages"):
+        call("conversation_close", conversation_id=child)
+    assert rig.web.conversation(child)["state"] == "running"
+
+    # Force still skips the probe and pending-mail guard. New sends cannot cross a committed close.
+    assert call("conversation_close", conversation_id=child, force=True)["state"] == "done"
+    rig.ask(head, "send_storm_message", job=child, message="Too late.", message_id="late-mail")
+    rig.tick(2)
+    assert mailbox.get("late-mail") is None
+    assert "cannot send a new mailbox message to a closed conversation" in rig.told(head)

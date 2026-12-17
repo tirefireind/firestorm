@@ -197,6 +197,10 @@ def test_each_entry_is_repaired_by_one_pull_request_and_is_done_when_it_leaves_t
     rig.checkout.files[LEDGER] = ledger(other)
     rig.sweep(600)
     assert set(rig.turns()) == {other}
+    # A retired ledger is an empty successful reading, not the last nonempty one.
+    del rig.checkout.files[LEDGER]
+    assert rig.sweep(601)["sweep"] == {"reason": "trigger:test", "open": 0, "dispatched": [], "error": None}
+    assert rig.turns() == {}
 
 
 def test_a_reviewers_change_request_brings_the_same_session_back_with_this_workflows_prompt(tmp_path: Path):

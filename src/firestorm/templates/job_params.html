@@ -1,0 +1,63 @@
+{% macro display_value(value, kind) -%}
+  {%- if kind == 'model' and value is mapping and 'ref' in value -%}{{ value.ref }} · {{ value.thinking }}
+  {%- else -%}{{ value|tojson }}{%- endif -%}
+{%- endmacro %}
+<section class="tfi-box dynamic-params" aria-labelledby="dynamic-params-title" data-endpoint="/api/jobs/{{ job.id|urlencode }}/params">
+  <h2 id="dynamic-params-title">Dynamic parameters</h2>
+  <p>Overrides apply to this job. Trunk defines what can be changed and within which bounds.</p>
+  {% if not dynamic_params %}<p class="muted">This job has no dynamic parameters declared on trunk.</p>{% endif %}
+  {% if model_catalog %}<datalist id="dynamic-model-catalog">{% for model in model_catalog %}<option value="{{ model.provider }}/{{ model.model }}">{% endfor %}</datalist>{% endif %}
+  {% for name, param in dynamic_params.items() %}
+  {% set schema = param.schema %}{% set id = 'dynamic-param-' ~ name %}
+  <form class="dynamic-param" data-param="{{ name }}" data-kind="{{ schema.kind if schema else 'orphaned' }}">
+    <div>
+      <strong id="{{ id }}-label"><code>{{ name }}</code></strong>
+      {% if schema %}
+      {% if schema.doc %}<p>{{ schema.doc }}</p>{% endif %}
+      <p class="muted">Trunk default: <code>{{ display_value(schema.default, schema.kind) }}</code>{% if schema.min is not none %} · min {{ schema.min }}{% endif %}{% if schema.max is not none %} · max {{ schema.max }}{% endif %}</p>
+      {% endif %}
+      {% if param.status == 'clamped' %}
+      <p class="dynamic-param-notice"><strong>Clamped.</strong> The stored value no longer fits trunk’s bounds. The control shows the effective value.</p>
+      {% elif param.status == 'orphaned' %}
+      <p class="dynamic-param-notice"><strong>Orphaned.</strong> Trunk no longer declares this parameter for the job. Its override has no effect.</p>
+      {% endif %}
+      {% if param.override %}<p class="muted">Override: <code>{{ display_value(param.override.value, schema.kind if schema else none) }}</code> · {{ param.override.updated_by }} · {{ param.override.reason }}{% if param.override.expires_at %} · expires <time datetime="{{ param.override.expires_at }}">{{ param.override.expires_at }}</time>{% endif %}</p>{% endif %}
+    </div>
+    <div class="dynamic-param-actions">
+      {% if schema %}
+      {% if schema.kind == 'model' %}
+      <div class="dynamic-model-controls" role="group" aria-labelledby="{{ id }}-label">
+        <label>Model
+        {% if schema.allowed is not none %}
+        <select name="ref" data-allowed='{{ schema.allowed|tojson }}'>
+          {% for ref in schema.allowed|map(attribute='ref')|unique(case_sensitive=true) %}<option value="{{ ref }}"{% if ref == param.effective.ref %} selected{% endif %}>{{ ref }}</option>{% endfor %}
+        </select>
+        {% else %}
+        <input name="ref" list="dynamic-model-catalog" value="{{ param.effective.ref }}" required>
+        {% endif %}
+        </label>
+        <label>Thinking
+          <select name="thinking">
+            {% for effort in effort_levels %}<option value="{{ effort }}"{% if effort == param.effective.thinking %} selected{% endif %}>{{ effort }}</option>{% endfor %}
+          </select>
+        </label>
+      </div>
+      {% elif schema.kind in ['int', 'float'] %}
+      <input name="value" aria-labelledby="{{ id }}-label" type="number" step="{{ '1' if schema.kind == 'int' else 'any' }}" value="{{ param.effective }}"{% if schema.min is not none %} min="{{ schema.min }}"{% endif %}{% if schema.max is not none %} max="{{ schema.max }}"{% endif %} required>
+      {% elif schema.kind == 'bool' %}
+      <label><input name="value" type="checkbox" aria-labelledby="{{ id }}-label"{% if param.effective %} checked{% endif %}> Enabled</label>
+      {% elif schema.allowed is not none %}
+      <select name="value" aria-labelledby="{{ id }}-label">{% for option in schema.allowed %}<option value="{{ option }}"{% if option == param.effective %} selected{% endif %}>{{ option }}</option>{% endfor %}</select>
+      {% else %}
+      <input name="value" aria-labelledby="{{ id }}-label" value="{{ param.effective }}">
+      {% endif %}
+      {% endif %}
+      <div class="dynamic-param-buttons">
+        {% if schema %}<button type="submit">Save override</button>{% endif %}
+        {% if param.override %}<button type="button" data-reset>{{ 'Reset to trunk default' if schema else 'Remove orphaned override' }}</button>{% endif %}
+      </div>
+      <p class="dynamic-param-error" role="alert" hidden></p>
+    </div>
+  </form>
+  {% endfor %}
+</section>

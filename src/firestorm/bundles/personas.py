@@ -13,7 +13,7 @@ INTERACTIVE_IMPLEMENTER = "implementer"
 SOURCE_ROLES = ("critic", "mender", "supervisor", INTERACTIVE_IMPLEMENTER)
 ROLES = SOURCE_ROLES
 #: Roles that may work a job's tattle ledgers: the head plans in them and its menders report in them.
-LEDGER_ROLES = frozenset({"supervisor", "mender"})
+LEDGER_ROLES = frozenset({"supervisor", "mender", INTERACTIVE_IMPLEMENTER})
 #: Roles Firestorm starts for itself, bounded and with no persona of the job's: a prime's auditor.
 SEARCH = "search"
 DAEMON_ROLES = ("watchdog", SEARCH)
@@ -27,7 +27,7 @@ _LEGACY_PERSONAS: dict[str, dict[str, Any]] = {
     "critic": {
         "template": "prompts/critic.md.j2",
         "provider": "openai",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.2-sol",
         "thinking": "high",
         "parameters": {},
         "budget": {"max_elapsed_seconds": 7200},
@@ -35,7 +35,7 @@ _LEGACY_PERSONAS: dict[str, dict[str, Any]] = {
     "mender": {
         "template": "prompts/mender.md.j2",
         "provider": "openai",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.2-sol",
         "thinking": "high",
         "parameters": {},
         "budget": {"max_elapsed_seconds": 21600},
@@ -44,7 +44,7 @@ _LEGACY_PERSONAS: dict[str, dict[str, Any]] = {
     "supervisor": {
         "template": "prompts/prime.md.j2",
         "provider": "openai",
-        "model": "gpt-6-astra",
+        "model": "gpt-6.3-astra",
         "thinking": "high",
         "parameters": {},
         "budget": {},

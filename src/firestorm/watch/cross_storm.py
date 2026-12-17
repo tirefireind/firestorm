@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
 
+from firestorm.mailbox_policy import resolve_policy
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands
-from firestorm.watch.config import SUPERVISE
+from firestorm.watch.legacy_retirement import legacy_retirement
 
 #: The actions carried out here.
 ACTIONS = (
@@ -17,6 +20,7 @@ ACTIONS = (
     "create_storm",
     "start_conversation",
     "close_conversation",
+    "retire_legacy_helper",
     "answer_consultation",
     "pause_storm",
     "resume_storm",
@@ -65,7 +69,9 @@ def discards(work: Any, job: str, items: list[str], reason: str, superseded_by: 
     ]
 
 
-def carry_out(work: Any, action: str, payload: dict[str, Any], now: datetime) -> str:
+async def carry_out(
+    work: Any, action: str, payload: dict[str, Any], now: datetime, *, root_id: str | None = None
+) -> str:
     store, me = work.service.web_store, work.config.id
     if action == "start_conversation":
         chat_model = None
@@ -82,29 +88,35 @@ def carry_out(work: Any, action: str, payload: dict[str, Any], now: datetime) ->
             mode=payload["mode"],
             instance_root=work.service.instance_root,
             chat_model=chat_model,
+            started_by=me,
+            bounded=payload.get("bounded", False),
+            parent_job_id=me,
+            root_id=root_id,
         )
         if made["kind"] == "storm":
             return f"started the storm {made['job_id']}"
-        return f"started {payload['mode']} conversation {made['conversation_id']}"
+        kind = "bounded helper" if payload.get("bounded") else "conversation"
+        return f"started {payload['mode']} {kind} {made['conversation_id']}"
     if action == "create_storm":
-        from firestorm.bundles.binding import active_bundles, adapter, is_template  # noqa: PLC0415 -- bundles are optional
+        from firestorm.bundles.binding import available_templates  # noqa: PLC0415 -- bundles are optional
 
+        project_name = payload.get("project") or work.config.repo
+        project = store.project(project_name)
+        if not project or project.get("error"):
+            raise ValueError(f"{project_name} has no instance project configuration")
         template = payload.get("template")
         if template is not None:
-            primes = {
-                flow["name"]
-                for bundle in active_bundles(work.service.instance_root)
-                for flowset in bundle.manifest["flowsets"]
-                for flow in flowset["flows"]
-                if is_template(flow) and adapter(flow) == "prime"
-            }
-            if template not in primes:
-                raise ValueError(
-                    f"no applied bundle has a prime template {template}; it has {sorted(primes) or 'none'}"
+            eligible = {
+                item["name"]
+                for item in available_templates(
+                    work.service.instance_root, repository=(project["forge"].rstrip("/"), project["name"])
                 )
-        project = store.project(work.config.repo)
-        if not project or project.get("error") or project["forge"].rstrip("/") != work.config.forgejo_url.rstrip("/"):
-            raise ValueError(f"{work.config.repo} has no instance project configuration")
+            }
+            if template not in eligible:
+                raise ValueError(
+                    f"no applied bundle has an eligible prime template {template} for {project['name']}; "
+                    f"available: {sorted(eligible) or 'none'}"
+                )
         made = commands.create_supervisor(
             store,
             name=payload["name"],
@@ -113,13 +125,46 @@ def carry_out(work: Any, action: str, payload: dict[str, Any], now: datetime) ->
             project=project,
             instance_root=work.service.instance_root,
             template=template,
+            subgoals=payload.get("subgoals"),
+            parent_job_id=me,
+            root_id=root_id,
         )
-        if payload.get("subgoals"):
-            commands.set_job_subgoals(store, made["job_id"], payload["subgoals"], note=f"set by {me} at its start")
-        return f"started the storm {made['job_id']}: it runs on its own, from the project's prime template"
+        return f"started the storm {made['job_id']} for {project['name']}"
     target = payload["job"]
+    if action == "retire_legacy_helper":
+        return json.dumps(
+            await legacy_retirement(
+                store.state_path,
+                work.service.instance_root / "dispatch.sqlite3",
+                target,
+                caller=me,
+                expected_head=payload.get("expected_head"),
+                expected_event=payload.get("expected_event"),
+                evidence=payload.get("evidence"),
+                driver=work.service.driver,
+            ),
+            sort_keys=True,
+        )
+    if action == "close_conversation":
+        conversation = store.conversation(target) or store.conversation_for_job(target)
+        if not conversation:
+            raise ValueError(f"there is no conversation {target}")
+        if sid := payload.get("session_id"):
+            session = store.session(sid)
+            if not session or session["job_id"] != conversation["job_id"]:
+                raise ValueError("this conversation has no such session")
+        await commands.close_child_conversation(
+            store,
+            conversation,
+            caller=me,
+            instance_root=work.service.instance_root,
+            has_pending_mail=work.service.store.mailbox.has_pending,
+            force=payload.get("force", False),
+            driver=work.service.driver,
+        )
+        return f"closed conversation {conversation['id']}"
     conversation = None
-    if action in ("close_conversation", "answer_consultation", "send_storm_message"):
+    if action in ("answer_consultation", "send_storm_message"):
         conversation = store.conversation(target) or store.conversation_for_job(target)
     if conversation and conversation["job_id"] != me:
         job = conversation["job_id"]
@@ -138,21 +183,6 @@ def carry_out(work: Any, action: str, payload: dict[str, Any], now: datetime) ->
         )
         store.submit_watch_trigger(job, source=f"apex:{me}", reason=action)
         return said
-    if action == "close_conversation":
-        if conversation:
-            if sid := payload.get("session_id"):
-                session = store.session(sid)
-                if not session or session["job_id"] != job:
-                    raise ValueError("this conversation has no such session")
-            commands.close_conversation(store, conversation["id"])
-            return f"closed conversation {conversation['id']}"
-        sid = payload.get("session_id") or next(
-            (s["id"] for s in store.sessions(job) if s["status"] == "running"), None
-        )
-        if not sid:
-            raise ValueError(f"{job} has no running conversation session")
-        commands.close_implementer(store, job, sid)
-        return f"closed conversation {job} ({sid})"
     if action == "answer_consultation":
         res = store.answer_consultation_durable(
             job_id=job,
@@ -166,23 +196,38 @@ def carry_out(work: Any, action: str, payload: dict[str, Any], now: datetime) ->
         store.submit_watch_trigger(job, source=f"apex:{me}", reason="consultation answered")
         return f"consultation {res['consultation_id']} is now {res['state']}"
     if action == "send_storm_message":
-        cfg = commands.job_settings(store, job, instance_root=work.service.instance_root)
-        sid = payload.get("session_id")
-        if not sid and (conversation or cfg.interactive or cfg.apex or cfg.kind != SUPERVISE):
-            running = [session["id"] for session in store.sessions(job) if session["status"] == "running"]
-            if not running:
-                raise ValueError(f"{target} has no running session")
-            if len(running) > 1:
-                raise ValueError(f"{target} has multiple running sessions; specify session_id")
-            [sid] = running
+        # Only an explicit caller address pins an incarnation before admission.
+        # Unqualified actor mail must survive rotation while queued or parked.
+        sid = payload.get("session_id") or None
         if sid:
-            store.queue_director_message(
-                job, sid, f"msg:{me}:{sid}:{int(now.timestamp() * 1000)}", f"{me}: {payload['message']}"
+            session = store.session(sid)
+            if not session or session["job_id"] != job or session["status"] != "running":
+                raise ValueError("messages need a live session from the target storm")
+        mailbox = work.service.store.mailbox
+        # Resolve both endpoints from trusted bundle authority, even when the recipient
+        # was created earlier in this same sweep and has never had a WatchService bind.
+        for actor in (me, job):
+            mailbox.configure(actor, resolve_policy(store, work.service.instance_root, actor))
+        message_id = payload.get("message_id") or None
+        # Serialize conversation admission with idle close, including close from the external Apex.
+        admission = mailbox.console_admission(store.q.transaction(mode="IMMEDIATE")) if conversation else nullcontext()
+        with admission:
+            if conversation and store.conversation_closed(job) and not (message_id and mailbox.get(message_id)):
+                raise ValueError("cannot send a new mailbox message to a closed conversation")
+            result = mailbox.send(
+                me,
+                job,
+                {"message": f"{me}: {payload['message']}", "session_id": sid},
+                id=message_id,
+                kind=payload.get("kind") or "notice",
+                correlation_id=payload.get("correlation_id") or None,
+                parent_msg_id=payload.get("parent_msg_id") or None,
+                ttl_seconds=payload.get("ttl_seconds") or 3600,
+                now=now.timestamp(),
+                plan_root_id=root_id,
             )
-            return f"queued message for session {sid} in {target}"
-        work.records.event(job, f"{me} says: {payload['message']}", now)
-        store.submit_watch_trigger(job, source=f"apex:{me}", reason="storm message")
-        return f"told {job}; its prime hears it on its next wake"
+        store.submit_watch_trigger(job, source=f"apex:{me}", reason="actor mailbox message")
+        return json.dumps(result, sort_keys=True)
     if action == "steer_subgoals":
         subgoals = list(payload["subgoals"]) if "subgoals" in payload else commands.job_subgoals(store, job)
         if "remove" in payload:

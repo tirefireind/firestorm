@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -9,19 +10,23 @@ import shlex
 import shutil
 import subprocess
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import jinja2
 
 from firestorm.bundles.runtime import FlowError, record
+from firestorm.envelopes import pull_cause
 from firestorm.runtime.control_sandbox import forge_environment, shared_tool_cache
-from firestorm.watch.checkout import CheckoutError, Fetched, legacy_refresh_branch
-from firestorm.watch.forgejo import ForgejoError, PullRequest
+from firestorm.watch.checkout import CheckoutError, Fetched, legacy_refresh_branch, patch_id
+from firestorm.watch.config import WatchConfig, human_gated_ref
+from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
 from firestorm.watch.mend_policy import REBASE, PendingRebase
+from firestorm.watch.policy import hold, scope
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +92,13 @@ _PROMPT = jinja2.Environment(
 
 class GitRebase:
     def __init__(
-        self, path: Path, author: dict[str, str], *, cache_root: Path | None = None, skip_lfs: bool = False
+        self,
+        path: Path,
+        author: dict[str, str],
+        *,
+        cache_root: Path | None = None,
+        skip_lfs: bool = False,
+        isolated: bool = False,
     ) -> None:
         self.path = path.resolve()
         self.author = author
@@ -95,14 +106,20 @@ class GitRebase:
         self.clean_rebase = False
         self.net_tree = False
         self.dotslash_cache = shared_tool_cache(cache_root, "dotslash") if cache_root else None
-        self.env = {
-            **os.environ,
-            "GIT_EDITOR": "true",
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_COMMITTER_NAME": author["name"],
-            "GIT_COMMITTER_EMAIL": author["email"],
-            "PATH": f"{os.environ.get('PATH', os.defpath)}:{self.path / 'bin'}",
-        }
+        path_env = os.environ.get("PATH", os.defpath)
+        self.env = {key: value for key, value in os.environ.items() if not (isolated and key.startswith("GIT_"))}
+        self.env.update(
+            GIT_EDITOR="true",
+            GIT_TERMINAL_PROMPT="0",
+            GIT_COMMITTER_NAME=author["name"],
+            GIT_COMMITTER_EMAIL=author["email"],
+            PATH=path_env if isolated else f"{path_env}:{self.path / 'bin'}",
+        )
+        self.config_args: tuple[str, ...] = ()
+        if isolated:
+            # Never inherit a live checkout's index, refs, Git config or LFS/custom filters.
+            self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
+            self.config_args = ("-c", f"core.attributesFile={os.devnull}")
         if self.dotslash_cache:
             self.env["DOTSLASH_CACHE"] = str(self.dotslash_cache)
         if skip_lfs:
@@ -114,8 +131,11 @@ class GitRebase:
         allow: tuple[int, ...] = (0,),
         credentials: dict[str, str] | None = None,
         stdin: str | None = None,
+        committer_date: str | None = None,
     ) -> str:
         env = {**self.env, **forge_environment(credentials)} if credentials else self.env
+        if committer_date is not None:
+            env = {**env, "GIT_COMMITTER_DATE": committer_date}
         try:
             result = subprocess.run(
                 [
@@ -132,6 +152,7 @@ class GitRebase:
                     "rerere.enabled=false",
                     "-c",
                     "commit.gpgSign=false",
+                    *self.config_args,
                     *args,
                 ],
                 cwd=self.path,
@@ -169,6 +190,22 @@ class GitRebase:
         self.run("merge-base", "--is-ancestor", trusted_sha, "HEAD")
         if self.run("rev-list", "--merges", "--max-count=1", f"{trusted_sha}..HEAD").strip():
             raise CheckoutError("the replay introduced merge commits")
+        return self.run("rev-parse", "HEAD").strip()
+
+    def replay_detached(self, base_sha: str, merge_base: str, head_sha: str, *, committer_date: str) -> str:
+        self.run(
+            "rebase",
+            "--empty=drop",  # Don't keep a commit whose change is already in the new base.
+            "--no-autostash",
+            "--no-rebase-merges",
+            "--no-fork-point",
+            "--no-update-refs",
+            "--onto",
+            base_sha,
+            merge_base,
+            head_sha,
+            committer_date=committer_date,
+        )
         return self.run("rev-parse", "HEAD").strip()
 
     def prepare(self, fetched: Fetched, ledgers: tuple[str, ...]) -> list[str]:
@@ -365,22 +402,49 @@ class GitRebase:
             }
         paths = (".", *(f":(top,exclude,literal){name}" for name in sorted(excluded)))
 
-        def patch_id(commits: str) -> str:
-            patch = self.run(
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--binary",
-                "--unified=0",
-                commits,
-                "--",
-                *paths,
-            )
-            return self.run("patch-id", "--verbatim", stdin=patch).partition(" ")[0]
+        return patch_id(self.run, original, paths) == patch_id(self.run, rebased, paths)
 
-        return patch_id(original) == patch_id(rebased)
+    def review_patch_preserved(self, fork: str, head: str, base: str, candidate: str) -> bool:
+        """Stricter than patch-id: exact path, mode, and full pre/post image IDs.
+
+        Compare the nonempty net patch and the ordered, nonempty commit patches. This
+        permits unrelated base edits but rejects edits anywhere in a touched file,
+        even when a zero-context patch-id or Forgejo's combined diff says unchanged.
+        Raw tree deltas cover binary blobs without rendering or normalizing them.
+        """
+
+        def delta(old: str, new: str) -> str:
+            return self.run(
+                "diff-tree",
+                "--raw",
+                "--no-commit-id",
+                "--no-abbrev",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "-r",
+                "-z",
+                old,
+                new,
+                "--",
+            )
+
+        def series(old: str, new: str) -> list[str]:
+            rows = self.run("rev-list", "--parents", "--max-count=33", f"{old}..{new}").splitlines()
+            if not 1 <= len(rows) <= 32:
+                return []
+            parent, patches = old, []
+            for row in reversed(rows):
+                commit, *parents = row.split()
+                if parents != [parent] or not (patch := delta(parent, commit)):
+                    return []
+                patches.append(patch)
+                parent = commit
+            return patches
+
+        net = delta(fork, head)
+        return bool(
+            net and net == delta(base, candidate) and (old := series(fork, head)) and old == series(base, candidate)
+        )
 
     def candidate(self, fetched: Fetched, ledgers: tuple[str, ...] = ()) -> str | None:
         if any(
@@ -408,6 +472,348 @@ class GitRebase:
         if not changed <= allowed:
             raise CheckoutError("candidate edits paths outside the original PR and its ledgers or packages")
         return self.run("rev-parse", "HEAD").strip()
+
+
+@dataclass(frozen=True)
+class AutoRebaseResult:
+    outcome: str
+    detail: str
+    head_sha: str | None = None
+    handoff: dict[str, Any] | None = None
+
+
+def _approval(pr: PullRequest, reviews: list[Review], login: str) -> Review | None:
+    """Do not resurrect a prior approval behind a newer negative, unknown, or dismissed one."""
+    latest = max(
+        (review for review in reviews if review.user == login and review.state != "COMMENT"),
+        key=lambda review: (review.submitted_at, review.id),
+        default=None,
+    )
+    if (
+        latest
+        and latest.id > 0
+        and latest.user != pr.author
+        and latest.state == "APPROVED"
+        and not latest.dismissed
+        and latest.stale is False
+    ):
+        return latest
+    return None
+
+
+def _pins(pr: PullRequest) -> tuple[Any, ...]:
+    return pr.number, pr.head_repo, pr.head_ref, pr.head_sha, pr.base_repo, pr.base_ref, pr.base_sha
+
+
+def shares_open_branch(pr: PullRequest, pulls: list[PullRequest]) -> bool:
+    """Would rewriting this head also change or unstack another open PR?"""
+    head = (pr.head_repo, pr.head_ref)
+    return any(
+        other.number != pr.number and head in ((other.head_repo, other.head_ref), (other.base_repo, other.base_ref))
+        for other in pulls
+    )
+
+
+class HostAutoRebase:
+    """One plain Git replay per pinned integration PR snapshot, before review or repair."""
+
+    def __init__(self, review: Any) -> None:
+        self.review = review
+
+    def eligible(self, pr: PullRequest, protected: set[str], now: datetime) -> bool:
+        config = self.review.config
+        return (
+            not config.dry_run
+            and pr.state == "open"
+            and not pr.merged
+            and not pr.wip
+            and pr.head_repo == pr.base_repo == config.repo
+            and pr.base_ref in config.auto_rebase_bases
+            and pr.base_ref in config.auto_merge_bases
+            and not human_gated_ref(pr.base_ref, config.trusted_ref)
+            and bool(pr.head_ref)
+            and not pr.head_ref.startswith("refs/")
+            and not human_gated_ref(pr.head_ref, config.trusted_ref)
+            and pr.head_ref != pr.base_ref
+            and pr.head_ref not in {ref.removeprefix("refs/heads/") for ref in config.auto_merge_bases}
+            and pr.head_ref not in protected
+            and not legacy_refresh_branch(pr.head_ref)
+            and bool(SHA.fullmatch(pr.head_sha) and SHA.fullmatch(pr.base_sha))
+            and pr.head_sha != pr.base_sha
+            and not self.review.cases.pull_held(config.repo_key, pr.number)
+            and not hold(pr, now=now, policy=config.policy)[1]
+        )
+
+    def attempt(self, pr: PullRequest, protected: set[str], now: datetime) -> bool:
+        """Return true only when this sweep has replaced the head it observed."""
+        if not self.eligible(pr, protected, now) or self._active_repair(pr.head_ref):
+            return False
+        store, config = self.review.cases, self.review.config
+        # Claims are repo-wide, so two opted-in watches cannot both try the same snapshot.
+        with store.db:
+            claims = store.q.claim_auto_rebase(
+                repo=config.repo_key,
+                watch_id=config.id,
+                pr=pr.number,
+                head_sha=pr.head_sha,
+                base_sha=pr.base_sha,
+                at=now.isoformat(),
+            )
+            if not claims:
+                return False
+            [row] = claims
+            store.q.set_auto_rebase_feed_base(id=row.id, base_ref=pr.base_ref)
+        try:
+            result = self._run(pr, protected, now)
+        except ForgejoError as exc:
+            # Leave authenticated remote response bodies out of the public event feed.
+            status = f" (HTTP {exc.status})" if exc.status else ""
+            result = AutoRebaseResult("failed", f"Forgejo could not verify the pull or branches{status}")
+        except (CheckoutError, OSError, ValueError) as exc:
+            result = AutoRebaseResult("failed", str(exc)[:400])
+        with store.db:
+            store.q.finish_auto_rebase(
+                id=row.id,
+                at=now.isoformat(),
+                outcome=result.outcome,
+                detail=result.detail,
+                new_head_sha=result.head_sha,
+            )
+            if result.handoff:
+                store.q.put_auto_rebase_review_handoff(id=row.id, handoff=json.dumps(result.handoff))
+        return result.outcome == "rebased"
+
+    def _handoff_scope(self, pr: PullRequest, protected: set[str], now: datetime) -> bool:
+        review = self.review
+        bound = review.service.bound
+        target = bound.target or {}
+        # A custom flow owns its own dispatch. Acceptance certifies a delivery,
+        # not just a patch; its workflow must run on the new snapshot as usual.
+        if review.workflows.requires_acceptance() or (
+            bound.rule_workflow and target.get("implementation") and not target.get("adapter")
+        ):
+            return False
+        return (
+            self.eligible(pr, protected, now)
+            and scope(
+                pr,
+                now=now,
+                policy=review.config.policy,
+                chart=bound.turn_chart,
+            )
+            is None
+        )
+
+    def _prove_handoff(
+        self,
+        pr: PullRequest,
+        protected: set[str],
+        now: datetime,
+        git: GitRebase,
+        fork: str,
+        candidate: str,
+    ) -> dict[str, Any] | None:
+        review = self.review
+        if not self._handoff_scope(pr, protected, now):
+            return None
+        reviews = review.forgejo.reviews(pr.number)
+        approval = _approval(pr, reviews, review.config.login)
+        if not approval or approval.commit_id != pr.head_sha:
+            return None
+        if not (source := review.workflows.approval_snapshot(pr, approval, reviews)):
+            return None
+        source_id, reviewed_base, reviewed_fork = source
+        if (
+            not SHA.fullmatch(reviewed_base)
+            or (reviewed_fork is not None and reviewed_fork != fork)
+            or git.run("merge-base", "--all", reviewed_base, pr.head_sha).splitlines() != [fork]
+            or git.run("merge-base", "--all", reviewed_base, pr.base_sha).splitlines() != [reviewed_base]
+            or not git.review_patch_preserved(fork, pr.head_sha, pr.base_sha, candidate)
+        ):
+            return None
+        return {
+            "proof": "exact-tree-deltas-v1",
+            "source_review": approval.id,
+            "reviewer": approval.user,
+            "source_snapshot": source_id,
+            "reviewed_base": reviewed_base,
+            "patch_base": fork,
+            "head_ref": pr.head_ref,
+            "base_ref": pr.base_ref,
+        }
+
+    def carried_approval(
+        self, pr: PullRequest, protected: set[str], now: datetime, *, landing: bool = False,
+    ) -> str | None:
+        """Return auditable native evidence for exactly the published output snapshot."""
+        review = self.review
+        if pr.base_ref not in review.config.auto_rebase_bases or not self._handoff_scope(pr, protected, now):
+            return None
+        rows = list(
+            review.cases.q.auto_rebase_review_handoffs(
+                repo=review.config.repo_key,
+                watch_id=review.config.id,
+                pr=pr.number,
+                head_sha=pr.head_sha,
+                base_sha=pr.base_sha,
+            )
+        )
+        if len(rows) != 1:
+            return None
+        [row] = rows
+        receipt = json.loads(row.approval_handoff_json)
+        if (receipt.get("proof"), receipt.get("head_ref"), receipt.get("base_ref"), receipt.get("reviewer")) != (
+            "exact-tree-deltas-v1",
+            pr.head_ref,
+            pr.base_ref,
+            review.config.login,
+        ):
+            return None
+        try:
+            live = review.forgejo.pull(pr.number)
+            if _pins(live) != _pins(pr) or not self._handoff_scope(live, protected, now):
+                return None
+            approval = _approval(live, review.forgejo.reviews(pr.number), review.config.login)
+            if not approval or (approval.id, approval.commit_id) != (receipt["source_review"], row.head_sha):
+                return None
+            live = review.forgejo.pull(pr.number)
+            if _pins(live) != _pins(pr) or not self._handoff_scope(live, protected, now):
+                return None
+            # A PR observation can lag the actual ref. The merge API cannot pin this base.
+            if landing and review.forgejo.branch_head(pr.base_ref) != pr.base_sha:
+                return None
+        except ForgejoError:
+            return None
+        return f"Approval #{approval.id} at {row.head_sha[:10]} preserved by host rebase #{row.id} (exact tree deltas)"
+
+    def _active_repair(self, branch: str) -> bool:
+        return bool(
+            self.review.service.web_store.q.active_repair_on_branch(repo=self.review.config.repo_key, branch=branch)
+        )
+
+    def _run(self, pr: PullRequest, protected: set[str], now: datetime) -> AutoRebaseResult:
+        config, checkout, forge = self.review.config, self.review.checkout, self.review.forgejo
+        if not self.review.token:
+            raise CheckoutError("no Forgejo push credential")
+        account = {
+            "token": self.review.token,
+            "host": config.forgejo_url,
+            "repo": config.repo,
+            "user": config.login,
+            "name": config.author_name or config.login,
+            "email": config.author_email or f"{config.login}@users.noreply",
+        }
+        url = f"{config.forgejo_url.rstrip('/')}/{config.repo}.git"
+        branch, target = f"refs/heads/{pr.head_ref}", f"refs/heads/{pr.base_ref}"
+        checkout.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Both the new commits and the worktree administrative data belong to the scratch
+        # repo. TemporaryDirectory removes both, even when fetch, checkout or abort fails.
+        with TemporaryDirectory(prefix="auto-rebase-", dir=checkout.root) as scratch:
+            root = Path(scratch)
+            bare, worktree = root / "repo.git", root / "head"
+            GitRebase(root, account, isolated=True).run("init", "--bare", "--template=", str(bare))
+            repo = GitRebase(bare, account, isolated=True)
+            repo.run("check-ref-format", branch)
+            repo.run("check-ref-format", target)
+            # Reuse objects already in the watch's mirror, without writing to it or
+            # registering a linked worktree there. Fetch only the two pinned branches.
+            objects = checkout.repo.resolve() / "objects"
+            if objects.is_dir():
+                (bare / "objects/info/alternates").write_text(f"{objects}\n")
+            repo.run(
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-auto-maintenance",
+                url,
+                f"{branch}:refs/heads/pr-head",
+                f"{target}:refs/heads/pr-base",
+                credentials=account,
+            )
+            if repo.run("rev-parse", "pr-head", "pr-base").splitlines() != [pr.head_sha, pr.base_sha]:
+                raise CheckoutError("head or base moved before rebasing")
+            common = repo.run("merge-base", "--all", pr.base_sha, pr.head_sha).splitlines()
+            if common == [pr.base_sha]:
+                return AutoRebaseResult("noop", "head already contains base")
+            if len(common) != 1:
+                raise CheckoutError("pull request has no unique merge base")
+            # Opted-in bases are fast-forward integration branches. The fork is
+            # the common ancestor even if the base advanced before the PR opened.
+            [merge_base] = common
+            if repo.run("rev-list", "--merges", "-1", f"{merge_base}..{pr.head_sha}").strip():
+                raise CheckoutError("head has merge commits; a linear replay could drop changes")
+            if forge.writable_branch_head(pr.head_ref) != pr.head_sha:
+                raise CheckoutError("head is protected, non-writable or no longer current")
+            repo.run("worktree", "add", "--detach", str(worktree), pr.head_sha)
+            git = GitRebase(worktree, account, isolated=True)
+            if git.run("status", "--porcelain").strip():
+                raise CheckoutError("disposable worktree is dirty before rebasing")
+            # Replaying the same pinned history does not depend on the host clock.
+            stamps = repo.run("show", "--no-patch", "--format=%ct", pr.base_sha, pr.head_sha).split()
+            try:
+                candidate = git.replay_detached(
+                    pr.base_sha, merge_base, pr.head_sha, committer_date=f"@{max(map(int, stamps))} +0000"
+                )
+            except CheckoutError:
+                if not git.run("ls-files", "--unmerged").strip():
+                    raise
+                git.run("rebase", "--abort")
+                return AutoRebaseResult("conflict", "Git rebase stopped on unresolved paths")
+            if git.run("status", "--porcelain").strip():
+                raise CheckoutError("disposable worktree is dirty after rebasing")
+            git.run("merge-base", "--is-ancestor", pr.base_sha, candidate)
+            if candidate == pr.head_sha or not git.paths(pr.base_sha, candidate):
+                return AutoRebaseResult("noop", "rebase did not produce a new head with pull request changes")
+            try:
+                handoff = self._prove_handoff(pr, protected, now, git, merge_base, candidate)
+            except (CheckoutError, ForgejoError, ValueError) as exc:
+                log.debug("optional review handoff proof unavailable for #%s: %s", pr.number, type(exc).__name__)
+                handoff = None
+            live = forge.pull(pr.number)
+            if (
+                not self.eligible(live, protected, now)
+                or _pins(live) != _pins(pr)
+                or shares_open_branch(live, forge.open_pulls())
+                or forge.branch_head(pr.base_ref) != pr.base_sha
+                or forge.writable_branch_head(pr.head_ref) != pr.head_sha
+            ):
+                raise CheckoutError("head, base or rewrite eligibility changed before publication")
+            # Repair activation and this synchronous publication run in the dispatcher.
+            if self._active_repair(pr.head_ref):
+                raise CheckoutError("an active repair took ownership of the branch before publication")
+            pushed = git.run(
+                "push",
+                "--porcelain",
+                "--no-verify",
+                f"--force-with-lease={branch}:{pr.head_sha}",
+                url,
+                f"{candidate}:{branch}",
+                credentials=account,
+            )
+            # Git can exit zero without checking the lease if another pusher has
+            # already written the exact deterministic output. That is not our push.
+            if not any(line.startswith(f"+\t{candidate}:{branch}\t") for line in pushed.splitlines()):
+                return AutoRebaseResult("rebased", "Git did not report a forced ref update; no review handoff", candidate)
+        return AutoRebaseResult("rebased", "Git replayed the head onto the pinned base", candidate, handoff)
+
+
+def supervisor_rebase_allowed(config: WatchConfig, pr: PullRequest) -> bool:
+    prefix = config.policy.branch_prefix
+    namespace = prefix.rpartition("/")[0] + "/" if "/" in prefix else prefix
+    return (
+        pr.state == "open"
+        and not pr.merged
+        and not pr.wip
+        and pr.author == config.login
+        and pr.head_repo == pr.base_repo == config.repo
+        and pr.head_ref != pr.base_ref
+        and pr.head_ref != config.trusted_ref
+        and not legacy_refresh_branch(pr.head_ref)
+        and pr.head_ref.startswith(namespace)
+        and ".." not in pr.head_ref
+        and "//" not in pr.head_ref
+        and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]+", pr.head_ref))
+    )
 
 
 class Rebasing:
@@ -498,6 +904,7 @@ class Rebasing:
             raise ValueError("rebase needs full head and base commits")
         with self.store.db:
             self.store.q.remember_rebase(span=span, updated_at=now.isoformat(), **key)
+            self.store.q.set_rebase_feed_base(base_ref=pr.base_ref, **key)
             self.store.q.reopen_stale_rebase(span=span, at=now.isoformat(), **key)
             if requested:
                 self.store.q.mark_rebase_requested(**key)
@@ -549,23 +956,7 @@ class Rebasing:
         return {"base_sha": row.base_sha, "detail": row.detail}
 
     def allowed(self, pr: PullRequest) -> bool:
-        config = self.mending.config
-        prefix = config.policy.branch_prefix
-        namespace = prefix.rpartition("/")[0] + "/" if "/" in prefix else prefix
-        return (
-            pr.state == "open"
-            and not pr.merged
-            and not pr.wip
-            and pr.author == config.login
-            and pr.head_repo == pr.base_repo == config.repo
-            and pr.head_ref != pr.base_ref
-            and pr.head_ref != config.trusted_ref
-            and not legacy_refresh_branch(pr.head_ref)
-            and pr.head_ref.startswith(namespace)
-            and ".." not in pr.head_ref
-            and "//" not in pr.head_ref
-            and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]+", pr.head_ref))
-        )
+        return supervisor_rebase_allowed(self.mending.config, pr)
 
     def queued(self, span: int, pulls: list[Any], now: datetime) -> PendingRebase | None:
         if not self.mending.config.rebase:
@@ -655,6 +1046,10 @@ class Rebasing:
             if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
                 raise CheckoutError("head or base moved before restacking")
             fetched = self.with_fork(pr, fetched, now)
+            with self.store.db:
+                self.store.q.remember_rebase_fork(
+                    watch_id=row.watch_id, pr=row.pr, head_sha=row.head_sha, base_sha=row.base_sha, fork_sha=fetched.fork,
+                )
             checkout.checkout_at(worktree, pr.head_sha)
             account = self.mending._forge_account()
             git = GitRebase(worktree, account, cache_root=self.service.instance_root / "cache")
@@ -836,6 +1231,8 @@ class Rebasing:
             activation_id=activation,
             task_ref=f"span:{span.id}@{pr.head_sha}",
             tasking=f"Resolve rebase conflicts for #{pr.number}",
+            root_id=self.service.web_store.envelopes.pull_root(config.repo_key, config.repo, pr),
+            causes=(pull_cause(config.repo_key, pr.number),),
             worktree=worktree,
             context={},
             record=record,

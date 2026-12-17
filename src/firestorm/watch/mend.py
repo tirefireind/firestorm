@@ -8,11 +8,13 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+from firestorm.bundles.binding import target_scope
 from firestorm.bundles.prompt_fragments import director_context, fragment
+from firestorm.envelopes import branch_cause, pull_cause
 from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.ci_triage import TriageResult, classify_ci_failure
 from firestorm.watch.config import MEND, SUPERVISE, WatchConfig, resolve_credential
-from firestorm.watch.forgejo import ForgejoError, PullRequest, failed_action_runs
+from firestorm.watch.forgejo import ForgejoError, PullRequest, Review, failed_action_runs
 from firestorm.watch.ledger import LedgerItems
 from firestorm.watch.mend_policy import (
     CONFLICT,
@@ -32,7 +34,9 @@ from firestorm.watch.mend_policy import (
 from firestorm.watch.midden import MiddenError, Span
 from firestorm.watch.policy import verdicts_at_head
 from firestorm.watch.rebase import Rebasing
+from firestorm.watch.review_snapshot import review_base_matches
 from firestorm.watch.scheduler import Request
+from firestorm.watch.sources import SnapshotPoll, read_snapshot
 
 _NEW_TEST = re.compile(
     r"\b(?:add|write|create|include|introduce)\s+(?:(?:a|an|one|new|focused|targeted)\s+)*"
@@ -52,7 +56,15 @@ def _requests_new_test(brief: str) -> bool:
 class Mending:
     owed = "an outcome"
 
-    def __init__(self, service: Any, config: WatchConfig, *, items: Any = None, role: str | None = None) -> None:
+    def __init__(
+        self,
+        service: Any,
+        config: WatchConfig,
+        *,
+        items: Any = None,
+        role: str | None = None,
+        checkout_root: Path | None = None,
+    ) -> None:
         self.service = service
         #: The role repairs are activations of: the source's first unless it starts several.
         self.role = role or config.role
@@ -64,7 +76,8 @@ class Mending:
         login = self.forgejo.whoami()
         if login != config.login:
             raise ValueError(f"the credential authenticates as {login!r}, not {config.login!r}")
-        self.checkout = service.checkout_for(config, service.instance_root / "watch" / service.job_id)
+        root = checkout_root or service.instance_root / "watch" / service.job_id
+        self.checkout = service.checkout_for(config, root)
         # Where the items come from: midden's flake spans, a sinbin ledger in the repository,
         # or what the source that owns this machinery hands it.
         self.items = (
@@ -146,6 +159,23 @@ class Mending:
     def _is_repair(self, pr: PullRequest, bases: set[str] | None = None) -> bool:
         return pr.author == self.config.login and pr.base_ref in (bases or {self.config.trusted_ref})
 
+    def _review_applies(self, pr: PullRequest, review: Review) -> bool:
+        if review.state != "REQUEST_CHANGES" or review.commit_id != pr.head_sha:
+            return True  # Other verdicts and historical reviews do not request work on this patch.
+        config = self.config
+        try:
+            return review_base_matches(
+                pr, review, self.service.store, self.checkout, config.trusted_ref, repo_key=config.repo_key,
+            )
+        except (CheckoutError, ForgejoError):
+            return False  # An unverified review must not prevent independent CI or conflict work.
+
+    def _verdicts(self, pr: PullRequest, reviews: list[Review]) -> list[Review]:
+        equivalents = self.service.store.equivalent_heads(self.config.repo_key, pr.number, pr.head_sha)
+        selected = verdicts_at_head(reviews, pr.head_sha, equivalents, select=self.service.bound.review_verdicts)
+        # Don't revive a reviewer's older verdict by dropping a checked snapshot before selection.
+        return [review for review in selected.values() if self._review_applies(pr, review)]
+
     def _repair_pulls(self, span: Span, opened: list[PullRequest], now: datetime) -> list[RepairPull]:
         """Every pull request that set out to repair this span: the open ones the forge
         shows on the span's branch, and the ones earlier menders reported, as they are now.
@@ -160,17 +190,15 @@ class Mending:
         pulls = []
         for pr in sorted(found.values(), key=lambda pr: pr.number):
             state = "merged" if pr.merged else "open" if pr.state == "open" else "closed"
+            if state == "merged":
+                self.service.web_store.topics.pr_merged(
+                    self.config.forgejo_url, self.config.repo, pr, now, watch_id=self.config.id
+                )
             if state in {"open", "merged"} and self._is_repair(pr, {self.base(span)}):
                 self.clear_wip(span.id)
             seen = {}
             if state == "open":
-                equivalents = self.service.store.equivalent_heads(self.config.repo_key, pr.number, pr.head_sha)
-                verdicts = verdicts_at_head(
-                    self.forgejo.reviews(pr.number),
-                    pr.head_sha,
-                    equivalents,
-                    select=self.service.bound.review_verdicts,
-                )
+                verdicts = self._verdicts(pr, self.forgejo.reviews(pr.number))
                 ci_state, contexts = self.forgejo.ci(pr.head_sha)
                 if ci_state in FAILING and callable(getattr(self.forgejo, "failed_job_logs", None)):
                     run_ids = failed_action_runs(self.config.forgejo_url, self.config.repo, contexts)
@@ -180,7 +208,7 @@ class Mending:
                     head_sha=pr.head_sha,
                     mergeable=not self.rebases.has_conflict(pr),
                     labels=pr.labels,
-                    verdicts=tuple(Verdict(item.user, item.state, pr.head_sha) for item in verdicts.values()),
+                    verdicts=tuple(Verdict(item.user, item.state, pr.head_sha) for item in verdicts),
                     ci_state=ci_state,
                     ci_logs=(pr.number, pr.head_sha) in self._failed_ci,
                     active_hold=self.service.store.pull_held(self.config.repo_key, pr.number),
@@ -221,7 +249,9 @@ class Mending:
         else:
             raise ValueError("mend decision requested CI for a pull that is not open")
         self.service.store.record_decision(
-            config.id, f"span:{span.id}", pr.head_sha, decision.trace, now, phase="inspect"
+            config.id, f"span:{span.id}", pr.head_sha, decision.trace, now, phase="inspect",
+            invoked_from=(getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
+            target_scope=target_scope(getattr(self.service.bound, "target", None)),
         )
 
         contexts, run_ids = self._failed_ci[(pr.number, pr.head_sha)]
@@ -265,11 +295,14 @@ class Mending:
         )
         return decision
 
-    async def sweep(self, now: datetime, summary: dict[str, Any]) -> None:
+    async def sweep(
+        self, now: datetime, summary: dict[str, Any], *, poll: SnapshotPoll[Span] | None = None
+    ) -> None:
         config, policy = self.config, self.config.policy
         self._failed_ci.clear()
         self._ci_triage.clear()
-        trunk_sha, spans = self.items.open_spans(config.trusted_ref)
+        # Supervising still reads its own task list in-process.
+        trunk_sha, spans = self.items.open_spans(config.trusted_ref) if poll is None else read_snapshot(poll)
         summary["open"] = len(spans)
         bases = {self.base(span) for span in spans} | {config.trusted_ref}
         opened = [
@@ -280,7 +313,15 @@ class Mending:
         observations, ready = [], []
         for span in spans:
             pulls = []
-            decision = scope(span, policy=policy, chart=self.service.bound.turn_chart)
+            decision = scope(
+                span, policy=policy, chart=self.service.bound.turn_chart,
+                observe=lambda trace: self.service.store.record_decision(
+                    config.id, f"span:{span.id}", span.open_sha, trace, now, phase="scope",
+                    invoked_from=(getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
+                    target_scope=target_scope(getattr(self.service.bound, "target", None)),
+                ),
+            )
+            scope_gate = decision is not None
             if decision is None:
                 pulls = self._repair_pulls(span, opened, now)
                 cases = self.cases.views(config.id, span.id)
@@ -292,7 +333,9 @@ class Mending:
                     "open_sha": span.open_sha,
                     "turn": decision.turn,
                     "reason": decision.reason,
-                    "trace": decision.trace,
+                    "trace": None if scope_gate else decision.trace,
+                    "invoked_from": (getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
+                    "target_scope": target_scope(getattr(self.service.bound, "target", None)),
                     "decision_revision": next(
                         (pr.head_sha for pr in reversed(pulls) if pr.state == "open"), span.open_sha
                     ),
@@ -454,10 +497,13 @@ class Mending:
         context = self._context(span, name, trunk_sha, judged_sha, branch_sha=self.checkout.remote_branch(name))
         attempt = len(self.cases.for_span(config.id, span.id)) + 1
         activation_id = self.service.activation_id("mn", span.id, trunk_sha, attempt)
+        task = self.cases.q.supervisor_task(watch_id=config.id, task=span.id) if config.kind == SUPERVISE else None
         reason = await self.service.launch(
             activation_id=activation_id,
             task_ref=f"span:{span.id}@{trunk_sha}",
             tasking=f"Repair {span.label} (flake span {span.id})",
+            root_id=task.plan_root_id if task else None,
+            causes=(branch_cause(config.repo_key, name),),
             worktree=worktree,
             context=context,
             now=now,
@@ -484,13 +530,16 @@ class Mending:
             return {"activation_id": None, "reason": reason}
         return {"activation_id": activation_id, "reason": f"repair started in slot {slot}"}
 
+    def plan_pull_root(self, span: Span, pr: PullRequest) -> str | None:
+        config = self.config
+        root = self.service.web_store.envelopes.pull_root(config.repo_key, config.repo, pr)
+        if root is None and config.kind == SUPERVISE:
+            task = self.cases.q.supervisor_task(watch_id=config.id, task=span.id)
+            root = task.plan_root_id if task else None
+        return root
+
     async def _follow_up(self, span: Span, decision: MendDecision, slot: int, now: datetime) -> dict[str, Any]:
         config = self.config
-        root = self.cases.latest_session(config.id, span.id, decision.pr)
-        if root and await self.service.alive(root):
-            if not await self.service.stop(root):
-                self.service.stopping.add(root)
-            return {"activation_id": None, "reason": f"{decision.reason}; waiting for its repair session to stop"}
         if self.service.store.pull_held(config.repo_key, decision.pr):
             return {"activation_id": None, "reason": "pull request held by another activation"}
         pr = self.forgejo.pull(decision.pr)
@@ -498,9 +547,21 @@ class Mending:
             return {"activation_id": None, "reason": "pull request closed during the sweep"}
         if holds_pull(pr, now=now, policy=config.policy):
             return {"activation_id": None, "reason": "pull request held in the forge"}
+        reviews = self.forgejo.reviews(pr.number)
+        review_triggered = "changes_requested" in decision.needs
+        if review_triggered and not any(
+            review.state == "REQUEST_CHANGES" and review.user != config.policy.author_login
+            for review in self._verdicts(pr, reviews)
+        ):
+            return {"activation_id": None, "reason": "no applicable change request remains on the live patch"}
+        root = self.cases.latest_session(config.id, span.id, decision.pr)
+        if root and await self.service.alive(root):
+            if not await self.service.stop(root):
+                self.service.stopping.add(root)
+            return {"activation_id": None, "reason": f"{decision.reason}; waiting for its repair session to stop"}
         fetched = self.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
-        if fetched.head_sha != pr.head_sha:
-            return {"activation_id": None, "reason": "head moved during the sweep"}
+        if fetched.head_sha != pr.head_sha or (review_triggered and fetched.base_sha != pr.base_sha):
+            return {"activation_id": None, "reason": "head or reviewed base moved during the sweep"}
         restack = REBASE in decision.needs
         if restack or (config.rebase and config.rebase.automatic and CONFLICT in decision.needs):
             if config.kind == SUPERVISE:
@@ -513,7 +574,7 @@ class Mending:
         self.service.workspace(slot, pr.head_sha, role=self.role, branch=pr.head_ref)
         worktree = self.checkout.prepare_slot(slot, pr.head_sha)
         self.checkout.drop_branch(pr.head_ref)
-        reviews = [review for review in self.forgejo.reviews(pr.number) if review.user != config.login]
+        reviews = [review for review in reviews if review.user != config.login and self._review_applies(pr, review)]
         ci_state, contexts = self.forgejo.ci(pr.head_sha)
         saved = self.service.saved_session(root)
         triage = self._ci_triage.get((pr.number, pr.head_sha))
@@ -558,6 +619,8 @@ class Mending:
             activation_id=activation_id,
             task_ref=f"span:{span.id}@{pr.head_sha}",
             tasking=f"Follow up #{pr.number}: {span.label} (flake span {span.id})",
+            root_id=self.plan_pull_root(span, pr),
+            causes=(pull_cause(config.repo_key, pr.number),),
             worktree=worktree,
             context=context,
             now=now,
@@ -624,9 +687,18 @@ class Mending:
             return await self.service.close(
                 case.activation_id, "failed", now, detail=f"#{pr.number} is not this repair: {wrong}"
             )
+        if pr.head_ref == case.branch:
+            self._register_repair_pr(pr)
         return await self.service.close(
             case.activation_id, "opened", now, pr=pr.number, pr_url=pr.html_url, detail=repair["summary"]
         )
+
+    def _register_repair_pr(self, pr: PullRequest) -> None:
+        web, config = self.service.web_store, self.config
+        if pr.head_repo == config.repo and pr.base_repo == config.repo and not web.q.pr_owner(
+            repo=config.repo_key, pr_number=pr.number,
+        ):
+            web.register_pr_ownership(config.repo_key, pr, config.id)
 
     def _base_of(self, case: Any) -> str:
         """The base a case's repair was to be opened against. An item source whose items name
@@ -681,12 +753,14 @@ class Mending:
         except ForgejoError:
             found = []
         if found:
+            pr = found[-1]
+            self._register_repair_pr(pr)
             return await self.service.close(
                 case.activation_id,
                 "opened",
                 now,
-                pr=found[-1].number,
-                pr_url=found[-1].html_url,
+                pr=pr.number,
+                pr_url=pr.html_url,
                 detail=f"pull request found on the forge; {detail}",
             )
         return await self.service.close(case.activation_id, "failed", now, detail=detail)

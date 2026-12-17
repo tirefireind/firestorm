@@ -11,14 +11,16 @@ _LIMITS = _host_limits()
 # The host's bindings, by group. A binding the host does not offer is not on ctx.
 _BINDINGS = {
     "tasks": ["spawn", "stop"],
-    "pulls": ["open", "edit", "close", "rebase", "review", "dismiss_review", "rerun_ci"],
+    "pulls": ["open", "register", "edit", "close", "rebase", "review", "dismiss_review", "rerun_ci"],
     "branches": ["create", "adopt", "refresh"],
     "incidents": ["record"],
+    "topics": ["negative_finding"],
     "ledgers": ["track", "untrack"],
     "goal": ["grade", "steer", "queue_item", "finish"],
+    "job": ["set_title"],
     "minions": ["attach", "invoke"],
     "primes": ["spawn", "stop"],
-    "storms": ["message", "subgoals", "create", "pause", "resume", "stop", "archive", "start_conversation", "close_conversation", "answer_consultation"],
+    "storms": ["message", "subgoals", "create", "pause", "resume", "stop", "archive", "start_conversation", "close_conversation", "retire_legacy_helper", "answer_consultation"],
     "plans": ["discard"],
 }
 
@@ -93,8 +95,14 @@ def _refresh_trusted_ref_impl(ctx, **args):
 def _record_external_incident_impl(ctx, **args):
     ctx.incidents.record(**args)
 
+def _record_negative_finding_impl(ctx, **args):
+    ctx.topics.negative_finding(**args)
+
 def _open_pull_impl(ctx, **args):
     ctx.pulls.open(**args)
+
+def _register_pr_impl(ctx, **args):
+    ctx.pulls.register(**args)
 
 def _edit_pull_impl(ctx, **args):
     ctx.pulls.edit(**args)
@@ -128,6 +136,9 @@ def _steer_goal_impl(ctx, **args):
 
 def _queue_plan_item_impl(ctx, **args):
     ctx.goal.queue_item(**args)
+
+def _set_title_impl(ctx, **args):
+    ctx.job.set_title(**args)
 
 def _grade_turn_impl(ctx, **args):
     ctx.goal.grade(**args)
@@ -171,10 +182,16 @@ def _start_conversation_impl(ctx, **args):
 def _close_conversation_impl(ctx, **args):
     ctx.storms.close_conversation(**args)
 
+def _retire_legacy_helper_impl(ctx, **args):
+    ctx.storms.retire_legacy_helper(**args)
+
 def _answer_consultation_impl(ctx, **args):
     ctx.storms.answer_consultation(**args)
 
 PRIME_ACTIONS = [
+    _runtime_action("set_title", _set_title_impl, doc = "give your own conversation or storm a short display title unless the director pinned it; does not change the task or goal", args = {
+        "title": attr.string(mandatory = True, pattern = _NONBLANK, max_len = _LIMITS["MAX_JOB_TITLE"], doc = "short, descriptive title"),
+    }),
     _runtime_action("spawn_task", _spawn_task_impl, doc = "an implementer cuts a branch from base, does its part of your goal and opens one pull request into base, or with pr, finishes that open pull request into base instead; it is given your goal and the repository's rules, so brief names only the plan item, the files or classes and the ledger rows it moves", args = {
         "title": _line("one line"),
         "brief": attr.string(
@@ -237,11 +254,18 @@ PRIME_ACTIONS = [
         "repair_base": _branch("owned branch authorized to take the repair", mandatory = False),
         "finisher_task": _number("existing live task on this PR that handles the same repair", mandatory = False),
     }),
+    _runtime_action("record_negative_finding", _record_negative_finding_impl, doc = "share a verified dead end as passive context for sibling primes in your project. This does not wake or assign work to anyone", args = {
+        "key": attr.string(mandatory = True, doc = "stable lowercase key for the finding; reuse it when retrying", pattern = _ITEM),
+        "summary": attr.string(mandatory = True, doc = "what did not work and the evidence, without secrets", pattern = _NONBLANK, max_len = 240),
+    }),
     _runtime_action("open_pull", _open_pull_impl, doc = "open a pull request from a branch you made", args = {
         "head": _branch("the branch with the changes"),
         "base": _branch("the branch to open it into"),
         "title": _line("one line"),
         "body": _text("the pull request description"),
+    }),
+    _runtime_action("register_pr", _register_pr_impl, doc = "register an open pull request on your branch for this session", args = {
+        "pr": _number("the pull request to register"),
     }),
     _runtime_action("edit_pull", _edit_pull_impl, doc = "change the title, the body or both of a pull request you opened", args = {
         "pr": _number("the pull request to edit"),
@@ -326,17 +350,30 @@ PRIME_ACTIONS = [
         "job": _job("the other storm or conversation ID"),
         "message": _text("what to tell it"),
         "session_id": _line("target session ID when messaging a specific runner directly", mandatory = False),
+        "message_id": attr.string(doc = "stable mailbox idempotency key (host-generated when omitted)", pattern = "[^\n]{1,128}", kind = "line"),
+        "correlation_id": _line("causal sequence ID (inherited from parent when omitted)", mandatory = False),
+        "parent_msg_id": _line("message this actor is replying to or continuing", mandatory = False),
+        "kind": attr.string(values = ["request", "notice", "reply", "escalation"], doc = "directed message kind"),
+        "ttl_seconds": _number("seconds to wait for acknowledgement before dead-lettering (default 3600)", mandatory = False),
     }),
-    _runtime_action("start_conversation", _start_conversation_impl, doc = "the director's apex session only: start an interactive implementer, investigation, or Apex conversation, or start a prime storm", args = {
+    _runtime_action("start_conversation", _start_conversation_impl, doc = "the director's apex session only: start a conversation, delegate a bounded helper, or start a prime storm", args = {
         "mode": attr.string(mandatory = True, values = ["implementer", "investigate", "summit", "prime"], kind = "mode", doc = "conversation or storm mode"),
         "task": _goal("opening task or prompt for the conversation/storm"),
+        "bounded": attr.bool(doc = "delegate a finite assignment; the helper calls finish and retires once safely idle"),
         "project": _line("repository owner/name, defaulting to this session's project", mandatory = False),
         "model": _line("optional provider/model override for the conversation", mandatory = False),
         "readable": attr.string_list(doc = "additional readable host paths", max_len = 16, pattern = "(/.*|~(/.*)?)", kind = "paths"),
     }),
-    _runtime_action("close_conversation", _close_conversation_impl, doc = "the director's apex session only: close a conversation", args = {
-        "job": _job("the conversation ID"),
+    _runtime_action("close_conversation", _close_conversation_impl, doc = "the director's apex session only: close an idle conversation you started", args = {
+        "job": _job("the child conversation ID"),
         "session_id": _line("an optional runner session ID in this conversation", mandatory = False),
+        "force": attr.bool(doc = "close even if the conversation is busy"),
+    }),
+    _runtime_action("retire_legacy_helper", _retire_legacy_helper_impl, doc = "the starting Apex only: dry-run one legacy helper, or retire it with independently verified completion evidence and the reviewed head and event; retain its workspace", args = {
+        "job": _job("one selected legacy conversation ID"),
+        "expected_head": _line("current head ID from the reviewed dry-run", mandatory = False),
+        "expected_event": _number("transcript event cursor from the reviewed dry-run", mandatory = False),
+        "evidence": attr.string(doc = "independently verified completion evidence with references; confirm transcript, forge and workspace review", pattern = _NONBLANK, max_len = 4000, kind = "text"),
     }),
     _runtime_action("answer_consultation", _answer_consultation_impl, doc = "the director's apex session only: answer or dismiss an open consultation on another storm or conversation", args = {
         "job": _job("the storm or conversation owning the consultation"),
@@ -380,12 +417,13 @@ PRIME_ACTIONS = [
         "job": _job("the other storm ID"),
         "reason": _line("why", mandatory = False),
     }),
-    _runtime_action("create_storm", _create_storm_impl, doc = "the director's apex session only: start a new independent storm, sv-<name>, from the project's prime template, with its own goal and subgoals; it shares the project's review and rebase minions", args = {
+    _runtime_action("create_storm", _create_storm_impl, doc = "the director's apex session only: start a new independent storm, sv-<name>, from a repo-scoped or global prime template, with its own goal and subgoals", args = {
         "name": _slug("a short lowercase slug; the storm is sv-<name>"),
         "title": _line("one line"),
         "goal": _goal("its whole goal"),
+        "project": attr.string(doc = "target project owner/repo; defaults to this session's project", pattern = "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", kind = "project"),
         "subgoals": attr.string_list(doc = "its first numbered subgoals", max_len = 16, pattern = _NONBLANK, kind = "subgoals"),
-        "template": attr.string(doc = "the prime template to invoke; the project's by default", pattern = "[a-z0-9][a-z0-9-]{0,63}", kind = "template"),
+        "template": attr.string(doc = "the prime template to invoke (repo-scoped or global)", pattern = "[a-z0-9][a-z0-9-]{0,63}", kind = "template"),
     }),
     _runtime_action("grade_turn", _grade_turn_impl, doc = "close every turn, including direct messages from the director, by recording this turn’s outcome and the in-scope ledgers and plan items you are driving now", args = {
         "grade": attr.string(mandatory = True, values = _LIMITS["GRADES"], kind = "grade", doc = "this turn’s outcome after your actions"),
@@ -428,7 +466,7 @@ PRIME_ACTIONS = [
         "allow_new_tests": attr.bool(doc = "mend: permit new regression or unit tests when this task requires them"),
         "note": _text("review: your account for the reviewer", mandatory = False),
     }),
-    _runtime_action("finish", _finish_impl, doc = "you are done, and whoever you answer to hears it", args = {
+    _runtime_action("finish", _finish_impl, doc = "explicitly complete a prime goal or bounded Apex helper assignment", args = {
         "summary": _text("what you achieved and what is left, for whoever you answer to"),
     }),
 ]

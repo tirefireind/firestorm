@@ -431,7 +431,9 @@ class SpareSearches:
                 activation_id=case.activation_id, outcome=outcome, finding=detail, finished_at=now.isoformat()
             )
             if detail:
-                tx.insert_supervisor_event(watch_id=self.job, at=now.isoformat(), text=detail, ambient=0)
+                tx.insert_supervisor_event(
+                    watch_id=self.job, at=now.isoformat(), text=detail, ambient=0, plan_root_id=None
+                )
         return await self.service.close(case.activation_id, outcome, now, detail=detail)
 
     def _result(self, activation: str, through: int) -> dict[str, Any] | None:

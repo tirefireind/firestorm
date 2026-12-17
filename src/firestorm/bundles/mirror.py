@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.binding import adapter, is_template, resolve
-from firestorm.flows.graph import render_ascii, render_dot
+from firestorm.flows.graph import graph_document, portrait, render_ascii, render_dot
 from firestorm.watch.config import DEFAULT_MERGE_MODE
 
 #: What a prime never does itself: each is a minion's, or nobody's.
@@ -152,8 +153,10 @@ def mirror(
 _REFS = ("minion_ref", "review_ref", "rebase_ref")
 
 
+@lru_cache(maxsize=64)
 def svg(dot: str) -> str | None:
-    """DOT drawn by Graphviz, or None where it is not installed or cannot draw it."""
+    """DOT drawn by Graphviz, or None where it is not installed or cannot draw it. A page draws the
+    same graph on every load; the DOT is the whole input, so the drawing is cached by it."""
     exe = shutil.which("dot")
     if exe is None:
         return None
@@ -173,6 +176,7 @@ def self_graph(
     template: str | None = None,
     invoke: bool = False,
     repository: tuple[str, str] | None = None,
+    draw: bool = True,
 ) -> dict[str, Any] | None:
     """What the console draws for a job an applied bundle declares, a minion or a prime storm invoked from its
     template: its graph (as text, DOT and SVG), the contract of each minion it is or reaches, the actor bundles
@@ -182,11 +186,13 @@ def self_graph(
     )
     if found is None:
         return None
+    graph = graph_document(found.bundle, job_id)
+    if not draw:
+        return graph
     target = found.target
     prime = target if is_template(target) else {"attr": {}}
     reached = [found.targets[ref] for ref in (_ref(target, field) for field in _REFS) if ref and ref in found.targets]
     shown = reached if is_template(target) else [target, *reached]
-    dot = render_dot(found.bundle, job_id)
     actors = sorted(
         {
             value["name"]
@@ -198,8 +204,9 @@ def self_graph(
         "manifest_id": found.manifest_id,
         "rule": target["rule"],
         "ascii": render_ascii(found.bundle, job_id),
-        "dot": dot,
-        "svg": svg(dot),
+        **graph,
+        "svg": (drawn := svg(graph["dot"])),
+        "svg_tall": svg(portrait(graph["dot"])) if drawn else None,
         "contracts": [_contract(item, prime, found.triggers) for item in shown],
         "actors": actors,
         "target": target,

@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { checkInvocation } from "./bazel_guard.ts";
 
 const argv = process.argv.slice(2);
-const verbAt = argv.findIndex(arg => !arg.startsWith("-"));
+const verbAt = argv.findIndex(arg => arg === "--version" || !arg.startsWith("-"));
 if (verbAt < 0) { console.error("bazel: name a verb: build, test, run, query"); process.exit(2); }
 const checked = checkInvocation(argv.slice(0, verbAt), argv[verbAt], argv.slice(verbAt + 1));
 if ("refused" in checked) { console.error(`bazel: refused: ${checked.refused}`); process.exit(2); }

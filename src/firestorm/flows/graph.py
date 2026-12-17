@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from itertools import pairwise
 from typing import Any
 
 from firestorm.bundles.binding import adapter, applied_chart, is_template
@@ -223,51 +224,76 @@ def _quote(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def portrait(dot: str) -> str:
+    """The same graph laid out top to bottom, for screens taller than they are wide. A storm's flow
+    runs left to right across a desktop; on a phone that is four screens of sideways scrolling."""
+    return dot.replace("  rankdir=LR;", "  rankdir=TB;", 1)
+
+
 def render_dot(bundle: Any, name: str | None = None) -> str:
-    """The self-graph as Graphviz DOT for the console: targets, their Ref edges, what triggers them,
-    and the effect calls in each executable entrypoint."""
+    return graph_document(bundle, name)["dot"]
+
+
+def graph_document(bundle: Any, name: str | None = None) -> dict[str, Any]:
+    """Draw DOT and describe the exact same nodes and edges for the console inspector."""
     targets, triggers = _flowset(bundle)
     if name:
         keep = {name, *(ref for _, ref in _refs(targets[name]))}
         targets = {key: value for key, value in targets.items() if key in keep}
     steps = effect_calls(bundle)
-    lines = ["digraph firestorm {", "  rankdir=LR;", '  node [fontname="Helvetica"];']
-    for target in targets.values():
+    lines = ["digraph firestorm {", "  rankdir=TB;", '  node [fontname="Helvetica"];']
+    nodes: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, str]] = []
+
+    def node(key: str, label: str, attrs: str, scope: str | None, kind: str) -> None:
+        nodes[key] = {"label": label, "scope": scope, "kind": kind}
+        lines.append(f"  {_quote(key)} [label={_quote(label)}, {attrs}];")
+
+    def edge(source: str, dest: str, kind: str, attrs: str = "", label: str = "") -> None:
+        edges.append({"from": source, "to": dest, "kind": kind, "label": label})
+        lines.append(f"  {_quote(source)} -> {_quote(dest)}{attrs};")
+
+    scopes = {
+        ref: scope
+        for field, ref in _refs(targets[name])
+        if (scope := {"minion_ref": "mend", "review_ref": "review", "rebase_ref": "rebase",
+                      "watchdog_ref": "watchdog"}.get(field))
+    } if name else {}
+    for key, target in targets.items():
         shape = "doubleoctagon" if is_template(target) else "box"
-        lines.append(
-            f"  {_quote(target['name'])} [label={_quote(target['rule'] + chr(10) + target['name'])}, shape={shape}];"
-        )
-    for target in targets.values():
+        scope = None if key == name else f"actor:{scopes[key]}" if key in scopes else key
+        node(key, target["rule"] + "\n" + key, f"shape={shape}", scope, "target")
+    for key, target in targets.items():
         for field_name, ref in _refs(target):
             if ref in targets:
-                lines.append(f"  {_quote(target['name'])} -> {_quote(ref)} [label={_quote(field_name)}];")
+                edge(key, ref, "reference", f" [label={_quote(field_name)}]", field_name)
     for item in triggers:
         if item["target"] in targets:
             trigger = f"trigger:{item['target']}"
-            lines.append(f"  {_quote(trigger)} [label={_quote(chr(10).join(_triggered_by(item)))}, shape=ellipse];")
-            lines.append(f"  {_quote(trigger)} -> {_quote(item['target'])};")
+            node(trigger, "\n".join(_triggered_by(item)), "shape=ellipse", trigger, "trigger")
+            edge(trigger, item["target"], "trigger")
     if name and (turn := targets[name].get("decisions", {}).get("turn")):
         chart = applied_chart(bundle, turn)
+        prefix = name + ":policy:"
         lines += [f"  subgraph {_quote('cluster_policy:' + name)} {{", f"    label={_quote(chart.name)};"]
         for state in sorted(chart.states):
-            node = f"{name}:policy:{state}"
-            lines.append(f"    {_quote(node)} [label={_quote(state)}, shape=box, style=rounded];")
+            node(prefix + state, state, "shape=box, style=rounded", f"policy:{chart.name}:{state}", "policy")
         for source, dest in sorted(chart.edges):
-            lines.append(f"    {_quote(f'{name}:policy:{source}')} -> {_quote(f'{name}:policy:{dest}')};")
-        lines += ["  }", f"  {_quote(name)} -> {_quote(f'{name}:policy:{chart.initial}')} [style=dotted];"]
-    for target in targets.values():
-        chain = steps.get(target["name"], [])
+            edge(prefix + source, prefix + dest, "transition")
+        lines.append("  }")
+        edge(name, prefix + chart.initial, "policy", " [style=dotted]")
+    for key in targets:
+        chain = steps.get(key, [])
         if not chain:
             continue
-        step = [f"{target['name']}:step:{index}" for index in range(len(chain))]
-        lines.append(f"  subgraph {_quote('cluster_' + target['name'])} {{")
-        lines.append(f"    label={_quote(target['name'] + ' effect calls')};")
-        lines += [
-            f"    {_quote(step[index])} [label={_quote(text)}, shape=box, style=rounded];"
-            for index, text in enumerate(chain)
-        ]
-        lines += [f"    {_quote(step[index])} -> {_quote(step[index + 1])};" for index in range(len(chain) - 1)]
+        step = [f"{key}:step:{index}" for index in range(len(chain))]
+        lines += [f"  subgraph {_quote('cluster_' + key)} {{", f"    label={_quote(key + ' effect calls')};"]
+        for index, label in enumerate(chain):
+            node(step[index], label, "shape=box, style=rounded", "effect:" + label.partition("(")[0], "effect")
+        for source, dest in pairwise(step):
+            edge(source, dest, "sequence")
         lines.append("  }")
-        lines += [f"  {_quote(target['name'])} -> {_quote(call)} [style=dotted];" for call in step]
+        for call in step:
+            edge(key, call, "effect", " [style=dotted]")
     lines.append("}")
-    return "\n".join(lines) + "\n"
+    return {"dot": "\n".join(lines) + "\n", "nodes": nodes, "edges": edges}

@@ -1,0 +1,318 @@
+-- name: migration-pr-ownership#
+CREATE TABLE pr_ownership (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    owner_job_id TEXT NOT NULL REFERENCES job (id),
+    head_ref TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (repo, pr_number)
+);
+
+CREATE TABLE pr_repair (
+    owner_job_id TEXT NOT NULL REFERENCES job (id),
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    patch_base_sha TEXT,
+    validated_base_sha TEXT NOT NULL,
+    publication TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'active', 'settled', 'superseded')),
+    message_key TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    started_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (owner_job_id, repo, pr_number, head_sha, branch, base_ref, base_sha),
+    FOREIGN KEY (repo, pr_number) REFERENCES pr_ownership (repo, pr_number)
+);
+
+CREATE UNIQUE INDEX one_active_pr_repair_per_owner ON pr_repair (owner_job_id) WHERE state = 'active';
+
+CREATE TABLE pr_repair_decision (
+    repo TEXT NOT NULL,
+    publication TEXT NOT NULL,
+    watch_id TEXT NOT NULL,
+    requires_standing_target INTEGER NOT NULL CHECK (requires_standing_target IN (0, 1)),
+    policy_revision TEXT NOT NULL,
+    facts TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (repo, publication)
+);
+
+-- A dispatch survives the retirement or replacement of its mutable repair row.
+CREATE TABLE pr_repair_dispatch (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    publication TEXT NOT NULL,
+    PRIMARY KEY (repo, pr_number, publication)
+);
+
+CREATE TABLE pr_repair_circuit (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    extra_rounds INTEGER NOT NULL DEFAULT 0,
+    consultation_id TEXT UNIQUE,
+    repair TEXT,
+    PRIMARY KEY (repo, pr_number),
+    FOREIGN KEY (repo, pr_number) REFERENCES pr_ownership (repo, pr_number)
+);
+
+-- name: migration-pr-ownership-merge-ack#
+ALTER TABLE pr_ownership ADD COLUMN merge_acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (merge_acknowledged IN (0, 1));
+
+-- name: pr-owner?
+SELECT * FROM pr_ownership WHERE repo = :repo AND pr_number = :pr_number;
+
+-- name: open-owned-prs
+SELECT pr_number FROM pr_ownership WHERE repo = :repo AND state = 'open';
+
+-- name: merged-owned-prs
+SELECT pr_number, merge_acknowledged FROM pr_ownership
+WHERE owner_job_id = :job_id AND state = 'merged'
+ORDER BY pr_number;
+
+-- name: acknowledge-owned-merges!
+UPDATE pr_ownership SET merge_acknowledged = 1
+WHERE owner_job_id = :job_id AND state = 'merged' AND merge_acknowledged = 0;
+
+-- name: conversation-merge-candidates
+SELECT DISTINCT c.id
+FROM pr_ownership AS p
+JOIN conversation AS c ON c.job_id = p.owner_job_id
+JOIN job AS j ON j.id = c.job_id
+WHERE p.repo = :repo AND p.state = 'merged' AND p.merge_acknowledged = 0 AND c.mode = 'implementer'
+    AND j.state NOT IN ('done', 'stopped', 'archived')
+    AND json_extract(c.launch, '$.bounded') IS NOT 1
+    AND NOT EXISTS (
+        SELECT 1 FROM pr_ownership AS other
+        WHERE other.owner_job_id = j.id AND other.state NOT IN ('merged', 'closed')
+    );
+
+-- name: conversation-has-unfinished-pulls?
+SELECT 1 AS found FROM pr_ownership
+WHERE owner_job_id = :job_id AND state NOT IN ('merged', 'closed')
+LIMIT 1;
+
+-- name: conversation-has-pending-repair?
+SELECT 1 AS found FROM pr_repair
+WHERE owner_job_id = :job_id AND state IN ('queued', 'active')
+LIMIT 1;
+
+-- name: owned-pr-branches
+SELECT DISTINCT head_ref FROM pr_ownership WHERE owner_job_id = :owner_job_id AND repo = :repo;
+
+-- name: record-pr-owner!
+INSERT INTO pr_ownership (repo, pr_number, owner_job_id, head_ref, base_ref, state)
+VALUES (:repo, :pr_number, :owner_job_id, :head_ref, :base_ref, :state)
+ON CONFLICT (repo, pr_number) DO NOTHING;
+
+-- name: update-owned-pr!
+UPDATE pr_ownership SET head_ref = :head_ref, base_ref = :base_ref, state = :state, updated_at = CURRENT_TIMESTAMP
+WHERE repo = :repo AND pr_number = :pr_number
+    AND (head_ref != :head_ref OR base_ref != :base_ref OR state != :state);
+
+-- name: repair-attempts?
+-- Include prompt pickups from before the dispatch ledger existed, but not conflict rebases.
+SELECT COUNT(*) AS attempts FROM (
+    SELECT publication FROM pr_repair_dispatch WHERE repo = :repo AND pr_number = :pr_number
+    UNION
+    SELECT r.publication FROM pr_repair AS r
+    JOIN session_message AS m ON m.idempotency_key = r.message_key
+    WHERE r.repo = :repo AND r.pr_number = :pr_number AND m.status IN ('sending', 'accepted', 'uncertain')
+) WHERE publication NOT GLOB 'conflict-rebase:*';
+
+-- name: record-pr-repair-dispatch!
+INSERT INTO pr_repair_dispatch (repo, pr_number, publication) VALUES (:repo, :pr_number, :publication)
+ON CONFLICT (repo, pr_number, publication) DO NOTHING;
+
+-- name: pr-repair-circuit?
+SELECT * FROM pr_repair_circuit WHERE repo = :repo AND pr_number = :pr_number;
+
+-- name: pr-repair-circuit-for-consultation?
+SELECT * FROM pr_repair_circuit WHERE consultation_id = :consultation_id;
+
+-- name: trip-pr-repair-circuit!
+INSERT INTO pr_repair_circuit (repo, pr_number, consultation_id, repair)
+VALUES (:repo, :pr_number, :consultation_id, :repair)
+ON CONFLICT (repo, pr_number) DO UPDATE SET consultation_id = excluded.consultation_id, repair = excluded.repair
+WHERE pr_repair_circuit.consultation_id IS NULL;
+
+-- name: extend-pr-repair-circuit!
+UPDATE pr_repair_circuit SET extra_rounds = extra_rounds + :extra_rounds, consultation_id = NULL
+WHERE consultation_id = :consultation_id;
+
+-- name: pr-repair-resumptions
+SELECT c.pr_number, c.repair, d.facts FROM pr_repair_circuit AS c
+JOIN pr_repair_decision AS d ON d.repo = c.repo AND d.publication = json_extract(c.repair, '$.snapshot.publication')
+WHERE c.repo = :repo AND c.consultation_id IS NULL AND d.watch_id = :watch_id
+    AND (NOT d.requires_standing_target OR :trigger_bound);
+
+-- name: consume-pr-repair-resumption!
+UPDATE pr_repair_circuit SET repair = NULL
+WHERE repo = :repo AND pr_number = :pr_number AND consultation_id IS NULL AND repair = :repair;
+
+-- name: cancel-circuit-repair-messages!
+UPDATE session_message SET status = 'rejected' WHERE status = 'queued' AND idempotency_key IN (
+    SELECT message_key FROM pr_repair WHERE repo = :repo AND pr_number = :pr_number AND state = 'active'
+);
+
+-- name: supersede-circuit-repairs!
+UPDATE pr_repair SET state = 'superseded', updated_at = CURRENT_TIMESTAMP
+WHERE repo = :repo AND pr_number = :pr_number AND (
+    state = 'queued' OR (state = 'active' AND message_key IN (
+        SELECT idempotency_key FROM session_message WHERE status = 'rejected'
+    ))
+);
+
+-- name: record-repair-decision!
+INSERT INTO pr_repair_decision (repo, publication, watch_id, requires_standing_target, policy_revision, facts, decision)
+VALUES (:repo, :publication, :watch_id, :requires_standing_target, :policy_revision, :facts, :decision)
+ON CONFLICT (repo, publication) DO NOTHING;
+
+-- name: repair-decision?
+SELECT * FROM pr_repair_decision WHERE repo = :repo AND publication = :publication;
+
+-- name: pending-review-routes
+SELECT * FROM pr_repair_decision
+WHERE repo = :repo AND watch_id = :watch_id AND (NOT requires_standing_target OR :trigger_bound)
+    AND json_extract(decision, '$.action') = 'pending_validation'
+ORDER BY created_at, publication;
+
+-- name: finish-pending-review-route!
+UPDATE pr_repair_decision SET policy_revision = :policy_revision, facts = :facts, decision = :decision
+WHERE repo = :repo AND publication = :publication AND json_extract(decision, '$.action') = 'pending_validation';
+
+-- name: enqueue-pr-repair!
+-- A new review after retargeting back can re-arm a superseded snapshot.
+-- An approval may replace an earlier change request on the same snapshot
+-- with a rebase prompt, but never while the owner is acting on it.
+INSERT INTO pr_repair (
+    owner_job_id, repo, pr_number, head_sha, branch, base_ref, base_sha, patch_base_sha,
+    validated_base_sha, publication, prompt, state
+)
+VALUES (
+    :owner_job_id, :repo, :pr_number, :head_sha, :branch, :base_ref, :base_sha, :patch_base_sha,
+    :validated_base_sha, :publication, :prompt, 'queued'
+)
+ON CONFLICT (owner_job_id, repo, pr_number, head_sha, branch, base_ref, base_sha) DO UPDATE SET
+    publication = excluded.publication, prompt = excluded.prompt, state = 'queued',
+    patch_base_sha = excluded.patch_base_sha, validated_base_sha = excluded.validated_base_sha,
+    message_key = NULL, started_at = NULL, created_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+WHERE pr_repair.state = 'superseded'
+    OR (excluded.publication GLOB 'conflict-rebase:*' AND pr_repair.state IN ('queued', 'settled'));
+
+-- name: repair-at-pickup?
+SELECT r.*, d.watch_id, d.requires_standing_target
+FROM pr_repair AS r JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publication
+WHERE r.message_key = :message_key;
+
+-- name: pending-pr-repair-messages
+SELECT r.*, d.watch_id, d.requires_standing_target, m.session_id, m.message, m.attachments, m.status
+FROM pr_repair AS r
+JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publication
+JOIN session_message AS m ON r.message_key = m.idempotency_key
+WHERE r.state = 'active' AND m.status IN ('queued', 'sending', 'uncertain')
+ORDER BY m.rowid;
+
+-- name: outstanding-pr-repairs
+SELECT r.*, d.watch_id, d.requires_standing_target FROM pr_repair AS r
+JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publication
+WHERE r.repo = :repo AND r.state IN ('queued', 'active')
+ORDER BY r.created_at, r.pr_number, r.head_sha;
+
+-- name: active-repair-on-branch?
+-- A delivered or deliverable repair owns its branch even if the target has moved.
+SELECT 1 FROM pr_repair WHERE repo = :repo AND branch = :branch AND state = 'active' LIMIT 1;
+
+-- name: outstanding-pr-repairs-for-watch
+SELECT r.* FROM pr_repair AS r
+JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publication
+WHERE r.repo = :repo AND d.watch_id = :watch_id AND r.state IN ('queued', 'active')
+    AND (NOT d.requires_standing_target OR :trigger_bound)
+ORDER BY r.created_at, r.pr_number, r.head_sha;
+
+-- name: next-pr-repairs
+-- Only the publishing watch can dispatch; all owners' stack dependencies remain shared.
+-- A queued conflict rebase cannot rewrite a parent with an open child, so it must not block that child.
+SELECT r.* FROM pr_repair AS r
+JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publication
+WHERE r.repo = :repo AND d.watch_id = :watch_id AND r.state = 'queued'
+    AND (NOT d.requires_standing_target OR :trigger_bound)
+    AND NOT EXISTS (
+        SELECT 1 FROM pr_repair AS active
+        WHERE active.owner_job_id = r.owner_job_id AND active.state = 'active'
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM pr_repair AS parent
+        WHERE parent.owner_job_id = r.owner_job_id AND parent.repo = r.repo AND parent.state = 'queued'
+            AND parent.publication NOT GLOB 'conflict-rebase:*'
+            AND parent.branch = r.base_ref AND parent.pr_number != r.pr_number
+    )
+ORDER BY r.created_at, r.pr_number, r.head_sha;
+
+-- name: activate-pr-repair!
+UPDATE pr_repair SET state = 'active', message_key = :message_key,
+    started_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+WHERE owner_job_id = :owner_job_id AND repo = :repo AND pr_number = :pr_number AND head_sha = :head_sha
+    AND branch = :branch AND base_ref = :base_ref AND base_sha = :base_sha AND publication = :publication
+    AND state = 'queued'
+    AND EXISTS (
+        SELECT 1 FROM pr_repair_decision AS d
+        WHERE d.repo = :repo AND d.publication = :publication AND d.watch_id = :watch_id
+            AND (NOT d.requires_standing_target OR :trigger_bound)
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM pr_repair AS running WHERE running.owner_job_id = :owner_job_id AND running.state = 'active'
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM pr_repair AS parent
+        WHERE parent.owner_job_id = :owner_job_id AND parent.repo = :repo AND parent.state = 'queued'
+            AND parent.publication NOT GLOB 'conflict-rebase:*'
+            AND parent.branch = pr_repair.base_ref AND parent.pr_number != :pr_number
+    );
+
+-- name: validate-pr-repair-base!
+UPDATE pr_repair SET validated_base_sha = :validated_base_sha, updated_at = CURRENT_TIMESTAMP
+WHERE owner_job_id = :owner_job_id AND repo = :repo AND pr_number = :pr_number AND head_sha = :head_sha
+    AND branch = :branch AND base_ref = :base_ref AND base_sha = :base_sha AND publication = :publication
+    AND state IN ('queued', 'active') AND message_key IS :message_key;
+
+-- name: requeue-undelivered-conversation-repairs!
+-- Closing a chat rejects its queued outbox messages, but not the repairs that produced them.
+UPDATE pr_repair SET state = 'queued', message_key = NULL, started_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE owner_job_id = :job_id AND state = 'active' AND message_key IN (
+    SELECT m.idempotency_key FROM session_message AS m
+    JOIN agent_session AS s ON s.id = m.session_id
+    WHERE s.job_id = :job_id AND m.status = 'queued'
+);
+
+-- name: requeue-undelivered-pr-repair!
+UPDATE pr_repair SET state = 'queued', message_key = NULL, started_at = NULL, updated_at = CURRENT_TIMESTAMP
+WHERE state = 'active' AND message_key = :message_key
+    AND EXISTS (
+        SELECT 1 FROM session_message WHERE idempotency_key = :message_key AND status = 'queued'
+    );
+
+-- name: retire-pr-repair!
+UPDATE pr_repair SET state = :state, updated_at = CURRENT_TIMESTAMP
+WHERE owner_job_id = :owner_job_id AND repo = :repo AND pr_number = :pr_number AND head_sha = :head_sha
+    AND branch = :branch AND base_ref = :base_ref AND base_sha = :base_sha AND publication = :publication
+    AND state IN ('queued', 'active') AND message_key IS :message_key;
+
+-- name: reject-undelivered-pr-repair!
+UPDATE session_message SET status = 'rejected'
+WHERE idempotency_key = :message_key AND status IN ('queued', 'sending', 'uncertain');
+
+-- name: repair-message-turn-settled?
+SELECT 1 AS settled FROM event AS input
+JOIN event AS turn ON turn.session_id = input.session_id AND turn.seq > input.seq AND turn.kind = 'agent_settled'
+WHERE input.session_id = :session_id AND input.kind = 'owner_message'
+    AND json_extract(input.body, '$.command_id') = :message_key
+LIMIT 1;

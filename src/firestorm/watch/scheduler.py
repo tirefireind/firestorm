@@ -1,10 +1,10 @@
 """Admission: which of the work every source found starts now.
 
 A source's sweep no longer starts what it finds. It offers each item as a request,
-classed by how near it is to trunk, and the scheduler admits requests from every
-job against one instance policy: highest class first, then priority and age,
-while the instance has slots and compute to spare, the job has a free slot of its
-own, and the policy's `admit()` hook does not hold it.
+classed by how near it is to trunk. Worker requests need one of their own job's
+checkout slots, and may be held by instance-wide active worker compute pressure
+or the policy's `admit()` hook. Heads have their own checkout and start outside
+that policy; detached human conversations go first.
 
 A job's requests are replaced by its next sweep, so a request is at most one sweep
 old when it starts, and its `start` re-checks what it needs (a head that moved, a
@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
+from firestorm.activity import WORKING_PHASES
 from firestorm.bundles.personas import SEARCH
 from firestorm.instance import CLASSES, UNBOUNDED, InstancePolicy, load_policy
 
@@ -31,7 +32,7 @@ class Request:
     role: str
     #: What the source said about the item, for the queue page.
     reason: str
-    #: Given the job's free slot, starts the work and returns {"activation_id", "reason"}.
+    #: Given a worker's free slot (or 0 for a head), starts the work and returns {"activation_id", "reason"}.
     start: Callable[[int, datetime], Awaitable[dict[str, Any]]]
     #: Tells the source's turn table why the item has not started.
     note: Callable[[str], None] | None = None
@@ -44,6 +45,10 @@ class Request:
     priority: int = 0
     background: bool = False
     capacity_lost: Callable[[], None] | None = None
+    #: A head uses its own checkout and is not subject to worker backpressure.
+    worker: bool = True
+    #: Observation only: another checkout would suffice at the latest admission check.
+    slots_only_wait: bool = False
 
     def waiting_reason(self) -> str:
         """What the turn table says while it waits: a job's own slots, or the instance's say."""
@@ -109,19 +114,38 @@ class Scheduler:
         self.refresh()
         policy = self.policy
         running = [
-            (service, case)
+            (service, case, service.admission_phase(case))
             for service in services.values()
             if service.work is not None
-            for case in getattr(service, "admission_cases", service.work.running)()
+            for case in service.admission_cases()
         ]
-        used = {"slots": len(running), "compute": sum(policy.cost(service.role_of(case)) for service, case in running)}
+        active_workers = [
+            (service, case) for service, case, phase in running if case.slot >= 0 and phase in WORKING_PHASES
+        ]
+        used = {
+            "slots": len(active_workers),
+            "compute": sum(policy.cost(service.role_of(case)) for service, case in active_workers),
+        }
+        activity = dict.fromkeys(("active", "idle", "paused", "unknown"), 0)
+
+        def activity_bucket(phase: str) -> str:
+            if phase in WORKING_PHASES:
+                return "active"
+            return phase if phase in {"idle", "paused"} else "unknown"
+
+        for _, _, phase in running:
+            activity[activity_bucket(phase)] += 1
         by_class: dict[str, int] = {}
-        for service, case in running:
-            by_class[service.request_class(case)] = by_class.get(service.request_class(case), 0) + 1
+        for service, case in active_workers:
+            cls = service.request_class(case)
+            by_class[cls] = by_class.get(cls, 0) + 1
         started = []
 
-        def order(request: Request) -> tuple[bool, int, bool, int, datetime, str, str]:
+        def order(request: Request) -> tuple[bool, bool, int, bool, int, datetime, str, str]:
+            service = services.get(request.job_id)
+            chat = not request.worker and service is not None and service.conversation is not None
             return (
+                not chat,
                 request.background,
                 policy.rank(request.request_class),
                 not request.requested,
@@ -131,7 +155,7 @@ class Scheduler:
                 request.key,
             )
 
-        def load_without(other: Any = None) -> dict[str, Any]:
+        def load_without_search(*, yielding_active: bool = False) -> dict[str, Any]:
             load = {
                 "slots": policy.slots,
                 "compute": policy.compute,
@@ -139,17 +163,17 @@ class Scheduler:
                 "compute_used": used["compute"],
                 "running": dict(by_class),
             }
-            if other:
+            if yielding_active:
                 load["slots_used"] -= 1
                 load["compute_used"] -= policy.cost(SEARCH)
                 load["running"]["new"] -= 1
             return load
 
         def held(request: Request, load: dict[str, Any]) -> str:
+            if not request.worker:
+                return ""
             compute = policy.cost(request.role)
-            if load["slots_used"] >= policy.slots:
-                return f"the instance is running {load['slots_used']} of {policy.slots} agents"
-            if load["compute_used"] + compute > policy.compute:
+            if policy.compute is not None and load["compute_used"] + compute > policy.compute:
                 return (
                     f"the instance has {policy.compute - load['compute_used']} of {policy.compute} compute "
                     f"free; this needs {compute}"
@@ -157,6 +181,7 @@ class Scheduler:
             return policy.admit(request.view(now, compute), load) or ""
 
         for request in sorted(self.waiting.values(), key=order):
+            request.slots_only_wait = False
             service = services.get(request.job_id)
             if service is None or service.bound is None or not service.config.enabled:
                 request.held = "its job is not running"
@@ -171,21 +196,27 @@ class Scheduler:
                     request.capacity_lost()
                 continue
             compute = policy.cost(request.role)
-            free = service.free_slots()
-            hold = held(request, load_without())
+            free = service.free_slots() if request.worker else [0]  # The head has a dedicated checkout.
+            hold = held(request, load_without_search())
             if (not free or hold) and not request.background:
-                for owner, case in running.copy():
+                for owner, case, phase in running.copy():
                     if getattr(case, "kind", "") != SEARCH or (not free and owner is not service):
                         continue
-                    if held(request, load_without(case)) or not await owner.yield_search(case, now):
+                    active = phase in WORKING_PHASES
+                    if (free and not active) or held(request, load_without_search(yielding_active=active)):
                         continue
-                    running.remove((owner, case))
-                    used["slots"] -= 1
-                    used["compute"] -= policy.cost(SEARCH)
-                    by_class["new"] -= 1
-                    free, hold = service.free_slots(), held(request, load_without())
+                    if not await owner.yield_search(case, now):
+                        continue
+                    running.remove((owner, case, phase))
+                    activity[activity_bucket(phase)] -= 1
+                    if active:
+                        used["slots"] -= 1
+                        used["compute"] -= policy.cost(SEARCH)
+                        by_class["new"] -= 1
+                    free, hold = service.free_slots(), held(request, load_without_search())
                     break
             if not free or hold:
+                request.slots_only_wait = not free and not hold
                 request.held = hold if free else "no free slot"
                 if request.capacity_lost:
                     request.capacity_lost()
@@ -199,9 +230,11 @@ class Scheduler:
                 continue
             del self.waiting[(request.job_id, request.key)]
             if result.get("activation_id"):
-                used["slots"] += 1
-                used["compute"] += compute
-                by_class[request.request_class] = by_class.get(request.request_class, 0) + 1
+                activity["active"] += 1
+                if request.worker:
+                    used["slots"] += 1
+                    used["compute"] += compute
+                    by_class[request.request_class] = by_class.get(request.request_class, 0) + 1
             started.append({"job": request.job_id, "key": request.key, "class": request.request_class, **result})
         for request in self.waiting.values():
             said = request.waiting_reason()
@@ -217,11 +250,17 @@ class Scheduler:
                     "compute": policy.compute,
                     "slots_used": used["slots"],
                     "compute_used": used["compute"],
+                    "activity": activity,
+                    "resources": {
+                        job_id: service.resource_usage()
+                        for job_id, service in sorted(services.items())
+                        if service.bound is not None and service.work is not None and service.conversation is None
+                    },
                     "at": now.isoformat(),
                 },
                 [
                     {
-                        **request.view(now, policy.cost(request.role)),
+                        **request.view(now, policy.cost(request.role) if request.worker else 0),
                         "reason": request.reason,
                         "held": request.held,
                         "waiting_since": (request.first_offered or now).isoformat(),

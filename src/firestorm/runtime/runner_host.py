@@ -8,25 +8,42 @@ import copy
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import signal
 from datetime import UTC, datetime, timedelta
+from html import escape
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from firestorm.bundles.personas import LEDGER_ROLES, SEARCH, SOURCE_ROLES, WATCH_ROLES
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
 from firestorm.chat_models import pi_chat_model
+from firestorm.commands_catalog import runner_commands
+from firestorm.runtime.attachments import (
+    IMAGE_SIZE_ERROR,
+    IMAGE_SUFFIXES,
+    MAX_ATTACHMENTS,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGE_TOTAL_BYTES,
+    MAX_TEXT_BYTES,
+    TEXT_SIZE_ERROR,
+    TEXT_SUFFIXES,
+    decode_text,
+)
 from firestorm.runtime.boot_identity import write_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.control_sandbox import (
     forge_environment,
+    prepare_control_sandbox,
     prepare_critic_sandbox,
     prepare_mender_sandbox,
     prepare_supervisor_sandbox,
 )
 from firestorm.runtime.journal import EventJournal
-from firestorm.runtime.pi_rpc import PiRpcProcess
+from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
+from firestorm.runtime.roles import RUNNER_ROLES, TANK_READER, TANK_ROLES
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
 
@@ -35,6 +52,12 @@ MAX_DRIVER_COMMAND_BYTES = 16 << 20
 MAX_TAIL_BATCH = 512
 UNPROMPTED_TIMEOUT_SECONDS = 300
 HARD_DEADLINE_GRACE_SECONDS = 120
+_ATTACHED_FILE_END = "\n</attached_file>"
+_ATTACHMENT_DELIVERY = "\n<!-- firestorm-delivery: "
+IDLE_COMPACTION_SECONDS = 300
+MIN_COMPACTION_TOKENS = 65536
+COMPACTION_TIMEOUT_SECONDS = 180
+COMPACTION_ABORT_TIMEOUT_SECONDS = 2
 _BOTHASH_REASONS = {"script", "repetition", "garbled", "punctuation", "capitalization"}
 _BOTHASH_LOCATIONS = {"assistant_text", "tool_argument"}
 _DURABLE_EVENTS = {
@@ -61,6 +84,9 @@ _DURABLE_EVENTS = {
     "tool_cancel_confirmed",
     "tool_cancel_uncertain",
     "bothash_detected",
+    "compaction_end",
+    "auto_compaction_started",
+    "auto_compaction_finished",
 }
 
 
@@ -116,6 +142,8 @@ def firestorm_extension(pi_args: list[str]) -> Path | None:
 
 def sandbox_kind(role: str) -> str | None:
     """Which sandbox a runner starts Pi in: supervisor/daemon read-only or source worktree."""
+    if role in TANK_ROLES:
+        return "tank"
     if role in ("supervisor", "watchdog", SEARCH):
         # A prime's auditor reads what the prime reads, and writes nothing of the repository's.
         return "supervisor"
@@ -148,11 +176,14 @@ class RunnerHost:
         task_ref: str | None = None,
         task_revision: int | None = None,
         allow_restart: bool = False,
+        start_idle: bool = False,
         bazel_cache_dir: Path | None = None,
         cache_root: Path | None = None,
         readable_paths: tuple[Path, ...] = (),
         forge_file: Path | None = None,
+        local_only: bool = False,
         ledger_home: Path | None = None,
+        ci_diagnostics: bool = False,
         agent_id: str | None = None,
         ship_when_green: bool = False,
         checks_json: str | None = None,
@@ -161,6 +192,8 @@ class RunnerHost:
         test_policy: str | None = None,
         test_base: str | None = None,
         test_target: str | None = None,
+        idle_compaction_seconds: float = IDLE_COMPACTION_SECONDS,
+        min_compaction_tokens: int = MIN_COMPACTION_TOKENS,
     ) -> None:
         self.activation_id = activation_id
         self.cwd = cwd
@@ -184,7 +217,7 @@ class RunnerHost:
             raise ValueError("invalid activation budget")
         explicit_role = role is not None
         role = role or "supervisor"
-        if role not in WATCH_ROLES:
+        if role not in RUNNER_ROLES:
             raise ValueError("invalid activation role")
         if bazel_cache_dir is None:
             if explicit_role:
@@ -196,6 +229,7 @@ class RunnerHost:
         if ledger_home is not None and role not in LEDGER_ROLES:
             raise ValueError("a ledger home is for a supervisor and its menders")
         self.ledger_home = ledger_home
+        self.ci_diagnostics = ci_diagnostics and role in SOURCE_ROLES
         self.guard_json = json.dumps(validate_command_guard(json.loads(guard_json))) if guard_json is not None else None
         if ship_when_green and checks_json is None:
             if role != "mender":
@@ -229,14 +263,21 @@ class RunnerHost:
             if role == "supervisor" and task_ref and task_ref.startswith("goal:")
             else activation_id
         )
+        self.local_only = local_only
+        if local_only and forge_file is not None:
+            raise ValueError("local-only fork runners cannot receive forge credentials")
         if forge_file is not None and role not in SOURCE_ROLES:
             raise ValueError("credentials are handed only to a source's agent")
         # Read now and kept in memory: the watch removes the file when the activation ends.
         forge = json.loads(forge_file.read_text()) if forge_file is not None else {}
         secrets = forge.pop("secrets", {})
-        self.credential_env = {**secrets, **forge_environment(forge)}
+        worktree = cwd if role in {"mender", INTERACTIVE_IMPLEMENTER} else None
+        self.credential_env = {**secrets, **forge_environment(forge, worktree=worktree)}
+        if start_idle and role not in {"supervisor", INTERACTIVE_IMPLEMENTER}:
+            raise ValueError("only conversation runners can start idle")
         self.role = role
         self.allow_restart = allow_restart
+        self.start_idle = start_idle
         self.task_ref = task_ref
         self.journal = EventJournal(journal_path, activation_id)
         self.control_socket = control_socket
@@ -283,8 +324,12 @@ class RunnerHost:
         self._phase = "starting"
         self._commands: dict[str, dict[str, Any]] = {}
         self._image_refs: dict[str, dict[str, Any]] = {}
+        # Pi echoes the expanded prompt. Keep only its hash, the visible prefix length and
+        # the artifact references, so the journal can show the original message and file chips.
+        self._attached_prompts: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._seen_response_ids: set[str] = set()
         self._activation_started_at: datetime | None = None
+        self._initial_in_flight = False
         self._unprompted_watchdog: asyncio.Task[None] | None = None
         self._budget_watchdog: asyncio.Task[None] | None = None
         self._budget_stop: asyncio.Task[None] | None = None
@@ -297,7 +342,19 @@ class RunnerHost:
         self._tool_watchdogs: dict[str, asyncio.Task[None]] = {}
         self._tool_cancel_lock = asyncio.Lock()
         self._last_settled_sequence = 0
+        if not math.isfinite(idle_compaction_seconds) or idle_compaction_seconds < 0 or min_compaction_tokens < 1:
+            raise ValueError("invalid auto-compaction policy")
+        self.idle_compaction_seconds = idle_compaction_seconds
+        self.min_compaction_tokens = min_compaction_tokens
+        self._context_sequence = 0  # Last message that could have changed Pi's context.
+        self._compaction_checked = 0
+        self._detach_compaction = False
+        self._idle_timer: asyncio.TimerHandle | None = None
+        self._compaction_task: asyncio.Task[None] | None = None
+        self._compaction_shutdown = False
         self._recovered_unsettled_turn = False
+        self._pending_causal_command: str | None = None
+        self._prompt_shutdown = False
         self._ever_started = False
         self._recover_commands()
 
@@ -305,8 +362,11 @@ class RunnerHost:
         for event in self.journal.iter_after(0):
             kind = event.get("type")
             self._summary["last_event_at"] = event.get("recorded_at")
+            self._track_compaction_activity(event)
             if kind == "runner_started":
                 self._ever_started = True
+            elif kind == "runner_ready" and event.get("start_idle") is True:
+                self.start_idle = True
             elif kind == "agent_start":
                 self._recovered_unsettled_turn = True
             if kind == "activation_prompt" and event.get("command_id") == f"initial:{self.activation_id}":
@@ -355,8 +415,11 @@ class RunnerHost:
                     "status": "uncertain",
                     "intent_sequence": event["sequence"],
                 }
-            elif kind in {"command_result", "command_uncertain"} and command_id in self._commands:
-                self._commands[command_id].update({"status": event["status"], "result": event.get("result")})
+            elif command_id in self._commands:
+                if kind == "firestorm_notice":
+                    self._commands[command_id]["triggers_turn"] = True
+                elif kind in {"command_result", "command_uncertain"}:
+                    self._commands[command_id].update({"status": event["status"], "result": event.get("result")})
         if self._summary["budget"]["state"] in {"reached", "stopped"}:
             reasons, _ = self._budget_excess(elapsed="max_elapsed_seconds" in self.budget)
             if not reasons:
@@ -480,9 +543,12 @@ class RunnerHost:
 
     def pi_environment(self) -> dict[str, str]:
         """What Firestorm's extension in Pi reads: who it is, how to reach the bridge, its limits."""
+        if self.role in TANK_ROLES:
+            return {}  # No bridge credentials or tools in a tank.
         return {
             "FIRESTORM_ACTIVATION_ID": self.activation_id,
             "FIRESTORM_ROLE": self.role,
+            "FIRESTORM_CI_DIAGNOSTICS": "1" if self.ci_diagnostics else "0",
             "FIRESTORM_ACTIVATION_TOKEN": self.activation_token,
             "FIRESTORM_BRIDGE_URL": os.environ.get("FIRESTORM_BRIDGE_URL", "http://127.0.0.1:8765"),
             "FIRESTORM_MODEL_PARAMETERS": self.request_parameters_json,
@@ -528,7 +594,17 @@ class RunnerHost:
         self.driver_socket.unlink(missing_ok=True)
         extension_path = firestorm_extension(self.extra_args)
         kind = sandbox_kind(self.role)
-        if kind == "supervisor":
+        if kind == "tank":
+            writable = self.role != TANK_READER
+            sandbox = prepare_control_sandbox(
+                self.session_dir,
+                self.executable,
+                readable_worktree=None if writable else self.cwd,
+                writable_worktree=self.cwd if writable else None,
+                extension_path=extension_path,
+                isolated_worktree=True,
+            )
+        elif kind == "supervisor":
             sandbox = prepare_supervisor_sandbox(
                 self.session_dir,
                 self.executable,
@@ -555,6 +631,7 @@ class RunnerHost:
                 readable_paths=self.readable_paths,
                 extension_path=extension_path,
                 cache_root=self.cache_root,
+                **({"local_only": True} if self.local_only else {}),
             )
         else:
             sandbox = None
@@ -604,18 +681,24 @@ class RunnerHost:
                     "is_streaming": bool(self._state.get("isStreaming", False)),
                 }
             )
-            self.journal.append({"type": "runner_ready", "pi": self._state}, durable=True)
+            ready = {"type": "runner_ready", "pi": self._state}
+            if self.start_idle:
+                ready["start_idle"] = True
+            ready_event = self.journal.append(ready, durable=True)
+            if self.start_idle and phase == "idle":
+                self._last_settled_sequence = ready_event["sequence"]
             await self._name_agent()
             if resume_session and self._recovered_unsettled_turn and not self._state.get("isStreaming"):
                 # The previous runner stopped mid-turn. Pi has resumed idle, so
                 # give the dispatcher a durable settlement to drive forward.
                 await self._on_pi_event({"type": "agent_settled", "aborted": True, "source": "runner_recovery"})
             self._reach_budget()
-            if self._activation_started_at is None:
-                started_at = datetime.fromisoformat(started["recorded_at"])
-                self._unprompted_watchdog = asyncio.create_task(self._watch_unprompted(started_at))
-            elif "max_elapsed_seconds" in self.budget:
-                self._budget_watchdog = asyncio.create_task(self._watch_budget_elapsed())
+            if not self.start_idle:
+                if self._activation_started_at is None:
+                    started_at = datetime.fromisoformat(started["recorded_at"])
+                    self._unprompted_watchdog = asyncio.create_task(self._watch_unprompted(started_at))
+                elif "max_elapsed_seconds" in self.budget:
+                    self._budget_watchdog = asyncio.create_task(self._watch_budget_elapsed())
             self.control_server = await asyncio.start_unix_server(
                 self._control_client, path=self.control_socket, limit=MAX_COMMAND_BYTES + 1
             )
@@ -627,6 +710,7 @@ class RunnerHost:
             )
             for path in (self.control_socket, self.events_socket, self.driver_socket):
                 os.chmod(path, 0o600)
+            self._arm_idle_compaction()
         except BaseException:
             if self.rpc:
                 await self.rpc.close(timeout=1)
@@ -654,13 +738,23 @@ class RunnerHost:
         result["last_sequence"] = self.journal.sequence
         result["phase"] = self._phase
         result["is_streaming"] = bool(self._state.get("isStreaming", False))
+        result["active_tools"] = len(self._active_tools)
+        result["pending_messages"] = self._has_unsettled_input()
         result["pi_session_id"] = self._state.get("sessionId")
         result["role"] = self.role
         result["task_ref"] = self.task_ref
         result["interrupt"] = dict(self._interrupt) if self._interrupt else None
-        # Whether the activation was ever handed its task; a launcher that died first leaves it False.
-        result["activation_started"] = self._activation_started_at is not None
+        # A ready conversation is intentionally unprompted, not missing its assignment.
+        result["activation_started"] = self.start_idle or self._activation_started_at is not None
+        result["start_idle"] = self.start_idle
+        result["settled_sequence"] = self._last_settled_sequence
+        result["initial_status"] = "accepted" if self.start_idle and self._phase == "running" else self._initial_status()
         return result
+
+    def _initial_status(self) -> str:
+        if self._initial_in_flight:
+            return "sending"
+        return self._commands.get(f"initial:{self.activation_id}", {}).get("status", "absent")
 
     async def _refresh_session_stats(self) -> None:
         self._context_usage = None
@@ -686,6 +780,152 @@ class RunnerHost:
             "percent": float(percent) if isinstance(percent, (int, float)) else None,
             "source": "pi",
         }
+
+    def _track_compaction_activity(self, event: dict[str, Any]) -> None:
+        kind = event["type"]
+        if kind == "message_end":
+            self._context_sequence = event["sequence"]
+        elif kind == "compaction_end" and event.get("result") and not event.get("aborted"):
+            # Pi can also compact as part of a normal turn. It already covered these messages.
+            self._compaction_checked = self._context_sequence
+        elif kind in {"auto_compaction_started", "auto_compaction_finished"}:
+            # On replay, do not repeat an uncertain RPC or a recorded preflight failure.
+            self._compaction_checked = max(self._compaction_checked, event["context_sequence"])
+
+    def _has_unsettled_input(self) -> bool:
+        # Pi may acknowledge before agent_start. "handled" normally completes a slash command,
+        # but /firestorm-notice schedules a turn even when Pi reports that the command was handled.
+        return bool(self._state.get("pendingMessageCount")) or any(
+            command["status"] == "uncertain"
+            or (
+                command["status"] == "accepted"
+                and command["intent_sequence"] > self._last_settled_sequence
+                and (command.get("triggers_turn") or (command.get("result") or {}).get("disposition") != "handled")
+            )
+            for command in self._commands.values()
+        )
+
+    def _can_compact(self) -> bool:
+        return (
+            self.idle_compaction_seconds > 0
+            and self._context_sequence > self._compaction_checked
+            and self._phase == "running"
+            and self.rpc is not None
+            and self.rpc.process.returncode is None
+            and self._summary["agent_phase"] == "settled"
+            and not self._state.get("isStreaming")
+            and not self._active_tools
+            and not self._interrupt
+            and self._summary["budget"]["state"] == "within"
+            and not suspension_clock(self.journal.path.parent)[0]
+            and not self._has_unsettled_input()
+        )
+
+    def _arm_idle_compaction(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        if self._summary["agent_phase"] == "settled" and self._context_sequence <= self._compaction_checked:
+            self._detach_compaction = False
+        if self._can_compact() and not self._compaction_task:
+            delay = 0 if self._detach_compaction else self.idle_compaction_seconds
+            self._idle_timer = asyncio.get_running_loop().call_later(delay, self._start_compaction)
+
+    def _start_compaction(self) -> bool:
+        if self._compaction_task:
+            return True
+        if not self._can_compact():
+            return False
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        reason = "detach" if self._detach_compaction else "idle"
+        self._detach_compaction = False
+        self._compaction_task = asyncio.create_task(
+            self._compact(reason, self._context_sequence, self._last_settled_sequence)
+        )
+        return True
+
+    async def _compact(self, reason: str, sequence: int, settled_sequence: int) -> None:
+        rpc = self.rpc
+        assert rpc is not None  # _start_compaction only schedules a live runner.
+        fields = {"reason": reason, "context_sequence": sequence}
+        compact_rpc: asyncio.Task[dict[str, Any]] | None = None
+        result: dict[str, Any] = {"status": "skipped"}
+        try:
+            async with asyncio.timeout(COMPACTION_TIMEOUT_SECONDS):
+                stats = await rpc.command("get_session_stats")
+                tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
+                if not stats.get("success") or type(tokens) is not int or tokens < self.min_compaction_tokens:
+                    return
+                state = await rpc.command("get_state")
+                data = state.get("data") or {}
+                # Pi's compact command aborts pending work. Check both Pi and the host just
+                # before issuing it, and keep new prompts out until the RPC finishes.
+                if (
+                    not state.get("success")
+                    or data.get("isStreaming") is not False
+                    or data.get("isCompacting")
+                    or data.get("pendingMessageCount")
+                    or sequence != self._context_sequence
+                    or settled_sequence != self._last_settled_sequence
+                    or not self._can_compact()
+                ):
+                    return
+                await self._on_pi_event({"type": "auto_compaction_started", **fields, "context_tokens": tokens})
+                # Keep the RPC pending across our deadline so abort can wait for its terminal response.
+                compact_rpc = asyncio.create_task(rpc.command("compact", timeout=None))
+                response = await asyncio.shield(compact_rpc)
+                if response.get("success"):
+                    data = response.get("data") or {}
+                    result = {"status": "succeeded"}
+                    for key in ("tokensBefore", "estimatedTokensAfter"):
+                        if type(data.get(key)) is int:
+                            result[key] = data[key]
+                else:
+                    result = {"status": "failed", "error": str(response.get("error", "Pi rejected compact"))[:300]}
+        except TimeoutError:
+            result = {"status": "timed_out"}
+            if compact_rpc is not None and not compact_rpc.done():
+                # Only the terminal compact response proves Pi can no longer write
+                # the result. An abort acknowledgment alone is not that proof.
+                try:
+                    async with asyncio.timeout(COMPACTION_ABORT_TIMEOUT_SECONDS):
+                        await rpc.command("abort")
+                        await asyncio.shield(compact_rpc)
+                except (OSError, RuntimeError, TimeoutError):
+                    pass
+        except (OSError, RuntimeError) as exc:
+            result = {"status": "failed", "error": str(exc)[:300]}
+        except asyncio.CancelledError:
+            result = {"status": "cancelled"}
+            raise
+        finally:
+            # Even a below-threshold check or a failed attempt consumes this context sequence.
+            self._compaction_checked = max(sequence, self._compaction_checked)
+            if compact_rpc is not None and (
+                not compact_rpc.done() or compact_rpc.cancelled() or compact_rpc.exception() is not None
+            ):
+                # Losing the RPC response does not stop Pi. Fence prompts and
+                # stop acknowledgments until the close path has reaped Pi.
+                self._compaction_shutdown = True
+                self._phase = "stopping"
+                self._watchdog_exit = True
+                result["recovery"] = "stopping_runner"
+                compact_rpc.cancel()
+            try:
+                if self._compaction_shutdown and compact_rpc is not None:
+                    await asyncio.gather(compact_rpc, return_exceptions=True)
+                if compact_rpc is not None or result["status"] not in {"skipped", "cancelled"}:
+                    await self._on_pi_event(
+                        {"type": "auto_compaction_finished", **fields, "started": compact_rpc is not None, **result}
+                    )
+            finally:
+                self._compaction_task = None
+                if self._compaction_shutdown:
+                    self._stop_event.set()
+                else:
+                    self._arm_idle_compaction()
 
     async def _watch_pi_process(self) -> None:
         if not self.rpc:
@@ -752,6 +992,41 @@ class RunnerHost:
             durable=True,
         )
 
+    def _attached_prompt(self, text: str) -> tuple[str, list[dict[str, Any]]] | None:
+        if not self._attached_prompts:
+            return None
+        # Pi echoes the prompt but can append an image resize hint and change the image bytes.
+        body, marker, suffix = text.rpartition(_ATTACHMENT_DELIVERY)
+        delivery, end, _hint = suffix.partition(" -->")
+        if marker and end and body.endswith(_ATTACHED_FILE_END):
+            return self._attached_prompts.get(delivery)
+        return None
+
+    def _public_user_message(self, message: dict[str, Any]) -> list[dict[str, Any]]:
+        content = message.get("content")
+        if isinstance(content, str):
+            parts = [message]
+            text_key = "content"
+        elif isinstance(content, list):
+            parts = [part for part in content if isinstance(part, dict)]
+            text_key = "text"
+        else:
+            return []
+        expanded_refs = []
+        image_refs = []
+        for part in parts:
+            text = part.get(text_key)
+            if isinstance(text, str) and (matched := self._attached_prompt(text)):
+                part[text_key], expanded_refs = matched
+            if part.get("type") == "image" and isinstance(part.get("data"), str):
+                try:
+                    digest = hashlib.sha256(base64.b64decode(part.pop("data"), validate=True)).hexdigest()
+                except (ValueError, base64.binascii.Error):
+                    continue
+                if digest in self._image_refs:
+                    image_refs.append(self._image_refs[digest])
+        return expanded_refs or image_refs
+
     async def _on_pi_event(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type", "unknown"))
         if event_type == "session_info_changed":
@@ -778,6 +1053,8 @@ class RunnerHost:
         bothash = None
         if event_type == "agent_start":
             self._summary["agent_phase"] = "running"
+            event["causal_command_id"] = self._pending_causal_command
+            self._pending_causal_command = None
         elif event_type == "agent_settled":
             self._summary["agent_phase"] = "settled"
         elif (
@@ -796,21 +1073,25 @@ class RunnerHost:
         elif event_type == "agent_settled":
             self._state["isStreaming"] = False
         message = event.get("message")
-        if event_type == "message_end" and isinstance(message, dict) and message.get("role") == "user":
-            attachments = []
-            content = message.get("content")
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "image" and isinstance(part.get("data"), str):
-                        try:
-                            digest = hashlib.sha256(base64.b64decode(part["data"], validate=True)).hexdigest()
-                        except (ValueError, base64.binascii.Error):
-                            digest = ""
-                        if digest in self._image_refs:
-                            attachments.append(self._image_refs[digest])
-                        part.pop("data", None)
+        if (
+            event_type in {"message_start", "message_end"}
+            and isinstance(message, dict)
+            and message.get("role") == "user"
+        ):
+            attachments = self._public_user_message(message)
             if attachments:
                 event["attachments"] = attachments
+        elif event_type == "agent_end" and isinstance(event.get("messages"), list):
+            for item in event["messages"]:
+                if isinstance(item, dict) and item.get("role") == "user":
+                    self._public_user_message(item)
+        elif event_type == "queue_update":
+            for key in ("steering", "followUp"):
+                queued = event.get(key)
+                if isinstance(queued, list):
+                    for index, text in enumerate(queued):
+                        if isinstance(text, str) and (matched := self._attached_prompt(text)):
+                            queued[index] = matched[0]
         try:
             record = self.journal.append(event, durable=event_type in _DURABLE_EVENTS)
             if bothash is not None:
@@ -846,6 +1127,9 @@ class RunnerHost:
             self._last_settled_sequence = record["sequence"]
         if event_type == "message_end":
             self._reach_budget()
+        self._track_compaction_activity(record)
+        if event_type in {"agent_start", "agent_settled", "message_end", "tool_execution_end"}:
+            self._arm_idle_compaction()
         self._summary["last_sequence"] = self.journal.sequence
         async with self._event_condition:
             self._event_condition.notify_all()
@@ -953,6 +1237,9 @@ class RunnerHost:
             operation = request.get("operation")
             if operation == "snapshot":
                 await self._line(writer, {"ok": True, "snapshot": self.snapshot()})
+            elif operation == "commands":
+                response = await asyncio.wait_for(self.rpc.command("get_commands"), timeout=1) if self.rpc else {}
+                await self._line(writer, {"ok": True, "commands": runner_commands(response)})
             elif operation == "context_usage":
                 await self._refresh_session_stats()
                 chat_model = pi_chat_model(self._state)
@@ -964,7 +1251,9 @@ class RunnerHost:
                     except (OSError, RuntimeError, TimeoutError):
                         pass
                 await self._line(writer, {"ok": True, "context_usage": self._context_usage, "chat_model": chat_model})
-            elif operation == "send_message":
+            elif operation in {"send_message", "send_mailbox_message", "send_causal_mailbox_message"}:
+                if operation != "send_message" and request.get("expires_at") is None:
+                    raise ValueError("mailbox messages require an admission deadline")
                 result = await self.send_message(request)
                 await self._line(writer, {"ok": True, **result})
             elif operation == "send_notice":
@@ -977,66 +1266,88 @@ class RunnerHost:
                 await self._line(writer, {"ok": False, "error": "unsupported operation"})
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             await self._line(writer, {"ok": False, "error": str(exc)})
+        except ConnectionError:
+            # A deadline-bound client may disconnect while compaction is still running.
+            pass
         except Exception as exc:
             await self._line(writer, {"ok": False, "error": f"runner request failed: {exc}"})
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
 
     async def send_message(self, request: dict[str, Any], *, source: str = "owner") -> dict[str, Any]:
-        if not self.rpc or self._phase != "running":
+        if not self._prompt_shutdown and (not self.rpc or self._phase != "running"):
             raise RuntimeError("activation runner is not running")
         if suspension_clock(self.journal.path.parent)[0]:
             raise RuntimeError("storm execution is suspended")
         command_id = request.get("command_id")
         message = request.get("message")
         attachments = request.get("attachments", [])
+        expires_at = request.get("expires_at")
+        if expires_at is not None and (type(expires_at) not in (int, float) or not math.isfinite(expires_at)):
+            raise ValueError("expires_at must be a finite epoch timestamp")
         if not isinstance(command_id, str) or not command_id or len(command_id) > 128:
             raise ValueError("command_id must be a non-empty string up to 128 characters")
-        if not isinstance(message, str) or not message.strip():
-            raise ValueError("message must be non-empty text")
-        if not isinstance(attachments, list) or len(attachments) > 4:
-            raise ValueError("attach up to four images per message")
+        if not isinstance(attachments, list) or len(attachments) > MAX_ATTACHMENTS:
+            raise ValueError("attach up to four files per message")
+        if not isinstance(message, str) or (not message.strip() and not attachments):
+            raise ValueError("message or attachment is required")
         if source == "notice" and attachments:
             raise ValueError("Firestorm updates contain text")
         images = []
+        text_blocks = []
         public_attachments = []
-        total_size = 0
-        allowed_mimes = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+        image_total = 0
         for attachment in attachments:
             if not isinstance(attachment, dict):
                 raise ValueError("invalid attachment reference")
             artifact_id = attachment.get("id")
             mime_type = attachment.get("mime_type")
-            name = attachment.get("name", "image")
-            if not isinstance(artifact_id, str) or not isinstance(mime_type, str) or mime_type not in allowed_mimes:
-                raise ValueError("invalid image attachment metadata")
-            if not artifact_id.endswith(
-                {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}[mime_type]
+            name = str(attachment.get("name", "attachment"))[:180]
+            if (
+                not isinstance(artifact_id, str)
+                or Path(artifact_id).name != artifact_id
+                or not isinstance(mime_type, str)
             ):
-                raise ValueError("image attachment extension does not match MIME type")
+                raise ValueError("invalid attachment metadata")
+            suffix = Path(artifact_id).suffix
+            is_image = mime_type in IMAGE_SUFFIXES
+            expected_mime = TEXT_SUFFIXES.get(suffix)
+            if (is_image and suffix != IMAGE_SUFFIXES[mime_type]) or (
+                not is_image and (not expected_mime or expected_mime != mime_type)
+            ):
+                raise ValueError("attachment extension does not match MIME type")
             artifact_path = (self.artifact_root / artifact_id).resolve()
             if artifact_path.parent != self.artifact_root.resolve() or not artifact_path.is_file():
-                raise ValueError("image artifact is unavailable to this runner")
-            data = artifact_path.read_bytes()
+                raise ValueError("attachment artifact is unavailable to this runner")
+            limit = min(MAX_IMAGE_BYTES, MAX_IMAGE_TOTAL_BYTES - image_total) if is_image else MAX_TEXT_BYTES
+            with artifact_path.open("rb") as stream:
+                data = stream.read(limit + 1)
+            if len(data) > limit or (is_image and not data):
+                raise ValueError(IMAGE_SIZE_ERROR if is_image else TEXT_SIZE_ERROR)
             digest = hashlib.sha256(data).hexdigest()
-            if artifact_id.split(".", 1)[0] != digest:
-                raise ValueError("image artifact failed its content hash check")
-            total_size += len(data)
-            if len(data) > 8 * 1024 * 1024 or total_size > 16 * 1024 * 1024:
-                raise ValueError("images must be under 8 MiB each and 16 MiB total")
-            images.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime_type})
+            if artifact_id != f"{digest}{suffix}":
+                raise ValueError("attachment artifact failed its content hash check")
+            if is_image:
+                image_total += len(data)
+                images.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime_type})
+            else:
+                text_blocks.append(f'<attached_file name="{escape(name)}">\n{decode_text(data)}{_ATTACHED_FILE_END}')
             reference = {
                 "id": artifact_id,
-                "name": str(name)[:180],
+                "name": name,
                 "mime_type": mime_type,
                 "size": len(data),
                 "sha256": digest,
                 "url": f"/api/artifacts/{artifact_id}",
             }
             public_attachments.append(reference)
-            self._image_refs[digest] = reference
-        if source == "notice":
+            if is_image:
+                self._image_refs[digest] = reference
+        if source == "notice" and not self._prompt_shutdown:
             available = await self.rpc.command("get_commands")
             if not available.get("success") or not any(
                 entry.get("name") == "firestorm-notice" and entry.get("source") == "extension"
@@ -1046,18 +1357,39 @@ class RunnerHost:
         payload = {"message": message, "attachments": public_attachments}
         if source == "notice":
             payload["source"] = source
+        if expires_at is not None:
+            payload["expires_at"] = expires_at
         payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        existing = self._commands.get(command_id)
-        if existing:
+
+        def cached() -> dict[str, Any] | None:
+            existing = self._commands.get(command_id)
+            if existing is None:
+                return None
             if existing["payload_hash"] != payload_hash:
                 raise ValueError("command ID was reused with a different payload")
-            if existing["status"] == "uncertain":
-                return {"command_id": command_id, "status": "uncertain"}
             return {"command_id": command_id, "status": existing["status"], "result": existing.get("result")}
+
+        if prior := cached():
+            return prior  # replay accepted/uncertain work even after its original deadline
+        while self._compaction_task:
+            await asyncio.shield(self._compaction_task)
+        if self._prompt_shutdown:
+            raise RuntimeError("runner is recovering; retry causal input when settled")
+        if self._phase != "running":
+            raise RuntimeError("activation runner is not running")
+        if suspension_clock(self.journal.path.parent)[0]:
+            raise RuntimeError("storm execution is suspended")
+        if prior := cached():
+            return prior  # another handler may have admitted it while compaction ran
         if self._interrupt:
             raise RuntimeError("activation runner is interrupted; no new Pi command accepted")
         if self._summary["budget"]["state"] != "within":
             raise RuntimeError("activation budget reached; no new Pi command accepted")
+        streaming = self.snapshot()["is_streaming"]
+        separate_turn = expires_at is not None or source == "notice" or command_id.startswith("review-repair:")
+        if self._pending_causal_command is not None or (separate_turn and streaming):
+            # These inputs have their own causal roots, not the in-flight turn's root.
+            raise RuntimeError("runner is busy; retry causal input when settled")
 
         intent = self.journal.append(
             {"type": "command_intent", "command_id": command_id, "payload_hash": payload_hash}, durable=True
@@ -1067,6 +1399,14 @@ class RunnerHost:
             "status": "uncertain",
             "intent_sequence": intent["sequence"],
         }
+        if expires_at is not None and datetime.now(UTC).timestamp() >= expires_at:
+            result = {"error": "message expired before Pi admission"}
+            self.journal.append(
+                {"type": "command_result", "command_id": command_id, "status": "rejected", "result": result},
+                durable=True,
+            )
+            self._commands[command_id].update(status="rejected", result=result)
+            return {"command_id": command_id, "status": "rejected", "result": result}
         event_type = {"driver": "activation_prompt", "notice": "firestorm_notice", "owner": "owner_message"}[source]
         prompt_event = self.journal.append(
             {
@@ -1084,23 +1424,55 @@ class RunnerHost:
                 self._unprompted_watchdog.cancel()
             if "max_elapsed_seconds" in self.budget:
                 self._budget_watchdog = asyncio.create_task(self._watch_budget_elapsed())
+        if not streaming:
+            self._pending_causal_command = command_id
         try:
-            kind = "steer" if self.snapshot()["is_streaming"] else "prompt"
+            kind = "steer" if streaming else "prompt"
             fields: dict[str, Any] = {"message": message}
+            if text_blocks:
+                visible = message if message.strip() else ""
+                expanded = "\n\n".join([visible or "Attached files:", *text_blocks])
+                # Identical wording and text files can be queued with different images.
+                # Carry a per-delivery ID through Pi, not a fingerprint of the prompt text.
+                delivery = uuid4().hex
+                self._attached_prompts[delivery] = (visible, public_attachments)
+                fields["message"] = f"{expanded}{_ATTACHMENT_DELIVERY}{delivery} -->"
+            elif images and not message.strip():
+                fields["message"] = "See attached images."
             if source == "notice":
                 kind = "prompt"
                 fields["message"] = "/firestorm-notice " + json.dumps(message, ensure_ascii=False)
             if images:
                 fields["images"] = images
-            response = await self.rpc.command(kind, request_id=command_id, **fields)
-        except Exception as exc:
-            self.journal.append(
-                {"type": "command_uncertain", "command_id": command_id, "status": "uncertain", "error": str(exc)},
-                durable=True,
+            if source == "driver":
+                self._initial_in_flight = True
+            response = await self.rpc.command(
+                kind, request_id=command_id, **({"expires_at": expires_at} if expires_at is not None else {}), **fields
             )
+        except CommandExpired as exc:
+            response = {"success": False, "error": str(exc)}
+        except Exception as exc:
+            event = {"type": "command_uncertain", "command_id": command_id, "status": "uncertain", "error": str(exc)}
+            if self._pending_causal_command == command_id:
+                # Pi runs prompt preflight asynchronously. An idle get_state response
+                # cannot rule out a late start. Retire this runner rather than reuse
+                # that slot, and keep its attribution until Pi's event stream drains.
+                self._prompt_shutdown = True
+                self._phase = "stopping"
+                self._watchdog_exit = True
+                event["recovery"] = "stopping_runner"
+                self._stop_event.set()
+            self.journal.append(event, durable=True)
             return {"command_id": command_id, "status": "uncertain"}
+        finally:
+            if source == "driver":
+                self._initial_in_flight = False
         disposition = (response.get("data") or {}).get("disposition")
+        if disposition == "handled" and source != "notice" and self._pending_causal_command == command_id:
+            self._pending_causal_command = None  # A Pi slash command need not start an agent turn.
         if not response.get("success") or (source == "notice" and disposition != "handled"):
+            if self._pending_causal_command == command_id:
+                self._pending_causal_command = None
             status = "rejected"
             result = {"error": response.get("error", "Pi rejected the command")}
         else:
@@ -1109,12 +1481,8 @@ class RunnerHost:
         self.journal.append(
             {"type": "command_result", "command_id": command_id, "status": status, "result": result}, durable=True
         )
-        self._commands[command_id] = {
-            "payload_hash": payload_hash,
-            "status": status,
-            "result": result,
-            "intent_sequence": intent["sequence"],
-        }
+        self._commands[command_id].update(status=status, result=result, triggers_turn=source == "notice")
+        self._arm_idle_compaction()
         return {"command_id": command_id, "status": status, "result": result}
 
     async def request_interrupt(self, command_id: str, outcome: str) -> dict[str, Any]:
@@ -1128,7 +1496,7 @@ class RunnerHost:
         if not self.rpc or self._phase != "running" or self._stop_command_id:
             raise RuntimeError("activation runner is not available for interruption")
         initial = self._commands.get(f"initial:{self.activation_id}")
-        if not initial or initial["status"] != "accepted":
+        if not self.start_idle and (not initial or initial["status"] != "accepted"):
             raise RuntimeError("initial activation command is not accepted")
         if self._summary["outcome"] is not None:
             raise RuntimeError("activation already has an outcome")
@@ -1161,29 +1529,43 @@ class RunnerHost:
             self._event_condition.notify_all()
         return {"command_id": command_id, "status": "confirmed"}
 
-    def request_stop_after_settled(self, command_id: str) -> dict[str, Any]:
+    def request_stop_after_settled(self, command_id: str, *, hibernate_at: int | None = None) -> dict[str, Any]:
         """Fence new messages and durably request shutdown of a completed Pi turn."""
-        if command_id != f"stop:{self.activation_id}":
+        prefix = "hibernate" if hibernate_at is not None else "stop"
+        if command_id != f"{prefix}:{self.activation_id}":
             raise ValueError("stop command ID must match activation")
         if self._stop_command_id:
             if self._stop_command_id != command_id:
                 raise ValueError("stop command ID changed")
             return {"command_id": command_id, "status": "accepted"}
+        if self._compaction_shutdown:
+            return {"command_id": command_id, "status": "compacting"}
         initial = self._commands.get(f"initial:{self.activation_id}")
-        if not initial or initial["status"] != "accepted":
+        if not self.start_idle and (not initial or initial["status"] != "accepted"):
             raise RuntimeError("initial activation command is not accepted")
-        if self._phase != "running" or self._summary["agent_phase"] != "settled" or self._state.get("isStreaming"):
+        phase = self._summary["agent_phase"]
+        settled = phase == "settled" or (self.start_idle and phase == "idle")
+        if self._phase != "running" or not settled or self._state.get("isStreaming"):
             raise RuntimeError("Pi turn is not settled")
+        if hibernate_at is not None and (
+            type(hibernate_at) is not int
+            or hibernate_at != self._last_settled_sequence
+            or suspension_clock(self.journal.path.parent)[0]
+        ):
+            raise RuntimeError("Pi did not stay idle")
         if self._summary["budget"]["state"] == "stop_uncertain":
             raise RuntimeError("Pi budget stop is uncertain")
         if self._interrupt and self._interrupt["state"] != "confirmed":
             raise RuntimeError("Pi interruption is uncertain")
-        if any(
-            command["status"] == "uncertain"
-            or (command["status"] == "accepted" and command["intent_sequence"] > self._last_settled_sequence)
-            for command in self._commands.values()
-        ):
+        if self._has_unsettled_input():
             raise RuntimeError("an accepted or uncertain message has not settled")
+        # Do not accept the stop yet: the dispatcher may release the worktree and
+        # resume this Pi session as soon as it gets an accepted response.
+        if self._compaction_task:
+            return {"command_id": command_id, "status": "compacting"}
+        self._detach_compaction = True
+        if self._start_compaction():
+            return {"command_id": command_id, "status": "compacting"}
         self.journal.append({"type": "runner_stop_requested", "command_id": command_id}, durable=True)
         self._stop_command_id = command_id
         self._phase = "stopping"
@@ -1239,11 +1621,13 @@ class RunnerHost:
                     writer,
                     {
                         "ok": True,
-                        "status": command["status"] if command else "absent",
+                        "status": self._initial_status(),
                         "result": command.get("result") if command else None,
                     },
                 )
             elif request.get("operation") == "start_activation":
+                if self.start_idle:
+                    raise ValueError("this conversation does not take an initial prompt")
                 if (
                     request.get("role") != self.role
                     or request.get("task_ref") != self.task_ref
@@ -1252,18 +1636,27 @@ class RunnerHost:
                     raise ValueError("activation assignment does not match runner binding")
                 if request.get("command_id") != f"initial:{self.activation_id}":
                     raise ValueError("initial command ID must match activation")
-                message = request.get("message")
-                if not isinstance(message, str) or not message.strip():
-                    raise ValueError("activation prompt must be non-empty text")
+                message = request["message"]
                 if request["command_id"] not in self._commands and self.snapshot()["is_streaming"]:
                     raise ValueError("activation is already streaming")
+                if not isinstance(message, str) or not message.strip():
+                    raise ValueError("activation prompt must be non-empty text")
                 result = await self.send_message(
                     {"command_id": request["command_id"], "message": message}, source="driver"
                 )
                 await self._line(writer, {"ok": True, **result})
+            elif request.get("operation") == "compact_detached":
+                if request.get("activation_id") != self.activation_id:
+                    raise ValueError("detach request does not match this activation")
+                if not self._compaction_task:
+                    self._detach_compaction = True
+                    self._arm_idle_compaction()
+                await self._line(writer, {"ok": True})
             elif request.get("operation") == "stop_after_settled":
-                result = self.request_stop_after_settled(request.get("command_id"))
-                stop_accepted = True
+                result = self.request_stop_after_settled(
+                    request.get("command_id"), hibernate_at=request.get("hibernate_at")
+                )
+                stop_accepted = result["status"] == "accepted"
                 await self._line(writer, {"ok": True, **result})
             elif request.get("operation") == "interrupt_activation":
                 if (
@@ -1276,7 +1669,7 @@ class RunnerHost:
                 await self._line(writer, {"ok": True, **result})
             else:
                 await self._line(writer, {"ok": False, "error": "unsupported driver operation"})
-        except (json.JSONDecodeError, ValueError, TypeError, RuntimeError) as exc:
+        except (json.JSONDecodeError, KeyError, ValueError, TypeError, RuntimeError) as exc:
             await self._line(writer, {"ok": False, "error": str(exc)})
         finally:
             writer.close()
@@ -1299,19 +1692,35 @@ class RunnerHost:
 
     async def close(self) -> None:
         self._phase = "stopping"
-        tasks = [task for task in (self._unprompted_watchdog, self._budget_watchdog, self._budget_stop) if task]
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+        tasks = [
+            task
+            for task in (self._unprompted_watchdog, self._budget_watchdog, self._budget_stop, self._compaction_task)
+            if task
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for server in (self.control_server, self.events_server, self.driver_server):
-            if server:
-                server.close()
+        if self.events_server:
+            self.events_server.close()
+        if self.control_server and not self._prompt_shutdown:
+            self.control_server.close()
+        if self.driver_server and not self._compaction_shutdown:
+            self.driver_server.close()
         if self.rpc:
             await self.rpc.close(timeout=1 if self._watchdog_exit else 10)
             pi_returncode = self.rpc.process.returncode
             self.rpc = None
         else:
             pi_returncode = None
+        # Keep returning a retryable admission refusal while an unmatched prompt drains.
+        if self.control_server and self._prompt_shutdown:
+            self.control_server.close()
+        # While an unconfirmed compaction might still write, a reachable driver
+        # keeps returning `compacting`. Only close it after Pi has exited.
+        if self.driver_server and self._compaction_shutdown:
+            self.driver_server.close()
         self._phase = "exited"
         stopped = self.journal.append(
             {"type": "runner_stopped", "stop_command_id": self._stop_command_id}, durable=True

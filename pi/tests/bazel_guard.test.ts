@@ -52,6 +52,15 @@ test("every bazel build and test leaves the opt-in concept bakes out", () => {
 	assert.equal(run("bazel build //... 2>&1 | tail -20"), `bazel build ${BAKE} //... 2>&1 | tail -20`);
 });
 
+test("read-only Bazel commands are accepted without rewriting", () => {
+	const run = guard();
+	for (const command of ["bazel --version", "/usr/bin/bazel --version", "bazel version",
+		"bazel info", "bazel --version 2>&1 | head -1"]) assert.equal(run(command), command);
+	for (const command of ["bazel --noblock_for_lock version", "/usr/bin/bazel --output_base=/x --version",
+		"bazel --version --output_base=/x"]) assert.match(run(command).reason, /startup option/, command);
+	assert.match(run("bazel info --remote_executor=foo").reason, /execution or caching/i);
+});
+
 test("a server JVM of any size and a backgrounded bazel are refused", () => {
 	const run = guard();
 	assert.match(run("bazel --host_jvm_args=-Xmx12g build //...").reason, /startup option/);
@@ -123,6 +132,11 @@ test("bazel on a sandbox's PATH is the guard, whatever runs it", t => {
 	const ok = spawnSync(shim, ["build", "//a"], { env, encoding: "utf8" });
 	assert.equal(ok.status, 0, ok.stderr);
 	assert.equal(ok.stdout.trim(), `real bazel: build ${BAKE} //a`);
+	for (const arg of ["--version", "version", "info"]) {
+		const result = spawnSync(shim, [arg], { env, encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout.trim(), `real bazel: ${arg}`);
+	}
 	const refused = spawnSync(shim, ["--output_user_root=/x", "build", "//a"], { env, encoding: "utf8" });
 	assert.equal(refused.status, 2);
 	assert.match(refused.stderr, /startup option/);

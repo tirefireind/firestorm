@@ -1,10 +1,125 @@
-"""Project sidebar with direct destinations for storms and conversations."""
+"""Project sidebar trees of storms, conversations, and their runners."""
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
+from urllib.parse import quote
 
+from firestorm.activity import SIDEBAR_PHASE_LABELS, sidebar_activity
 from firestorm.storms import ARCHIVED, DONE, STOPPED
+from firestorm.watch.config import TEXT_ONLY_MODE
+
+
+def _opened_at(row: dict[str, Any], sessions: list[dict[str, Any]]) -> str:
+    """Most recent session start time, falling back to row creation time."""
+    timestamps = [str(s.get("started_at") or "") for s in sessions if s.get("started_at")]
+    if timestamps:
+        return max(timestamps)
+    return str(row.get("created_at") or "")
+
+
+def _sidebar_tier(item: dict[str, Any]) -> int:
+    """0 = working/queued/needs-you (top), 1 = idle/paused (float below working), 2 = closed/inactive (bottom)."""
+    if not item.get("active") or item.get("activity") in ("closed", "done", "stopped", "archived", "finished"):
+        return 2
+    if item.get("attention"):
+        return 0
+    phase = (item.get("badge") or {}).get("phase")
+    if phase in ("tool", "model", "active") or item.get("activity") == "queued":
+        return 0
+    if phase in ("idle", "paused") or item.get("activity") in ("idle", "paused"):
+        return 1
+    return 0
+
+
+def _sort_sidebar_entries(items: list[dict[str, Any]]) -> None:
+    """Keep working/recent sessions on top and float idle/closed sessions to the bottom."""
+    # Sort descending by opened_at first, then stable-sort ascending by tier so newest opened floats to top of each tier.
+    items.sort(key=lambda item: (str(item.get("opened_at") or ""), str(item.get("id") or "")), reverse=True)
+    items.sort(key=lambda item: item["tier"])
+
+
+def _break_parent_cycles(parents: dict[str, str], attached: set[str]) -> None:
+    """Preserve explicit attachments; make members of spawn-only cycles roots."""
+    visited: set[str] = set()
+    for start in list(parents):
+        path: set[str] = set()
+        owner = start
+        while owner in parents and owner not in visited:
+            if owner in path:
+                cycle = {owner}
+                member = parents[owner]
+                while member != owner:
+                    cycle.add(member)
+                    member = parents[member]
+                targets = {parents[member] for member in cycle & attached} - attached
+                if targets:
+                    # Cut the attached-to storm's inferred parent so the attachment wins.
+                    # A stable choice suffices if several attachments participate in the cycle.
+                    del parents[min(targets)]
+                else:
+                    for member in cycle:
+                        del parents[member]
+                break
+            path.add(owner)
+            owner = parents[owner]
+        visited.update(path)
+
+
+def _summarize_tree(roots: list[dict[str, Any]]) -> None:
+    """Sort and summarize children before parents, without recursing through stored links."""
+    order = list(roots)
+    for item in order:
+        order.extend(item["children"])
+    for item in reversed(order):
+        children = item["children"]
+        _sort_sidebar_entries(children)
+        item["tier"] = min(_sidebar_tier(item), children[0]["tier"]) if children else _sidebar_tier(item)
+        item["tree_live"] = item["live"] + sum(child["tree_live"] for child in children)
+        item["tree_attention"] = item["attention"] + sum(child["tree_attention"] for child in children)
+        item["tree_selected"] = item["selected"] or any(child["tree_selected"] for child in children)
+        phases = item["tree_phases"]
+        detail_badge = item["badge"]
+        for child in children:
+            phases.update(child["tree_phases"])
+            detail_badge = detail_badge or child["tree_badge"]
+        item["tree_badge"] = _live_badge(phases, detail_badge)
+        item["expanded"] = item["selected"] or any(
+            child["tree_live"] or child["tree_attention"] or child["tree_selected"] for child in children
+        )
+        item["active"] |= any(child["active"] for child in children)
+    _sort_sidebar_entries(roots)
+
+
+def _session_badges(store: Any, sessions: list[dict[str, Any]], state: str) -> dict[str, dict[str, str]]:
+    return {
+        session["id"]: sidebar_activity(
+            {"phase": "paused", "label": "Paused"}
+            if state == "paused"
+            else store.session_activity(session["id"], session["status"], include_since=False)
+        )
+        for session in sessions
+    }
+
+
+def _live_badge(phases: Counter[str], detail_badge: dict[str, str] | None) -> dict[str, str] | None:
+    if not phases:
+        return None
+    if phases.total() == 1:
+        return detail_badge
+    phase = next(key for key in SIDEBAR_PHASE_LABELS if phases[key])
+    counts: Counter[str] = Counter()
+    for key, label in SIDEBAR_PHASE_LABELS.items():
+        counts[label] += phases[key]
+    label = " · ".join(f"{count} {label.lower()}" for label, count in counts.items() if count)
+    return {"phase": phase, "label": label, "detail": label}
+
+
+def _badge_fields(badges: dict[str, dict[str, str]]) -> dict[str, Any]:
+    phases = Counter(badge["phase"] for badge in badges.values())
+    return {"badge": _live_badge(phases, next(iter(badges.values()), None)), "tree_phases": phases}
+
 
 #: A flow's family by its tracker's kind, in the order the sidebar lists them.
 FAMILIES = {"goal": "Goals", "forgejo": "Review", "midden": "Mending", "sinbin": "Burndowns", "chit": "Delivery"}
@@ -13,7 +128,12 @@ OTHER = "Other"
 COORDINATORS = ("supervisor", "orchestrator")
 #: What a role is called where people read it: prime -> minion -> daemon. Stored roles are unchanged.
 ROLE_NAMES = {"supervisor": "prime"}
-CONVERSATION_NAMES = {"implementer": "Implementer", "summit": "Apex", "investigate": "Investigate"}
+CONVERSATION_NAMES = {
+    "implementer": "Implementer",
+    "summit": "Apex",
+    "investigate": "Investigate",
+    TEXT_ONLY_MODE: "Text-only",
+}
 CONVERSATION_END_STATES = {ARCHIVED, DONE, STOPPED}
 
 
@@ -32,45 +152,59 @@ def navigation(
     session_id: str | None = None,
     project: str | None = None,
     conversation_id: str | None = None,
+    project_home: str | None = None,
+    registered_projects: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Every project with its storms and independent conversations."""
+    """Every project with its sidebar roots and repo-local work catalogs for the main pane."""
     attention: dict[str, int] = {}
     for item in store.needs_attention():
         attention[item["job_id"]] = attention.get(item["job_id"], 0) + 1
-    flows: dict[str, dict[str, Any]] = {}
+    entries: dict[str, dict[str, Any]] = {}
     projects: dict[str, dict[str, Any]] = {}
+    current_project = project
 
     def group(name: str) -> dict[str, Any]:
-        return projects.setdefault(name, {"name": name, "flows": [], "conversations": []})
+        return projects.setdefault(name, {"name": name, "flows": [], "conversations": [], "entries": []})
 
     for row in store.jobs():
         job = dict(row)
         home, family = flow_of(job)
         sessions = store.sessions(job["id"])
-        live = [session for session in sessions if session["status"] in ("running", "unknown")]
+        live_sessions = [session for session in sessions if session["status"] in ("running", "unknown")]
+        state = job["state"]
+        live = [] if state in CONVERSATION_END_STATES else live_sessions
+        badges = _session_badges(store, live, state)
         flow = {
             "id": job["id"],
+            "job_id": job["id"],
+            "parent_job_id": job.get("parent_job_id"),
+            "kind": "flow",
             "title": job["title"],
             "family": family,
-            "state": job["state"],
+            "state": state,
             "live": len(live),
+            "has_live_sessions": bool(live_sessions),  # A stopped storm may still be draining.
+            **_badge_fields(badges),
+            "opened_at": _opened_at(job, live or sessions),
             "attention": attention.get(job["id"], 0),
             "selected": job["id"] == job_id,
             "agents": [],
-            "conversations": [],
+            "children": [],
             "project": home,
             "forge": job.get("project_forge"),
         }
         # How active it is: agents live in it, it needs you, it sits idle, or how it ended. Nothing live and
         # nothing for you is inactive; the sidebar tucks those away, except the flow that is open.
         flow["activity"] = (
-            f"{flow['live']} live"
+            state
+            if state in CONVERSATION_END_STATES or state == "paused"
+            else f"{flow['live']} live"
             if flow["live"]
             else "needs you"
             if flow["attention"]
             else "idle"
-            if job["state"] in ("running", "idle")
-            else str(job["state"]).replace("_", " ")
+            if state in ("running", "idle")
+            else str(state).replace("_", " ")
         )
         flow["active"] = bool(flow["live"] or flow["attention"] or flow["selected"])
         # The coordinator first; the agents under it after, by role.
@@ -85,61 +219,105 @@ def navigation(
                 "name": session["display_name"],
                 "persona": session["persona"],
                 "role": ROLE_NAMES.get(session["persona"], session["persona"]),
-                "status": session["status"],
+                "badge": badges[session["id"]],
                 "under": bool(heads) and session["persona"] not in COORDINATORS,
                 "selected": session["id"] == session_id,
             }
             for session in ordered
         ]
         group(home)["flows"].append(flow)
-        flows[flow["id"]] = flow
+        entries[flow["job_id"]] = flow
 
-    for conversation in sorted(store.conversations(), key=lambda row: (row["title"].casefold(), row["id"])):
+    for conversation in store.conversations():
         owner = conversation["job_id"]
         selected = conversation["id"] == conversation_id
-        live = sum(session["status"] in ("running", "unknown") for session in store.sessions(owner))
-        pending = attention.get(owner, 0)
+        all_sessions = store.sessions(owner)
         state = conversation["state"]
-        activity = (
-            "closed"
+        live_sessions = (
+            []
             if state in CONVERSATION_END_STATES
-            else "paused"
-            if state == "paused"
+            else [session for session in all_sessions if session["status"] in ("running", "unknown")]
+        )
+        live = len(live_sessions)
+        parked = any(session["status"] in ("hibernating", "hibernated") for session in all_sessions)
+        pending = attention.get(owner, 0)
+        activity = (
+            state
+            if state in CONVERSATION_END_STATES or state == "paused"
             else "live"
             if live
+            else "hibernated"
+            if parked
             else "queued"
         )
         item = {
             **conversation,
+            "kind": "conversation",
+            "children": [],
             "role": CONVERSATION_NAMES[conversation["mode"]],
             "live": live,
+            **_badge_fields(_session_badges(store, live_sessions, state)),
+            "opened_at": _opened_at(conversation, live_sessions or all_sessions),
             "attention": pending,
             "selected": selected,
             "active": bool(live or pending or selected or state not in CONVERSATION_END_STATES),
             "activity": activity,
         }
-        storm = flows.get(conversation.get("storm_id"))
-        if storm and storm["project"] == conversation["project"] and storm["forge"] in (None, conversation["forge"]):
-            storm["conversations"].append(item)
-            storm["active"] |= item["active"]
-        else:
-            group(conversation["project"])["conversations"].append(item)
+        entries[owner] = item
+        group(item["project"])["conversations"].append(item)
 
-    for registered in store.projects():
-        group(registered["name"])
-    rank = {family: index for index, family in enumerate(FAMILIES.values())}
-    listed = []
-    for name in sorted(projects, key=lambda name: (name == OTHER, name)):
-        section = projects[name]
-        section["flows"].sort(key=lambda flow: (rank.get(flow["family"], len(rank)), flow["title"]))
-        entries = section["flows"] + section["conversations"]
-        attached = [item for flow in section["flows"] for item in flow["conversations"]]
-        listed.append(
-            {
-                **section,
-                "selected": name == project or any(item["selected"] for item in entries + attached),
-                "live": sum(item["live"] for item in entries + attached),
-                "inactive": sum(not item["active"] for item in entries),
-            }
+    parents: dict[str, str] = {}
+    attached: set[str] = set()
+    for owner, item in entries.items():
+        parent = item.get("parent_job_id")
+        storm = entries.get(item.get("storm_id"))
+        # An explicit attachment controls placement; it does not overwrite spawn lineage.
+        if (
+            storm
+            and storm["kind"] == "flow"
+            and storm["project"] == item["project"]
+            and storm["forge"] in (None, item["forge"])
+        ):
+            parent = storm["job_id"]
+            attached.add(owner)
+        if parent is not None and parent in entries:
+            parents[owner] = parent
+        if item["selected"]:
+            current_project = item["project"]
+
+    _break_parent_cycles(parents, attached)
+    for owner, item in entries.items():
+        if owner in parents:
+            entries[parents[owner]]["children"].append(item)
+        else:
+            group(item["project"])["entries"].append(item)
+
+    mounted = set()
+    for registered in store.projects() if registered_projects is None else registered_projects:
+        name = registered["name"]
+        group(name)
+        if not registered.get("error"):
+            mounted.add(name)
+    # Spawned children may appear under another repo's sidebar root. Keep the main-pane
+    # catalogs and the selected job's composer scoped to the repo where the work happens.
+    for name, section in projects.items():
+        roots = section["entries"]
+        _summarize_tree(roots)
+        section.update(
+            url=project_home_url(name) if name in mounted else None,
+            home_selected=name in mounted and name == project_home,
+            selected=name in (project, project_home) or any(item["tree_selected"] for item in roots),
+            live=sum(item["tree_live"] for item in roots),
+            inactive=sum(not item["active"] for item in roots),
         )
-    return {"projects": listed}
+    for section in projects.values():
+        _sort_sidebar_entries(section["flows"])
+        _sort_sidebar_entries(section["conversations"])
+    return {
+        "projects": sorted(projects.values(), key=lambda section: (section["name"] == OTHER, section["name"])),
+        "current_project": current_project,
+    }
+
+
+def project_home_url(name: str) -> str:
+    return f"/projects/{quote(name)}"

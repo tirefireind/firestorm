@@ -1,0 +1,8 @@
+{#- A Graphviz drawing that suits the screen. Desktops get the wide (left-to-right) layout; phones swap in
+    the tall (top-to-bottom) one before the graph inspector binds to its nodes. The tall drawing waits in a
+    <template> so the two drawings' element ids never share the document. On the phone it fits the column
+    unless that would shrink its labels below ~11px (60% of natural size); past that it scrolls. -#}
+{% macro graph(wide, tall=none) -%}
+<div class="graph-wrap">{{ wide|safe }}</div>
+{%- if tall %}<template data-graph-portrait>{{ tall|safe }}</template><script>(()=>{const t=document.currentScript.previousElementSibling,w=t.previousElementSibling;if(!matchMedia('(max-width: 760px)').matches)return;w.replaceChildren(t.content.cloneNode(true));const s=w.querySelector('svg');if(!s)return;const natural=s.width.baseVal.value;s.style.maxWidth='none';s.style.height='auto';s.style.width=Math.min(natural,Math.max(w.clientWidth-2,natural*.6))+'px'})()</script>{% endif %}
+{%- endmacro %}

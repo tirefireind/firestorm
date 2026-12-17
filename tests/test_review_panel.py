@@ -1,0 +1,730 @@
+"""The bundled matrix routes, settles and publishes a single review of the pinned PR."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from test_supervise import Rig
+from watch_rig import TRUNK, pull
+
+from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.bundles.review_report import validate_report
+from firestorm.bundles.runtime import FlowHost
+from firestorm.driver.main import _register_applied_jobs
+from firestorm.events_view import EventFilters, read_events
+
+_ALWAYS = ["correctness_and_races", "reward_hack_and_tests"]
+_STORMFILE = """
+load("//projects/firestorm/defs:review_panel.star", "review_panel", "review_lens", "acceptance_lens")
+load("//projects/firestorm/defs:minions.star", "review_minion")
+repo = storm.repo(name = "cl", forge = "https://git.tirefireind.us", repo = "contact-light/source",
+                  clone = "ssh://forgejo@git.tirefireind.us/contact-light/source.git")
+identity = storm.identity(login = "claude", token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"))
+critic = storm.actor(name = "custom-critic", role = "critic",
+                     model = {model},
+                     template = storm.prompt("local.md.j2"))
+target = {target}(name = "matrix", repo = repo, identity = identity, quiet = duration.minutes(0), {options})
+trigger = storm.trigger(target = target, source = source.forgejo_pulls(repo, identity),
+                        on = [storm.timer(every = duration.minutes(5))])
+storm.apply([storm.flowset(name = "reviews", flows = [target], triggers = [trigger])])
+"""
+
+
+def _bundle(tmp_path, *, target="review_panel", options="", model='storm.model("openai/gpt-6.1-terra", tier = "fast")'):
+    (tmp_path / "local.md.j2").write_text("A custom reviewer for PR {{ pr }}.")
+    stormfile = tmp_path / "Stormfile"
+    stormfile.write_text(_STORMFILE.format(target=target, options=options, model=model))
+    return build_stormfile(stormfile)
+
+
+def _setup_flow(tmp_path, **kwargs):
+    bundle = _bundle(tmp_path, **kwargs)
+    [target] = bundle.manifest["flowsets"][0]["flows"]
+    return FlowHost(bundle, target["attr"]["workflow"]), target["attr"]
+
+
+def _patch(*paths, old_path=None):
+    files = [{"path": path, "status": "M"} for path in paths]
+    if old_path:
+        files[0].update(old_path=old_path, status="R")
+    return {"from_sha": "b" * 40, "to_sha": "a" * 40, "files": files, "text": ""}
+
+
+def _event(patch):
+    return {"pr": {"number": 1}, "change": {"patch": patch}}
+
+
+def _finding(**values):
+    return {
+        "severity": "P1",
+        "file": "worker.py",
+        "line": 14,
+        "title": "Worker retries a completed write",
+        "claim": "The retry loop repeats a committed write after a failed acknowledgement.",
+        "reproduction": "If the acknowledgement fails after commit, the retry branch calls write again.",
+        **values,
+    }
+
+
+def _report(lens, *findings, hint="approve"):
+    return {
+        "lens": lens,
+        "verdict_hint": hint,
+        "summary": "Checked the worker transitions.",
+        "findings": list(findings),
+    }
+
+
+@pytest.mark.parametrize(
+    ("patch", "extra_lenses"),
+    [
+        (_patch("src/worker.py"), []),
+        (_patch("schema.sql", "web/main.js"), ["sql_and_transactions", "ui_and_live_state"]),
+        (
+            _patch("db/store.py", "db/cases.py", "theme.css", "index.html"),
+            ["sql_and_transactions", "ui_and_live_state"],
+        ),
+        (_patch("sandbox/other.py"), []),
+        (_patch("rules.star", "src/sandboxing.py", "src/activation.py"), ["security_and_capabilities"]),
+        (_patch("worker.py", old_path="web/main.js"), ["ui_and_live_state"]),
+    ],
+)
+def test_default_matrix_routes_full_patch(tmp_path: Path, patch, extra_lenses) -> None:
+    host, attrs = _setup_flow(tmp_path)
+    plan = host.replay(_event(patch), attrs, {})
+    assert plan["suspended"]
+    assert list(plan["actors"]) == _ALWAYS + extra_lenses
+    assert not plan["publications"]
+    assert {actor["inputs"]["novelty"]["full"] for actor in plan["actors"].values()} == {True}
+
+
+def test_combiner_deduplicates_ranks_and_renders_one_review(tmp_path: Path) -> None:
+    host, attrs = _setup_flow(tmp_path)
+    event = _event(_patch("worker.py"))
+    first, second = _ALWAYS
+    primary = _finding(severity="P0", reproduction=None)
+    nearby = _finding(line=16, claim="A retry loop repeats the committed write after a failed acknowledgement!")
+    same_line = _finding(severity="P3", title="Duplicate exact location", claim="The write runs twice.")
+    advisory = _finding(severity="P2", line=15, title="Missing cleanup", claim="The context manager never closes.")
+    unverified = _finding(severity="P1", line=80, title="Possible late wakeup", reproduction=None)
+    reports = {
+        first: {"state": "reported", "report": _report(first, primary, advisory)},
+        second: {"state": "reported", "report": _report(second, nearby, same_line, unverified)},
+    }
+    assert host.replay(event, attrs, {second: reports[second]})["publications"] == []
+    [publication] = host.replay(event, attrs, reports)["publications"]
+    reordered = {
+        key: {"state": "reported", "report": {**value["report"], "findings": value["report"]["findings"][::-1]}}
+        for key, value in reversed(reports.items())
+    }
+    assert host.replay(event, attrs, reordered)["publications"] == [publication]
+    assert publication["publish"] is True
+    result = publication["result"]
+    assert result["verdict"] == "request_changes"
+    assert len(result["findings"]) == 3
+    merged = result["findings"][0]
+    assert (merged["severity"], merged["line"], merged["lenses"]) == ("P0", 14, _ALWAYS)
+    assert merged["blocker"]["severity"] == "P1"
+    body = result["body"]
+    assert body.count(primary["title"]) == 1 and same_line["title"] not in body
+    assert body.index("### Blocking P1") < body.index("### Non-blocking P2/P3") < body.index("### Unverified")
+    assert "Evidence (P1, `reward_hack_and_tests`)" in body
+    assert "P0" not in body  # Unverified severity must not trip the P0 dismissal guard.
+
+
+@pytest.mark.parametrize(
+    ("severity", "reproduction", "verdict"),
+    [
+        ("P0", "Concrete evidence", "request_changes"),
+        ("P1", "Concrete evidence", "request_changes"),
+        ("P1", None, "approve"),
+        ("P2", "Concrete evidence", "approve"),
+        ("P3", None, "approve"),
+    ],
+)
+def test_combiner_verdict_depends_on_evidenced_severity(tmp_path: Path, severity, reproduction, verdict) -> None:
+    host, attrs = _setup_flow(tmp_path)
+    reports = {name: {"state": "reported", "report": _report(name, hint="request_changes")} for name in _ALWAYS}
+    finding = _finding(severity=severity, reproduction=reproduction, title="@alice <img> [x](url)\n### Spoof")
+    reports[_ALWAYS[0]]["report"]["findings"].append(finding)
+    [publication] = host.replay(_event(_patch("worker.py")), attrs, reports)["publications"]
+    assert publication["result"]["verdict"] == verdict
+    body = publication["result"]["body"]
+    if verdict == "request_changes":
+        assert f"### Blocking {severity}" in body
+    assert "&#64;alice &lt;img&gt;" in body
+    assert "\n### Spoof" not in body
+
+
+def test_stormfile_override_and_failure_policy(tmp_path: Path) -> None:
+    host, attrs = _setup_flow(
+        tmp_path,
+        options='lenses = [review_lens("strict", "Check logic", critic, paths = ["*.py"]), '
+        'review_lens("optional", "Check cleanup", critic, paths = ["*.py"], required = False)]',
+    )
+    no_match = host.replay(_event(_patch("index.html")), attrs, {})["publications"][0]
+    assert no_match["result"]["verdict"] == "no_verdict" and not no_match["publish"]
+    event = _event(_patch("worker.py"))
+    plan = host.replay(event, attrs, {})
+    assert list(plan["actors"]) == ["strict", "optional"]
+    actor = plan["actors"]["strict"]["actor"]
+    assert actor["model"]["tier"] == "fast"
+    assert actor["template"]["path"] == "local.md.j2"
+    failure = {"state": "expired", "report": None}
+    for report, verdict in [
+        (_report("strict"), "approve"),
+        (_report("optional"), "no_verdict"),
+        (_report("strict", hint="no_verdict"), "no_verdict"),
+        (None, "no_verdict"),
+    ]:
+        reports = {"strict": {"state": "reported", "report": report} if report else failure, "optional": failure}
+        [publication] = host.replay(event, attrs, reports)["publications"]
+        assert publication["result"]["verdict"] == verdict
+        assert publication["publish"] == (verdict == "approve")
+        assert publication["result"]["missing"] == (["strict"] if verdict == "no_verdict" else [])
+
+    # Incomplete coverage must not suppress an actual blocking finding.
+    [publication] = host.replay(
+        event, attrs, {"strict": failure, "optional": {"state": "reported", "report": _report("optional", _finding())}}
+    )["publications"]
+    assert publication["publish"] and publication["result"]["verdict"] == "request_changes"
+    assert publication["result"]["missing"] == ["strict"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"severity": "P4"},
+        {"file": "../worker.py"},
+        {"file": "./worker.py"},
+        {"line": 0},
+        {"line": 1.0},
+        {"reproduction": "  "},
+        {"extra": True},
+    ],
+)
+def test_lens_schema_rejects_invalid_findings(values) -> None:
+    with pytest.raises(ValueError, match="review"):
+        validate_report(_report(_ALWAYS[0], _finding(**values)))
+    report = _report(_ALWAYS[0], _finding(reproduction=None))
+    assert validate_report(report) == report
+
+
+def _installed_review(rig, bundle, patch):
+    install(bundle, rig.runners.root, environ={"FIRESTORM_AUTHOR_TOKEN": "author-secret"})
+    _register_applied_jobs(rig.web, rig.runners.root)
+    candidate = pull(31, head_repo="contact-light/source", base_repo="contact-light/source")
+    rig.forgejo.pulls[candidate.number] = candidate
+    rig.checkout.patch = lambda old, new: {**patch, "from_sha": old, "to_sha": new}
+    return rig.make("matrix"), candidate
+
+
+@pytest.mark.parametrize("matrix", [True, False])
+def test_watch_collects_reports_in_parallel_and_posts_once(tmp_path: Path, matrix: bool) -> None:
+    rig = Rig(tmp_path)
+    bundle = _bundle(tmp_path, **({} if matrix else {"target": "review_minion", "options": "critic = critic"}))
+    rules = (".claude/skills/pr-review/SKILL.md", ".claude/CLAUDE.md")
+    rig.checkout.files.update(dict.fromkeys(rules, "Project review rules."))
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py", "schema.sql", "web/main.js"))
+    snapshot = rig.tick(0, watch)
+    assert snapshot["sweep"]["error"] is None, snapshot
+    launches = rig.runners.launched
+    selected = _ALWAYS + ["sql_and_transactions", "ui_and_live_state"] if matrix else []
+    assert len(launches) == (4 if matrix else 1), snapshot
+    assert all(launch["role"] == "critic" for launch in launches)
+    assert not rig.forgejo.posted
+
+    def record(activation, **fields):
+        rig.web.record_pr_review(
+            command_id=f"report:{activation}",
+            activation_id=activation,
+            pr=candidate.number,
+            head_sha=candidate.head_sha,
+            checks=[],
+            **fields,
+        )
+
+    if matrix:
+        by_lens = {}
+        for launch in launches:
+            activation = launch["activation_id"]
+            assert launch["forge_file"] is None
+            prompt = rig.runners.prompts[activation]
+            assert all(f"git show {TRUNK}:{path}" in prompt for path in rules)
+            assert "never from the working tree" in prompt
+            [lens] = [name for name in selected if f"independent `{name}` lens" in prompt]
+            by_lens[lens] = activation
+        assert set(by_lens) == set(selected)
+        wrong = by_lens["ui_and_live_state"]
+        record(wrong, verdict="no_verdict", body="Report.", summary="Report.", report=_report("sql_and_transactions"))
+        for lens in selected[:-1]:
+            findings = [_finding()] if lens in _ALWAYS else []
+            record(
+                by_lens[lens], verdict="no_verdict", body="Report.", summary="Report.", report=_report(lens, *findings)
+            )
+        rig.tick(6, watch, sweep=False)
+        assert rig.dispatch.watches.case(wrong).state == "failed"
+        assert not rig.forgejo.posted and len(launches) == 4
+        watch = rig.make("matrix")  # Persisted reports must survive a fresh watch host.
+        rig.tick(66, watch, sweep=False)
+        assert len(launches) == 5 and not rig.forgejo.posted
+        retry = launches[-1]["activation_id"]
+        assert "independent `ui_and_live_state` lens" in rig.runners.prompts[retry]
+        record(retry, verdict="no_verdict", body="Report.", summary="Report.", report=_report("ui_and_live_state"))
+    else:
+        activation = launches[0]["activation_id"]
+        assert "A custom reviewer" in rig.runners.prompts[activation]
+        assert "review panel" not in rig.runners.prompts[activation]
+        record(activation, verdict="approve", body="Standalone approval.", summary="Looks good.")
+
+    rig.tick(72, watch, sweep=False)
+    rig.tick(78, watch)
+    [posted] = rig.forgejo.posted
+    if matrix:
+        assert posted["event"] == "REQUEST_CHANGES"
+        assert posted["body"].count(_finding()["title"]) == 1
+        assert "### Blocking P1" in posted["body"]
+    else:
+        assert posted["event"] == "APPROVED"
+        assert posted["body"].startswith("Standalone approval.")
+
+
+def test_panel_keeps_its_run_and_publication_when_only_the_base_moves(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    bundle = _bundle(tmp_path, options='lenses = [review_lens("logic", "Check logic", critic)]')
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.tick(0, watch)
+    original = watch.work.workflows.run(pr)
+    [launch] = rig.runners.launched
+    activation = launch["activation_id"]
+
+    # The target advances without changing the patch the technical reviewer sees.
+    current = replace(pr, base_sha="d" * 40)
+    rig.checkout.descends.add((pr.base_sha, current.base_sha))
+    rig.runners.refuse_until_settled = True
+    rig.forgejo.pulls[pr.number] = current
+    rig.tick(6, watch)
+    assert watch.work.workflows.run(current).id == original.id
+    assert rig.dispatch.watches.case(activation).state == "running"
+    assert rig.runners.launched == [launch]
+    assert rig.runners.summaries[activation]["is_streaming"] and not rig.runners.interrupted
+
+    rig.runners.refuse_until_settled = False
+    rig.web.record_pr_review(
+        command_id=f"report:{activation}", activation_id=activation, pr=pr.number, head_sha=pr.head_sha,
+        verdict="no_verdict", body="Report.", summary="Report.", checks=[], report=_report("logic", _finding()),
+    )
+    rig.tick(12, watch)
+    [posted] = rig.forgejo.posted
+    assert (posted["event"], posted["commit_id"]) == ("REQUEST_CHANGES", pr.head_sha)
+    for seconds, base_sha in [(18, "e" * 40), (24, "f" * 40)]:
+        current = replace(current, base_sha=base_sha)
+        rig.forgejo.pulls[pr.number] = current
+        rig.tick(seconds, watch)
+        run = watch.work.workflows.run(current)
+        assert (run.id, run.state) == (original.id, "posted")
+    assert rig.forgejo.posted == [posted]
+    assert rig.runners.launched == [launch]
+
+    current = replace(current, head_sha="b" * 40)
+    rig.forgejo.pulls[pr.number] = current
+    rig.tick(30, watch)
+    fresh = watch.work.workflows.run(current)
+    assert (fresh.head_sha, fresh.state) == (current.head_sha, "running")
+    assert fresh.id != original.id and len(rig.runners.launched) == 2
+
+
+@pytest.mark.parametrize(("change", "restart"), [("head", False), ("head", True), ("patch", False), ("closed", False)])
+def test_running_panel_is_fenced_and_aborted_on_supersession(tmp_path: Path, monkeypatch, change, restart) -> None:
+    rig = Rig(tmp_path)
+    bundle = _bundle(tmp_path, options='slots = 1, lenses = [review_lens("logic", "Check logic", critic)]')
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.runners.refuse_until_settled = True
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    activation = launch["activation_id"]
+    original = watch.work.workflows.run(pr)
+    assert rig.runners.summaries[activation]["is_streaming"]
+    assert watch.free_slots() == []
+
+    if change == "head":
+        moved = replace(pr, head_sha="b" * 40)
+        reason = "head_moved"
+    elif change == "patch":
+        moved = replace(pr, base_sha="d" * 40)
+        rig.checkout.descends.update({(pr.base_sha, moved.base_sha), (moved.base_sha, moved.head_sha)})
+        reason = "patch_changed"
+    else:
+        moved = replace(pr, state="closed")
+        reason = "pr_no_longer_observed"
+    rig.forgejo.pulls[pr.number] = moved
+
+    client = type(rig.runners.driver(tmp_path / activation / "driver.sock"))
+    interrupt = client.interrupt_activation
+    attempts = []
+
+    def report():
+        rig.web.record_pr_review(
+            command_id="raced-report",
+            activation_id=activation,
+            pr=pr.number,
+            head_sha=pr.head_sha,
+            verdict="no_verdict",
+            body="Report.",
+            summary="Report.",
+            checks=[],
+            report=_report("logic", _finding()),
+        )
+
+    if change == "patch":
+        report()  # Already waiting in the inbox when the superseding snapshot is observed.
+
+    async def race_report(client, **kwargs):
+        attempts.append(kwargs["activation_id"])
+        assert kwargs["activation_id"] == activation
+        assert rig.dispatch.watches.case(activation).state == "stale"
+        run = rig.dispatch.watches.q.workflow_run_by_id(id=original.id)
+        assert run.state == "stale" and json.loads(run.result_json)["cancellation_reason"] == reason
+        # Before binding after restart, the durable lease is still the source of truth.
+        assert any(row.kind == "slot" for row in rig.dispatch.watches.q.held_resources(activation_id=activation))
+        if len(attempts) == 1:
+            if change != "patch":
+                report()  # Arrives during cancellation, before the runtime acknowledges it.
+            if restart:
+                raise TimeoutError
+        return await interrupt(client, **kwargs)
+
+    monkeypatch.setattr(client, "interrupt_activation", race_report)
+    if restart:
+        monkeypatch.setattr(rig.runners, "stop_orphaned", lambda sid: False, raising=False)
+    rig.tick(6, watch)
+    if restart:
+        assert rig.runners.launched == [launch] and rig.runners.stopped == []
+        assert watch.free_slots() == [] and activation in watch.stopping
+        [stopping] = watch.admission_cases()
+        assert stopping.activation_id == activation and watch.admission_phase(stopping) == "starting"
+        watch = rig.make(watch.job_id)
+        rig.tick(12, watch, sweep=False)
+    assert attempts == [activation] * (2 if restart else 1)
+    assert rig.runners.interrupted == [activation] and rig.runners.stopped == [activation]
+    assert activation not in rig.runners.summaries and not rig.forgejo.posted
+    assert rig.web.pr_review_for_activation(activation)  # The racing response was stored, but never published.
+    if change == "closed":
+        assert rig.runners.launched == [launch] and watch.free_slots() == [0]
+    else:
+        [_, replacement] = rig.runners.launched
+        fresh = watch.work.workflows.run(moved)
+        assert fresh.id != original.id and fresh.state == "running"
+        assert (fresh.head_sha, fresh.base_sha) == (moved.head_sha, moved.base_sha)
+        assert rig.dispatch.watches.case(replacement["activation_id"]).slot == 0
+    rig.tick(18, watch)
+    assert rig.runners.interrupted == [activation] and not rig.forgejo.posted
+    feed = read_events(rig.web, rig.dispatch_path, EventFilters(job_id=watch.job_id, kind="verdict"))
+    [result] = [
+        event for event in feed["events"]
+        if event["source"] == "review_result" and event["detail"].get("verdict_source") == "firestorm_workflow"
+    ]
+    detail = result["detail"]
+    assert detail["outcome"] == "stale" and detail["action_required"] is False
+    assert detail["previous_revision"]["head_sha"] == pr.head_sha
+    assert detail["current_revision"]["head_sha"] == moved.head_sha
+    if change == "closed":
+        assert detail["reason"]["code"] == "pr_closed"
+
+
+def test_supersession_also_reaps_a_reported_lens_that_is_still_streaming(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        options='slots = 2, lenses = [review_lens("logic", "Check logic", critic), '
+        'review_lens("tests", "Check tests", critic)]',
+    )
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.runners.refuse_until_settled = True
+    rig.tick(0, watch)
+    old = [row["activation_id"] for row in rig.runners.launched]
+    [logic] = [sid for sid in old if "independent `logic` lens" in rig.runners.prompts[sid]]
+    rig.web.record_pr_review(
+        command_id="logic",
+        activation_id=logic,
+        pr=pr.number,
+        head_sha=pr.head_sha,
+        verdict="no_verdict",
+        body="Report.",
+        summary="Report.",
+        checks=[],
+        report=_report("logic"),
+    )
+    rig.tick(6, watch)
+    assert rig.dispatch.watches.case(logic).state == "reported"
+    assert logic in watch.stopping and rig.runners.summaries[logic]["is_streaming"]
+
+    rig.forgejo.pulls[pr.number] = replace(pr, head_sha="b" * 40)
+    rig.tick(12, watch)
+    assert set(rig.runners.interrupted) == set(rig.runners.stopped) == set(old)
+    assert not rig.forgejo.posted and len(rig.runners.launched) == 4
+
+
+def test_landing_into_a_reviewed_head_cancels_it_in_the_merge_sweep(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path)
+    integration = "arrdem/integration"
+    bundle = _bundle(
+        tmp_path,
+        options=f'auto_merge_bases = ["{integration}"], slots = 1, '
+        'lenses = [review_lens("logic", "Check logic", critic)]',
+    )
+    watch, parent = _installed_review(rig, bundle, _patch("worker.py"))
+    parent = replace(parent, head_ref=integration)
+    rig.forgejo.pulls[parent.number] = parent
+    rig.forgejo.branches[integration] = parent.head_sha
+    rig.runners.refuse_until_settled = True
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    old = launch["activation_id"]
+
+    child = pull(
+        32,
+        author="someone-else",
+        head_repo=parent.head_repo,
+        base_repo=parent.base_repo,
+        base_ref=integration,
+        base_sha=parent.head_sha,
+    )
+    rig.forgejo.pulls[child.number] = child
+    rig.forgejo.review(child.number, rig.forgejo.login, "APPROVED", child.head_sha)
+    landed = "b" * 40
+    merge = rig.forgejo.merge
+
+    def advance(*args, **kwargs):
+        merge(*args, **kwargs)
+        rig.forgejo.pulls[parent.number] = replace(parent, head_sha=landed)
+        rig.forgejo.branches[integration] = landed
+
+    monkeypatch.setattr(rig.forgejo, "merge", advance)
+    rig.tick(6, watch)
+    assert rig.forgejo.merged == [(child.number, child.head_sha)]
+    assert rig.runners.interrupted == [old] and rig.runners.stopped == [old]
+    assert rig.runners.launched == [launch] and watch.free_slots() == [0]
+    tick = rig.tick(7, watch, sweep=False)
+    assert tick["sweep"]["reason"] == "trigger:host_pr_merge"
+    [_, replacement] = rig.runners.launched
+    assert replacement["task_ref"] == f"pr:{parent.number}@{landed}"
+
+
+def test_review_runs_pin_the_model_used_to_launch_each_lens(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        options='lenses = [review_lens("logic", "Check logic", critic)]',
+        model='storm.param("lens-model", "model", storm.model("openai/gpt-6.1-terra", thinking = "low"), '
+        'allowed = ["openai/gpt-6.1-terra", storm.model("anthropic/test", thinking = "high")])',
+    )
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
+    override = {"ref": "anthropic/test", "thinking": "high"}
+    rig.web.set_tunable_overrides(
+        "matrix", bundle.manifest["params"], {"lens-model": override}, updated_by="tester", reason="Tune review",
+    )
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    assert {k: launch["model_config"][k] for k in ("provider", "model", "thinking")} == {
+        "provider": "anthropic", "model": "test", "thinking": "high",
+    }
+    pinned = watch.work.workflows.run(candidate)
+    assert pinned.manifest_id == bundle.manifest_id
+    assert json.loads(pinned.event_json)["param_values"] == {"lens-model": override}
+
+    rig.web.reset_tunable_override("matrix", "lens-model")
+    # Force a retry without settling this run. Recreate the watch to rule out in-memory state.
+    rig.web.record_pr_review(
+        command_id="wrong-lens", activation_id=launch["activation_id"], pr=candidate.number,
+        head_sha=candidate.head_sha, checks=[], verdict="no_verdict", body="Report.", summary="Report.",
+        report=_report("wrong-lens"),
+    )
+    other = pull(32, head_repo=candidate.head_repo, base_repo=candidate.base_repo)
+    rig.forgejo.pulls[other.number] = other
+    watch = rig.make("matrix")
+    rig.tick(6, watch)
+    rig.tick(66, watch)
+    [fresh, retry] = rig.runners.launched[1:]
+    assert fresh["task_ref"].startswith("pr:32@")
+    assert (fresh["model_config"]["model"], fresh["model_config"]["thinking"]) == ("gpt-6.1-terra", "low")
+    assert retry["task_ref"] == launch["task_ref"]
+    for key in ("provider", "model", "thinking"):
+        assert retry["model_config"][key] == launch["model_config"][key]
+    assert watch.work.workflows.run(candidate).id == pinned.id
+    assert watch.work.workflows.run(other).manifest_id == pinned.manifest_id
+
+
+@pytest.mark.parametrize(("initial", "live"), [(True, False), (False, True), (False, False)])
+def test_review_publication_respects_pinned_and_live_dry_run(tmp_path: Path, initial: bool, live: bool) -> None:
+    rig = Rig(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        options='lenses = [review_lens("logic", "Check logic", critic)], '
+        'dry_run = storm.param("dry-run", "bool", False)',
+    )
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
+
+    def set_dry_run(enabled: bool) -> None:
+        if enabled:
+            rig.web.set_tunable_overrides(
+                "matrix", bundle.manifest["params"], {"dry-run": True}, updated_by="tester", reason="Test review",
+            )
+        else:
+            rig.web.reset_tunable_override("matrix", "dry-run")
+
+    set_dry_run(initial)
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    before = watch.work.workflows.run(candidate)
+    assert watch.config.dry_run is initial
+
+    set_dry_run(live)
+    watch = rig.make("matrix")
+    rig.web.record_pr_review(
+        command_id="dry-run-test", activation_id=launch["activation_id"], pr=candidate.number,
+        head_sha=candidate.head_sha, checks=[], verdict="no_verdict", body="Report.", summary="Report.",
+        report=_report("logic"),
+    )
+    rig.tick(6, watch)
+    assert watch.config.dry_run is live
+    finished = watch.work.workflows.run(candidate)
+    assert finished.id == before.id
+    if initial or live:
+        assert not rig.forgejo.posted and not rig.forgejo.merged
+        assert finished.state == "held"
+    else:
+        [posted] = rig.forgejo.posted
+        assert posted["event"] == "APPROVED"
+        assert finished.state == "posted"
+
+
+@pytest.mark.parametrize("patch_changed", [False, True])
+def test_held_panel_only_replays_while_pinned_patch_applies(tmp_path: Path, patch_changed: bool) -> None:
+    rig = Rig(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        options='slots = 1, lenses = [review_lens("logic", "Check logic", critic)], '
+        'dry_run = storm.param("dry-run", "bool", False)',
+    )
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    activation = launch["activation_id"]
+    original = watch.work.workflows.run(pr)
+    assert not watch.config.dry_run
+
+    rig.web.set_tunable_overrides(
+        "matrix", bundle.manifest["params"], {"dry-run": True}, updated_by="tester", reason="Hold publication",
+    )
+    watch = rig.make("matrix")
+    rig.web.record_pr_review(
+        command_id=f"report:{activation}", activation_id=activation, pr=pr.number, head_sha=pr.head_sha,
+        verdict="no_verdict", body="Report.", summary="Report.", checks=[], report=_report("logic"),
+    )
+    rig.tick(6, watch)
+    assert watch.work.workflows.run(pr).state == "held"
+    assert not rig.forgejo.posted
+
+    moved = replace(pr, base_sha="d" * 40)
+    rig.checkout.descends.add((pr.base_sha, moved.base_sha))
+    if patch_changed:
+        rig.checkout.descends.add((moved.base_sha, moved.head_sha))
+    rig.forgejo.pulls[pr.number] = moved
+    rig.web.reset_tunable_override("matrix", "dry-run")
+    watch = rig.make("matrix")
+    rig.tick(12, watch)
+
+    fresh = watch.work.workflows.run(moved)
+    if not patch_changed:
+        [posted] = rig.forgejo.posted
+        assert posted["event"] == "APPROVED" and fresh.id == original.id and fresh.state == "posted"
+        return
+    stale = rig.dispatch.watches.q.workflow_run_by_id(id=original.id)
+    assert stale.state == "stale" and json.loads(stale.result_json)["cancellation_reason"] == "patch_changed"
+    assert not rig.forgejo.posted
+    [_, replacement] = rig.runners.launched
+    assert replacement["activation_id"] != activation
+    assert (fresh.head_sha, fresh.base_sha, fresh.state) == (pr.head_sha, moved.base_sha, "running")
+
+
+def test_applied_panel_keeps_in_flight_review_on_clean_integration_head(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path)
+    base = "arrdem/integration"
+    bundle = _bundle(
+        tmp_path,
+        options=f'auto_merge_bases = ["{base}"], auto_rebase_bases = ["{base}"], '
+        'lenses = [review_lens("logic", "Check logic", critic)]',
+    )
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
+    candidate = replace(candidate, base_ref=base)
+    rig.forgejo.pulls[candidate.number] = candidate
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    run = watch.work.workflows.run(candidate)
+    assert run.manifest_id == bundle.manifest_id
+    assert watch.config.auto_rebase_bases == (base,)
+
+    moved = replace(candidate, base_sha="f" * 40)
+    rig.checkout.descends.add((candidate.base_sha, moved.base_sha))
+    rig.forgejo.pulls[moved.number] = moved
+    monkeypatch.setattr(watch.work.auto_rebase, "attempt", lambda *_: pytest.fail("must not attempt a clean replay"))
+    rig.tick(6, watch)
+    assert rig.runners.launched == [launch]
+    assert watch.work.workflows.run(moved).id == run.id
+    assert rig.dispatch.watches.case(launch["activation_id"]).state == "running"
+    assert not rig.forgejo.merged
+
+    rig.web.record_pr_review(
+        command_id="original-panel-report", activation_id=launch["activation_id"], pr=moved.number,
+        head_sha=moved.head_sha, checks=[], verdict="no_verdict", body="Report.", summary="Report.",
+        report=_report("logic"),
+    )
+    rig.tick(12, watch)
+    [posted] = rig.forgejo.posted
+    assert (posted["event"], posted["commit_id"]) == ("APPROVED", candidate.head_sha)
+    assert rig.forgejo.merged == [(candidate.number, candidate.head_sha)]
+    assert rig.runners.launched == [launch]
+
+
+def test_operator_can_retry_the_same_head_after_required_lens_expires(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    watch, candidate = _installed_review(rig, _bundle(tmp_path), _patch("worker.py"))
+    rig.tick(0, watch)
+    before = watch.work.workflows.run(candidate)
+
+    def report(lens, launch):
+        activation = launch["activation_id"]
+        assert f"independent `{lens}` lens" in rig.runners.prompts[activation]
+        rig.web.record_pr_review(
+            command_id=activation,
+            activation_id=activation,
+            pr=candidate.number,
+            head_sha=candidate.head_sha,
+            verdict="no_verdict",
+            body="Report.",
+            summary="Report.",
+            checks=[],
+            report=_report(lens),
+        )
+
+    report(_ALWAYS[0], rig.runners.launched[0])
+    rig.tick(6, watch, sweep=False)
+    rig.tick(7200, watch, sweep=False)
+    failed = watch.work.workflows.run(candidate)
+    assert failed.id == before.id and failed.state == "no_verdict"
+    assert json.loads(failed.result_json)["missing"] == [_ALWAYS[1]]
+    assert not rig.forgejo.posted
+
+    rig.web.submit_watch_trigger("matrix", source="api", reason="review capacity recovered", retry=[candidate.number])
+    rig.tick(7206, watch, sweep=False)
+    retried = watch.work.workflows.run(candidate)
+    assert retried.id != failed.id and retried.head_sha == failed.head_sha
+    assert rig.dispatch.watches.q.workflow_run_by_id(id=failed.id).state == "stale"
+    assert len(rig.runners.launched) == 4
+    for lens, launch in zip(_ALWAYS, rig.runners.launched[2:], strict=True):
+        report(lens, launch)
+    rig.tick(7212, watch, sweep=False)
+    [posted] = rig.forgejo.posted
+    assert (posted["event"], posted["commit_id"]) == ("APPROVED", candidate.head_sha)

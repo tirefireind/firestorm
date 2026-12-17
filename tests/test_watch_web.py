@@ -6,15 +6,23 @@ import asyncio
 import hashlib
 import hmac
 import json
+import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
+from starlette.routing import Route
 
+from firestorm import mailbox_view
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.mailbox import Mailbox
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
@@ -75,7 +83,9 @@ def console(tmp_path: Path):
     def render(name: str, **context) -> HTMLResponse:
         return HTMLResponse(f"{name}:{sorted(context)}")
 
-    runtime = SimpleNamespace(store=web, driver_path=tmp_path / "dispatch.sqlite3", emit=emit)
+    runtime = SimpleNamespace(
+        store=web, driver_path=tmp_path / "dispatch.sqlite3", emit=emit, _replay_runner_journal=lambda _: None
+    )
     routes = {route.path: route for route in watch_routes(lambda: runtime, agent_session, render)}
     return SimpleNamespace(web=web, routes=routes, emitted=emitted, tmp_path=tmp_path, runtime=runtime)
 
@@ -83,6 +93,7 @@ def console(tmp_path: Path):
 def test_ci_diagnostics_is_scoped_to_the_activations_repository_and_exact_forgejo_tasks(console, monkeypatch):
     class Forge:
         repo = "contact-light/source"
+        base_url = "https://forge.example"
 
         def actions_jobs(self, run):
             assert run == 7026
@@ -114,8 +125,19 @@ def test_ci_diagnostics_is_scoped_to_the_activations_repository_and_exact_forgej
     console.web.register_activation(
         activation_id="cr-2", job_id="other", role="critic", task_ref=f"pr:7@{HEAD}", tasking="Review #7"
     )
+    console.web.register_bundle_job(
+        "other-forge",
+        "Other forge",
+        "forgejo:contact-light/source",
+        project="contact-light/source",
+        forge="https://other.example",
+    )
+    console.web.register_activation(
+        activation_id="cr-3", job_id="other-forge", role="critic", task_ref=f"pr:7@{HEAD}", tasking="Review #7"
+    )
     route = console.routes["/api/agent/ci-diagnostics"]
     assert call(route, body={"activation_id": "cr-2", "run": 7026})[0] == 403
+    assert call(route, body={"activation_id": "cr-3", "run": 7026})[0] == 403
     assert call(route, body={"activation_id": "cr-1", "run": True})[0] == 400
     assert call(route, body={"activation_id": "cr-1", "run": 7026, "pod": "anything"})[0] == 400
     code, response = call(route, body={"activation_id": "cr-1", "run": 7026})
@@ -332,40 +354,116 @@ def test_status_reads_the_dispatchers_view_without_writing_it(console) -> None:
     assert call(route, path_params={"watch_id": "pr1089"})[0] == 404
 
 
-def test_an_interactive_implementers_lookup_is_confined_to_its_conversation(console) -> None:
+def test_an_interactive_chat_has_coding_and_apex_control(console, tmp_path: Path) -> None:
+    checkout = tmp_path / "chat_repo"
+    checkout.mkdir()
+    import subprocess
 
-    job = commands.create_agent(console.web, task="Pair on the adapter.", mode="implementer")["job_id"]
+    subprocess.run(["git", "-C", str(checkout), "init", "-q", "-b", "trunk"], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "ssh://forge/acme/app.git"], check=True)
+    console.web.add_project(path=str(checkout))
+
+    made = commands.create_agent(console.web, task="Pair on the adapter.")
+    assert made["kind"] == "conversation"
+    job = made["job_id"]
     console.web.register_activation(
         activation_id="imp-1", job_id=job, role="implementer", task_ref=f"goal:{job}", tasking="Pair on the adapter"
     )
     route = console.routes["/api/agent/look"]
     args = {"activation_id": "imp-1"}
-    code, reply = call(route, body={**args, "what": "sessions", "arguments": {}})
+    code, reply = call(route, body={**args, "what": "sessions", "arguments": {"job_id": job}})
     assert code == 200
-    result = json.dumps(reply["result"])
-    assert "imp-1" in result and "cl-review" not in result
-    for what, arguments in (
-        ("overview", {}),
-        ("watch", {"watch_id": "other"}),
-        ("ledgers", {"job_id": "other"}),
-        ("sessions", {"job_id": "cl-review"}),
-        ("session", {"session_id": "other"}),
-        ("transcript", {"session_id": "other"}),
-    ):
-        assert call(route, body={**args, "what": what, "arguments": arguments})[0] == 403
-    assert (
-        call(console.routes["/api/agent/supervise"], body={**args, "action": "create_storm", "idempotency_key": "bad"})[
-            0
-        ]
-        == 409
-    )
+    assert "imp-1" in json.dumps(reply["result"])
+    # Unified coding + Apex chat can inspect overview across the instance.
+    assert call(route, body={**args, "what": "overview", "arguments": {}})[0] == 200
     close = console.routes["/api/jobs/{job_id}/conversations/{session_id}/close"]
     assert call(close, path_params={"job_id": "cl-review", "session_id": "imp-1"})[0] == 409
     assert call(close, path_params={"job_id": job, "session_id": "imp-1"})[0] == 200
     assert console.web.job(job)["state"] == "done"
 
 
-def test_a_queued_conversation_can_attach_detach_and_close_by_its_stable_id(console) -> None:
+@pytest.mark.timeout(15)
+def test_overview_projects_live_scale_history_once_without_blocking_health(console, monkeypatch):
+    console.web.register_activation(
+        activation_id="overview-reader", job_id="cl-review", role="supervisor", task_ref="goal", tasking="inspect"
+    )
+    # r207 incident scale: 61,223 events, 115 actors, and 31,634 boundaries on the hottest actor.
+    size, hot_boundaries = 61_223, 31_634
+    with closing(DispatchStore(console.runtime.driver_path).db) as db:
+        Mailbox(db)
+        with db:
+            db.executemany(
+                "INSERT INTO actor_mailbox_activity (session_id, sequence, actor, at, phase) VALUES (?, ?, ?, ?, ?)",
+                (
+                    (
+                        "hot" if i < 31_707 else f"runner-{i % 114}",
+                        i,
+                        "cl-review" if i < 31_707 else "pr1089" if i % 114 == 0 else f"review-{i % 114}",
+                        min(i, hot_boundaries - 1) if i < 31_707 else i,
+                        "active" if i % 2 == 0 and not hot_boundaries <= i < 31_707 else "idle",
+                    )
+                    for i in range(size)
+                ),
+            )
+
+    async def health(_request):
+        return JSONResponse({"ok": True})
+
+    async def exercise():
+        app = Starlette(routes=[console.routes["/api/agent/look"], Route("/health", health)])
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = Event()
+        measurements = []
+        project = mailbox_view.project
+
+        def observed_project(messages, activities, *, now):
+            loop.call_soon_threadsafe(started.set)
+            before = time.perf_counter()
+            view = project(messages, activities, now=now)
+            measurements.append((len(activities), time.perf_counter() - before))
+            # Hold the response until health has completed, without tying the assertion
+            # to a particular scheduler or relying on a sleep to overlap the requests.
+            assert release.wait(timeout=5), "overview blocked the event loop"
+            return view
+
+        monkeypatch.setattr(mailbox_view, "project", observed_project)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            before = time.perf_counter()
+            pending = asyncio.create_task(
+                client.post("/api/agent/look", json={"activation_id": "overview-reader", "what": "overview"})
+            )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                health_before = time.perf_counter()
+                response = await client.get("/health")
+                health_time = time.perf_counter() - health_before
+                assert response.json() == {"ok": True}
+                assert not pending.done()
+            finally:
+                release.set()
+                overview = await pending
+            overview_time = time.perf_counter() - before
+        assert overview.status_code == 200, overview.text
+        jobs = {row["id"]: row["mailbox"]["actors"] for row in overview.json()["result"]["jobs"]}
+        assert jobs["cl-review"][0]["active_s"] == 15_817  # 0–1, 2–3, …, 31632–31633
+        assert jobs["pr1089"][0]["actor"] == "pr1089"
+        [(loaded, project_time)] = measurements  # one projection for both jobs
+        assert loaded == size
+        print(f"live-scale overview={overview_time:.3f}s project={project_time:.3f}s concurrent health={health_time:.4f}s")
+
+    asyncio.run(exercise())
+
+
+def test_a_queued_conversation_can_attach_detach_and_close_by_its_stable_id(console, tmp_path: Path) -> None:
+    checkout = tmp_path / "queue_repo"
+    checkout.mkdir()
+    import subprocess
+
+    subprocess.run(["git", "-C", str(checkout), "init", "-q", "-b", "trunk"], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "ssh://forge/acme/app.git"], check=True)
+    proj = console.web.add_project(path=str(checkout))
+
     launch = console.routes["/api/agents"]
     code, started = call(launch, body={"task": "Trace the scheduler", "mode": "investigate"})
     assert code == 200 and started["kind"] == "conversation"
@@ -374,18 +472,52 @@ def test_a_queued_conversation_can_attach_detach_and_close_by_its_stable_id(cons
     assert console.web.sessions(started["job_id"]) == []
     assert cid not in {job["id"] for job in console.web.jobs()}
 
-    storm = commands.create_supervisor(console.web, name="queue", title="Scheduler", goal="Repair admission")
-    other = {**commands.packaged_project(), "name": "different/project", "clone": "ssh://forge/different/project.git"}
+    storm = commands.create_supervisor(
+        console.web, name="queue", title="Scheduler", goal="Repair admission", project=proj
+    )
+    other = {
+        "name": "different/project",
+        "forge": "https://forge",
+        "clone": "ssh://forge/different/project.git",
+        "trusted_ref": "trunk",
+    }
     commands.create_supervisor(console.web, name="other", title="Other", goal="Investigate", project=other)
     resource = console.routes["/api/conversations/{conversation_id}"]
     params = {"conversation_id": cid}
     before = call(resource, method="GET", path_params=params)[1]["conversation"]
     assert before["storm_id"] is None
-    assert call(resource, method="PATCH", path_params=params, body={"storm_id": "sv-other"})[0] == 409
-    code, attached = call(resource, method="PATCH", path_params=params, body={"storm_id": storm["job_id"]})
-    assert code == 200 and attached["conversation"] == {**before, "storm_id": storm["job_id"]}
+    for bad_patch in (
+        {"storm_id": "sv-other", "title": "Valid, but attachment fails"},
+        {"storm_id": storm["job_id"], "title": None},
+        {"title": " \t\n "},
+        {"title": "Bad\x00title"},
+        {"title": "x" * 121},
+        {"title_pinned": 1},
+        {},
+    ):
+        assert call(resource, method="PATCH", path_params=params, body=bad_patch)[0] == 409
+        assert call(resource, method="GET", path_params=params)[1]["conversation"] == before
+
+    code, renamed = call(resource, method="PATCH", path_params=params, body={"title": "  Trace\n  admission  "})
+    assert code == 200 and renamed["conversation"] == {**before, "title": "Trace admission", "title_pinned": True}
+    assert console.web.job(started["job_id"])["title"] == "Trace admission"
+    code, attached = call(
+        resource, method="PATCH", path_params=params, body={"storm_id": storm["job_id"], "title": "Debug queue"}
+    )
+    assert code == 200 and attached["conversation"] == {
+        **renamed["conversation"], "storm_id": storm["job_id"], "title": "Debug queue"
+    }
+    console.web.take_watch_triggers(started["job_id"])
+    code, unpinned = call(resource, method="PATCH", path_params=params, body={"title_pinned": False})
+    assert code == 200 and unpinned["conversation"] == {**attached["conversation"], "title_pinned": False}
+    assert console.web.take_watch_triggers(started["job_id"]) == []
+
     code, detached = call(resource, method="PATCH", path_params=params, body={"storm_id": None})
-    assert code == 200 and detached["conversation"] == before
+    assert code == 200 and detached["conversation"] == {**before, "title": "Debug queue", "title_pinned": False}
+    [trigger] = console.web.take_watch_triggers(started["job_id"])
+    assert trigger["source"] == "conversation_detach"
+    assert call(resource, method="GET", path_params=params)[1]["conversation"] == detached["conversation"]
+    assert call(resource, method="PATCH", path_params={"conversation_id": "unknown"}, body={"title": "New"})[0] == 404
 
     close = console.routes["/api/conversations/{conversation_id}/close"]
     code, closed = call(close, path_params=params)
@@ -394,7 +526,171 @@ def test_a_queued_conversation_can_attach_detach_and_close_by_its_stable_id(cons
     assert call(close, path_params={"conversation_id": "unknown"})[0] == 404
 
 
-def test_an_investigator_can_read_its_session_and_has_no_orchestration_commands(console) -> None:
+def test_compaction_retitles_the_current_conversation_unless_pinned(console, tmp_path: Path) -> None:
+    import subprocess
+
+    checkout = tmp_path / "compaction_repo"
+    subprocess.run(["git", "init", "-q", "-b", "trunk", str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "ssh://forge/acme/app.git"], check=True)
+    store = console.web
+    store.add_project(path=str(checkout))
+    owner = commands.create_agent(store, task="Original task")["conversation_id"]
+    resource = console.routes["/api/conversations/{conversation_id}"]
+    params = {"conversation_id": owner}
+    for session in ("old-runner", "current-runner"):
+        store.register_activation(
+            activation_id=session, job_id=owner, role="implementer", task_ref=f"goal:{owner}", tasking="Original task"
+        )
+    store.set_session_status("old-runner", "archived")
+
+    def compact(sequence, summary, *, session="current-runner", **extra):
+        return store.append_runner_event(
+            session,
+            {
+                "activation_id": session,
+                "sequence": sequence,
+                "type": "compaction_end",
+                "result": {"summary": summary},
+                **extra,
+            },
+        )
+
+    assert compact(1, "Title: Stale title", session="old-runner")
+    assert compact(1, "Title: Cancelled title", aborted=True)
+    assert compact(2, "unstructured summary without a useful title")
+    assert store.conversation(owner)["title"] == "Original task"
+    fingerprint = store.sidebar_entries()
+    assert compact(3, "## Goal\nOriginal task\n\n## Progress\n### In Progress\n- [ ] Fix sidebar titles")
+    assert store.conversation(owner)["title"] == "Fix sidebar titles"
+    assert store.sidebar_entries() != fingerprint
+    assert not compact(3, "Title: Replayed title")
+    assert store.conversation(owner)["title"] == "Fix sidebar titles"
+
+    assert call(resource, method="PATCH", path_params=params, body={"title": "Director's pinned title"})[0] == 200
+    fingerprint = store.sidebar_entries()
+    assert compact(4, "Title: Cannot override a pin")
+    assert store.sidebar_entries() == fingerprint
+    assert store.conversation(owner)["title"] == "Director's pinned title"
+
+    assert call(resource, method="PATCH", path_params=params, body={"title_pinned": False})[0] == 200
+    assert compact(5, "## Goal\nNew work <draft>\n\n### In Progress\n- None")
+    assert store.conversation(owner)["title"] == "New work <draft>"
+
+
+@pytest.mark.parametrize("kind", ["conversations", "jobs"])
+def test_fork_routes_create_detached_chats_and_validate_cutoffs(console, monkeypatch, kind) -> None:
+    params = {"conversation_id" if kind == "conversations" else "job_id": "cl-review"}
+    if kind == "conversations":
+        monkeypatch.setattr(console.web, "conversation", lambda source: {"id": source} if source == "cl-review" else None)
+    calls = []
+
+    def fork(store, source, *, at_seq, instance_root):
+        assert store is not console.web and store.db is not console.web.db
+        assert store.path == console.web.path
+        assert store.job(source)["id"] == source
+        calls.append((source, at_seq, instance_root))
+        return {"conversation_id": "fork", "job_id": "fork", "url": "/conversations/fork"}
+
+    monkeypatch.setattr(commands, "fork_conversation" if kind == "conversations" else "fork_storm", fork)
+    route = console.routes[f"/api/{kind}/{{{'conversation_id' if kind == 'conversations' else 'job_id'}}}/fork"]
+    code, result = call(route, path_params=params, body={"at_seq": 0})
+    assert code == 201 and result["url"] == "/conversations/fork"
+    assert calls == [("cl-review", 0, console.tmp_path)]
+    assert call(route, path_params=params, body=b"")[0] == 201
+    assert calls[-1][1] is None
+    for body in ({"at_seq": -1}, {"at_seq": True}, {"at_seq": 1.5}, {"at_seq": "1"}, b"[]", b"{"):
+        assert call(route, path_params=params, body=body)[0] == 400
+    assert len(calls) == 2
+    unknown = {next(iter(params)): "unknown"}
+    assert call(route, path_params=unknown)[0] == 404
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("historical commit is unavailable")
+
+    monkeypatch.setattr(commands, "fork_conversation" if kind == "conversations" else "fork_storm", unavailable)
+    assert call(route, path_params=params)[0] == 409
+    console.runtime.driver_path = None
+    assert call(route, path_params=params)[0] == 503
+
+
+def test_replay_route_returns_behavioral_differences_without_applying(console, monkeypatch) -> None:
+    from firestorm.bundles import replay
+
+    calls = []
+    report = {"counts": {"unchanged": 2, "newly_dispatched": 1, "newly_suppressed": 1, "outcome_changed": 1}}
+
+    def replay_candidate(stormfile, instance, *, since):
+        calls.append((stormfile, instance, since))
+        return report
+
+    monkeypatch.setattr(replay, "replay_stormfile", replay_candidate)
+    route = console.routes["/api/bundles/replay"]
+    code, body = call(route, body={"stormfile": "/candidate/Stormfile", "since": "72h"})
+    assert code == 200 and body == {"ok": True, "report": report}
+    assert calls == [(Path("/candidate/Stormfile"), console.tmp_path, "72h")]
+    assert call(route, body={"stormfile": "/candidate/Stormfile"})[0] == 200
+    assert calls[-1][-1] == "24h"
+    for body in ({}, {"stormfile": 12}, {"stormfile": "x", "since": 24}, b"[]", b"{"):
+        assert call(route, body=body)[0] == 400
+    assert len(calls) == 2
+
+    def bad_candidate(*args, **kwargs):
+        raise ValueError("candidate failed to compile")
+
+    monkeypatch.setattr(replay, "replay_stormfile", bad_candidate)
+    assert call(route, body={"stormfile": "/candidate/Stormfile"}) == (400, {"error": "candidate failed to compile"})
+    console.runtime.driver_path = None
+    assert call(route, body={"stormfile": "/candidate/Stormfile"})[0] == 503
+
+
+def test_replay_http_compiles_a_real_candidate_against_persisted_observations(console) -> None:
+    from firestorm.statechart import StateChart
+
+    source = '''
+def choose(facts):
+    return step.wait(turn = "waiting", reason = "recorded")
+policy = storm.machine(name = "policy", entry = choose, decision = True)
+'''
+    chart = StateChart.from_source(source, "policy")
+    store = DispatchStore(console.runtime.driver_path)
+    store.watches.record_decision("watch", "pr:7", HEAD, chart.trace(chart.decide({"pr": 7})), NOW)
+    store.db.close()
+    candidate = console.tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "policy.star").write_text(source.replace(
+        'step.wait(turn = "waiting", reason = "recorded")',
+        'step.dispatch(turn = "worker", reason = "candidate", action = "review")',
+    ))
+    (candidate / "rules.star").write_text('''
+def run(ctx):
+    fail("replay must never execute effects")
+rule = storm.rule(name = "policy-rule", attrs = {},
+    implementation = storm.function(":rules.star", "run"),
+    decisions = {"turn": storm.machine_ref(":policy.star", "policy")})
+''')
+    stormfile = candidate / "Stormfile"
+    stormfile.write_text('''
+load(":rules.star", "rule")
+apply([flowset(name = "shadow", flows = [rule(name = "watch")])])
+''')
+    code, body = call(console.routes["/api/bundles/replay"], body={
+        "stormfile": str(stormfile), "since": "2000-01-01T00:00:00Z",
+    })
+    assert code == 200
+    assert body["report"]["counts"]["newly_dispatched"] == 1
+    assert body["report"]["samples"]["newly_dispatched"][0]["entity_key"] == "pr:7"
+    assert not (console.tmp_path / "bundles").exists()
+
+
+def test_an_investigator_can_read_its_session_and_has_no_orchestration_commands(console, tmp_path: Path) -> None:
+    checkout = tmp_path / "inv_repo"
+    checkout.mkdir()
+    import subprocess
+
+    subprocess.run(["git", "-C", str(checkout), "init", "-q", "-b", "trunk"], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "ssh://forge/acme/app.git"], check=True)
+    console.web.add_project(path=str(checkout))
+
     started = commands.create_agent(console.web, task="Trace the scheduler", mode="investigate")
     owner = started["job_id"]
     session = "in-1"

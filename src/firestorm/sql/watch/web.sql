@@ -87,10 +87,17 @@ WHERE
     job_id = :job_id AND action IN ('spawn_task', 'spawn_supervisor')
     AND (taken_at IS NULL OR id IN (SELECT command_id FROM supervisor_assignment_reservation));
 
--- name: reserve-taken-assignment!
-INSERT INTO supervisor_assignment_reservation (command_id)
-SELECT id FROM supervisor_command
-WHERE id = :id AND action IN ('spawn_task', 'spawn_supervisor');
+-- name: reserve-taken-supervisor-command!
+-- The table's historical name comes from capacity accounting. Reserve every
+-- claimed command until its effects settle, but count only assignments above.
+INSERT INTO supervisor_assignment_reservation (command_id) VALUES (:id);
+
+-- name: has-claimed-supervisor-command?
+SELECT 1 AS found
+FROM supervisor_assignment_reservation AS r
+JOIN supervisor_command AS c ON c.id = r.command_id
+WHERE c.job_id = :job_id
+LIMIT 1;
 
 -- name: settle-supervisor-command!
 DELETE FROM supervisor_assignment_reservation
@@ -158,6 +165,15 @@ WHERE command_id = :command_id;
 SELECT * FROM pr_review_submission
 WHERE activation_id = :activation_id;
 
+-- name: historical-blocking-reviews
+SELECT command_id, activation_id, job_id, pr, head_sha, summary, created_at
+FROM pr_review_submission
+WHERE verdict = 'request_changes'
+    AND (:job_id IS NULL OR job_id = :job_id)
+    AND (:pr IS NULL OR pr = :pr)
+ORDER BY created_at DESC, command_id DESC
+LIMIT :limit;
+
 -- name: insert-pr-review!
 INSERT INTO pr_review_submission (
     command_id, activation_id, job_id, pr, head_sha, verdict, body, summary, checks, ci_unrelated, payload_hash, report
@@ -210,6 +226,11 @@ SELECT
 FROM storm_configuration
 WHERE job_id = :job_id;
 
+-- name: legacy-storm-parents
+SELECT job_id, json_extract(options, '$.parent') AS parent_job_id
+FROM storm_configuration
+WHERE json_type(options, '$.parent') = 'text' AND json_extract(options, '$.parent') != '';
+
 -- name: import-storm-configuration!
 INSERT INTO storm_configuration (job_id, source_name, kind, options, defaults, note)
 VALUES (:job_id, :source_name, :kind, :options, :defaults, 'Imported storm settings')
@@ -250,6 +271,42 @@ SELECT
     summary,
     root_cause
 FROM repair_submission;
+
+-- name: feed-watch-web-events
+WITH feed AS (
+    SELECT
+        'trigger:' || id AS id, created_at AS at, watch_id AS job_id, 'trigger' AS kind, 'watch_trigger' AS source,
+        source || CASE WHEN reason = '' THEN '' ELSE ' · ' || reason END AS summary,
+        NULL AS session_id, NULL AS pr, json_array('trigger', 'trigger:' || watch_id) AS nodes,
+        json_object('source', source, 'reason', reason, 'consumed_at', consumed_at, 'retry', json(retry)) AS detail
+    FROM watch_trigger
+    UNION ALL
+    SELECT
+        'review-submission:' || command_id, created_at, job_id, 'verdict', 'review_submission',
+        'Review submitted · ' || replace(verdict, '_', ' ') || ' · ' || summary,
+        activation_id, pr, json_array('critic', 'actor:review', 'pr:' || pr),
+        json_object('verdict', verdict, 'revision', head_sha, 'checks', json(checks))
+    FROM pr_review_submission
+    UNION ALL
+    SELECT
+        'repair-submission:' || command_id, created_at, job_id, 'verdict', 'repair_submission',
+        'Repair reported · ' || replace(outcome, '_', ' ') || ' · ' || summary,
+        activation_id, pr, json_array('mender', 'actor:mend', 'span:' || span, 'pr:' || pr),
+        json_object('outcome', outcome, 'span', span, 'root_cause', substr(root_cause, 1, 600))
+    FROM repair_submission
+)
+SELECT id, strftime('%Y-%m-%dT%H:%M:%fZ', at) AS at, job_id, kind, source, summary, session_id, pr, detail, nodes
+FROM feed
+WHERE (:job_id IS NULL OR job_id = :job_id)
+AND (:jobs IS NULL OR job_id IN (SELECT value FROM json_each(:jobs)))
+AND (:kind IS NULL OR kind = :kind)
+AND (:node IS NULL OR EXISTS (SELECT 1 FROM json_each(feed.nodes) WHERE value = :node))
+AND (:since IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', feed.at) >= :since)
+ORDER BY at DESC, id DESC LIMIT :limit;
+
+-- name: feed-trigger-causes
+SELECT id, watch_id, source, reason FROM watch_trigger
+WHERE id IN (SELECT value FROM json_each(:ids));
 
 -- name: migration_0010_pr_review_report#
 ALTER TABLE pr_review_submission ADD COLUMN report TEXT;

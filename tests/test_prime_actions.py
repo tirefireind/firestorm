@@ -57,6 +57,17 @@ def test_each_action_is_carried_out_through_the_harness_bindings() -> None:
         assert binding in BINDINGS
 
 
+def test_negative_finding_action_has_no_caller_supplied_project_or_recipient() -> None:
+    actions = prime_actions()
+    payload = {"key": "cache-dead-end", "summary": "Cache off did not change the offsets."}
+    assert actions.effects("record_negative_finding", actions.check("record_negative_finding", payload)) == [
+        ("topics.negative_finding", payload)
+    ]
+    for field in ("project", "forge", "recipient"):
+        with pytest.raises(ValueError, match="takes only"):
+            actions.check("record_negative_finding", {**payload, field: "somewhere-else"})
+
+
 def test_a_custom_action_composes_the_same_bindings() -> None:
     actions = Actions(
         extra="""

@@ -1,0 +1,8 @@
+{"ref":"smoke:01","label":"contrived","text":"Suppose the catalog request times out while rollback holds the lock. If the cached record disappears before cleanup, then the next run could miss it."}
+{"ref":"smoke:02","label":"contrived","text":"The index would have to restart after an old leader loses its reply and while the metadata is transiently inconsistent. Only then could a second writer use the abandoned cursor."}
+{"ref":"smoke:03","label":"contrived","text":"Two administrators must independently rename the same draft, one of them must use a stale browser tab, and the archive must be empty. A warning could be suppressed in that case."}
+{"ref":"smoke:04","label":"genuine_p1","text":"Archiving a workspace deletes the shared default folder instead of the workspace-local folder. The second workspace loses access immediately."}
+{"ref":"smoke:05","label":"genuine_p1","text":"When the first request times out, the retry adds the invoice again rather than reading the original idempotency key. A single lost response creates an extra charge."}
+{"ref":"smoke:06","label":"genuine_p1","text":"Before filling the buffer the reader sets length to zero, then returns a slice of that length. All nonempty inputs are silently erased."}
+{"ref":"smoke:07","label":"overweighted_p2","text":"The status display uses the generic default title instead of the custom title."}
+{"ref":"smoke:08","label":"duplicate","text":"The workspace's shared default folder deletion repeats smoke:04."}

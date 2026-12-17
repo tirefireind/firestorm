@@ -1,0 +1,337 @@
+"""The console routes join web and dispatch rollups without guessing a causal link."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
+
+import pytest
+
+from firestorm import app as console
+from firestorm.activity import activity_for_event
+from firestorm.driver.scheduler import DispatchStore
+from firestorm.statechart import DecisionTrace
+from firestorm.store import Store
+
+JOB = "review-one"
+OTHER = "review-two"
+PROJECT = "owner/one"
+
+
+@pytest.mark.parametrize(
+    ("event", "phase", "label"),
+    [
+        ({"type": "compaction_end", "reason": "manual", "willRetry": False}, "idle", "Idle"),
+        ({"type": "compaction_end", "aborted": True}, "idle", "Idle"),
+        ({"type": "compaction_end", "willRetry": True}, "active", "Resuming request"),
+        ({"type": "auto_compaction_finished"}, "idle", "Idle"),
+        ({"type": "auto_compaction_finished", "started": False}, "idle", "Idle"),
+        ({"type": "auto_compaction_finished", "started": True}, "idle", "Idle"),
+    ],
+)
+def test_compaction_activity(event, phase, label):
+    assert activity_for_event(event) == {"phase": phase, "label": label}
+
+
+def get(path, **query):
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    asyncio.run(
+        console.app(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": path,
+                "scheme": "http",
+                "headers": [],
+                "query_string": urlencode(query).encode(),
+            },
+            receive,
+            send,
+        )
+    )
+    return messages[0]["status"], b"".join(message.get("body", b"") for message in messages[1:])
+
+
+def events(**query):
+    status, body = get("/api/events", **query)
+    assert status == 200, body
+    return json.loads(body)["events"]
+
+
+@pytest.fixture
+def instance(tmp_path, monkeypatch):
+    path = tmp_path / "dispatch.sqlite3"
+    dispatch = DispatchStore(path)
+    web = Store(tmp_path / "state.sqlite3")
+    monkeypatch.setattr(console, "runtime", type("Runtime", (), {"driver_path": path, "store": web})(), raising=False)
+    monkeypatch.setattr(
+        console,
+        "_self_graph",
+        lambda job_id, **kwargs: (
+            {
+                "manifest_id": "applied-review",
+                "rule": "review",
+                "svg": None,
+                "nodes": {
+                    JOB: {"scope": None, "label": "Review"},
+                    "critic-ref": {"scope": "actor:review", "label": "Critic"},
+                    "policy-check": {"scope": "policy:review_turn:check", "label": "Check"},
+                    "policy-ready": {"scope": "policy:review_turn:ready", "label": "Ready"},
+                },
+                "edges": [{"from": "policy-check", "to": "policy-ready", "kind": "transition", "label": ""}],
+            }
+            if job_id == JOB
+            else None
+        ),
+    )
+    for job, project in ((JOB, PROJECT), (OTHER, "owner/two")):
+        web.register_bundle_job(job, job, f"forgejo:{project}", project=project, forge="https://forge.test")
+        dispatch.watches.ensure(job)
+    try:
+        yield web, dispatch.watches
+    finally:
+        web.db.close()
+        dispatch.db.close()
+
+
+@pytest.fixture
+def populated(instance):
+    web, watch = instance
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    trigger = web.submit_watch_trigger(JOB, source="webhook:pull_request", reason="New head <script>")["trigger_id"]
+    web.take_watch_triggers(JOB)
+    web.submit_watch_trigger(OTHER, source="console", reason="Unrelated")
+    trace = DecisionTrace("review_turn", "digest", "{}", ("check", "ready"), "active", "")
+    watermark = watch.sweep_watermark()
+    watch.record_decision(JOB, "pr:12", "abcdef12", trace, now)
+    watch.record_sweep(
+        JOB, reason="trigger:webhook:pull_request", error=None, now=now, watermark=watermark, triggers=(trigger,)
+    )
+    # Identical observations are deduplicated; the interval still leaves a $0/no-op marker.
+    watermark = watch.sweep_watermark()
+    watch.record_decision(JOB, "pr:12", "abcdef12", trace, now)
+    watch.record_sweep(JOB, reason="interval", error=None, now=now + timedelta(seconds=1), watermark=watermark)
+    watch.record_sweep(JOB, reason="interval", error="forge stalled", now=now + timedelta(seconds=2))
+    watch.start_case(
+        activation_id="review-act",
+        watch_id=JOB,
+        pr=12,
+        head_sha="abcdef12",
+        base_ref="trunk",
+        base_sha="base",
+        attempt=1,
+        slot=0,
+        now=now + timedelta(seconds=3),
+        graph_revision=1,
+        persona_revision=1,
+        actor={"model": "test"},
+        prompt="secret prompt not in events",
+    )
+    web.register_activation(
+        activation_id="review-act", job_id=JOB, role="critic", tasking="Review PR <script>", task_ref="pr:12@abcdef12"
+    )
+    web.append_runner_event(
+        "review-act",
+        {
+            "activation_id": "review-act",
+            "sequence": 1,
+            "type": "agent_start",
+            "recorded_at": now.isoformat(),
+        },
+    )
+    watch.finish_case(
+        "review-act",
+        "posted",
+        verdict="approve",
+        review_url="https://forge.test/review/1",
+        now=now + timedelta(seconds=4),
+    )
+    for status in ("installed", "unchanged", "unchanged", "error"):
+        web.record_project_reconcile({"project": PROJECT, "status": status, "commit": "reconciled"})
+    return trigger
+
+
+def test_unified_feed_filtering_order_and_limits(populated):
+    all_events = events()
+    assert {row["kind"] for row in all_events} == {
+        "trigger",
+        "decision",
+        "dispatch",
+        "verdict",
+        "lifecycle",
+        "reconcile",
+        "error",
+    }
+    for project in (PROJECT, "owner/two", "owner/missing"):
+        assert events(project=project) == [row for row in all_events if row["project"] == project]
+    for job in (JOB, OTHER, "missing"):
+        assert events(job_id=job) == [row for row in all_events if row["job_id"] == job]
+    assert not events(project=PROJECT, job_id=OTHER)
+    assert [row["at"] for row in all_events] == sorted((row["at"] for row in all_events), reverse=True)
+    assert events(limit=2) == all_events[:2]
+    for kind in {row["kind"] for row in all_events}:
+        assert events(kind=kind) == [row for row in all_events if row["kind"] == kind]
+    assert events(include_noop=0) == all_events
+    noisier = events(include_noop=1)
+    assert [row["source"] for row in noisier if row["noop"]] == ["watch_sweep", "project_reconcile"]
+    assert [row for row in noisier if not row["noop"]] == all_events
+    assert len(events(job_id=JOB, node="policy-ready", kind="decision")) == 1
+    assert not events(job_id=JOB, node="policy-ready", kind="dispatch")
+    assert {row["source"] for row in events(job_id=JOB, node="trigger:" + JOB)} == {"watch_trigger", "watch_sweep"}
+    assert events(job_id=JOB, node=JOB) == events(job_id=JOB)
+    assert not events(job_id=JOB, node="unrelated")
+
+
+def test_workflow_node_controls_target_the_shared_drawer(instance):
+    status, body = get(f"/jobs/{JOB}/workflow")
+    assert status == 200, body
+    page = body.decode()
+    assert 'id="graph-node-inspector"' not in page
+    assert page.count('id="drawer"') == 1
+    assert f'data-job-id="{JOB}" data-events-url="/api/events"' in page
+    assert 'data-graph-node="critic-ref" aria-expanded="false" aria-controls="drawer"' in page
+    drawer = page.split('<aside id="drawer"', 1)[1].split("</aside>", 1)[0]
+    assert 'id="drawer-close"' in drawer
+    assert 'data-drawer-view="node" hidden' in drawer
+    assert all(field in drawer for field in ("data-node-health", "data-node-edges", "data-node-events"))
+    assert 'src="/app/drawer.js" defer' in page and 'src="/app/graph_inspector.js" defer' in page
+
+
+def test_causal_evidence_and_node_health(populated):
+    status, body = get("/api/events", job_id=JOB, node="critic-ref", graph=1)
+    assert status == 200, body
+    data = json.loads(body)
+    review = next(row for row in data["events"] if row["source"] == "review_dispatch")
+    assert review["decision"]["path"] == ["check", "ready"]
+    assert review["triggers"] == [
+        {"id": "trigger:" + populated, "source": "webhook:pull_request", "reason": "New head <script>"}
+    ]
+    assert review["session_url"] == "/sessions/review-act"
+    assert review["pr_url"] == "https://forge.test/owner/one/pulls/12"
+    assert "secret prompt" not in body.decode()
+    assert data["health"]["nodes"]["critic-ref"]["active"] == 1
+    assert data["health"]["nodes"]["critic-ref"]["llm"] == 1
+    assert data["health"]["nodes"][JOB]["errors"] == 1
+    assert data["health"]["edges"][0]["count"] == 1
+    assert all("actor:review" in row["nodes"] for row in data["events"])
+
+
+def test_events_html_filters_expandable_cause_and_escaping(populated):
+    status, body = get("/events", project=PROJECT, job_id=JOB, kind="dispatch")
+    assert status == 200
+    html = body.decode()
+    for snippet in (
+        'name="project"',
+        'name="job_id"',
+        'name="node"',
+        "Show $0 no-op sweeps",
+        'aria-current="true">dispatch',
+        '<details class="event-row"',
+        "$0 Starlark decision",
+        "check → ready",
+        "New head &lt;script&gt;",
+        'href="/sessions/review-act"',
+        'href="/events" aria-current="page"',
+    ):
+        assert snippet in html
+    assert 'name="include_noop" value="1" checked' not in html
+    status, body = get("/events", include_noop=1, job_id=JOB, kind="trigger")
+    assert status == 200
+    assert b'name="include_noop" value="1" checked' in body
+    assert b">no-op</span>" in body
+    assert b"No events match these filters." in get("/events", node="missing")[1]
+
+
+@pytest.mark.parametrize(
+    "query", [{"kind": "other"}, {"include_noop": "yes"}, {"limit": -1}, {"limit": 201}, {"limit": "NaN"}]
+)
+def test_invalid_events_parameters(instance, query):
+    for path in ("/api/events", "/events"):
+        assert get(path, **query)[0] == 400
+
+
+def test_repair_verdicts_and_runner_errors_are_distinct(instance):
+    web, watch = instance
+    web.register_activation(
+        activation_id="fix-act",
+        job_id=OTHER,
+        role="mender",
+        task_ref="span:7@trunk",
+        tasking="Fix span 7",
+    )
+    web.record_repair(
+        command_id="repair-7",
+        activation_id="fix-act",
+        span=7,
+        outcome="no_fix",
+        summary="No reliable fix",
+        root_cause="Could not isolate the failure",
+        evidence=["Reproduced on trunk"],
+    )
+    at = datetime.now(UTC)
+    for seq, payload in enumerate(
+        (
+            {
+                "type": "message_end",
+                "message": {"role": "assistant", "stopReason": "error", "errorMessage": "Provider timeout"},
+            },
+            {"type": "pi_process_exited", "return_code": 0},
+            {"type": "runner_stopped"},
+        ),
+        1,
+    ):
+        web.append_runner_event("fix-act", {**payload, "activation_id": "fix-act", "sequence": seq})
+    web.set_session_status("fix-act", "archived", ended_at=at.isoformat())
+    watch.record_error(OTHER, "Broken workflow binding", at)
+    verdicts = events(job_id=OTHER, node="span:7", kind="verdict")
+    assert [row["source"] for row in verdicts] == ["repair_submission"]
+    errors = events(job_id=OTHER, kind="error")
+    assert {row["source"] for row in errors} == {"model_error", "pi_process_exited", "workflow_binding"}
+    model_error = next(row for row in errors if row["source"] == "model_error")
+    assert model_error["detail"]["message"] == "Provider timeout"
+    assert model_error["session_url"].startswith("/sessions/fix-act?event=")
+    assert {row["source"] for row in events(job_id=OTHER, kind="lifecycle")} == {"session_ended", "runner_stopped"}
+
+
+def test_unchanged_reconcile_keeps_the_previous_installation(instance):
+    web, _watch = instance
+    before = {"project": PROJECT, "status": "installed", "commit": "abc", "reconciled_at": "2026-01-01T00:00:00Z"}
+    unchanged = {"project": PROJECT, "status": "unchanged", "commit": "abc"}
+    for _ in range(3):
+        web.record_project_reconcile(before, seed=True)
+        web.record_project_reconcile(unchanged)
+    assert [row["detail"]["status"] for row in events(kind="reconcile", include_noop=1)] == ["unchanged", "installed"]
+    assert [row["detail"]["status"] for row in events(kind="reconcile")] == ["installed"]
+
+
+def test_legacy_repair_circuit_links_use_the_job_project(instance):
+    web, _watch = instance
+    repair_key = f"https://forge.test/{PROJECT}"
+    with web.db:
+        web.q.insert_event(
+            job_id=JOB,
+            session_id="",
+            kind="review_repair_circuit_open",
+            body=json.dumps({"repo": repair_key, "pr": 12}),
+        )
+
+    [event] = events(job_id=JOB, kind="lifecycle")
+    assert event["detail"]["repo"] == repair_key
+    assert event["pr_url"] == f"https://forge.test/{PROJECT}/pulls/12"
+
+
+def test_feed_can_run_without_dispatch_database(instance, monkeypatch):
+    web, _watch = instance
+    monkeypatch.setattr(console.runtime, "driver_path", None)
+    web.submit_watch_trigger(JOB, source="console", reason="Wake")
+    assert events(job_id=JOB)[0]["source"] == "watch_trigger"
+    assert json.loads(get("/api/events")[1])["dispatch_available"] is False

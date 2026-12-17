@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{{ watch['title'] }} · Firestorm</title><link rel="icon" type="image/svg+xml" href="/app/favicon.svg"><link rel="stylesheet" href="/static/tfi.css"><link rel="stylesheet" href="/app/layout.css"><link rel="stylesheet" href="/app/notifications.css"><script src="/app/live.js"></script><script defer src="/app/notifications.js"></script></head>
+<!doctype html><html lang="en" data-tfi-theme="auto"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>{{ watch['title'] }} · Firestorm</title><link rel="icon" type="image/svg+xml" href="/app/favicon.svg"><link rel="stylesheet" href="/static/tfi.css?v={{ livery_css_version }}"><link rel="stylesheet" href="/app/layout.css?v={{ app_asset_version }}"><link rel="stylesheet" href="/app/notifications.css?v={{ app_asset_version }}"><script src="/app/live.js?v={{ app_asset_version }}"></script><script src="/app/sheets.js?v={{ app_asset_version }}"></script><script defer src="/app/notifications.js?v={{ app_asset_version }}"></script></head>
 <body class="wide"><header class="masthead"><a class="masthead-brand" href="/"><img src="/app/favicon.svg" alt=""> FIRESTORM <small>agent operations</small></a></header>
 <h1>{{ watch['title'] }}</h1><p>{{ watch['tracker'] }} · last sweep {{ watch['watch']['last_sweep_at'] or 'never' }}{% if watch['watch']['last_sweep_reason'] %} ({{ watch['watch']['last_sweep_reason'] }}){% endif %} · <a href="/jobs/{{ watch['id']|urlencode }}">agent sessions →</a> <button id="sweep">Sweep now</button> <span id="sweep-status" class="muted"></span></p>
 {% if watch['watch']['last_error'] %}<p class="tfi-box"><strong>Last sweep failed:</strong> {{ watch['watch']['last_error'] }}</p>{% endif %}
@@ -24,10 +24,64 @@
 {% else %}<section class="plain-section"><h2>Whose turn</h2><table class="watch-table"><thead><tr><th>PR</th><th>Turn</th><th>Why</th><th>Since</th><th>Head</th></tr></thead><tbody>
 {% for pull in watch['pulls'] if pull['turn'] != 'out_of_scope' %}<tr class="turn-{{ pull['turn'] }}"><td>#{{ pull['pr'] }} {{ pull['title'] }}</td><td>{{ pull['turn'] }}</td><td>{{ pull['reason'] }}</td><td>{{ pull['since'][:16] }}</td><td><code>{{ pull['head_sha'][:10] }}</code></td></tr>{% else %}<tr><td colspan="5">Nothing in scope.</td></tr>{% endfor %}
 </tbody></table><p class="muted">{{ watch['pulls']|selectattr('turn','equalto','out_of_scope')|list|length }} open pull requests are out of scope.</p></section>
-<section class="plain-section"><h2>Reviews</h2><table class="watch-table"><thead><tr><th>PR</th><th>State</th><th>Verdict</th><th>Started</th><th>Detail</th></tr></thead><tbody>
-{% for case in watch['cases'] %}<tr><td>#{{ case['pr'] }} <code>{{ case['head_sha'][:10] }}</code> · attempt {{ case['attempt'] }}</td><td><a href="/sessions/{{ case['activation_id']|urlencode }}">{{ case['state'] }}</a></td><td>{% if case['review_url'] %}<a href="{{ case['review_url'] }}">{{ case['verdict'] }}</a>{% else %}{{ case['verdict'] or '' }}{% endif %}</td><td>{{ case['started_at'][:16] }}</td><td>{{ case['detail'] }}</td></tr>{% else %}<tr><td colspan="5">No reviews yet.</td></tr>{% endfor %}
-</tbody></table></section>
+{% macro review_row(case) %}<tr><td>#{{ case['pr'] }} <code>{{ case['head_sha'][:10] }}</code> · attempt {{ case['attempt'] }}</td><td><a href="/sessions/{{ case['activation_id']|urlencode }}">{{ case['state'] }}</a></td><td>{% if case['review_url'] %}<a href="{{ case['review_url'] }}">{{ case['verdict'] }}</a>{% else %}{{ case['verdict'] or '' }}{% endif %}</td><td>{{ case['started_at'][:16] }}</td><td>{{ case['detail'] }}</td></tr>{% endmacro %}
+{#- Reviews pile up one per head per attempt; the latest few are what anyone acts on. -#}
+{% set recent_reviews = 8 %}<section class="plain-section"><h2>Reviews</h2><table class="watch-table"><thead><tr><th>PR</th><th>State</th><th>Verdict</th><th>Started</th><th>Detail</th></tr></thead><tbody>
+{% for case in watch['cases'][:recent_reviews] %}{{ review_row(case) }}{% else %}<tr><td colspan="5">No reviews yet.</td></tr>{% endfor %}
+</tbody></table>{% if watch['cases']|length > recent_reviews %}<details class="earlier"><summary>Show {{ watch['cases']|length - recent_reviews }} earlier reviews</summary><table class="watch-table"><thead><tr><th>PR</th><th>State</th><th>Verdict</th><th>Started</th><th>Detail</th></tr></thead><tbody>
+{% for case in watch['cases'][recent_reviews:] %}{{ review_row(case) }}{% endfor %}
+</tbody></table></details>{% endif %}</section>
 {% endif %}
-<style>.watch-table{width:100%;border-collapse:collapse}.watch-table th,.watch-table td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid var(--tfi-light-grey);vertical-align:top}.turn-reviewer td:nth-child(2),.turn-mender td:nth-child(2),.turn-director td:nth-child(2){color:var(--tfi-orange-dark);text-transform:uppercase}</style>
+<style>.watch-table{width:100%;border-collapse:collapse}.watch-table th,.watch-table td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid var(--tfi-light-grey);vertical-align:top}.turn-reviewer td:nth-child(2),.turn-mender td:nth-child(2),.turn-director td:nth-child(2){color:var(--tfi-orange-dark);text-transform:uppercase}
+details.earlier>summary{cursor:pointer;padding:.6rem 0;min-height:44px;box-sizing:border-box;color:var(--tfi-dark-grey)}
+/* Phones: a five-column table in 375px makes every row a column of one-word lines. Stack each row
+   into a card (first cell as its title, the rest run together, the long last cell clamped). */
+@media(max-width:760px){
+body.wide{padding:0 calc(.9rem + env(safe-area-inset-right)) calc(5rem + env(safe-area-inset-bottom)) calc(.9rem + env(safe-area-inset-left))}
+.watch-table thead{display:none}
+.watch-table,.watch-table tbody,.watch-table tr{display:block}
+.watch-table tr{padding:.6rem 0;border-bottom:1px solid var(--tfi-light-grey)}
+.watch-table td{display:inline;padding:0;border:0}
+.watch-table td:first-child{display:block;font-weight:600;overflow-wrap:anywhere}
+.watch-table td+td:not(:last-child,:nth-last-child(2))::after{content:" · ";color:var(--tfi-dark-grey)}
+.watch-table a,.watch-table td{overflow-wrap:anywhere}.watch-table a{padding:.75rem .2rem;margin:-.75rem -.2rem}
+.watch-table td:last-child:not(:first-child){display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;margin-top:.2rem;color:var(--tfi-dark-grey)}
+.watch-table td.clamped{position:relative;padding-right:1.4rem;cursor:pointer}.watch-table td.clamped::after{content:"\25BE";position:absolute;right:.2rem;bottom:0;color:var(--tfi-blue)}.watch-table td:last-child:not(:first-child).expanded{display:block;-webkit-line-clamp:unset;overflow:visible;cursor:pointer}
+}
+</style>
 <script>document.querySelector('#sweep').addEventListener('click',async()=>{const status=document.querySelector('#sweep-status');status.textContent='Asking…';const response=await fetch('/api/watches/{{ watch['id']|urlencode }}/trigger',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({source:'console'})});status.textContent=response.ok?'Sweep requested; reload shortly.':'Refused ('+response.status+').';});</script>
+<script>
+// Phones clamp a card's long last cell (a review's failure detail) to three lines; tapping it —
+// or Enter/Space — shows the rest and folds it back. Only cells actually cut off get the toggle.
+(() => {
+  const phone = matchMedia('(max-width: 760px)');
+  const cells = () => document.querySelectorAll('.watch-table td:last-child:not(:first-child)');
+  function mark() {
+    for (const td of cells()) {
+      td.classList.remove('clamped', 'expanded');
+      td.removeAttribute('role'); td.removeAttribute('tabindex'); td.removeAttribute('aria-expanded');
+      if (phone.matches && td.scrollHeight > td.clientHeight + 2) {
+        td.classList.add('clamped');
+        td.setAttribute('role', 'button'); td.tabIndex = 0; td.setAttribute('aria-expanded', 'false');
+      }
+    }
+  }
+  function toggle(td) {
+    const open = !td.classList.contains('expanded');
+    td.classList.toggle('expanded', open);
+    td.classList.toggle('clamped', !open);
+    td.setAttribute('aria-expanded', String(open));
+  }
+  document.addEventListener('click', event => {
+    const td = event.target.closest('.watch-table td[aria-expanded]');
+    if (td && !event.target.closest('a')) toggle(td);
+  });
+  document.addEventListener('keydown', event => {
+    const td = event.target.closest?.('.watch-table td[aria-expanded]');
+    if (td && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); toggle(td); }
+  });
+  mark();
+  phone.addEventListener('change', mark);
+})();
+</script>
 </body></html>

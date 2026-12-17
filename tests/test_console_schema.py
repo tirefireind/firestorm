@@ -47,10 +47,11 @@ def test_an_older_console_gains_the_tables_and_columns_it_lacks_and_keeps_its_ro
     try:
         assert store.job("job-a")["title"] == "Job A"
         assert store.job("job-a")["dispatch_managed"] == 0
+        assert store.original_assignment("job-a") is None  # A legacy title is not an assignment.
     finally:
         store.db.close()
     assert {"payload", "attempts", "next_attempt_at", "last_error", "delivered_at"} <= _columns(path, "notification")
-    assert {"agent_session", "event", "consultation"} <= {
+    assert {"agent_session", "event", "consultation", "job_assignment"} <= {
         row[0] for row in sqlite3.connect(path).execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
 
@@ -58,53 +59,42 @@ def test_an_older_console_gains_the_tables_and_columns_it_lacks_and_keeps_its_ro
 def test_a_schema_managed_service_refuses_a_console_not_yet_migrated_and_opens_one_that_is(tmp_path: Path) -> None:
     path = tmp_path / "web.sqlite3"
     _old(path)
-    with pytest.raises(RuntimeError, match=r"lacks job\.dispatch_managed, .*conversation, agent_session"):
+    with pytest.raises(RuntimeError, match=r"lacks job\.dispatch_managed, .*conversation, .*agent_session") as error:
         Store(path, migrate=False)
+    assert "job_assignment" in str(error.value)
     Store(path).db.close()  # The migration a deploy runs first.
     Store(path, migrate=False).db.close()
 
 
-def test_legacy_conversations_keep_their_activations_and_storms_keep_their_boards(tmp_path: Path) -> None:
-    path = tmp_path / "web.sqlite3"
-    store = Store(path)
-    for name, mode, apex in (("manual", "implementer", False), ("advisor", "summit", True), ("prime", "prime", True)):
-        commands.create_supervisor(
-            store,
-            name=name,
-            title=name.title(),
-            goal="Explore the project",
-            mode=mode,
-            apex=apex,
-            initial_prompt="Explore first." if apex else None,
-        )
-    store.register_activation(
-        activation_id="existing-impl",
-        job_id="sv-manual",
-        role="implementer",
-        task_ref="goal:sv-manual",
-        tasking="Explore",
-    )
-    store.append("existing-impl", "sv-manual", "message_end", {"role": "assistant", "message": "An existing turn"})
-    review = store.create_source_job("review")["job_id"]
-    with store.db:
-        store.q.set_job_project(job_id="sv-prime", project=None, forge="")
-        store.q.set_job_project(job_id=review, project=None, forge="")
-    store.db.close()
+def test_reset_instance_archives_historical_dbs_and_boots_clean(tmp_path: Path) -> None:
+    from firestorm.ops.reset_instance import archive_instance
 
-    upgraded = Store(path)
+    instance = tmp_path / "instance"
+    instance.mkdir()
+    web = instance / "web.sqlite3"
+    dispatch = instance / "dispatch.sqlite3"
+    Store(web).db.close()
+    dispatch.write_text("old-dispatch")
+    active = instance / "bundles" / "active"
+    active.mkdir(parents=True)
+    (active / "contact-light.json").write_text('{"manifest_id":"sha256:old"}')
+
+    result = archive_instance(instance)
+    assert result["archive_dir"] is not None
+    assert not web.exists() and not dispatch.exists()
+    assert list(active.glob("*.json")) == []
+    archived = Path(result["archive_dir"])
+    assert (archived / "web" / "web.sqlite3").is_file()
+    assert (archived / "dispatch.sqlite3").is_file()
+    assert (archived / "bundles" / "active" / "contact-light.json").is_file()
+
+    fresh = Store(web)
     try:
-        assert {row["id"] for row in upgraded.jobs()} == {"sv-prime", review}
-        for job in upgraded.jobs():
-            assert job["project"] == "contact-light/source"
-            assert job["project_forge"] == "https://git.tirefireind.us"
-        assert {row["id"]: row["mode"] for row in upgraded.conversations()} == {
-            "sv-manual": "implementer",
-            "sv-advisor": "summit",
-        }
-        assert upgraded.session_url("sv-manual", "existing-impl") == "/conversations/sv-manual?session=existing-impl"
-        assert upgraded.console_events_page("existing-impl")["items"][0]["message"] == "An existing turn"
+        assert fresh.projects() == []
+        assert fresh.jobs() == []
+        assert fresh.conversations() == []
     finally:
-        upgraded.db.close()
+        fresh.db.close()
 
 
 def test_archived_session_duration_uses_its_first_finish_despite_late_updates(tmp_path: Path) -> None:

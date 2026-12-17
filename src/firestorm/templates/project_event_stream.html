@@ -1,0 +1,19 @@
+<nav class="project-event-filters" aria-label="Event filters">
+  {% for key, title in event_filters.items() %}
+  <a href="{{ filter_url }}{{ key }}"{% if current_filter == key %} aria-current="true"{% endif %}>{{ title }}</a>
+  {% endfor %}
+</nav>
+{% if events %}
+<ol class="project-rows project-event-list">
+  {% for event in events %}
+  <li data-kind="{{ event['kind'] }}">
+    <div>
+      <a href="{{ event['href'] }}">{{ event['label'] }}</a>
+      {% if event['owner'] %}<span class="project-row-meta muted">{{ event['owner'] }}</span>{% endif %}
+      {% if event['detail'] %}<span class="project-row-meta">{{ event['detail'] }}</span>{% endif %}
+    </div>
+    <time class="muted" datetime="{{ event['when']['iso'] }}">{{ event['when']['label'] }}</time>
+  </li>
+  {% endfor %}
+</ol>
+{% else %}<p class="project-empty muted">No matching events yet.</p>{% endif %}

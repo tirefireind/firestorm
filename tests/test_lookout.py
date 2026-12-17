@@ -236,6 +236,7 @@ def test_overview_orients_a_newcomer_in_one_call(console) -> None:
     assert jobs["pr1089"] == {
         "id": "pr1089",
         "title": "PR 1089",
+        "mailbox": {"actors": [], "critical_paths": []},
         "tracker": "tattle:pr1089",
         "project": None,
         "project_forge": None,
@@ -321,7 +322,18 @@ def test_pull_request_reads_live_forge_details_and_repository_scoped_restack(con
 
     monkeypatch.setenv("FIRESTORM_REVIEWER_TOKEN", "fixture-token")
     monkeypatch.setattr(lookout_module, "Forgejo", Forge, raising=False)
-    commands.create_supervisor(console.web, name="owner", title="Owner", goal="Own the state")
+    commands.create_supervisor(
+        console.web,
+        name="owner",
+        title="Owner",
+        goal="Own the state",
+        project={
+            "name": "contact-light/source",
+            "forge": "https://git.tirefireind.us",
+            "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+            "trusted_ref": "trunk",
+        },
+    )
     commands.create_supervisor(
         console.web,
         name="other",

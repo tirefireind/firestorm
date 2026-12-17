@@ -1,0 +1,12 @@
+<h1 class="masthead-title">{{ job['title'] }}</h1>
+{% set overview = '/jobs/' ~ job['id']|urlencode %}
+<nav class="masthead-nav storm-tabs" aria-label="Storm pages">
+  {% for label, url in [
+    ('Overview', overview),
+    ('Events', '/events?' ~ {'job_id': job['id']}|urlencode),
+    ('Effectiveness', overview ~ '/effectiveness'),
+    ('Settings', overview ~ '/settings')
+  ] %}
+  <a href="{{ url }}"{% if storm_tab == label %} aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>
