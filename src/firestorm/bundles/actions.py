@@ -41,6 +41,7 @@ BINDINGS = {
     "branches.adopt": "adopt_branch",
     "branches.refresh": "refresh_trusted_ref",
     "incidents.record": "record_external_incident",
+    "incidents.investigate": "investigate_failure",
     "topics.negative_finding": "record_negative_finding",
     "ledgers.track": "track_ledger",
     "ledgers.untrack": "untrack_ledger",
