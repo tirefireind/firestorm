@@ -1,0 +1,186 @@
+{% extends "shell.html" %}
+{% set sidebar_page = "Projects" %}
+{% block title %}Projects · Firestorm{% endblock %}
+{% block heading %}Projects{% endblock %}
+{% block main %}
+<section class="projects-page">
+  <div class="projects-column">
+    <p class="muted">Mount host Git checkouts into Firestorm. Each project's repository, forge, and trusted branch are read from <code>origin</code>. Having no <code>Stormfile</code> or zero storms bound to a project is valid.</p>
+
+    <section class="projects-card">
+      <h2>Add a project</h2>
+      <form class="project-add-form" id="projects-add-form">
+        <label>Checkout
+          <input name="path" required placeholder="/home/you/src/repository" autocomplete="off" spellcheck="false">
+          <small>Absolute path to a Git checkout on the Firestorm host. Agents work in their own clone, never directly in this directory.</small>
+        </label>
+        <label>Stormfile path
+          <input name="stormfile_path" value="" placeholder=".firestorm (leave empty for none)" autocomplete="off" spellcheck="false">
+          <small>Use <code>.firestorm</code> on the trusted branch, or a single file like <code>Stormfile</code>. Leave empty for chat-only (0 storms).</small>
+        </label>
+        <div class="projects-actions">
+          <span class="projects-status muted" role="status"></span>
+          <button type="submit">Add project</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="projects-card">
+      <h2>Mounted projects ({{ projects|length }})</h2>
+      {% if projects %}
+      <ul class="projects-list">
+        {% for item in projects %}
+        <li class="project-row" data-path="{{ item['path'] }}">
+          <div class="project-row-head">
+            <div>
+              <strong>{% if item['error'] %}{{ item['name'] }}{% else %}<a href="/projects/{{ item['name']|urlencode }}">{{ item['name'] }}</a>{% endif %}</strong>
+              <small class="muted project-path">{{ item['path'] }}</small>
+              {% if item['error'] %}
+              <small class="project-error">{{ item['error'] }}</small>
+              {% else %}
+              <small class="muted">{{ item['forge'] }} · {{ item['trusted_ref'] }} · {% if not item['stormfile_path'] %}no Stormfile configured (0 storms){% elif item['has_stormfile'] %}<code>{{ item['stormfile_path'] }}</code> found in checkout{% else %}<code>{{ item['stormfile_path'] }}</code> not found in checkout{% endif %}</small>
+              {% set rec = reconcile.get(item['name']) %}
+              {% if rec %}
+                {% if rec['error'] %}
+                <small class="project-error">Reconcile error at {{ (rec['commit'] or '')[:10] }}: {{ rec['error'] }}</small>
+                {% elif rec['status'] == 'installed' %}
+                <small class="muted">Reconciled {{ (rec['commit'] or '')[:10] }} ({{ rec.get('source', 'checkout') }}) · targets: {{ rec['targets']|join(', ') or 'none' }}</small>
+                {% elif rec['status'] == 'absent' and rec.get('commit') %}
+                <small class="muted">Reconciled {{ rec['commit'][:10] }} · 0 storms</small>
+                {% endif %}
+              {% endif %}
+              {% endif %}
+            </div>
+            <div class="project-row-buttons">
+              {% if not item['error'] %}<button type="button" class="modal-secondary project-reconcile" data-name="{{ item['name'] }}">Reconcile</button>{% endif %}
+              <button type="button" class="modal-secondary project-remove" data-path="{{ item['path'] }}" data-name="{{ item['name'] }}">Remove</button>
+            </div>
+          </div>
+          {% if not item['error'] %}
+          <form class="project-stormfile-form" data-path="{{ item['path'] }}">
+            <label>Stormfile path
+              <input name="stormfile_path" value="{{ item['stormfile_path'] }}" placeholder=".firestorm (leave empty for none)" autocomplete="off" spellcheck="false">
+              <small>Use <code>.firestorm</code> or a single file like <code>Stormfile</code>. Leave empty for chat-only.</small>
+            </label>
+            <button type="submit" class="modal-secondary">Save</button>
+            <span class="project-row-status muted" role="status"></span>
+          </form>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted">No projects mounted yet.</p>
+      {% endif %}
+    </section>
+  </div>
+</section>
+<style>
+.projects-page{display:flex;justify-content:center;padding:1.5rem 0 3rem}
+.projects-column{width:min(100%,48rem);display:flex;flex-direction:column;gap:1.25rem}
+.projects-column>p{margin:0;line-height:1.5}
+.projects-card{padding:1rem 1.1rem;border:1px solid var(--tfi-light-grey);border-radius:12px;background:var(--tfi-white);display:flex;flex-direction:column;gap:.8rem}
+.projects-card h2{margin:0;font-size:1.05rem}
+.projects-actions{display:flex;align-items:center;justify-content:space-between;gap:.75rem}
+.projects-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.9rem}
+.projects-list li::before{content:none}
+.project-row{padding-top:.9rem;border-top:1px solid var(--tfi-light-grey);display:flex;flex-direction:column;gap:.55rem}
+.project-row:first-child{padding-top:0;border-top:0}
+.project-row-head{display:flex;align-items:flex-start;justify-content:space-between;gap:.8rem}
+.project-row-head>div:first-child{display:flex;flex-direction:column;gap:.15rem;min-width:0}
+.project-row-buttons{display:flex;gap:.4rem;flex:none}
+.project-path{overflow-wrap:anywhere}
+.project-error{color:var(--tfi-red)}
+.project-stormfile-form{display:flex;flex-wrap:wrap;align-items:end;gap:.5rem}
+.project-stormfile-form label{display:flex;flex-direction:column;gap:.2rem;font-size:.82rem;flex:1 1 16rem}
+.project-stormfile-form input{font:inherit;padding:.35rem .5rem;border:1px solid var(--tfi-light-grey);border-radius:6px}
+.projects-card button.modal-secondary{background:transparent;color:var(--tfi-black);border:1px solid var(--tfi-light-grey)}
+.projects-card button.modal-secondary:hover{border-color:var(--tfi-orange)}
+</style>
+{% endblock %}
+{% block scripts %}<script>
+(() => {
+  const addForm = document.querySelector('#projects-add-form');
+  addForm?.addEventListener('submit', async event => {
+    event.preventDefault();
+    const status = addForm.querySelector('.projects-status');
+    status.textContent = 'Adding…';
+    try {
+      const response = await fetch('/api/projects', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify(Object.fromEntries(new FormData(addForm))),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'could not add project');
+      location.reload();
+    } catch (error) {
+      status.textContent = `Could not add project: ${error.message}`;
+    }
+  });
+
+  for (const form of document.querySelectorAll('.project-stormfile-form')) {
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const status = form.querySelector('.project-row-status');
+      status.textContent = 'Saving…';
+      try {
+        const response = await fetch('/api/projects', {
+          method: 'PATCH',
+          headers: {'content-type': 'application/json'},
+          body: JSON.stringify({
+            path: form.dataset.path,
+            stormfile_path: form.elements.stormfile_path.value,
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'could not update Stormfile path');
+        location.reload();
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  }
+
+  for (const button of document.querySelectorAll('.project-reconcile')) {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      button.textContent = 'Reconciling…';
+      try {
+        const response = await fetch('/api/projects/reconcile', {
+          method: 'POST',
+          headers: {'content-type': 'application/json'},
+          body: JSON.stringify({project: button.dataset.name}),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'could not reconcile');
+        location.reload();
+      } catch (error) {
+        alert(`Could not reconcile: ${error.message}`);
+        button.disabled = false;
+        button.textContent = 'Reconcile';
+      }
+    });
+  }
+
+  for (const button of document.querySelectorAll('.project-remove')) {
+    button.addEventListener('click', async () => {
+      if (!confirm(`Remove project ${button.dataset.name} (${button.dataset.path}) from Firestorm? The checkout on disk is not touched.`)) return;
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/projects', {
+          method: 'DELETE',
+          headers: {'content-type': 'application/json'},
+          body: JSON.stringify({path: button.dataset.path}),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'could not remove project');
+        location.reload();
+      } catch (error) {
+        alert(`Could not remove project: ${error.message}`);
+        button.disabled = false;
+      }
+    });
+  }
+})();
+</script>{% endblock %}

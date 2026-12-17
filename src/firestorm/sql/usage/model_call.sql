@@ -603,6 +603,8 @@ CREATE TABLE model_price (
     PRIMARY KEY (model, effective_from)
 );
 INSERT INTO model_price VALUES ('gpt-6.1-sol', '2026-11-01T00:00:00Z', 100, 10, 500, 'credits');
+INSERT INTO model_price VALUES ('gpt-6.2-sol', '2026-12-01T00:00:00Z', 100, 10, 500, 'credits');
+INSERT INTO model_price VALUES ('gpt-6.3-astra', '2026-12-01T00:00:00Z', 100, 10, 500, 'credits');
 
 -- name: record-agent-identity!
 INSERT OR REPLACE INTO agent_identity (session_id, agent_id, agent_name, source, named_at)
@@ -795,3 +797,31 @@ SELECT
     COALESCE(SUM(cost_usd), 0.0) AS cost_usd
 FROM model_call
 GROUP BY activation_id;
+
+-- name: scoreboard-spend
+-- What model calls cost, all jobs, in each UTC hour since :since, for the scoreboard.
+SELECT substr(recorded_at, 1, 13) AS hour, COALESCE(SUM(cost_usd), 0.0) AS cost_usd, COUNT(*) AS calls
+FROM model_call
+WHERE recorded_at >= :since
+GROUP BY hour
+ORDER BY hour;
+
+-- name: migration_0006_model_call_window#
+-- recorded_at can be ISO with offsets or SQLite UTC text. Index the same instant used by the range query.
+CREATE INDEX model_call_window ON model_call (julianday(recorded_at));
+
+-- name: scoreboard-model-traffic
+-- Pi has already normalized provider usage into disjoint uncached, cache-read and cache-write
+-- input buckets. Reasoning, when reported, is a subset of output, not a fourth traffic bucket.
+SELECT
+    provider,
+    model,
+    SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS tokens_up,
+    SUM(output_tokens) AS tokens_down,
+    SUM(cache_read_tokens) AS cache_read_tokens,
+    SUM(cache_write_tokens) AS cache_write_tokens,
+    SUM(reasoning_tokens) AS reasoning_tokens
+FROM model_call
+WHERE julianday(recorded_at) BETWEEN julianday(:since) AND julianday(:until)
+GROUP BY provider, model
+ORDER BY tokens_up DESC, tokens_down DESC, provider ASC, model ASC;

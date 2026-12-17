@@ -5,24 +5,51 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.control_sandbox import (
     forge_environment,
     prepare_critic_sandbox,
     prepare_mender_sandbox,
     prepare_supervisor_sandbox,
+    project_scratch_path,
 )
 from firestorm.runtime.runner_host import RunnerHost, firestorm_extension
+from firestorm.store import Store
 from firestorm.watch.checkout import CheckoutError, ReviewCheckout
+from firestorm.watch.forgejo import parse_pull
 
 FAKE_PI = Path(__file__).with_name("fake_pi.py")
 IDENTITY = ("-c", "user.name=Firestorm", "-c", "user.email=firestorm@example.invalid")
+
+
+@pytest.mark.parametrize("source", [None, "", "explicit"])
+def test_repo_bazel_resolves_source_from_the_launcher_when_unset(tmp_path: Path, source: str | None) -> None:
+    runfiles = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
+    root = tmp_path / "checkout with spaces"
+    wrapper = root / "bin/bazel"
+    wrapper.parent.mkdir(parents=True)
+    shutil.copy(runfiles / "bin/bazel", wrapper)
+    actual_source = tmp_path / source if source else root
+    shim = actual_source / "projects/bazelshim/src/bazelshim/__main__.py"
+    shim.parent.mkdir(parents=True)
+    shim.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    shim.chmod(0o755)
+    env = os.environ.copy()
+    env.pop("SOURCE", None)
+    if source is not None:
+        env["SOURCE"] = str(actual_source) if source else ""
+    result = subprocess.run(
+        [str(wrapper), "test", "//foo"], cwd=tmp_path, env=env, text=True, capture_output=True, check=True
+    )
+    assert result.stdout.splitlines() == [f"--bazelshim_exclude={actual_source}/bin", "test", "//foo"]
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -183,6 +210,11 @@ def test_mender_namespace_commits_on_its_branch_as_the_account_it_was_given(
     for name in ("dotslash", "bazel"):
         (toolkit / name).write_text("#!/bin/sh\nexit 0\n")
         (toolkit / name).chmod(0o755)
+    scratch = forge / ".tmp"
+    scratch.mkdir()
+    (scratch / "notes.md").write_text("scratch notes\n")
+    (scratch / "git-link").symlink_to(forge / ".git", target_is_directory=True)
+    assert project_scratch_path(forge) == scratch
     cache = tmp_path / "cache"
     sandbox = prepare_mender_sandbox(
         tmp_path / "runner/pi-session",
@@ -190,8 +222,12 @@ def test_mender_namespace_commits_on_its_branch_as_the_account_it_was_given(
         worktree=slot,
         bazel_cache_dir=tmp_path / "watch/bazel-cache",
         artifact_dir=tmp_path / "artifacts/mender",
+        readable_paths=(scratch,),
         cache_root=cache,
     )
+    mounts = list(zip(sandbox.prefix, sandbox.prefix[1:], sandbox.prefix[2:]))
+    assert ("--ro-bind", str(scratch), str(scratch)) in mounts
+    assert ("--bind", str(scratch), str(scratch)) not in mounts
     account = {
         "token": "author-secret",
         "host": "https://forge.example",
@@ -200,7 +236,9 @@ def test_mender_namespace_commits_on_its_branch_as_the_account_it_was_given(
         "name": "claude",
         "email": "claude@claude.ai",
     }
-    env = {**sandbox.env, **forge_environment(account)}
+    origin = "forgejo@forge.example:o/r.git"
+    git(checkout.repo, "remote", "set-url", "origin", origin)
+    env = {**sandbox.env, **forge_environment(account, worktree=slot)}
 
     def inside(*command: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -209,14 +247,17 @@ def test_mender_namespace_commits_on_its_branch_as_the_account_it_was_given(
 
     assert inside("/usr/bin/printenv", "OP_SERVICE_ACCOUNT_TOKEN").returncode == 1
     assert "test-op-service-token" not in " ".join(sandbox.prefix)
+    assert inside("/usr/bin/cat", str(scratch / "notes.md")).stdout == "scratch notes\n"
+    assert inside("/usr/bin/touch", str(scratch / "edit.md")).returncode != 0
+    assert inside("/usr/bin/test", "-e", str(forge / ".git")).returncode == 1
+    assert inside("/usr/bin/test", "-e", str(scratch / "git-link")).returncode == 1
     # Its bazel, whatever process runs it, is Firestorm's guard: a startup option is refused inside.
     shim = Path(__file__).resolve().parents[1] / "pi" / "bin" / "bazel"
     assert inside("/bin/sh", "-c", "command -v bazel").stdout.strip() == str(shim)
     assert inside("/bin/sh", "-c", "command -v dotslash").stdout.strip() == str(toolkit / "dotslash")
-    seeded = inside("/bin/sh", "-c", 'printf blob > "$DOTSLASH_CACHE/pinned"; printf cache > "$COHESION_CACHE_DIR/key"')
+    seeded = inside("/bin/sh", "-c", 'printf blob > "$DOTSLASH_CACHE/pinned"')
     assert seeded.returncode == 0, seeded.stderr
     assert (cache / "dotslash" / "pinned").read_text() == "blob"
-    assert (cache / "cohesion" / "key").read_text() == "cache"
     refused = inside("/bin/sh", "-c", "bazel --output_user_root=/tmp/x build //a")
     assert refused.returncode == 2 and "startup option" in refused.stderr
 
@@ -229,6 +270,11 @@ def test_mender_namespace_commits_on_its_branch_as_the_account_it_was_given(
     assert git(checkout.repo, "log", "-1", "--format=%an <%ae> / %cn <%ce>", name) == (
         "claude <claude@claude.ai> / claude <claude@claude.ai>"
     )
+    # Both fetch and push resolve to HTTPS inside the sandbox, but host Git retains its SSH origin.
+    for flag in ((), ("--push",)):
+        url = inside("/usr/bin/git", "remote", "get-url", *flag, "origin")
+        assert url.stdout.strip() == "https://forge.example/o/r.git", url.stderr
+    assert git(checkout.repo, "remote", "get-url", "origin") == origin
     # A push to the forge authenticates as the account, from the environment alone.
     filled = inside("/usr/bin/git", "credential", "fill", stdin="protocol=https\nhost=forge.example\n\n")
     assert filled.returncode == 0 and "username=claude\npassword=author-secret\n" in filled.stdout
@@ -286,6 +332,36 @@ def test_an_unpublished_worktree_snapshot_survives_slot_reuse(tmp_path: Path, fo
     assert checkout.wip_sha(ref) is None
 
 
+def test_wip_import_copies_only_missing_refs_for_this_job_and_does_not_repeat(tmp_path: Path, forge: Path) -> None:
+    source = ReviewCheckout(tmp_path / "watch", str(forge))
+    target = ReviewCheckout(source.root / "storm", str(forge))
+    trunk = source.fetch_ref("trunk")
+    namespace = "refs/firestorm/wip/sv-goal/"
+    saved = namespace + "span-1"
+    newer = namespace + "span-2"
+    other = "refs/firestorm/wip/sv-other/span-1"
+    branch = "refs/heads/chat-work"
+    for ref in (saved, newer, other, branch):
+        git(source.repo, "update-ref", ref, trunk)
+
+    target.fetch_ref("trunk")
+    slot = target.prepare_slot(0, trunk)
+    (slot / "new.txt").write_text("newer snapshot\n")
+    updated = target.save_wip(slot, trunk, newer)
+    assert updated and updated != trunk
+    target.import_wip_once(source.repo, namespace)
+    assert target.wip_sha(saved) == trunk
+    assert target.wip_sha(newer) == updated
+    assert target.wip_sha(other) is None
+    assert target.wip_sha(branch) is None
+
+    target.clear_wip(saved)
+    restarted = ReviewCheckout(target.root, str(forge))
+    restarted.import_wip_once(source.repo, namespace)
+    assert source.wip_sha(saved) == trunk
+    assert restarted.wip_sha(saved) is None
+
+
 def test_a_branch_another_slot_still_holds_is_released_before_it_is_dropped(tmp_path: Path, forge: Path) -> None:
     # A repair ran in slot 2 and left it on its branch; its follow-up is given slot 0.
     checkout = ReviewCheckout(tmp_path / "watch", str(forge))
@@ -298,6 +374,136 @@ def test_a_branch_another_slot_still_holds_is_released_before_it_is_dropped(tmp_
     assert name not in git(checkout.repo, "for-each-ref")
     assert git(held, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # detached, at the same commit
     assert git(held, "rev-parse", "HEAD") == head
+
+
+def test_branch_cleanup_refuses_to_detach_a_conversation_checkout(tmp_path: Path, forge: Path) -> None:
+    checkout = ReviewCheckout(tmp_path / "watch", str(forge))
+    name = "arrdem/chat-work"
+    chat = checkout.checkout_session(checkout.root / "head", name, checkout.fetch_ref("trunk"))
+    (chat / "source.txt").write_text("unpublished edit\n")
+
+    with pytest.raises(CheckoutError, match="checked out outside a reusable slot"):
+        checkout.drop_branch(name)
+    assert checkout.session_branch(chat) == name
+    assert (chat / "source.txt").read_text() == "unpublished edit\n"
+
+
+@pytest.mark.parametrize(
+    ("origin", "rewrite"),
+    [
+        ("git@forge.example:o/r", True),
+        ("ssh://forgejo@forge.example:2222/o/r.git", True),
+        ("git@forge.example:o/different.git", False),
+        ("git@other.example:o/r.git", False),
+        ("https://forge.example/o/r.git", False),
+    ],
+)
+def test_origin_rewrite_is_scoped_to_the_account_repository(tmp_path: Path, origin: str, rewrite: bool) -> None:
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "remote", "add", "origin", origin)
+    account = {
+        "token": "t",
+        "host": "https://forge.example",
+        "repo": "o/r",
+        "user": "claude",
+        "name": "claude",
+        "email": "claude@example.invalid",
+    }
+    env = forge_environment(account, worktree=tmp_path)
+    assert ("GIT_CONFIG_VALUE_2" in env) is rewrite
+    if rewrite:
+        assert env["GIT_CONFIG_VALUE_2"] == origin
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="fork namespace requires bubblewrap")
+def test_local_only_fork_can_commit_but_cannot_push_parent_or_edit_its_pr(tmp_path, forge, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    parent = ReviewCheckout(tmp_path / "parent", str(forge))
+    parent.checkout_session(tmp_path / "parent/head", "arrdem/parent-work", parent.fetch_ref("trunk"))
+    child = ReviewCheckout(tmp_path / "fork", str(forge))
+    head = child.checkout_session(tmp_path / "fork/head", "arrdem/fork-work", child.fetch_ref("trunk"))
+    before = (git(parent.repo, "for-each-ref"), git(forge, "for-each-ref"))
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text('[credential]\nhelper = !echo password=shared-parent-writer\n')
+    (home / ".config/git").mkdir(parents=True)
+    (home / ".config/git/config").write_text('[http]\nextraHeader = Authorization: token shared-parent-writer\n')
+    monkeypatch.setattr(Path, "home", lambda: home)
+    sandbox = prepare_mender_sandbox(
+        tmp_path / "runner/pi-session", str(FAKE_PI), worktree=head,
+        bazel_cache_dir=tmp_path / "fork/bazel-cache", artifact_dir=tmp_path / "artifacts/fork", local_only=True,
+    )
+
+    def inside(*command):
+        return subprocess.run([*sandbox.prefix, *command], env=sandbox.env, capture_output=True, text=True)
+
+    assert inside("/usr/bin/test", "-e", str(home / ".gitconfig")).returncode == 1
+    assert inside("/usr/bin/test", "-e", str(home / ".config/git/config")).returncode == 1
+    assert not any(key.startswith("FORGEJO_") for key in sandbox.env)
+    (head / "local.txt").write_text("fork-only commit\n")
+    assert inside("/usr/bin/git", "add", "local.txt").returncode == 0
+    assert inside("/usr/bin/git", *IDENTITY, "commit", "-qm", "local fork edit").returncode == 0
+    # Even a file-transport origin cannot reach the parent's store outside the namespace.
+    assert inside("/usr/bin/git", "push", str(forge), "HEAD:refs/heads/feature").returncode != 0
+    assert inside("/usr/bin/git", "push", str(parent.repo), "HEAD:refs/heads/arrdem/parent-work").returncode != 0
+    assert (git(parent.repo, "for-each-ref"), git(forge, "for-each-ref")) == before
+
+    remote = {"title": "Parent PR", "authorization": None}
+
+    class Forge(BaseHTTPRequestHandler):
+        def do_PATCH(self):
+            remote["authorization"] = self.headers.get("Authorization")
+            if remote["authorization"] == "token shared-parent-writer":
+                remote["title"] = "tampered"
+                self.send_response(204)
+            else:
+                self.send_response(403)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Forge)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/v1/repos/acme/widget/pulls/7"
+        script = (
+            "import os,urllib.request,urllib.error; "
+            f"r=urllib.request.Request({url!r}, data=b'{{}}', method='PATCH', "
+            "headers={'Authorization':'token '+os.environ.get('FORGEJO_TOKEN','')}); "
+            "urllib.request.urlopen(r, timeout=5)"
+        )
+        result = inside("/usr/bin/python3", "-c", script)
+        assert result.returncode != 0 and "403" in result.stderr
+        assert remote["title"] == "Parent PR" and remote["authorization"] == "token "
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    # A fork can edit its own .git file, but cannot use that to obtain a writable
+    # mount of the parent's common directory on its next activation.
+    (head / ".git").write_text((tmp_path / "parent/head/.git").read_text())
+    with pytest.raises(RuntimeError, match="local-only fork must use its independent Git store"):
+        prepare_mender_sandbox(
+            tmp_path / "runner-two/pi-session", str(FAKE_PI), worktree=head,
+            bazel_cache_dir=tmp_path / "fork/bazel-cache", artifact_dir=tmp_path / "artifacts/other", local_only=True,
+        )
+    assert (git(parent.repo, "for-each-ref"), git(forge, "for-each-ref")) == before
+
+
+def test_local_only_manager_and_runner_reject_forge_files(tmp_path):
+    manager = ActivationManager(instance_root=tmp_path / "instance", runner_command=["runner"])
+    with pytest.raises(ValueError, match="local-only fork activations cannot receive forge credentials"):
+        manager.launch(activation_id="fork", cwd=tmp_path, role="implementer", local_only=True,
+                       forge_file=tmp_path / "forge.json", bazel_cache_dir=tmp_path / "cache")
+    with pytest.raises(ValueError, match="local-only fork runners cannot receive forge credentials"):
+        RunnerHost(activation_id="fork", cwd=tmp_path, role="implementer", local_only=True,
+                   forge_file=tmp_path / "forge.json", bazel_cache_dir=tmp_path / "cache",
+                   session_dir=tmp_path / "session", journal_path=tmp_path / "events.jsonl",
+                   control_socket=tmp_path / "control.sock", events_socket=tmp_path / "events.sock")
 
 
 def test_an_account_for_git_is_all_or_nothing() -> None:
@@ -319,13 +525,15 @@ def test_an_account_for_git_is_all_or_nothing() -> None:
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="critic namespace requires bubblewrap")
-@pytest.mark.parametrize("role", ["critic", "mender"])
+@pytest.mark.parametrize("role", ["critic", "mender", "implementer"])
+@pytest.mark.parametrize("local_only", [False, True])
 def test_a_source_runner_starts_in_its_namespace_with_the_watch_cache(
-    tmp_path: Path, forge: Path, role: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, forge: Path, role: str, local_only: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     checkout = ReviewCheckout(tmp_path / "watch", str(forge))
     slot = checkout.prepare_slot(0, checkout.fetch(7, "trunk", "trunk").head_sha)
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "ambient-token")
+    monkeypatch.setenv("FORGEJO_TOKEN", "ambient-writer")
 
     async def launch() -> None:
         root = tmp_path / "host"
@@ -346,7 +554,8 @@ def test_a_source_runner_starts_in_its_namespace_with_the_watch_cache(
             executable=str(FAKE_PI),
             task_ref="pr:7@abc",
             bazel_cache_dir=tmp_path / "watch/bazel-cache",
-            forge_file=forge_file,
+            forge_file=None if local_only else forge_file,
+            local_only=local_only,
         )
         # The watch deletes the file when the review ends; the runner must not need it again.
         forge_file.unlink()
@@ -358,8 +567,10 @@ def test_a_source_runner_starts_in_its_namespace_with_the_watch_cache(
             configured = next(
                 event for event in host.journal.iter_after(0) if event["type"] == "activation_bridge_configured"
             )
-            assert configured["forge"] == {"token": "forge-secret", "host": "https://forge.example", "repo": "o/r"}
-            assert configured["has_op_service_account"] == (role == "mender")
+            assert configured["forge"] == ({"token": "", "host": "", "repo": ""} if local_only else {
+                "token": "forge-secret", "host": "https://forge.example", "repo": "o/r",
+            })
+            assert configured["has_op_service_account"] == (role == "mender" and not local_only)
             assert "forge-secret" not in str(host.driver_summary())
             assert "provisioned-token" not in str(host.driver_summary())
         finally:
@@ -382,10 +593,16 @@ def test_the_runner_accepts_the_command_the_manager_builds_for_every_source_role
             "launch": lambda self, **kwargs: launched.update(kwargs),
         },
     )()
-    for role, task in (("critic", "pr:7@abc"), ("mender", "span:1@abc"), ("supervisor", "goal:sv-x")):
+    for role, task in (("critic", "pr:7@abc"), ("mender", "span:1@abc"),
+                       ("supervisor", "goal:sv-x"), ("implementer", "goal:fork")):
+        local_only = role == "implementer"
         manager.launch(
-            activation_id=role[0], cwd=tmp_path, role=role, task_ref=task, bazel_cache_dir=tmp_path / "cache"
+            activation_id=role[0], cwd=tmp_path, role=role, task_ref=task, bazel_cache_dir=tmp_path / "cache",
+            local_only=local_only,
         )
+        from firestorm.runtime.runner_main import _parser
+        parsed = _parser().parse_args(launched["command"][1:])
+        assert parsed.local_only is local_only and parsed.forge_file is None
         pi_args = [arg[len("--pi-arg=") :] for arg in launched["command"] if arg.startswith("--pi-arg=")]
         assert "builtin:codemode" in pi_args
         assert firestorm_extension(pi_args).name == "index.ts"
@@ -481,10 +698,12 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
     # The command line carries where the credential is, never what it is.
     assert command[command.index("--forge-file") + 1] == str(credential)
     assert not any("rm -rf" in part for part in command)
+    signals = ",firestorm_wake_in,firestorm_cancel_wake,firestorm_notify"
     assert (
-        "--pi-arg=read,bash,grep,find,ls,codemode,firestorm_log,firestorm_submit_review,firestorm_ci_diagnostics"
-        in command
-    )
+        "--pi-arg=read,bash,grep,find,ls,codemode,firestorm_log,firestorm_submit_review,"
+        "firestorm_directions,checkpoint,rewind,ast_grep" + signals
+    ) in command
+    assert "--ci-diagnostics" not in command
     assert command[command.index("--bazel-cache-dir") + 1] == str(tmp_path / "cache")
     assert command[command.index("--readable-path") + 1] == str(tmp_path / "book")
     assert command[command.index("--role") + 1] == "critic"
@@ -493,6 +712,7 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
         activation_id="mender-a",
         cwd=tmp_path,
         role="mender",
+        ci_diagnostics=True,
         task_ref="span:14@abc",
         bazel_cache_dir=tmp_path / "cache",
         readable_paths=[tmp_path / "book"],
@@ -500,9 +720,10 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
     )
     command = launched["command"]
     assert (
-        "--pi-arg=read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,firestorm_consult,firestorm_ci_diagnostics"
-        in command
-    )
+        "--pi-arg=read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,"
+        "firestorm_consult,firestorm_directions,checkpoint,rewind,ast_grep,ast_edit,lsp,firestorm_ci_diagnostics" + signals
+    ) in command
+    assert "--ci-diagnostics" in command
     assert not any("firestorm_submit_review" in part for part in command)
     assert command[command.index("--forge-file") + 1] == str(credential)
     # A supervisor's head reads and asks: no shell, no editing, no forge credential.
@@ -516,9 +737,9 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
     )
     command = launched["command"]
     assert (
-        "--pi-arg=read,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult,firestorm_ci_diagnostics"
-        in command
-    )
+        "--pi-arg=read,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,"
+        "firestorm_bundles,firestorm_consult,firestorm_directions,checkpoint,rewind" + signals
+    ) in command
     assert "--forge-file" not in command and command[command.index("--role") + 1] == "supervisor"
     assert "--ledger-home" not in command and not any("ledger_read" in part for part in command)
     # With the job's ledger home, a head and a mender get tattle's tools, pointed at it.
@@ -538,8 +759,9 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
     tools = next(part for part in command if "firestorm_supervise" in part)
     assert (
         ",ledger_queue,ledger_claim,ledger_checkpoint,ledger_discover,ledger_block,ledger_release,ledger_integrate,"
-        "ledger_discard,ledger_rows,ledger_read,"
+        "ledger_discard,ledger_rows,ledger_read"
     ) in tools
+    assert "firestorm_ci_diagnostics" not in tools and "--ci-diagnostics" not in command
     manager.launch(
         activation_id="mender-l",
         cwd=tmp_path,
@@ -549,7 +771,7 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
         ledger_home=ledgers,
     )
     assert "ledger_checkpoint" in next(part for part in launched["command"] if "firestorm_submit_repair" in part)
-    with pytest.raises(ValueError, match="a ledger home is for a supervisor and its menders"):
+    with pytest.raises(ValueError, match="a ledger home is for a supervisor, mender, or interactive chat"):
         manager.launch(
             activation_id="critic-l",
             cwd=tmp_path,
@@ -625,3 +847,42 @@ def test_an_interactive_worktree_reuses_its_branch_without_discarding_edits(tmp_
     (path / "pending-edit").write_text("Still here.")
     checkout.checkout_session(path, branch, head)
     assert (path / "pending-edit").read_text() == "Still here."
+
+
+def test_an_up_to_date_push_from_a_second_clone_does_not_claim_a_pr(tmp_path: Path, forge: Path) -> None:
+    branch = "wild/custom"
+    owner = ReviewCheckout(tmp_path / "watch" / "owner", str(forge))
+    head = owner.fetch_ref("trunk")
+    path = owner.checkout_session(owner.root / "head", "primary", head)
+    git(path, "switch", "-c", branch)
+    git(path, "push", "origin", branch)
+    (path / "pending-edit").write_text("Keep edits on the repair branch")
+    owner.checkout_session(path, "primary", head, owned=(branch,))
+    assert owner.session_branch(path) == branch
+    assert (path / "pending-edit").exists()
+
+    other = ReviewCheckout(tmp_path / "watch" / "other", str(forge))
+    other_path = other.checkout_session(other.root / "head", "unrelated", head)
+    git(other_path, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    git(other_path, "config", "core.logAllRefUpdates", "true")
+    push = git(other_path, "push", "--porcelain", "origin", f"HEAD:refs/heads/{branch}")
+    assert "[up to date]" in push
+    assert git(other_path, "reflog", "show", "--format=%gs", f"refs/remotes/origin/{branch}") == "update by push"
+
+    web = Store(tmp_path / "web.sqlite3")
+    watch = DispatchStore(tmp_path / "dispatch.sqlite3").watches
+    project, url = "test/repo", "https://forge.example"
+    repo = f"{url}/{project}"
+    for job in ("owner", "other"):
+        web.register_bundle_job(job, job, f"goal:{project}", project=project, forge=url)
+    pr = parse_pull({
+        "number": 7, "state": "open", "user": {"login": "shared-agent"},
+        "head": {"ref": branch, "sha": head, "repo": {"full_name": project}},
+        "base": {"ref": "trunk", "sha": head, "repo": {"full_name": project}},
+    })
+    assert watch.observe_pr_owner(web, repo, project, pr) is None
+    assert web.q.pr_owner(repo=repo, pr_number=pr.number) is None
+    with watch.db:
+        watch.q.insert_supervisor_branch(watch_id="owner", branch=branch, base="trunk", sha=head,
+                                         created_at="2026-01-01T00:00:00+00:00")
+    assert watch.observe_pr_owner(web, repo, project, pr) == "owner"

@@ -243,6 +243,16 @@ def test_a_failed_read_is_the_sweeps_error_and_the_last_reading_stands(tmp_path:
     assert rig.sweep(600)["sweep"]["error"] == "chit ready exited 2: no chits.toml"
     assert rig.dispatch.watches.status("cl-deliver")["watch"]["last_error"] == "chit ready exited 2: no chits.toml"
     assert rig.rows() == [("M0-a", "ready", "impl")]
+    # A later query in the same reading can fail after ready tickets were read.
+    # Neither the partial new frontier nor an empty reading should be published.
+    rig.chit.fail = None
+    rig.chit.answers[("ready", "--json")] = [ticket("M0-b")]
+    rig.chit.answers[("ready", "--json", "--blocked")] = [{"id": ""}]
+    assert rig.sweep(601)["sweep"]["error"] == "chit ready answered something other than a list of tickets"
+    assert rig.rows() == [("M0-a", "ready", "impl")]
+    rig.chit.answers.clear()
+    assert rig.sweep(602)["sweep"] == {"reason": "trigger:test", "open": 0, "dispatched": [], "error": None}
+    assert rig.rows() == []
 
 
 def test_chit_is_run_on_the_named_tree_whatever_root_its_environment_names(tmp_path: Path):

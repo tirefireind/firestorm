@@ -20,7 +20,7 @@ import os
 import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -29,10 +29,12 @@ import jinja2
 from jinja2 import meta
 from starlark import StarlarkError
 
+from firestorm.bundles import params
 from firestorm.bundles.stormfile import (
     HOST_ONLY_ENV,
     LEGACY_PRELUDE,
     PRELUDE,
+    WEBHOOK_SOURCE_KIND,
     Evaluation,
     StormfileError,
     evaluate,
@@ -83,6 +85,72 @@ def _pins(pins: Mapping[str, str]) -> dict[str, dict[str, Any]]:
     return {name.removesuffix(".model"): model_ref(ref) for name, ref in pins.items()}
 
 
+def _compile_params(
+    target: dict[str, Any], declarations: dict[str, Any], schemas: dict[str, Any], pinned: dict[str, Any]
+) -> dict[str, Any]:
+    """Extract parameter bindings but leave ordinary defaults in the target for all other consumers."""
+    attrs = target["attr"]
+    scalar_fields = target.get("param_attrs", {})
+    bindings = []
+
+    def limits(path: tuple[str | int, ...], kind: str) -> dict[str, Any] | None:
+        if len(path) == 1 and path[0] in scalar_fields:
+            return scalar_fields[path[0]]
+        if kind == "model" and path[-1:] == ("model",):
+            actor = None
+            if len(path) == 2:
+                actor = attrs[path[0]]
+            elif (
+                len(path) == 7
+                and path[1:3] == ("fields", "reviewers")
+                and path[4:]
+                == (
+                    "fields",
+                    "actor",
+                    "model",  # checked review-panel records
+                )
+            ):
+                actor = attrs[path[0]]["fields"]["reviewers"][path[3]]["fields"]["actor"]
+            if isinstance(actor, dict) and actor.get("kind") == "actor_bundle":
+                if actor["name"] in pinned:
+                    raise ValueError("a build-time pin cannot replace a declared model parameter")
+                return {}
+        if kind == "int" and path == ("allocation", "tokens") and attrs["allocation"].get("kind") == "allocation":
+            buckets = attrs["allocation"]["buckets"]
+            if any(type(value) is not int or value < 0 for value in buckets.values()):
+                raise ValueError("tunable allocation tokens require fixed nonnegative bucket limits")
+            return {"min": max(buckets.values(), default=0)}
+        return None
+
+    def walk(node: Any, path: tuple[str | int, ...] = ()) -> Any:
+        if isinstance(node, list):
+            return [walk(value, (*path, index)) for index, value in enumerate(node)]
+        if not isinstance(node, dict):
+            return node
+        if node.get("kind") != params.MARKER:
+            return {key: walk(value, (*path, key)) for key, value in node.items()}
+        where = f"{target['name']}:{'.'.join(map(str, path))}"
+        name = node.get("schema", {}).get("name")
+        if declarations.get(name) != node:
+            raise BundleError([f"{where}: expected a storm.param declaration"])
+        try:
+            schema = schemas.get(name, node["schema"])
+            restrictions = limits(path, schema["kind"])
+            if restrictions is None:
+                raise ValueError("this field cannot use a dynamic parameter")
+            schemas[name] = params.constrain(schema, restrictions)
+        except ValueError as exc:
+            raise BundleError([f"{where}: {name}: {exc}"]) from exc
+        bindings.append({"name": name, "path": list(path)})
+        return node["default"]
+
+    compiled = {key: value for key, value in target.items() if key != "param_attrs"}
+    compiled["attr"] = walk(attrs)
+    if bindings:
+        compiled["param_bindings"] = bindings
+    return compiled
+
+
 def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> Bundle:
     layers: dict[str, str] = {}
     problems: list[str] = []
@@ -99,6 +167,8 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
         if not isinstance(node, dict):
             return node
         kind = node.get("kind")
+        if kind == params.MARKER:
+            raise BundleError([f"{where}: dynamic parameters can only be used in tunable target fields"])
         if kind == "secret":
             return marker(node)
         if kind == "flow":
@@ -118,21 +188,50 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
             resolved["model"] = pinned[node["name"]]
         return resolved
 
-    flowsets = [resolve(flowset, flowset["name"]) for flowset in evaluation.flowsets]
+    schemas: dict[str, Any] = {}
+    flowsets = [
+        resolve(
+            {
+                **flowset,
+                "flows": [_compile_params(target, evaluation.params, schemas, pinned) for target in flowset["flows"]],
+            },
+            flowset["name"],
+        )
+        for flowset in evaluation.flowsets
+    ]
     names = [flow["name"] for flowset in flowsets for flow in flowset["flows"]]
     if len(names) != len(set(names)):
         problems.append("flow target names must be unique across a bundle")
+    problems.extend(_topology_problems(flowsets))
+    webhook_paths = [
+        source["path"]
+        for flowset in flowsets
+        for trigger in flowset["triggers"]
+        if isinstance(source := trigger.get("source"), dict)
+        and source.get("kind") == WEBHOOK_SOURCE_KIND
+        and isinstance(source.get("path"), str)
+    ]
+    if len(webhook_paths) != len(set(webhook_paths)):
+        problems.append("webhook source paths must be unique across a bundle")
     for flowset in flowsets:
         problems.extend(_trigger_problems(flowset))
         for flow in flowset["flows"]:
+            problems.extend(_auto_merge_problems(flow))
             problems.extend(_contract_problems(flow, layers))
             problems.extend(_action_problems(flow))
             problems.extend(_decision_problems(flow, evaluation.modules))
     if problems:
         raise BundleError(problems)
-    from firestorm.bundles.prompt_fragments import packaged_fragments  # noqa: PLC0415 -- composition reads bundle layers
+    from firestorm.bundles.prompt_fragments import (  # noqa: PLC0415 -- composition reads bundle layers
+        packaged_fragments,
+    )
 
     secrets = sorted({text for text in _strings(flowsets) if text.startswith("<SECRET:")})
+    # Effective schemas can get a bound from the field's type. Preserve which parameters
+    # were explicitly bounded on both sides by the Stormfile author for the advisor.
+    bounded_params = sorted(
+        name for name in schemas if all(evaluation.params[name]["schema"][key] is not None for key in ("min", "max"))
+    )
     manifest = {
         "version": 1,
         "modules": {label: layer(text) for label, text in sorted(evaluation.modules.items())},
@@ -141,13 +240,33 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
         "prompt_fragments": {name: layer(text) for name, text in packaged_fragments().items()},
         "flowsets": flowsets,
         "secrets": secrets,
+        **({"params": schemas} if schemas else {}),
+        **({"bounded_params": bounded_params} if bounded_params else {}),
     }
     manifest["layers"] = sorted(layers)
     return Bundle(manifest=manifest, layers=layers)
 
 
+def _auto_merge_problems(flow: Mapping[str, Any]) -> list[str]:
+    from firestorm.watch.config import (  # noqa: PLC0415 -- also used at binding time
+        validate_auto_merge_bases,
+        validate_auto_rebase_bases,
+    )
+
+    attrs = flow["attr"]
+    if flow.get("adapter") == "review":
+        try:
+            bases = attrs.get("auto_merge_bases", [])
+            validate_auto_merge_bases(bases, (attrs.get("repo") or {}).get("trusted_ref", "trunk"))
+            validate_auto_rebase_bases(attrs.get("auto_rebase_bases", []), bases)
+        except ValueError as exc:
+            return [f"{flow['name']}: {exc}"]
+    return []
+
+
 def _trigger_problems(flowset: Mapping[str, Any]) -> list[str]:
     from firestorm.bundles.binding import trigger_config  # noqa: PLC0415 -- reuse the dispatcher transport validation
+    from firestorm.watch.timer import TimerSource, bind_timer  # noqa: PLC0415 -- same validation as the dispatcher
 
     flows = {flow["name"]: flow for flow in flowset["flows"]}
     problems, seen = [], set()
@@ -161,16 +280,35 @@ def _trigger_problems(flowset: Mapping[str, Any]) -> list[str]:
         if target is None or not isinstance(source, dict):
             problems.append(f"{name}: a trigger needs an applied target and a source")
             continue
+        if source.get("kind") == TimerSource.kind:
+            try:
+                bind_timer(target, trigger)
+            except (KeyError, TypeError, ValueError) as exc:
+                problems.append(f"{name}: invalid timer trigger: {exc}")
+            continue
+        if not target["attr"].get("repo"):
+            problems.append(f"{name}: standing triggers require a target with a concrete repo")
+            continue
         adapter = target.get("adapter")
         kind = source.get("kind")
+        if kind == WEBHOOK_SOURCE_KIND:
+            from firestorm.bundles.webhooks import bind_webhook  # noqa: PLC0415 -- same validation as delivery
+
+            try:
+                bind_webhook(target, trigger, "")
+            except (KeyError, TypeError, ValueError) as exc:
+                problems.append(f"{name}: invalid webhook trigger: {exc}")
+            continue
         pull_source = adapter == "review" or (adapter is None and target.get("implementation") is not None)
         mend_source = adapter == "mend" and kind in ("midden_flakes", "sinbin_entries")
         if not ((pull_source and kind == "forgejo_pulls") or mend_source):
             problems.append(f"{name}: {kind!r} is not a supported source for this rule")
             continue
         schedules = trigger.get("on")
-        if not isinstance(schedules, list) or not schedules or any(
-            not _supported_schedule(source, event, pull_source) for event in schedules
+        if (
+            not isinstance(schedules, list)
+            or not schedules
+            or any(not _supported_schedule(source, event, pull_source) for event in schedules)
         ):
             problems.append(f"{name}: trigger schedules need positive timers or webhooks for the same pull source")
             continue
@@ -209,7 +347,11 @@ def _supported_schedule(source: dict[str, Any], event: Any, pull_source: bool) -
     if any(event.get(field) != source.get(field) for field in ("repo", "project", "forge")):
         return False
     events = event.get("events")
-    return isinstance(events, list) and bool(events) and all(isinstance(name, str) and bool(name.strip()) for name in events)
+    return (
+        isinstance(events, list)
+        and bool(events)
+        and all(isinstance(name, str) and bool(name.strip()) for name in events)
+    )
 
 
 def _decision_problems(flow: Mapping[str, Any], modules: dict[str, str]) -> list[str]:
@@ -302,6 +444,31 @@ def actor_contracts(node: Any, path: str = "") -> Iterator[tuple[str, dict[str, 
                 yield from actor_contracts(value, f"{path}.{field}" if path else field)
 
 
+def _topology_problems(flowsets: list[dict[str, Any]]) -> list[str]:
+    """Directed edges require a named peer and explicit consent at both endpoints."""
+    actors: dict[str, dict[str, Any]] = {}
+    problems = []
+    for flowset in flowsets:
+        for flow in flowset["flows"]:
+            for _, actor in actor_contracts(flow["attr"]):
+                name = actor["name"]
+                # Reuse of the same actor bundle in several flow contracts is normal.
+                policy = {
+                    key: actor.get(key) for key in ("accepts", "send_to", "max_queue_depth", "max_outbound_parked")
+                }
+                if name in actors and actors[name] != policy:
+                    problems.append(f"actor {name}: conflicting mailbox declarations")
+                actors[name] = policy
+    for name, actor in actors.items():
+        for edge, reciprocal in (("send_to", "accepts"), ("accepts", "send_to")):
+            for peer in actor.get(edge) or []:
+                if peer not in actors:
+                    problems.append(f"actor {name}: {edge} names unknown actor {peer}")
+                elif name not in (actors[peer].get(reciprocal) or []):
+                    problems.append(f"actor {name}: {edge} {peer} lacks reciprocal {reciprocal} consent")
+    return problems
+
+
 def _strings(node: Any):
     if isinstance(node, str):
         yield node
@@ -313,18 +480,24 @@ def _strings(node: Any):
             yield from _strings(value)
 
 
-def build_stormfile(stormfile: Path, *, pins: Mapping[str, str] | None = None) -> Bundle:
+def build_stormfile(
+    stormfile: Path,
+    *,
+    pins: Mapping[str, str] | None = None,
+    current_repo: dict[str, Any] | None = None,
+    repo_root: Path | None = None,
+) -> Bundle:
     try:
-        evaluation = evaluate(stormfile)
+        evaluation = evaluate(stormfile, current_repo=current_repo, repo_root=repo_root)
     except StormfileError as exc:
         raise BundleError([str(exc)]) from exc
     return build(evaluation, pins=pins)
 
 
-def check(stormfile: Path) -> list[str]:
+def check(stormfile: Path, *, current_repo: dict[str, Any] | None = None) -> list[str]:
     """Every problem with a Stormfile: its evaluation, its references, its prompts' contracts."""
     try:
-        build_stormfile(stormfile)
+        build_stormfile(stormfile, current_repo=current_repo)
     except BundleError as exc:
         return exc.problems
     return []
@@ -384,10 +557,11 @@ def install(
     environ: Mapping[str, str],
     read_1password: Callable[[str], bool] | None = op_read,
     now: datetime | None = None,
+    publish_flowsets: set[str] | None = None,
 ) -> Path:
-    """Install a bundle into an instance's store and point its flowsets at it, once every secret it
-    names resolves: in this host's environment, or among those the instance's services are provisioned
-    with. `read_1password=None` leaves 1Password references unchecked."""
+    """Store a bundle and publish the selected flowsets (all by default) after checking secrets.
+    Secrets must resolve on the host or be provisioned for its services.
+    `read_1password=None` leaves 1Password references unchecked."""
     problems = []
     provisioned = provisioned_secrets(instance)
     for text in bundle.manifest["secrets"]:
@@ -400,9 +574,11 @@ def install(
         raise BundleError(problems)
     store = instance / "bundles"
     destination = write(bundle, store / bundle.manifest_id.removeprefix("sha256:"))
-    at = (now or datetime.now(timezone.utc)).isoformat()
+    at = (now or datetime.now(UTC)).isoformat()
     for flowset in bundle.manifest["flowsets"]:
-        activate(instance, flowset["name"], bundle.manifest_id, at)
+        name = flowset["name"]
+        if publish_flowsets is None or name in publish_flowsets:
+            activate(instance, name, bundle.manifest_id, at)
     return destination
 
 
@@ -418,6 +594,26 @@ def activate(instance: Path, flowset: str, manifest_id: str, at: str, *, expecte
         ):
             raise BundleError(["the applied bundle changed; read its current manifest before revising"])
         _write_atomically(pointer, json.dumps({"manifest_id": manifest_id, "installed_at": at}, sort_keys=True))
+
+
+def deactivate(instance: Path, flowset: str, *, expected: str) -> None:
+    """Retire a publisher's pointer (including live revisions), not a replacement publisher's."""
+    store = instance / "bundles"
+    active = store / "active"
+    if not active.is_dir():
+        return
+    pointer = active / f"{flowset}.json"
+    with (active / ".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not pointer.is_file():
+            return
+        current = json.loads(pointer.read_text())["manifest_id"]
+        if current != expected:
+            bundle = read(store / current.removeprefix("sha256:"))
+            revisions = bundle.manifest.get("revisions", [])
+            if not revisions or revisions[0]["parent"] != expected:
+                return
+        pointer.unlink()
 
 
 def read_env_file(path: Path) -> dict[str, str]:

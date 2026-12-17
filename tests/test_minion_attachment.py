@@ -18,12 +18,11 @@ from firestorm.watch import commands
 
 def bare(rig: Rig) -> str:
     """The rig's prime, revised to start with no minion attached, and started."""
-    graph = rig.web.graph_bundle("sv-netauth")
-    rig.web.add_graph_bundle(
+    cfg = rig.web.storm_configuration("sv-netauth")
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace("    follow_up =", "    minions = [],\n    follow_up =", 1),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "minions": []},
         note="A bare prime",
     )
     return rig.start()
@@ -47,7 +46,7 @@ def test_a_bare_prime_reads_its_catalog_and_attaches_a_minion_without_losing_its
     rig.settle(head)
     rig.tick(20)
     assert "attached the mend minion: spawn_task and invoke_minion mend now start implementers" in rig.told(head)
-    assert 'minions = ["mend"],' in rig.web.graph_bundle("sv-netauth")["source"]
+    assert rig.web.storm_configuration("sv-netauth")["options"]["minions"] == ["mend"]
     assert head not in rig.runners.stopped  # the same session, its conversation whole
     assert commands.minion_catalog(rig.web, "sv-netauth")[0]["attached"]
     # Attached, it is invoked on one item: an implementer starts on the task.
@@ -80,13 +79,23 @@ def test_the_console_lists_the_catalog_and_attaches_by_reference(tmp_path: Path,
     monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
     runtime = app_module.Runtime()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
-    commands.create_supervisor(runtime.store, name="bare", title="Bare", goal="A goal.")
-    graph = runtime.store.graph_bundle("sv-bare")
-    runtime.store.add_graph_bundle(
+    commands.create_supervisor(
+        runtime.store,
+        name="bare",
+        title="Bare",
+        goal="A goal.",
+        project={
+            "name": "contact-light/source",
+            "forge": "https://git.tirefireind.us",
+            "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+            "trusted_ref": "trunk",
+        },
+    )
+    cfg = runtime.store.storm_configuration("sv-bare")
+    runtime.store.revise_storm_configuration(
         "sv-bare",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace("    follow_up =", "    minions = [],\n    follow_up =", 1),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "minions": []},
         note="A bare prime",
     )
     client = TestClient(

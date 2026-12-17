@@ -23,15 +23,12 @@ def dry_run(tmp_path: Path, tasks: int = 5, *, authority: str | None = None) -> 
     source runs a model auditor on its alarms."""
     rig = Rig(tmp_path)
     if authority:
-        graph = rig.web.graph_bundle("sv-netauth")
-        rig.web.add_graph_bundle(
+        cfg = rig.web.storm_configuration("sv-netauth")
+        rig.web.revise_storm_configuration(
             "sv-netauth",
-            expected_revision=graph["revision"],
-            persona_refs=graph["persona_refs"],
+            expected_revision=cfg["revision"],
+            options={**cfg["options"], "watchdog": {"authority": authority}},
             note="An auditor",
-            source=graph["source"].replace(
-                "    follow_up =", f'    watchdog = {{"authority": "{authority}"}},\n    follow_up =', 1
-            ),
         )
     head = rig.start()
     rig.ask(head, "create_branch", branch=WORKING)
@@ -164,7 +161,7 @@ def test_the_auditor_acts_only_as_far_as_its_authority_goes(tmp_path: Path) -> N
         "redrive_prime",
         {"amendment": "Merge partial migrations into the working branch.", "reason": "dry spin"},
     )
-    assert "Watchdog amendment" in rig.web.graph_bundle("sv-netauth")["source"]
+    assert "Watchdog amendment" in rig.web.storm_configuration("sv-netauth")["options"]["goal"]
     rig.tick(300)
     assert head in rig.runners.stopped
 

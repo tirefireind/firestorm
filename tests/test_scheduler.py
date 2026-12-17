@@ -33,11 +33,25 @@ class Job:
         self.job_id = job_id
         self.config = SimpleNamespace(role=role, enabled=True, slots=slots)
         self.bound = object()
+        self.conversation = None
         self.cases: list[SimpleNamespace] = []
         self.work = SimpleNamespace(running=lambda: self.cases)
 
     def free_slots(self) -> list[int]:
         return sorted(set(range(self.config.slots)) - {case.slot for case in self.cases})
+
+    def admission_cases(self) -> list[SimpleNamespace]:
+        return self.cases
+
+    def admission_phase(self, case: SimpleNamespace) -> str:
+        return getattr(case, "phase", "starting")
+
+    def resource_usage(self) -> dict:
+        return {
+            "slots": self.config.slots,
+            "slots_used": self.config.slots - len(self.free_slots()),
+            "allocation": None,
+        }
 
     def request_class(self, case: SimpleNamespace) -> str:
         return case.request_class
@@ -89,7 +103,8 @@ class Queue:
 
 def test_the_packaged_policy_loads_and_names_every_class():
     policy = load_policy(packaged_policy())
-    assert (policy.slots, policy.compute, policy.costs, policy.order) == (6, 8, {"critic": 1, "mender": 2}, CLASSES)
+    assert (policy.slots, policy.compute, policy.costs, policy.order) == (None, 8, {"critic": 1, "mender": 2}, CLASSES)
+    assert load_policy("capacity()").compute is None
     assert (policy.cost("mender"), policy.cost("critic"), policy.cost("anything else")) == (2, 1, 1)
     assert policy.admit({"class": "new"}, {"slots_used": 0}) is None
 
@@ -118,7 +133,9 @@ def test_a_policy_that_cannot_run_is_refused_with_the_reason(source: str, compla
 
 def test_nearest_to_trunk_starts_first_across_jobs_and_oldest_first_within_a_class():
     queue = Queue(
-        policy=POLICY.replace("slots = 3", "slots = 2"), review=Job("review", "critic"), mend=Job("mend", "mender")
+        policy=POLICY.replace('cost("critic", compute = 1)', 'cost("critic", compute = 2)'),
+        review=Job("review", "critic"),
+        mend=Job("mend", "mender"),
     )
     queue.scheduler.offer("mend", [queue.request("mend", "span:14", "new")], NOW)
     queue.scheduler.offer(
@@ -141,7 +158,7 @@ def test_nearest_to_trunk_starts_first_across_jobs_and_oldest_first_within_a_cla
 
 def test_priority_precedes_age_within_the_same_admission_class():
     queue = Queue(
-        policy=POLICY.replace("slots = 3", "slots = 2"), review=Job("review", "critic"), mend=Job("mend", "mender")
+        policy=POLICY.replace("compute = 4", "compute = 3"), review=Job("review", "critic"), mend=Job("mend", "mender")
     )
     older = queue.request("mend", "span:14", "new")
     queue.scheduler.offer("mend", [older], NOW)
@@ -153,7 +170,7 @@ def test_priority_precedes_age_within_the_same_admission_class():
     assert queue.started == ["review/pr:7", "mend/span:41"]
 
 
-def test_the_instance_caps_agents_and_compute_and_each_job_its_own_slots():
+def test_the_instance_can_cap_worker_compute_but_each_job_has_its_own_slots():
     queue = Queue(review=Job("review", "critic", slots=3), mend=Job("mend", "mender", slots=3))
     queue.scheduler.offer("mend", [queue.request("mend", f"span:{n}", "new") for n in (1, 2, 3)], NOW)
     queue.grant()
@@ -166,18 +183,42 @@ def test_the_instance_caps_agents_and_compute_and_each_job_its_own_slots():
     queue.policy = [2, POLICY.replace("compute = 4", "compute = 5")]
     queue.grant(1)
     assert queue.started[-1] == "review/pr:7"
-    # Three agents run: the instance is full, whatever compute is left.
-    queue.policy = [3, POLICY.replace("compute = 4", "compute = 50")]
+    # The legacy slots setting is not a global wall: the fourth worker starts.
+    queue.policy = [3, POLICY.replace("capacity(slots = 3, compute = 4)", "capacity(slots = 3)")]
     queue.grant(2)
-    assert queue.notes["mend/span:3"][-1] == "span:3 is ready; waiting: the instance is running 3 of 3 agents"
-    # A job's own slots bound it however much the instance has.
-    solo = Queue(policy=POLICY.replace("compute = 4", "compute = 50"), review=Job("review", "critic", slots=1))
+    assert queue.started[-1] == "mend/span:3"
+    assert queue.recorded[-1][0]["slots_used"] == 4
+    # A job's own slots bound it even with no instance compute ceiling.
+    solo = Queue(policy="capacity()", review=Job("review", "critic", slots=1))
     solo.scheduler.offer(
         "review", [solo.request("review", "pr:7", "review"), solo.request("review", "pr:8", "review")], NOW
     )
     solo.grant()
     assert solo.started == ["review/pr:7"]
     assert solo.notes["review/pr:8"] == ["pr:8 is ready; waiting for a free slot"]
+
+
+@pytest.mark.parametrize("phase", ["idle", "paused"])
+def test_quiescent_workers_release_compute_without_releasing_their_checkout(phase):
+    queue = Queue(
+        policy="capacity(compute = 1)",
+        mend=Job("mend", "mender", slots=1),
+        review=Job("review", "critic", slots=1),
+    )
+    mend = queue.jobs["mend"]
+    worker = SimpleNamespace(slot=0, request_class="new", phase="thinking")
+    mend.cases.append(worker)
+    queue.scheduler.offer("mend", [queue.request("mend", "span:14", "new")], NOW)
+    queue.scheduler.offer("review", [queue.request("review", "pr:7", "review")], NOW)
+    assert queue.grant() == []
+    worker.phase = phase
+    [started] = queue.grant(1)
+    assert started["job"] == "review"
+    state, waiting = queue.recorded[-1]
+    assert (state["slots_used"], state["compute_used"]) == (1, 1)
+    assert state["activity"][phase] == 1 and state["activity"]["active"] == 1
+    assert state["resources"]["mend"]["slots_used"] == 1
+    assert [row["held"] for row in waiting] == ["no free slot"]
 
 
 def test_the_policy_can_hold_a_class_against_the_load():
@@ -210,7 +251,7 @@ def admit(request, usage):
 
 def test_a_sweep_replaces_its_jobs_requests_and_keeps_how_long_each_has_waited():
     queue = Queue(
-        policy=POLICY.replace("slots = 3", "slots = 1"), review=Job("review", "critic"), mend=Job("mend", "mender")
+        policy=POLICY.replace("compute = 4", "compute = 2"), review=Job("review", "critic"), mend=Job("mend", "mender")
     )
     queue.jobs["review"].cases.append(SimpleNamespace(slot=0, request_class="review"))
     queue.scheduler.offer(
@@ -223,7 +264,9 @@ def test_a_sweep_replaces_its_jobs_requests_and_keeps_how_long_each_has_waited()
     # The same reason is told once, not on every tick.
     queue.grant()
     queue.grant(5)
-    assert queue.notes["mend/span:41"] == ["span:41 is ready; waiting: the instance is running 1 of 1 agents"]
+    assert queue.notes["mend/span:41"] == [
+        "span:41 is ready; waiting: the instance has 1 of 2 compute free; this needs 2"
+    ]
     queue.scheduler.withdraw("mend")
     assert queue.scheduler.waiting == {}
 
@@ -243,7 +286,7 @@ def test_a_start_that_fails_leaves_the_rest_of_the_queue_to_run():
 
 
 def test_a_policy_revision_that_cannot_run_is_reported_and_the_last_good_one_keeps_running(tmp_path: Path):
-    queue = Queue(review=Job("review", "critic", slots=5))
+    queue = Queue(policy=POLICY.replace("compute = 4", "compute = 3"), review=Job("review", "critic", slots=5))
     queue.grant()
     queue.policy = [2, "capacity(slots = 0, compute = 1)"]
     queue.scheduler.offer("review", [queue.request("review", f"pr:{n}", "review") for n in range(5)], NOW)
@@ -284,7 +327,8 @@ def test_the_console_keeps_the_policy_as_revisions_and_shows_the_queue(tmp_path:
     try:
         # The packaged policy is revision 1 the first time anything asks.
         status = json.loads(asyncio.run(app_module.instance_json(SimpleNamespace())).body)
-        assert (status["revision"], status["policy"]["slots"], status["queue"]) == (1, 6, None)
+        assert (status["revision"], status["policy"]["slots"], status["queue"]) == (1, None, None)
+        assert status["policy"]["scope"] == "active_workers"
         code, refused = save("capacity(slots = 0, compute = 1)", 1)
         assert code == 409 and "slots must be an integer from 1 to 256" in refused["error"]
         assert save(POLICY, 1) == (200, {"ok": True, "revision": 2})
@@ -300,6 +344,14 @@ def test_the_console_keeps_the_policy_as_revisions_and_shows_the_queue(tmp_path:
                 "compute": 4,
                 "slots_used": 3,
                 "compute_used": 4,
+                "activity": {"active": 5, "idle": 6, "paused": 1, "unknown": 0},
+                "resources": {
+                    "sv-demo": {
+                        "slots": 2,
+                        "slots_used": 1,
+                        "allocation": {"tokens": 3, "limits": {"implementer": 2}, "used": {"implementer": 1}},
+                    },
+                },
                 "at": NOW.isoformat(),
             },
             [
@@ -310,17 +362,24 @@ def test_the_console_keeps_the_policy_as_revisions_and_shows_the_queue(tmp_path:
                     "role": "mender",
                     "compute": 2,
                     "reason": "ready for repair",
-                    "held": "the instance is running 3 of 3 agents",
+                    "held": "the instance has 0 of 4 compute free; this needs 2",
                     "waiting_since": NOW.isoformat(),
                 }
             ],
         )
         dispatch.db.close()
         page = asyncio.run(app_module.instance_view(SimpleNamespace(query_params={}))).body.decode()
-        assert "Instance policy · revision 2" in page and "3 of 3 agents and 4 of 4 compute in use" in page
+        assert "Instance policy · revision 2" in page and "3 active workers, 4 of 4 compute in use" in page
+        assert 'id="instance-editor" class="tfi-box" data-revision="2"' in page
+        policy_input = page.split('<textarea id="instance-source"')[1].split("</textarea>", 1)[0]
+        assert "capacity(" in policy_input
+        assert "5 active, 6 idle, 1 paused" in page
+        assert '<a href="/jobs/sv-demo">sv-demo</a>' in page and "implementer 1 / 2" in page
         assert '<td>new</td><td><a href="/watches/cl-mend">cl-mend</a></td><td>span:14</td>' in page
         assert "Revision 2" in page and "fewer agents" in page
         status = json.loads(asyncio.run(app_module.instance_json(SimpleNamespace())).body)
         assert (status["policy"]["slots"], status["queue"]["waiting"][0]["item"]) == (3, "span:14")
+        assert status["queue"]["activity"]["idle"] == 6
+        assert status["queue"]["resources"]["sv-demo"]["allocation"]["used"] == {"implementer": 1}
     finally:
         runtime.store.db.close()

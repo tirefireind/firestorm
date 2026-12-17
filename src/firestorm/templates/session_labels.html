@@ -1,0 +1,19 @@
+<details class="session-labels" data-session-id="{{ session_pane.session['id'] }}" data-namespace="{{ session_pane.label_namespace }}">
+  <summary>Quality labels</summary>
+  <div class="session-label-fields">
+    <label>Subject
+      <select data-label-subject>
+      {% for subject in session_pane.label_subjects %}
+        <option value="{{ subject.ref }}" data-kind="{{ subject.kind }}">{{ subject.title }}</option>
+      {% endfor %}
+      </select>
+    </label>
+    <input data-label-note type="text" aria-label="Label note" placeholder="Optional note" maxlength="4000">
+    {% for label in session_pane.quality_labels %}
+    <button type="button" data-add-label="{{ label }}">{{ label.replace('_', ' ') }}</button>
+    {% endfor %}
+  </div>
+  <div class="session-label-fields" data-existing-labels aria-label="Existing quality labels"></div>
+  <span data-label-status role="status"></span>
+</details>
+<script src="/app/session_labels.js" defer></script>

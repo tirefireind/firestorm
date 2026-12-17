@@ -1,0 +1,687 @@
+<section id="session-pane" class="session-pane" aria-label="Session transcript" data-session-id="{{ session_pane.session['id'] }}">
+{% include "session_labels.html" %}
+<div class="log-shell">
+  <div id="events" class="chat-log" aria-label="Conversation" aria-live="polite">
+    <button id="load-earlier" type="button" {% if not session_pane.has_earlier %}hidden{% endif %}>↑ Load earlier events</button>
+    <p id="tool-count" class="delivery" hidden></p>
+    <div id="pending-tools" aria-label="Pending tool calls" hidden></div>
+  </div>
+  <button id="jump-bottom" class="jump-bottom" type="button" aria-label="Jump to bottom" title="Jump to bottom" hidden>
+    <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"
+         stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.75v9.5 M3.75 8.25 8 12.5 12.25 8.25"/>
+    </svg>
+  </button>
+</div>
+<script id="initial-events" type="application/json">{{ session_pane.events|tojson }}</script>
+<script id="current-consultation" type="application/json">{{ session_pane.consultation|tojson }}</script>
+<script id="tool-activity" type="application/json">{{ session_pane.tool_activity|tojson }}</script>
+
+{% set archived = session_pane.session['status'] == 'archived' %}
+{% if not archived %}
+<div id="session-runtime">
+{% if session_pane.messageable %}
+{% if session_pane.parked %}<p class="muted">Pi is hibernated. Send a message to resume the conversation.</p>{% endif %}
+{% set model = session_pane.chat_model %}
+{% set effort_word = {'xhigh': 'x-high'}.get(model.thinking, model.thinking) if model else none %}
+<form id="composer" class="chat-input composer-box drop-zone">
+  <div id="attachment-tray" class="attachment-tray" aria-live="polite" hidden></div>
+  <div class="slash-composer">
+    <textarea id="reply" rows="3" aria-label="Message to agent" placeholder="Message the agent, or type / for commands and skills…" aria-autocomplete="list" aria-controls="slash-menu" data-slash-url="/api/commands?session_id={{ session_pane.session['id']|urlencode }}"></textarea>
+    <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Commands and skills" hidden></div>
+  </div>
+  <div class="composer-toolbar">
+    <button id="choose-files" class="composer-attach" type="button" aria-label="Attach files" title="Attach images, Markdown, or other UTF-8 text · up to 4 files · 512 KiB per text file (or paste or drop files on the box)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></button>
+    <input id="attachment-files" type="file" accept="{{ (upload_images + upload_text_suffixes)|join(',') }}" multiple hidden>
+    <p id="live-state" class="live-indicator">Connecting event feed…</p>
+    <span id="chat-model" class="chat-model" title="{% if model %}{{ model.provider }}/{{ model.model }}{% if model.thinking %} · {{ 'extra high' if model.thinking == 'xhigh' else model.thinking }} effort{% endif %}{% endif %}" aria-live="polite"{% if not model %} hidden{% endif %}>{% if model %}{{ model.model }}{% if effort_word %} · {{ effort_word }}{% endif %}{% endif %}</span>
+    <svg id="context-ring" class="context-ring" viewBox="0 0 20 20" role="img" aria-label="Context usage loading">
+      <title id="context-ring-title">Context usage loading</title>
+      <circle class="context-ring-track" cx="10" cy="10" r="8"/>
+      <circle id="context-ring-fill" class="context-ring-fill" cx="10" cy="10" r="8" transform="rotate(-90 10 10)" stroke-dasharray="50.265" stroke-dashoffset="50.265"/>
+    </svg>
+    <button id="send" type="submit" class="composer-send" aria-label="Send message" title="Send message"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M4.5 9.5 10 4l5.5 5.5"/></svg></button>
+  </div>
+  <p id="composer-status" class="muted" role="status" aria-live="polite"></p>
+</form>
+{% elif not session_pane.parked %}
+<p id="live-state" class="muted">Runtime state is unknown. Live observations will appear if the runner reconnects; messaging waits for dispatcher reconciliation.</p>
+{% endif %}
+</div>
+{% endif %}
+<p id="session-archived" class="muted"{% if not archived %} hidden{% endif %}>
+  <span id="session-archive-status" role="status">Archived session. This conversation is read-only.</span>
+  <button id="session-catch-up-retry" type="button" hidden>Retry transcript catch-up</button>
+</p>
+</section>
+{% if session_pane.messageable %}<script type="module" src="/app/slash_complete.js"></script>{% endif %}
+<script id="session-pane-script">
+const sessionPane = (() => {
+const pane = document.querySelector('#session-pane');
+const box=pane.querySelector('#events'), jump=pane.querySelector('#jump-bottom'), loadEarlier=pane.querySelector('#load-earlier');
+const threshold=32, nearBottom=()=>box.scrollHeight-box.scrollTop-box.clientHeight<=threshold;
+let liveBubble=null,liveText='',initializing=true,feedConnected=false;
+let archived={{ archived|tojson }};
+let displayedActivity={{ session_pane.activity|tojson }};
+const liveState=pane.querySelector('#live-state');
+function workingFor(){const since=Date.parse(displayedActivity?.since||'');return Number.isFinite(since)?` · ${formatToolDuration((Date.now()-since)/1000)}`:''}
+function renderLiveState(){if(archived||!liveState)return;liveState.dataset.connected=String(feedConnected);liveState.dataset.phase=displayedActivity.phase;liveState.textContent=`${displayedActivity.label}${workingFor()}`;liveState.title=(feedConnected?'Event feed connected':'Event feed reconnecting')+(displayedActivity?.since?` · working since ${displayedActivity.since}`:'')}
+renderLiveState();setInterval(()=>{if(displayedActivity?.since)renderLiveState()},1000);
+const contextRing=pane.querySelector('#context-ring'),contextFill=pane.querySelector('#context-ring-fill');
+let contextRefreshPending=false;
+const modelStatus=pane.querySelector('#chat-model');
+function showChatModel(model){
+ if(!model?.provider||!model?.model)return;
+ const effort=model.thinking==='xhigh'?'extra high':model.thinking;
+ const label=model.model+(model.thinking?' · '+(model.thinking==='xhigh'?'x-high':model.thinking):'');
+ if(modelStatus.textContent!==label)modelStatus.textContent=label;
+ modelStatus.title=model.provider+'/'+model.model+(effort?' · '+effort+' effort':'');
+ modelStatus.hidden=false;
+}
+function showContextUsage(usage){
+ if(!contextRing)return;
+ const tokens=usage?.tokens,windowSize=usage?.context_window,percent=usage?.percent;
+ const known=Number.isFinite(tokens)&&Number.isFinite(windowSize)&&windowSize>0&&Number.isFinite(percent);
+ contextRing.dataset.known=String(known);
+ contextFill.style.strokeDashoffset=String(50.265*(1-(known?Math.max(0,Math.min(100,percent))/100:0)));
+ const label=known?`Context ${percent.toFixed(1)}% · ${tokens.toLocaleString()} / ${windowSize.toLocaleString()} tokens${usage.source==='last_response'?' · estimated from last response':''}`:'Context usage unavailable until Pi reports a current estimate';
+ contextRing.setAttribute('aria-label',label);pane.querySelector('#context-ring-title').textContent=label;
+}
+async function refreshContextUsage(){
+ if(archived||!contextRing||contextRefreshPending||document.hidden)return;
+ contextRefreshPending=true;
+ try{const response=await fetch('/api/sessions/{{ session_pane.session['id']|urlencode }}/context-usage',{cache:'no-store'});const data=await response.json();showContextUsage(response.ok?data.context_usage:null);showChatModel(data.chat_model)}
+ catch{showContextUsage(null)}finally{contextRefreshPending=false}
+}
+if(contextRing){void refreshContextUsage();setInterval(refreshContextUsage,15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshContextUsage()})}
+let currentQuestion=JSON.parse(pane.querySelector('#current-consultation').textContent);
+const focusedQuestion={{ session_pane.focused_consultation|tojson }};
+function questionLine(parent,label,value){if(!value)return;const line=document.createElement('p');const strong=document.createElement('strong');strong.textContent=label+' ';line.append(strong,document.createTextNode(value));parent.append(line)}
+function questionCard(q, active) {
+ const article = document.createElement('article');
+ article.className = 'consultation-card';
+ article.dataset.consultationId = q.id || q.consultation_id;
+ article.dataset.revision = q.revision;
+
+ const header = document.createElement('div');
+ header.className = 'question-header';
+ const title = document.createElement('strong');
+ title.textContent = 'Agent question · ' + (q.title || '');
+ header.append(title);
+
+ const canAnswer = active && ['awaiting_owner', 'discussing'].includes(q.state);
+ if (canAnswer) {
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'pane-close question-dismiss';
+  dismiss.textContent = 'X';
+  dismiss.title = 'Ignore question';
+  dismiss.setAttribute('aria-label', 'Ignore question');
+  dismiss.addEventListener('click', () => ignoreQuestion(q, dismiss));
+  header.append(dismiss);
+ }
+ article.append(header);
+
+ if (q.question) {
+  const body = document.createElement('blockquote');
+  body.className = 'consultation-body markdown';
+  body.textContent = q.question;
+  markdown(body);
+  article.append(body);
+ }
+ questionLine(article, 'Decision needed:', q.decision_needed);
+ questionLine(article, 'Current understanding:', q.understanding);
+ questionLine(article, 'Why the agent is asking:', q.unresolved_reason);
+ if (active && q.state === 'awaiting_lead') {
+  questionLine(article, 'Routing:', 'Workstream lead is reviewing this question. You can still message the agent directly.');
+ }
+ if (active && q.state === 'awaiting_orchestrator') {
+  questionLine(article, 'Routing:', 'Orchestrator is reviewing the dependency or assignment decision.');
+ }
+
+ if (canAnswer) {
+  const options = document.createElement('div');
+  options.className = 'question-options';
+  for (const option of q.options || []) {
+   const row = document.createElement('div');
+   row.className = 'question-option';
+   const description = document.createElement('div');
+   const label = document.createElement('span');
+   label.className = 'suggestion-summary' + (option.recommended ? ' recommended' : '');
+   label.textContent = option.label;
+   if (option.recommended) {
+    label.title = 'Suggested by agent';
+    label.setAttribute('aria-label', option.label + ' — suggested by agent');
+   }
+   const consequence = document.createElement('p');
+   consequence.textContent = option.consequence;
+   description.append(label, consequence);
+   const choose = document.createElement('button');
+   choose.type = 'button';
+   choose.textContent = 'Choose';
+   choose.addEventListener('click', () => answerQuestion(q, option.id, article));
+   row.append(description, choose);
+   options.append(row);
+  }
+  article.append(options);
+
+  const actions = document.createElement('form');
+  actions.className = 'question-actions';
+  const reply = document.createElement('textarea');
+  reply.rows = 2;
+  reply.placeholder = 'Write a reply or add a note to a choice…';
+  reply.setAttribute('aria-label', 'Reply to question');
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.textContent = 'Reply';
+  submit.disabled = true;
+  reply.addEventListener('input', () => { submit.disabled = !reply.value.trim(); });
+  actions.addEventListener('submit', event => {
+   event.preventDefault();
+   void answerQuestion(q, null, article);
+  });
+  actions.append(reply, submit);
+  article.append(actions);
+  if (q.state === 'awaiting_owner') {
+   const hint = document.createElement('p');
+   hint.className = 'muted';
+   hint.textContent = 'Unanswered questions may expire.';
+   article.append(hint);
+  }
+ } else if (!active) {
+  const closed = document.createElement('p');
+  closed.className = 'muted';
+  closed.textContent = q.current_state === 'ignored'
+   ? 'Ignored by you. The conversation continues below.'
+   : ['applied', 'resolved'].includes(q.current_state)
+    ? 'Answered. The decision is recorded below.'
+    : 'Earlier question. See the later conversation for its disposition.';
+  article.append(closed);
+ }
+
+ const feedback = document.createElement('p');
+ feedback.className = 'question-feedback';
+ feedback.setAttribute('role', 'status');
+ article.append(feedback);
+ return article;
+}
+
+function disableQuestionControls(article) {
+ const controls = [...article.querySelectorAll('button,textarea')].filter(control => !control.disabled);
+ for (const control of controls) control.disabled = true;
+ return () => { for (const control of controls) control.disabled = false; };
+}
+
+async function answerQuestion(q, optionId, article) {
+ const message = article.querySelector('textarea')?.value.trim() || '';
+ if (!optionId && !message) return;
+ const restore = disableQuestionControls(article);
+ const feedback = article.querySelector('.question-feedback');
+ const label = optionId ? 'Decision' : 'Reply';
+ feedback.textContent = optionId ? 'Saving decision…' : 'Sending reply…';
+ try {
+  const response = await fetch('/api/consultations/' + encodeURIComponent(q.id || q.consultation_id) + '/reply', {
+   method: 'POST',
+   headers: {'content-type': 'application/json'},
+   body: JSON.stringify({
+    expected_revision: Number(q.revision),
+    idempotency_key: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+    option_id: optionId,
+    message,
+   }),
+  });
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || label + ' was not saved');
+  feedback.textContent = label + ' saved.';
+  location.reload();
+ } catch (error) {
+  feedback.textContent = label + ' was not saved: ' + error.message;
+  restore();
+ }
+}
+const makeQuestionCard=questionCard;
+questionCard=(q,active)=>{
+ const card=makeQuestionCard(q,active);
+ const state=q.current_state||q.state;
+ const heading=active?({awaiting_owner:'Decision needed from you',awaiting_lead:'Lead reviewing question',awaiting_orchestrator:'Orchestrator reviewing question',response_queued:'Reply queued for agent',delivering:'Delivering reply to agent'}[state]||'Agent question'):state==='expired'?'Expired question':'Earlier question';
+ card.querySelector('.question-header strong').textContent=`${heading} · revision ${q.revision} · ${q.title||''}`;
+ if(!active){const note=card.querySelector('.muted');if(note&&['response_queued','delivering','discussing'].includes(state))note.textContent=state==='discussing'?'Answered; the conversation continues below.':state==='delivering'?'Reply is being delivered to the agent.':'Reply is queued for the agent.'}
+ if(!active&&state==='expired')card.querySelector('.muted').textContent='The question expired while awaiting a decision. The agent can ask again if it still needs one.';
+ return card
+};
+async function ignoreQuestion(q, button) {
+ const article = button.closest('.consultation-card');
+ const feedback = article.querySelector('.question-feedback');
+ const restore = disableQuestionControls(article);
+ try {
+  const id = q.id || q.consultation_id;
+  const response = await fetch('/api/consultations/' + encodeURIComponent(id) + '/ignore', {
+   method: 'POST',
+   headers: {'content-type': 'application/json'},
+   body: JSON.stringify({expected_revision: Number(q.revision)}),
+  });
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || 'Could not ignore the question');
+  if (currentQuestion?.id === id) currentQuestion = null;
+  article.replaceWith(questionCard({...q, state: body.question_state, current_state: body.question_state}, false));
+ } catch (error) {
+  feedback.textContent = error.message;
+  restore();
+ }
+}
+function startLiveBubble(){if(liveBubble)return;liveText='';liveBubble=document.createElement('article');liveBubble.className='msg msg-assistant msg-streaming';const who=document.createElement('div');who.className='role';who.textContent='Agent · live';const content=document.createElement('div');content.className='content';liveBubble.append(who,content);insertLogEntry(liveBubble)}
+function clearLiveBubble(){if(!liveBubble)return;liveBubble.remove();liveBubble=null;liveText='';recountToolCalls()}
+function updateJump(){jump.hidden=nearBottom()}
+function scrollBottom(){box.scrollTop=box.scrollHeight;updateJump()}
+jump?.addEventListener('click',()=>{holdFocus=false;scrollBottom()});
+const toolsMode=document.querySelector('#tools-mode'),toolCount=pane.querySelector('#tool-count'),pendingTools=pane.querySelector('#pending-tools');
+const toolsPreference='firestorm.toolsMode';
+try {
+ const saved=localStorage.getItem(toolsPreference);
+ if (['hidden','count','shown'].includes(saved)) toolsMode.value=saved;
+} catch {} // Tools still work if browser storage is unavailable.
+function withLogScroll(update){
+ const follow=!holdFocus&&nearBottom();
+ update();
+ if(follow)scrollBottom();else if(holdFocus)keepFocus();else updateJump()
+}
+const initialToolActivity=JSON.parse(pane.querySelector('#tool-activity').textContent);
+const toolCancelAvailable={{ session_pane.tool_cancel_available|tojson }};
+const toolTimeouts={{ session_pane.tool_timeouts|tojson }};
+let trailingToolCalls=0;
+function renderToolCount(){
+ toolCount.hidden=toolsMode.value!=='count'||trailingToolCalls===0;
+ const label=trailingToolCalls?`${trailingToolCalls} tool call${trailingToolCalls===1?'':'s'}`:'';
+ if(toolCount.textContent!==label)toolCount.textContent=label
+}
+// The same technical entries are hidden in both Count and Hidden. Keep counting in every mode
+// so switching back to Count restores the trailing total without replaying the log.
+function insertLogEntry(node,before=null,toolStart=false){
+ // Keep counts and pending calls after all transcript entries, including the streaming reply.
+ box.insertBefore(node,before??toolCount);
+ if(toolStart)node.dataset.toolStart='';
+ if(before!==null||initializing)return;
+ if(toolStart)trailingToolCalls++;
+ else if(!node.classList.contains('event-status'))trailingToolCalls=0;
+ else return;
+ renderToolCount()
+}
+function recountToolCalls(){
+ trailingToolCalls=0;
+ for(let node=toolCount.previousElementSibling;node?.classList.contains('event-status');node=node.previousElementSibling){
+   if(node.dataset.toolStart!==undefined)trailingToolCalls++
+ }
+ renderToolCount()
+}
+const pendingToolCalls=new Map(initialToolActivity.pending.filter(item=>item.id).map(item=>[item.id,{name:item.name||'Tool',started:item.started_epoch*1000,seq:item.seq}]));
+function formatToolDuration(seconds){seconds=Math.max(0,Math.floor(seconds));return seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${String(seconds%60).padStart(2,'0')}s`}
+function toolDuration(started){return formatToolDuration((Date.now()-started)/1000)}
+function pendingToolLabel(item){const elapsed=toolDuration(item.started),limit=toolTimeouts[item.name]??toolTimeouts.default;if(!limit)return `Waiting on ${item.name} · ${elapsed} elapsed · no timeout`;const remaining=(item.started+limit*1000-Date.now())/1000;return `Waiting on ${item.name} · ${elapsed} / ${formatToolDuration(limit)} timeout${remaining>0?` · ${formatToolDuration(remaining)} left`:' · overdue'}`}
+async function cancelPendingTool(id){const item=pendingToolCalls.get(id);if(!item||item.cancelling)return;item.cancelling=true;withLogScroll(renderToolActivity);try{const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/tools/cancel`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({idempotency_key:crypto.getRandomValues(new Uint32Array(4)).join('-'),tool_call_id:id})});const result=await response.json();if(!response.ok)throw new Error(result.error||'cancel failed');if(result.status==='confirmed'||result.status==='already_finished')pendingToolCalls.delete(id);else item.cancelError='Cancellation uncertain; inspect the session before retrying'}catch(error){item.cancelError=error.message}finally{item.cancelling=false;withLogScroll(renderToolActivity)}}
+function pendingToolRow(id,item){
+ const line=document.createElement('div');line.className='pending-tool';line.dataset.toolCallId=id;
+ const fold=collapsedEvent(pendingToolLabel(item),'Loading arguments…');fold.className='tool-event';
+ const [label,output]=fold.children;
+ let loading=false,loaded=false;
+ // Point-read the start on demand: it can predate this transcript page or exceed the feed's size limit.
+ fold.addEventListener('toggle',async()=>{
+   if(!fold.open||loaded||loading)return;
+   loading=true;output.textContent='Loading arguments…';
+   try{
+     const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events/${item.seq}`);
+     if(!response.ok)throw new Error('event unavailable');
+     const event=await response.json();
+     output.textContent=JSON.stringify(event.args??event.arguments??{},null,2);
+     loaded=true;
+   }catch{output.textContent='Could not load arguments. Close and reopen to retry.'}
+   finally{loading=false}
+ });
+ line.append(fold);
+ let button;
+ if(toolCancelAvailable){
+   button=document.createElement('button');button.type='button';
+   button.addEventListener('click',()=>cancelPendingTool(id));line.append(button);
+ }
+ pendingTools.append(line);
+ Object.assign(item,{line,label,button});
+}
+function renderToolActivity(){
+ for(const line of [...pendingTools.children])if(pendingToolCalls.get(line.dataset.toolCallId)?.line!==line)line.remove();
+ for(const [id,item] of pendingToolCalls){
+   if(!item.line)pendingToolRow(id,item);
+   if(item.button){
+     item.button.textContent=item.cancelError?'Cancellation uncertain':item.cancelling?'Cancelling…':'Cancel';
+     item.button.disabled=!!(item.cancelError||item.cancelling);
+     item.button.title=item.cancelError||'Abort the current Pi turn; concurrent tools will also stop.';
+   }
+ }
+ pendingTools.hidden=toolsMode.value==='hidden'||pendingToolCalls.size===0
+}
+function observeToolEvent(event){
+ if(archived||event.seq<=initialToolActivity.cursor)return;
+ const id=event.toolCallId,kind=event.type==='large_event'?event.original_type:event.type;
+ if(kind==='tool_execution_start'){
+   if(id)pendingToolCalls.set(id,{name:event.toolName||'Tool',started:Date.parse(event.recorded_at)||Date.now(),seq:event.seq})
+ }else if((kind==='tool_execution_end'||kind==='tool_cancel_confirmed')&&id){
+   pendingToolCalls.delete(id)
+ }else if(kind==='agent_settled'||kind==='pi_process_exited'){
+   pendingToolCalls.clear()
+ }else return;
+ renderToolActivity()
+}
+function renderToolsMode(){
+ box.classList.toggle('show-technical',toolsMode.value==='shown');
+ renderToolCount();renderToolActivity()
+}
+toolsMode.addEventListener('change',()=>{
+ try { localStorage.setItem(toolsPreference,toolsMode.value) } catch {}
+ withLogScroll(renderToolsMode)
+});
+renderToolsMode();
+setInterval(()=>{
+ if(pendingTools.hidden)return;
+ // Update only the summary: preserve the fold, focus, and scroll position.
+ for(const item of pendingToolCalls.values()){
+   const text=pendingToolLabel(item);
+   if(item.label.textContent!==text)item.label.textContent=text
+ }
+},1000);
+function markdown(el) {
+ if (!window.marked || !window.DOMPurify?.isSupported) return;
+ const html = window.marked.parse(el.textContent, {gfm: true, breaks: true});
+ // Message markup must not style the console or opt into behavior in the surrounding document.
+ el.innerHTML = window.DOMPurify.sanitize(html, {
+  USE_PROFILES: {html: true}, ALLOW_DATA_ATTR: false,
+  FORBID_TAGS: ['style', 'link'], FORBID_ATTR: ['id', 'name', 'target', 'style'],
+ });
+ for (const link of el.querySelectorAll('a[href]')) {
+  let url;
+  try { url = new URL(link.href); } catch { continue; }
+  if (['http:', 'https:'].includes(url.protocol) && url.origin !== location.origin) {
+   link.target = '_blank';
+   link.rel = 'noreferrer';
+  }
+ }
+}
+function messageText(message){if(typeof message==='string')return message;if(!message)return '';if(typeof message.content==='string')return message.content;if(Array.isArray(message.content))return message.content.map(part=>part.type==='text'?part.text||'':part.type==='image'?'[image attachment]':'').filter(Boolean).join('\n\n');return ''}
+function collapsedEvent(label,detail){const node=document.createElement('details');node.className='event-status tool-event';const summary=document.createElement('summary');summary.textContent=label;const output=document.createElement('pre');output.textContent=detail;node.append(summary,output);return node}
+const conversationLink={{ session_pane.permalink|tojson }},activationId={{ session_pane.session['id']|tojson }},focusEvent={{ session_pane.focus_event|tojson }};
+function permalink(seq){
+  const url=new URL(conversationLink,location.origin);
+  url.searchParams.set('event',String(seq));
+  return url.pathname+url.search;
+}
+function stamp(e){
+ const link=document.createElement('a'),when=e?.recorded_at?new Date(e.recorded_at):null;link.className='msg-stamp';link.href=permalink(e.seq);
+ link.textContent=when&&!isNaN(when)?when.toLocaleString(undefined,{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):`#${e.seq}`;
+ link.title=`${when&&!isNaN(when)?when.toISOString():''} · link to this message · point read: /api/sessions/${activationId}/events/${e.seq}`;
+ return link}
+let holdFocus=false;
+function keepFocus(){const linked=focusEvent&&document.getElementById(`event-${focusEvent}`);if(linked)box.scrollTop=Math.max(0,linked.offsetTop-56);updateJump()}  // below the jump button
+function markFocused(seq){box.querySelectorAll('.permalinked').forEach(node=>node.classList.remove('permalinked'));document.getElementById(`event-${seq}`)?.classList.add('permalinked')}
+function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body);renderAttachments(body,attachments);return node}
+function renderAttachments(parent,attachments){
+  for(const item of attachments||[]){
+    if(!item.url)continue;
+    const link=document.createElement('a'),caption=document.createElement('span');
+    link.href=item.url;link.className='attachment';
+    if(item.mime_type?.startsWith('image/')){
+      link.target='_blank';link.rel='noreferrer';
+      const img=document.createElement('img');img.src=item.url;img.alt=item.name||'Image attachment';img.loading='lazy';
+      img.onload=()=>{if(nearBottom())scrollBottom();else updateJump()};link.append(img);
+    }else{
+      link.classList.add('file-chip');link.download=item.name||'attachment';link.title=`Download ${link.download}`;
+    }
+    caption.textContent=item.name||'Attachment';link.append(caption);parent.append(link);
+  }
+}
+// Keep historical no-entry cases in sync with _history_event_is_displayable in store.py.
+function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message==='object'?e.message:null;const role=e.role||m?.role;
+ if(e.type==='message_start'&&role==='assistant')return;
+ if(e.type==='firestorm_notice_echo'||(role==='custom'&&m?.customType==='firestorm_notice'))return;
+ if(e.type==='message_update'){const delta=e.assistantMessageEvent?.delta;if(!archived&&before===null&&e.assistantMessageEvent?.type==='text_delta'&&delta){startLiveBubble();if(liveText.length<65536)liveText+=delta.slice(0,65536-liveText.length);liveBubble.querySelector('.content').textContent=liveText}return}
+ if(before===null&&(e.type==='message_end'&&role==='assistant'||e.type==='agent_settled'||e.type==='pi_process_exited'))clearLiveBubble();
+ if(e.type==='message_end'){
+   if(role==='user')node=chatMessage('user',messageText(e.message),false,e.attachments,e);
+   else if(role==='assistant'){
+     const failed=m?.stopReason==='error',body=failed?(m.errorMessage||messageText(e.message)||'Pi reported a model error.'):messageText(e.message);
+     if(body)node=chatMessage('assistant',body,failed,e.attachments,e);
+     const calls=Array.isArray(m?.content)?m.content.filter(part=>part?.type==='toolCall'):[];
+     if(calls.length){const names=calls.map(part=>part.name||part.toolName||'tool');const detail=calls.map(part=>`${part.name||part.toolName||'tool'}\n${JSON.stringify(part.arguments||part.args||{},null,2)}`).join('\n\n');const tools=collapsedEvent(`Agent used ${names.join(', ')}`,detail);insertLogEntry(tools,before)}
+   }else if(role==='toolResult')node=collapsedEvent(`${m?.toolName||'Tool'} output${m?.isError?' · error':''}`,messageText(e.message));
+   else node=collapsedEvent(`${role||'Session'} message`,messageText(e.message));
+ }
+ else if(e.type==='firestorm_notice'){node=collapsedEvent('Firestorm update',e.message.replace(/^Firestorm, since you last heard:\n/,''));node.className='notice firestorm-update'}
+ else if(e.type==='consultation'){if(e.question){if(before===null&&!initializing)currentQuestion={...e,id:e.consultation_id,attention_unread:true};const active=currentQuestion?.id===e.consultation_id&&Number(currentQuestion?.revision)===Number(e.revision);node=questionCard(active?currentQuestion:e,active)}else{node=document.createElement('p');node.className='delivery';node.textContent=`Question ${(e.state||'updated').replaceAll('_',' ')}`;if(before===null&&!initializing&&currentQuestion?.id===e.consultation_id){currentQuestion.state=e.state||currentQuestion.state;const old=[...box.querySelectorAll('.consultation-card')].reverse().find(card=>card.dataset.consultationId===e.consultation_id&&Number(card.dataset.revision)===Number(currentQuestion.revision));if(old)old.replaceWith(questionCard({...currentQuestion,current_state:e.state},['awaiting_lead','awaiting_orchestrator','awaiting_owner'].includes(e.state)));if(!['awaiting_lead','awaiting_orchestrator','awaiting_owner','response_queued','delivering'].includes(e.state))currentQuestion=null}}}
+ else if(e.type==='lead_disposition'){node=document.createElement('article');node.className='notice';const heading=document.createElement('strong');heading.textContent=`Lead ${String(e.disposition||'decision').replaceAll('_',' ')}: `;node.append(heading,document.createTextNode(e.summary||''));if(e.answer)questionLine(node,'Direction:',e.answer);if(e.authority)questionLine(node,'Authority:',e.authority)}
+ else if(e.type==='delivery'){node=document.createElement('p');node.className='delivery';node.textContent=`Reply ${e.status||''}: ${e.detail||''}`}
+ else if(e.type==='budget_limit_reached'){node=document.createElement('p');node.className='delivery budget-notice';node.textContent=`Firestorm stopped this activation: ${(e.reasons||[]).join(', ').replaceAll('_',' ')} limit reached.`}
+ else if(e.type==='budget_policy_replaced'){node=document.createElement('p');node.className='delivery';node.textContent='Activation limits updated; this session can continue.'}
+ else if(e.type==='large_event'){node=collapsedEvent(`${e.original_type||'event'} · ${(e.body_bytes/1024).toFixed(1)} KiB`,e.preview+'…');const link=document.createElement('a');link.href=e.url;link.textContent='Open full event →';link.target='_blank';link.rel='noreferrer';node.append(link)}
+ else {node=document.createElement('details');node.className='event-status';const summary=document.createElement('summary');summary.textContent=`${e.type||'event'}${e.toolName?' · '+e.toolName:''}`;const detail=document.createElement('pre');detail.textContent=JSON.stringify(e,null,2);node.append(summary,detail)}
+ if(node){if(e.seq)node.id=`event-${e.seq}`;insertLogEntry(node,before,(e.original_type||e.type)==='tool_execution_start')}}
+const initialEvents=JSON.parse(pane.querySelector('#initial-events').textContent);
+initialEvents.forEach(e=>appendEvent(e));initializing=false;recountToolCalls();if(focusEvent){markFocused(focusEvent);holdFocus=true;keepFocus();for(const kind of ['wheel','touchstart','keydown'])box.addEventListener(kind,()=>{holdFocus=false},{passive:true,once:true})}
+let oldest={{ session_pane.next_before|tojson }},lastTop=box.scrollTop;
+async function loadHistory(openAtBottom=false){
+ if(oldest===null||loadEarlier.disabled)return;
+ loadEarlier.disabled=true;
+ loadEarlier.textContent='Loading earlier events…';
+ try{
+   while(oldest!==null){
+     const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events?before=${oldest}`);
+     if(!response.ok)throw new Error('history unavailable');
+     const page=await response.json();
+     const next=page.next_before;
+     if(page.has_earlier&&(!Number.isInteger(next)||next<1||next>=oldest))throw new Error('history cursor did not advance');
+     oldest=page.has_earlier?next:null;
+     // Only an exhausted scan window can be empty with more raw history. Keep searching.
+     if(!page.items.length&&oldest!==null)continue;
+     const top=box.scrollTop,height=box.scrollHeight,anchor=loadEarlier.nextElementSibling||null;
+     for(const event of page.items)appendEvent(event,anchor);
+     recountToolCalls();
+     loadEarlier.hidden=oldest===null;
+     loadEarlier.textContent='↑ Load earlier events';
+     if(openAtBottom)scrollBottom();
+     else{box.scrollTop=top+box.scrollHeight-height;updateJump()}
+     lastTop=box.scrollTop;
+     break;
+   }
+ }catch(error){loadEarlier.textContent=`Could not load history: ${error.message}`}
+ finally{loadEarlier.disabled=false}
+}
+loadEarlier.addEventListener('click',()=>loadHistory());
+if(!initialEvents.length&&oldest!==null)void loadHistory(true);
+// Initial load always opens at the newest conversation turn after markdown layout.
+requestAnimationFrame(()=>{scrollBottom();requestAnimationFrame(()=>{const linked=focusEvent&&document.getElementById(`event-${focusEvent}`);if(linked){markFocused(focusEvent);for(const delay of [0,150,500,1000])setTimeout(()=>{if(holdFocus)keepFocus()},delay);return}const card=focusedQuestion?[...box.querySelectorAll('.consultation-card')].reverse().find(item=>item.dataset.consultationId===focusedQuestion.id&&Number(item.dataset.revision)===Number(focusedQuestion.revision)):null;if(card){const focus=()=>{box.scrollTop=Math.max(0,card.offsetTop-12);updateJump()};focus();setTimeout(focus,150)}else scrollBottom()})});
+box.addEventListener('scroll',updateJump,{passive:true});
+// Scrolling up to the top of what is loaded loads the page before it, as the button would.
+// A history too short to scroll is already at its top, so a wheel upward there asks too.
+const atTop=()=>box.scrollTop<=threshold&&!loadEarlier.hidden&&!loadEarlier.disabled;
+box.addEventListener('scroll',()=>{const rising=box.scrollTop<lastTop;lastTop=box.scrollTop;if(rising&&atTop())loadEarlier.click()},{passive:true});
+box.addEventListener('wheel',event=>{if(event.deltaY<0&&atTop())loadEarlier.click()},{passive:true});
+// A history scan can contain no displayable entries; resume from its newest raw sequence then.
+let last=initialEvents.at(-1)?.seq??{{ session_pane.latest_seq }};
+function appendNewEvent(event){
+ const seq=Number(event.seq);
+ if(!Number.isInteger(seq)||seq<=last)return;
+ appendEvent(event);
+ last=seq;
+}
+{% if not archived %}
+const sessionFeed=liveFeed(()=>`/ws/sessions/{{ session_pane.session['id']|urlencode }}?after=${last}`,{
+ state:name=>{
+  feedConnected=name==='live';
+  if(archived&&!feedConnected)sessionFeed?.close();
+  renderLiveState();
+ },
+ message:event=>{
+  if(Number(event.seq)<=last)return;
+  withLogScroll(()=>{observeToolEvent(event);appendNewEvent(event)});
+  if(!archived&&(event.type==='agent_settled'||event.type==='compaction_end'||event.type==='message_end'&&event.message?.role==='assistant'))setTimeout(refreshContextUsage,500);
+ },
+});
+{% endif %}
+const archiveStatus=pane.querySelector('#session-archive-status');
+const retryCatchUp=pane.querySelector('#session-catch-up-retry');
+async function catchUpArchivedTranscript(){
+ retryCatchUp.hidden=true;
+ archiveStatus.textContent='Archived session. Checking for final transcript events…';
+ try{
+  // The socket might have missed the whole tail, or overlapped this read. Both use the same sequence cursor.
+  let more;
+  do{
+   const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events?after=${last}`,{cache:'no-store'});
+   if(!response.ok)throw new Error('transcript unavailable');
+   const page=await response.json();
+   withLogScroll(()=>{for(const event of page.items)appendNewEvent(event)});
+   more=page.has_more;
+  }while(more);
+  archiveStatus.textContent='Archived session. This conversation is read-only.';
+ }catch{
+  archiveStatus.textContent='Archived session. Could not load the final transcript events.';
+  retryCatchUp.hidden=false;
+ }
+}
+retryCatchUp.addEventListener('click',catchUpArchivedTranscript);
+{% if session_pane.messageable %}
+const form=pane.querySelector('#composer');
+const textarea=pane.querySelector('#reply');
+const send=pane.querySelector('#send');
+const feedback=pane.querySelector('#composer-status');
+const jobId={{ session_pane.job_id|tojson }};
+const sessionId={{ session_pane.session['id']|tojson }};
+let selectedFiles=[];
+function labelSend(label){send.setAttribute('aria-label',label);send.title=label}
+textarea.addEventListener('input',()=>labelSend(textarea.value.trim().startsWith('/')?'Run command':'Send message'));
+textarea.addEventListener('keydown',event=>{
+  if(!event.defaultPrevented&&!event.isComposing&&event.key==='Enter'&&(event.ctrlKey||event.metaKey)){
+    event.preventDefault();form.requestSubmit();
+  }
+});
+async function restateGoal(kind,text){
+  // A prime's goal and subgoals are its workflow revision's: the console restates them, never the prime.
+  const words=text.split(/\s+/);
+  const body=kind==='goal'?{goal:text}:
+    !text||words[0]==='list'?{list:true}:words[0]==='clear'?{clear:true}:
+    words[0]==='remove'?{remove:Number(words[1])}:{add:text};
+  if(kind==='goal'&&!text){feedback.textContent='Write the new goal after /goal.';return}
+  const url=`/api/jobs/${encodeURIComponent(jobId)}/${kind==='goal'?'goal':'subgoals'}`;
+  const response=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const result=await response.json();
+  if(!response.ok){feedback.textContent=result.error||'not changed';return}
+  textarea.value='';labelSend('Send message');
+  feedback.textContent=kind==='goal'?'Goal restated; the prime starts again on a fresh session with it.':
+    `Subgoals now: ${result.subgoals.map((s,i)=>`${i+1}. ${s}`).join(' ')||'none'}`;
+}
+const fileInput=pane.querySelector('#attachment-files'),tray=pane.querySelector('#attachment-tray'),dropZone=form;
+const imageTypes=new Set({{ upload_images|tojson }}),textSuffixes=new Set({{ upload_text_suffixes|tojson }});
+const fileSuffix=file=>file.name.toLowerCase().match(/\.[^.]+$/)?.[0];
+const previewUrls=[];
+function showFiles(){
+  for(const url of previewUrls.splice(0))URL.revokeObjectURL(url);
+  tray.replaceChildren();
+  tray.hidden=!selectedFiles.length;
+  selectedFiles.forEach(({file,isText},index)=>{
+    const card=document.createElement('div');card.className=isText?'file-chip':'selected-image';
+    if(!isText){
+      const img=document.createElement('img');img.src=URL.createObjectURL(file);img.alt='';
+      previewUrls.push(img.src);card.append(img);
+    }
+    const remove=document.createElement('button');remove.type='button';remove.textContent='×';
+    remove.setAttribute('aria-label',`Remove ${file.name}`);
+    remove.onclick=()=>{
+      selectedFiles.splice(index,1);showFiles();
+      (tray.children[Math.min(index,selectedFiles.length-1)]?.querySelector('button')||textarea).focus();
+    };
+    const caption=document.createElement('span');caption.textContent=file.name;caption.title=file.name;
+    card.append(caption,remove);tray.append(card);
+  });
+}
+function addFiles(files){
+  feedback.textContent='';
+  const previousCount=selectedFiles.length;
+  for(const file of files){
+    const isText=textSuffixes.has(fileSuffix(file));
+    if(!isText&&!imageTypes.has(file.type)){feedback.textContent=`${file.name} is not a supported image or text file`;continue}
+    if(selectedFiles.length>=4){feedback.textContent='Up to four files can be attached to one message';break}
+    if(file.size>(isText?512*1024:8*1024*1024)){feedback.textContent=`${file.name} is over the ${isText?'512 KiB':'8 MiB'} limit`;continue}
+    selectedFiles.push({file,isText});
+  }
+  showFiles();
+  return selectedFiles.length>previousCount;
+}
+pane.querySelector('#choose-files').addEventListener('click',()=>fileInput.click());
+fileInput.addEventListener('change',()=>{addFiles(fileInput.files);fileInput.value=''});
+for(const name of ['dragenter','dragover'])dropZone.addEventListener(name,event=>{
+  if(!event.dataTransfer.types.includes('Files'))return;
+  event.preventDefault();dropZone.classList.add('dragging');
+});
+dropZone.addEventListener('dragleave',event=>{if(!dropZone.contains(event.relatedTarget))dropZone.classList.remove('dragging')});
+dropZone.addEventListener('drop',event=>{
+  dropZone.classList.remove('dragging');
+  if(event.dataTransfer.files.length){event.preventDefault();addFiles(event.dataTransfer.files)}
+});
+form.addEventListener('paste',event=>{
+  const files=[...(event.clipboardData?.files||[])];
+  if(!files.length)for(const item of event.clipboardData?.items||[]){
+    if(item.kind==='file'){const file=item.getAsFile();if(file)files.push(file)}
+  }
+  if(files.length&&addFiles(files))event.preventDefault();
+});
+form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const raw=textarea.value.trim();
+  if(!raw&&!selectedFiles.length)return;
+  feedback.textContent='';
+  {% if session_pane.session['persona']=='supervisor' %}
+  const match=raw.match(/^\/(goal|subgoal)(?:\s+([\s\S]*))?$/);
+  if(match){
+    if(selectedFiles.length){feedback.textContent='Remove attachments before running a session command.';return}
+    await restateGoal(match[1],(match[2]||'').trim());return;
+  }
+  {% endif %}
+  const message=raw.startsWith('//')?raw.slice(1):raw;
+  send.disabled=true;labelSend('Sending…');
+  try{
+    const attachments=await Promise.all(selectedFiles.map(({file})=>new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve({name:file.name,mime_type:file.type,data:String(reader.result).split(',')[1]});
+      reader.onerror=()=>reject(reader.error);
+      reader.readAsDataURL(file);
+    })));
+    const response=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`,{
+      method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({message,idempotency_key:crypto.getRandomValues(new Uint32Array(4)).join('-'),attachments})
+    });
+    const body=await response.json();
+    if(!response.ok)throw new Error(body.error||'send failed');
+    textarea.value='';selectedFiles=[];showFiles();textarea.focus();
+    feedback.textContent=body.status==='accepted'?'Message accepted by Pi; waiting for the conversation event.':body.status==='uncertain'?'Delivery is uncertain. Check the conversation before retrying.':`Message ${body.status||'sent'}.`;
+  }catch(error){feedback.textContent=`Message was not sent: ${error.message}`}
+  finally{send.disabled=false;labelSend('Send message')}
+});
+{% endif %}
+return {
+ archive() {
+  if (archived) return;
+  archived = true;
+  {% if not archived %}
+  // A new socket would be refused; an open one can still carry trailing events.
+  if(!feedConnected)sessionFeed?.close();
+  {% endif %}
+  withLogScroll(() => {
+   pane.querySelector('#session-runtime').hidden = true;
+   pane.querySelector('#session-archived').hidden = false;
+   clearLiveBubble();
+   pendingToolCalls.clear();
+   renderToolActivity();
+  });
+  void catchUpArchivedTranscript();
+ },
+ updateActivity(activity) {
+  if (activity) { displayedActivity = activity; renderLiveState(); }
+ },
+};
+})();
+</script>

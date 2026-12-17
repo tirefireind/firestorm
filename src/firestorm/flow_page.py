@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from firestorm.bundles.binding import applied_job_settings
+from firestorm.bundles.binding import applied_job_settings, standing_targets
 from firestorm.watch.config import validate_source
 from firestorm.workflow import OrchestrationWorkflow
 
@@ -24,8 +24,7 @@ def flow_summary(
     if row := store.storm_configuration(job_id):
         configs = [applied_job_settings(instance_root, validate_source(job_id, row["kind"], row["options"]))]
         goal = configs[0].goal or (store.job(job_id) or {}).get("title", "")
-    else:
-        graph = store.current_graph_bundle(job_id)
+    elif graph := store.current_graph_bundle(job_id):
         workflow = OrchestrationWorkflow()
         workflow.load(source=graph["source"], personas=graph["personas"])
         configs = [
@@ -33,6 +32,11 @@ def flow_summary(
             for entry in workflow.sources.values()
         ]
         goal = next((config.goal for config in configs if getattr(config, "goal", "")), "") or workflow.objective
+    else:
+        # A standing applied watch has no legacy graph revision or storm invocation.
+        standing = standing_targets(instance_root).get(job_id) if instance_root else None
+        configs = [standing[0]] if standing else []
+        goal = standing[0].goal if standing else ""
     since = ((now or datetime.now(timezone.utc)) - timedelta(hours=24)).isoformat()
     usage = [row for row in store.usage_credits(since) if row["job_id"] == job_id]
     pressure = [row for row in store.backpressure(since) if row["job_id"] == job_id]

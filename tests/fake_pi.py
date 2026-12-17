@@ -14,6 +14,9 @@ def emit(record):
 def main():
     streaming = False
     abort_uncertain = False
+    pending_compact = None
+    start_on_eof = False
+    tokens = next((int(a.split("=", 1)[1]) for a in sys.argv[1:] if a.startswith("--fake-context-tokens=")), 0)
     # A session's name lives in its session file, so a resumed one already has it.
     name = (
         next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--fake-name=")), None)
@@ -46,6 +49,9 @@ def main():
                 data["sessionName"] = name
             emit({"id": request["id"], "type": "response", "command": command, "success": True, "data": data})
         elif command in {"prompt", "steer"}:
+            if request.get("message") in {"unanswered prompt", "late prompt"}:
+                start_on_eof = request["message"] == "late prompt"
+                continue
             disposition = (
                 "handled"
                 if command == "prompt" and os.environ.get("FIRESTORM_FAKE_PI_HANDLED") == "1"
@@ -101,11 +107,26 @@ def main():
                 )
                 emit({"type": "agent_settled", "aborted": False})
                 streaming = False
+        elif command == "get_session_stats":
+            emit({
+                "id": request["id"], "type": "response", "command": command, "success": True,
+                "data": {"contextUsage": {"tokens": tokens}},
+            })
+        elif command == "compact":
+            emit({"type": "compaction_start", "reason": "manual"})
+            if "--fake-compact-hangs" in sys.argv:
+                pending_compact = request["id"]
+                continue
+            result = {"tokensBefore": tokens, "estimatedTokensAfter": tokens // 2, "summary": "Summarized turn"}
+            emit({"type": "compaction_end", "reason": "manual", "result": result})
+            emit({"id": request["id"], "type": "response", "command": command, "success": True, "data": result})
         elif command == "set_session_name":
             name = request["name"]
             emit({"id": request["id"], "type": "response", "command": command, "success": True})
             emit({"type": "session_info_changed", "name": name})
         elif command in {"clear_queue", "abort"}:
+            if command == "abort" and pending_compact and "--fake-compact-abort-hangs" in sys.argv:
+                continue
             emit(
                 {
                     "id": request["id"],
@@ -115,6 +136,13 @@ def main():
                     "data": {"steering": [], "followUp": []} if command == "clear_queue" else {},
                 }
             )
+            if command == "abort" and pending_compact and "--fake-compact-abort-ack-only" not in sys.argv:
+                emit({"type": "compaction_end", "reason": "manual", "aborted": True})
+                emit({
+                    "id": pending_compact, "type": "response", "command": "compact",
+                    "success": False, "error": "Compaction cancelled",
+                })
+                pending_compact = None
             if command == "abort" and streaming and not abort_uncertain:
                 emit({"type": "agent_settled", "aborted": True})
                 streaming = False
@@ -128,6 +156,9 @@ def main():
                     "error": "unsupported",
                 }
             )
+    if start_on_eof:
+        emit({"type": "agent_start"})
+        emit({"type": "agent_settled", "aborted": True})
 
 
 if __name__ == "__main__":

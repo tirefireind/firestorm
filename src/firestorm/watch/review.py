@@ -6,22 +6,75 @@ one critic per free slot. The agent judges; this posts.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
+from time import monotonic
 from typing import Any
 
 from firestorm import storms
+from firestorm.bundles.binding import target_scope
 from firestorm.bundles.prompt_fragments import director_context
 from firestorm.bundles.runtime import FlowError
+from firestorm.envelopes import pull_cause
+from firestorm.pr_events import location, revision
+from firestorm.pr_events import reason as event_reason
 from firestorm.watch import commands
 from firestorm.watch.checkout import CheckoutError, Fetched
-from firestorm.watch.config import LEDGER, MEND, SUPERVISE, TRACKER_BY_KIND, WatchConfig, resolve_credential
-from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
-from firestorm.watch.policy import Decision, decide, hold, scope
-from firestorm.watch.rebase import SHA
+from firestorm.watch.config import (
+    LEDGER,
+    MEND,
+    SUPERVISE,
+    TRACKER_BY_KIND,
+    WatchConfig,
+    human_gated_ref,
+    resolve_credential,
+    validate_auto_merge_bases,
+)
+from firestorm.watch.finding_similarity import FindingEmbeddings, extract_findings
+from firestorm.watch.forgejo import (
+    STATUS_DESCRIPTION_LIMIT,
+    ForgejoError,
+    ForgejoMergeNeedsUpdate,
+    ForgejoMergeRebaseConflict,
+    PullRequest,
+    Review,
+    ci_verdict,
+    failed_action_runs,
+)
+from firestorm.watch.merge_rejection import route_verified_merge_conflict
+from firestorm.watch.policy import Decision, decide, hold, scope, verdicts_at_head
+from firestorm.watch.pr_outcomes import record_host_merge
+from firestorm.watch.rebase import SHA, HostAutoRebase, shares_open_branch, supervisor_rebase_allowed
+from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs, conflict_approval, recorded_rebase_conflict
+from firestorm.watch.review_snapshot import legacy_base_matches, review_base_matches, reviewed_patch_changed
 from firestorm.watch.review_workflow import ReviewWorkflow, render_actor
 from firestorm.watch.scheduler import Request
+from firestorm.watch.sources import SnapshotPoll, read_snapshot
 
 EVENTS = {"approve": "APPROVED", "request_changes": "REQUEST_CHANGES"}
+READY_CONTEXT = "firestorm/ready"
+ACCEPTANCE_CONTEXT = "firestorm/acceptance"
+REVIEW_STATES = {"approve": "success", "request_changes": "failure", "no_verdict": "error"}
+REVIEW_DESCRIPTIONS = {
+    "pending": "Waiting for a technical review verdict",
+    "success": "Technical review approved",
+    "failure": "Technical review requested changes",
+    "error": "Technical review returned no verdict",
+}
+log = logging.getLogger(__name__)
+
+
+def _excerpt(text: str, *, max_bytes: int, max_lines: int | None = None) -> str:
+    encoded = text.encode()
+    prefix = encoded[:max_bytes].decode(errors="ignore")
+    lines = prefix.splitlines(keepends=True)
+    if len(encoded) > max_bytes or (max_lines is not None and len(lines) > max_lines):
+        return "".join(lines[:max_lines]).rstrip("\n") + "\n[Output truncated]"
+    return prefix.rstrip("\n")
 
 
 class Reviewing:
@@ -38,7 +91,13 @@ class Reviewing:
         self.checkout = service.checkout_for(config, service.instance_root / "watch" / service.job_id)
         self.cases = service.store
         self.workflows = ReviewWorkflow(self)
+        self.repairs = ReviewRepairs(self)
+        self.finding_embeddings = FindingEmbeddings.from_env(service.environ)
+        self.auto_rebase = HostAutoRebase(self)
         self._restack_cache: dict[int, tuple[tuple[str, str, str, frozenset[str]], bool]] = {}
+        self._host_merges: dict[int, PullRequest] = {}
+        self._observed_pulls: dict[int, PullRequest] = {}
+        self._log_tails: dict[tuple[str, tuple[int, ...]], tuple[float, list[dict[str, Any]]]] = {}
 
     @property
     def config(self) -> WatchConfig:
@@ -51,16 +110,57 @@ class Reviewing:
         return self.service.web_store.pr_review_for_activation(activation_id)
 
     def retire(self, pr: int) -> None:
+        self.workflows.retry_answered_decisions(pr)
         self.cases.retire(self.config.id, pr)
 
     def finish(self, activation_id: str, state: str, *, now: datetime, **fields: Any) -> None:
-        self.cases.finish_case(activation_id, state, now=now, **fields)
+        if case := self.cases.case(activation_id):
+            detail = self.pr_location(case.pr) | {"outcome": state} | (fields.pop("pr_detail", None) or {})
+            if state == "stale" and "reason" not in detail:
+                detail.update(self.stale_detail(case, None))
+            self.cases.finish_case(activation_id, state, now=now, pr_detail=detail, **fields)
+
+    def pr_location(self, pr: int) -> dict[str, Any]:
+        return location(self.config.forgejo_url, self.config.repo, pr)
+
+    def stale_detail(self, previous: Any, current: PullRequest | None) -> dict[str, Any]:
+        old, new = revision(previous), revision(current) if current is not None else None
+        reason = event_reason("unknown", "No cause for the supersession could be verified")
+        if current is not None:
+            if current.state != "open" or current.merged:
+                reason = event_reason("pr_closed", "The pull request is no longer open")
+            elif old["base_ref"] and old["base_ref"] != current.base_ref:
+                reason = event_reason("base_retargeted", "The pull request targets a different base branch")
+            elif old["head_sha"] and current.head_sha and old["head_sha"] != current.head_sha:
+                ancestor = self.checkout.merge_base(old["head_sha"], current.head_sha)
+                if ancestor is not None and ancestor != old["head_sha"]:
+                    reason = event_reason("head_rewritten", "The previous head is not an ancestor of the current head")
+            elif old["base_sha"] and current.base_sha and old["base_sha"] != current.base_sha:
+                if self.checkout.merge_base(old["base_sha"], current.base_sha) == old["base_sha"]:
+                    reason = event_reason("base_advanced", "The current base descends from the previous base")
+        if reason["code"] in ("unknown", "base_advanced") and new and old != new and self._local_patch_changed(old, new):
+            reason = event_reason("patch_changed", "The patches for the two pinned revisions differ")
+        return {"previous_revision": old, "current_revision": new, "reason": reason}
+
+    def _local_patch_changed(self, old: dict[str, Any], new: dict[str, Any]) -> bool:
+        if not all(snapshot[key] for snapshot in (old, new) for key in ("head_sha", "base_sha")):
+            return False
+        try:
+            before = self.checkout.local_pull(old["head_sha"], old["base_sha"])
+            after = self.checkout.local_pull(new["head_sha"], new["base_sha"])
+            if before is not None and after is not None:
+                return not self.checkout.review_patches_match(
+                    (before.merge_base, before.head_sha), (after.merge_base, after.head_sha)
+                )
+        except CheckoutError:
+            pass
+        return False
 
     async def abandoned(self, case: Any, now: datetime, detail: str) -> dict[str, Any]:
         return await self.service.close(case.activation_id, "failed", now, detail=detail)
 
     def wants_replay(self, now: datetime, *, freed: bool = False) -> bool:
-        return self.workflows.wants_replay(now, freed=freed)
+        return self.workflows.wants_replay(now, freed=freed) or self.repairs.wants_replay(now)
 
     def deadline_elapsed(self, case: Any, now: datetime) -> bool:
         return self.workflows.expired(case.activation_id, now)
@@ -139,48 +239,204 @@ class Reviewing:
         self._restack_cache[pr.number] = (key, rewritten)
         return rewritten
 
-    async def sweep(self, now: datetime, summary: dict[str, Any]) -> None:
+    def _automatic_restack_available(
+        self, pr: PullRequest, restacks: list[WatchConfig], *, git_conflict: bool,
+    ) -> bool:
+        # Notification-only. An eligible assignment can queue this conflict on its next
+        # mend sweep; the order of the two sweeps must not turn it into a human blocker.
+        if not SHA.fullmatch(pr.head_sha) or not SHA.fullmatch(pr.base_sha):
+            return False
+        for storm in restacks:
+            if not storm.rebase.automatic or not supervisor_rebase_allowed(storm, pr):
+                continue
+            row = self.cases.q.rebase_at_head(watch_id=storm.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha)
+            if row is not None and row.state == "pending" and row.base_ref == pr.base_ref:
+                return True
+            if row is not None and row.state not in {"pending", "stale"}:
+                continue
+            legacy_queue = row is not None and row.state == "pending" and row.base_ref is None
+            if (git_conflict or legacy_queue) and self.cases.q.assigned_supervisor_pull(
+                watch_id=storm.id, pr=pr.number, base=pr.base_ref,
+            ):
+                return True
+        return False
+
+    def _carried_approval_applies(self, pr: PullRequest, equivalent_heads: set[str], review: Review) -> bool:
+        config = self.config
+        try:
+            return review_base_matches(
+                pr, review, self.cases, self.checkout, config.trusted_ref,
+                repo_key=config.repo_key, equivalent_heads=equivalent_heads,
+            )
+        except (CheckoutError, ForgejoError):
+            return False  # Without proof, this head still needs review.
+
+    async def observe(
+        self, now: datetime, poll: SnapshotPoll[PullRequest],
+    ) -> tuple[list[PullRequest], list[dict[str, Any]]]:
+        _, pulls = read_snapshot(poll)
+        self.cases.observe_pr_heads(self.config.id, self.config.forgejo_url, self.config.repo, pulls, now)
+        opened = {pr.number: pr for pr in pulls}
+        closed = self._observe_closed_pulls(opened, now)
+        return pulls, await self._reconcile_reviews(opened, now, closed=closed)
+
+    async def _reconcile_reviews(
+        self, opened: dict[int, PullRequest], now: datetime, *, closed: dict[int, PullRequest] | None = None,
+    ) -> list[dict[str, Any]]:
+        self._observed_pulls = opened
+        closed = closed or {}
+        blocked = {pr.number for pr in opened.values() if self.repairs.circuit_open(pr)}
+        self.workflows.reconcile(opened, blocked, now, closed=closed)
+        # A lens may have reported while its Pi turn was still winding down.
+        # Its result is now fenced too, but its runner is tracked by the reaper, not running().
+        stopping = {sid for sid in self.service.stopping if self.service.superseded_review_child(sid)}
+        requests = {request.pr: request for request in self.cases.open_review_requests(self.config.id)}
+        retire = []
+        for case in self.running():
+            pr = opened.get(case.pr)
+            reason = self.snapshot_change(pr, case) or self.workflows.inactive_reason(case.activation_id)
+            if reason and reason != "review_repair_circuit_open":
+                retire.append(self._preempt(
+                    case, now, requests.pop(case.pr, None), reason=reason, current=pr or closed.get(case.pr),
+                ))
+            elif case.pr in blocked:
+                retire.append(self._preempt(case, now, reason="review-repair circuit open", state="held"))
+            elif pr and hold(pr, now=now, policy=self.config.policy)[1]:
+                retire.append(self._preempt(case, now, reason="publication_held", current=pr))
+            elif pr and pr.wip:
+                retire.append(self._preempt(case, now, reason="review_no_longer_eligible", current=pr))
+            elif (
+                pr
+                and not self.cases.q.workflow_future(activation_id=case.activation_id)
+                and self.patch_changed(pr, case)
+            ):
+                retire.append(self._preempt(case, now, requests.pop(case.pr, None), reason="patch_changed", current=pr))
+        outcomes = await asyncio.gather(*retire)
+        if stopping:
+            for activation_id in await self.service.reap(only=stopping):
+                if activation_id in self.service.unreleased:
+                    self.service.release_resources(activation_id)
+        return outcomes
+
+    async def sweep(self, now: datetime, summary: dict[str, Any], *, pulls: list[PullRequest]) -> None:
         policy, watch_id = self.config.policy, self.config.id
         self.workflows.begin_sweep(now)
         authors, branches, restacks = self._managed_scope()
-        pulls = sorted(self.forgejo.open_pulls(), key=lambda pr: pr.number)
         opened = {pr.number: pr for pr in pulls}
         self._restack_cache = {number: cached for number, cached in self._restack_cache.items() if number in opened}
         requests = {request.pr: request for request in self.cases.open_review_requests(watch_id)}
-        self.workflows.reconcile(opened)
-        for case in self.running():
-            pr = opened.get(case.pr)
-            future = self.cases.q.workflow_future(activation_id=case.activation_id)
-            if future and self.workflows.expired(case.activation_id, now):
-                await self.expire(case, now)
-            elif (
-                pr is None
-                or self._superseded(pr, case, now)
-                or (future and not self.workflows.running_in(future.run_id))
-            ):
-                await self._preempt(case, now, requests.get(case.pr))
+        self.workflows.reconcile_acceptance_questions(opened)
+        blocked = {pr.number for pr in pulls if self.repairs.circuit_open(pr)}
         summary["open"] = len(pulls)
         observations, ready = [], []
+        # A verdict collected before this policy pass may have merged into another PR.
+        changed = self._apply_host_merges(opened)
+        if changed:
+            await self._reconcile_reviews(opened, now)
+        rebased, approved_conflicts = set(), set()
         target = self.service.bound.target or {}
         custom_flow = self.service.bound.rule_workflow and target.get("implementation") and not target.get("adapter")
+        acceptance_required = self.workflows.requires_acceptance()
         for pr in pulls:
-            decision = scope(
-                pr,
-                now=now,
-                policy=policy,
-                active_hold=self.cases.pull_held(self.config.repo_key, pr.number),
-                chart=self.service.bound.turn_chart,
+            decision = (
+                Decision("director", "review-repair circuit open; awaiting a human decision")
+                if pr.number in blocked
+                else scope(
+                    pr,
+                    now=now,
+                    policy=policy,
+                    active_hold=self.cases.pull_held(self.config.repo_key, pr.number),
+                    chart=self.service.bound.turn_chart,
+                    observe=lambda trace: self.service.store.record_decision(
+                        watch_id, f"pr:{pr.number}", pr.head_sha, trace, now, phase="scope",
+                        invoked_from=target.get("invoked_from"), target_scope=target_scope(target),
+                    ),
+                )
             )
+            scope_gate = decision is not None
             reviews: list[Review] = []
             ci_state, contexts = "none", []
+            observed = False
+            # Shared or stacked branches cannot be rewritten. A known rewritten
+            # base needs the storm's recorded fork point, not plain Git replay.
+            shared_branch = shares_open_branch(pr, pulls)
+            replay_eligible = (
+                decision is None
+                and self.auto_rebase.eligible(pr, branches, now)
+                and not self._awaiting_rebase(pr, restacks, managed=False)
+            )
+            can_rebase = replay_eligible and not shared_branch
+            # False from Forgejo can mean it is still checking. Only Git conflict
+            # evidence or an explicit fast-forward requirement justifies replay
+            # before review. Otherwise let the normal ready/merge path run.
+            needs_replay = can_rebase and (
+                self.config.auto_merge_method == "fast-forward-only"
+                or self.checkout.pull_merges_cleanly(pr, self.config.trusted_ref) is False
+            )
+            if needs_replay and self.auto_rebase.attempt(pr, branches, now):
+                rebased.add(pr.number)
+                decision = Decision("author", "Host auto-rebased; waiting for Forgejo to report the new head")
+            owner = self.repairs.observe_owner(pr) if decision is None else None
+            raw_reviews = None
+            if (
+                decision is None
+                and can_rebase
+                and owner
+                and self.service.web_store.is_pr_repair_owner(owner)
+                and (
+                    recorded_rebase_conflict(self.cases, self.config.repo_key, pr)
+                    or (not pr.mergeable and self.checkout.pull_merges_cleanly(pr, self.config.trusted_ref) is False)
+                )
+            ):
+                # Check the verdict on this exact head before merge-readiness filters
+                # invalidate reviews on a conflicting base. Approval here permits a
+                # rebase prompt, not merging or carrying approval to the new head.
+                raw_reviews = self.forgejo.reviews(pr.number)
+                ci_state, contexts = self.forgejo.ci(pr.head_sha)
+                approval = conflict_approval(pr, self.config.login, raw_reviews, contexts)
+                if approval and self.repairs.route_conflict(pr, owner, approval):
+                    approved_conflicts.add(pr.number)
+                    decision = Decision("author", "Approved pull request conflicts with its integration base; needs rebase")
+            if (
+                decision is None
+                and replay_eligible
+                and (shared_branch or not owner or not self.service.web_store.is_pr_repair_owner(owner))
+            ):
+                git_conflict = (
+                    not pr.mergeable and self.checkout.pull_merges_cleanly(pr, self.config.trusted_ref) is False
+                )
+                if (
+                    (git_conflict or recorded_rebase_conflict(self.cases, self.config.repo_key, pr))
+                    and not self._automatic_restack_available(pr, restacks, git_conflict=git_conflict)
+                ):
+                    try:
+                        if raw_reviews is None:
+                            checked = self.forgejo.reviews(pr.number)
+                            ci_state, contexts = self.forgejo.ci(pr.head_sha)
+                            raw_reviews = checked
+                        if conflict_approval(pr, self.config.login, raw_reviews, contexts):
+                            self._record_rebase_blocker(pr, pulls, shared_branch=shared_branch, owner=owner, now=now)
+                    except ForgejoError:
+                        log.warning("%s could not verify approval for blocked PR #%s", watch_id, pr.number)
             if decision is None:
                 managed = pr.base_repo == self.config.repo and (
                     pr.base_ref in branches or (pr.head_repo == self.config.repo and pr.author in authors)
                 )
                 awaiting = self._awaiting_rebase(pr, restacks, managed=managed)
+                obsolete = frozenset()
                 if not awaiting:
-                    reviews = self.workflows.current_reviews(pr, self.forgejo.reviews(pr.number))
-                    ci_state, contexts = self.forgejo.ci(pr.head_sha)
+                    if raw_reviews is None:
+                        raw_reviews = self.forgejo.reviews(pr.number)
+                        ci_state, contexts = self.forgejo.ci(pr.head_sha)
+                    reviews, obsolete = self._current_reviews(pr, raw_reviews)
+                    observed = True
+                # For writable chats the durable per-PR budget replaces the old
+                # heuristic on distinct heads. In particular, review the result
+                # of the last allowed repair before deciding to escalate.
+                turn_policy = policy
+                if owner and self.service.web_store.is_pr_repair_owner(owner):
+                    turn_policy = replace(policy, max_change_requests=max(policy.max_change_requests, len(reviews) + 1))
+                equivalents = self.cases.equivalent_heads(self.config.repo_key, pr.number, pr.head_sha)
                 decision = (
                     Decision("reviewer", "custom pull flow", dispatch=True)
                     if custom_flow and not awaiting
@@ -188,15 +444,31 @@ class Reviewing:
                         pr,
                         reviews,
                         now=now,
-                        policy=policy,
+                        policy=turn_policy,
                         first_seen=self.cases.observe_head(watch_id, pr.number, pr.head_sha, now),
-                        cases=self.cases.views(watch_id, pr.number, pr.head_sha),
-                        equivalent_heads=self.cases.equivalent_heads(self.config.repo_key, pr.number, pr.head_sha),
+                        cases=self.cases.views(watch_id, pr.number, pr.head_sha, obsolete=obsolete),
+                        equivalent_heads=equivalents,
+                        approval_applies=partial(self._carried_approval_applies, pr, equivalents),
                         managed=managed,
                         awaiting_rebase=awaiting,
                         chart=self.service.bound.turn_chart,
                     )
                 )
+            run = None if pr.number in rebased else self.workflows.run(pr)
+            state = self._observed_review_state(pr, reviews, run) if observed else None
+            handoff = None
+            if observed and state is None and not run and decision.dispatch:
+                handoff = self.auto_rebase.carried_approval(pr, branches, now)
+                if handoff:
+                    state = "success"
+                    decision = Decision("director", handoff)
+            if (
+                acceptance_required
+                and state == "success"
+                and decision.turn == "director"
+                and (not run or run.state in ("running", "held"))
+            ):
+                decision = Decision("reviewer", "technical approval is awaiting acceptance", dispatch=True)
             observations.append(
                 {
                     "pr": pr.number,
@@ -204,13 +476,58 @@ class Reviewing:
                     "head_sha": pr.head_sha,
                     "turn": decision.turn,
                     "reason": decision.reason,
-                    "trace": decision.trace,
+                    "trace": None if scope_gate else decision.trace,
+                    "invoked_from": (getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
+                    "target_scope": target_scope(getattr(self.service.bound, "target", None)),
                 }
             )
-            run = self.workflows.run(pr)
+            if pr.number in rebased:
+                continue  # Do not review, merge or recover publication for the head we just replaced.
             recovering = run and run.state == "running" and self.workflows.publication(run, reviews)
-            if decision.dispatch or recovering:
+            ready_state = None
+            if not recovering and not self.config.dry_run and pr.head_sha:
+                if observed:
+                    if state or acceptance_required or self._projected(pr, REVIEW_CONTEXT):
+                        ready_state = self._project_readiness(pr, now, state or "pending", contexts, handoff=handoff)
+                elif (prior := self._projected(pr, READY_CONTEXT)) and prior.state == "success":
+                    self._project(pr, now, READY_CONTEXT, "pending", "Pull request is not ready for review")
+            merged = False
+            if ready_state == "success":
+                try:
+                    merged = self._maybe_auto_merge(pr, now, ready=ready_state, handoff=handoff)
+                except ForgejoMergeNeedsUpdate:
+                    # This is evidence from the ordinary, fenced merge attempt,
+                    # not a guess based on CI or the base advancing.
+                    if can_rebase and self.auto_rebase.attempt(pr, branches, now):
+                        rebased.add(pr.number)
+                        observations[-1].update(
+                            turn="author", reason="Forgejo required an update; waiting for the rebased head",
+                            trace=None,
+                        )
+                        continue
+                    if (
+                        replay_eligible and shared_branch
+                        and not self._automatic_restack_available(pr, restacks, git_conflict=False)
+                    ):
+                        self._record_rebase_blocker(pr, pulls, shared_branch=True, owner=owner, now=now)
+                except ForgejoMergeRebaseConflict as exc:
+                    if can_rebase and owner and route_verified_merge_conflict(self, pr, exc, owner, branches, now):
+                        approved_conflicts.add(pr.number)
+                        observations[-1].update(
+                            turn="author", reason="Approved pull request conflicts with its integration base; needs rebase",
+                            trace=None,
+                        )
+                        continue
+                    log.warning("%s could not auto-merge #%s into %s: %s", watch_id, pr.number, pr.base_ref, exc)
+            if merged:
+                # Use the confirmed landing immediately, not the stale poll that started this sweep.
+                changed.update(self._apply_host_merges(opened))
+                await self._reconcile_reviews(opened, now)
+                observations[-1].update(turn="merged", reason=f"Auto-merged into {pr.base_ref}", trace=None)
+            elif decision.dispatch or recovering:
                 ready.append((pr, reviews, ci_state, contexts, decision, observations[-1]))
+        # The merge-triggered full snapshot, not these branch tips alone, admits work.
+        ready = [item for item in ready if item[0].number not in changed]
         self.cases.replace_observations(watch_id, observations, now)
         requests = {request.pr: request for request in self.cases.open_review_requests(watch_id)}
         turns = {row["pr"]: row for row in observations}
@@ -234,6 +551,8 @@ class Reviewing:
                     now,
                     ambient=True,
                 )
+        # Retry previous publications before replay can create new pending routes.
+        self.repairs.retry_validations(frozenset(rebased))
         offers = []
         for item in ready:
             pr, reviews = item[:2]
@@ -245,7 +564,41 @@ class Reviewing:
                     self.cases.note(watch_id, pr.number, str(exc)[:300])
             else:
                 offers.append(self._request(*args))
+        pending_reviews = {case.pr for case in self.running()}
+        for pr, *_ in ready:
+            run = self.workflows.run(pr)
+            if not run or run.state == "running":
+                pending_reviews.add(pr.number)
+        await self.repairs.reconcile(
+            opened,
+            pending_reviews,
+            now,
+            deferred=frozenset(rebased | changed),
+            approved_conflicts=frozenset(approved_conflicts),
+        )
+        await self.service.reconcile_conversation_closures(now)
         self.service.offer(offers, now)
+
+    def _record_rebase_blocker(
+        self, pr: PullRequest, pulls: list[PullRequest], *, shared_branch: bool, owner: str | None, now: datetime
+    ) -> None:
+        if shared_branch:
+            blockers = sorted(other.number for other in pulls if shares_open_branch(pr, [other]))
+            reason = event_reason("stack_guard", "The head needs an update but is shared by other open PRs; coordinate the restack",
+                                  blocking_prs=blockers)
+        elif owner:
+            reason = event_reason("no_eligible_owner", "The recorded owner cannot receive automated conflict repair",
+                                  owner_job_id=owner)
+        else:
+            reason = event_reason("no_recorded_owner", "No recorded owner can receive automated conflict repair")
+        summary = f"PR #{pr.number} needs intervention: {reason['message']}"
+        with self.cases.db:
+            self.cases.record_pr_feed_fact(
+                self.config.id, pr.number, now, "pr_action_required",
+                [pr.number, *revision(pr).values(), reason],
+                {**self.pr_location(pr.number), **revision(pr), "reason": reason, "summary": summary,
+                 "outcome": "blocked", "action_required": True},
+            )
 
     def request_class(self, _case: Any) -> str:
         return "review"
@@ -271,6 +624,10 @@ class Reviewing:
         async def start(slot: int, now: datetime) -> dict[str, Any]:
             if future and not self.workflows.running_in(future[0]):
                 return {"activation_id": None, "reason": "flow was superseded while queued"}
+            current = self._observed_pulls.get(pr.number)
+            if self.snapshot_change(current, pr) or (not future and current and current.base_sha != pr.base_sha):
+                # A policy error after a successful poll may leave an offer from the previous sweep.
+                return {"activation_id": None, "reason": "review snapshot was superseded while queued"}
             remaining = int((expires_at - now).total_seconds()) if expires_at is not None else None
             if remaining is not None and remaining < 1:
                 return {"activation_id": None, "reason": "flow actor deadline elapsed in queue"}
@@ -377,6 +734,15 @@ class Reviewing:
                 )
         return ""
 
+    def _instruction_hints(self, trusted_sha: str) -> dict[str, Any]:
+        skill = self.config.skill
+        return {
+            "skill": skill if skill and self.checkout.has_blob(trusted_sha, skill) else "",
+            "instruction_files": [
+                path for path in ("CLAUDE.md", ".claude/CLAUDE.md") if self.checkout.has_blob(trusted_sha, path)
+            ],
+        }
+
     def actor_context(
         self,
         pr: PullRequest,
@@ -406,7 +772,7 @@ class Reviewing:
             "ci_state": ci_state,
             "ci_contexts": contexts[:24],
             "last_reviewed_sha": decision.last_reviewed_sha,
-            "skill": config.skill,
+            **self._instruction_hints(fetched.trusted_sha),
             "forge_access": forge_access,
             "body": pr.body[:16000],
             "reviews": [
@@ -415,6 +781,68 @@ class Reviewing:
             ],
             "requested_by": asked.requester if asked is not None else "",
             "request_note": asked.note[:6000] if asked is not None else "",
+        }
+
+    async def _ci_failure_tails(self, context: dict[str, Any]) -> list[dict[str, Any]]:
+        if not self.token:
+            return []
+        run_numbers = tuple(
+            failed_action_runs(
+                self.config.forgejo_url, self.config.repo, context["ci_contexts"], states=("failure", "error")
+            )
+        )
+        if not run_numbers:
+            return []
+        head = context["head_sha"]
+        key = (head, run_numbers)
+        cached = self._log_tails.get(key)
+        if cached and cached[0] > monotonic():
+            return cached[1]
+        try:
+            tails = await asyncio.wait_for(
+                asyncio.to_thread(self.forgejo.failed_job_log_tails, head, run_numbers), timeout=3
+            )
+        except (TimeoutError, ForgejoError, OSError):
+            tails = []
+        # A run can be retried at the same head, or its logs can become available later.
+        self._log_tails.pop(key, None)
+        self._log_tails[key] = (monotonic() + 60, tails)
+        if len(self._log_tails) > 128:
+            self._log_tails.pop(next(iter(self._log_tails)))
+        return tails
+
+    async def _review_snapshot(self, context: dict[str, Any]) -> dict[str, Any]:
+        # Use the actor's pins: a resumed review flow may still be reviewing its original
+        # merge base and trusted SHA even if the mutable refs have advanced since then.
+        old, new = context["merge_base"], context["head_sha"]
+        diff_stat = ""
+        diff_check = {"status": "unavailable", "output": ""}
+        for option in ("stat", "check"):
+            try:
+                result = self.checkout.review_diff(old, new, option)
+            except (CheckoutError, UnicodeError):
+                continue
+            if option == "stat" and result.returncode == 0:
+                diff_stat = _excerpt(result.stdout, max_bytes=16 * 1024, max_lines=120)
+            if option == "check" and result.returncode in (0, 2):
+                diff_check = {
+                    "status": "pass" if result.returncode == 0 else "fail",
+                    "output": _excerpt(result.stdout, max_bytes=8 * 1024, max_lines=40),
+                }
+
+        trusted_docs = []
+        paths = dict.fromkeys([context["skill"], *context["instruction_files"]])
+        for path in filter(None, paths):
+            try:
+                text = self.checkout.review_doc(context["trusted_sha"], path)
+            except (CheckoutError, UnicodeError):
+                continue
+            trusted_docs.append({"path": path, "text": _excerpt(text, max_bytes=24 * 1024)})
+        return {
+            "diff_stat": diff_stat,
+            "diff_check": diff_check,
+            "trusted_docs": trusted_docs,
+            "ci_failure_tails": await self._ci_failure_tails(context),
         }
 
     async def _dispatch(
@@ -437,10 +865,13 @@ class Reviewing:
         actor: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         config = self.config
+        if self.repairs.circuit_open(pr):
+            return {"activation_id": None, "reason": "review-repair circuit open"}
         if self.cases.pull_held(config.repo_key, pr.number):
             return {"activation_id": None, "reason": "pull request held by a Firestorm activation"}
         fetched = self.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
-        if fetched.head_sha != pr.head_sha or (future and fetched.base_sha != pr.base_sha):
+        # A workflow future already has a pinned patch; only its head needs to be checked out.
+        if fetched.head_sha != pr.head_sha:
             return {"activation_id": None, "reason": "head moved during the sweep"}
         attempt = self.cases.next_attempt(config.id, pr.number, pr.head_sha)
         activation_id = self.service.activation_id("cr", pr.number, pr.head_sha, attempt)
@@ -454,13 +885,22 @@ class Reviewing:
             fetched,
             forge_access=config.agent_token and future is None,
         )
+        if "instruction_files" not in context:  # A flow may have been pinned by an older dispatcher.
+            context = {**context, **self._instruction_hints(context["trusted_sha"])}
+        context = {**context, **await self._review_snapshot(context)}
         prompt = render_actor(template, context, inputs or {}, report_protocol) if template is not None else None
         self.service.workspace(slot, pr.head_sha)
         worktree = self.checkout.prepare_slot(slot, pr.head_sha)
         reason = await self.service.launch(
             activation_id=activation_id,
             task_ref=f"pr:{pr.number}@{pr.head_sha}",
-            tasking=f"Review #{pr.number} ({future[1]}): {pr.title}" if future else f"Review #{pr.number}: {pr.title}",
+            root_id=self.service.web_store.envelopes.pull_root(config.repo_key, config.repo, pr),
+            causes=(pull_cause(config.repo_key, pr.number),),
+            tasking=(
+                f"Acceptance review of #{pr.number}" if "original_assignment" in context
+                else f"Review #{pr.number} ({future[1]}): {pr.title}" if future
+                else f"Review #{pr.number}: {pr.title}"
+            ),
             worktree=worktree,
             context=context,
             now=now,
@@ -474,6 +914,7 @@ class Reviewing:
                 head_sha=pr.head_sha,
                 base_ref=pr.base_ref,
                 base_sha=fetched.base_sha,
+                patch_base_sha=fetched.merge_base,
                 attempt=attempt,
                 slot=slot,
                 now=now,
@@ -488,39 +929,365 @@ class Reviewing:
         )
         if reason:
             return {"activation_id": None, "reason": reason}
+        self._project_readiness(pr, now, "pending", contexts)
         return {"activation_id": activation_id, "reason": f"review started in slot {slot}"}
+
+    # -- commit statuses ----------------------------------------------------
+
+    def _projected(self, pr: PullRequest, context: str) -> Any:
+        return self.cases.projected_status(self.config.id, self.config.repo_key, pr, context)
+
+    def _project(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        context: str,
+        state: str,
+        description: str,
+        *,
+        contexts: list[dict[str, str]] | None = None,
+    ) -> bool:
+        description = description[:STATUS_DESCRIPTION_LIMIT]
+        target_url = pr.html_url or None
+        prior = self._projected(pr, context)
+        if prior and (prior.state, prior.description, prior.target_url) == (state, description, target_url):
+            live = next((row for row in contexts or () if row["context"] == context), {})
+            # A timed-out write may have reached Forgejo without updating our ack.
+            # Only non-green updates can use the ack without a live observation.
+            if (contexts is None and state != "success") or (
+                live.get("status"), live.get("description"), live.get("target_url") or None
+            ) == (state, description, target_url):
+                return True
+        try:
+            self.forgejo.set_commit_status(
+                pr.head_sha, context=context, state=state, description=description, target_url=target_url
+            )
+        except ForgejoError as exc:
+            log.warning(
+                "%s could not publish %s on #%s at %s: %s", self.config.id, context, pr.number, pr.head_sha, exc
+            )
+            return False
+        self.cases.record_projected_status(
+            self.config.id,
+            self.config.repo_key,
+            pr,
+            context,
+            state=state,
+            description=description,
+            target_url=target_url,
+            now=now,
+        )
+        return True
+
+    def _observed_review_state(self, pr: PullRequest, reviews: list[Review], run: Any) -> str | None:
+        # Reconcile using the current snapshot, not a possibly stale projection. Native
+        # reviews are independent evidence; no-verdict outcomes are durable locally.
+        result = json.loads(run.result_json or "{}") if run else {}
+        if (
+            run
+            and run.state in ("no_verdict", "posted")
+            and result.get("verdict") == "no_verdict"
+            and not result.get("acceptance")
+        ):
+            return "error"
+        latest = self.cases.q.latest_review_case_at_head(watch_id=self.config.id, pr=pr.number, head_sha=pr.head_sha)
+        if not run and latest and latest.state == "no_verdict" and pr.base_ref == latest.base_ref:
+            return "error"
+        if reviews:
+            verdict = verdicts_at_head(reviews, pr.head_sha, frozenset()).get(self.config.login)
+            if verdict:
+                return "success" if verdict.state == "APPROVED" else "failure"
+        if latest and latest.state == "running" and pr.base_ref == latest.base_ref:
+            return "pending"
+        return None
+
+    def _project_readiness(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        review: str,
+        contexts: list[dict[str, str]] | None,
+        *,
+        handoff: str | None = None,
+    ) -> str | None:
+        if self.config.dry_run or not pr.head_sha:
+            return None
+        published = self._project(
+            pr, now, REVIEW_CONTEXT, review, handoff or REVIEW_DESCRIPTIONS[review], contexts=contexts
+        )
+        ci = ci_verdict(contexts or [])
+        acceptance = next((row["status"] for row in contexts or () if row["context"] == ACCEPTANCE_CONTEXT), None)
+        if self.workflows.requires_acceptance():
+            # The absence of a Forgejo status is opt-out *only* when the trusted flow did not opt in.
+            # A prior green status on this commit can also belong to a different base or PR.
+            acceptance = self.workflows.acceptance_state(pr)
+            description = {"success": "Accepted", "failure": "Acceptance rejected", "pending": "Waiting for acceptance"}
+            if not self._project(pr, now, ACCEPTANCE_CONTEXT, acceptance, description[acceptance], contexts=contexts):
+                acceptance = "pending"
+        if pr.state != "open" or pr.merged or pr.wip:
+            state, reason = "pending", "Pull request must be open and non-draft"
+        elif review == "failure":
+            state, reason = "failure", REVIEW_DESCRIPTIONS[review]
+        elif acceptance in ("failure", "error"):
+            state, reason = "failure", "Acceptance failed"
+        elif ci in ("failure", "error"):
+            state, reason = "failure", "Repository CI failed"
+        elif not published:
+            state, reason = "pending", "Technical review status not published"
+        elif review != "success":
+            state, reason = "pending", REVIEW_DESCRIPTIONS[review]
+        elif acceptance not in (None, "success"):
+            state, reason = "pending", "Waiting for acceptance"
+        elif ci != "success":
+            state, reason = "pending", "Waiting for successful repository CI"
+        else:
+            state, reason = "success", "Technical review, acceptance (if present), and repository CI passed"
+        return state if self._project(pr, now, READY_CONTEXT, state, reason, contexts=contexts) else None
+
+    def _status_after_verdict(
+        self, pr: PullRequest, now: datetime, verdict: str, *, legacy_case: Any = None,
+    ) -> None:
+        if self.config.dry_run or not pr.head_sha:
+            return
+        try:
+            _, contexts = self.forgejo.ci(pr.head_sha)
+        except ForgejoError as exc:
+            log.warning("%s could not read CI for #%s at %s: %s", self.config.id, pr.number, pr.head_sha, exc)
+            contexts = None  # Keep publishing the technical verdict; unobserved CI cannot authorize a merge.
+        ready = self._project_readiness(pr, now, REVIEW_STATES[verdict], contexts)
+        if ready == "success":
+            try:
+                self._maybe_auto_merge(pr, now, ready=ready, legacy_case=legacy_case)
+            except (ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict):
+                pass  # Only a sweep checks sibling branches and managed restacks before a rebase or repair.
+
+    # -- merges and detached conversation ownership --------------------------
+
+    def _merge_candidate(self, pr: PullRequest, now: datetime) -> bool:
+        config = self.config
+        return (
+            not config.dry_run
+            and pr.base_repo == config.repo
+            and pr.base_ref in config.auto_merge_bases
+            and not human_gated_ref(pr.base_ref, config.trusted_ref)
+            and pr.state == "open"
+            and not pr.merged
+            and pr.mergeable is True
+            and not pr.wip
+            and bool(pr.head_sha)
+            and not self.cases.pull_held(config.repo_key, pr.number)
+            and not hold(pr, now=now, policy=config.policy)[1]
+            # Forgejo's automatic merge can also delete the repair's branch.
+            and not self.service.web_store.q.active_repair_on_branch(repo=config.repo_key, branch=pr.head_ref)
+        )
+
+    def _maybe_auto_merge(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        *,
+        ready: str | None = None,
+        legacy_case: Any = None,
+        handoff: str | None = None,
+    ) -> bool:
+        config = self.config
+        # Recheck even when a caller hands us a config that bypassed normal loading.
+        validate_auto_merge_bases(config.auto_merge_bases, config.trusted_ref)
+        if ready != "success" or not self._merge_candidate(pr, now):
+            return False
+        try:
+            live = self.forgejo.pull(pr.number)
+            if not self._merge_candidate(live, now) or (live.head_sha, live.base_ref, live.base_sha) != (
+                pr.head_sha,
+                pr.base_ref,
+                pr.base_sha,
+            ):
+                if handoff:
+                    self._project_readiness(pr, now, "pending", None)
+                return False
+            # Publication precedes saving the legacy case's forge review ID. Check that
+            # snapshot explicitly when merging immediately, before it can be found by ID.
+            if legacy_case is not None and not self.legacy_base_matches(live, legacy_case):
+                return False
+            # A dismissal, CI rerun, or acceptance rejection can arrive without moving the head.
+            reviews, _ = self._current_reviews(live, self.forgejo.reviews(live.number), for_merge=True)
+            run = self.workflows.run(live)
+            review = self._observed_review_state(live, reviews, run)
+            protected = self._managed_scope()[1] if handoff else set()
+            if handoff and review is None and not run:
+                if self.auto_rebase.carried_approval(live, protected, now) == handoff:
+                    review = "success"
+            elif review == "success":
+                handoff = None  # A direct approval supersedes the handoff.
+            if review != "success":
+                if handoff:
+                    # Invalidate the just-published projection if the approval was revoked in this sweep.
+                    self._project_readiness(live, now, review or "pending", None)
+                return False
+            _, contexts = self.forgejo.ci(live.head_sha)
+            if self._project_readiness(live, now, "success", contexts, handoff=handoff) != "success":
+                return False
+            # CI/status I/O can race another landing on the integration branch. Re-read
+            # the approval and target tip last. Only Forgejo can close the remaining
+            # race between this read and the merge, since its API pins only the head.
+            if handoff and self.auto_rebase.carried_approval(live, protected, now, landing=True) != handoff:
+                self._project_readiness(pr, now, "pending", None)
+                return False
+            # Forgejo checks merge permission and branch protection using this credential.
+            # Never force a merge or queue one whose base or approved head could change later.
+            self.forgejo.merge(
+                live.number,
+                head_sha=live.head_sha,
+                message="",
+                style=config.auto_merge_method,
+                delete_branch_after_merge=True,
+            )
+        except (ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict):
+            raise  # The sweep handles these specific rejections before the ordinary failure path.
+        except (CheckoutError, ForgejoError) as exc:
+            log.warning("%s could not auto-merge #%s into %s: %s", config.id, pr.number, pr.base_ref, exc)
+            return False
+        record_host_merge(
+            self.service.web_store.topics, config, self.forgejo, live, now, method=config.auto_merge_method
+        )
+        self.cases.record_review_merge(config.id, live, now, method=config.auto_merge_method)
+        self._host_merges[live.number] = live
+        self.service.notify_review_merge(live)
+        self.repairs.observe_owner(replace(live, state="closed", merged=True))
+        return True
+
+    def _apply_host_merges(self, opened: dict[int, PullRequest]) -> set[int]:
+        """Overlay confirmed local landings only; don't use them to admit actors."""
+        merged, self._host_merges = self._host_merges, {}
+        changed = set(merged)
+        branches = {(pr.base_repo, pr.base_ref) for pr in merged.values()}
+        for number in merged:
+            if (pr := opened.get(number)) and pr.head_sha == merged[number].head_sha:
+                opened.pop(number)
+        for repo, branch in branches:
+            affected = [
+                pr
+                for pr in opened.values()
+                if (repo, branch)
+                in {
+                    (pr.head_repo, pr.head_ref),
+                    (pr.base_repo, pr.base_ref),
+                }
+            ]
+            if not affected:
+                continue
+            try:
+                tip = self.forgejo.branch_head(branch)
+            except ForgejoError:
+                continue  # The normal merge-triggered sweep will retry the full PR snapshot.
+            if not tip:
+                continue
+            for pr in affected:
+                head = tip if (repo, branch) == (pr.head_repo, pr.head_ref) else pr.head_sha
+                base = tip if (repo, branch) == (pr.base_repo, pr.base_ref) else pr.base_sha
+                if (head, base) != (pr.head_sha, pr.base_sha):
+                    opened[pr.number] = replace(pr, head_sha=head, base_sha=base)
+                    changed.add(pr.number)
+        return changed
+
+    def _observe_closed_pulls(self, opened: dict[int, PullRequest], now: datetime) -> dict[int, PullRequest]:
+        config = self.config
+        watch_id, topics = config.id, self.service.web_store.topics
+        previous = {row.pr for row in self.cases.q.observations(watch_id=watch_id)}
+        pending = topics.pending_pr_merges(config.forgejo_url, config.repo)
+        closed = {}
+        for number in sorted((previous | pending) - opened.keys()):
+            try:
+                pr = self.forgejo.pull(number)
+            except ForgejoError as exc:
+                if exc.status != 404:
+                    raise  # Keep the previous observation so the next sweep can retry.
+                continue
+            if pr.state != "open" or pr.merged:
+                closed[number] = pr
+            self.repairs.observe_owner(pr)
+            if pr.merged:
+                topics.pr_merged(config.forgejo_url, config.repo, pr, now, watch_id=watch_id)
+                self.cases.record_review_merge(watch_id, pr, now)
+            elif pr.state != "open" and not self.config.dry_run and self._projected(pr, READY_CONTEXT):
+                self._project(pr, now, READY_CONTEXT, "pending", "Pull request is not open")
+        return closed
 
     # -- what becomes of a verdict -------------------------------------------
 
-    def _base_only_advanced(self, pr: Any, case: Any) -> bool:
-        """Whether the base moved only forward from what was reviewed, as a working branch does when
-        its supervisor merges another pull request into it: the diff the critic read is unchanged.
-        A base rewritten under it, or one whose history cannot be read, is not."""
-        if not pr.mergeable and self.checkout.pull_merges_cleanly(pr, self.config.trusted_ref) is not True:
-            return False
-        known = self.checkout.merge_base(case.base_sha, pr.base_sha)
-        if known is not None:
-            return known == case.base_sha
-        try:
-            self.checkout.fetch(pr.number, pr.base_ref, self.config.trusted_ref)
-        except (CheckoutError, ForgejoError):
-            return False
-        return self.checkout.merge_base(case.base_sha, pr.base_sha) == case.base_sha
+    def acceptance_assignment(self, pr: PullRequest) -> dict[str, str] | None:
+        if (pr.head_repo, pr.base_repo) != (self.config.repo, self.config.repo):
+            return None
+        return self.service.web_store.pr_original_assignment(self.config.repo_key, pr.number)
 
-    def _superseded(self, pr: PullRequest, case: Any, now: datetime) -> bool:
-        return (
-            pr.state != "open"
-            or pr.merged
-            or pr.wip
-            or hold(pr, now=now, policy=self.config.policy)[1]
-            or pr.head_sha != case.head_sha
-            or pr.base_ref != case.base_ref
-            or (
-                pr.base_ref != self.config.trusted_ref
-                and pr.base_sha != case.base_sha
-                and not self._base_only_advanced(pr, case)
+    def route_acceptance_decision(
+        self, pr: PullRequest, owner_job_id: str, report: dict[str, Any], *, base_sha: str,
+        prior_consultation_id: str | None = None,
+    ) -> str | None:
+        """Hand the ambiguity to the recorded owner, never to the repair policy."""
+        if self.config.dry_run or not (assignment := self.acceptance_assignment(pr)):
+            return None
+        if assignment["owner_job_id"] != owner_job_id:
+            return None
+        return self.service.web_store.open_acceptance_consultation(
+            self.config.repo_key, pr, owner_job_id, base_sha=base_sha,
+            summary=report["summary"], decision_needed=report["decision_needed"],
+            prior_consultation_id=prior_consultation_id,
+        )
+
+    def _current_reviews(
+        self, pr: PullRequest, reviews: list[Review], *, for_merge: bool = False,
+    ) -> tuple[list[Review], frozenset[str]]:
+        """Keep reviews at this head on the same target; merging needs stronger evidence."""
+        stale = {
+            case.review_id: case.activation_id
+            for case in self.cases.q.published_review_cases_at_head(
+                watch_id=self.config.id, pr=pr.number, head_sha=pr.head_sha,
+            )
+            if pr.base_ref != case.base_ref or (for_merge and not self.legacy_base_matches(pr, case))
+        }
+        current = self.workflows.current_reviews(pr, reviews, for_merge=for_merge)
+        return [
+            review for review in current if review.user != self.config.login or review.id not in stale
+        ], frozenset(stale.values())
+
+    def legacy_base_matches(self, pr: PullRequest, case: Any) -> bool:
+        return legacy_base_matches(pr, case, self.checkout, self.config.trusted_ref)
+
+    @staticmethod
+    def snapshot_change(pr: PullRequest | None, pinned: Any) -> str | None:
+        # These are cancellation triggers, not PR event evidence classifiers.
+        if pr is None:
+            return "pr_no_longer_observed"
+        if pr.state != "open" or pr.merged:
+            return "pr_closed"
+        if pr.base_ref != pinned.base_ref:
+            return "base_retargeted"
+        if pr.head_sha and pr.head_sha != pinned.head_sha:
+            return "head_moved"
+        return None
+
+    def patch_changed(self, pr: PullRequest, case: Any) -> bool:
+        return bool(
+            pr.head_sha
+            and self.snapshot_change(pr, case) is None
+            and reviewed_patch_changed(
+                pr, case.base_sha, case.patch_base_sha, self.checkout, self.config.trusted_ref,
             )
         )
+
+    def _superseded(self, pr: PullRequest, case: Any, now: datetime) -> bool:
+        return bool(
+            self.snapshot_change(pr, case)
+            or not pr.head_sha
+            or pr.wip
+            or hold(pr, now=now, policy=self.config.policy)[1]
+        )
+
+    async def retire_inactive(self, case: Any, now: datetime) -> dict[str, Any] | None:
+        if reason := self.workflows.inactive_reason(case.activation_id):
+            return await self._preempt(case, now, reason=reason)
+        return None
 
     async def _preempt(
         self,
@@ -528,33 +1295,61 @@ class Reviewing:
         now: datetime,
         asked: Any = None,
         *,
-        reason: str = "superseded during review",
+        reason: str,
         state: str = "stale",
+        current: PullRequest | None = None,
     ) -> dict[str, Any]:
-        """Fence the exact superseded activation before reusing its slot."""
-        socket = self.service.instance_root / "driver" / case.activation_id / "driver.sock"
-        client = self.service.driver(socket)
-        try:
-            if (await client.summary()).get("agent_phase") != "settled":
-                await client.interrupt_activation(
-                    activation_id=case.activation_id,
-                    outcome="cancelled",
-                    role=self.config.role,
-                    task_revision=None,
-                    task_ref=f"pr:{case.pr}@{case.head_sha}",
-                )
-        except (OSError, RuntimeError):
-            pass  # Close keeps the workspace leased until the runner accepts shutdown.
-        outcome = await self.service.close(case.activation_id, state, now, detail=reason)
+        """Fence the answer durably before interrupting the runner."""
+        detail = f"superseded during review: {reason}" if state == "stale" else reason
+        metadata = {"pr_detail": self.stale_detail(case, current)} if state == "stale" else {}
+        outcome = await self.service.close(
+            case.activation_id,
+            state,
+            now,
+            detail=detail,
+            cancellation_reason=reason if state == "stale" else None,
+            **metadata,
+        )
         if asked is not None:
             self.cases.tell_requester(
                 asked,
                 "stale",
-                f"Review of #{case.pr} at {case.head_sha[:10]}: not posted: the pull request moved.",
+                f"Review of #{case.pr} at {case.head_sha[:10]}: not posted: the pinned revision is no longer current.",
                 now,
                 ambient=True,
             )
         return outcome
+
+    def _consult_on_repeat_finding(self, case: Any, pr: PullRequest, match: dict[str, Any], body: str) -> None:
+        web, watch_id = self.service.web_store, self.config.id
+        owner = self.repairs.observe_owner(pr)
+        owner_session = next(iter(web.sessions(owner)), None) if owner else None
+        session_id = case.activation_id
+        if owner_session:
+            watch_id, session_id = owner, owner_session["id"]
+        elif not web.session(session_id):
+            # Flow runs are not sessions. Prefer a critic's session for the watch's question.
+            for future in self.cases.q.workflow_futures(run_id=case.activation_id):
+                if web.session(future.activation_id):
+                    session_id = future.activation_id
+                    break
+        web.consult_on_repeat_review_finding(
+            repo=self.config.repo_key, pr=pr.number, job_id=watch_id, session_id=session_id, match=match,
+            withheld_body=body,
+        )
+
+    def recover_review_findings(self, pr: int, posted: Review, now: datetime) -> None:
+        """Backfill the effect if the process stopped after Forgejo accepted the post."""
+        repo = self.config.repo_key
+        if self.cases.q.recorded_review_findings(repo=repo, pr_number=pr, review_id=posted.id):
+            return
+        findings = extract_findings(posted.body)
+        if findings:
+            client = self.finding_embeddings
+            vectors = client.embed(findings) if client else None
+            self.cases.record_review_findings(
+                repo, pr, posted.commit_id, posted.id, findings, vectors, client.space if client else None, now,
+            )
 
     def _post(
         self,
@@ -566,17 +1361,54 @@ class Reviewing:
         sign: bool | None = None,
         event: str | None = None,
         manifest_id: str | None = None,
+        dry_run: bool = False,
+        require_exact_base: bool = False,
     ) -> dict[str, Any]:
         """Post one verdict if its pull request still is what was reviewed. Raises ForgejoError."""
+        def superseded(current: PullRequest) -> bool:
+            if self._superseded(current, case, now):
+                return True
+            return current.base_sha != case.base_sha if require_exact_base else self.patch_changed(current, case)
+
         config = self.config
         pr = pr or self.forgejo.pull(case.pr)
+        if self.repairs.circuit_open(pr):
+            return {"state": "held", "detail": "review-repair circuit open"}
         if self.cases.pull_held(config.repo_key, pr.number):
             return {"state": "held", "detail": "publication held by a Firestorm activation"}
-        if self._superseded(pr, case, now):
-            return {"state": "stale", "detail": "pull request moved before the verdict could be posted"}
-        if config.dry_run:
+        if superseded(pr):
+            return {
+                "state": "stale", "detail": "pull request moved before the verdict could be posted",
+                "pr_detail": self.stale_detail(case, pr),
+            }
+        # A live safety veto applies even to runs that started with publication enabled.
+        if dry_run or config.dry_run:
             return {"state": "held", "detail": review["summary"]}
         body = review["body"]
+        event = event or EVENTS[review["verdict"]]
+        client, findings, vectors = self.finding_embeddings, [], None
+        if event == "REQUEST_CHANGES":
+            # A replay cannot undo a durable rejection if the embedding endpoint goes down.
+            rejected = self.cases.review_finding_rejection(case.activation_id)
+            if rejected is None:
+                findings = extract_findings(body)
+                if client and findings:
+                    vectors = client.embed(findings)
+                    # Recheck the publication snapshot and holds after the slow embedding request.
+                    current = self.forgejo.pull(pr.number)
+                    if superseded(current) or self.cases.pull_held(config.repo_key, pr.number):
+                        return {
+                            "state": "stale", "detail": "pull request moved or was held during similarity check",
+                            "pr_detail": self.stale_detail(case, current),
+                        }
+                    pr = current
+                    if vectors:
+                        prior = self.cases.prior_review_findings(config.repo_key, pr.number, case.head_sha, client.space)
+                        if match := client.best_match(findings, vectors, prior):
+                            rejected = self.cases.record_review_finding_rejection(config.id, config.repo_key, case, match, now)
+            if rejected is not None:
+                self._consult_on_repeat_finding(case, pr, rejected, body)
+                return {"state": "duplicate_finding", "detail": "repeat blocking finding withheld for owner decision"}
         if sign if sign is not None else config.sign_reviews:
             # What this review was launched with, not what the job runs on by now. A review
             # started by a release that kept no such record is signed with what is known.
@@ -588,7 +1420,6 @@ class Reviewing:
                 revision = f"bundle {source[:19]}" if source else f"workflow r{packet['graph_revision']}"
                 launched = f" · {actor['provider']}/{actor['model']} · {revision}"
             body += f"\n\n<sub>firestorm {config.id} · {case.activation_id}{launched}</sub>"
-        event = event or EVENTS[review["verdict"]]
         posted = self.forgejo.post_review(case.pr, event=event, commit_id=case.head_sha, body=body)
         if posted.user != config.login or posted.state != event or posted.commit_id != case.head_sha:
             return {
@@ -597,17 +1428,32 @@ class Reviewing:
                 "review_url": posted.html_url,
                 "detail": "forge recorded a different reviewer, state or commit",
             }
+        if findings:
+            self.cases.record_review_findings(
+                config.repo_key, case.pr, case.head_sha, posted.id, findings, vectors, client.space if client else None, now,
+            )
+        self._status_after_verdict(pr, now, review["verdict"], legacy_case=case if manifest_id is None else None)
         return {"state": "posted", "review_id": posted.id, "review_url": posted.html_url, "detail": review["summary"]}
 
     async def deliver(self, case: Any, review: dict[str, Any], now: datetime) -> dict[str, Any]:
-        if self.cases.q.workflow_future(activation_id=case.activation_id):
+        if future := self.cases.q.workflow_future(activation_id=case.activation_id):
             if self.workflows.expired(case.activation_id, now, received_at=review.get("created_at")):
                 return await self.service.close(
                     case.activation_id, "expired", now, detail="flow actor deadline elapsed"
                 )
-            state = "reported" if review["report"] is not None else "failed"
+            report = review["report"]
+            if report is not None and report.get("lens", future.future_key) != future.future_key:
+                return await self.service.close(case.activation_id, "failed", now, detail="report named a different lens")
+            state = "reported" if report is not None else "failed"
             return await self.service.close(case.activation_id, state, now, detail=review["summary"])
         if review["verdict"] == "no_verdict":
+            if not self.config.dry_run:
+                try:
+                    pr = self.forgejo.pull(case.pr)
+                    if not self._superseded(pr, case, now):
+                        self._status_after_verdict(pr, now, "no_verdict")
+                except ForgejoError as exc:
+                    log.warning("%s could not check #%s for no-verdict publication: %s", self.config.id, case.pr, exc)
             self._answer(case, review, "no_verdict", None, now)
             return await self.service.close(
                 case.activation_id, "no_verdict", now, verdict="no_verdict", detail=review["summary"]
@@ -619,6 +1465,8 @@ class Reviewing:
             # Left running: the verdict is durable and the next tick tries again.
             return {"activation_id": case.activation_id, "state": "running", "detail": str(exc)[:300]}
         self._answer(case, review, outcome["state"], outcome.get("review_url"), now, pr=pr)
+        if outcome["state"] == "posted":
+            self.repairs.route(pr, review, outcome, base_sha=case.base_sha, patch_base_sha=case.patch_base_sha)
         return await self.service.close(
             case.activation_id, outcome.pop("state"), now, verdict=review["verdict"], **outcome
         )
@@ -679,9 +1527,11 @@ class Reviewing:
             "stale": "not posted: the pull request moved",
             "failed": "not posted: the forge refused it",
             "no_verdict": "no verdict",
+            "needs_decision": "not posted: owner decision required",
             "withheld": "not posted by the flow",
+            "duplicate_finding": "repeat blocking finding withheld for owner decision",
         }.get(state, state)
-        ambient = state in ("held", "stale") or (
+        ambient = state in ("held", "stale", "duplicate_finding") or (
             state == "posted" and pr is not None and self._automatic_answer(asked.requester, pr, review["verdict"])
         )
         self.cases.tell_requester(
@@ -691,8 +1541,9 @@ class Reviewing:
             f"{review['verdict']} ({posted}{', ' + url if url else ''}). {review['summary']}"
             + ("\n\n" + review["body"][:6000] if include_body else ""),
             now,
-            close=state in ("posted", "no_verdict", "withheld"),
+            close=state in ("posted", "no_verdict", "needs_decision", "withheld", "duplicate_finding"),
             ambient=ambient,
+            root_id=self.service.web_store.envelopes.cause(pull_cause(self.config.repo_key, case.pr)),
         )
 
     def free(self, activation_id: str) -> None:
@@ -708,18 +1559,29 @@ class Reviewing:
         for case in self.cases.held(self.config.id):
             review = self.result(case.activation_id)
             try:
-                pr = self.forgejo.pull(case.pr) if review else None
-                outcome = (
-                    self._post(case, review, now, pr)
-                    if review
-                    else {"state": "failed", "detail": "held verdict is no longer on record"}
-                )
+                # Do not replay a held verdict whose patch the sweep already proved stale.
+                # _post checks the live snapshot again for moves since the sweep.
+                pr = self._observed_pulls.get(case.pr)
+                if pr and self.patch_changed(pr, case):
+                    outcome = {
+                        "state": "stale",
+                        "detail": "superseded during review: patch_changed",
+                        "pr_detail": self.stale_detail(case, pr),
+                    }
+                elif review:
+                    pr = self.forgejo.pull(case.pr)
+                    outcome = self._post(case, review, now, pr)
+                else:
+                    outcome = {"state": "failed", "detail": "held verdict is no longer on record"}
             except ForgejoError:
                 continue
+            if review and pr and outcome["state"] == "posted":
+                self.repairs.route(pr, review, outcome, base_sha=case.base_sha, patch_base_sha=case.patch_base_sha)
             state = outcome.pop("state")
             if (state, outcome.get("detail")) == (case.state, case.detail):
                 continue
-            self.cases.release_held(case.activation_id, state, now=now, **outcome)
+            detail = self.pr_location(case.pr) | {"outcome": state} | (outcome.pop("pr_detail", None) or {})
+            self.cases.release_held(case.activation_id, state, now=now, pr_detail=detail, **outcome)
             if review and state != case.state:
                 self._answer(case, review, state, outcome.get("review_url"), now, pr=pr)
             if state != case.state:

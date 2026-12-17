@@ -1,6 +1,16 @@
 # Storms and the Storm Starlark API
 
-A **storm** is a managed line of agentic work in Firestorm: an autonomous coordinator (`prime`) driving a goal across working branches, pull requests, and tracked burndown ledgers; an interactive coding or investigation conversation (`implementer`); an instance-wide operator session (`summit` / Apex); or a standing watch (`review_minion`, `mend_minion`, `rebase_minion`, `watchdog_minion`).
+A **storm** is a managed line of autonomous agentic work in Firestorm defined in Starlark: a goal-driven coordinator (`prime`) driving work across branches, pull requests, and tracked burndown ledgers, or a standing watch (`review_minion`, `mend_minion`, `rebase_minion`, `watchdog_minion`).
+
+**Detached chat sessions** (`/conversations/{id}`) are separate from storms and are the default when starting a new session in a project. A project may have zero `Stormfile`s and zero storms bound to it — chat sessions still launch and operate cleanly without attaching to or displaying any storm.
+
+### Product Flow
+
+1. **Cold boot:** Start Firestorm with zero projects and zero storms.
+2. **Configure a project:** Register a host checkout path (origin supplies forge, repo, and `trusted_ref`). Set `stormfile_path` to `.firestorm` for repo-level storms, or leave it empty for a chat-only project.
+3. **Start a detached chat session (default):** Opens `/conversations/{id}` on its own branch with coding tools (`read/edit/write/bash`) **and** Apex control-plane tools (`firestorm_look`, `firestorm_supervise`, `firestorm_bundles`).
+4. **Author Stormfiles on the trusted branch (or apply global storm graphs):** Use `storm.current_repo()` and `load()` to declare standing watches and repo-scoped templates. The dispatcher reconciles changes from that branch automatically.
+5. **Launch and iterate:** Explicitly launch storms against a repo-scoped or global Starlark template and steer/inspect them from your detached chat session.
 
 This document covers the two halves of working with storms:
 
@@ -11,26 +21,91 @@ For general Starlark DSL design principles across this monorepo, see [`docs/star
 
 ---
 
-## 1. Storm Starlark (`Stormfile` & `defs/*.star`)
+## 1. Storm Starlark
+
+### Repo-level layout
+
+Set the project's **Stormfile path** in [Projects](/projects) to `.firestorm`. A typical layout:
+
+```text
+.firestorm/
+  review.star
+  mend.star
+  defs/
+    helper.star
+```
+
+Firestorm discovers top-level `*.star` files in filename order, plus a file named `Stormfile`
+if present. It skips `_*.star` helpers and does not descend into subdirectories. Load helpers
+explicitly with `load(".firestorm/defs/helper.star", "symbol")`, and load Firestorm's packaged rules
+with labels such as `@firestorm//defs:minions.star`. Each entrypoint calls `storm.apply(...)` once;
+all its flowsets and triggers go into one bundle. Flowset names and flow target names cannot
+collide across files. If compilation fails, reconciliation leaves the previously applied bundle in place.
+
+A missing directory on the trusted branch, or one with no committed entrypoints, reconciles to zero
+storms. Keep entrypoints out of Git's `export-ignore` rules: if staging omits a committed
+entrypoint, reconciliation reports an error and keeps the active bundle.
+A single-file path such as `Stormfile` or `.firestorm/review.star` still evaluates just that file.
+An empty path never discovers either layout, even if both exist.
 
 ### Evaluation & Content-Addressed Bundles
 
 Evaluating a `Stormfile` executes zero side effects, opens zero network connections, and resolves zero secrets:
 
 1. **Hermetic evaluation (`firestorm-bundle check` / `build`):**
-   - Evaluates the `Stormfile` and its `load()`ed `.star` libraries in a restricted, deterministic Starlark sandbox (no inline SQL anywhere in `.star` or `.py`, enforced by `test_inline_sql`).
+   - Evaluates each entrypoint and its `load()`ed `.star` libraries in a restricted, deterministic Starlark sandbox (no inline SQL anywhere in `.star` or `.py`, enforced by `test_inline_sql`).
    - Validates every `storm.rule` target's attributes against its `attr.*` schema.
    - Hashes and embeds referenced prompt files (`storm.prompt`) into content-addressed bundle layers (`sha256:<hex>`), statically checking every Jinja2 template variable against the rule's declared `inputs` contract.
    - Preserves secrets (`storm.env_secret`, `storm.onepassword`) as symbolic descriptors—never plaintext—inside the manifest.
 2. **Host-side installation & live revisioning (`firestorm-bundle apply` & `revise_*`):**
    - Verifies that every referenced environment variable and `op://` item resolves on the host before writing `<instance>/bundles/<digest>` and advancing `<instance>/bundles/active/<flowset>.json`.
-   - Running activations stay pinned to the immutable `manifest_id` they launched with. Live edits to an actor's prompt, model, tier, thinking budget, timeouts, or pool capacity construct a new content-addressed bundle naming `parent` in `manifest.revisions` and atomically swing the active pointer.
+   - Running activations keep the settings they launched with. The legacy `revise_*` tools construct a new content-addressed bundle and swing the active pointer; settings declared with `storm.param` instead use the durable override layer below.
 
 ```sh
-bazel run //projects/firestorm:firestorm-bundle -- check path/to/Stormfile
+bazel run //projects/firestorm:firestorm-bundle -- check path/to/repo/.firestorm
 bazel run //projects/firestorm:firestorm-bundle -- build path/to/Stormfile -o .tmp/session/bundle
-bazel run //projects/firestorm:firestorm-bundle -- apply path/to/Stormfile --instance "$FIRESTORM_INSTANCE_ROOT" --env-file ~/.config/firestorm/firestorm-review.env
+bazel run //projects/firestorm:firestorm-bundle -- apply path/to/repo/.firestorm --instance "$FIRESTORM_INSTANCE_ROOT" --env-file ~/.config/firestorm/firestorm-review.env
 ```
+
+### Dynamic parameters
+
+Declare a parameter once and pass it directly as a value, rather than using it in Starlark control flow:
+
+```starlark
+slots = storm.param("review-slots", "int", 3, min = 1, max = 8, doc = "Concurrent review turns.")
+engine = storm.param(
+    "review-engine", "model", storm.model("openai/gpt-6.2-sol", thinking = "high"),
+    allowed = [storm.model("openai/gpt-6.2-sol", thinking = "high"), "openai/gpt-6.1-sol"],
+)
+# Pass slots to review_minion(slots = slots) and engine to storm.actor(model = engine).
+```
+
+`storm.param(name, kind, default, min=None, max=None, allowed=None, doc="")` supports `int`,
+`float`, `bool`, `string`, and `model`. Numeric bounds are inclusive; field constraints also
+apply (for example, review slots must be at least one). A string `allowed` list is an enum.
+In a model `allowed` list, a ref string permits that model at any supported effort, while
+`storm.model(...)` permits only that ref and effort. Runtime model selections cannot change
+an actor's tier or provider-specific parameters.
+
+Parameters can be bound to actor model fields, prime allocation tokens with fixed bucket limits,
+and operational scalar attributes (custom rules opt in with `attr.int(tunable = True)` or the
+corresponding `attr.float`, `attr.bool`, or `attr.string`). Repository trust, mounts, secrets,
+and other structural fields are not runtime inputs. Definitions and defaults come from the active
+trusted bundle; overrides apply only to a job and its copy of its referenced targets, not to other
+jobs using the same template or minion.
+
+Use **Dynamic parameters** in job settings, or `GET /api/jobs/{id}/params` to see each parameter's
+schema, override, effective value, and status. `PATCH` accepts e.g.
+`{"values":{"review-slots":5},"reason":"More reviewer quota"}`; model values use
+`{"ref":"provider/model","thinking":"high"}`. The whole patch must validate before any write.
+Optionally include `expires_at` as a future ISO 8601 timestamp with a time zone. Use
+`DELETE /api/jobs/{id}/params/{name}` to reset to the trunk default or remove an orphaned override.
+
+Overrides live in the console's state database, not the bundle. The dispatcher picks them up on
+rebind without restarting running agents. If trunk tightens the schema, out-of-range numbers are
+clamped and incompatible values fall back to the new default (`clamped`). If trunk removes the
+parameter, its override is `orphaned` and has no effect. Reconciliation never rewrites the saved
+value; if trunk relaxes the constraints again, an unexpired override can take effect again.
 
 ### Four-Section `Stormfile` Layout
 
@@ -126,7 +201,8 @@ storm.apply([
 
 | Constructor | Signature | Purpose |
 | --- | --- | --- |
-| `storm.repo` | `(name, forge, repo, clone, trusted_ref = "trunk")` | Declare a Git repository (`owner/name`) and its trusted base ref. |
+| `storm.repo` | `(name, forge, repo, clone, trusted_ref = "trunk")` | Declare a concrete Git repository (`owner/name`) and its trusted base ref. |
+| `storm.current_repo` | `()` | Return the registered project's `git_repo` descriptor when evaluating a project's `Stormfile` from `trunk`. |
 | `storm.mount` | `(path, read_only = True)` | Bind an absolute host path into sandboxed activations. |
 | `storm.identity` | `(login, token, name = None, email = None)` | Forge account and secret token used for commits, PRs, and reviews. |
 | `storm.env_secret` | `(var_name)` | Reference a host environment variable resolved only at apply/launch. |
@@ -146,7 +222,7 @@ storm.apply([
 | `storm.webhook` | `(repo, events)` | Forgejo webhook trigger matching `events`. |
 | `storm.view` | `(name, source, every, doc = "")` | Periodic read-only source projection (for example `chit_frontier`). |
 | `storm.flowset` | `(name, flows, triggers = [], views = [], pipeline = [])` | Group targets, triggers, and views and run `pipeline` transforms over every target. |
-| `storm.apply` | `(flowsets)` | Terminal declaration (called once in the root `Stormfile`; inert in `load()`ed modules). |
+| `storm.apply` | `(flowsets)` | Terminal declaration (called once per entrypoint; not allowed in `load()`ed modules during compilation). |
 
 #### `duration.*`, `source.*`, and `attr.*`
 
@@ -170,6 +246,80 @@ Load these constructors from `//projects/firestorm/defs:minions.star`.
 - **`mend_minion`** assigns repair and follow-up turns to a `mender`, delegates conflicts to `rebase_ref`, and tracks whether the original item clears during post-merge burn-in.
 - **`watchdog_minion`** samples storm scorecards and starts an `auditor` with the configured thresholds and authority.
 - **`prime`** supplies the coordinator actor, allocation pool, branch prefix, and attached minion references for a storm. The Mirror renders the applied targets and decision topology.
+
+#### Auto-merge into integration branches
+
+A review minion can set `auto_merge_bases = ["arrdem/integration"]` to opt in
+specific branches. The default is no auto-merge, and `auto_merge_method` defaults
+to `"squash"`. Firestorm refuses `trunk` and the repository's `trusted_ref` even
+if listed explicitly.
+
+The watch can merge an unheld, mergeable PR when it posts or observes an approval
+in scope. It requires its identity's current, non-dismissed approval at the exact
+head, or the narrowly scoped host rebase handoff below. Drafts and dry runs are
+never merged. A conflict resolution needs a new approval.
+Forgejo enforces merge permissions and branch protections, including required checks.
+Configure it to deny this identity merge access to human-gated branches: the Forgejo
+API pins the head SHA but does not pin the base branch in the merge request.
+
+Merge records are available under `merges` in watch status. After an automatic
+merge or an observed merge of a tracked PR, Firestorm closes the owning detached
+conversation if it has no other open PR in the repository.
+
+#### Host auto-rebase into integration branches
+
+Set `auto_rebase_bases = ["arrdem/integration"]` on a review minion to opt in
+for a subset of its `auto_merge_bases`. The default is off. A clean PR can keep
+its head and follow the normal review, CI, acceptance and merge path when the
+base advances. In particular, opting in does not require a clean PR to be
+up to date. Firestorm tries a Git replay when Git confirms a conflict or when
+`auto_merge_method = "fast-forward-only"` requires the base to be in the head's
+history. It also tries a replay if an otherwise ready merge is explicitly
+rejected by Forgejo's up-to-date branch protection rule. An unconfirmed
+mergeability check or a generic merge failure is not evidence for a rewrite.
+
+Opt in only integration bases that move forward. Firestorm replays from Git's
+unique merge base in a disposable worktree, even if the integration branch
+advanced before the PR opened. Only same-repository, unheld, non-draft PRs are
+eligible, and the watch identity must be allowed to push the PR branch. The host
+does not rewrite `trunk`, the trusted ref, integration branches, protected
+branches, or branches with active repairs, stacked children or shared PR heads.
+
+A clean replay with changes is pushed with a lease on the observed head. CI runs
+on the new head; review normally does too. Firestorm tries each PR/head/base tuple
+at most once and reports the result in `classical_auto_rebase` events in `/events`.
+
+Firestorm can skip a redundant technical review when that same host push preserved
+an applicable legacy or panel approval. Its rebase record ties the native approval
+and reviewed patch base to the exact PR, branch pair, input and output commits.
+Git must show identical nonempty net and ordered commit deltas (paths, modes and
+full pre/post blob IDs). This deliberately rejects even unrelated edits within a
+touched file. A moved output base, missing proof, stale, unknown or dismissed
+review, or superseding verdict falls back to normal review. Acceptance-enabled
+and custom flows run normally on the new snapshot; neither CI nor acceptance is
+carried.
+
+Forgejo v17.0.3 exposes `stale` independently of `dismissed`. Firestorm requires
+explicit `stale=false` but cannot use it alone: Forgejo's three-tree combined diff
+can miss a dropped change that now matches the base. The projected technical
+status identifies the native source review and host rebase record; Firestorm does
+not file another approval. After publishing readiness, Firestorm rechecks the
+approval and actual target ref immediately before a handoff-backed merge. If
+that check fails, it withdraws readiness. Forgejo remains the final authority:
+only the server can close the race after the last read, since the merge API
+pins the head but not the base. A future native patch-sensitive gate would need
+a complete patch comparison and an approval result bound to the current head,
+base and PR.
+
+When Git finds a conflict, an approved PR with an owning conversation can get
+one verified rebase prompt for that tuple.
+Routing and delivery both require an unprotected branch at the expected head.
+Before delivery, Dispatch also rechecks approval for the exact PR and head (a
+green status must link to that PR), shared heads, and stacked children. A
+queued conflict prompt does not block a stacked child's ordinary review repair.
+Once claimed, the prompt keeps the branch reserved until the owner's turn
+settles, even if the base advances. The prompt can reopen the conversation,
+but does not spend a change-request round or carry approval to a new head.
 
 #### Starlark review workflows
 
@@ -259,6 +409,78 @@ The Forgejo adapter checks the PR snapshot and posts at most one review per run.
 of the base preserves in-flight reviewers when its merge base stays the same. A rewritten base
 fences their results.
 
+#### Matrix reviews
+
+Use `review_panel` in place of `review_minion` to opt in. It returns the same target type, so
+existing pull triggers and `review_ref` bindings do not change. A `review_minion` with only
+`critic = ...` still runs one critic and accepts the standalone verdict protocol.
+
+```python
+load("//projects/firestorm/defs:review_panel.star", "review_panel")
+
+review = review_panel(name = "review", repo = REPO, identity = REVIEWER)
+```
+
+The packaged matrix always runs `correctness_and_races` and `reward_hack_and_tests`. It adds
+`sql_and_transactions` for `**/*.sql`, `**/store.py`, or `**/cases.py`; `ui_and_live_state` for
+`**/*.html`, `**/*.js`, or `**/*.css`; and `security_and_capabilities` for `**/*.star`,
+`**/sandbox*`, or `**/activation.py`. Routing uses both sides of renames and the whole pinned PR
+patch, not just commits added since the last review. Matched lenses run independently up to
+`slots` (five by default).
+
+To replace the defaults, load `review_lens` and pass `lenses = [...]` to `review_panel`. For
+example, `review_lens("schema", "Check upgrades and rollbacks", schema_actor, paths = ["**/*.sql"])`
+uses the supplied actor's model, tier, and prompt. Omit `paths` or pass `always = True` for an
+unconditional lens. `DEFAULT_LENSES` can also be loaded and extended. Selected lenses are
+required by default; use `required = False` for best-effort coverage. Each lens can override its
+`deadline` and `retry` policy. Prompts receive the assigned `lens` name alongside the existing
+reviewer inputs.
+
+Each lens submits a report with `lens`, `verdict_hint`, `summary`, and `findings`. Findings have
+`severity`, `file`, `line`, `title`, `claim`, and `reproduction` (concrete evidence, or `null`). The
+panel merges findings at the same location or with similar claims within three lines of one
+another, preserving the highest reported severity and listing confirming lenses. Only P0/P1
+findings backed by concrete evidence block; a critic's approve or request-changes hint is not a
+vote. An explicit `no_verdict` signals incomplete coverage. If a **required** lens fails,
+expires, returns an invalid report, or cannot finish, the panel still publishes any evidenced
+blockers. Without an evidenced blocker, it records `no_verdict` and posts nothing. An operator
+can retry that same head through the review watch once coverage recovers. A matrix with no
+matching lenses also withholds its verdict. The panel publishes at most one review per run,
+with separate blocking and advisory sections.
+
+#### Independent acceptance review
+
+Opt in to `firestorm/acceptance` for final deliveries. It establishes acceptance criteria from the
+PR owner's original assignment before reading the PR body or patch. It does not use subsequent
+conversation turns, a restated storm goal, or the implementer's framing as a substitute.
+
+```python
+load("//projects/firestorm/defs:review_panel.star", "DEFAULT_LENSES", "acceptance_lens", "review_panel")
+
+review = review_panel(
+    name = "delivery-review",
+    repo = REPO,
+    identity = REVIEWER,
+    lenses = DEFAULT_LENSES + [acceptance_lens()],
+)
+```
+
+Use `lenses = [acceptance_lens()]` for a separate acceptance-only target. Bind it to the usual
+pull triggers. An acceptance-only pass publishes `firestorm/acceptance` but is not a native
+technical approval. For Firestorm integration auto-merges, an opted-in target requires a published
+pass for the exact PR head and base as well as native technical approval and green repository CI.
+For merges outside that watch, configure forge branch protection to require the acceptance status
+and independent technical approval; adding a Stormfile target does not change forge policy.
+
+- `accepted` passes acceptance; the combined panel still needs complete technical coverage and no evidenced blockers.
+- `rejected` requests changes with the gaps between what was asked and built, and uses the normal repair policy.
+- `inconclusive` withholds a verdict and records the specific verification gap. A missing acceptance report also withholds the panel's verdict.
+- `needs_decision` withholds a verdict and opens an owner consultation for the reviewed snapshot instead of triggering repair. An unanswered consultation does not expire on the ordinary owner-question timer; the watch retires it if the PR snapshot changes or the PR closes. An owner clarification does not issue an approval. Trigger an explicit retry to review the same snapshot; the critic receives the clarification separately from the immutable assignment.
+
+The gate is intended for PRs that deliver their owner's assignment, not intermediate slices of a
+larger storm. PRs without registered ownership or without a captured original assignment (including
+legacy jobs) are inconclusive; the watch does not reconstruct an assignment from mutable records.
+
 #### Project-defined pull flows
 
 Define a new rule in a project library when a built-in target's attributes no longer fit. The
@@ -285,10 +507,16 @@ then attach a `storm.trigger` from `source.forgejo_pulls(REPO, REVIEWER)`. A cus
 spawn actors or publish through the same replay effects as the reviewer panel.
 
 Run identity is scoped to the work item, its head, and its base ref. The optional `key` function
-refines that identity within the snapshot fence. A proven fast-forward of the same base ref can keep
-the run when it preserves the reviewed diff and its declared identity. Use `supersedes` to group
-runs whose older in-flight work should stop. A failed run is terminal for its bundle revision.
-Rebinding to a corrected revision makes the same snapshot eligible again.
+refines that identity within the snapshot fence. Movement of the same base ref does not supersede
+a review or invalidate its posted verdict. The run keeps its pinned patch, and identity checks use
+its original base SHA and mergeability when the base moves. An incompatible verdict stays visible
+but cannot authorize auto-merge or trigger an automated repair. CI and conflict follow-ups are
+still evaluated independently. After a Firestorm rebase, the supervisor and the review turn carry
+an approval only when the proof covers both the reviewed patch and the live patch, even if the
+working branch was rewritten. Otherwise the new head is eligible for review under the usual policy.
+Acceptance reviews still certify a specific base commit and do not carry across base movement.
+Use `supersedes` to group runs whose older in-flight work should stop. A failed run is terminal for
+its bundle revision. Rebinding to a corrected revision makes the same snapshot eligible again.
 
 For a mend minion attached to a prime, `merge` defaults to `"auto"`, the same default as a prime
 with saved settings. Set `merge = "director"` to require the director to land the pull request.
@@ -298,22 +526,20 @@ a hold or a pending restack before merging. It releases a hold only on an owned 
 lease or session. A rebase decision can choose escalation, and the host only publishes a clean Git
 result or starts the resolver for actual conflicts.
 
-### Saved chart retirement
+### Global Storm Graphs & Strict Repository Scoping
 
-Saved graph revisions and the bundled chart seeds still use `node`, `edge`, `source`, and
-`persona_template`. Keep this compatibility reader while migrating standing jobs to applied
-Stormfile triggers and prime invocations to native settings. On the first bind to a matching applied
-target, Firestorm imports saved configuration and preserves operator controls such as dry-run and
-scope filters. A saved branch prefix stays in use when the applied repair target omits it, so
-in-flight pull requests keep their branch ownership. New applied repairs default to a `firestorm/`
-namespace when their target leaves the prefix blank. A standalone project can be migrated by applying its Stormfile and checking that
-each dispatch-managed job binds to its target and keeps its project, identity, and work scope.
+`prime`, `mend_minion`, `review_minion`, and `rebase_minion` accept an optional `repo` attribute (`default = None`):
 
-Before removing the old editor and seed paths, inventory active jobs with saved graph revisions,
-migrate each one, and verify that launching and resuming both standing jobs and prime invocations
-works with only native settings. Keep immutable graph revisions readable in history. Remove the
-legacy runtime after the dispatcher no longer binds active jobs to those revisions and the upgrade
-tests cover both already-migrated and imported jobs.
+- **Repo-scoped targets (`repo = REPO` or `repo = storm.current_repo()`):** Bound strictly to that `(forge, owner/repo)`. Bundle resolution never wildcards across repositories. Standing `storm.trigger(...)` declarations always require a concrete `repo`.
+- **Global storm templates (`repo = None`):** Reusable storm graphs applied once to an instance and explicitly invoked for any registered repository by naming `(project, template)` (via the console's "Drive a goal" template picker, Apex `create_storm(project=..., template=..., ...)`, or `firestorm-mcp`). At instantiation time, Firestorm binds the target project's repository descriptor onto the prime and all repo-parameterized minions it references.
+
+### Clean-Break Instance Reset
+
+Firestorm does not carry legacy `charts/*.star` seeds or `graph_bundle`/`persona_bundle` compatibility migrations. When cutting over an older instance, archive its existing databases and active bundle pointers before booting cold:
+
+```sh
+bazel run //projects/firestorm:reset_instance -- --instance "$FIRESTORM_INSTANCE_ROOT"
+```
 
 ---
 
@@ -374,12 +600,12 @@ Sandboxed Pi activations load only Firestorm's extension; `runtime/activation.py
 | --- | --- | --- |
 | `firestorm_log` | `critic`, `mender`, `implementer`, `supervisor`, `watchdog`, `search` | Append structured progress notes to the session feed. |
 | `firestorm_consult` | `mender`, `implementer`, `supervisor` | File or revise a structured consultation (`decision_needed`, `understanding`, `unresolved_reason`, `options[]`, `blocked_scope`) and receive answered decisions. |
-| `firestorm_ci_diagnostics` | `critic`, `mender`, `implementer`, `supervisor` | Inspect Forgejo Actions step status and bounded Kubernetes CI runner pod logs. |
+| `firestorm_ci_diagnostics` | `critic`, `mender`, `implementer`, `supervisor` | Inspect Forgejo Actions step status and bounded Kubernetes CI runner pod logs. Available only for the Forgejo repository configured by `FIRESTORM_CI_DIAGNOSTICS_CONFIG` in the instance environment. |
 | `firestorm_look` | `implementer`, `supervisor`, `watchdog` | Read storm summaries, sessions, transcripts, pull requests, consultations, efficacy, audits, bundles, projects, and models. An Apex can use `overview` to discover storms across all projects in its Firestorm instance and `storm` with `job_id` to inspect one before or after its first sweep. Storm summaries include `project` and `project_forge`. |
 | `firestorm_submit_review` | `critic` | Submit a bound PR verdict (`approve \| request_changes \| no_verdict`), optional `max_severity` (`none \| P2 \| P1 \| P0`; non-blocking `none`/`P2` `request_changes` are rejected), and `ci_unrelated`. |
 | `firestorm_submit_repair` | `mender`, `search` | Submit a repair outcome (`pr_opened \| updated \| no_fix \| no_change`), `pr` number, `summary`, and `root_cause` (or `slice \| finding \| none` for spare searches). |
-| `firestorm_supervise` | `supervisor` | Execute schema-validated actions from `bundles/prime_actions.star` plus any custom `storm.action(...)` declared on the applied rule/target (see below). |
-| `firestorm_bundles` | `supervisor` | `read` applied bundles, `revise_actor` (`model`, `tier`, `thinking`, `budget_seconds`, `timeouts`, `template_source`), and `revise_capacity` (Apex). |
+| `firestorm_supervise` | `supervisor`, `implementer` | Execute schema-validated actions from `bundles/prime_actions.star` plus any custom `storm.action(...)` declared on the applied rule/target (see below). Interactive chat sessions (`implementer`) and read-only Apex sessions (`summit`) hold cross-storm Apex authority. |
+| `firestorm_bundles` | `supervisor`, `implementer` | `read` applied bundles, `revise_actor` (`model`, `tier`, `thinking`, `budget_seconds`, `timeouts`, `template_source`), and `revise_capacity` (Apex). |
 | `firestorm_watchdog` | `watchdog` | Record efficacy findings, prune deadlocks, or re-drive stalled primes within configured `authority`. |
 
 #### `firestorm_supervise` Actions (`bundles/prime_actions.star`)
@@ -399,14 +625,15 @@ The external MCP server for Apex agents and human directors is repository-scoped
 | --- | --- |
 | `storms_list` | List goal-driven storms for the repository. |
 | `conversations_list` / `conversation_inspect` | List the repository's conversations and inspect their project, state, optional storm attachment, and runner sessions. |
-| `conversation_start` / `conversation_close` / `conversation_attach` | Start a conversation and get its direct console URL, close or cancel it, or change its storm attachment. |
+| `conversation_start` / `conversation_attach` | Start a conversation and get its direct console URL, or change its storm attachment. |
+| `close_conversation` (also `conversation_close`) | Close an idle conversation started by this Apex. Use `force` to close a busy child; it does not bypass ownership. |
 | `conversation_steer` | Queue a director message or respond to a conversation's consultation. |
 | `storm_inspect` | Full storm dossier: configuration, active sessions, open consultations, 24h `prime_duty`, `hotspots`, and AST-derived `statechart_dot`. |
 | `watches_inspect` | Inspect standing watches (`cl-review`, `cl-mend`, `cl-isolated`, `cl-deliver`), admission queue, or trigger an immediate sweep. |
 | `instance_policy` | Read or revise the instance-wide `instance.star` capacity/cost/priority policy. |
 | `consultations_list` / `consultation_inspect` | List consultations (filterable by `job_id` and `state`) and read full options, message history, and decisions. |
 | `storm_plan_read` / `storm_plan_write` | Read the Tattle plan graph at its current cursor or append/claim/complete/block/release items idempotently. |
-| `storm_lifecycle` | `instantiate_template`, `play`, `pause`, `stop`, `archive`. Existing `start_conversation` and `close_conversation` callers continue to work. |
+| `storm_lifecycle` | `instantiate_template`, `play`, `pause`, `stop`, `archive`. Also supports `start_conversation` and `close_conversation`; closing applies the same ownership and idle checks as the standalone tool. |
 | `storm_steer` | `goal`, `subgoals`, `session_message` (auto-resolving a live runner session when `session_id` is omitted), `consultation_reply`, `consultation_ignore`. |
 | `storm_tune_bundle` | `read`, `revise_actor` (`model`, `tier`, `thinking`, `budget_seconds`, `timeouts`, `template_source`), `revise_capacity` (`slots`, `max_open`, `allocation`). |
 | `storm_act` | Queue any validated `prime_actions.star` action directly onto a storm's dispatcher mailbox. |
@@ -422,17 +649,28 @@ Stateless Streamable-HTTP MCP endpoint served directly by `firestorm` at `http:/
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/api/agents` | `POST` | Start a loose conversation (`implementer`, `investigate`, or `summit`) or a `prime` storm. Returns a direct `url` and a stable resource ID. |
-| `/api/conversations/{conversation_id}` | `GET` / `PATCH` | Read a conversation or set `storm_id` to a storm in its project. Set `storm_id` to null to detach. |
+| `/api/agents` | `POST` | Start a detached chat conversation (`implementer` by default, or read-only `summit` / `investigate`) or explicitly start a `prime` storm (with optional `template`). Returns a direct `url` and a stable resource ID. |
+| `/api/conversations/{conversation_id}` | `GET` / `PATCH` | Read a conversation or update its `title`, `title_pinned`, or `storm_id`. Set `storm_id` to null to detach. |
 | `/api/conversations/{conversation_id}/close` | `POST` | Close or cancel a conversation while preserving its transcript. |
 | `/api/supervisors` | `POST` | Create a goal-driven supervisor storm with optional initial subgoals and readable mounts. |
 | `/api/jobs` | `GET` / `POST` | List jobs or instantiate a packaged source chart. |
 | `/api/jobs/{job_id}` | `GET` | Storm overview, sessions, tracked ledgers, and consultation summary. |
 | `/api/jobs/{job_id}/goal` / `.../subgoals` | `POST` | Restate a storm's objective or subgoal list. |
 | `/api/jobs/{job_id}/conversations/{session_id}/close` | `POST` | Cleanly close an interactive implementer conversation. |
+| `/api/commands` | `GET` | List slash suggestions as `{name, insert, kind, description}` entries. Scope by `?project=owner/repo` or `?session_id=…`. |
 | `/api/sessions/{session_id}/messages` | `POST` | Queue an idempotent director message (with optional image attachments) to a session. |
 | `/api/consultations/{id}/reply` / `.../ignore` | `POST` | Answer a consultation (structured `option_id` or free-text `message` at `expected_revision`) or dismiss it. |
 | `/api/bundles`, `/api/bundles/actor`, `/api/bundles/capacity` | `GET` / `POST` | Inspect applied flowset bundles or publish live actor/capacity bundle revisions. |
 | `/api/instance`, `/api/instance/bundles` | `GET` / `POST` | Read admission state and instance policy or save a new `instance.star` revision. |
 | `/api/watches/{watch_id}`, `.../trigger`, `.../agents/{agent_id}` | `GET` / `POST` | Read standing watch turn tables, trigger sweeps/webhooks, or inspect per-agent resource/ledger audits. |
 | `/api/agent/{look,consult,pr-review,repair,supervise,bundles,watchdog,goal,ci-diagnostics}` | `POST` | Activation-token-authenticated bridge routes backing the Pi extension tools. |
+
+The slash catalog is advisory: an entry doesn't grant a capability or execute anything. Firestorm
+handles prime `/goal` and `/subgoal` itself; other text goes to the runner, whose active Pi setup
+determines which slash commands execute.
+
+A director's PATCH with `{"title":"New title"}` pins the title. Use `{"title_pinned":false}` to
+allow automatic retitling again, or set a title and pass `"title_pinned":false` in the same PATCH.
+A live agent can use `firestorm_supervise` → `set_title` for its own conversation or storm, without
+changing its task or goal. For unpinned conversations, Firestorm also derives a title from Pi's
+completed compaction summary (current work first, then the goal), with no additional model call.

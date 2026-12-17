@@ -4,31 +4,51 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from anosqlc_runtime import ConnectionBuilder
 from firestorm._queries import SCHEMA as CONSOLE_SCHEMA
 from firestorm._queries import Queries
 from firestorm._usage_queries import Queries as UsageQueries
 from firestorm._watch_web_queries import Queries as WatchWebQueries
 
-from firestorm.activity import ACTIVITY_EVENTS, activity_for_event, display_activity
-from firestorm.bundles.personas import ALL_ROLES, SOURCE_ROLES, default_persona, validate_persona
+from firestorm.activity import ACTIVITY_EVENTS, activity_for_event, display_activity, sidebar_activity
+from firestorm.bundles import params
 from firestorm.bundles.binding import resolve, standing_targets
+from firestorm.bundles.personas import (
+    ALL_ROLES,
+    INTERACTIVE_IMPLEMENTER,
+    SOURCE_ROLES,
+    default_persona,
+    validate_persona,
+)
 from firestorm.bundles.review_report import validate_report
+from firestorm.chat_models import validate_chat_model
+from firestorm.connections import writable
+from firestorm.directions import DirectionStore
+from firestorm.envelopes import PlanEnvelopes, activation_dispatch, input_cause, job_cause, pull_cause, timestamp
 from firestorm.instance import load_policy, packaged_policy
+from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field, label_filters, label_record
+from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
+from firestorm.pr_events import location, reason as event_reason
 from firestorm.projects import describe
+from firestorm.runtime.journal import retired_command_outcomes
 from firestorm.schema import prepare
-from firestorm.storms import ARCHIVED, DONE, STOPPED
-from firestorm.watch.config import TRACKER_BY_KIND, validate_source
+from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
+from firestorm.titles import compaction_title, normalize_job_title
+from firestorm.topics import TopicStore
+from firestorm.watch.config import SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
+from firestorm.watch.forgejo import PullRequest
+from firestorm.watch.review_subjects import review_subjects
 from firestorm.workflow import OrchestrationWorkflow, packaged_chart
 
 
@@ -44,6 +64,70 @@ def conversation_url(job_id: str, session_id: str, question_id: str | None = Non
 
 
 CONVERSATION_TRACKER = "conversation"
+PR_REPAIR_MESSAGE_PREFIX = "review-repair:"
+AGENT_WAKE_MESSAGE_PREFIX = "agent-wake:"
+CONFLICT_REBASE_PREFIX = "conflict-rebase:"
+MAILBOX_SCOPE_PREFIX = "mailbox:"
+MAILBOX_CONSULTATION_PREFIX = "mailbox-incident-"
+
+HISTORY_CHUNK_SIZE = 1_000
+HISTORY_MAX_CHUNK_SIZE = 5_000
+HISTORY_SCAN_CAP = 20_000
+HISTORY_MIN_DISPLAYABLE = 25
+
+
+def _history_event_is_displayable(event: dict[str, Any]) -> bool:
+    """Match the no-entry cases in session.html's appendEvent for historical events."""
+    kind = event["type"]
+    message = event.get("message")
+    payload = message if isinstance(message, dict) else {}
+    role = event.get("role") or payload.get("role")
+    if kind in {"message_update", "tool_execution_update", "firestorm_notice_echo"} or (
+        role == "custom" and payload.get("customType") == "firestorm_notice"
+    ):
+        return False
+    if role != "assistant":
+        return True
+    if kind == "message_start":
+        return False
+    if kind != "message_end" or payload.get("stopReason") == "error":
+        return True
+    content = message if isinstance(message, str) else payload.get("content")
+    if isinstance(content, str):
+        return bool(content)
+    return isinstance(content, list) and any(
+        isinstance(part, dict)
+        and (part.get("type") in {"image", "toolCall"} or (part.get("type") == "text" and part.get("text")))
+        for part in content
+    )
+
+
+TANK_TRACKER = "tank"
+TANK_MESSAGE_CHARS = 8_000
+_TANK_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,23}")
+_TANK_MENTION = re.compile(r"(?<![\w@-])@([a-zA-Z][a-zA-Z0-9_-]{0,23})(?![\w-])")
+
+
+class TankBusy(ValueError):
+    """The director action conflicts with the room's current floor."""
+
+
+def _tank_text(value: Any, label: str, limit: int, *, multiline: bool = False) -> str:
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value.strip()) <= limit
+        or "\0" in value
+        or any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+        or (not multiline and len(value.strip().splitlines()) != 1)
+    ):
+        raise ValueError(f"{label} must be {'text' if multiline else 'one line'} (1–{limit} characters)")
+    return value.strip()
+
+
+def _tank_message(row: Any) -> dict[str, Any]:
+    message = asdict(row)
+    message["mentions"] = json.loads(message.pop("mentions_json"))
+    return message
 
 
 def watched(tracker: str) -> bool:
@@ -67,14 +151,20 @@ def display_name(session: dict[str, Any]) -> str:
 class Store:
     def __init__(self, path: Path, *, seed_demo: bool = False, migrate: bool = True) -> None:
         del seed_demo
+        self.path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = ConnectionBuilder(str(path), check_same_thread=False).open()
+        self.state_path = path.resolve()
+        self.db = writable(path, database="web", check_same_thread=False)
         # The store is written for sqlite3's implicit transactions (`with self.db:` and commit).
         self.db.isolation_level = ""
         self.db.row_factory = sqlite3.Row
         self.q = Queries(self.db)
+        self.directions = DirectionStore(self.q)
+        self.topics = TopicStore(self.q)
         self.uq = UsageQueries(self.db)
+        self.envelopes = PlanEnvelopes(self.uq)
         self.wq = WatchWebQueries(self.db)
+        self.landing_groups = LandingGroups(self.q)
         self.artifact_root = path.parent / "artifacts"
         self.artifact_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
@@ -85,8 +175,162 @@ class Store:
         if migrate:
             self.uq.migrate()
             self.wq.migrate()
-            self._migrate_conversations()
-            self._migrate_job_projects()
+            # Older delegated primes recorded their parent only in the workflow options.
+            parents = self.wq.legacy_storm_parents().fetchall()
+            if parents:
+                with self.q.transaction(mode="IMMEDIATE") as tx:
+                    for row in parents:
+                        tx.set_job_parent(job_id=row.job_id, parent_job_id=row.parent_job_id)
+
+    def record_ingress_event(
+        self, *, project: str, forge: str, source: str, manifest_id: str, payload: bytes
+    ) -> int:
+        """Commit an authenticated request before returning its durable event cursor."""
+        with self.db:
+            return self.q.record_ingress_event(
+                project=project,
+                forge=forge,
+                source=source,
+                manifest_id=manifest_id,
+                received_at=datetime.now(UTC).isoformat(),
+                payload=payload,
+            )
+    def add_label(
+        self,
+        *,
+        subject_kind: str,
+        subject_ref: str,
+        namespace: str,
+        label: str,
+        session_id: str | None = None,
+        job_id: str | None = None,
+        note: str = "",
+        metadata: dict[str, Any] | None = None,
+        labeled_by: str = "operator",
+    ) -> dict[str, Any]:
+        """Annotate a stable reference, optionally scoped to a local session and its job."""
+        subject_kind = label_field("subject_kind", subject_kind)
+        subject_ref = label_field("subject_ref", subject_ref)
+        namespace = label_field("namespace", namespace)
+        label = label_field("label", label)
+        session_id = label_field("session_id", session_id) if session_id is not None else None
+        job_id = label_field("job_id", job_id) if job_id is not None else None
+        note = label_field("note", note, 4000, blank=True)
+        labeled_by = label_field("labeled_by", labeled_by, 128)
+        metadata = {} if metadata is None else metadata
+        metadata_json = encode_metadata(metadata)
+        if subject_kind == "session":
+            if session_id is not None and session_id != subject_ref:
+                raise ValueError("session subject_ref must match session_id")
+            session_id = subject_ref
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if subject_kind == "review_finding":
+                command_id, separator, _ = subject_ref.rpartition("#finding-")
+                if separator and (review := self.pr_review_by_command(command_id)):
+                    if session_id is not None and session_id != review["activation_id"]:
+                        raise ValueError("review finding does not belong to session_id")
+                    session_id = review["activation_id"]
+                    finding = next(
+                        (s for s in review_subjects(review) if s["kind"] == subject_kind and s["ref"] == subject_ref),
+                        None,
+                    )
+                    if finding is None:
+                        raise ValueError("unknown blocking finding in local review")
+                    metadata = {**metadata, "text": finding["text"]}
+                    metadata_json = encode_metadata(metadata)
+                text = metadata.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("review finding metadata.text must be a string")
+                if label in BINARY_FINDING_LABELS and not text.strip():
+                    raise ValueError("binary review finding label requires nonblank metadata.text")
+            if session_id is not None:
+                session = self.session(session_id)
+                if session is None:
+                    raise ValueError("unknown session_id")
+                if job_id is not None and session["job_id"] != job_id:
+                    raise ValueError("session does not belong to job_id")
+                job_id = session["job_id"]
+            elif job_id is not None and self.job(job_id) is None:
+                raise ValueError("unknown job_id")
+            row_id = tx.insert_label(
+                session_id=session_id,
+                job_id=job_id,
+                subject_kind=subject_kind,
+                subject_ref=subject_ref,
+                namespace=namespace,
+                label=label,
+                note=note,
+                metadata_json=metadata_json,
+                labeled_by=labeled_by,
+            )
+            return label_record(tx.label_by_id(id=row_id))
+
+    def list_labels(self, **filters: str | None) -> list[dict[str, Any]]:
+        return [label_record(row) for row in self.q.list_labels(**label_filters(**filters))]
+
+    def delete_label(self, label_id: int) -> bool:
+        if type(label_id) is not int or not 1 <= label_id <= 2**63 - 1:
+            raise ValueError("label ID must be a positive SQLite integer")
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            return bool(tx.delete_label(id=label_id))
+
+    def tunable_overrides(self, target_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+        at = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
+        result = {}
+        for row in self.q.active_tunable_overrides(target_id=target_id, at=at):
+            override = asdict(row)
+            name = override.pop("param_name")
+            override["value"] = json.loads(override.pop("value_json"))
+            result[name] = override
+        return result
+
+    def set_tunable_overrides(
+        self,
+        target_id: str,
+        schemas: dict[str, Any],
+        values: dict[str, Any],
+        *,
+        updated_by: str,
+        reason: str,
+        expires_at: str | None = None,
+    ) -> None:
+        """Validate the whole patch against the caller's active manifest before writing any row."""
+        if not isinstance(values, dict) or not values:
+            raise ValueError("values must be a nonempty object keyed by parameter name")
+        now = datetime.now(UTC)
+        if expires_at is not None:
+            try:
+                expiry = datetime.fromisoformat(expires_at)
+                if expiry.tzinfo is None or expiry <= now:
+                    raise ValueError
+                expires_at = expiry.astimezone(UTC).isoformat()
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ValueError("expires_at must be a future ISO 8601 timestamp with a time zone") from exc
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+            raise ValueError("reason must be 1 to 1000 characters")
+        checked = {}
+        for name, value in values.items():
+            if name not in schemas:
+                raise ValueError(f"undeclared parameter: {name}")
+            try:
+                checked[name] = json.dumps(params.validate(schemas[name], value), allow_nan=False)
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from exc
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            for name, value_json in checked.items():
+                tx.upsert_tunable_override(
+                    target_id=target_id,
+                    param_name=name,
+                    value_json=value_json,
+                    updated_by=updated_by,
+                    reason=reason.strip(),
+                    updated_at=now.isoformat(),
+                    expires_at=expires_at,
+                )
+
+    def reset_tunable_override(self, target_id: str, param_name: str) -> None:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            tx.delete_tunable_override(target_id=target_id, param_name=param_name)
 
     def register_job(
         self,
@@ -116,7 +360,16 @@ class Store:
             if project:
                 self.q.set_job_project(job_id=job_id, project=project["name"], forge=project["forge"].rstrip("/"))
             elif (row is None or row["project"] is None) and configured_source is None and watched(tracker):
-                self._record_legacy_job_project(job_id, tracker)
+                forge = ""
+                _, _, target = tracker.partition(":")
+                if chart:
+                    wf = OrchestrationWorkflow()
+                    wf.load(source=packaged_chart(chart))
+                    if wf.sources:
+                        cfg = next(iter(wf.sources.values()))["settings"]
+                        target, forge = cfg.repo, cfg.forgejo_url.rstrip("/")
+                if "/" in target:
+                    self.q.set_job_project(job_id=job_id, project=target, forge=forge)
             return revision
 
     def register_bundle_job(self, job_id: str, title: str, tracker: str, *, project: str, forge: str) -> None:
@@ -153,7 +406,9 @@ class Store:
             self._register_storm(job_id, title, tracker, workflow)
             return {"job_id": job_id, "created": True, "replaced_baseline": False}
         before = self.graph_bundle(job_id)
-        self.register_job(job_id, title, tracker, chart=chart)
+        self.register_job(
+            job_id, title, tracker, chart=chart, project={"name": settings.repo, "forge": settings.forgejo_url}
+        )
         after = self.graph_bundle(workflow.name)["revision"]
         return {
             "job_id": workflow.name,
@@ -165,6 +420,9 @@ class Store:
     def set_job_state(self, job_id: str, state: str) -> None:
         with self.q.transaction(mode="IMMEDIATE") as tx:
             tx.set_job_state(job_id=job_id, state=state)
+            if state in {ARCHIVED, STOPPED}:
+                tx.cancel_job_agent_wakes(job_id=job_id)
+                tx.reject_job_agent_wake_messages(job_id=job_id)
 
     def activation_result(self, activation_id: str, role: str) -> dict[str, Any] | None:
         if role == "critic":
@@ -191,9 +449,9 @@ class Store:
             )
         raise ValueError("unknown persona role")
 
-    def activation_activity(self, activation_id: str) -> dict[str, Any]:
-        """Summarize persisted runner use and commands without loading transcript text."""
-        usage = {
+    def activation_usage(self, activation_id: str) -> dict[str, int | float]:
+        """Summarize persisted model usage without loading transcript text."""
+        usage: dict[str, int | float] = {
             "input": 0,
             "cache_read": 0,
             "cache_write": 0,
@@ -224,10 +482,14 @@ class Store:
             cost = values.get("cost")
             if isinstance(cost, dict) and type(cost.get("total")) in (int, float) and cost["total"] > 0:
                 usage["cost_usd"] += cost["total"]
+        return usage
+
+    def activation_activity(self, activation_id: str) -> dict[str, Any]:
+        """Summarize persisted runner use and commands without loading transcript text."""
         command_rows = self.q.activation_command_events(session_id=activation_id).limit(24).fetchall()
         artifacts = self.q.activation_artifacts(session_id=activation_id).limit(24).fetchall()
         return {
-            "usage": usage,
+            "usage": self.activation_usage(activation_id),
             "commands": [asdict(row) for row in command_rows],
             "artifacts": [asdict(row) for row in artifacts],
         }
@@ -241,6 +503,9 @@ class Store:
         task_ref: str,
         tasking: str,
         status: str = "running",
+        root_id: str | None = None,
+        causes: tuple[str, ...] = (),
+        now: datetime | None = None,
     ) -> None:
         if role not in ALL_ROLES or status not in {"running", "unknown", "archived"}:
             raise ValueError("invalid session role or status")
@@ -259,13 +524,22 @@ class Store:
                 task_ref=task_ref,
                 status=status,
             )
+            at = (now or datetime.now(UTC)).timestamp()
+            dispatch_id = activation_dispatch(activation_id)
+            root_id = next((root for cause in causes if (root := self.envelopes.cause(cause))), root_id)
+            root = self.envelopes.begin(dispatch_id, "activation", at, root_id=root_id, activation_id=activation_id)
+            for cause in causes:
+                self.envelopes.link(cause, root)
+            if status == "archived":
+                self.envelopes.finish(dispatch_id, at)
 
     def set_session_status(self, activation_id: str, status: str, *, ended_at: str | None = None) -> None:
-        if status not in {"running", "unknown", "archived"}:
+        if status not in {"running", "unknown", "archived", "hibernating", "hibernated"}:
             raise ValueError("invalid session status")
         with self.q.transaction(mode="IMMEDIATE"):
             self.q.set_session_status(status=status, id=activation_id, ended_at=ended_at)
-            if status == "archived":
+            if status in {"archived", "hibernated"}:
+                self.uq.finish_plan_activation(activation_id=activation_id, ended_at=timestamp(ended_at))
                 self.q.read_archived_session_incidents(session_id=activation_id)
             elif status == "running":
                 self.q.read_runner_loss_incidents(session_id=activation_id)
@@ -321,6 +595,8 @@ class Store:
         }
         if report is not None:
             report = validate_report(report)
+            if "acceptance_verdict" in report and verdict != "no_verdict":
+                raise ValueError("acceptance reports must use the panel's neutral transport verdict (no_verdict)")
             payload["report"] = report
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         with self.q.transaction(mode="IMMEDIATE"):
@@ -361,7 +637,13 @@ class Store:
             return {"command_id": command_id, "verdict": verdict, "duplicate": False}
 
     def pr_review_for_activation(self, activation_id: str) -> dict[str, Any] | None:
-        row = self.wq.pr_review_for_activation(activation_id=activation_id)
+        return self._pr_review_record(self.wq.pr_review_for_activation(activation_id=activation_id))
+
+    def pr_review_by_command(self, command_id: str) -> dict[str, Any] | None:
+        return self._pr_review_record(self.wq.pr_review_by_command(command_id=command_id))
+
+    @staticmethod
+    def _pr_review_record(row: Any) -> dict[str, Any] | None:
         return (
             {
                 **asdict(row),
@@ -451,12 +733,13 @@ class Store:
         return {**asdict(row), "evidence": json.loads(row.evidence)} if row else None
 
     def submit_watch_trigger(
-        self, watch_id: str, *, source: str, reason: str = "", retry: list[int] | None = None
+        self, watch_id: str, *, source: str, reason: str = "", retry: list[int] | None = None, coalesce: bool = True
     ) -> dict[str, Any]:
-        """Ask a watch to sweep now. Pending requests coalesce: a sweep answers all of them.
+        """Ask a watch to sweep now. A sweep answers all pending requests together.
 
-        `retry` names the pull requests, or for a mending watch the flake spans, whose
-        given-up attempt should be tried again; such a request is never coalesced away."""
+        `retry` names pull requests or flake spans to try again. Neither retries nor
+        detach requests can be coalesced into a sweep that doesn't know about them.
+        Set `coalesce=False` to keep a meaningful trigger in history even if one is pending."""
         job = self.job(watch_id)
         if not job or not dispatched(job["tracker"]):
             raise ValueError("unknown watch")
@@ -473,13 +756,32 @@ class Store:
             raise ValueError("invalid watch trigger")
         with self.db:
             pending = self.wq.pending_watch_triggers(watch_id=watch_id).fetchall()
-            if pending and not retry:
-                return {"trigger_id": pending[0].id, "coalesced": True}
+            if not retry and coalesce:
+                match = next(
+                    (row for row in pending if source != DETACH_CONVERSATION_TRIGGER or row.source == source), None
+                )
+                if match is not None:
+                    return {"trigger_id": match.id, "coalesced": True}
             trigger_id = str(uuid.uuid4())
             self.wq.insert_watch_trigger(
                 id=trigger_id, watch_id=watch_id, source=source, reason=reason, retry=json.dumps(sorted(set(retry)))
             )
         return {"trigger_id": trigger_id, "coalesced": False}
+
+    def record_project_reconcile(self, outcome: dict[str, Any], *, seed: bool = False) -> None:
+        detail = {
+            key: outcome[key]
+            for key in ("status", "commit", "manifest_id", "source", "stormfile_path", "error", "reason")
+            if outcome.get(key) is not None
+        }
+        with self.q.transaction(mode="IMMEDIATE"):
+            self.q.record_project_reconcile(
+                project=outcome["project"],
+                status=outcome["status"],
+                at=outcome.get("reconciled_at") or datetime.now(UTC).isoformat(),
+                detail=json.dumps(detail, sort_keys=True),
+                seed=int(seed),
+            )
 
     def take_supervisor_commands(self, job_id: str) -> list[dict[str, Any]]:
         """Every command a supervisor's head has queued and the dispatcher has not taken, consumed."""
@@ -493,6 +795,8 @@ class Store:
             pending = self.wq.pending_watch_triggers(watch_id=watch_id).fetchall()
             for trigger in pending:
                 self.wq.consume_watch_trigger(id=trigger.id)
+            if any(trigger.source != DETACH_CONVERSATION_TRIGGER for trigger in pending):
+                self.q.request_parked_wake(job_id=watch_id)
         return [{**asdict(trigger), "retry": json.loads(trigger.retry)} for trigger in pending]
 
     def pi_session_identity(self, activation_id: str) -> str | None:
@@ -590,6 +894,12 @@ class Store:
             inserted_seq = tx.insert_event(
                 job_id=session["job_id"], session_id=session_id, kind=event["type"], body=json.dumps(payload)
             )
+            self.envelopes.observe(
+                session_id, event, resident=session["persona"] in {"supervisor", INTERACTIVE_IMPLEMENTER}
+            )
+            if event["type"] == "agent_start" and session["ended_at"]:
+                # Late journal replay must not re-open a dead actor's envelope.
+                self.uq.finish_plan_activation(activation_id=session_id, ended_at=timestamp(session["ended_at"]))
             if event["type"] == "agent_named" and isinstance(event.get("name"), str):
                 agent = event.get("agent_id") if isinstance(event.get("agent_id"), str) else None
                 previous = tx.session_agent_id(session_id=session_id)
@@ -606,6 +916,10 @@ class Store:
                 and event["entry"].get("customType") == "firestorm_rate_limit"
             ):
                 self._record_rate_limit(inserted_seq, session, session_id, event)
+            if event["type"] == "compaction_end" and not event.get("aborted") and not event.get("errorMessage"):
+                result = event.get("result")
+                if isinstance(result, dict) and (title := compaction_title(result.get("summary"))):
+                    tx.title_conversation_from_compaction(job_id=session["job_id"], session_id=session_id, title=title)
             if event["type"] == "auto_retry_start":
                 self._record_retry(inserted_seq, session, session_id, event)
             if event["type"] == "auto_retry_end":
@@ -662,6 +976,8 @@ class Store:
 
                 duration = message.get("durationMs")
                 from_provider = cost.get("totalFromProvider") if isinstance(cost, dict) else None
+                if root_id := self.envelopes.active_root(session_id):
+                    self.envelopes.charge(inserted_seq, root_id)
                 self.uq.record_model_call_detail(
                     event_seq=inserted_seq,
                     duration_ms=duration if type(duration) is int else None,
@@ -776,15 +1092,61 @@ class Store:
         row = self.q.consultation_event_seq(session_id=session_id, consultation_id=consultation_id, revision=revision)
         return row.seq if row else None
 
-    def console_events_page(self, session_id: str, *, before: int | None = None, limit: int = 80) -> dict[str, Any]:
-        """Page complete events; streaming deltas are only useful to the live feed."""
-        if not 1 <= limit <= 100 or (before is not None and before < 1):
+    def console_events_page(
+        self,
+        session_id: str,
+        *,
+        before: int | None = None,
+        limit: int = HISTORY_CHUNK_SIZE,
+        min_displayable: int = HISTORY_MIN_DISPLAYABLE,
+    ) -> dict[str, Any]:
+        """Read a bounded window of history, returning only events the console can render.
+
+        The exclusive backfill cursor can cross suppressed rows but never a renderable event.
+        The forward cursor covers the newest raw row even if it wasn't sent to the console.
+        """
+        if not (1 <= limit <= HISTORY_MAX_CHUNK_SIZE and 1 <= min_displayable <= HISTORY_MAX_CHUNK_SIZE) or (
+            before is not None and before < 1
+        ):
             raise ValueError("invalid session history cursor or page size")
-        rows = [
-            asdict(row)
-            for row in self.q.console_events_page(session_id=session_id, before=before, page_size=limit + 1).fetchall()
-        ]
-        return {"items": [self._console_event(row) for row in reversed(rows[:limit])], "has_earlier": len(rows) > limit}
+        through = min(before - 1, 2**63 - 1) if before is not None else 2**63 - 1
+        remaining = HISTORY_SCAN_CAP
+        items: list[dict[str, Any]] = []
+        latest_seq = 0
+        next_before = None
+
+        while remaining:
+            chunk_size = min(limit, remaining)
+            window = self.q.console_history_window(session_id=session_id, through=through, chunk_size=chunk_size)
+            if not window.scanned:
+                break
+            latest_seq = latest_seq or window.newest
+            rows = self.q.console_events_page(session_id=session_id, oldest=window.oldest, newest=window.newest)
+            for row in rows:
+                event = self._console_event(asdict(row))
+                if not _history_event_is_displayable(event):
+                    continue
+                if len(items) == min_displayable:
+                    # We've found an earlier entry but haven't returned it. Include it next time.
+                    next_before = row.seq + 1
+                    break
+                items.append(event)
+            if next_before is not None or window.scanned < chunk_size:
+                break
+            remaining -= chunk_size
+            through = window.oldest - 1
+        else:
+            # At the cap, only test whether any raw history remains, without reading its bodies.
+            if self.q.console_history_window(session_id=session_id, through=through, chunk_size=1).scanned:
+                next_before = through + 1
+
+        items.reverse()
+        return {
+            "items": items,
+            "next_before": next_before,
+            "has_earlier": next_before is not None,
+            "latest_seq": latest_seq,
+        }
 
     def tool_activity_snapshot(self, session_id: str) -> dict[str, Any]:
         """Count tool calls since the latest user message and find calls still running."""
@@ -800,7 +1162,10 @@ class Store:
         return {
             "count": count.calls,
             "cursor": cursor.cursor,
-            "pending": [{"id": item.id, "name": item.name, "started_epoch": item.started_epoch} for item in pending],
+            "pending": [
+                {"id": item.id, "name": item.name, "started_epoch": item.started_epoch, "seq": item.seq}
+                for item in pending
+            ],
         }
 
     def console_events_after(self, session_id: str, after: int, *, limit: int = 80) -> list[dict[str, Any]]:
@@ -822,26 +1187,258 @@ class Store:
 
     def job(self, job_id: str) -> dict[str, Any] | None:
         row = self.q.job(id=job_id)
-        return asdict(row) if row else None
+        # A room's durable identity is not an entry point into storm or chat controls.
+        return {**asdict(row), **self.fork_metadata(job_id)} if row and not row.tracker.startswith(f"{TANK_TRACKER}:") else None
+
+    def sidebar_entries(self) -> tuple[tuple[str, dict[str, str] | None], ...]:
+        """Fingerprint navigation and live badges, not transcript events or their cursors."""
+        return tuple(
+            (
+                row.entry,
+                sidebar_activity(
+                    self.session_activity(row.activity_session_id, row.activity_session_status, include_since=False)
+                )
+                if row.activity_session_id is not None
+                else None,
+            )
+            for row in self.q.sidebar_entries().fetchall()
+        )
 
     def conversations(self) -> list[dict[str, Any]]:
-        return [asdict(row) for row in self.q.conversations().fetchall()]
+        return [{**asdict(row), "title_pinned": bool(row.title_pinned)} for row in self.q.conversations().fetchall()]
 
     def conversation(self, conversation_id: str) -> dict[str, Any] | None:
         row = self.q.conversation(id=conversation_id)
-        return asdict(row) if row else None
+        return {**asdict(row), "title_pinned": bool(row.title_pinned), **self.fork_metadata(row.job_id)} if row else None
 
     def conversation_for_job(self, job_id: str) -> dict[str, Any] | None:
         row = self.q.conversation_for_job(job_id=job_id)
-        return asdict(row) if row else None
+        return {**asdict(row), "title_pinned": bool(row.title_pinned), **self.fork_metadata(job_id)} if row else None
+
+    def create_tank(
+        self, *, project: str, title: str, members: Any, read_only: bool = True, max_rounds_per_prompt: int = 2
+    ) -> dict[str, Any]:
+        title = _tank_text(title, "Title", 120)
+        if (
+            type(read_only) is not bool
+            or type(max_rounds_per_prompt) is not int
+            or not 1 <= max_rounds_per_prompt <= 10
+        ):
+            raise ValueError("Choose a sandbox mode and a round limit from 1 to 10")
+        if not isinstance(members, list) or not 2 <= len(members) <= 5:
+            raise ValueError("A tank needs 2 to 5 members")
+        roster, seen = [], {"director", "room"}
+        for fish in members:
+            if (
+                not isinstance(fish, dict)
+                or not isinstance(name := fish.get("name"), str)
+                or not _TANK_NAME.fullmatch(name)
+            ):
+                raise ValueError(
+                    "Names must start with a letter and use at most 24 letters, digits, underscores or hyphens"
+                )
+            if name.lower() in seen:
+                raise ValueError("Tank names must be unique and cannot be Director or Room")
+            seen.add(name.lower())
+            model = validate_chat_model({key: fish.get(key) for key in ("provider", "model", "thinking")})
+            roster.append({"name": name, "persona": _tank_text(fish.get("persona"), "Persona", 200), **model})
+        if not isinstance(project, str) or not (mounted := self.project(project)) or mounted.get("error"):
+            raise ValueError("Choose a mounted project")
+        tank_id = f"tank-{uuid.uuid4().hex[:16]}"
+        forge = mounted["forge"]
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            tx.upsert_job(id=tank_id, title=title, tracker=f"{TANK_TRACKER}:{project}", dispatch_managed=0)
+            tx.set_job_project(job_id=tank_id, project=project, forge=forge)
+            tx.insert_tank(
+                id=tank_id,
+                job_id=tank_id,
+                project=project,
+                forge=forge,
+                title=title,
+                read_only=int(read_only),
+                max_rounds_per_prompt=max_rounds_per_prompt,
+            )
+            for position, fish in enumerate(roster):
+                tx.insert_tank_member(tank_id=tank_id, position=position, **fish)
+        return self.tank(tank_id)
+
+    def tanks(self) -> list[dict[str, Any]]:
+        return [asdict(row) for row in self.q.tanks().fetchall()]
+
+    def active_tanks(self) -> list[str]:
+        return [row.id for row in self.q.active_tanks().fetchall()]
+
+    def tank(self, tank_id: str, *, after: int = 0) -> dict[str, Any] | None:
+        """A consistent room/roster snapshot plus a page of messages for cursor-based clients."""
+        with self.q.transaction() as tx:
+            room = tx.tank(id=tank_id)
+            if room is None:
+                return None
+            return {
+                **asdict(room),
+                "members": [asdict(fish) for fish in tx.tank_members(tank_id=tank_id).fetchall()],
+                "messages": [
+                    _tank_message(row)
+                    for row in tx.tank_messages(
+                        tank_id=tank_id,
+                        after=after,
+                        through=2**63 - 1,
+                        page_size=100,
+                    ).fetchall()
+                ],
+            }
+
+    def tank_messages(self, tank_id: str, *, after: int, through: int, page_size: int) -> list[dict[str, Any]]:
+        return [
+            _tank_message(row)
+            for row in self.q.tank_messages(
+                tank_id=tank_id,
+                after=after,
+                through=through,
+                page_size=page_size,
+            ).fetchall()
+        ]
+
+    def tank_prompt(self, tank_id: str, seq: int) -> dict[str, Any]:
+        return _tank_message(self.q.tank_prompt(tank_id=tank_id, seq=seq))
+
+    @staticmethod
+    def _begin_tank_round(tx: Queries, tank_id: str, prompt_seq: int, round_num: int, rounds_left: int) -> None:
+        prompt = tx.tank_prompt(tank_id=tank_id, seq=prompt_seq)
+        tx.start_tank_round(id=tank_id, prompt_seq=prompt_seq, round_num=round_num, rounds_left=rounds_left)
+        tx.queue_tank_members(tank_id=tank_id, mentions_json=prompt.mentions_json)
+
+    def post_tank_message(self, tank_id: str, body: Any) -> int:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            room = tx.tank(id=tank_id)
+            if not room:
+                raise KeyError(tank_id)
+            body = _tank_text(body, "Message", TANK_MESSAGE_CHARS, multiline=True)
+            if room.state != "idle":
+                raise TankBusy("Wait for the room to settle or stop the active round before posting")
+            roster = {fish.name.lower(): fish.name for fish in tx.tank_members(tank_id=tank_id).fetchall()}
+            mentions = []
+            for name in _TANK_MENTION.findall(body):
+                if name.lower() not in roster:
+                    raise ValueError(f"No fish named @{name}")
+                if roster[name.lower()] not in mentions:
+                    mentions.append(roster[name.lower()])
+            tx.append_tank_message(
+                tank_id=tank_id,
+                sender="Director",
+                sender_role="director",
+                body=body,
+                mentions_json=json.dumps(mentions),
+                round_num=0,
+            )
+            seq = tx.tank_last_seq(tank_id=tank_id).seq
+            self._begin_tank_round(tx, tank_id, seq, 1, room.max_rounds_per_prompt - 1)
+            return seq
+
+    def add_tank_round(self, tank_id: str) -> None:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            room = tx.tank(id=tank_id)
+            if not room:
+                raise KeyError(tank_id)
+            if room.state != "idle" or not room.prompt_seq:
+                raise TankBusy("+1 round requires a settled director prompt")
+            self._begin_tank_round(tx, tank_id, room.prompt_seq, room.round_num + 1, 0)
+
+    def stop_tank(self, tank_id: str) -> str:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if not tx.tank(id=tank_id):
+                raise KeyError(tank_id)
+            state = "stopping" if tx.tank_floor(tank_id=tank_id) else "idle"
+            tx.clear_tank_queue(tank_id=tank_id)
+            tx.settle_tank(id=tank_id, state=state)
+            return state
+
+    def tank_work(self, tank_id: str) -> tuple[Any, Any]:
+        return self.q.tank(id=tank_id), self.q.tank_floor(tank_id=tank_id)
+
+    def claim_tank_turn(self, tank_id: str, session_id: str, *, started_at: int) -> Any:
+        """Record ownership and a fixed context high-water mark before starting the runner."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            room = tx.tank(id=tank_id)
+            if not room or room.state != "running" or tx.tank_floor(tank_id=tank_id):
+                return None
+            fish = tx.tank_next_member(tank_id=tank_id)
+            if fish is None:
+                return None
+            tx.claim_tank_member(
+                tank_id=tank_id,
+                name=fish.name,
+                session_id=session_id,
+                delivery_seq=tx.tank_last_seq(tank_id=tank_id).seq,
+                started_at=started_at,
+            )
+            return tx.tank_floor(tank_id=tank_id)
+
+    def finish_tank_turn(self, tank_id: str, session_id: str, *, body: str = "", error: str = "") -> None:
+        """Fence stale/late replies and advance the floor atomically with the publication."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            room = tx.tank(id=tank_id)
+            fish = tx.tank_floor(tank_id=tank_id)
+            if not room or not fish or fish.session_id != session_id:
+                return
+            state, delivered, spoke = "idle", False, False
+            if room.state == "running":
+                body = body.strip()[:TANK_MESSAGE_CHARS]
+                passed = body.lower() in {"[pass]", "pass"}
+                state = "failed" if error or not body else "passed" if passed else "idle"
+                delivered = state != "failed"
+                mentions = list(dict.fromkeys(_TANK_MENTION.findall(body))) if delivered else []
+                tx.append_tank_message(
+                    tank_id=tank_id,
+                    sender=fish.name if delivered else "Room",
+                    sender_role="member" if delivered else "system",
+                    body=("[PASS]" if passed else body) if delivered else f"{fish.name}: {error or 'No room reply'}",
+                    mentions_json=json.dumps(mentions),
+                    round_num=room.round_num,
+                )
+                spoke = delivered and not passed
+                if spoke:
+                    tx.note_tank_speech(id=tank_id)
+            tx.release_tank_member(tank_id=tank_id, session_id=session_id, state=state, delivered=int(delivered))
+            if tx.tank_next_member(tank_id=tank_id):
+                return
+            if room.state == "running" and room.rounds_left and (room.round_spoke or spoke):
+                self._begin_tank_round(tx, tank_id, room.prompt_seq, room.round_num + 1, room.rounds_left - 1)
+            else:
+                tx.settle_tank(id=tank_id, state="idle")
+
+    def fail_tank_setup(self, tank_id: str, prompt_seq: int, round_num: int) -> None:
+        """Report a checkout failure only to the round that requested it, not a later prompt."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            room = tx.tank(id=tank_id)
+            if not room or (room.state, room.prompt_seq, room.round_num) != ("running", prompt_seq, round_num):
+                return
+            tx.append_tank_message(
+                tank_id=tank_id,
+                sender="Room",
+                sender_role="system",
+                body="Could not prepare the shared checkout. Check the mounted project and try again.",
+                mentions_json="[]",
+                round_num=round_num,
+            )
+            tx.clear_tank_queue(tank_id=tank_id)
+            tx.settle_tank(id=tank_id, state="idle")
 
     def conversation_closed(self, job_id: str) -> bool:
         conversation = self.conversation_for_job(job_id)
         return bool(conversation and conversation["state"] in (ARCHIVED, STOPPED, DONE))
 
+    def _standalone_question_url(self, question_id: str) -> str | None:
+        question = self.consultation_by_id(question_id)
+        if question and (self.mailbox_question(question) or self.acceptance_question(question)):
+            return f"/consultations/{quote(question_id, safe='')}"
+        return None
+
     def session_url(
         self, job_id: str, session_id: str, question_id: str | None = None, event: int | None = None
     ) -> str:
+        if question_id and (url := self._standalone_question_url(question_id)):
+            return url
         conversation = self.conversation_for_job(job_id)
         if conversation is None:
             return conversation_url(job_id, session_id, question_id, event)
@@ -852,21 +1449,145 @@ class Store:
             query["event"] = str(event)
         return f"/conversations/{quote(conversation['id'], safe='')}?{urlencode(query)}"
 
-    def close_conversation(self, conversation_id: str) -> None:
+    def active_conversation_sessions(self, job_id: str) -> tuple[str, ...]:
+        return tuple(row.id for row in self.q.active_conversation_sessions(job_id=job_id))
+
+    def close_conversation(
+        self,
+        conversation_id: str,
+        *,
+        idle_sessions: tuple[str, ...] | None = None,
+        auto_close_at: datetime | None = None,
+        finished_head: str | None = None,
+        has_pending_mail: Callable[[str], bool] | None = None,
+    ) -> bool:
+        """Close once, rechecking durable blockers after the caller probes the runner(s)."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            conversation = tx.conversation(id=conversation_id)
+            if conversation is None:
+                raise ValueError(f"there is no conversation {conversation_id}")
+            job_id = conversation.job_id
+            if conversation.state in (ARCHIVED, STOPPED, DONE):
+                if idle_sessions is None and auto_close_at is None:
+                    tx.cancel_job_agent_wakes(job_id=job_id)
+                    tx.reject_job_agent_wake_messages(job_id=job_id)
+                return False
+            if idle_sessions is not None and (
+                idle_sessions != tuple(row.id for row in tx.active_conversation_sessions(job_id=job_id))
+                or tx.conversation_has_pending_input(job_id=job_id)
+                or tx.conversation_has_pending_reply(job_id=job_id)
+                or self.wq.pending_supervisor_commands(job_id=job_id).fetchone()
+                or (has_pending_mail is not None and has_pending_mail(job_id))
+            ):
+                return False
+            if auto_close_at is not None:
+                bounded = (self.conversation_configuration(job_id) or {}).get("bounded", False)
+                if (
+                    idle_sessions is None
+                    or (finished_head is None and (bounded or conversation.mode != "implementer"))
+                    or (finished_head is not None and (not bounded or idle_sessions or conversation.state != "running"))
+                    or tx.has_pending_agent_wakes(job_id=job_id)
+                    or tx.conversation_wake_pending(job_id=job_id).pending
+                    or tx.conversation_has_pending_consultation(job_id=job_id)
+                    or tx.conversation_has_pending_repair(job_id=job_id)
+                    or tx.conversation_has_unfinished_pulls(job_id=job_id)
+                ):
+                    return False
+                if idle_sessions:
+                    close_session = idle_sessions[0]
+                else:
+                    # No live runner to probe. Only a head whose hibernation finished is known idle.
+                    parked = tx.hibernated_conversation_head(job_id=job_id)
+                    if parked is None or any(
+                        trigger.source != DETACH_CONVERSATION_TRIGGER
+                        for trigger in self.wq.pending_watch_triggers(watch_id=job_id).fetchall()
+                    ):
+                        return False
+                    close_session = parked.id
+                if finished_head is not None:
+                    if (
+                        close_session != finished_head
+                        or has_pending_mail is None
+                        or tx.conversation_has_open_children(job_id=job_id)
+                    ):
+                        return False
+                    receipt = tx.conversation_finish_request(session_id=finished_head, parked=True)
+                    if receipt is None:
+                        return False
+                    request = json.loads(receipt.body)
+                    outcome = {
+                        "reason": "helper_finished",
+                        "command_id": request["command_id"],
+                        "summary": request["summary"],
+                    }
+                else:
+                    merged = tx.merged_owned_prs(job_id=job_id).fetchall()
+                    if not any(not pr.merge_acknowledged for pr in merged):
+                        return False
+                    outcome = {"reason": "owned_prs_merged", "merged_prs": [pr.pr_number for pr in merged]}
+                tx.insert_event(
+                    job_id=job_id,
+                    session_id=close_session,
+                    kind="conversation_auto_closed",
+                    body=json.dumps(
+                        {
+                            "type": "conversation_auto_closed",
+                            "conversation_id": conversation_id,
+                            **outcome,
+                            "recorded_at": auto_close_at.isoformat(),
+                        }
+                    ),
+                )
+            tx.cancel_job_agent_wakes(job_id=job_id)
+            tx.reject_job_agent_wake_messages(job_id=job_id)
+            tx.set_job_state(job_id=job_id, state=DONE)
+            tx.clear_conversation_wake(job_id=job_id)
+            tx.set_conversation_reopen_prompt(job_id=job_id, prompt=None)
+            tx.requeue_undelivered_conversation_repairs(job_id=job_id)
+            tx.reject_queued_conversation_messages(job_id=job_id)
+            tx.reject_queued_conversation_replies(job_id=job_id)
+        self.submit_watch_trigger(job_id, source="console", reason="close conversation")
+        return True
+
+    def reopen_conversation(self, conversation_id: str, *, prompt: str | None = None) -> dict[str, Any]:
+        """Reopen a conversation and optionally queue a one-off message for its next ready runner."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             conversation = self.conversation(conversation_id)
             if conversation is None:
                 raise ValueError(f"there is no conversation {conversation_id}")
-            if conversation["state"] in (ARCHIVED, STOPPED, DONE):
-                return
-            tx.set_job_state(job_id=conversation["job_id"], state=DONE)
-            tx.reject_queued_conversation_messages(job_id=conversation["job_id"])
-            tx.reject_queued_conversation_replies(job_id=conversation["job_id"])
-        self.submit_watch_trigger(conversation["job_id"], source="console", reason="close conversation")
+            if conversation["state"] == ARCHIVED:
+                raise ValueError("cannot reopen an archived conversation")
+            job_id = conversation["job_id"]
+            if conversation["state"] in (STOPPED, DONE):
+                # Old merges must not close the conversation again after it has been reopened.
+                tx.acknowledge_owned_merges(job_id=job_id)
+            if prompt:
+                tx.set_conversation_reopen_prompt(job_id=job_id, prompt=prompt)
+            tx.set_job_state(job_id=job_id, state="running")
+        self.submit_watch_trigger(job_id, source="console", reason="reopen conversation", coalesce=False)
+        return self.conversation(conversation_id) or conversation
+
+    def set_job_title(self, job_id: str, title: str) -> bool:
+        title = normalize_job_title(title)
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            return bool(tx.set_job_title(job_id=job_id, title=title))
 
     def attach_conversation(self, conversation_id: str, storm_id: str | None) -> dict[str, Any]:
+        return self.update_conversation(conversation_id, {"storm_id": storm_id})
+
+    def update_conversation(self, conversation_id: str, patch: Any) -> dict[str, Any]:
+        """Apply a display title and/or storm attachment atomically."""
         from firestorm.watch.commands import job_settings  # noqa: PLC0415 -- commands imports store peers
 
+        if not isinstance(patch, dict) or not patch or patch.keys() - {"storm_id", "title", "title_pinned"}:
+            raise ValueError("set title, title_pinned, or storm_id")
+        title = normalize_job_title(patch["title"]) if "title" in patch else None
+        pinned = patch.get("title_pinned", title is not None)
+        if not isinstance(pinned, bool):
+            raise ValueError("title_pinned must be true or false")
+        storm_id = patch.get("storm_id")
+        if storm_id is not None and (not isinstance(storm_id, str) or not storm_id.strip()):
+            raise ValueError("set storm_id to a storm ID or null")
         with self.q.transaction(mode="IMMEDIATE") as tx:
             conversation = self.conversation(conversation_id)
             if conversation is None:
@@ -881,8 +1602,20 @@ class Store:
                     owner = (config.forgejo_url.rstrip("/"), config.repo)
                 if owner != (conversation["forge"], conversation["project"]):
                     raise ValueError("a conversation and its storm must belong to the same project")
-            tx.attach_conversation(id=conversation_id, storm_id=storm_id)
-            return self.conversation(conversation_id)
+            if "storm_id" in patch:
+                tx.attach_conversation(id=conversation_id, storm_id=storm_id)
+            if title is not None or "title_pinned" in patch:
+                tx.set_owner_job_title(job_id=conversation["job_id"], title=title, pinned=int(pinned))
+        if (
+            "storm_id" in patch
+            and storm_id is None
+            and conversation["storm_id"]
+            and not self.conversation_closed(conversation["job_id"])
+        ):
+            self.submit_watch_trigger(
+                conversation["job_id"], source=DETACH_CONVERSATION_TRIGGER, reason="detached from storm"
+            )
+        return self.conversation(conversation_id)
 
     def sessions(self, job_id: str) -> list[dict[str, Any]]:
         return [
@@ -920,28 +1653,31 @@ class Store:
             message=message[:500],
         )
 
-    def projects(self) -> list[dict[str, str]]:
-        """Every project agents can start in: each checkout added in the console, read as it is now,
-        and the packaged default. A checkout that can no longer be read is listed with why."""
-        from firestorm.watch.commands import packaged_project  # noqa: PLC0415 -- commands imports the store's peers
-
-        listed: dict[str, dict[str, str]] = {}
+    def projects(self) -> list[dict[str, Any]]:
+        """Every project agents can start in: each checkout added in the console, read as it is now.
+        A checkout that can no longer be read is listed with why. Having zero projects or zero storms
+        bound to a project is a valid state."""
+        listed: dict[str, dict[str, Any]] = {}
         for row in self.q.project_checkouts().fetchall():
+            stormfile_path = getattr(row, "stormfile_path", "") or ""
             try:
-                project = describe(row.path)
+                project = describe(row.path, stormfile_path=stormfile_path)
             except ValueError as exc:
-                project = {"path": row.path, "name": row.path, "error": str(exc)}
+                project = {
+                    "path": row.path,
+                    "name": row.path,
+                    "stormfile_path": stormfile_path,
+                    "error": str(exc),
+                }
             listed.setdefault(project["name"], project)
-        default = packaged_project()
-        listed.setdefault(default["name"], default)
         return [listed[name] for name in sorted(listed)]
 
-    def project(self, name: str) -> dict[str, str] | None:
+    def project(self, name: str) -> dict[str, Any] | None:
         return next((project for project in self.projects() if project["name"] == name), None)
 
-    def add_project(self, *, path: str) -> dict[str, str]:
+    def add_project(self, *, path: str, stormfile_path: str = "") -> dict[str, Any]:
         """Add the checkout at `path` on this host as a project agents can start in."""
-        project = describe(path)
+        project = describe(path, stormfile_path=stormfile_path)
         known = {row.path for row in self.q.project_checkouts().fetchall()}
         same = next(
             (other for other in self.projects() if other.get("path") in known and other["name"] == project["name"]),
@@ -950,8 +1686,27 @@ class Store:
         if same is not None:
             raise ValueError(f"{project['name']} is already a project, from the checkout at {same['path']}")
         with self.db:
-            self.q.add_project_checkout(path=project["path"])
+            self.q.add_project_checkout(path=project["path"], stormfile_path=project["stormfile_path"])
         return project
+
+    def update_project_stormfile(self, *, path: str, stormfile_path: str) -> dict[str, Any]:
+        """Update the repository-relative Stormfile path for a registered project checkout."""
+        known = {row.path for row in self.q.project_checkouts().fetchall()}
+        project = describe(path, stormfile_path=stormfile_path)
+        if project["path"] not in known:
+            raise ValueError(f"there is no registered project at {path}")
+        with self.db:
+            self.q.update_project_stormfile(path=project["path"], stormfile_path=project["stormfile_path"])
+        return project
+
+    def remove_project(self, *, path: str) -> None:
+        """Unregister a project checkout by its stored host path."""
+        raw = str(path or "").strip()
+        known = {row.path for row in self.q.project_checkouts().fetchall()}
+        if raw not in known:
+            raise ValueError(f"there is no registered project at {raw}")
+        with self.db:
+            self.q.remove_project_checkout(path=raw)
 
     def backpressure(self, since: str) -> list[dict[str, Any]]:
         """Each job's provider backpressure since a time, by the status and code that caused it."""
@@ -1013,8 +1768,10 @@ class Store:
         """Each job's model calls by model since a time, with their tokens and their credits."""
         return [asdict(row) for row in self.uq.usage_credits(since=since).fetchall()]
 
-    def session_activity(self, session_id: str, status: str) -> dict[str, str]:
+    def session_activity(self, session_id: str, status: str, *, include_since: bool = True) -> dict[str, str]:
         """Project recent Pi events without exposing request or transcript contents."""
+        if status in {"hibernating", "hibernated"}:
+            return {"phase": status, "label": status.title()}
         if status == "unknown":
             return {"phase": "unknown", "label": "Runner state unknown"}
         rows = self.q.recent_activity_events(session_id=session_id, kinds=json.dumps(list(ACTIVITY_EVENTS))).limit(32)
@@ -1030,7 +1787,16 @@ class Store:
             if activity is not None:
                 if status == "archived" and activity["phase"] != "failed":
                     return {"phase": "archived", "label": "Archived"}
-                if activity["phase"] not in {"idle", "failed"} and (since := self._working_since(session_id)):
+                if status == "running" and activity["phase"] == "idle":
+                    hibernation = self.q.conversation_hibernation(session_id=session_id)
+                    if hibernation and hibernation.blocked_reason:
+                        # Clients use the semantic idle phase to detect a completed turn.
+                        activity = {**activity, "hibernation_blocker": hibernation.blocked_reason}
+                if (
+                    include_since
+                    and activity["phase"] not in {"idle", "failed"}
+                    and (since := self._working_since(session_id))
+                ):
                     activity = {**activity, "since": since}
                 return activity
         return (
@@ -1101,8 +1867,8 @@ class Store:
         row = self.q.active_job_consultation(job_id=job_id)
         return asdict(row) if row else None
 
-    def consultation_for_session(self, session_id: str) -> dict[str, Any] | None:
-        row = self.q.active_session_consultation(session_id=session_id)
+    def consultation_for_session(self, session_id: str, *, agent_only: bool = False) -> dict[str, Any] | None:
+        row = self.q.active_session_consultation(session_id=session_id, agent_only=agent_only)
         return asdict(row) if row else None
 
     def recent_owner_consultation_decisions(self, job_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
@@ -1141,6 +1907,135 @@ class Store:
                     {"kind": "consultation", "text": text, "at": row.created_at, "session_id": row.session_id}
                 )
         return sorted(directives, key=lambda directive: directive["at"])[-limit:]
+
+    def mailbox_consultation(self, message: dict[str, Any]) -> str:
+        """Idempotent host fallback when an actor cannot receive its failure notice.
+
+        Unlike actor-authored questions this must work after its runner has disappeared.
+        The job remains the owner of the incident; an empty session names a job-only question.
+        """
+        message_id = message["id"]
+        # Reuse questions already committed by an older host, even if dispatch
+        # did not commit the corresponding failure-handled marker before restart.
+        legacy_id = MAILBOX_SCOPE_PREFIX + message_id
+        if self.consultation_by_id(legacy_id):
+            return legacy_id
+        # Message IDs are opaque and can include URL delimiters. Keep the question
+        # in a separate namespace so a legacy raw ID cannot shadow a new one.
+        cid = MAILBOX_CONSULTATION_PREFIX + hashlib.sha256(message_id.encode()).hexdigest()
+        if self.consultation_by_id(cid):
+            return cid
+        job_id = message["from_actor"]
+        if not self.job(job_id):
+            job_id = message["to_actor"]
+        sessions = self.sessions(job_id)
+        session_id = sessions[0]["id"] if sessions else ""
+        title = "Actor mailbox delivery failed"
+        question = f"Message {message_id} from {message['from_actor']} to {message['to_actor']} failed: {message['dead_letter_reason']}. The sender is absent or failed."
+        content = {
+            "title": title,
+            "question": question,
+            "decision_needed": "Acknowledge the failed delivery and release this incident's owner hold.",
+            "understanding": "The host tried sender-first recovery before asking a human. No failed input is resent.",
+            "options": json.dumps(
+                [
+                    {
+                        "id": "acknowledge",
+                        "label": "Acknowledge the failed delivery",
+                        "consequence": "Record this incident as handled and release its owner hold, without resending the message.",
+                        "recommended": True,
+                    }
+                ]
+            ),
+            "unresolved_reason": "The sender cannot handle its delivery failure.",
+            "evidence_refs": json.dumps([f"actor_message:{message_id}"]),
+            "blocked_scope": MAILBOX_SCOPE_PREFIX + message["correlation_id"],
+            "independent_work": "[]",
+            "affected_assignments": "[]",
+        }
+        with self.q.transaction(mode="IMMEDIATE"):
+            self.q.open_consultation(
+                id=cid, job_id=job_id, session_id=session_id, state="awaiting_owner", revision=1, **content
+            )
+            self.q.insert_consultation_message(
+                id=cid,
+                consultation_id=cid,
+                revision=1,
+                role="host",
+                kind="question",
+                body=json.dumps(content),
+                idempotency_key=cid,
+            )
+            self.q.notify_owner_of_question(id=cid, consultation_id=cid, revision=1)
+            self.q.job_needs_owner(job_id=job_id)
+        return cid
+
+    @staticmethod
+    def mailbox_question(c: dict[str, Any]) -> bool:
+        return c["blocked_scope"].startswith(MAILBOX_SCOPE_PREFIX) and c["id"].startswith(
+            (MAILBOX_CONSULTATION_PREFIX, MAILBOX_SCOPE_PREFIX)
+        )
+
+    def _answer_mailbox(
+        self, c: dict[str, Any], chart: Any, *, key: str, message: str, option_id: str | None, ignore: bool
+    ) -> dict[str, Any]:
+        """Host-owned acknowledgement: record a decision, never queue a runner reply."""
+        body = json.dumps({"message": message, "option_id": option_id, "ignore": ignore}, sort_keys=True)
+        prior = next((r for r in self.consultation_messages(c["id"]) if r["idempotency_key"] == key), None)
+        if prior:
+            if prior["role"] != "owner" or prior["body"] != body:
+                raise ValueError("idempotency key reused with a different mailbox answer")
+            return {"consultation_id": c["id"], "state": c["state"], "duplicate": True}
+        if c["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
+            raise ValueError(f"consultation is {c['state']}, not awaiting a response")
+        if option_id and option_id not in {o["id"] for o in json.loads(c["options"])}:
+            raise ValueError("option is not part of the current consultation revision")
+        if not (ignore or option_id or message):
+            raise ValueError("reply requires option_id, message, or ignore=True")
+        state = (
+            chart.advance(c["state"], "owner_ignore")
+            if ignore
+            else chart.advance(chart.advance(c["state"], "structured_option"), "assignments_acknowledged")
+        )
+        self.q.insert_consultation_message(
+            id=str(uuid.uuid4()),
+            consultation_id=c["id"],
+            revision=c["revision"],
+            role="owner",
+            kind="ignored" if ignore else "option" if option_id else "reply",
+            body=body,
+            idempotency_key=key,
+        )
+        self.q.decide_consultation(
+            id=c["id"],
+            state=state,
+            decision_revision=c["decision_revision"] + 1,
+            decision=json.dumps(
+                {
+                    "kind": "mailbox_acknowledgement",
+                    "message": message,
+                    "option_id": option_id,
+                    "ignored": ignore,
+                    "revision": c["decision_revision"] + 1,
+                }
+            ),
+        )
+        self.q.record_consultation_event(
+            job_id=c["job_id"],
+            session_id=c["session_id"],
+            body=json.dumps(
+                {
+                    "type": "consultation",
+                    "consultation_id": c["id"],
+                    "state": state,
+                    "revision": c["revision"],
+                }
+            ),
+        )
+        self.retire_question_notification(c["id"], c["revision"])
+        if not self.q.job_owes_owner(job_id=c["job_id"]):
+            self.q.resume_job_from_owner(job_id=c["job_id"])
+        return {"consultation_id": c["id"], "state": state, "duplicate": False}
 
     def consultation_by_id(self, consultation_id: str) -> dict[str, Any] | None:
         row = self.q.consultation(id=consultation_id)
@@ -1193,36 +2088,68 @@ class Store:
         option_id: str | None = None,
         message: str = "",
         ignore: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Record an Apex/owner consultation option, free-text reply, or dismissal for outbox delivery."""
         from firestorm.statechart import StateChart  # noqa: PLC0415
 
         chart = StateChart("charts/consultation.star")
         chart.load()
-        c = self.consultation_by_id(consultation_id)
-        if not c or c["job_id"] != job_id:
-            raise ValueError("consultation does not exist for this job")
-        if expected_revision != c["revision"]:
-            raise ValueError(f"stale consultation revision; current revision is {c['revision']}")
-        if c["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
-            raise ValueError(f"consultation is {c['state']}, not awaiting a response")
         msg = message.strip()
-        with self.db:
+        attachments = attachments or []
+        with self.q.transaction(mode="IMMEDIATE"):
+            c = self.consultation_by_id(consultation_id)
+            if not c or c["job_id"] != job_id:
+                raise ValueError("consultation does not exist for this job")
+            if expected_revision != c["revision"]:
+                raise ValueError(f"stale consultation revision; current revision is {c['revision']}")
+            if self.mailbox_question(c):
+                if attachments:
+                    raise ValueError("mailbox incidents take owner decisions without attachments")
+                return self._answer_mailbox(c, chart, key=key, message=msg, option_id=option_id, ignore=ignore)
+            circuit = self.q.pr_repair_circuit_for_consultation(consultation_id=consultation_id)
+            acceptance = self.acceptance_question(c)
+            if attachments and (circuit or acceptance):
+                raise ValueError("system consultations do not take attachments")
+            if not (circuit or acceptance) and self.conversation_closed(job_id):
+                raise ValueError("this conversation is closed")
+            if ignore and c["state"] == "ignored":
+                return {"consultation_id": consultation_id, "state": "ignored", "duplicate": True}
+            if not ignore and (prior := self.q.reply(idempotency_key=key)):
+                if (
+                    prior.consultation_id != consultation_id
+                    or prior.message != message
+                    or json.loads(prior.attachments) != attachments
+                ):
+                    raise ValueError("idempotency key was reused with a different consultation reply")
+                return {
+                    "consultation_id": consultation_id,
+                    "state": c["state"],
+                    "status": prior.status,
+                    "duplicate": True,
+                }
+            if c["state"] == "expired":
+                raise ValueError("this question expired while awaiting an owner response")
+            if c["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
+                raise ValueError(f"consultation is {c['state']}, not awaiting a response")
             if ignore:
                 state = chart.advance(c["state"], "owner_ignore")
                 self.q.move_consultation(state=state, id=consultation_id)
-                self.q.queue_reply_once(
-                    idempotency_key=f"ignore:{consultation_id}",
-                    consultation_id=consultation_id,
-                    message=f"Owner replied without choosing an option:\n{msg}"
-                    if msg
-                    else "Owner dismissed this question without selecting an answer.",
-                )
+                if not circuit:
+                    self.q.queue_reply_once(
+                        idempotency_key=f"ignore:{consultation_id}",
+                        consultation_id=consultation_id,
+                        message=f"Owner replied without choosing an option:\n{msg}"
+                        if msg
+                        else "Owner dismissed this question without selecting an answer.",
+                    )
             elif option_id:
                 options = json.loads(c["options"])
                 option = next((o for o in options if o["id"] == option_id), None)
                 if not option:
                     raise ValueError("option is not part of the current consultation revision")
+                if acceptance and option_id == "clarify" and not msg:
+                    raise ValueError("A nonblank owner note is required to save a clarification.")
                 state = chart.advance(chart.advance(c["state"], "structured_option"), "assignments_acknowledged")
                 dec_rev = c["decision_revision"] + 1
                 decision = {
@@ -1237,9 +2164,14 @@ class Store:
                     "remaining_constraints": c["blocked_scope"],
                     "affected_assignments": json.loads(c["affected_assignments"]),
                 }
-                self.q.queue_reply(idempotency_key=key, consultation_id=c["id"], message=msg, attachments="[]")
+                self.q.queue_reply(
+                    idempotency_key=key,
+                    consultation_id=c["id"],
+                    message=message,
+                    attachments=json.dumps(attachments),
+                )
                 self.q.insert_consultation_message(
-                    id=key[:64],
+                    id=str(uuid.uuid4()),
                     consultation_id=c["id"],
                     revision=c["revision"],
                     role="owner",
@@ -1250,25 +2182,158 @@ class Store:
                 self.q.decide_consultation(
                     state=state, decision=json.dumps(decision), decision_revision=dec_rev, id=c["id"]
                 )
+                if circuit:
+                    self._apply_review_repair_option(circuit, option_id)
+                    self.q.set_reply_status(status="accepted", idempotency_key=key)
             else:
+                if circuit:
+                    raise ValueError("choose a structured option for a review-repair circuit")
                 if not msg:
                     raise ValueError("reply requires option_id, message, or ignore=True")
                 state = chart.advance(c["state"], "owner_reply")
-                self.q.queue_reply(idempotency_key=key, consultation_id=c["id"], message=msg, attachments="[]")
+                self.q.queue_reply(
+                    idempotency_key=key,
+                    consultation_id=c["id"],
+                    message=message,
+                    attachments=json.dumps(attachments),
+                )
                 self.q.insert_consultation_message(
-                    id=key[:64],
+                    id=str(uuid.uuid4()),
                     consultation_id=c["id"],
                     revision=c["revision"],
                     role="owner",
                     kind="reply",
-                    body=json.dumps({"message": msg, "attachments": []}),
+                    body=json.dumps({"message": message, "attachments": attachments}),
                     idempotency_key=key,
                 )
                 self.q.move_consultation(state=state, id=c["id"])
+            updated = self.consultation_by_id(consultation_id)
+            self.q.record_consultation_event(
+                job_id=job_id,
+                session_id=c["session_id"],
+                body=json.dumps(
+                    {
+                        "type": "consultation",
+                        "consultation_id": c["id"],
+                        "revision": c["revision"],
+                        "state": state,
+                        "option_id": option_id,
+                        "decision": json.loads(updated["decision"]),
+                        "decision_revision": updated["decision_revision"],
+                    }
+                ),
+            )
             self.retire_question_notification(c["id"], c["revision"])
             if not self.q.job_owes_owner(job_id=job_id):
                 self.q.resume_job_from_owner(job_id=job_id)
-        return {"consultation_id": consultation_id, "state": state}
+        return {
+            "consultation_id": consultation_id,
+            "state": state,
+            "decision_revision": updated["decision_revision"],
+            "duplicate": False,
+            "host_owned": bool(circuit),  # Applying a circuit decision can clear its association.
+        }
+
+    def claim_consultation_reply(self, session_id: str, key: str, chart: Any) -> dict[str, Any] | None:
+        """Serialize the send claim against parking, withdrawal and outbox handoff."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session = self.session(session_id)
+            if not session or session["status"] != "running" or self.conversation_closed(session["job_id"]):
+                return None
+            reply = next((r for r in tx.deliverable_replies(session_id=session_id) if r.idempotency_key == key), None)
+            if not reply:
+                return None
+            c = self.consultation_by_id(reply.consultation_id)
+            if c["state"] == "response_queued":
+                c["state"] = chart.advance(c["state"], "delivery_started")
+                tx.move_consultation(id=c["id"], state=c["state"])
+            tx.bind_reply_delivery(idempotency_key=key, session_id=session_id)
+            if root := self.envelopes.cause(f"consultation:{c['id']}"):
+                self.envelopes.link(input_cause(session_id, key), root)
+            return c
+
+    def supersede_agent_question(
+        self, consultation_id: str, expected_revision: int, reason: str, *, source_session: str | None = None
+    ) -> dict[str, Any]:
+        """Withdraw an obsolete question without sending another turn to the agent."""
+        from firestorm.statechart import StateChart  # noqa: PLC0415
+
+        if type(expected_revision) is not int or not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 2000:
+            raise ValueError("withdrawal requires the observed revision and a reason")
+        chart = StateChart("charts/consultation.star")
+        chart.load()
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            c = self.consultation_by_id(consultation_id)
+            if not c or c["revision"] != expected_revision:
+                raise ValueError("question revision is stale or unavailable")
+            sid, job_id = c["session_id"], c["job_id"]
+            if source_session is not None and not self.owns_agent_question(c, source_session):
+                raise ValueError("consultation does not belong to this agent")
+            if (
+                self.acceptance_question(c)
+                or self.mailbox_question(c)
+                or tx.pr_repair_circuit_for_consultation(consultation_id=consultation_id)
+            ):
+                raise ValueError("only agent questions can be withdrawn here")
+            if c["state"] == "superseded":
+                return {"ok": True, "question_state": "superseded"}
+            if c["state"] not in {
+                "awaiting_lead",
+                "awaiting_orchestrator",
+                "awaiting_owner",
+                "response_queued",
+                "delivering",
+                "discussing",
+            }:
+                raise ValueError(f"consultation is already {c['state']}")
+            if tx.consultation_has_in_flight_reply(consultation_id=consultation_id):
+                raise ValueError("consultation has a reply in flight; wait for its receipt")
+            state = chart.advance(c["state"], "question_superseded")
+            tx.move_consultation(state=state, id=consultation_id)
+            tx.cancel_queued_consultation_replies(consultation_id=consultation_id)
+            self.retire_question_notification(consultation_id, expected_revision)
+            tx.record_consultation_event(
+                job_id=job_id,
+                session_id=sid,
+                body=json.dumps(
+                    {
+                        "type": "consultation",
+                        "consultation_id": consultation_id,
+                        "state": state,
+                        "revision": expected_revision,
+                        "reason": reason.strip(),
+                        "withdrawn_by": source_session or "owner",
+                    }
+                ),
+            )
+            if not tx.job_owes_owner(job_id=job_id):
+                tx.resume_job_from_owner(job_id=job_id)
+        return {"ok": True, "question_state": state}
+
+    def owns_agent_question(self, c: dict[str, Any], session_id: str) -> bool:
+        if (
+            self.acceptance_question(c)
+            or self.mailbox_question(c)
+            or self.q.pr_repair_circuit_for_consultation(consultation_id=c["id"])
+        ):
+            return False
+        if c["session_id"] == session_id:
+            return True
+        job_id = c["job_id"]
+        if not self.conversation_for_job(job_id):
+            return False
+        head = self.q.conversation_message_session(job_id=job_id)
+        if not head or head.id != session_id:
+            return False
+        asker, current = self.session(c["session_id"]), self.session(session_id)
+        return bool(
+            asker
+            and current
+            and asker["status"] == "hibernated"
+            and current["status"] == "running"
+            and asker["task_ref"] == current["task_ref"] == f"goal:{job_id}"
+            and asker["persona"] == current["persona"]
+        )
 
     def unread_question_notification(self, consultation_id: str, revision: int) -> bool:
         return self.q.unread_question_notification(consultation_id=consultation_id, revision=revision) is not None
@@ -1302,10 +2367,12 @@ class Store:
         if len(command_id) > 128:
             raise ValueError("continuation command ID is too long")
         message = f"Your {session['persona']} session for {session['task_ref']} settled without submitting its result. Submit it now or report why it cannot finish."
-        self.q.queue_continuation(
-            command_id=command_id, session_id=session_id, settled_sequence=settled_sequence, message=message
-        )
-        self.db.commit()
+        with self.q.transaction(mode="IMMEDIATE"):
+            self.q.queue_continuation(
+                command_id=command_id, session_id=session_id, settled_sequence=settled_sequence, message=message
+            )
+            if root := self.envelopes.active_root(session_id):
+                self.envelopes.link(input_cause(session_id, command_id), root)
         return command_id
 
     def continuation_commands(self, session_id: str) -> list[str]:
@@ -1315,36 +2382,998 @@ class Store:
     def pending_continuations(self, session_id: str) -> list[dict[str, Any]]:
         return [asdict(row) for row in self.q.pending_continuations(session_id=session_id).fetchall()]
 
+    def job_repository(self, job_id: str) -> tuple[str, str] | None:
+        """Resolve the registered (forge, project), including older detached conversations."""
+        if conversation := self.conversation_for_job(job_id):
+            return conversation["forge"].rstrip("/"), conversation["project"]
+        if (job := self.job(job_id)) and job["project_forge"] and job["project"]:
+            return job["project_forge"].rstrip("/"), job["project"]
+        return None
+
+    def original_assignment(self, job_id: str) -> str | None:
+        row = self.q.original_assignment(job_id=job_id)
+        return row.original_assignment if row else None
+
+    def pr_original_assignment(self, repo: str, pr: int) -> dict[str, str] | None:
+        row = self.q.pr_original_assignment(repo=repo, pr_number=pr)
+        return asdict(row) if row else None
+
+    def register_pr_ownership(self, repo: str, pr: PullRequest, owner_job_id: str) -> str:
+        """Claim a same-repository PR for a known job. `repo` includes the forge URL.
+
+        A first claim is durable: later observations or registrations do not transfer ownership.
+        The caller must prove the job created the PR or controls the head branch.
+        """
+        job = self.job(owner_job_id)
+        project = self.job_repository(owner_job_id)
+        if (
+            not job
+            or not project
+            or f"{project[0]}/{project[1]}" != repo
+            or job["state"] == ARCHIVED
+            or (pr.head_repo, pr.base_repo) != (project[1], project[1])
+        ):
+            raise ValueError("PR ownership needs a job and a head in the same registered repository")
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            tx.record_pr_owner(
+                repo=repo,
+                pr_number=pr.number,
+                owner_job_id=owner_job_id,
+                head_ref=pr.head_ref,
+                base_ref=pr.base_ref,
+                state=self._pr_state(pr),
+            )
+            owner = tx.pr_owner(repo=repo, pr_number=pr.number)
+            if owner.owner_job_id != owner_job_id:
+                raise ValueError(f"PR #{pr.number} is already owned by {owner.owner_job_id}")
+            tx.update_owned_pr(
+                repo=repo,
+                pr_number=pr.number,
+                head_ref=pr.head_ref,
+                base_ref=pr.base_ref,
+                state=self._pr_state(pr),
+            )
+        return owner_job_id
+
+    @staticmethod
+    def _pr_state(pr: PullRequest) -> str:
+        return "merged" if pr.merged else "open" if pr.state == "open" else "closed"
+
+    def observe_owned_pr(self, repo: str, pr: PullRequest) -> None:
+        with self.db:
+            self.q.update_owned_pr(
+                repo=repo,
+                pr_number=pr.number,
+                head_ref=pr.head_ref,
+                base_ref=pr.base_ref,
+                state=self._pr_state(pr),
+            )
+
+    def record_pr_review_route(
+        self,
+        repo: str,
+        publication: str,
+        watch_id: str,
+        revision: str,
+        facts: dict[str, Any],
+        decision: dict[str, Any],
+        *,
+        base_sha: str,
+        validated_base_sha: str | None,
+        requires_standing_target: bool,
+        patch_base_sha: str | None = None,
+        validation_pending: bool = False,
+    ) -> None:
+        """Record a pending route, or record the final route and apply it atomically."""
+        snapshot = {
+            "owner_job_id": facts["owner_job_id"],
+            "repo": repo,
+            "pr_number": facts["pr"],
+            "head_sha": facts["head_sha"],
+            "branch": facts["head_ref"],
+            "base_ref": facts["base_ref"],
+            "base_sha": base_sha,
+            "patch_base_sha": patch_base_sha,
+            "validated_base_sha": validated_base_sha,
+            "publication": publication,
+        }
+        if validation_pending:
+            decision = {"action": "pending_validation", "snapshot": snapshot}
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if publication.startswith(CONFLICT_REBASE_PREFIX) and tx.active_repair_on_branch(
+                repo=repo, branch=facts["head_ref"],
+            ):
+                return  # Do not consume this pair while an existing repair owns the branch.
+            if not tx.record_repair_decision(
+                repo=repo,
+                publication=publication,
+                watch_id=watch_id,
+                policy_revision=revision,
+                requires_standing_target=requires_standing_target,
+                facts=json.dumps(facts, sort_keys=True),
+                decision=json.dumps(decision, sort_keys=True),
+            ):
+                return
+            # An unverified or incompatible publication cannot trip the repair circuit.
+            if not validation_pending and validated_base_sha is not None:
+                self._apply_pr_review_route(tx, snapshot, facts, decision)
+
+    def finish_pending_review_route(
+        self, snapshot: dict[str, Any], revision: str, facts: dict[str, Any], decision: dict[str, Any],
+    ) -> None:
+        """Replace a pending decision and apply its effect at most once."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if not tx.finish_pending_review_route(
+                repo=snapshot["repo"], publication=snapshot["publication"], policy_revision=revision,
+                facts=json.dumps(facts, sort_keys=True), decision=json.dumps(decision, sort_keys=True),
+            ):
+                return
+            if snapshot["validated_base_sha"] is not None:
+                self._apply_pr_review_route(tx, snapshot, facts, decision)
+
+    def resume_pr_review_route(
+        self,
+        repo: str,
+        pr: int,
+        pending: str,
+        *,
+        facts: dict[str, Any],
+        decision: dict[str, Any] | None,
+        validated_base_sha: str | None,
+    ) -> None:
+        """Consume exactly the operator-authorized review; stale snapshots have no effect."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if not tx.consume_pr_repair_resumption(repo=repo, pr_number=pr, repair=pending):
+                return
+            if decision is not None and validated_base_sha is not None:
+                snapshot = json.loads(pending)["snapshot"]
+                self._apply_pr_review_route(tx, {**snapshot, "validated_base_sha": validated_base_sha}, facts, decision)
+
+    def _apply_pr_review_route(
+        self,
+        tx: Queries,
+        snapshot: dict[str, Any],
+        facts: dict[str, Any],
+        decision: dict[str, Any],
+    ) -> None:
+        job_id, pr, repo = snapshot["owner_job_id"], snapshot["pr_number"], snapshot["repo"]
+        owner = tx.pr_owner(repo=repo, pr_number=pr)
+        if not owner or owner.owner_job_id != job_id or owner.state != "open" or not self.is_pr_repair_owner(job_id):
+            return
+        if snapshot["publication"].startswith(CONFLICT_REBASE_PREFIX):
+            if facts["verdict"] == "approve" and decision["action"] == "enqueue_repair":
+                tx.enqueue_pr_repair(**snapshot, prompt=decision["prompt"])
+            return
+        if facts["verdict"] != "request_changes" or self._review_repair_blocked(tx, facts, snapshot):
+            return
+        if decision["action"] == "enqueue_repair":
+            tx.enqueue_pr_repair(**snapshot, prompt=decision["prompt"])
+        elif decision["action"] == "escalate_consultation":
+            session = self.pr_repair_session(job_id, running=False)
+            cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:repair-limit:{repo}:{pr}:{facts['head_sha']}"))
+            if session and not tx.consultation(id=cid):
+                self._escalate_pr_repair(tx, cid, facts, decision["reason"], session["id"])
+
+    def is_pr_repair_owner(self, job_id: str) -> bool:
+        # Supervised PRs have a separate task/minion lifecycle, not a conversation worktree.
+        conversation = self.conversation_for_job(job_id)
+        return bool(conversation and conversation["mode"] == "implementer" and conversation["state"] != ARCHIVED)
+
+    def review_repair_circuit_open(self, repo: str, pr: int) -> bool:
+        circuit = self.q.pr_repair_circuit(repo=repo, pr_number=pr)
+        return bool(circuit and circuit.consultation_id)
+
+    def _review_repair_blocked(
+        self,
+        tx: Queries,
+        facts: dict[str, Any],
+        snapshot: dict[str, Any],
+    ) -> bool:
+        repo, pr, job_id = snapshot["repo"], snapshot["pr_number"], snapshot["owner_job_id"]
+        circuit = tx.pr_repair_circuit(repo=repo, pr_number=pr)
+        if circuit and circuit.consultation_id:
+            return True
+        limit = facts.get("base_max_repairs", facts["max_repairs"]) + (circuit.extra_rounds if circuit else 0)
+        attempts = tx.repair_attempts(repo=repo, pr_number=pr).attempts
+        if attempts < limit:
+            return False
+        cid = str(uuid.uuid4())
+        tx.trip_pr_repair_circuit(
+            repo=repo,
+            pr_number=pr,
+            consultation_id=cid,
+            repair=json.dumps({"circuit_id": cid, "snapshot": snapshot, "extension": attempts - limit + 2}),
+        )
+        tx.cancel_circuit_repair_messages(repo=repo, pr_number=pr)
+        tx.supersede_circuit_repairs(repo=repo, pr_number=pr)
+        session = self.pr_repair_session(job_id, running=False)
+        # A zero-round policy can trip before the owner has a receiver. The question
+        # is still available to the director from the job and consultation lists.
+        session_id = session["id"] if session else ""
+        reason = (
+            f"{repo}#{pr} has used {attempts} automated repair attempts (limit: {limit}). "
+            f"Further automated review and repair are paused.\n\n"
+            f"Latest blocking verdict: {facts['summary']}\n{facts['body'][:6000]}"
+        )
+        self._escalate_pr_repair(tx, cid, facts, reason, session_id, circuit_open=True)
+        kind = "review_repair_circuit_open"
+        forge, namespace, name = repo.rsplit("/", 2)
+        pr_location = location(forge, f"{namespace}/{name}", pr)
+        tx.insert_event(
+            job_id=job_id,
+            session_id=session_id,
+            kind=kind,
+            body=json.dumps(
+                {
+                    **pr_location,
+                    "type": kind,
+                    "repo": repo,  # Preserve the legacy, forge-qualified repair scope.
+                    "project": pr_location["repo"],
+                    "base_ref": snapshot["base_ref"],
+                    "base_sha": snapshot["base_sha"],
+                    "outcome": "blocked",
+                    "action_required": True,
+                    "reason": event_reason("circuit_open", "Automated repair budget exhausted"),
+                    "rounds_spent": attempts,
+                    "round_limit": limit,
+                    "head_sha": facts["head_sha"],
+                    "review_url": facts["review_url"],
+                    "consultation_id": cid,
+                }
+            ),
+        )
+        return True
+
+    def _apply_review_repair_option(self, circuit: Any, option_id: str) -> None:
+        """Apply a host-owned consultation option inside the transaction recording the answer."""
+        if option_id == "extend":
+            record = json.loads(circuit.repair)
+            # Leave the snapshot for the publisher to validate and run its current policy
+            # against, now that the effective limit includes the operator's extension.
+            self.q.extend_pr_repair_circuit(consultation_id=circuit.consultation_id, extra_rounds=record["extension"])
+
+    def consult_on_repeat_review_finding(
+        self, *, repo: str, pr: int, job_id: str, session_id: str, match: dict[str, Any], withheld_body: str
+    ) -> None:
+        """Show the owner what matched and the complete verdict that was not posted."""
+        head = match["head_sha"]
+        cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:review-oscillation:{repo}:{pr}:{head}"))
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if tx.consultation(id=cid):
+                return
+            candidate, prior = match["candidate"], match["prior"]
+            shared = ", ".join(match["shared_files"]) or "none"
+            pr_url = f"{repo}/pulls/{pr}"
+            review_id = match["prior_review_id"]
+            details = {
+                "title": f"Repeat review finding withheld on PR #{pr}",
+                "question": (
+                    f"The review watch withheld a change request ({match['similarity']:.2f} cosine; "
+                    f"shared files: {shared[:500]}).\n\n"
+                    f"Prior finding (review {review_id}, head {match['prior_head_sha'][:12]}):\n"
+                    f"{prior['headline'][:500]}\n{prior['body_text'][:2400]}\n\n"
+                    f"Candidate finding (head {head[:12]}):\n"
+                    f"{candidate['headline'][:500]}\n{candidate['body_text'][:2400]}\n\n"
+                    f"### Full withheld review\n\n{withheld_body}"
+                ),
+                "decision_needed": f"After reading the full review, are any findings still blockers on PR #{pr}?",
+                "understanding": "A new head follows the prior finding; similarity cannot prove that the issue was fixed.",
+                "unresolved_reason": "Posting the same finding could restart an unnecessary repair round.",
+                "options": json.dumps([
+                    {
+                        "id": "approve",
+                        "label": "Approve or merge in Forgejo only if all blockers are resolved and merge policy is met",
+                        "consequence": "The candidate stays unpublished and no automatic repair starts.",
+                        "recommended": False,
+                    },
+                    {
+                        "id": "steer",
+                        "label": "Leave the candidate withheld and direct the author or storm with fresh evidence",
+                        "consequence": "No automatic repair starts; the director decides the next step.",
+                        "recommended": True,
+                    },
+                    {
+                        "id": "allow",
+                        "label": "Verify the current head and post the still-valid finding yourself in Forgejo",
+                        "consequence": "Firestorm records your decision without replaying the withheld verdict.",
+                        "recommended": False,
+                    },
+                ]),
+                "evidence_refs": json.dumps([pr_url]),
+                "blocked_scope": f"pr:{pr}",
+                "independent_work": "[]",
+                "affected_assignments": "[]",
+            }
+            self._open_system_consultation(tx, cid, job_id, session_id, details)
+
+    def pr_repair_session(self, job_id: str, *, running: bool = True) -> dict[str, Any] | None:
+        return next(
+            (
+                session
+                for session in self.sessions(job_id)
+                if self._pr_repair_receiver(session, job_id) and (not running or session["status"] == "running")
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _pr_repair_receiver(session: dict[str, Any], job_id: str) -> bool:
+        return (
+            session["job_id"] == job_id
+            and session["persona"] == INTERACTIVE_IMPLEMENTER
+            and session["task_ref"] == f"goal:{job_id}"
+        )
+
+    def _escalate_pr_repair(
+        self,
+        tx: Queries,
+        cid: str,
+        facts: dict[str, Any],
+        reason: str,
+        session_id: str,
+        *,
+        circuit_open: bool = False,
+    ) -> None:
+        job_id, pr = facts["owner_job_id"], facts["pr"]
+        options = [
+            {
+                "id": "manual",
+                "label": "Take over manually",
+                "consequence": f"Open PR #{pr} in Forgejo. Fix it, or approve and merge it yourself if acceptable.",
+                "recommended": True,
+            }
+        ]
+        if circuit_open:
+            options.extend(
+                [
+                    {
+                        "id": "extend",
+                        "label": "Allow 2 more automated repair rounds",
+                        "consequence": "Resume automated review and repair, starting with the blocked verdict if still current.",
+                        "recommended": False,
+                    },
+                    {
+                        "id": "close",
+                        "label": "Close the PR manually",
+                        "consequence": f"Close PR #{pr} in Forgejo. Firestorm will not review or repair it again.",
+                        "recommended": False,
+                    },
+                ]
+            )
+        else:
+            options.append(
+                {
+                    "id": "leave",
+                    "label": "Leave the PR unchanged",
+                    "consequence": "No additional automated repair is started.",
+                    "recommended": False,
+                }
+            )
+        details = dict(
+            title=f"{'Automated repair limit reached' if circuit_open else 'Automated repair escalated'} for PR #{pr}",
+            question=reason,
+            decision_needed=f"How should PR #{pr} proceed?",
+            understanding="The review watch needs an owner decision before further automated repair.",
+            options=json.dumps(options),
+            unresolved_reason="An owner must decide whether further repair is worth doing.",
+            evidence_refs=json.dumps([facts["review_url"] or f"pr:{pr}"]),
+            blocked_scope=f"pr:{pr}",
+            independent_work="[]",
+            affected_assignments="[]",
+        )
+        self._open_system_consultation(tx, cid, job_id, session_id, details)
+
+    def open_acceptance_consultation(
+        self, repo: str, pr: PullRequest, owner_job_id: str, *, base_sha: str, summary: str, decision_needed: str,
+        prior_consultation_id: str | None = None,
+    ) -> str | None:
+        """Open once per reviewed snapshot and clarification, including across workflow replay."""
+        snapshot = json.dumps([repo, pr.number, pr.head_sha, pr.base_ref, base_sha, prior_consultation_id])
+        cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:acceptance:{snapshot}"))
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            owner = tx.pr_original_assignment(repo=repo, pr_number=pr.number)
+            if not owner or owner.owner_job_id != owner_job_id:
+                return None
+            while previous := self.consultation_by_id(cid):
+                if previous["state"] != "superseded":
+                    return cid
+                # A re-opened PR can return to this exact snapshot. Keep the old question and
+                # its notification retired, and deterministically deduplicate the new one.
+                cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:acceptance:reopened:{cid}"))
+            session = tx.active_consultation_owner_session(job_id=owner_job_id)
+            scope = f"pr:{pr.number}@{pr.head_sha}"
+            options = [
+                {"id": "clarify", "label": "Record the intended requirement in an owner note",
+                 "consequence": "Send your interpretation to the PR owner. This does not approve the PR or start a repair.",
+                 "recommended": True},
+                {"id": "hold", "label": "Leave acceptance blocked",
+                 "consequence": "No automated repair or approval is issued for this review.", "recommended": False},
+            ]
+            details = dict(
+                title=f"Acceptance needs an owner decision for PR #{pr.number}",
+                question=f"Acceptance of {repo}#{pr.number} at {pr.head_sha[:12]} is blocked.\n\n{summary}",
+                decision_needed=decision_needed,
+                understanding="The independent reviewer found that the original assignment does not resolve this choice.",
+                unresolved_reason="Choosing an interpretation would change what counts as an acceptable delivery.",
+                options=json.dumps(options), evidence_refs=json.dumps([pr.html_url or scope, scope, "firestorm/acceptance"]),
+                blocked_scope=scope, independent_work="[]", affected_assignments="[]",
+            )
+            self._open_system_consultation(tx, cid, owner_job_id, session.id if session else "", details)
+        return cid
+
+    def supersede_acceptance_question(self, consultation_id: str) -> None:
+        """Retire only an unanswered question, preserving any recorded owner answer."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            c = self.consultation_by_id(consultation_id)
+            if not c or c["state"] != "awaiting_owner" or not self.acceptance_question(c):
+                return
+            tx.move_consultation(id=consultation_id, state="superseded")
+            tx.retire_question_notification(consultation_id=consultation_id, revision=c["revision"])
+            tx.record_consultation_event(
+                job_id=c["job_id"], session_id=c["session_id"],
+                body=json.dumps({
+                    "type": "consultation", "consultation_id": consultation_id,
+                    "revision": c["revision"], "state": "superseded",
+                }),
+            )
+
+    @staticmethod
+    def acceptance_question(c: dict[str, Any]) -> bool:
+        # This is also the discriminator used by deliverable-replies in consultations.sql.
+        evidence = json.loads(c["evidence_refs"])
+        return isinstance(evidence, list) and evidence[2:3] == ["firestorm/acceptance"]
+
+    def acceptance_clarification(self, consultation_id: str, owner_job_id: str) -> dict[str, str] | None:
+        c = self.consultation_by_id(consultation_id)
+        if not c or c["job_id"] != owner_job_id or c["state"] in {"ignored", "expired", "superseded"}:
+            return None
+        decision = json.loads(c["decision"] or "{}")
+        answer = None
+        if decision:
+            if decision.get("option_id") == "clarify":
+                answer = decision.get("owner_message")
+        else:
+            # Free-text answers remain durable even before a live owner session picks up the reply.
+            for item in reversed(self.consultation_messages(consultation_id)):
+                if item["role"] == "owner" and item["kind"] == "reply":
+                    answer = json.loads(item["body"]).get("message")
+                    break
+        return {"id": consultation_id, "question": c["decision_needed"], "answer": answer} if answer else None
+
+    @staticmethod
+    def _open_system_consultation(tx: Queries, cid: str, job_id: str, session_id: str, details: dict[str, str]) -> None:
+        tx.open_consultation(id=cid, job_id=job_id, session_id=session_id, state="awaiting_owner", revision=1, **details)
+        tx.notify_owner_of_question(id=cid, consultation_id=cid, revision=1)
+        event = {**details, "type": "consultation", "consultation_id": cid, "state": "awaiting_owner", "revision": 1}
+        for key in ("options", "evidence_refs", "independent_work", "affected_assignments"):
+            event[key] = json.loads(details[key])
+        tx.record_consultation_event(job_id=job_id, session_id=session_id, body=json.dumps(event))
+
+    @staticmethod
+    def _repair_key(row: Any) -> dict[str, Any]:
+        return dict(
+            owner_job_id=row.owner_job_id,
+            repo=row.repo,
+            pr_number=row.pr_number,
+            head_sha=row.head_sha,
+            branch=row.branch,
+            base_ref=row.base_ref,
+            base_sha=row.base_sha,
+            publication=row.publication,
+        )
+
+    @classmethod
+    def pr_repair_matches(cls, row: Any, pr: PullRequest | None) -> bool:
+        project = "/".join(row.repo.rsplit("/", 2)[-2:])
+        return (
+            pr is not None
+            and cls._pr_state(pr) == "open"
+            and (pr.head_repo, pr.base_repo) == (project, project)
+            and (pr.number, pr.head_sha, pr.head_ref, pr.base_ref)
+            == (row.pr_number, row.head_sha, row.branch, row.base_ref)
+            # Unlike a blocking review, a rebase request is about this exact pair.
+            and (not row.publication.startswith(CONFLICT_REBASE_PREFIX) or pr.base_sha == row.base_sha)
+        )
+
+    @staticmethod
+    def _requeue_undelivered_pr_repair(tx: Any, message_key: str) -> None:
+        if tx.requeue_undelivered_pr_repair(message_key=message_key):
+            tx.reject_undelivered_pr_repair(message_key=message_key)
+
+    def defer_undelivered_pr_repair(self, message_key: str) -> None:
+        """Free the slot without charging an attempt if pickup has not claimed the prompt."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            self._requeue_undelivered_pr_repair(tx, message_key)
+
+    def reconcile_pr_repair(
+        self,
+        row: Any,
+        pr: PullRequest | None,
+        *,
+        compatible_base: bool = False,
+        check_base: bool = True,
+    ) -> bool:
+        """Retire obsolete/completed repairs. Only the publishing watch reconciles base movement."""
+        current = (
+            pr is not None
+            and self.pr_repair_matches(row, pr)
+            and (not check_base or pr.base_sha in (row.base_sha, row.validated_base_sha) or compatible_base)
+        )
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            key = dict(self._repair_key(row), message_key=row.message_key)
+            message = tx.session_message(idempotency_key=row.message_key) if row.message_key else None
+            session = self.session(message.session_id) if message else None
+            receiver_gone = message and (session is None or session["status"] == "archived")
+            turn_settled = message and tx.repair_message_turn_settled(
+                session_id=message.session_id, message_key=row.message_key,
+            )
+            if not current:
+                claimed = row.state == "active" and message and message.status in {"sending", "accepted", "uncertain"}
+                if (
+                    row.publication.startswith(CONFLICT_REBASE_PREFIX)
+                    and claimed and not receiver_gone and not turn_settled
+                ):
+                    # This prompt can no longer be picked up, but the receiver
+                    # may already be rebasing. Keep the branch reserved until
+                    # that turn settles (or the receiver is archived).
+                    return False
+                state = "settled" if claimed else "superseded"
+            else:
+                assert pr is not None  # A current snapshot always has an open PR.
+                if receiver_gone and message.status == "queued":
+                    self._requeue_undelivered_pr_repair(tx, row.message_key)
+                    return False
+                if message and (receiver_gone or message.status == "rejected" or turn_settled):
+                    state = "settled"
+                elif check_base and pr.base_sha != row.validated_base_sha:
+                    return bool(tx.validate_pr_repair_base(**key, validated_base_sha=pr.base_sha))
+                else:
+                    return True
+            retired = tx.retire_pr_repair(**key, state=state)
+            if retired and row.message_key:
+                tx.reject_undelivered_pr_repair(message_key=row.message_key)
+            return False
+
+    def start_pr_repair(
+        self,
+        row: Any,
+        session_id: str,
+        *,
+        watch_id: str,
+        trigger_bound: bool,
+        base_limit: int | None = None,
+    ) -> bool:
+        """Acquire the owner's one repair slot and enqueue the exact prompt atomically."""
+        job_id = row.owner_job_id
+        # A replacement receiver needs its own outbox key; the old delivery remains audited.
+        key = PR_REPAIR_MESSAGE_PREFIX + uuid.uuid4().hex
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session, conversation = self.session(session_id), self.conversation_for_job(job_id)
+            if (
+                not session
+                or not self._pr_repair_receiver(session, job_id)
+                or session["status"] != "running"
+                or not conversation
+                or conversation["mode"] != "implementer"
+                or conversation["state"] != "running"
+                or self.pending_session_messages(session_id)
+                or self.awaiting_owner_input_for_session(session_id)
+            ):
+                return False
+            route = tx.repair_decision(repo=row.repo, publication=row.publication)
+            if not route or route.watch_id != watch_id or (route.requires_standing_target and not trigger_bound):
+                return False
+            conflict_rebase = row.publication.startswith(CONFLICT_REBASE_PREFIX)
+            if conflict_rebase and tx.active_repair_on_branch(repo=row.repo, branch=row.branch):
+                return False
+            if not tx.activate_pr_repair(
+                **self._repair_key(row), message_key=key, watch_id=watch_id, trigger_bound=trigger_bound
+            ):
+                return False
+            # A conflict rebase uses the same slot and verified delivery, but does
+            # not spend a change-request round or open the review repair circuit.
+            if not conflict_rebase:
+                snapshot = dict(
+                    self._repair_key(row), validated_base_sha=row.validated_base_sha, patch_base_sha=row.patch_base_sha
+                )
+                facts = json.loads(route.facts)
+                if base_limit is not None:
+                    facts["base_max_repairs"] = base_limit
+                if self._review_repair_blocked(tx, facts, snapshot):
+                    tx.retire_pr_repair(**self._repair_key(row), message_key=key, state="superseded")
+                    return False
+            tx.insert_session_message(
+                idempotency_key=key,
+                session_id=session_id,
+                message=row.prompt,
+                status="queued",
+                attachments="[]",
+            )
+        return True
+
+    @staticmethod
+    def _agent_text(value: Any, label: str, limit: int) -> str:
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise ValueError(f"{label} needs 1 to {limit} characters")
+        return value.strip()
+
+    def _signal_owner(self, session_id: str) -> dict[str, Any]:
+        session = self.session(session_id)
+        if not session or session["status"] != "running":
+            raise ValueError("this activation is no longer running")
+        return session
+
+    def schedule_agent_wake(
+        self, session_id: str, request_id: str, seconds: float, reason: str, key: str | None = None,
+        *, now: datetime | None = None,
+    ) -> dict[str, str]:
+        if type(seconds) not in (int, float) or (isinstance(seconds, float) and not math.isfinite(seconds)):
+            raise ValueError("seconds must be a finite number")
+        reason = self._agent_text(reason, "reason", 1000)
+        wake_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:wake:{session_id}:{request_id}"))
+        key = self._agent_text(key, "key", 128) if key is not None else wake_id
+        now = now or datetime.now(UTC)
+        wake_at = (now + timedelta(seconds=max(10, min(86400, seconds)))).astimezone(UTC).isoformat()
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session = self._signal_owner(session_id)
+            job_id = session["job_id"]
+            prior = tx.agent_wake(id=wake_id)
+            if prior:
+                if (prior.reason, prior.wake_key) != (reason, key):
+                    raise ValueError("idempotency key was reused with a different timer")
+                wake_at = prior.wake_at  # A retried HTTP call must not replace a newer timer.
+            else:
+                if self.job(job_id)["state"] in {ARCHIVED, STOPPED, DONE}:
+                    raise ValueError("this job is closed")
+                conversation = self.conversation_for_job(job_id)
+                tx.replace_pending_agent_wake(job_id=job_id, wake_key=key)
+                tx.insert_agent_wake(
+                    id=wake_id, job_id=job_id, conversation_id=conversation["id"] if conversation else None,
+                    session_id=session_id, wake_key=key, wake_at=wake_at, reason=reason,
+                )
+        return {"wake_id": wake_id, "wake_at": wake_at, "key": key}
+
+    def cancel_agent_wake(self, session_id: str, request_id: str, key: str) -> dict[str, Any]:
+        key = self._agent_text(key, "key", 128)
+        cancel_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:cancel-wake:{session_id}:{request_id}"))
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session = self._signal_owner(session_id)
+            prior = tx.agent_wake_cancellation(id=cancel_id)
+            if prior:
+                if prior.wake_key != key:
+                    raise ValueError("idempotency key was reused with a different wake key")
+                cancelled = prior.cancelled
+            else:
+                cancelled = tx.cancel_agent_wake(job_id=session["job_id"], key=key)
+                tx.record_agent_wake_cancellation(id=cancel_id, wake_key=key, cancelled=int(bool(cancelled)))
+            return {"key": key, "cancelled": bool(cancelled)}
+
+    def has_due_head_wake(self, job_id: str, now: datetime) -> bool:
+        return any(wake.is_head for wake in self.q.due_agent_wakes(job_id=job_id, now=now.astimezone(UTC).isoformat()))
+
+    def fire_due_agent_wakes(self, job_id: str, now: datetime) -> tuple[int, bool]:
+        """Atomically publish into the durable runner outbox, or request admission of a missing head.
+
+        The outbox's stable command ID is also the runner's idempotency key. A due wake stays
+        pending until a receiver exists; no dispatcher restart can publish it twice.
+        """
+        stamp = now.astimezone(UTC).isoformat()
+        if not self.q.due_agent_wakes(job_id=job_id, now=stamp).fetchall():
+            return 0, False
+        fired = 0
+        needs_head = False
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            state = self.job(job_id)["state"]
+            if state in {ARCHIVED, STOPPED, "paused"}:
+                return 0, False
+            for wake in tx.due_agent_wakes(job_id=job_id, now=stamp).fetchall():
+                message_key = AGENT_WAKE_MESSAGE_PREFIX + wake.id
+                if not wake.receiver or state == DONE:
+                    needs_head |= bool(wake.is_head)
+                    if not wake.is_head and wake.origin_status == "archived":
+                        # A completed assignment isn't a head; its timer cannot resurrect it.
+                        if wake.state == "pending":
+                            tx.cancel_retired_agent_wake(id=wake.id)
+                        else:
+                            # This fired row was selected only because its outbox was still queued.
+                            tx.set_session_message_status(idempotency_key=message_key, status="rejected")
+                    continue
+                if wake.state == "fired":
+                    tx.move_queued_agent_wake_message(idempotency_key=message_key, session_id=wake.receiver)
+                    continue
+                tx.insert_session_message(
+                    idempotency_key=message_key, session_id=wake.receiver,
+                    message=f"[Scheduled wake] {wake.reason}", status="queued", attachments="[]",
+                )
+                tx.mark_agent_wake_fired(id=wake.id, now=stamp)
+                tx.insert_event(job_id=job_id, session_id=wake.receiver, kind="agent_wake_fired", body=json.dumps({
+                    "type": "agent_wake_fired", "wake_id": wake.id, "key": wake.wake_key,
+                    "wake_at": wake.wake_at, "fired_at": stamp, "reason": wake.reason,
+                    "conversation_id": wake.conversation_id,
+                }))
+                fired += 1
+            if needs_head and state == DONE:
+                tx.set_job_state(job_id=job_id, state="running")
+        return fired, needs_head
+
+    def recover_retired_agent_wakes(self, session_id: str, journal: Path) -> None:
+        """Reconcile claims only after the dispatcher has fenced this runner against new commands."""
+        claims = self.q.retired_agent_wake_claims(session_id=session_id).fetchall()
+        if not claims:
+            return
+        outcomes = retired_command_outcomes(journal, session_id, {row.idempotency_key for row in claims})
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            for row in claims:
+                status = outcomes.get(row.idempotency_key, "queued") if outcomes is not None else "unconfirmed"
+                if not tx.reconcile_retired_agent_wake_claim(
+                    idempotency_key=row.idempotency_key, session_id=session_id, outcome=status,
+                ):
+                    continue
+                if status in ("unconfirmed", "rejected"):
+                    title, explanation = (
+                        ("Scheduled wake delivery unconfirmed", "The retired runner's journal cannot prove whether Pi received the wake. Firestorm did not replay it.")
+                        if status == "unconfirmed"
+                        else ("Scheduled wake rejected", "The retired runner recorded that Pi rejected the wake.")
+                    )
+                    self._write_agent_notification(
+                        tx, str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:wake-delivery:{row.wake_id}")),
+                        row.job_id, session_id, row.conversation_id, title, f"{explanation}\n\nWake: {row.reason}",
+                        "warning", wake_id=row.wake_id, delivery_status=status,
+                    )
+
+    @staticmethod
+    def _write_agent_notification(
+        tx: Queries, nid: str, job_id: str, session_id: str, conversation_id: str | None,
+        title: str, body: str, severity: str, **detail: Any,
+    ) -> None:
+        fields = {"conversation_id": conversation_id, "title": title, "body": body, "severity": severity}
+        if tx.insert_agent_notification(id=nid, job_id=job_id, session_id=session_id, **fields):
+            tx.insert_event(job_id=job_id, session_id=session_id, kind="agent_notification", body=json.dumps({
+                "type": "agent_notification", "notification_id": nid, **fields, **detail,
+            }))
+
+    def post_agent_notification(
+        self, session_id: str, request_id: str, title: str, body: str, severity: str = "info",
+    ) -> dict[str, str]:
+        title = self._agent_text(title, "title", 160)
+        body = self._agent_text(body, "body", 4000)
+        if severity not in ("info", "warning", "error"):
+            raise ValueError("severity must be info, warning, or error")
+        nid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:notification:{session_id}:{request_id}"))
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session = self._signal_owner(session_id)
+            job_id = session["job_id"]
+            conversation = self.conversation_for_job(job_id)
+            self._write_agent_notification(
+                tx, nid, job_id, session_id, conversation["id"] if conversation else None, title, body, severity,
+            )
+        return {"notification_id": nid}
+
+    def conversation_wakes(self, conversation: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+        job_id = conversation["job_id"]
+        waits: dict[str, list[dict[str, Any]]] = {
+            "running_children": [], "pending_timers": [], "pending_consultations": [], "auto_wakes": [],
+        }
+        if conversation["state"] in {ARCHIVED, STOPPED}:
+            return waits
+        waits["pending_timers"] = [asdict(row) for row in self.q.pending_agent_wakes(job_id=job_id).fetchall()]
+        if conversation["state"] == DONE:
+            return waits
+        children = waits["running_children"]
+        for row in self.q.active_agent_child_jobs(job_id=job_id).fetchall():
+            url = (
+                f"/conversations/{quote(row.conversation_id, safe='')}"
+                if row.conversation_id
+                else f"/jobs/{quote(row.id, safe='')}"
+            )
+            phase = row.state
+            if row.session_id and phase != "paused":
+                phase = self.session_activity(row.session_id, "running", include_since=False)["phase"]
+            children.append({"id": row.id, "title": row.title, "url": url, "phase": phase})
+        for row in self.q.active_agent_child_sessions(job_id=job_id).fetchall():
+            phase = "paused" if conversation["state"] == "paused" else self.session_activity(
+                row.id, row.status, include_since=False,
+            )["phase"]
+            children.append({"id": row.id, "title": row.title, "url": self.session_url(job_id, row.id), "phase": phase})
+        waits["pending_consultations"] = [
+            {"id": row.id, "title": row.title, "revision": row.revision,
+             "url": self.session_url(job_id, row.session_id, row.id)}
+            for row in self.q.pending_agent_consultations(job_id=job_id).fetchall()
+        ]
+        if self.is_pr_repair_owner(job_id):
+            waits["auto_wakes"] = [
+                {"id": f"{row.repo}#{row.pr_number}", "kind": "review_repair", "phase": row.phase,
+                 "title": f"Review repair · PR #{row.pr_number}",
+                 "url": f"{conversation['forge'].rstrip('/')}/{row.repo}/pulls/{row.pr_number}"}
+                for row in self.q.agent_repair_subscriptions(job_id=job_id).fetchall()
+            ]
+        waits["auto_wakes"].extend(
+            {"id": row.id, "kind": "watch_trigger", "phase": "queued", "title": row.reason or row.source}
+            for row in self.wq.pending_watch_triggers(watch_id=job_id).fetchall()
+        )
+        return waits
+
     def queue_director_message(self, job_id: str, session_id: str, key: str, message: str) -> dict[str, Any]:
-        """Accept an owner message for the console's normal durable delivery to a running session."""
         if not isinstance(message, str) or not message.strip() or len(message) > 32768:
             raise ValueError("a director message needs 1 to 32768 characters")
+        return self.queue_session_message(job_id, session_id, key, message, [])
+
+    def queue_session_message(
+        self, job_id: str, session_id: str, key: str, message: str, attachments: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Queue for a live or parked conversation, including messages sent to an old parked link."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             session = self.session(session_id)
             if not session or session["job_id"] != job_id:
                 raise ValueError("messages need a session from this storm")
+            conversation = self.conversation_for_job(job_id)
             prior = tx.session_message(idempotency_key=key)
             if prior is not None:
-                if prior.session_id != session_id or prior.message != message or json.loads(prior.attachments):
+                owner = self.session(prior.session_id)
+                same_target = prior.session_id == session_id or (conversation and owner and owner["job_id"] == job_id)
+                if not same_target or prior.message != message or json.loads(prior.attachments) != attachments:
                     raise ValueError("idempotency key was reused with a different message")
                 return {"status": prior.status, "duplicate": True}
-            if session["status"] != "running":
-                raise ValueError("messages need a live session from this storm")
-            if self.conversation_closed(job_id):
+            if conversation and conversation["state"] in (ARCHIVED, STOPPED, DONE):
                 raise ValueError("this conversation is closed")
+            if session["status"] in {"hibernating", "hibernated"} and conversation:
+                target = tx.conversation_message_session(job_id=job_id)
+                if target:
+                    session_id = target.id
+            elif session["status"] != "running":
+                raise ValueError("messages need a live session from this storm")
             tx.insert_session_message(
-                idempotency_key=key, session_id=session_id, message=message, status="queued", attachments="[]"
+                idempotency_key=key,
+                session_id=session_id,
+                message=message,
+                status="queued",
+                attachments=json.dumps(attachments),
             )
         return {"status": "queued", "duplicate": False}
+
+    def record_hibernation(self, session_id: str, *, checkout: str | None = None, reason: str | None = None) -> None:
+        current = self.q.conversation_hibernation(session_id=session_id)
+        before = (current.checkout, current.blocked_reason) if current else (None, None)
+        if before != (checkout, reason):
+            with self.db:
+                self.q.set_conversation_hibernation(session_id=session_id, checkout=checkout, blocked_reason=reason)
+
+    def begin_hibernation(self, job_id: str, session_id: str) -> bool:
+        """Fence outbox delivery before asking the runner to stop, without moving in-flight commands."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session = self.session(session_id)
+            if (
+                not self.conversation_for_job(job_id)
+                or self.job(job_id)["state"] not in {"running", "needs_owner"}
+                or not session
+                or session["job_id"] != job_id
+                or session["status"] != "running"
+            ):
+                return False
+            # Questions are durable. Only input addressed to this runner can hold its slot.
+            if (
+                tx.pending_session_messages(session_id=session_id).fetchone()
+                or tx.deliverable_replies(session_id=session_id).fetchone()
+            ):
+                return False
+            tx.set_session_status(id=session_id, status="hibernating", ended_at=None)
+            return True
+
+    def conversation_wake_pending(self, job_id: str) -> bool:
+        return bool(self.q.conversation_wake_pending(job_id=job_id).pending)
+
+    def resume_conversation_delivery(self, job_id: str, session_id: str) -> None:
+        """Complete a wake after the replacement runner has acknowledged its activation."""
+        if not self.conversation_wake_pending(job_id):
+            return
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            target = tx.conversation_message_session(job_id=job_id)
+            if (
+                target and target.id == session_id and self.session(session_id)["status"] == "running"
+                and not self.conversation_closed(job_id)
+            ):
+                tx.carry_queued_conversation_messages(session_id=session_id)
+                tx.carry_queued_conversation_replies(session_id=session_id)
+                row = tx.conversation_reopen_prompt(job_id=job_id)
+                if row and row.reopen_prompt is not None:
+                    tx.insert_session_message(
+                        idempotency_key=f"reopen:{uuid.uuid4()}",
+                        session_id=session_id,
+                        message=row.reopen_prompt,
+                        status="queued",
+                        attachments="[]",
+                    )
+                    tx.set_conversation_reopen_prompt(job_id=job_id, prompt=None)
+                tx.clear_conversation_wake(job_id=job_id)
 
     def pending_session_messages(self, session_id: str) -> list[Any]:
         return self.q.pending_session_messages(session_id=session_id).fetchall()
 
-    def set_session_message_status(self, idempotency_key: str, status: str) -> None:
-        if status not in {"queued", "sending", "accepted", "uncertain", "rejected"}:
+    def claim_session_message(self, idempotency_key: str, *, session_id: str) -> bool:
+        if idempotency_key.startswith((PR_REPAIR_MESSAGE_PREFIX, AGENT_WAKE_MESSAGE_PREFIX)):
+            return False  # Repairs and wakes have specialized claims below.
+        with self.db:
+            return bool(self.q.claim_session_message(idempotency_key=idempotency_key, session_id=session_id))
+
+    def claim_agent_wake_message(self, idempotency_key: str, session_id: str) -> bool:
+        with self.db:
+            return bool(self.q.claim_agent_wake_message(idempotency_key=idempotency_key, session_id=session_id))
+
+    def claim_pr_repair_message(
+        self,
+        message_key: str,
+        *,
+        config: WatchConfig,
+        base_sha: str,
+        instance_root: Path | None,
+    ) -> bool:
+        """Claim only if the settings and base used by pickup are still current."""
+        from firestorm.watch.commands import (  # noqa: PLC0415 -- commands imports store peers
+            pr_repair_publisher_settings,
+        )
+
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            repair = tx.repair_at_pickup(message_key=message_key)
+            if not repair or repair.state != "active" or self.review_repair_circuit_open(repair.repo, repair.pr_number):
+                return False
+            # The network read happened outside this lock. Recheck both the
+            # operator controls and lifecycle state before claiming the prompt.
+            try:
+                publisher = pr_repair_publisher_settings(
+                    self,
+                    repair.watch_id,
+                    repair.repo,
+                    instance_root=instance_root,
+                    requires_standing_target=repair.requires_standing_target,
+                )
+            except (OSError, ValueError, KeyError):
+                return False  # A settings read failure isn't proof that the publisher was disabled.
+            if publisher is None:
+                self._requeue_undelivered_pr_repair(tx, message_key)
+                return False
+            if publisher != config or repair.validated_base_sha != base_sha:
+                return False  # Re-read the live snapshot on the next pickup using current settings.
+            message = tx.session_message(idempotency_key=message_key)
+            session = self.session(message.session_id) if message else None
+            if (
+                not session
+                or session["status"] != "running"
+                or not self._pr_repair_receiver(session, repair.owner_job_id)
+                or self.conversation_closed(repair.owner_job_id)
+                or (self.job(repair.owner_job_id) or {}).get("state") == PAUSED
+                or not tx.claim_session_message(idempotency_key=message_key, session_id=message.session_id)
+            ):
+                return False
+            tx.record_pr_repair_dispatch(repo=repair.repo, pr_number=repair.pr_number, publication=repair.publication)
+            if root := self.envelopes.cause(pull_cause(repair.repo, repair.pr_number)):
+                message = tx.session_message(idempotency_key=message_key)
+                self.envelopes.link(input_cause(message.session_id, message_key), root)
+            return True
+
+    def finish_session_message_delivery(self, idempotency_key: str, status: str, *, session_id: str | None = None) -> bool:
+        if status not in {"queued", "accepted", "uncertain", "rejected"}:
             raise ValueError("invalid session message status")
-        self.q.set_session_message_status(idempotency_key=idempotency_key, status=status)
-        self.db.commit()
+        if idempotency_key.startswith(AGENT_WAKE_MESSAGE_PREFIX) and session_id is None:
+            raise ValueError("wake delivery must identify the receiving session")
+        with self.db:
+            return bool(self.q.finish_session_message_delivery(
+                idempotency_key=idempotency_key, session_id=session_id, status=status,
+            ))
+
+    def finish_pr_owner_wake(
+        self, message_key: str, status: str, *, session_id: str, job_id: str, detail: dict[str, Any],
+    ) -> None:
+        """Record a wake only when the runner accepted the exact PR repair prompt."""
+        if status != "accepted":
+            self.finish_session_message_delivery(message_key, status, session_id=session_id)
+            return
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if tx.finish_session_message_delivery(idempotency_key=message_key, session_id=session_id, status=status):
+                kind = "pr_owner_wake"
+                tx.insert_event(
+                    job_id=job_id, session_id=session_id, kind=kind,
+                    body=json.dumps({**detail, "type": kind, "outcome": "owner_woken", "action_required": False}),
+                )
 
     def continuation_current(self, session_id: str, settled_sequence: int, runner_last_sequence: int) -> str:
         session = self.session(session_id)
@@ -1382,6 +3411,13 @@ class Store:
                 consultation_id=consultation_id, decision_revision=decision_revision
             ).fetchall()
         ]
+
+    def pending_questions(self) -> list[dict[str, Any]]:
+        """Questions still awaiting the owner, regardless of notification read state."""
+        questions = [asdict(row) for row in self.q.pending_owner_questions().fetchall()]
+        for row in questions:
+            row["url"] = self.session_url(row["job_id"], row["session_id"], row["consultation_id"])
+        return questions
 
     def needs_attention(self):
         questions = [asdict(row) for row in self.q.unread_owner_questions().fetchall()]
@@ -1443,7 +3479,12 @@ class Store:
                     else f"/sessions/{row['session_id']}"
                 ),
             )
-        return sorted(questions + incidents, key=lambda row: row["created_at"], reverse=True)
+        notifications = [
+            {**asdict(row), "state": "notification", "revision": 0, "consultation_id": None,
+             "url": self.session_url(row.job_id, row.session_id)}
+            for row in self.q.unread_agent_notifications().fetchall()
+        ]
+        return sorted(questions + incidents + notifications, key=lambda row: row["created_at"], reverse=True)
 
     def record_model_incident(self, session_id: str, runner_sequence: int) -> None:
         if type(runner_sequence) is not int or runner_sequence < 1:
@@ -1529,6 +3570,7 @@ class Store:
     def mark_notification_read(self, notification_id: str) -> None:
         self.q.read_in_app_notification(id=notification_id)
         self.q.read_incident(id=notification_id)
+        self.q.read_agent_notification(id=notification_id)
         self.db.commit()
 
     def enqueue_external_questions(self, *, channel: str, console_url: str, job_ids: tuple[str, ...]) -> int:
@@ -1555,7 +3597,8 @@ class Store:
                 + (
                     self.session_url(row["job_id"], row["session_id"], row["consultation_id"])
                     if self.conversation_for_job(row["job_id"])
-                    else f"/sessions/{row['session_id']}?question={row['consultation_id']}"
+                    else self._standalone_question_url(row["consultation_id"])
+                    or f"/sessions/{row['session_id']}?question={row['consultation_id']}"
                 ),
             }
             inserted += self.q.queue_external_notification(
@@ -1725,17 +3768,129 @@ class Store:
         row = self.q.conversation_launch(job_id=job_id)
         return json.loads(row.launch) if row else None
 
-    def register_conversation(self, conversation_id: str, title: str, mode: str, source: str) -> None:
-        """Register stable navigation and dispatch ownership together, before admission."""
-        workflow = OrchestrationWorkflow()
-        workflow.load(source=source)
-        _, definition, defaults = self._source_definition(workflow)
-        config = definition["settings"]
+    def fork_metadata(self, job_id: str) -> dict[str, Any]:
+        """Durable fork provenance, retained even when a conversation is promoted."""
+        row = self.q.execution_fork(job_id=job_id)
+        return asdict(row) if row else {}
+
+    def fork_snapshot(self, job_id: str, at_seq: int | None) -> dict[str, Any]:
+        """Pin an inclusive console-event cutoff; sequence numbers are not JSONL line numbers."""
+        if at_seq is not None and (type(at_seq) is not int or at_seq < 0):
+            raise ValueError("at_seq must be a nonnegative integer")
+        with self.q.transaction(mode="IMMEDIATE"):
+            latest = self.q.fork_cutoff(job_id=job_id)
+            seq = at_seq if at_seq is not None else (latest.seq or 0)
+            if seq and not self.q.fork_event(job_id=job_id, seq=seq):
+                raise ValueError("at_seq is unavailable for this execution owner")
+            session = self.q.fork_session(job_id=job_id, seq=seq, task_ref=f"goal:{job_id}")
+            if session is None:
+                raise ValueError("this execution owner has no recorded head transcript at the cutoff")
+            history = self.q.fork_history(job_id=job_id, seq=seq, task_ref=f"goal:{job_id}").fetchall()
+            return {
+                "seq": seq,
+                "session_id": session.id,
+                "events": [{**asdict(row), "body": json.loads(row.body)} for row in history],
+            }
+
+    def discard_unpublished_fork(self, job_id: str) -> None:
+        """Roll back failed staging; never remove an admitted conversation."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            job = self.job(job_id)
+            if job is None:
+                return
+            if job["state"] != "paused" or not self.fork_metadata(job_id):
+                raise ValueError("cannot discard a published fork")
+            tx.delete_fork_events(job_id=job_id)
+            tx.delete_fork_sessions(job_id=job_id)
+            tx.delete_conversation(id=job_id)
+            tx.delete_execution_fork(job_id=job_id)
+            tx.delete_fork_job(job_id=job_id)
+
+    def register_fork(
+        self,
+        conversation_id: str,
+        title: str,
+        *,
+        options: dict[str, Any],
+        defaults: dict[str, Any],
+        provenance: dict[str, Any],
+        activation_id: str,
+        events: list[dict[str, Any]],
+    ) -> None:
+        """Publish a fully staged fork atomically, without replaying historical side effects."""
+        config = validate_source(conversation_id, SUPERVISE, options)
+        launch = {"kind": SUPERVISE, "revision": 1, "options": options, "defaults": defaults}
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if self.job(conversation_id):
+                raise ValueError(f"there is already an execution owner {conversation_id}")
+            tx.upsert_job(id=conversation_id, title=title, tracker=f"conversation:{config.repo}", dispatch_managed=0)
+            # Until dispatch records commit, even a concurrently ticking dispatcher must not
+            # admit this owner. A crash between databases leaves a safely paused snapshot.
+            tx.set_job_state(job_id=conversation_id, state="paused")
+            tx.insert_conversation(
+                id=conversation_id,
+                job_id=conversation_id,
+                project=config.repo,
+                forge=config.forgejo_url.rstrip("/"),
+                mode="implementer",
+                launch=json.dumps(launch),
+            )
+            tx.insert_execution_fork(job_id=conversation_id, **provenance)
+            tx.register_session(
+                id=activation_id,
+                job_id=conversation_id,
+                persona="supervisor",
+                daemon="Fork",
+                tasking=title,
+                task_ref=f"goal:{conversation_id}",
+                status="archived",
+            )
+            # Only inert transcript projections: no messages, replies, commands, usage or leases
+            # are re-ingested. A fresh runner owns every future effect.
+            for event in events:
+                if event["kind"] in {
+                    "entry_appended", "message_end", "compaction_end", "owner_message", "firestorm_notice",
+                }:
+                    body = {
+                        key: value for key, value in event["body"].items() if key not in {"activation_id", "sequence"}
+                    }
+                    if event["kind"] == "message_end" and isinstance(body.get("message"), dict):
+                        body["fork_message"] = body.get("fork_message", body["message"])
+                        body["message"] = {key: value for key, value in body["message"].items() if key != "usage"}
+                    if event["kind"] == "compaction_end" and isinstance(body.get("result"), dict):
+                        # Keep the entry mapping for nested forks, but never import model spend.
+                        body["result"] = {key: value for key, value in body["result"].items() if key != "usage"}
+                    if event["kind"] == "entry_appended" and str(
+                        body.get("entry", {}).get("customType", "")
+                    ).startswith("firestorm_"):
+                        continue  # Custom telemetry must not be re-projected as new spend/incidents.
+                    tx.insert_event(
+                        job_id=conversation_id, session_id=activation_id, kind=event["kind"], body=json.dumps(body)
+                    )
+
+    def register_conversation_config(
+        self,
+        conversation_id: str,
+        title: str,
+        mode: str,
+        *,
+        options: dict[str, Any],
+        defaults: dict[str, Any],
+        started_by: str | None = None,
+        bounded: bool = False,
+        original_assignment: str | None = None,
+        parent_job_id: str | None = None,
+        root_id: str | None = None,
+    ) -> None:
+        """Register a conversation directly from structured options and actor defaults."""
+        config = validate_source(conversation_id, SUPERVISE, options)
         launch = {
-            "kind": definition["kind"],
+            "kind": SUPERVISE,
             "revision": 1,
-            "options": definition["options"],
+            "options": options,
             "defaults": defaults,
+            **({"started_by": started_by} if started_by is not None else {}),
+            **({"bounded": True} if bounded else {}),
         }
         with self.q.transaction(mode="IMMEDIATE") as tx:
             if self.job(conversation_id):
@@ -1743,6 +3898,12 @@ class Store:
             tx.upsert_job(
                 id=conversation_id, title=title, tracker=f"{CONVERSATION_TRACKER}:{config.repo}", dispatch_managed=0
             )
+            tx.insert_original_assignment(
+                job_id=conversation_id,
+                original_assignment=original_assignment or options.get("initial_prompt") or options["goal"],
+            )
+            if parent_job_id:
+                tx.set_job_parent(job_id=conversation_id, parent_job_id=parent_job_id)
             tx.insert_conversation(
                 id=conversation_id,
                 job_id=conversation_id,
@@ -1751,61 +3912,151 @@ class Store:
                 mode=mode,
                 launch=json.dumps(launch),
             )
+            if root_id:
+                self.envelopes.link(job_cause(conversation_id), root_id)
 
-    def _migrate_conversations(self) -> None:
-        """Give known legacy loose starts a public identity without moving their activations."""
-        from firestorm.watch.commands import AGENT_MODES, job_settings  # noqa: PLC0415 -- commands imports store peers
-
-        candidates = self.q.legacy_goal_jobs().fetchall()
-        if not candidates:
-            return
+    def promote_conversation(
+        self,
+        conversation_id: str,
+        *,
+        goal: str | None = None,
+        title: str | None = None,
+        template: str | None = None,
+    ) -> dict[str, Any]:
+        """Graduate a detached conversation into a semi-autonomous storm, preserving its
+        job_id, activation transcript history, and ledger home (`plan.jsonl`)."""
+        conversation = self.conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"there is no conversation {conversation_id}")
+        if self.fork_metadata(conversation["job_id"]):
+            raise ValueError("cannot promote a local-only fork until autonomous Git is isolated")
+        if conversation["state"] in {ARCHIVED, DONE, STOPPED}:
+            raise ValueError("cannot promote a closed conversation")
+        job_id = conversation["job_id"]
+        launch = self.conversation_configuration(job_id)
+        if launch is None:
+            raise ValueError("this conversation has no launch configuration to promote")
+        options = dict(launch["options"])
+        if options.get("text_only"):
+            raise ValueError("cannot promote a text-only conversation")
+        options.pop("interactive", None)
+        options.pop("apex", None)
+        options.pop("initial_prompt", None)
+        options.pop("minions", None)
+        if goal and goal.strip():
+            options["goal"] = goal.strip()
+        if title and title.strip():
+            options["title"] = title.strip()
+        if template is not None:
+            options["template"] = template
+        config = validate_source(job_id, SUPERVISE, options)
+        new_title = options.get("title") or conversation["title"]
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            for row in candidates:
-                if self.conversation_for_job(row.id):
-                    continue
-                try:
-                    config = job_settings(self, row.id)
-                except ValueError:
-                    continue
-                if config.minions:
-                    continue
-                if config.interactive:
-                    mode = "implementer"
-                elif config.apex and config.initial_prompt is not None:
-                    mode = "summit"
-                elif config.subgoals == tuple(AGENT_MODES["investigate"]["subgoals"]):
-                    mode = "investigate"
-                else:
-                    continue
-                tx.insert_conversation(
-                    id=row.id,
-                    job_id=row.id,
-                    project=config.repo,
-                    forge=config.forgejo_url.rstrip("/"),
-                    mode=mode,
-                    launch=None,
-                )
-
-    def _migrate_job_projects(self) -> None:
-        """Record project ownership for storms created before it was stored on the job."""
-        rows = [job for job in self.jobs() if job["project"] is None and watched(job["tracker"])]
-        if rows:
-            with self.q.transaction(mode="IMMEDIATE"):
-                for job in rows:
-                    if self.job(job["id"])["project"] is None:
-                        self._record_legacy_job_project(job["id"], job["tracker"])
-
-    def _record_legacy_job_project(self, job_id: str, tracker: str) -> None:
-        from firestorm.watch.commands import job_settings  # noqa: PLC0415 -- commands imports store peers
-
-        try:
-            config = job_settings(self, job_id)
-        except ValueError:
-            _, _, target = tracker.partition(":")
-            if "/" in target:
-                self.q.set_job_project(job_id=job_id, project=target, forge="")
-        else:
+            current = tx.conversation(id=conversation_id)
+            if current is None or current.job_id != job_id:
+                raise ValueError(f"there is no conversation {conversation_id}")
+            if current.state in {ARCHIVED, DONE, STOPPED}:
+                raise ValueError("cannot promote a closed conversation")
+            # Wake delivery needs the conversation row to hand queued input to its next runner.
+            # Check under the same transaction as queue_session_message and delete_conversation.
+            reopen = tx.conversation_reopen_prompt(job_id=job_id)
+            if tx.conversation_has_input_to_deliver(job_id=job_id) or (reopen and reopen.reopen_prompt is not None):
+                raise ValueError("cannot promote: wait for pending input to reach the conversation, then retry")
+            if tx.parked_head_needs_consultation_route(job_id=job_id):
+                raise ValueError("cannot promote while a parked head still needs its consultation reply route")
+            tx.set_job_tracker(job_id=job_id, tracker=f"goal:{config.repo}", title=new_title)
             self.q.set_job_project(job_id=job_id, project=config.repo, forge=config.forgejo_url.rstrip("/"))
+            self.wq.import_storm_configuration(
+                job_id=job_id,
+                source_name="goal",
+                kind=SUPERVISE,
+                options=json.dumps(options),
+                defaults=json.dumps(launch["defaults"]),
+            )
+            tx.delete_conversation(id=conversation_id)
+        return {"job_id": job_id, "url": f"/jobs/{job_id}", "template": template}
+
+    def demote_storm(self, job_id: str) -> dict[str, Any]:
+        """Pause a goal storm's autonomy and drop into a writable detached chat session on
+        its working branch, preserving its job_id, transcript history, and ledger home."""
+        job = self.job(job_id)
+        if job is None:
+            raise ValueError(f"there is no storm {job_id}")
+        if self.conversation_for_job(job_id):
+            raise ValueError(f"{job_id} is already a conversation")
+        if not str(job["tracker"]).startswith("goal:"):
+            raise ValueError("only goal-driven storms can be taken over in chat")
+        if job["state"] == ARCHIVED:
+            raise ValueError("cannot take over an archived storm")
+        cfg = self.storm_configuration(job_id)
+        if cfg is None:
+            raise ValueError("this storm has no structured configuration to demote")
+        options = dict(cfg["options"])
+        options["interactive"] = True
+        options["apex"] = not bool(self.fork_metadata(job_id))
+        options["minions"] = []
+        options["allocation"] = {"tokens": 1}
+        options.pop("initial_prompt", None)
+        config = validate_source(job_id, SUPERVISE, options)
+        launch = {
+            "kind": SUPERVISE,
+            "revision": cfg["revision"] + 1,
+            "options": options,
+            "defaults": cfg["defaults"],
+        }
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            tx.set_job_tracker(job_id=job_id, tracker=f"{CONVERSATION_TRACKER}:{config.repo}", title=job["title"])
+            tx.set_job_state(job_id=job_id, state="running")
+            tx.insert_conversation(
+                id=job_id,
+                job_id=job_id,
+                project=config.repo,
+                forge=config.forgejo_url.rstrip("/"),
+                mode="implementer",
+                launch=json.dumps(launch),
+            )
+        return {"conversation_id": job_id, "job_id": job_id, "url": f"/conversations/{job_id}"}
+
+    def register_conversation(self, conversation_id: str, title: str, mode: str, source: str) -> None:
+        """Register stable navigation and dispatch ownership together, before admission."""
+        workflow = OrchestrationWorkflow()
+        workflow.load(source=source)
+        _, definition, defaults = self._source_definition(workflow)
+        self.register_conversation_config(
+            conversation_id, title, mode, options=definition["options"], defaults=defaults
+        )
+
+    def register_storm_config(
+        self,
+        job_id: str,
+        title: str,
+        tracker: str,
+        *,
+        options: dict[str, Any],
+        defaults: dict[str, Any],
+        source_name: str = "goal",
+        parent_job_id: str | None = None,
+        root_id: str | None = None,
+    ) -> None:
+        """Register a storm directly from structured options and actor defaults (no legacy chart)."""
+        config = validate_source(job_id, SUPERVISE, options)
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if self.job(job_id):
+                raise ValueError(f"there is already a job {job_id}")
+            tx.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=0)
+            self._capture_storm_assignment(tx, job_id, options)
+            if parent_job_id or config.parent:
+                tx.set_job_parent(job_id=job_id, parent_job_id=parent_job_id or config.parent)
+            self.q.set_job_project(job_id=job_id, project=config.repo, forge=config.forgejo_url.rstrip("/"))
+            self.wq.import_storm_configuration(
+                job_id=job_id,
+                source_name=source_name,
+                kind=SUPERVISE,
+                options=json.dumps(options),
+                defaults=json.dumps(defaults),
+            )
+            if root_id:
+                self.envelopes.link(job_cause(job_id), root_id)
 
     def register_storm(self, job_id: str, title: str, tracker: str, source: str) -> None:
         workflow = OrchestrationWorkflow()
@@ -1817,19 +4068,33 @@ class Store:
             if self.job(job_id):
                 raise ValueError(f"there is already a job {job_id}")
             tx.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=0)
-            self._save_storm_configuration(job_id, workflow)
+            name, source, defaults = self._source_definition(workflow)
+            if source["kind"] == SUPERVISE:
+                self._capture_storm_assignment(tx, job_id, source["options"])
+            self._save_storm_configuration(job_id, name, source, defaults)
+
+    @staticmethod
+    def _capture_storm_assignment(tx: Queries, job_id: str, options: dict[str, Any]) -> None:
+        assignment = options.get("initial_prompt") or options["goal"]
+        if subgoals := options.get("subgoals"):
+            assignment += "\n\nInitial subgoals:\n" + "\n".join(f"{i}. {goal}" for i, goal in enumerate(subgoals, 1))
+        tx.insert_original_assignment(job_id=job_id, original_assignment=assignment)
 
     def import_storm_configuration(self, job_id: str, bundle: dict[str, Any]) -> dict[str, Any]:
         """Import the saved settings and actor defaults of an existing storm once."""
         workflow = OrchestrationWorkflow()
         workflow.load(source=bundle["source"], personas=bundle["personas"])
+        name, source, defaults = self._source_definition(workflow)
         with self.db:
-            self._save_storm_configuration(job_id, workflow)
+            self._save_storm_configuration(job_id, name, source, defaults)
         return self.storm_configuration(job_id)
 
-    def _save_storm_configuration(self, job_id: str, workflow: OrchestrationWorkflow) -> None:
-        name, source, defaults = self._source_definition(workflow)
+    def _save_storm_configuration(
+        self, job_id: str, name: str, source: dict[str, Any], defaults: dict[str, Any],
+    ) -> None:
         config = source["settings"]
+        if config.parent:
+            self.q.set_job_parent(job_id=job_id, parent_job_id=config.parent)
         self.q.set_job_project(job_id=job_id, project=config.repo, forge=config.forgejo_url.rstrip("/"))
         self.wq.import_storm_configuration(
             job_id=job_id,

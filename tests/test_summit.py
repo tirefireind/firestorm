@@ -6,24 +6,33 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 
+import pytest
 from starlette.testclient import TestClient
-
-from test_supervise import Rig
+from test_supervise import NOW, Rig, _park_chat, _saved_chat, pull
 
 from firestorm import app as app_module
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
+from firestorm.driver.scheduler import DispatchStore
+from firestorm.mailbox_host import MailboxHost
+from firestorm.store import Store
 from firestorm.watch import commands
+from firestorm.watch.legacy_retirement import legacy_retirement
 from firestorm.workflow import packaged_chart
 
 
 def summit(rig: Rig) -> str:
-    graph = rig.web.graph_bundle("sv-netauth")
-    rig.web.add_graph_bundle(
+    cfg = rig.web.storm_configuration("sv-netauth")
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace("    follow_up =", "    minions = [],\n    follow_up =", 1),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "minions": []},
         note="A summit",
     )
     return rig.start()
@@ -49,7 +58,9 @@ def test_a_summit_waits_quietly_for_the_director_until_it_is_promoted(tmp_path: 
 def test_a_prime_steers_another_primes_goal_and_plan_but_never_its_own_goal(tmp_path: Path) -> None:
     rig = Rig(tmp_path, apex=True)
     head = summit(rig)
-    commands.create_supervisor(rig.web, name="other", title="Other", goal="The old goal.")
+    commands.create_supervisor(
+        rig.web, name="other", title="Other", goal="The old goal.", project=rig.web.projects()[0]
+    )
     rig.ask(head, "steer_goal", job="sv-other", goal="Retire the walker owners first.", reason="survey found it")
     rig.ask(head, "steer_goal", job="sv-netauth", goal="Something easier.", reason="tired")
     rig.ask(
@@ -99,12 +110,45 @@ def test_apex_drives_conversations_and_answers_worker_consultations(tmp_path: Pa
     )
     rig.ask(head, "send_storm_message", job=conversation["id"], message="Check pipeline descriptors too.")
     rig.tick(30, service=service)
-    assert "Check pipeline descriptors too." in rig.web.pending_session_messages("impl-1")[0].message
+    [message] = rig.dispatch.watches.mailbox.messages()
+    assert message["to_actor"] == conv_job and message["state"] == "queued"
+    assert "Check pipeline descriptors too." in json.loads(message["payload_json"])["message"]
+    assert json.loads(message["payload_json"])["session_id"] is None
+    assert not rig.web.pending_session_messages("impl-1")
+
+    class Runner:
+        async def send_message(self, id, message, *, expires_at=None):
+            return {"status": "accepted"}
+
+    host = MailboxHost(rig.dispatch.watches.mailbox, rig.web, rig.runners.root, messenger=lambda sid: Runner())
+    asyncio.run(host.run_once(now=(NOW + timedelta(seconds=31)).timestamp()))
+    for sequence, kind, extra in [
+        (1, "owner_message", {"command_id": message["id"]}),
+        (2, "command_result", {"command_id": message["id"], "status": "accepted"}),
+        (3, "agent_settled", {}),
+    ]:
+        rig.web.append_runner_event(
+            "impl-1",
+            {
+                "activation_id": "impl-1",
+                "sequence": sequence,
+                "type": kind,
+                "recorded_at": (NOW + timedelta(seconds=31 + sequence)).isoformat(),
+                **extra,
+            },
+        )
+    # A detached conversation is excluded from Store.jobs() by default, but not replay.
+    assert conv_job not in {job["id"] for job in rig.web.jobs()}
+    restarted = MailboxHost(rig.dispatch.watches.mailbox, rig.web, rig.runners.root)
+    asyncio.run(restarted.run_once(now=(NOW + timedelta(seconds=5000)).timestamp()))
+    assert restarted.mailbox.get(message["id"])["state"] == "settled"
+    assert len(restarted.mailbox.messages()) == 1
 
     runtime = app_module.Runtime.__new__(app_module.Runtime)
     runtime.store = rig.web
     runtime.driver_path = rig.dispatch_path
     runtime.runner_root = None
+    runtime.reply_locks = {}
     runtime.owner_question_ttl = 3600
     runtime.chart = app_module.StateChart("charts/consultation.star")
     runtime.chart.load()
@@ -134,19 +178,999 @@ def test_apex_drives_conversations_and_answers_worker_consultations(tmp_path: Pa
         expected_revision=1,
         option_id="include",
     )
+    rig.runners.summaries["impl-1"] = {"agent_phase": "settled", "is_streaming": False}
     rig.ask(head, "close_conversation", job=conversation["id"])
     rig.tick(40, service=service)
     assert rig.web.consultation_detail(cid)["state"] == "applied"
+    assert rig.web.job(conv_job)["state"] == "running"
+    [reply] = rig.web.q.deliverable_replies(session_id="impl-1").fetchall()
+    assert reply.consultation_id == cid and reply.status == "queued"
+
+    class ReplyRunner:
+        async def send_message(self, key, message, attachments):
+            assert key == reply.idempotency_key
+            assert "Owner answered your question: Include flags." in message
+            return {"status": "accepted"}
+
+    asyncio.run(runtime._deliver_pending_replies("impl-1", ReplyRunner()))
+    assert rig.web.q.reply(idempotency_key=reply.idempotency_key).status == "accepted"
+    rig.settle("impl-1")
+    rig.ask(head, "close_conversation", job=conversation["id"])
+    rig.tick(41, service=service)
     assert rig.web.job(conv_job)["state"] == "done"
+
+
+def record_helper_exit(rig: Rig, sid: str) -> None:
+    rig.web.append_runner_event(
+        sid,
+        {
+            "activation_id": sid,
+            "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+            "type": "runner_stopped",
+            "stop_command_id": f"hibernate:{sid}",
+        },
+    )
+
+
+def test_starting_apex_can_dry_run_a_legacy_child(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, apex=True)
+    head = rig.start()
+    rig.ask(head, "start_conversation", mode="implementer", task="Audit one adapter.")
+    rig.tick(1)
+    [child] = [conversation["id"] for conversation in rig.web.conversations()]
+    rig.settle(head)
+    rig.ask(head, "retire_legacy_helper", job=child)
+    rig.tick(2)
+    assert '"assignment": "Audit one adapter."' in rig.told(head)
+    assert rig.web.job(child)["state"] == "running"
+
+
+@pytest.mark.parametrize(
+    "mode,status", [("implementer", "running"), ("investigate", "running"), ("implementer", "hibernated")]
+)
+def test_legacy_retirement_retains_implementation_and_transcript(tmp_path: Path, mode: str, status: str) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode=mode, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)[
+        "job_id"
+    ]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    transcript = _saved_chat(tmp_path, sid)
+    workspace = rig.runners.launched[-1]["cwd"]
+    workspace.mkdir(parents=True, exist_ok=True)
+    unpublished = workspace / "findings.md"
+    unpublished.write_text("unpublished audit notes")
+    if status == "hibernated":
+        rig.web.set_session_status(sid, status, ended_at=NOW.isoformat())
+        record_helper_exit(rig, sid)
+    else:
+        rig.settle(sid)
+        rig.runners.summaries[sid].update(phase="running", active_tools=0, pending_messages=False)
+
+    def call(**kwargs):
+        return asyncio.run(
+            legacy_retirement(
+                rig.web.path,
+                rig.dispatch_path,
+                job,
+                caller=commands.EXTERNAL_APEX,
+                driver=rig.runners.driver,
+                **kwargs,
+            )
+        )
+
+    preview = call()
+    assert preview["head"] == sid and preview["head_status"] == status and preview["blockers"] == []
+    assert preview["assignment"] == "Audit one adapter."
+    assert rig.web.job(job)["state"] == "running"
+    assert not [e for e in rig.web.events(sid) if e["type"] == "conversation_legacy_retired"]
+    with pytest.raises(ValueError, match="independent completion evidence"):
+        call(expected_head=sid, expected_event=preview["event"])
+    result = call(
+        expected_head=sid, expected_event=preview["event"], evidence="Compared the report to fixture A; audit log #42."
+    )
+    assert result["state"] == "done" and result["workspace_retained"]
+    events = rig.web.events(sid)
+    [retired] = [e for e in events if e["type"] == "conversation_legacy_retired"]
+    assert retired["verified_by"] == commands.EXTERNAL_APEX and retired["reviewed_through"] == preview["event"]
+    assert not [e for e in events if e["type"] in {"conversation_finish_requested", "conversation_auto_closed"}]
+    if status == "running":
+        # The retirement trigger must take the real close/stop/free path, not just
+        # make the runner ineligible for future sweeps.
+        rig.tick(1, service, sweep=False)
+        assert sid in rig.runners.stopped
+        assert rig.web.session(sid)["status"] == "archived"
+        assert not rig.checkout.removed
+    # Aged DONE implementers are ordinarily GC candidates, even without a worktree.
+    assert not rig.web.q.worktree_gc_candidates(cutoff=10**12, job_id=job).fetchone()
+    assert transcript.is_file() and unpublished.read_text() == "unpublished audit notes"
+    rig.web.reopen_conversation(job, prompt="Please audit one more adapter.")
+    assert rig.web.job(job)["state"] == "running"
+
+
+@pytest.mark.parametrize(
+    "race",
+    ["input", "later_turn", "head", "mail", "outbound", "wake", "child", "pr", "repair", "consultation", "reply"],
+)
+def test_legacy_retirement_rechecks_after_dry_run(tmp_path: Path, race: str) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    if race == "wake":
+        # Schedule while the activation still owns the timer; dry-run will expose it after parking.
+        rig.web.schedule_agent_wake(sid, "follow-up", 60, "Check again.", now=NOW)
+    rig.web.set_session_status(sid, "hibernated", ended_at=NOW.isoformat())
+    record_helper_exit(rig, sid)
+
+    def call(**kwargs):
+        return asyncio.run(
+            legacy_retirement(rig.web.path, rig.dispatch_path, job, caller=commands.EXTERNAL_APEX, **kwargs)
+        )
+
+    preview = call()
+    assert preview["blockers"] == (["pending timer or reopen/wake"] if race == "wake" else [])
+    errors = {
+        "input": "pending input",
+        "mail": "pending actor mailbox",
+        "outbound": "pending actor mailbox",
+        "wake": "pending timer",
+        "child": "open child",
+        "pr": "unfinished owned pull request",
+        "repair": "pending repair",
+        "consultation": "pending consultation",
+        "reply": "pending consultation reply",
+        "later_turn": "head or transcript changed",
+        "head": "head or transcript changed",
+    }
+    if race == "input":
+        rig.web.queue_director_message(job, sid, "later-work", "Please keep working.")
+    elif race == "later_turn":
+        rig.web.append(sid, job, "owner_message", {"message": "Later work on the same head."})
+    elif race == "head":
+        rig.web.register_activation(
+            activation_id="replacement",
+            job_id=job,
+            role=INTERACTIVE_IMPLEMENTER,
+            task_ref=f"goal:{job}",
+            tasking="Audit another adapter.",
+        )
+    elif race == "mail":
+        rig.dispatch.watches.mailbox.send("sv-netauth", job, {"message": "Keep going."}, system=True)
+    elif race == "outbound":
+        rig.dispatch.watches.mailbox.send(job, "sv-netauth", {"message": "Open handoff."}, system=True)
+    elif race == "child":
+        commands.create_agent(rig.web, task="Child audit", started_by=job)  # Older launches lack a parent link.
+    elif race == "pr":
+        repo = service.config.repo
+        rig.web.register_pr_ownership(service.config.repo_key, pull(11, head_repo=repo, base_repo=repo), job)
+    elif race == "repair":
+        repo = service.config.repo
+        rig.web.register_pr_ownership(
+            service.config.repo_key, pull(11, head_repo=repo, base_repo=repo, state="closed", merged=True), job
+        )
+        with rig.web.db:
+            rig.web.q.enqueue_pr_repair(
+                owner_job_id=job,
+                repo=service.config.repo_key,
+                pr_number=11,
+                head_sha="a" * 40,
+                branch="arrdem/audit",
+                base_ref="trunk",
+                base_sha="b" * 40,
+                patch_base_sha="b" * 40,
+                validated_base_sha="b" * 40,
+                publication="audit-review",
+                prompt="Follow up on review.",
+            )
+    elif race in {"consultation", "reply"}:
+        with rig.web.db:
+            rig.web.q.open_consultation(
+                id="question",
+                job_id=job,
+                session_id=sid,
+                state="applied" if race == "reply" else "awaiting_owner",
+                revision=1,
+                title="Next audit?",
+                question="Decide.",
+                decision_needed="",
+                understanding="",
+                options="[]",
+                evidence_refs="[]",
+                unresolved_reason="",
+                blocked_scope="",
+                independent_work="[]",
+                affected_assignments="[]",
+            )
+            if race == "reply":
+                rig.web.q.queue_reply_once(idempotency_key="audit-reply", consultation_id="question", message="Yes.")
+
+    with pytest.raises(ValueError, match=errors[race]):
+        call(expected_head=sid, expected_event=preview["event"], evidence="Independently reviewed audit log #42.")
+    assert rig.web.job(job)["state"] == "running"
+    assert all(e["type"] != "conversation_legacy_retired" for e in rig.web.events(sid))
+    if race == "input":
+        assert rig.web.q.session_message(idempotency_key="later-work").status == "queued"
+
+
+def test_legacy_retirement_refuses_claimed_open_pull(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", active_tools=0, pending_messages=False)
+    branch = f"arrdem/{job}-work"
+    service.work.records.add_branch(job, branch, "trunk", "a" * 40, NOW)
+    repo, repo_key = service.config.repo, service.config.repo_key
+
+    def call(**kwargs):
+        return asyncio.run(
+            legacy_retirement(
+                rig.web.path,
+                rig.dispatch_path,
+                job,
+                caller=commands.EXTERNAL_APEX,
+                driver=rig.runners.driver,
+                **kwargs,
+            )
+        )
+
+    preview = call()
+    assert preview["blockers"] == []
+    opening, checked = Event(), Event()
+
+    def open_pull(**fields):
+        assert not rig.web.wq.pending_supervisor_commands(job_id=job).fetchone()
+        assert not rig.web.q.conversation_has_unfinished_pulls(job_id=job)
+        opening.set()
+        assert checked.wait(timeout=10)
+        return pull(11, head_ref=fields["head"], head_repo=repo, base_repo=repo)
+
+    def apply_during_open():
+        try:
+            assert opening.wait(timeout=10)
+            with pytest.raises(ValueError, match="claimed supervisor command"):
+                call(expected_head=sid, expected_event=preview["event"], evidence="Verified audit log #42.")
+        finally:
+            checked.set()
+
+    monkeypatch.setattr(rig.forgejo, "open_pull", open_pull)
+    commands.submit(
+        rig.web,
+        dispatch_path=rig.dispatch_path,
+        command_id="race-open-pull",
+        activation_id=sid,
+        action="open_pull",
+        payload={"head": branch, "base": "trunk", "title": "Audit one adapter", "body": "Audit follow-up."},
+    )
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        apply = threads.submit(apply_during_open)
+        rig.tick(1, service)
+        apply.result(timeout=15)
+    assert rig.web.job(job)["state"] == "running"
+    assert rig.web.q.pr_owner(repo=repo_key, pr_number=11).owner_job_id == job
+    assert "claimed supervisor command" not in call()["blockers"]
+    assert "unfinished owned pull request" in call()["blockers"]
+
+
+def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    rig.tick(0, rig.make(job))
+    [sid] = rig.web.active_conversation_sessions(job)
+    rig.web.append_runner_event(sid, {"activation_id": sid, "sequence": 1, "type": "agent_settled"})
+    probing, checked = Event(), Event()
+
+    class Driver:
+        async def summary(self):
+            probing.set()
+            assert checked.wait(timeout=2)
+            return {
+                "phase": "running",
+                "agent_phase": "settled",
+                "is_streaming": False,
+                "last_sequence": 1,
+                "active_tools": 0,
+                "pending_messages": False,
+            }
+
+    def admit_input():
+        other = Store(rig.web.path, migrate=False)
+        with closing(other.db):
+            assert probing.wait(timeout=5)
+            # This separate connection cannot admit input during the final probe.
+            other.db.execute("PRAGMA busy_timeout = 0")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.queue_director_message(job, sid, "racing-input", "New work.")
+            checked.set()
+
+    def retire():
+        return asyncio.run(
+            legacy_retirement(
+                rig.web.path,
+                rig.dispatch_path,
+                job,
+                caller=commands.EXTERNAL_APEX,
+                expected_head=sid,
+                expected_event=rig.web.fork_snapshot(job, None)["seq"],
+                evidence="Independent verification: completed audit #42.",
+                driver=lambda _: Driver(),
+            )
+        )
+
+    with ThreadPoolExecutor() as threads:
+        admission = threads.submit(admit_input)
+        assert retire()["state"] == "done"
+        admission.result(timeout=10)
+    with pytest.raises(ValueError, match="closed"):
+        rig.web.queue_director_message(job, sid, "racing-input", "New work.")
+
+
+def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    apex = commands.create_agent(rig.web, task="Supervise.", mode="summit")["job_id"]
+    parent = rig.make(apex)
+    rig.tick(0, parent)
+    [head] = rig.web.active_conversation_sessions(apex)
+    with pytest.raises(ValueError, match="unavailable"):
+        rig.ask(head, "finish", summary="This is an ad hoc chat.")
+
+    rig.ask(head, "start_conversation", mode="investigate", task="Audit one adapter.", bounded=True)
+    rig.tick(1, parent)
+    [job] = [c["id"] for c in rig.web.conversations() if c["id"] != apex]
+    service = rig.make(job)
+    rig.tick(2, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    assert 'action="finish"' in rig.runners.prompts[sid]
+    transcript = _saved_chat(tmp_path, sid)
+    rig.settle(sid)
+    rig.tick(3, service)
+    assert not rig.runners.stopped  # An ordinary end of turn is not completion.
+
+    rig.runners.summaries[sid].update(agent_phase="running", is_streaming=True)
+    rig.ask(sid, "finish", summary="Audit complete; no PR needed.")
+    rig.tick(4, service)
+    assert rig.web.job(job)["state"] == "running" and not rig.runners.stopped
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=2)
+    rig.tick(5, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+
+    service = rig.make(job)  # Restart between the stop request and reading the exit receipt.
+    rig.tick(6, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.job(job)["state"] == "running"  # Do not close ahead of journal replay.
+    record_helper_exit(rig, sid)
+    rig.tick(7, service, sweep=False)
+    rig.tick(8, service, sweep=False)
+    assert rig.web.job(job)["state"] == "done"
+    [receipt] = [e for e in rig.web.events(sid) if e["type"] == "conversation_auto_closed"]
+    assert receipt["reason"] == "helper_finished" and receipt["summary"] == "Audit complete; no PR needed."
+    assert transcript.is_file()
+    rig.settle(head)
+    rig.tick(9, parent)
+    assert f"Helper {job} finished: Audit complete; no PR needed." in rig.told(head)
+
+    rig.web.reopen_conversation(job, prompt="Audit one more thing.")
+    rig.tick(10, service)
+    assert rig.web.job(job)["state"] == "running"
+
+
+def test_bounded_helper_stays_resident_for_an_applied_consultation_reply(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX, bounded=True
+    )["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    _saved_chat(tmp_path, sid)
+
+    runtime = app_module.Runtime.__new__(app_module.Runtime)
+    runtime.store = rig.web
+    runtime.driver_path = rig.dispatch_path
+    runtime.runner_root = None
+    runtime.reply_locks = {}
+    runtime.owner_question_ttl = 3600
+    runtime.chart = app_module.StateChart("charts/consultation.star")
+    runtime.chart.load()
+    cid = asyncio.run(
+        runtime.question(
+            job,
+            "Adapter validation",
+            "Which fixture should I validate?",
+            session_id=sid,
+            details={
+                "decision_needed": "Choose a fixture.",
+                "understanding": "Both cover the adapter.",
+                "unresolved_reason": "Only one is in scope.",
+                "options": [
+                    {"id": "current", "label": "Current fixture", "consequence": "Current coverage.", "recommended": True},
+                    {"id": "legacy", "label": "Legacy fixture", "consequence": "Historical coverage."},
+                ],
+            },
+        )
+    )
+    rig.ask(sid, "finish", summary="Audit complete.")
+    rig.web.answer_consultation_durable(
+        job_id=job, consultation_id=cid, expected_revision=1, key="apex-decision", option_id="current"
+    )
+    assert rig.web.consultation_detail(cid)["state"] == "applied"
+    assert rig.web.q.reply(idempotency_key="apex-decision").status == "queued"
+
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "running"
+    assert not rig.runners.stopped
+
+    class ReplyRunner:
+        async def send_message(self, key, message, attachments):
+            assert key == "apex-decision"
+            assert "Owner answered your question: Current fixture." in message
+            return {"status": "accepted"}
+
+    asyncio.run(runtime._deliver_pending_replies(sid, ReplyRunner()))
+    assert rig.web.q.reply(idempotency_key="apex-decision").status == "accepted"
+
+
+def _validation_question(runtime, job, sid):
+    return asyncio.run(
+        runtime.question(
+            job,
+            "Validation scope",
+            "Is the second validation still needed?",
+            session_id=sid,
+            details={
+                "decision_needed": "Choose a validation scope.",
+                "understanding": "The first validation passed.",
+                "unresolved_reason": "The second might no longer be necessary.",
+                "options": [
+                    {"id": "both", "label": "Validate both", "consequence": "Check both patches.", "recommended": True},
+                    {"id": "one", "label": "Validate one", "consequence": "Leave the second unchecked."},
+                ],
+            },
+        )
+    )
+
+
+def test_settled_validation_helper_parks_with_obsolete_discussion(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web, task="Validate both patches.", started_by=commands.EXTERNAL_APEX, bounded=True
+    )["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    _saved_chat(tmp_path, sid)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+
+    class Runner:
+        async def send_message(self, key, message, attachments):
+            return {"status": "accepted"}
+
+    with closing(runtime.store.db):
+        cid = _validation_question(runtime, job, sid)
+        [notice] = runtime.store.needs_attention()
+        runtime.mark_notification_read(notice["id"])
+        assert rig.web.consultation_by_id(cid)["state"] == "awaiting_owner"
+        assert rig.web.job(job)["state"] == "needs_owner"
+        rig.web.answer_consultation_durable(
+            job_id=job, consultation_id=cid, expected_revision=1, key="clarify", message="What was validated?"
+        )
+        asyncio.run(runtime._deliver_pending_replies(sid, Runner()))
+        assert rig.web.consultation_by_id(cid)["state"] == "discussing"
+        rig.ask(sid, "finish", summary="Both local validations passed.")
+        rig.settle(sid)
+        rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+        rig.tick(1, service, sweep=False)
+        assert rig.web.session(sid)["status"] == "hibernating"
+        rig.tick(2, service, sweep=False)
+        record_helper_exit(rig, sid)
+        rig.tick(3, service, sweep=False)
+        assert rig.web.session(sid)["status"] == "hibernated"
+        assert rig.web.job(job)["state"] == "running"  # Parking is not close or implicit withdrawal.
+        with pytest.raises(ValueError, match="revision"):
+            runtime.store.supersede_agent_question(cid, 2, "Both passed.")
+        assert runtime.store.supersede_agent_question(cid, 1, "Both passed.")["question_state"] == "superseded"
+        assert not rig.web.conversation_wake_pending(job)
+        rig.tick(4, service, sweep=False)
+        assert rig.web.job(job)["state"] == "done"
+        assert len(rig.runners.launched) == 1
+
+
+@pytest.mark.parametrize(
+    ("timing", "response"),
+    [("before_stop", "text"), ("during_stop", "text"), ("parked", "option"), ("parked", "ignore")],
+)
+def test_consultation_reply_reaches_only_the_correct_conversation_head(tmp_path, monkeypatch, timing, response):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Validate both patches.")["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 0
+    rig.tick(0, service)
+    [first] = rig.web.active_conversation_sessions(job)
+    _saved_chat(tmp_path, first)
+    rig.settle(first)
+    rig.runners.summaries[first].update(phase="running", settled_sequence=1)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(runtime, "runner_client", lambda _: None)
+    cid = _validation_question(runtime, job, first)
+
+    # A transport failure after acceptance leaves an ambiguous receipt at the same runner.
+    # Retrying its command ID must not become a second turn or be rerouted.
+    deliveries, calls = {}, []
+
+    class Runner:
+        def __init__(self, sid):
+            self.sid = sid
+
+        async def send_message(self, key, message, attachments):
+            calls.append((self.sid, key))
+            assert not rig.web.begin_hibernation(job, self.sid)
+            if response == "text":
+                with pytest.raises(ValueError, match="in flight"):
+                    rig.web.supersede_agent_question(cid, 1, "Obsolete")
+            if key not in deliveries:
+                deliveries[key] = (self.sid, message)
+                raise ConnectionError("lost acceptance receipt")
+            assert deliveries[key] == (self.sid, message)
+            return {"status": "accepted"}
+
+    def answer():
+        if response == "ignore":
+            return asyncio.run(runtime.ignore_question(cid, 1, "Continue independently."))
+        return asyncio.run(
+            runtime.reply(
+                job,
+                "Validate both patches.",
+                "owner-answer",
+                consultation_id=cid,
+                expected_revision=1,
+                option_id="both" if response == "option" else None,
+            )
+        )
+
+    key = f"ignore:{cid}" if response == "ignore" else "owner-answer"
+    with closing(runtime.store.db):
+        if timing == "before_stop":
+            assert answer()["status"] == "queued"
+        rig.tick(1, service, sweep=False)
+        if timing == "before_stop":
+            assert rig.web.session(first)["status"] == "running"
+            target = first
+        else:
+            assert rig.web.session(first)["status"] == "hibernating"
+            assert rig.web.job(job)["state"] == "needs_owner"
+            assert not rig.web.conversation_wake_pending(job)
+            if timing == "during_stop":
+                assert answer()["status"] == "queued"
+                asyncio.run(runtime._deliver_pending_replies(first, Runner(first)))
+                assert not calls
+            # Restart while the stop or queued answer only exists on disk.
+            service = rig.make(job)
+            service.own_scheduler = False
+            rig.tick(2, service, sweep=False)
+            assert rig.web.session(first)["status"] == "hibernated"
+            service = rig.make(job)
+            if timing == "parked":
+                rig.tick(3, service, sweep=False)
+                assert len(rig.runners.launched) == 1
+                assert rig.web.consultation_by_id(cid)["state"] == "awaiting_owner"
+                with pytest.raises(ValueError, match="consultation reply route"):
+                    rig.web.promote_conversation(job)
+                answer()
+            assert rig.web.conversation_wake_pending(job)
+            with pytest.raises(ValueError, match="consultation reply route"):
+                rig.web.promote_conversation(job)
+            rig.tick(4, service, sweep=False)
+            fresh = rig.runners.launched[-1]
+            target = fresh["activation_id"]
+            assert target != first and fresh["start_idle"] and fresh["worker_session_root"] == first
+            assert not rig.web.conversation_wake_pending(job)
+            assert rig.web.consultation_by_id(cid)["session_id"] == first  # Keep authorship.
+            asyncio.run(runtime._deliver_pending_replies(first, Runner(first)))
+            assert not calls
+
+        asyncio.run(runtime._deliver_pending_replies(target, Runner(target)))
+        assert rig.web.q.reply(idempotency_key=key).status == "uncertain"
+        assert not rig.web.begin_hibernation(job, target)
+        for _ in range(2):
+            asyncio.run(runtime._deliver_pending_replies(target, Runner(target)))
+        assert calls == [(target, key), (target, key)] and list(deliveries) == [key]
+        assert rig.web.q.reply(idempotency_key=key).status == "accepted"
+        assert not rig.web.conversation_wake_pending(job)
+        assert rig.web.job(job)["state"] == "running"
+        if response != "ignore":
+            assert answer()["duplicate"]
+
+
+@pytest.mark.parametrize("handoff_status", ["queued", "sending", "uncertain"])
+def test_consultation_reply_after_losing_replacement(tmp_path, monkeypatch, handoff_status):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Validate both patches.")["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 0
+    rig.tick(0, service)
+    [first] = rig.web.active_conversation_sessions(job)
+    _saved_chat(tmp_path, first)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    key = "owner-answer"
+    message = "Validate both patches."
+    with closing(runtime.store.db):
+        cid = _validation_question(runtime, job, first)
+        rig.settle(first)
+        rig.runners.summaries[first].update(phase="running", settled_sequence=1)
+        rig.tick(1, service, sweep=False)
+        rig.tick(2, service, sweep=False)
+        assert rig.web.session(first)["status"] == "hibernated"
+        rig.web.answer_consultation_durable(
+            job_id=job, consultation_id=cid, expected_revision=1, key=key, message=message
+        )
+        rig.tick(3, service, sweep=False)
+        [replacement] = rig.web.active_conversation_sessions(job)
+        assert replacement != first
+        reply = rig.web.q.reply(idempotency_key=key)
+        assert (reply.delivery_session_id, reply.status) == (replacement, "queued")
+        assert not rig.web.conversation_wake_pending(job)
+        if handoff_status != "queued":
+            assert rig.web.claim_consultation_reply(replacement, key, runtime.chart)
+            if handoff_status == "uncertain":
+                with rig.web.db:
+                    rig.web.q.set_reply_status(idempotency_key=key, status="uncertain")
+        assert not rig.runners.messages
+
+        # Lose the first replacement after its startup handshake and the outbox handoff.
+        # WatchService must observe the loss and archive the session, not gracefully park it.
+        del rig.runners.summaries[replacement]
+        service.own_scheduler = False
+        rig.tick(120, service, sweep=False)
+        assert rig.web.session(replacement)["status"] == "archived"
+        assert rig.web.conversation_wake_pending(job) == (handoff_status == "queued")
+        service = rig.make(job)  # Reconstruct admission using only the persisted wake state.
+        rig.tick(121, service, sweep=handoff_status != "queued")
+        [fresh] = rig.web.active_conversation_sessions(job)
+        assert fresh not in {first, replacement}
+        assert rig.runners.launched[-1]["worker_session_root"] == first
+        assert not rig.web.conversation_wake_pending(job)
+        for _ in range(2):
+            asyncio.run(runtime._deliver_pending_replies(fresh, rig.runners.messenger(fresh)))
+        reply = rig.web.q.reply(idempotency_key=key)
+        if handoff_status == "queued":
+            assert rig.runners.messages == {fresh: [(key, message)]}
+            assert (reply.delivery_session_id, reply.status) == (fresh, "accepted")
+        else:
+            assert not rig.runners.messages
+            assert (reply.delivery_session_id, reply.status) == (replacement, handoff_status)
+
+
+def test_host_mailbox_incident_needs_no_parked_reply_route_for_promotion(tmp_path):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Validate both patches.")["job_id"]
+    _, parked = _park_chat(rig, tmp_path, job)
+    cid = rig.web.mailbox_consultation(
+        {
+            "id": "mail:undeliverable",
+            "correlation_id": "mail:original",
+            "from_actor": job,
+            "to_actor": "missing-target",
+            "dead_letter_reason": "target retired",
+        }
+    )
+    assert rig.web.consultation_by_id(cid)["session_id"] == parked
+    assert rig.web.promote_conversation(job)["job_id"] == job
+    assert rig.web.consultation_by_id(cid)["state"] == "awaiting_owner"
+
+
+def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web, task="Validate both patches.", started_by=commands.EXTERNAL_APEX, bounded=True
+    )["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    other = "other-session"
+    rig.web.register_activation(
+        activation_id=other, job_id=job, role="implementer", task_ref="span:41", tasking="Other"
+    )
+    _saved_chat(tmp_path, sid)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    with closing(runtime.store.db):
+        cid = _validation_question(runtime, job, other)
+        rig.web.answer_consultation_durable(
+            job_id=job, consultation_id=cid, expected_revision=1, key="other-answer", option_id="both"
+        )
+        assert rig.web.claim_consultation_reply(other, "other-answer", runtime.chart)
+        rig.ask(sid, "finish", summary="Both passed.")
+        rig.settle(sid)
+        rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+        rig.tick(1, service, sweep=False)
+        assert rig.web.session(sid)["status"] == "hibernating"
+        rig.tick(2, service, sweep=False)
+        record_helper_exit(rig, sid)
+        rig.tick(3, service, sweep=False)
+        assert rig.web.job(job)["state"] == "running"
+        assert rig.web.q.conversation_has_pending_reply(job_id=job)
+        assert rig.web.q.reply(idempotency_key="other-answer").delivery_session_id == other
+        assert not rig.web.conversation_wake_pending(job)
+
+
+@pytest.mark.parametrize("blocker", ["input", "mail", "wake", "pr", "consultation", "child", "later_turn"])
+def test_apex_bounded_finish_keeps_pending_work(tmp_path: Path, blocker: str) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX, bounded=True
+    )["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    _saved_chat(tmp_path, sid)
+    if blocker == "wake":
+        rig.web.schedule_agent_wake(sid, "follow-up", 60, "Check again.", now=NOW)
+    rig.ask(sid, "finish", summary="Done with the adapter.")
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    # Work raced the parking request, while there was still no exit receipt in the console.
+    if blocker == "input":
+        rig.web.queue_director_message(job, sid, "more-work", "Keep going.")
+    elif blocker == "mail":
+        rig.dispatch.watches.mailbox.send("sv-netauth", job, {"message": "Keep going."}, system=True)
+    elif blocker == "pr":
+        repo = service.config.repo
+        rig.web.register_pr_ownership(service.config.repo_key, pull(11, head_repo=repo, base_repo=repo), job)
+    elif blocker == "consultation":
+        with rig.web.db:
+            rig.web.q.open_consultation(
+                id="question",
+                job_id=job,
+                session_id=sid,
+                state="awaiting_owner",
+                revision=1,
+                title="Still waiting",
+                question="What next?",
+                decision_needed="",
+                understanding="",
+                options="[]",
+                evidence_refs="[]",
+                unresolved_reason="",
+                blocked_scope="",
+                independent_work="[]",
+                affected_assignments="[]",
+            )
+    elif blocker == "child":
+        commands.create_agent(rig.web, task="Keep working.", parent_job_id=job)
+    elif blocker == "later_turn":
+        # Replayed late, but recorded after the request. Even if the turn already settled,
+        # a receipt from the preceding turn must not close the conversation.
+        rig.web.append_runner_event(
+            sid,
+            {
+                "activation_id": sid,
+                "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+                "type": "agent_start",
+                "recorded_at": (datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
+            },
+        )
+    record_helper_exit(rig, sid)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.job(job)["state"] == "running"
+    assert not any(e["type"] == "conversation_auto_closed" for e in rig.web.events(sid))
+    if blocker == "input":
+        assert rig.web.q.session_message(idempotency_key="more-work").status == "queued"
+
+
+def test_apex_close_requires_an_idle_child_unless_forced(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    apex = commands.create_agent(rig.web, task="Supervise the work.", mode="summit")["job_id"]
+    service = rig.make(apex)
+    rig.tick(0, service=service)
+    [head] = rig.web.active_conversation_sessions(apex)
+    other = commands.create_agent(rig.web, task="Independent work.")["job_id"]
+    rig.ask(head, "start_conversation", mode="implementer", task="Do the work.")
+    rig.tick(1, service=service)
+    [child] = [c["id"] for c in rig.web.conversations() if c["id"] not in {apex, other}]
+    rig.tick(2, service=rig.make(child))
+    [sid] = rig.web.active_conversation_sessions(child)
+
+    rig.ask(head, "close_conversation", job=child)
+    rig.ask(head, "close_conversation", job=apex, force=True)
+    rig.ask(head, "close_conversation", job=other, force=True)
+    rig.settle(head)
+    rig.tick(3, service=service)
+    assert all(rig.web.conversation(ident)["state"] == "running" for ident in (apex, other, child))
+    assert "conversation is busy" in rig.told(head)
+    assert "cannot close its own conversation" in rig.told(head)
+    assert "can only close a conversation it started" in rig.told(head)
+
+    rig.ask(head, "send_storm_message", job=child, message="This mail does not prevent a forced close.")
+    rig.tick(4, service=service)
+    [pending] = rig.dispatch.watches.mailbox.pending()
+    assert pending["to_actor"] == child and pending["state"] == "queued"
+    rig.ask(head, "close_conversation", job=child, session_id=sid, force=True)
+    rig.tick(5, service=service)
+    assert rig.web.conversation(child)["state"] == "done"
+
+
+def test_apex_cannot_close_an_idle_child_until_accepted_mail_settles(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    apex = commands.create_agent(rig.web, task="Supervise the work.", mode="summit")["job_id"]
+    service = rig.make(apex)
+    rig.tick(0, service=service)
+    [head] = rig.web.active_conversation_sessions(apex)
+    rig.ask(head, "start_conversation", mode="implementer", task="Do the work.")
+    rig.tick(1, service=service)
+    [child] = [c["id"] for c in rig.web.conversations() if c["id"] != apex]
+    rig.tick(2, service=rig.make(child))
+    [sid] = rig.web.active_conversation_sessions(child)
+    rig.settle(sid)
+    rig.settle(head)
+
+    rig.ask(head, "send_storm_message", job=child, message="One more thing.")
+    rig.tick(3, service=service)
+    mailbox = rig.dispatch.watches.mailbox
+    [pending] = mailbox.pending()
+    assert pending["to_actor"] == child and pending["state"] == "queued"
+    rig.ask(head, "close_conversation", job=child)
+    rig.tick(4, service=service)
+    assert rig.web.conversation(child)["state"] == "running"
+    assert "pending actor mailbox messages" in rig.told(head)
+
+    class Runner:
+        async def send_message(self, id, message, *, expires_at=None):
+            assert id == pending["id"] and "One more thing." in message
+            return {"status": "accepted"}
+
+    host = MailboxHost(mailbox, rig.web, rig.runners.root, messenger=lambda sid: Runner())
+    asyncio.run(host.run_once(now=(NOW + timedelta(seconds=5)).timestamp()))
+    assert mailbox.get(pending["id"])["state"] == "delivered"
+    rig.ask(head, "close_conversation", job=child)
+    rig.tick(6, service=service)
+    assert rig.web.conversation(child)["state"] == "running"
+
+    sequence = rig.web.session(sid)["runner_cursor"]
+    for offset, (kind, extra) in enumerate(
+        [
+            ("owner_message", {"command_id": pending["id"]}),
+            ("command_result", {"command_id": pending["id"], "status": "accepted"}),
+            ("agent_settled", {}),
+        ],
+        start=1,
+    ):
+        rig.web.append_runner_event(
+            sid,
+            {
+                "activation_id": sid,
+                "sequence": sequence + offset,
+                "type": kind,
+                "recorded_at": (NOW + timedelta(seconds=6)).isoformat(),
+                **extra,
+            },
+        )
+    asyncio.run(host.run_once(now=(NOW + timedelta(seconds=7)).timestamp()))
+    assert mailbox.get(pending["id"])["state"] == "settled"
+    rig.ask(head, "close_conversation", job=child)
+    rig.tick(8, service=service)
+    assert rig.web.conversation(child)["state"] == "done"
+
+
+@pytest.mark.parametrize("timeout", [5, 0], ids=["fork-completes", "visible-busy"])
+def test_apex_send_during_fork_publication(tmp_path: Path, monkeypatch, timeout: int) -> None:
+    rig = Rig(tmp_path)
+    apex = commands.create_agent(rig.web, task="Supervise the work.", mode="summit")["job_id"]
+    service = rig.make(apex)
+    rig.tick(0, service=service)
+    [head] = rig.web.active_conversation_sessions(apex)
+    rig.ask(head, "start_conversation", mode="implementer", task="Do the work.")
+    rig.tick(1, service=service)
+    [child] = [c["id"] for c in rig.web.conversations() if c["id"] != apex]
+    rig.tick(2, service=rig.make(child))
+    [sid] = rig.web.active_conversation_sessions(child)
+    rig.settle(sid)
+    rig.settle(head)
+    options = rig.web.conversation_configuration(child)["options"]
+
+    mailbox = rig.dispatch.watches.mailbox
+    configure = mailbox.configure
+    settle = commands.settle
+    endpoints_ready, dispatch_held, send_at_begin, send_finished = Event(), Event(), Event(), Event()
+
+    def publish_fork() -> None:
+        fork_dispatch = DispatchStore(rig.dispatch_path, migrate=False)
+        fork_console = Store(tmp_path / "web.sqlite3")
+        with closing(fork_dispatch.db), closing(fork_console.db):
+            assert endpoints_ready.wait(15)
+            # The console fork worker publishes in this order on independent connections.
+            with fork_dispatch.watches.q.transaction(mode="IMMEDIATE") as tx:
+                tx.insert_supervisor_branch(
+                    watch_id="fork-race",
+                    branch="arrdem/fork-race",
+                    base="trunk",
+                    sha="a" * 40,
+                    created_at=NOW.isoformat(),
+                )
+                dispatch_held.set()
+                assert send_at_begin.wait(15)
+                if not timeout:
+                    assert send_finished.wait(15)
+                fork_console.register_fork(
+                    "fork-race",
+                    "Concurrent fork",
+                    options=options,
+                    defaults=commands._default_supervisor_defaults(),
+                    provenance={
+                        "parent_job_id": child,
+                        "forked_from_seq": 0,
+                        "branch": "arrdem/fork-race",
+                        "branch_source": "local",
+                        "commit_sha": "a" * 40,
+                    },
+                    activation_id="fork-race-bootstrap",
+                    events=[],
+                )
+
+    def trace(statement: str) -> None:
+        if statement.startswith("BEGIN"):
+            send_at_begin.set()
+
+    def configure_then_stage_fork(actor, declaration):
+        configure(actor, declaration)
+        if actor == child:
+            endpoints_ready.set()
+            assert dispatch_held.wait(15)
+            mailbox.db.set_trace_callback(trace)
+
+    def settle_then_release_fork(store, command_id):
+        settle(store, command_id)
+        send_finished.set()
+
+    rig.ask(head, "send_storm_message", job=child, message_id="fork-race-mail", message="Keep this mail.")
+    # The zero-timeout case holds the writer through the send to exercise genuine SQLITE_BUSY.
+    with closing(sqlite3.connect(rig.dispatch_path, isolation_level=None, timeout=timeout)) as sender_db:
+        sender_db.row_factory = sqlite3.Row
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+            patch.setattr(mailbox, "db", sender_db)
+            patch.setattr(mailbox, "configure", configure_then_stage_fork)
+            if not timeout:
+                patch.setattr(commands, "settle", settle_then_release_fork)
+            fork = pool.submit(publish_fork)
+            try:
+                rig.tick(3, service=service)
+            finally:
+                send_finished.set()
+            fork.result(timeout=15)
+    assert rig.web.fork_metadata("fork-race")["parent_job_id"] == child
+    if not timeout:
+        assert mailbox.get("fork-race-mail") is None
+        assert "database busy; mailbox send not confirmed. Retry with message_id fork-race-mail" in rig.told(head)
+        rig.ask(head, "send_storm_message", job=child, message_id="fork-race-mail", message="Keep this mail.")
+        rig.tick(4, service=service)
+    assert mailbox.get("fork-race-mail")["state"] == "queued"
+    assert '"id": "fork-race-mail"' in rig.told(head)
+
+    rig.ask(head, "close_conversation", job=child)
+    rig.tick(5, service=service)
+    assert rig.web.conversation(child)["state"] == "running"
+    assert "pending actor mailbox messages" in rig.told(head)
 
 
 def test_loose_apex_discovers_and_acts_on_storm_ids_across_projects(tmp_path: Path, monkeypatch) -> None:
     rig = Rig(tmp_path)
     other = {
-        **commands.packaged_project(),
         "name": "infra/platform",
         "forge": "https://other.invalid",
         "clone": "ssh://other.invalid/infra/platform.git",
+        "trusted_ref": "trunk",
     }
     target = "infra_rollout"
     source = commands.supervisor_source(
@@ -194,9 +1218,46 @@ def test_loose_apex_discovers_and_acts_on_storm_ids_across_projects(tmp_path: Pa
 
     act("steer_goal", job=target, goal="Roll out after the canary.", reason="Canary first.")
     act("pause_storm", job=review, reason="Check the pending backlog.")
-    act("send_storm_message", job=review, message="Check the middleware change.")
+    act("send_storm_message", job=review, kind="request", message="Check the middleware change.")
     rig.tick(10, service=service)
     assert look("storm", job_id=target)["goal"] == "Roll out after the canary."
     assert look("storm", job_id=review)["state"] == "paused"
-    [message] = rig.web.pending_session_messages("reviewer")
-    assert message.message.endswith("Check the middleware change.")
+    [message] = rig.dispatch.watches.mailbox.messages()
+    assert message["to_actor"] == review and message["state"] == "queued"
+    assert message["kind"] == "request"
+    assert json.loads(message["payload_json"])["message"].endswith("Check the middleware change.")
+    assert not rig.web.pending_session_messages("reviewer")
+    [pressure] = look("storm", job_id=review)["mailbox"]["actors"]
+    assert pressure["actor"] == review and pressure["queue_depth"] == 1
+    response = client.get(f"/api/jobs/{review}/mailbox")
+    assert response.status_code == 200
+    assert response.json()["actors"][0]["queue_depth"] == 1
+    assert client.get("/api/jobs/missing/mailbox").status_code == 404
+    mailbox = rig.dispatch.watches.mailbox
+    assert json.loads(message["payload_json"])["session_id"] is None
+    # Fill the recipient's default 16 slots, then park an unqualified actor send.
+    for n in range(15):
+        mailbox.send(apex["job_id"], review, {"message": "occupied"}, id=f"occupied-{n}", now=NOW.timestamp() + 11)
+    rig.ask(head, "send_storm_message", job=review, message="Deliver after rotation.")
+    rig.tick(20, service=service)
+    [parked] = [row for row in mailbox.messages() if row["state"] == "backpressured"]
+    assert json.loads(parked["payload_json"])["session_id"] is None
+    rig.web.set_session_status("reviewer", "archived")
+    rig.web.register_activation(
+        activation_id="replacement-reviewer", job_id=review, role="critic", task_ref="pr:18", tasking="Review"
+    )
+    rig.web.q.set_job_state(job_id=review, state="running")
+    rig.web.db.commit()
+    for row in mailbox.messages():
+        if row["state"] == "queued":
+            mailbox.delivered(row["id"], "prior-occupant", now=NOW.timestamp() + 21)
+            mailbox.acknowledge(row["id"], now=NOW.timestamp() + 21)
+            mailbox.settle(row["id"], now=NOW.timestamp() + 22)
+
+    class Runner:
+        async def send_message(self, id, text, *, expires_at=None):
+            return {"status": "accepted"}
+
+    host = MailboxHost(mailbox, rig.web, rig.runners.root, messenger=lambda sid: Runner())
+    asyncio.run(host.run_once(now=NOW.timestamp() + 25))
+    assert mailbox.q.delivery(mailbox.db, id=parked["id"])["session_id"] == "replacement-reviewer"

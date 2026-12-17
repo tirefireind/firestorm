@@ -1,4 +1,4 @@
-"""The instance policy: how much this Firestorm runs at once, and in what order.
+"""The instance policy: optional compute backpressure and priority for worker admission.
 
 One versioned Starlark file per instance, edited in the console like a job's
 workflow. `load_policy` is its schema: a revision that does not load is refused
@@ -26,11 +26,26 @@ def packaged_policy() -> str:
 
 @dataclass(frozen=True)
 class InstancePolicy:
-    slots: int
-    compute: int
+    # Retained for existing policies and their admit() hooks, not a scheduler limit.
+    slots: int | None = None
+    compute: int | None = None
     costs: dict[str, int] = field(default_factory=dict)
     order: tuple[str, ...] = CLASSES
     _module: Any = None
+    _tuner: Any = None
+
+    @property
+    def advises(self) -> bool:
+        return self._tuner is not None
+
+    def tune(self, snapshot: dict[str, Any]) -> Any:
+        """Evaluate the optional advisory hook on data alone; the host validates its result."""
+        if self._tuner is None:
+            return None
+        try:
+            return self._tuner.call("tune", snapshot)
+        except starlark.StarlarkError as exc:
+            raise _complaint(exc) from exc
 
     def cost(self, role: str) -> int:
         return self.costs.get(role, 1)
@@ -59,11 +74,11 @@ def load_policy(source: str) -> InstancePolicy:
         raise ValueError("instance policy Starlark must contain at most 65536 characters")
     seen: dict[str, Any] = {"costs": {}}
 
-    def capacity(slots: int, compute: int) -> None:
+    def capacity(slots: int | None = None, compute: int | None = None) -> None:
         if "slots" in seen:
             raise ValueError("capacity may only be declared once")
         for name, value in (("slots", slots), ("compute", compute)):
-            if type(value) is not int or not 1 <= value <= 256:
+            if value is not None and (type(value) is not int or not 1 <= value <= 256):
                 raise ValueError(f"capacity {name} must be an integer from 1 to 256")
         seen.update(slots=slots, compute=compute)
 
@@ -92,7 +107,7 @@ def load_policy(source: str) -> InstancePolicy:
     except starlark.StarlarkError as exc:
         raise _complaint(exc) from exc
     if "slots" not in seen:
-        raise ValueError("the instance policy declares capacity(slots = ..., compute = ...)")
+        raise ValueError("the instance policy declares capacity(compute = ...) or capacity()")
     frozen = module.freeze()
     hook = frozen if re.search(r"(?m)^def +admit *\(", source) else None
     return InstancePolicy(
@@ -101,8 +116,9 @@ def load_policy(source: str) -> InstancePolicy:
         costs=dict(seen["costs"]),
         order=seen.get("order", CLASSES),
         _module=hook,
+        _tuner=frozen if re.search(r"(?m)^def +tune *\(", source) else None,
     )
 
 
 #: What a WatchService run on its own is held to: nothing but its own slots.
-UNBOUNDED = InstancePolicy(slots=256, compute=256)
+UNBOUNDED = InstancePolicy()

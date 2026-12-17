@@ -6,9 +6,12 @@ returns data stamped with a `kind`, and nothing is resolved here. A secret is a 
 a prompt a path to one. A Stormfile holds no goal: that is what a job invoking one of its templates
 brings. The Stormfile's single `apply([...])` hands back the flowsets.
 
-Labels are Bazel's. `//projects/firestorm/defs:<file>` is Firestorm's own rule library, shipped
-with it; any other `//package:file` is resolved against the Stormfile's workspace root (the nearest
-directory holding MODULE.bazel, WORKSPACE or .git), and `:file` beside the Stormfile.
+A directory of Stormfiles is evaluated in filename order with a shared loader. Each entrypoint
+calls apply() independently; the resulting flowsets are bundled together.
+
+Load labels can be repository-relative paths or Bazel labels. `@firestorm//defs:<file>` and
+`//projects/firestorm/defs:<file>` load Firestorm's shipped library; other `//package:file` labels
+resolve against the workspace root, and `:file` resolves beside the Stormfile.
 """
 
 from __future__ import annotations
@@ -16,13 +19,16 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any
 
 import starlark as sl
+
+from firestorm.bundles import params
+from firestorm.watch.timer import TimerSource
 
 #: Firestorm's own rule library, as Stormfiles load it, and where it ships.
 DEFS_LABEL = "//projects/firestorm/defs"
@@ -34,6 +40,7 @@ STARLARK_GLOBALS = sl.Globals.extended_by([sl.LibraryExtension.StructType, sl.Li
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 _SYMBOL = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 HOST_ONLY_ENV = frozenset({"OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN"})
+WEBHOOK_SOURCE_KIND = "ingress_webhook"
 
 
 class StormfileError(ValueError):
@@ -121,6 +128,15 @@ def model_ref(
     }
 
 
+def param(
+    name: str, kind: str, default: Any, min: Any = None, max: Any = None, allowed: Any = None, doc: str = ""
+) -> dict[str, Any]:
+    if not valid_key(name):
+        raise ValueError("a parameter name uses 1 to 80 letters, digits, dots, underscores or hyphens")
+    schema = params.declare(name, kind, default, min, max, allowed, doc)
+    return {"kind": params.MARKER, "schema": schema, "default": default if kind == "model" else schema["default"]}
+
+
 def actor_bundle(
     name: str,
     role: str,
@@ -131,7 +147,19 @@ def actor_bundle(
     budget: Any = None,
     timeouts: dict[str, Any] | None = None,
     skills: list[Any] | None = None,
+    accepts: list[str] | None = None,
+    send_to: list[str] | None = None,
+    max_queue_depth: int = 16,
+    max_outbound_parked: int = 16,
 ) -> dict[str, Any]:
+    for field, edges in (("accepts", accepts), ("send_to", send_to)):
+        if edges is not None and (
+            not isinstance(edges, list) or any(not valid_key(edge) for edge in edges) or len(set(edges)) != len(edges)
+        ):
+            raise ValueError(f"actor_bundle {name}: {field} must list unique explicit actor names")
+    for field, cap in (("max_queue_depth", max_queue_depth), ("max_outbound_parked", max_outbound_parked)):
+        if type(cap) is not int or cap < 1:
+            raise ValueError(f"actor_bundle {name}: {field} must be a positive integer")
     if skills is not None and not isinstance(skills, list):
         raise ValueError(f"actor_bundle {name}: skills must be a list of SkillRef values")
     explicit = [_require(value, "skill", "an explicit skill") for value in skills or []]
@@ -147,13 +175,19 @@ def actor_bundle(
         "kind": "actor_bundle",
         "name": name,
         "role": role,
-        "model": _require(model, "model", "a model"),
+        "model": model
+        if isinstance(model, dict) and model.get("kind") == params.MARKER and model["schema"]["kind"] == "model"
+        else _require(model, "model", "a model"),
         "template": _require(template, "prompt", "a template"),
         "skill": None if skill is None else _require(skill, "skill", "a skill"),
         "env": environment,
         "budget": budget,
         "timeouts": dict(timeouts or {}),
         **({"skills": explicit} if explicit else {}),
+        **({"accepts": accepts} if accepts is not None else {}),
+        **({"send_to": send_to} if send_to is not None else {}),
+        "max_queue_depth": max_queue_depth,
+        "max_outbound_parked": max_outbound_parked,
     }
 
 
@@ -164,6 +198,25 @@ def _target_name(target: Any) -> str:
 def _source_repo(repo: Any) -> dict[str, str]:
     repo = _require(repo, "git_repo", "a source repository")
     return {"repo": repo["name"], "project": repo["repo"], "forge": repo["forge"]}
+
+
+def _webhook_source(name: str, path: str, secret_ref: Any, verify: str) -> dict[str, Any]:
+    if not valid_key(name):
+        raise ValueError("a webhook source needs a valid name")
+    if not isinstance(path, str) or not re.fullmatch(
+        rf"/api/webhooks/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/{re.escape(name)}",
+        path,
+    ):
+        raise ValueError("a webhook source path must be /api/webhooks/<owner>/<repo>/<name>")
+    if verify not in ("hmac_sha256", "bearer"):
+        raise ValueError("a webhook source must verify hmac_sha256 or bearer")
+    return {
+        "kind": WEBHOOK_SOURCE_KIND,
+        "name": name,
+        "path": path,
+        "verify": verify,
+        "secret_ref": _require(secret_ref, "secret", "a webhook credential"),
+    }
 
 
 def valid_key(value: Any) -> bool:
@@ -200,6 +253,20 @@ def _reference(kind: str):
     return reference
 
 
+def _timer_source(name: str, every: Any, payload: Any, policy: str = "coalesce", max_catch_up: int = 10) -> dict[str, Any]:
+    duration = _require(every, "duration", "a timer source's interval")
+    timer = TimerSource(name, duration.get("seconds"), payload, policy, max_catch_up)
+    return {
+        "kind": TimerSource.kind,
+        "name": timer.name,
+        "every": duration,
+        # Keep event data opaque to manifest resolution (including nested `kind` fields).
+        "payload_json": timer.payload_json,
+        "policy": timer.policy,
+        "max_catch_up": timer.max_catch_up,
+    }
+
+
 BUILTINS: dict[str, Any] = {
     "minutes": _duration(60),
     "hours": _duration(3600),
@@ -226,12 +293,13 @@ BUILTINS: dict[str, Any] = {
     "checkout": lambda **spec: {"kind": "checkout", **spec},
     "tempdir": lambda: {"kind": "tempdir"},
     "ledger_home": lambda name: {"kind": "ledger_home", "name": name},
-    "trigger": lambda target, source, on: {
+    "trigger": lambda target, source, on=None: {
         "kind": "trigger",
         "target": _target_name(target),
         "source": source,
-        "on": on if isinstance(on, list) else [on],
+        "on": [] if on is None else on if isinstance(on, list) else [on],
     },
+    "_timer_source": _timer_source,
     "timer": lambda every: {"kind": "timer", "every": _require(every, "duration", "a timer's interval")},
     "webhook": lambda repo, events: {"kind": "webhook", **_source_repo(repo), "events": list(events)},
     "forgejo_pulls": lambda repo, identity, active_within=None, exclude_labels=(): {
@@ -255,6 +323,7 @@ BUILTINS: dict[str, Any] = {
         "path": path,
         **({"mount": _require(mount, "host_mount", "a tattle plan mount")} if mount is not None else {}),
     },
+    "webhook_source": _webhook_source,
     "view": lambda name, source, every, doc="": {
         "kind": "view",
         "name": name,
@@ -273,30 +342,61 @@ class Evaluation:
     modules: dict[str, str]
     #: Where the Stormfile is: GoalRefs and Stormfile-local PromptRefs resolve beside it.
     directory: Path
+    #: Declarations actually made via storm.param(), by name.
+    params: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-def workspace_root(path: Path) -> Path:
-    for parent in [path.parent, *path.parent.parents]:
+def workspace_root(path: Path, *, fallback: Path | None = None) -> Path:
+    for parent in path.parents:
         if any((parent / marker).exists() for marker in ("MODULE.bazel", "WORKSPACE", ".git")):
             return parent
-    return path.parent
+    return fallback or path.parent
 
 
-def resolve_label(label: str, stormfile: Path) -> Traversable:
-    if label.startswith(f"{DEFS_LABEL}:"):
+def is_stormfile_name(name: str) -> bool:
+    """Whether a regular file with this name is a directory entrypoint."""
+    return name == "Stormfile" or (name.endswith(".star") and not name.startswith("_"))
+
+
+def discover_stormfiles(path: Path) -> list[Path]:
+    """A single file or a directory's top-level entrypoints, sorted by filename."""
+    if path.is_file():
+        return [path]
+    if not path.is_dir():
+        return []
+    return sorted(
+        entry
+        for entry in path.iterdir()
+        if is_stormfile_name(entry.name) and not entry.is_symlink() and entry.is_file()
+    )
+
+
+def resolve_label(
+    label: str, stormfile: Path, *, repo_root: Path | None = None, workspace: Path | None = None
+) -> Traversable:
+    if label.startswith((f"{DEFS_LABEL}:", "@firestorm//defs:")):
         base, name = DEFS, label.split(":", 1)[1]
     elif label.startswith("//") and ":" in label:
         package, name = label[2:].split(":", 1)
         if Path(package).is_absolute() or ".." in Path(package).parts:
             raise StormfileError(f"cannot load {label}")
-        base = workspace_root(stormfile) / package
+        base = (workspace or workspace_root(stormfile)) / package
     elif label.startswith(":"):
         base, name = stormfile.parent, label[1:]
+    elif not label.startswith(("//", "@")):
+        base, name = repo_root or workspace or workspace_root(stormfile), label
     else:
-        raise StormfileError(f"cannot load {label}: a label is //package:file or :file")
+        raise StormfileError(f"cannot load {label}: expected a repo-relative path or a Starlark load label")
     if not name or Path(name).is_absolute() or ".." in Path(name).parts:
         raise StormfileError(f"cannot load {label}")
     path = base.joinpath(*Path(name).parts)
+    if (
+        repo_root is not None
+        and isinstance(path, Path)
+        and base is not DEFS
+        and not path.resolve().is_relative_to(repo_root)
+    ):
+        raise StormfileError(f"cannot load {label}: it resolves outside the repository")
     if not path.is_file():
         raise StormfileError(f"cannot load {label}: there is no {path}")
     return path
@@ -304,13 +404,15 @@ def resolve_label(label: str, stormfile: Path) -> Traversable:
 
 _NAMESPACES = (
     "duration = struct(minutes = minutes, hours = hours, days = days)\n"
-    "source = struct(forgejo_pulls = forgejo_pulls, midden_flakes = midden_flakes, "
-    "sinbin_entries = sinbin_entries, chit_frontier = chit_frontier, tattle_plan = tattle_plan)\n"
-    "storm = struct(repo = git_repo, mount = host_mount, identity = forge_identity, model = ModelRef, "
-    "prompt = PromptRef, skill = SkillRef, budget = budget, allocation = allocation, actor = actor_bundle, "
-    "record = storm.record, machine = storm.machine, wrap = storm.wrap, machine_ref = MachineRef, "
-    "rule = flow_rule, action = action, function = FunctionRef, trigger = trigger, timer = timer, "
-    "webhook = webhook, view = view, "
+    "source = struct(timer = _timer_source, "
+    "forgejo_pulls = forgejo_pulls, midden_flakes = midden_flakes, "
+    "sinbin_entries = sinbin_entries, chit_frontier = chit_frontier, tattle_plan = tattle_plan, "
+    "webhook = webhook_source)\n"
+    "storm = struct(repo = git_repo, current_repo = _current_repo, mount = host_mount, identity = forge_identity, "
+    "model = ModelRef, param = _param, prompt = PromptRef, skill = SkillRef, budget = budget, allocation = allocation, "
+    "actor = actor_bundle, record = storm.record, machine = storm.machine, wrap = storm.wrap, "
+    "machine_ref = MachineRef, rule = flow_rule, action = action, function = FunctionRef, trigger = trigger, "
+    "timer = timer, webhook = webhook, view = view, "
     "flowset = flowset, apply = apply, env_secret = env_secret, onepassword = onepassword)\n"
 )
 
@@ -319,11 +421,26 @@ def machine_prelude() -> str:
     return files("firestorm").joinpath("bundles", "machine_prelude.star").read_text()
 
 
-def new_module(apply: Any, prelude: str = PRELUDE, chart_prelude: str | None = None) -> Any:
+def new_module(
+    apply: Any,
+    prelude: str = PRELUDE,
+    chart_prelude: str | None = None,
+    *,
+    current_repo: dict[str, Any] | None = None,
+    declare_param: Any = param,
+) -> Any:
     """A module a Stormfile or one of its libraries is evaluated in: constructors, prelude, and namespaces."""
     made = sl.Module()
     for name, constructor in BUILTINS.items():
         made.add_callable(name, constructor)
+
+    def _current_repo() -> dict[str, Any]:
+        if current_repo is None:
+            raise ValueError("storm.current_repo() is only available inside a project Stormfile")
+        return dict(current_repo)
+
+    made.add_callable("_current_repo", _current_repo)
+    made.add_callable("_param", declare_param)
     made.add_callable("_apply", apply)
     sl.eval(made, sl.parse("prelude.star", prelude, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
     chart = machine_prelude() if chart_prelude is None else chart_prelude
@@ -332,9 +449,7 @@ def new_module(apply: Any, prelude: str = PRELUDE, chart_prelude: str | None = N
     return made
 
 
-def library_loader(
-    sources: dict[str, str], *, prelude: str = PRELUDE, chart_prelude: str | None = None
-) -> Any:
+def library_loader(sources: dict[str, str], *, prelude: str = PRELUDE, chart_prelude: str | None = None) -> Any:
     """A loader over a bundle's own record of its modules (source by label), each evaluated as when the bundle
     was built. Its apply() does nothing, so even the Stormfile can be loaded for a function it defines."""
     frozen: dict[str, Any] = {}
@@ -378,50 +493,89 @@ def _validate_references(flowset: dict[str, Any], loader: Any) -> None:
             raise StormfileError(f"{label} {name} must be a {kind}")
 
 
-def evaluate(stormfile: Path) -> Evaluation:
-    """Evaluate a Stormfile and everything it loads, down to the flowsets its apply() names."""
+def _evaluate_entry(
+    entry: Path, text: str, loader: Any, chart_prelude: str, current_repo: dict[str, Any] | None, declare_param: Any,
+) -> list[dict[str, Any]]:
+    applied: list[list[dict[str, Any]]] = []
+
+    def apply(flowsets: list[dict[str, Any]]) -> None:
+        if applied:
+            raise ValueError("a Stormfile calls apply() once")
+        applied.append(flowsets)
+
+    module = new_module(apply, PRELUDE, chart_prelude, current_repo=current_repo, declare_param=declare_param)
+    sl.eval(module, sl.parse(entry.name, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
+    if not applied:
+        raise StormfileError(f"{entry.name} applies nothing: end it with apply([flowset(...)])")
+    flowsets = applied[0]
+    if not isinstance(flowsets, list) or any(_kind(flowset) != "flowset" for flowset in flowsets):
+        raise StormfileError(f"{entry.name}: apply() takes a list of flowset(...)")
+    for flowset in flowsets:
+        _validate_references(flowset, loader)
+    return flowsets
+
+
+def evaluate(
+    stormfile: Path, *, current_repo: dict[str, Any] | None = None, repo_root: Path | None = None
+) -> Evaluation:
+    """Evaluate one Stormfile or a directory of entrypoints into a single bundle graph."""
     stormfile = stormfile.resolve()
+    if repo_root is not None:
+        repo_root = repo_root.resolve()
+        if not stormfile.is_relative_to(repo_root):
+            raise StormfileError(f"{stormfile} resolves outside the repository")
+    is_directory = stormfile.is_dir()
+    directory = stormfile if is_directory else stormfile.parent
+    # For single files, keep the original workspace lookup for //package:file labels.
+    if is_directory:
+        workspace = repo_root or workspace_root(directory / "Stormfile", fallback=directory.parent)
+    else:
+        workspace = workspace_root(stormfile)
+    entries = discover_stormfiles(stormfile) if is_directory else [stormfile]
     chart_prelude = machine_prelude()
     modules: dict[str, str] = {}
     frozen: dict[str, Any] = {}
-    applied: list[list[dict[str, Any]]] = []
+    flowsets: list[dict[str, Any]] = []
+    declared: dict[tuple[str, str], Path] = {}
+    declarations: dict[str, dict[str, Any]] = {}
 
-    def module(root: bool) -> Any:
-        def apply(flowsets: list[dict[str, Any]]) -> None:
-            if not root:
-                raise ValueError("apply() belongs in the Stormfile, not in a library it loads")
-            if applied:
-                raise ValueError("a Stormfile calls apply() once")
-            applied.append(flowsets)
+    def no_apply(_flowsets: Any) -> None:
+        raise ValueError("apply() belongs in the Stormfile, not in a library it loads")
 
-        return new_module(apply, PRELUDE, chart_prelude)
+    def declare_param(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        declared = param(*args, **kwargs)
+        name = declared["schema"]["name"]
+        if name in declarations:
+            raise ValueError(f"parameter {name} is declared twice; reuse the original declaration")
+        declarations[name] = declared
+        return declared
 
     def load(label: str) -> Any:
         if label not in frozen:
-            text = resolve_label(label, stormfile).read_text()
+            text = resolve_label(label, entries[0], repo_root=repo_root, workspace=workspace).read_text()
             modules[label] = text
-            loaded = module(root=False)
+            loaded = new_module(no_apply, PRELUDE, chart_prelude, current_repo=current_repo, declare_param=declare_param)
             sl.eval(loaded, sl.parse(label, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
             frozen[label] = loaded.freeze()
         return frozen[label]
 
     loader = sl.FileLoader(load)
-    text = stormfile.read_text()
-    modules[stormfile.name] = text
     try:
-        sl.eval(
-            module(root=True), sl.parse(stormfile.name, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader
-        )
-        if not applied:
-            raise StormfileError(f"{stormfile.name} applies nothing: end it with apply([flowset(...)])")
-        flowsets = applied[0]
-        if not isinstance(flowsets, list) or any(_kind(flowset) != "flowset" for flowset in flowsets):
-            raise StormfileError("apply() takes a list of flowset(...)")
-        for flowset in flowsets:
-            _validate_references(flowset, loader)
+        for entry in entries:
+            text = entry.read_text()
+            applied = _evaluate_entry(entry, text, loader, chart_prelude, current_repo, declare_param)
+            for flowset in applied:
+                names = [("flowset", flowset["name"])] + [("flow target", flow["name"]) for flow in flowset["flows"]]
+                for kind, name in names:
+                    first = declared.setdefault((kind, name), entry)
+                    if first != entry:
+                        raise StormfileError(f"duplicate {kind} name {name!r} in {first.name} and {entry.name}")
+            label = entry.relative_to(workspace).as_posix() if is_directory else entry.name
+            modules.setdefault(label, text)
+            flowsets.extend(applied)
     except sl.StarlarkError as exc:
         raise StormfileError(str(exc)) from exc
-    return Evaluation(flowsets=flowsets, modules=modules, directory=stormfile.parent)
+    return Evaluation(flowsets=flowsets, modules=modules, directory=directory, params=declarations)
 
 
 def _kind(value: Any) -> str | None:

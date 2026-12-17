@@ -1,0 +1,55 @@
+{% extends "shell.html" %}
+{% block title %}Acceptance decision · Firestorm{% endblock %}
+{% block head_title %}<h1 class="masthead-title">Acceptance decision</h1>{% endblock %}
+{% block main %}
+<section aria-labelledby="acceptance-title">
+  <h2 id="acceptance-title">{{ consultation.title }}</h2>
+  <p>{{ consultation.question }}</p>
+  <p><strong>{{ consultation.decision_needed }}</strong></p>
+  <p>{{ consultation.unresolved_reason }}</p>
+  {% if clarification %}
+  <p>Owner answer: {{ clarification.answer }}</p>
+  <p>Retry the review explicitly to have the acceptance reviewer use this clarification.</p>
+  {% elif consultation.state in ('awaiting_owner', 'discussing') %}
+  <form id="acceptance-decision">
+    <label>Owner note <textarea name="message" required></textarea></label>
+    <button type="submit" value="clarify">Save clarification</button>
+    <button type="submit" value="hold" formnovalidate>Leave acceptance blocked</button>
+    <p id="decision-status" role="status"></p>
+  </form>
+  <script>
+  const form = document.querySelector('#acceptance-decision');
+  const feedback = document.querySelector('#decision-status');
+  const cid = {{ consultation.id|tojson }}, revision = {{ consultation.revision|tojson }};
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const option = event.submitter?.value || 'clarify';
+    const message = form.elements.message.value.trim();
+    if (option === 'clarify' && !message) {
+      feedback.textContent = 'Enter an owner note before saving a clarification.';
+      form.elements.message.focus();
+      return;
+    }
+    const buttons = [...form.querySelectorAll('button')];
+    buttons.forEach(button => { button.disabled = true; });
+    try {
+      const response = await fetch(`/api/consultations/${encodeURIComponent(cid)}/reply`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({expected_revision: revision,
+          idempotency_key: crypto.getRandomValues(new Uint32Array(4)).join('-'), option_id: option, message}),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Could not save the acceptance decision');
+      location.reload();
+    } catch (error) {
+      feedback.textContent = error.message;
+      buttons.forEach(button => { button.disabled = false; });
+    }
+  });
+  </script>
+  {% else %}
+  <p>State: <strong>{{ consultation.state }}</strong>. No clarification was recorded.</p>
+  {% endif %}
+  <a href="/jobs/{{ consultation.job_id|urlencode }}">Back to job</a>
+</section>
+{% endblock %}

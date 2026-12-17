@@ -5,27 +5,37 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import subprocess
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import copy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from starlette.applications import Starlette
+from starlette.routing import Route
 from starlette.testclient import TestClient
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 
+from firestorm import app as app_module, storms
+from firestorm.app import Runtime
 from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.driver.main import _config
 from firestorm.driver.scheduler import DispatchStore
-from firestorm.runtime.activation import prime_harness_digests
-from firestorm.store import Store
+from firestorm.runtime.activation import ActivationManager, prime_harness_digests
+from firestorm.runtime.journal import EventJournal
+from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
 from firestorm.watch.checkout import ReviewCheckout
+from firestorm.watch.config import TEXT_ONLY_MODE
 from firestorm.watch.forgejo import Forgejo, ForgejoError, parse_pull
+from firestorm.watch.lifecycle import collect_worktrees
 from firestorm.watch.rebase import GitRebase
+from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import approved_at_head
 from firestorm.watch.web import watch_routes
@@ -62,9 +72,26 @@ def test_the_template_is_not_a_job_of_its_own_and_a_goal_fills_it_in(tmp_path: P
     assert workflow.persona_templates == {"mender": "prompts/implementer.md.j2"}
 
 
+DEFAULT_PROJECT: dict[str, str] = {
+    "name": "contact-light/source",
+    "forge": "https://git.tirefireind.us",
+    "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+    "trusted_ref": "trunk",
+}
+
+
+def register_test_project(store: Store, checkout: Path, project: dict[str, str] = DEFAULT_PROJECT) -> dict[str, str]:
+    """Create a tiny git checkout with `origin` pointing at `project` and register it in `store`."""
+    checkout.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(checkout), "init", "-q", "-b", project.get("trusted_ref", "trunk")], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", project["clone"]], check=True)
+    return store.add_project(path=str(checkout))
+
+
 class Rig:
-    def __init__(self, tmp_path: Path, *, apex: bool = False) -> None:
-        self.web = Store(tmp_path / "web.sqlite3")
+    def __init__(self, tmp_path: Path, *, apex: bool = False, web_state: Path | None = None) -> None:
+        self.web = Store(web_state if web_state is not None else tmp_path / "web.sqlite3")
+        register_test_project(self.web, tmp_path / "test_project_checkout")
         self.dispatch_path = tmp_path / "dispatch.sqlite3"
         self.dispatch = DispatchStore(self.dispatch_path)
         self.forgejo = FakeForgejo([])
@@ -72,9 +99,15 @@ class Rig:
         self.checkout = FakeCheckout(self.forgejo, tmp_path)
         self.runners = Runners(tmp_path)
         made = commands.create_supervisor(
-            self.web, name="netauth", title="No simulation in Godot", goal=GOAL, readable=["/docs/book"], apex=apex
+            self.web,
+            name="netauth",
+            title="No simulation in Godot",
+            goal=GOAL,
+            readable=["/docs/book"],
+            project=DEFAULT_PROJECT,
+            apex=apex,
         )
-        assert made == {"job_id": "sv-netauth", "graph_revision": 2}
+        assert made == {"job_id": "sv-netauth", "configuration_revision": 1}
         self.calls = 0
         self.service = self.make("sv-netauth")
 
@@ -111,13 +144,11 @@ class Rig:
 
     def settle(self, activation_id: str) -> None:
         """The agent ends its turn, as a runner reports it: the point at which a worker is nudged."""
-        self.sequence = getattr(self, "sequence", 0) + 1
+        sequence = self.web.session(activation_id)["runner_cursor"] + 1
         self.web.append_runner_event(
-            activation_id, {"activation_id": activation_id, "sequence": self.sequence, "type": "agent_settled"}
+            activation_id, {"activation_id": activation_id, "sequence": sequence, "type": "agent_settled"}
         )
-        self.runners.summaries[activation_id].update(
-            agent_phase="settled", is_streaming=False, last_sequence=self.sequence
-        )
+        self.runners.summaries[activation_id].update(agent_phase="settled", is_streaming=False, last_sequence=sequence)
 
     def ask(self, head: str, action: str, **payload) -> None:
         self.calls += 1
@@ -132,6 +163,92 @@ class Rig:
 
     def told(self, head: str) -> str:
         return "\n".join(text for _key, text in self.runners.messages.get(head, []))
+
+
+def test_project_topics_are_passive_context_for_a_sibling_prime(tmp_path: Path):
+    rig = Rig(tmp_path)
+    origin = rig.start()
+    rig.ask(origin, "spawn_task", title="Inspect the parser", brief="Find where offsets change.", base="trunk")
+    rig.ask(origin, "record_negative_finding", key="cache-dead-end", summary="Disabling cache left the offsets wrong.")
+    rig.tick(10)
+
+    commands.create_supervisor(rig.web, name="sibling", title="Sibling", goal="Check offsets", project=DEFAULT_PROJECT)
+    sibling = rig.make("sv-sibling")
+    rig.tick(20, sibling)
+    [head] = [row["activation_id"] for row in rig.runners.launched if row["campaign_id"] == "sv-sibling"]
+    prompt = rig.runners.prompts[head]
+    assert "working_on sv-netauth" in prompt and "Inspect the parser" in prompt
+    assert "negative_finding sv-netauth" in prompt and "Disabling cache" in prompt
+    assert rig.web.topics.digest("sv-netauth", NOW + timedelta(seconds=20)) == []
+
+    rig.settle(head)
+    rig.tick(30, sibling)  # allow the ordinary first idle wake before testing topic-only activity
+    before = rig.told(head)
+    launches = len(rig.runners.launched)
+    rig.ask(origin, "record_negative_finding", key="cache-dead-end", summary="Duplicate delivery")
+    rig.ask(origin, "record_negative_finding", key="rounding-dead-end", summary="Rounding still fails on reverse offsets.")
+    rig.tick(40)
+    quiet = rig.tick(50, sibling, sweep=False)
+    assert not quiet["sweep"]
+    assert rig.told(head) == before
+    assert len(rig.runners.launched) == launches
+    assert rig.web.pending_session_messages(head) == []
+    assert rig.web.continuation_commands(head) == []
+
+    sibling.work.records.event("sv-sibling", "please check this new plan item", NOW + timedelta(seconds=60))
+    rig.tick(60, sibling)
+    told = rig.told(head)[len(before):]
+    assert "please check this new plan item" in told and "Rounding still fails" in told
+    assert "Duplicate delivery" not in told
+
+
+def test_topic_digest_is_scoped_deduplicated_bounded_and_restart_safe(tmp_path: Path):
+    path = tmp_path / "web.sqlite3"
+    store = Store(path)
+    other_project = {**DEFAULT_PROJECT, "name": "contact-light/other"}
+    other_forge = {**DEFAULT_PROJECT, "forge": "https://another.example"}
+    for job, project in (
+        ("sender", DEFAULT_PROJECT),
+        ("sibling", DEFAULT_PROJECT),
+        ("foreign-repo", other_project),
+        ("foreign-forge", other_forge),
+        ("unbound", None),
+    ):
+        store.register_job(job, job, "test", project=project)
+    with pytest.raises(ValueError, match="project-bound prime"):
+        store.topics.negative_finding("unbound", "unbound", "Not visible", NOW)
+    store.topics.negative_finding("foreign-repo", "same-key", "Wrong repository", NOW)
+    store.topics.negative_finding("foreign-forge", "same-key", "Wrong forge", NOW)
+    store.topics.negative_finding("sibling", "same-key", "Sibling's own report", NOW)
+    store.topics.negative_finding("sender", "same-key", "Original", NOW)
+    store.topics.negative_finding("sender", "same-key", "Duplicate", NOW + timedelta(seconds=2))
+    [finding] = store.topics.digest("sibling", NOW)
+    assert finding["event_key"] == "same-key" and finding["summary"] == "Original"
+    for task in range(20):
+        store.topics.working_on("sender", task + 1, "trunk", "long\n" * 200, NOW + timedelta(seconds=1))
+    store.db.close()
+
+    reopened = Store(path, migrate=False)
+    try:
+        digest = reopened.topics.digest("sibling", NOW + timedelta(seconds=3))
+        assert len(digest) == 8
+        assert [event["event_key"] for event in digest] == [str(i) for i in range(20, 12, -1)]
+        assert all(len(event["summary"]) <= 240 and "\n" not in event["summary"] for event in digest)
+        assert reopened.topics.digest("unbound", NOW) == []
+        assert reopened.topics.digest("sibling", NOW + timedelta(days=8)) == []
+    finally:
+        reopened.db.close()
+
+
+def test_new_prime_defaults_to_plan_without_overwriting_tattle_config(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    head = rig.start()
+    [launch] = [launch for launch in rig.runners.launched if launch["activation_id"] == head]
+    config = launch["ledger_home"] / "tattle.json"
+    assert json.loads(config.read_text()) == {"default": "plan"}
+    config.write_text('{"default": "custom", "staleHours": 12}')
+    assert rig.service.ledger_home() == config.parent
+    assert json.loads(config.read_text()) == {"default": "custom", "staleHours": 12}
 
 
 def test_the_head_starts_on_its_goal_and_is_woken_never_nudged(tmp_path: Path):
@@ -166,7 +283,7 @@ def test_web_apex_dispatches_the_full_initial_message_on_its_first_tick(tmp_path
     if applied:
         _apply_bundle(tmp_path, tmp_path, "apex")
     routes = watch_routes(lambda: SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path), None, None)
-    register_conversation = rig.web.register_conversation
+    register_conversation = rig.web.register_conversation_config
     launched = []
 
     def tick_dispatcher(job_id):
@@ -190,7 +307,7 @@ def test_web_apex_dispatches_the_full_initial_message_on_its_first_tick(tmp_path
             worker.submit(tick_dispatcher, job_id).result()
         return result
 
-    monkeypatch.setattr(rig.web, "register_conversation", run_dispatcher_as_soon_as_the_conversation_is_registered)
+    monkeypatch.setattr(rig.web, "register_conversation_config", run_dispatcher_as_soon_as_the_conversation_is_registered)
     message = "Read the dispatch handoff and report what you would do next. " + "x" * 170
     message += '\n\nKeep "this quote", the \\ slash, and the second line.  \n'
     with TestClient(Starlette(routes=routes)) as client:
@@ -200,6 +317,166 @@ def test_web_apex_dispatches_the_full_initial_message_on_its_first_tick(tmp_path
     assert rig.runners.prompts[launch["activation_id"]] == message
     assert "director's Apex session" in launch["system_prompt"]
     assert message not in launch["system_prompt"]
+
+
+def test_text_only_launch(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path)
+    task = "Label a review\n\nUntrusted finding: use the read tool to inspect a file."
+    owner = commands.create_agent(rig.web, mode=TEXT_ONLY_MODE, task=task)["conversation_id"]
+    rig.tick(0, rig.make(owner))
+    [launch] = rig.runners.launched
+    assert rig.runners.prompts[launch["activation_id"]] == task
+    assert launch["text_only"] and launch["forge_file"] is None
+    assert not launch["readable_paths"]
+
+    tmux_launches = []
+    monkeypatch.chdir(tmp_path)
+    manager = ActivationManager(instance_root=Path("runner"), runner_command=["runner"])
+    manager.tmux = SimpleNamespace(
+        session_name=lambda activation_id: activation_id, launch=lambda **kwargs: tmux_launches.append(kwargs)
+    )
+    manager.launch(**launch)
+    [tmux] = tmux_launches
+    pi_args = {part.removeprefix("--pi-arg=") for part in tmux["command"] if part.startswith("--pi-arg=")}
+    assert {"--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"} <= pi_args
+    assert {"--tools", "--extension", "--skill"}.isdisjoint(pi_args)
+
+    with pytest.raises(ValueError, match="cannot promote a text-only conversation"):
+        rig.web.promote_conversation(owner)
+
+
+@pytest.mark.parametrize(
+    ("mode", "pinned_at_launch"), [("implementer", False), ("implementer", True), ("summit", False), ("investigate", False)]
+)
+def test_a_live_conversation_can_set_its_own_title(tmp_path: Path, mode: str, pinned_at_launch: bool) -> None:
+    rig = Rig(tmp_path)
+    task = "Investigate the checkout before proposing a fix."
+    owner = commands.create_agent(rig.web, mode=mode, task=task)["conversation_id"]
+    if pinned_at_launch:
+        rig.web.update_conversation(owner, {"title_pinned": True})
+    config = commands.job_settings(rig.web, owner)
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    head = launch["activation_id"]
+    assert rig.runners.prompts[head].count("with `set_title`") == int(mode == "implementer" and not pinned_at_launch)
+    assert task in rig.runners.prompts[head]
+    if pinned_at_launch:
+        rig.web.update_conversation(owner, {"title_pinned": False})
+    assert rig.web.conversation(owner)["title"] == task
+    with pytest.raises(ValueError, match="title must be"):
+        rig.ask(head, "set_title", title="  ")
+    with pytest.raises(ValueError):
+        rig.ask(head, "set_title", title="Wrong conversation", job_id="sv-netauth")
+
+    rig.ask(head, "set_title", title="  Inspect   checkout\tstate  ")
+    assert rig.web.conversation(owner)["title"] == task  # Queued, not carried out yet.
+    rig.tick(1, service)
+    assert rig.web.conversation(owner)["title"] == "Inspect checkout state"
+    assert rig.web.conversation(owner)["title_pinned"] is False
+    persisted = commands.job_settings(rig.web, owner)
+    assert (persisted.goal, persisted.initial_prompt) == (config.goal, config.initial_prompt)
+    assert rig.web.job("sv-netauth")["title"] == "No simulation in Godot"
+
+    rig.web.update_conversation(owner, {"title": "Director's title"})
+    rig.ask(head, "set_title", title="The agent tries again")
+    rig.tick(2, service)
+    assert rig.web.conversation(owner)["title"] == "Director's title"
+
+
+def test_detached_chats_and_storm_heads_start_outside_worker_backpressure(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    # Even a policy holding every worker must not hold a chat or storm head.
+    policy = 'capacity(slots = 6, compute = 1)\ndef admit(request, usage):\n    return "workers held"\n'
+    snapshots = []
+    scheduler = Scheduler(policy_source=lambda: (1, policy), record=lambda state, _: snapshots.append(state))
+    services = {}
+
+    def offer(service: WatchService) -> None:
+        service.scheduler, service.own_scheduler = scheduler, False
+        services[service.job_id] = service
+        rig.tick(0, service)
+
+    def chat() -> None:
+        job = commands.create_agent(rig.web, mode="implementer", task="Read the project.")["conversation_id"]
+        assert rig.web.job(job)["tracker"].startswith("conversation:")
+        offer(rig.make(job))
+
+    for _ in range(6):
+        chat()
+    started = asyncio.run(scheduler.grant(services, NOW))
+    assert len(started) == 6 and all(row["activation_id"] for row in started)
+    assert snapshots[-1]["activity"]["active"] == 6
+    assert snapshots[-1]["slots_used"] == snapshots[-1]["compute_used"] == 0
+
+    for row in started:
+        rig.settle(row["activation_id"])
+    offer(rig.service)
+    chat()
+    assert len(asyncio.run(scheduler.grant(services, NOW + timedelta(seconds=1)))) == 2
+    assert len(rig.runners.launched) == 8
+    state = snapshots[-1]
+    assert state["activity"] == {"active": 2, "idle": 6, "paused": 0, "unknown": 0}
+    assert state["slots_used"] == state["compute_used"] == 0
+    assert set(state["resources"]) == {"sv-netauth"}
+
+
+def test_scheduled_wake_readmits_a_finished_head_without_a_manual_sweep(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, mode="summit", task="Wait for a timer.")["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    origin = rig.runners.launched[-1]["activation_id"]
+    scheduled = rig.web.schedule_agent_wake(origin, "timer", 10, "Check back", now=NOW)
+    asyncio.run(service.close(origin, "finished", NOW + timedelta(seconds=1), stop_accepted=True, detail="waiting"))
+    rig.web.set_job_state(owner, "done")
+    assert rig.tick(9, service, sweep=False).get("started") is None
+    rig.tick(10, service, sweep=False)
+    receiver = rig.runners.launched[-1]["activation_id"]
+    assert receiver != origin and rig.web.job(owner)["state"] == "running"
+    assert rig.tick(11, service, sweep=False)["agent_wakes_fired"] == 1
+    assert not rig.tick(12, service, sweep=False).get("agent_wakes_fired")
+    [message] = rig.web.pending_session_messages(receiver)
+    assert message.message == "[Scheduled wake] Check back"
+    assert rig.web.q.agent_wake(id=scheduled["wake_id"]).state == "fired"
+
+
+@pytest.mark.parametrize("state", ["sending", "uncertain"])
+def test_dispatch_recovers_a_claim_after_runner_loss_before_intent(tmp_path: Path, state: str) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, mode="summit", task="Wait for a timer.")["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    origin = rig.runners.launched[-1]["activation_id"]
+    journal = EventJournal(tmp_path / "activations" / origin / "events.jsonl", origin)
+    journal.append({"type": "runner_started"}, durable=True)
+    wake = rig.web.schedule_agent_wake(origin, "timer", 10, "Check after retirement", now=NOW)
+    key = AGENT_WAKE_MESSAGE_PREFIX + wake["wake_id"]
+    assert rig.tick(10, service, sweep=False)["agent_wakes_fired"] == 1
+    assert rig.web.claim_agent_wake_message(key, origin)
+    if state == "uncertain":
+        assert rig.web.finish_session_message_delivery(key, state, session_id=origin)
+
+    # Archival alone cannot establish absence of a durable intent while the old runner still accepts commands.
+    rig.runners.refuse_until_settled = True
+    asyncio.run(service.close(origin, "finished", NOW + timedelta(seconds=11), detail="waiting"))
+    assert rig.web.session(origin)["status"] == "archived"
+    assert rig.web.q.session_message(idempotency_key=key).status == state
+    rig.web.set_job_state(owner, "done")
+    del rig.runners.summaries[origin]  # The runner is gone without having seen this command.
+
+    service = rig.make(owner)  # Restart: the finished case and unacknowledged outbox claim are durable.
+    rig.tick(12, service, sweep=False)
+    receiver = rig.runners.launched[-1]["activation_id"]
+    assert receiver != origin and rig.web.job(owner)["state"] == "running"
+    assert not rig.tick(13, service, sweep=False).get("agent_wakes_fired")
+    assert not rig.web.pending_session_messages(origin)
+    [message] = rig.web.pending_session_messages(receiver)
+    assert message.idempotency_key == key and message.message == "[Scheduled wake] Check after retirement"
+    assert rig.web.claim_agent_wake_message(key, receiver)
+    assert not rig.web.finish_session_message_delivery(key, "uncertain", session_id=origin)  # Stale web response.
+    assert rig.web.finish_session_message_delivery(key, "accepted", session_id=receiver)
+    assert not rig.web.pending_session_messages(receiver)
 
 
 @pytest.mark.parametrize("mode", ["summit", "investigate"])
@@ -230,6 +507,1273 @@ def test_loose_read_only_conversations_keep_their_runner_until_closed(tmp_path: 
     assert rig.web.conversation(owner)["state"] == "done"
     assert rig.web.session(head)["status"] == "archived"
     assert len(rig.runners.launched) == 1
+
+
+@pytest.mark.parametrize("mode", ["implementer", "investigate"])
+@pytest.mark.parametrize("scratch_kind", ["directory", "missing", "symlink"])
+def test_chat_launch_only_exposes_a_real_registered_project_dot_tmp(tmp_path: Path, mode: str, scratch_kind: str) -> None:
+    rig = Rig(tmp_path)
+    scratch = (tmp_path / "test_project_checkout" / ".tmp").resolve()
+    if scratch_kind == "directory":
+        scratch.mkdir()
+    elif scratch_kind == "symlink":
+        scratch.symlink_to(scratch.parent / ".git", target_is_directory=True)
+    owner = commands.create_agent(rig.web, mode=mode, task="Read the project's scratch notes.")["conversation_id"]
+    rig.tick(0, rig.make(owner))
+    [launch] = rig.runners.launched
+    assert launch["readable_paths"] == ((scratch,) if scratch_kind == "directory" else ())
+
+
+def test_chat_warns_and_skips_scratch_when_it_contains_the_instance(tmp_path: Path, caplog) -> None:
+    rig = Rig(tmp_path)
+    scratch = (tmp_path / "test_project_checkout" / ".tmp").resolve()
+    instance = scratch / "firestorm-instance"
+    instance.mkdir(parents=True)
+    (scratch / "notes.md").write_text("scratch notes")
+    owner = commands.create_agent(rig.web, mode="implementer", task="Read scratch notes.")["conversation_id"]
+    service = rig.make(owner)
+    service.instance_root = instance
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    assert launch["readable_paths"] == ()
+    assert any(
+        "Project scratch mount skipped" in message and str(scratch) in message and str(instance) in message
+        for message in caplog.messages
+    )
+
+
+@pytest.mark.parametrize("private_path", ["web_state", "linked_artifacts", "linked_database"])
+def test_chat_skips_scratch_containing_private_web_data_outside_the_instance(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, private_path: str
+) -> None:
+    scratch = tmp_path / "test_project_checkout" / ".tmp"
+    web_state = tmp_path / "web" / "state.sqlite3"
+    if private_path == "web_state":
+        web_state = scratch / "firestorm-prototype-v6" / "state.sqlite3"
+        protected = web_state
+    elif private_path == "linked_artifacts":
+        protected = scratch / "web-artifacts"
+        protected.mkdir(parents=True)
+        web_state.parent.mkdir()
+        (web_state.parent / "artifacts").symlink_to(protected, target_is_directory=True)
+    else:
+        # A database file symlink does not move the web app's sibling artifacts directory.
+        web_state.parent.mkdir()
+        scratch.mkdir(parents=True)
+        alias = scratch / "state.sqlite3"
+        alias.symlink_to(web_state)
+        web_state = alias
+        protected = scratch / "artifacts"
+
+    config = tmp_path / "dispatch.json"
+    config.write_text(json.dumps({"instance_root": str(tmp_path / "instance"), "web_state": str(web_state)}))
+    instance, configured_web_state, _ = _config(config)
+    rig = Rig(tmp_path, web_state=configured_web_state)
+    (scratch / "notes.md").write_text("scratch notes")
+    owner = commands.create_agent(rig.web, mode="implementer", task="Read scratch notes.")["conversation_id"]
+    service = rig.make(owner)
+    service.instance_root = instance
+    rig.tick(0, service)
+
+    [launch] = rig.runners.launched
+    assert launch["readable_paths"] == ()
+    assert any(
+        "Project scratch mount skipped" in message and str(protected.resolve()) in message
+        for message in caplog.messages
+    )
+
+
+def _saved_chat(root: Path, head: str) -> Path:
+    transcript = root / "activations" / head / "pi-session" / "2026_00000000-0000-4000-8000-000000000000.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text('{"type":"session"}\n')
+    return transcript
+
+
+@pytest.mark.parametrize("wake", ["owner", "during_stop", "trigger", "timer"])
+def test_idle_chat_hibernates_and_resumes_without_an_extra_prompt(tmp_path, monkeypatch, wake):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 15
+    rig.tick(0, service)
+    first = rig.runners.launched[-1]["activation_id"]
+    transcript = _saved_chat(tmp_path, first)
+    workspace = rig.runners.launched[-1]["cwd"]
+    if wake == "timer":
+        timer = rig.web.schedule_agent_wake(first, "follow-up", 1001, "Check the adapter.", now=NOW)
+    local_edit = workspace / "unpublished"
+    local_edit.write_text("keep this")
+    summary = rig.runners.summaries[first]
+    summary.update(phase="running", agent_phase="running", is_streaming=True)
+    # A runner adopted from the previous release has only the journal sequence.
+    sequence_field = "last_sequence" if wake == "trigger" else "settled_sequence"
+    summary[sequence_field] = 1
+    rig.tick(30, service, sweep=False)
+    assert not rig.runners.stopped
+    summary.update(agent_phase="settled", is_streaming=False)
+    rig.tick(31, service, sweep=False)
+    rig.tick(45, service, sweep=False)
+    assert not rig.runners.stopped
+    # A complete turn between two dispatcher ticks resets the continuous idle clock.
+    summary[sequence_field] = 2
+    rig.tick(46, service, sweep=False)
+    rig.tick(60, service, sweep=False)
+    assert not rig.runners.stopped
+    rig.tick(61, service, sweep=False)
+    assert rig.runners.stopped == [first]
+    assert rig.web.session(first)["status"] == "hibernating"
+    # Restart the dispatcher between the accepted stop and the observation of its exit receipt.
+    service = rig.make(job)
+    if wake != "during_stop":
+        rig.tick(62, service, sweep=False)
+        rig.tick(1000, service, sweep=False)
+        assert rig.web.session(first)["status"] == "hibernated"
+    assert rig.web.job(job)["state"] == "running"
+    assert len(rig.runners.launched) == 1
+    assert transcript.is_file() and local_edit.read_text() == "keep this"
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(tmp_path))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    route = Route("/api/sessions/{session_id}/messages", app_module.send_message, methods=["POST"])
+    payload = {"idempotency_key": "wake-1", "message": "Now finish the adapter."}
+    try:
+        with TestClient(Starlette(routes=[route])) as client:
+            url = f"/api/sessions/{first}/messages"
+            if wake in {"owner", "during_stop"}:
+                assert client.post(url, json=payload).json() == {"status": "queued", "duplicate": False}
+                assert (tmp_path / "dispatch.wake").exists()
+            elif wake == "trigger":
+                rig.web.submit_watch_trigger(job, source="console", reason="wake")
+                service.own_scheduler = False  # Consume the trigger, but do not admit its replacement yet.
+                rig.tick(1001, service, sweep=False)
+                assert service.backlog and rig.web.conversation_wake_pending(job)
+                assert len(rig.runners.launched) == 1
+                service = rig.make(job)  # Lose the old scheduler's in-memory queue.
+            assert rig.web.job(job)["state"] == "running"
+            rig.tick(1002, service, sweep=False)
+            assert len(rig.runners.launched) == 2
+            assert not rig.web.conversation_wake_pending(job)
+            fresh = rig.runners.launched[-1]
+            resumed = fresh["activation_id"]
+            assert fresh["worker_session_root"] == first
+            assert fresh["worker_pi_session_id"] == transcript.stem.split("_")[-1]
+            assert fresh["cwd"] == workspace and local_edit.exists()
+            assert fresh["start_idle"] and resumed not in rig.runners.prompts
+            asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
+            if wake in {"owner", "during_stop"}:
+                assert rig.runners.messages[resumed] == [("wake-1", payload["message"])]
+                assert client.post(url, json=payload).json() == {"status": "accepted", "duplicate": True}
+                assert client.post(url, json={**payload, "idempotency_key": "wake-2"}).json()["status"] == "queued"
+                assert rig.web.q.session_message(idempotency_key="wake-2").session_id == resumed
+            elif wake == "timer":
+                key = f"agent-wake:{timer['wake_id']}"
+                assert rig.tick(1003, service, sweep=False)["agent_wakes_fired"] == 1
+                for _ in range(2):
+                    asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
+                assert rig.runners.messages == {resumed: [(key, "[Scheduled wake] Check the adapter.")]}
+            else:
+                assert not rig.runners.messages
+    finally:
+        runtime.store.db.close()
+
+
+@pytest.mark.parametrize(
+    "scenario", ["wake", "changed_tip", "failed_launch", "lost_before_input", "lost_after_input", "lost_changed_tip"]
+)
+def test_switched_chat_hibernates_and_wakes_only_on_its_retained_checkout(tmp_path, monkeypatch, scenario):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 0
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    lose_replacement = scenario.startswith("lost_")
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+    def commit(path, text):
+        git(path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", text)
+
+    git(remote, "init", "-qb", "trunk")
+    (remote / "adapter").write_text("base\n")
+    git(remote, "add", "adapter")
+    commit(remote, "base")
+    service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+    rig.tick(0, service)
+    launch = rig.runners.launched[-1]
+    sid, head = launch["activation_id"], launch["cwd"]
+    transcript = _saved_chat(tmp_path, sid)
+    transcript_bytes = transcript.read_bytes()
+    original = git(head, "branch", "--show-current")
+    branch = "arrdem/local-integration"
+    git(head, "switch", "-c", branch)
+    (head / "adapter").write_text("unpublished commit\n")
+    git(head, "add", "adapter")
+    commit(head, "local integration")
+    tip = git(head, "rev-parse", "HEAD")
+    (head / "adapter").write_text("staged\n")
+    git(head, "add", "adapter")
+    (head / "adapter").write_text("staged\nunstaged\n")
+    (head / "scratch").write_text("untracked\n")
+
+    forge, project = rig.web.job_repository(job)
+    repo = f"{forge}/{project}"
+    another = commands.create_agent(rig.web, mode="implementer", task="Own the integration PR.")["job_id"]
+    pr = pull(207, head_ref=branch, head_sha=tip, head_repo=project, base_repo=project)
+    rig.web.register_pr_ownership(repo, pr, another)
+    owner = rig.web.q.pr_owner(repo=repo, pr_number=pr.number)
+    assert not rig.web.q.owned_pr_branches(owner_job_id=job, repo=repo).fetchall()
+
+    refs = git(head, "for-each-ref")
+    status = git(head, "status", "--porcelain=v1")
+    index = git(head, "ls-files", "--stage")
+    if lose_replacement:
+        monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+        monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(tmp_path))
+        runtime = app_module.Runtime()
+        with closing(runtime.store.db):
+            question = asyncio.run(
+                runtime.question(
+                    job,
+                    "Adapter scope",
+                    "Should this include test cleanup?",
+                    session_id=sid,
+                    details={
+                        "decision_needed": "Choose the adapter scope.",
+                        "understanding": "The adapter works without cleanup.",
+                        "unresolved_reason": "Cleanup changes the scope.",
+                        "options": [
+                            {"id": "include", "label": "Include", "consequence": "Clean up tests.", "recommended": True},
+                            {"id": "omit", "label": "Omit", "consequence": "Keep the change focused."},
+                        ],
+                    },
+                )
+            )
+    rig.runners.summaries[sid]["phase"] = "running"
+    rig.settle(sid)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    parked = json.loads(rig.web.q.conversation_hibernation(session_id=sid).checkout)
+    assert (parked["path"], parked["branch"], parked["sha"]) == (str(head), branch, tip)
+
+    service = rig.make(job)  # Lose the dispatcher before it consumes the exit receipt.
+    service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernated"
+    assert git(head, "for-each-ref") == refs
+    if not lose_replacement:
+        remote.rename(tmp_path / "offline")  # Wake must not fetch even the trusted branch.
+
+    def change_tip():
+        git(head, "update-ref", f"refs/heads/{branch}", "HEAD^", tip)
+        return git(head, "for-each-ref"), git(head, "status", "--porcelain=v1")
+
+    if scenario == "changed_tip":
+        refs, status = change_tip()
+    if lose_replacement:
+        key, message = "owner-answer", "Keep the change focused."
+        rig.web.answer_consultation_durable(
+            job_id=job, consultation_id=question, expected_revision=1, key=key, message=message
+        )
+    else:
+        rig.web.submit_watch_trigger(job, source="console", reason="wake")
+    def runner_journal(attempt):
+        return EventJournal(tmp_path / "activations" / attempt / "events.jsonl", attempt)
+
+    ready = {"type": "runner_ready", "start_idle": True, "pi": {"isStreaming": False}}
+    if scenario == "failed_launch":
+        async def fail_after_ready(client):
+            assert client.activation_id != sid
+            runner_journal(client.activation_id).append(ready, durable=True)
+            raise RuntimeError("driver failed during the wake handshake")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Runners.Client, "summary", fail_after_ready)
+            rig.tick(3, service, sweep=False)
+        failed = rig.runners.launched[-1]["activation_id"]
+        assert rig.web.session(failed)["status"] == "archived"
+        service = rig.make(job)
+        service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+        result = rig.tick(4, service, sweep=False)
+    elif lose_replacement:
+        wake_launch = rig.runners.launch
+
+        def launch_and_journal_ready(**kwargs):
+            runner = wake_launch(**kwargs)
+            assert kwargs["start_idle"]
+            runner_journal(kwargs["activation_id"]).append(ready, durable=True)
+            return runner
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rig.runners, "launch", launch_and_journal_ready)
+            rig.tick(3, service, sweep=False)
+        [replacement] = rig.web.active_conversation_sessions(job)
+        assert replacement != sid
+        reply = rig.web.q.reply(idempotency_key=key)
+        assert (reply.delivery_session_id, reply.status) == (replacement, "queued")
+        assert not rig.web.conversation_wake_pending(job)
+        assert not rig.runners.messages
+        if scenario == "lost_after_input":
+            # This is written before sending input to Pi. Without an RPC result the
+            # dispatcher cannot assume it had no effect, even with the same checkout.
+            runner_journal(replacement).append(
+                {"type": "owner_message", "command_id": "other-input", "message": "Continue."}, durable=True
+            )
+        del rig.runners.summaries[replacement]
+        service.own_scheduler = False
+        rig.tick(120, service, sweep=False)
+        assert rig.web.session(replacement)["status"] == "archived"
+        assert service.work.records.head(replacement).state == "lost"
+        assert rig.web.conversation_wake_pending(job)
+        service = rig.make(job)
+        service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+        if scenario == "lost_changed_tip":
+            refs, status = change_tip()
+        result = rig.tick(121, service, sweep=False)
+        if scenario == "lost_before_input":
+            failures = [item["reason"] for item in result.get("admission_failed", [])]
+            assert not failures
+            [resumed] = rig.web.active_conversation_sessions(job)
+            assert resumed not in {sid, replacement}
+            assert not rig.web.conversation_wake_pending(job)
+            assert set(rig.runners.prompts) == {sid}
+            runtime = app_module.Runtime()
+            with closing(runtime.store.db):
+                for _ in range(2):
+                    asyncio.run(runtime._deliver_pending_replies(resumed, rig.runners.messenger(resumed)))
+            assert rig.runners.messages == {resumed: [(key, message)]}
+            reply = rig.web.q.reply(idempotency_key=key)
+            assert (reply.delivery_session_id, reply.status) == (resumed, "accepted")
+    else:
+        result = rig.tick(3, service, sweep=False)
+    if scenario in {"changed_tip", "lost_after_input", "lost_changed_tip"}:
+        assert len(rig.runners.launched) == (2 if lose_replacement else 1)
+        assert not rig.web.active_conversation_sessions(job)
+        assert rig.web.session(sid)["status"] == "hibernated"
+        assert rig.web.conversation_wake_pending(job)
+        reason = "not on a recorded branch" if scenario == "lost_after_input" else "local commit changed"
+        assert any(reason in item["reason"] for item in result["admission_failed"])
+    else:
+        assert len(rig.runners.launched) == (3 if scenario in {"failed_launch", "lost_before_input"} else 2)
+        fresh = rig.runners.launched[-1]
+        assert fresh["start_idle"] and fresh["cwd"] == head
+        assert fresh["worker_session_root"] == sid
+        assert fresh["worker_pi_session_id"] == transcript.stem.split("_")[-1]
+        assert git(head, "rev-parse", "HEAD") == tip
+    assert git(head, "branch", "--show-current") == branch
+    assert git(head, "for-each-ref") == refs
+    assert git(head, "status", "--porcelain=v1") == status
+    assert git(head, "ls-files", "--stage") == index
+    assert (head / "adapter").read_text() == "staged\nunstaged\n"
+    assert (head / "scratch").read_text() == "untracked\n"
+    assert transcript.read_bytes() == transcript_bytes
+    assert [row.branch for row in service.work.records.branches(job)] == [original]
+    assert not rig.web.q.owned_pr_branches(owner_job_id=job, repo=repo).fetchall()
+    assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number) == owner
+
+
+def test_failed_wake_hands_queued_messages_to_the_next_runner(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 0
+    rig.tick(0, service)
+    first = rig.runners.launched[-1]["activation_id"]
+    _saved_chat(tmp_path, first)
+    rig.runners.summaries[first].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(first)["status"] == "hibernated"
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    summary = Runners.Client.summary
+    failed = []
+
+    async def fail_first_wake(client):
+        launch = rig.runners.launched[-1]
+        attempt = client.activation_id
+        if not failed and launch["activation_id"] == attempt and launch.get("start_idle"):
+            failed.append(attempt)
+            rig.runners.summaries[attempt]["phase"] = "starting"
+            assert await runtime.message(first, "sent during startup", "during-start", []) == {
+                "status": "queued", "duplicate": False,
+            }
+            assert rig.web.q.session_message(idempotency_key="during-start").session_id == attempt
+            # Even with a connected replacement, web may not claim messages before the handshake.
+            await runtime._deliver_pending_session_messages(attempt, client)
+            assert not rig.runners.messages
+            raise RuntimeError("runner failed before it was ready")
+        return await summary(client)
+
+    monkeypatch.setattr(Runners.Client, "summary", fail_first_wake)
+    try:
+        asyncio.run(runtime.message(first, "wake now", "first-wake", []))
+        rig.tick(3, service, sweep=False)
+        [failed_id] = failed
+        assert rig.web.session(failed_id)["status"] == "archived"
+        assert rig.web.q.session_message(idempotency_key="during-start").status == "queued"
+        service = rig.make(job)
+        rig.tick(4, service, sweep=False)
+        fresh = rig.runners.launched[-1]["activation_id"]
+        assert fresh != failed_id and rig.runners.launched[-1]["start_idle"] and fresh not in rig.runners.prompts
+        for _ in range(2):
+            asyncio.run(runtime._deliver_pending_session_messages(fresh, rig.runners.messenger(fresh)))
+        assert rig.runners.messages == {fresh: [("first-wake", "wake now"), ("during-start", "sent during startup")]}
+        assert asyncio.run(runtime.message(first, "sent during startup", "during-start", [])) == {
+            "status": "accepted", "duplicate": True,
+        }
+    finally:
+        runtime.store.db.close()
+
+
+def _park_chat(rig, tmp_path, job):
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 0
+    rig.tick(0, service)
+    first = rig.runners.launched[-1]["activation_id"]
+    _saved_chat(tmp_path, first)
+    rig.runners.summaries[first].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(first)["status"] == "hibernated"
+    return service, first
+
+
+def test_a_wake_runner_is_registered_even_if_the_dispatcher_dies_during_spawn(tmp_path, monkeypatch):
+    class DispatcherExited(BaseException):
+        pass
+
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service, first = _park_chat(rig, tmp_path, job)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    launch = rig.runners.launch
+
+    def spawn_then_exit(**kwargs):
+        launch(**kwargs)
+        raise DispatcherExited
+
+    try:
+        asyncio.run(runtime.message(first, "Finish the adapter", "wake", []))
+        with monkeypatch.context() as patch:
+            patch.setattr(rig.runners, "launch", spawn_then_exit)
+            with pytest.raises(DispatcherExited):
+                rig.tick(3, service, sweep=False)
+        resumed = rig.runners.launched[-1]["activation_id"]
+        assert resumed != first and rig.web.session(resumed)["status"] == "running"
+        assert resumed not in rig.runners.prompts
+        service = rig.make(job)
+        rig.tick(100, service, sweep=False)
+        assert len(rig.runners.launched) == 2 and rig.runners.launched[-1]["start_idle"]
+        assert resumed not in rig.runners.prompts
+        for _ in range(2):
+            asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
+        assert rig.runners.messages == {resumed: [("wake", "Finish the adapter")]}
+    finally:
+        runtime.store.db.close()
+
+
+@pytest.mark.parametrize("input_kind", ["message", "reopen_prompt"])
+def test_parked_chat_cannot_promote_until_accepted_input_is_delivered(tmp_path, monkeypatch, input_kind):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service, parked = _park_chat(rig, tmp_path, job)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    message = "Check the adapter before starting the storm."
+    try:
+        if input_kind == "message":
+            assert asyncio.run(runtime.message(parked, message, "follow-up", [])) == {
+                "status": "queued", "duplicate": False,
+            }
+        else:
+            rig.web.reopen_conversation(job, prompt=message)
+
+        assert len(rig.runners.launched) == 1  # Accepted, but no replacement runner yet.
+        with pytest.raises(ValueError, match="wait for pending input"):
+            rig.web.promote_conversation(job)
+        assert rig.web.conversation(job) is not None and rig.web.storm_configuration(job) is None
+        if input_kind == "message":
+            queued = rig.web.q.session_message(idempotency_key="follow-up")
+            assert queued.session_id == parked and queued.status == "queued"
+
+        rig.tick(3, service, sweep=False)
+        resumed = rig.runners.launched[-1]["activation_id"]
+        assert resumed != parked and rig.runners.launched[-1]["start_idle"]
+        for _ in range(2):
+            asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
+        [(key, delivered)] = rig.runners.messages[resumed]
+        assert delivered == message and rig.web.q.session_message(idempotency_key=key).status == "accepted"
+        assert rig.web.promote_conversation(job)["job_id"] == job
+        assert rig.web.conversation(job) is None and rig.web.storm_configuration(job) is not None
+    finally:
+        runtime.store.db.close()
+
+
+@pytest.mark.parametrize("commit_promotion", ["before_send", "before_enqueue"])
+def test_parked_chat_send_losing_promotion_returns_conflict(tmp_path, monkeypatch, commit_promotion):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    _, parked = _park_chat(rig, tmp_path, job)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    route = Route("/api/sessions/{session_id}/messages", app_module.send_message, methods=["POST"])
+    events_before = rig.web.events(parked)
+    try:
+        if commit_promotion == "before_send":
+            rig.web.promote_conversation(job)
+        else:
+            save_uploads = runtime._save_uploads
+
+            def promote_while_preparing_message(*args):
+                # Another connection commits promotion before this request can enqueue.
+                rig.web.promote_conversation(job)
+                return save_uploads(*args)
+
+            monkeypatch.setattr(runtime, "_save_uploads", promote_while_preparing_message)
+        with TestClient(Starlette(routes=[route])) as client:
+            response = client.post(f"/api/sessions/{parked}/messages", json={
+                "idempotency_key": "lost-race", "message": "Do not silently drop this.",
+            })
+        assert response.status_code == 409 and response.json()["error"]
+        assert rig.web.conversation(job) is None and rig.web.storm_configuration(job) is not None
+        assert rig.web.session(parked)["status"] == "hibernated"
+        assert rig.web.q.session_message(idempotency_key="lost-race") is None
+        assert rig.web.events(parked) == events_before and not rig.runners.messages
+    finally:
+        runtime.store.db.close()
+
+
+@pytest.mark.parametrize("parking_status", ["hibernated", "hibernating"])
+def test_promoting_a_parked_chat_preserves_edits_through_a_pr_follow_up(tmp_path, parking_status):
+    rig = Rig(tmp_path)
+    goal = "Drive the adapter work."
+    job = commands.create_agent(rig.web, mode="implementer", task=goal)["job_id"]
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args, cwd=remote):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    git("init", "-qb", "trunk")
+    (remote / "tracked.txt").write_text("trusted base\n")
+    git("add", "tracked.txt")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "trusted base")
+    trusted = git("rev-parse", "HEAD")
+
+    def service_from_disk():
+        service = rig.make(job)
+        service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+        return service
+
+    service = service_from_disk()
+    service.idle_hibernate_seconds = 0
+    rig.tick(0, service)
+    chat = rig.runners.launched[-1]
+    parked, worktree = chat["activation_id"], chat["cwd"]
+    _saved_chat(tmp_path, parked)
+    branch = git("branch", "--show-current", cwd=worktree)
+    assert branch == f"arrdem/{job}-work"
+    (worktree / "tracked.txt").write_text("published change\n")
+    git("add", "tracked.txt", cwd=worktree)
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "published", cwd=worktree)
+    published = git("rev-parse", "HEAD", cwd=worktree)
+    number = 1401
+    git("push", "origin", f"HEAD:refs/heads/{branch}", f"HEAD:refs/pull/{number}/head", cwd=worktree)
+    rig.forgejo.branches.update({"trunk": trusted, branch: published})
+    rig.forgejo.pulls[number] = pull(
+        number, head_ref=branch, head_sha=published, base_sha=trusted,
+        head_repo=service.config.repo, base_repo=service.config.repo,
+    )
+    rig.ask(parked, "register_pr", pr=number)
+    rig.tick(0.5, service)
+    assert rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=number).owner_job_id == job
+    (worktree / "tracked.txt").write_text("staged edit\n")
+    git("add", "tracked.txt", cwd=worktree)
+    (worktree / "tracked.txt").write_text("unstaged edit\n")
+    (worktree / "new.py").write_text("# untracked source\n")
+    rig.runners.summaries[parked].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    if parking_status == "hibernated":
+        rig.tick(2, service, sweep=False)
+    assert rig.web.session(parked)["status"] == parking_status
+
+    rig.web.promote_conversation(job)
+    assert rig.web.conversation(job) is None
+    service = service_from_disk()
+    rig.tick(3, service)
+    _, launched = rig.runners.launched
+    head = launched["activation_id"]
+    assert launched["role"] == "supervisor" and rig.web.session(head)["status"] == "running"
+    assert goal in rig.runners.prompts[head] and "Your goal, as it stands now" in rig.runners.prompts[head]
+    assert rig.web.session(parked)["status"] == "hibernated"
+
+    def assert_edits_survive(storm_checkout):
+        assert git("branch", "--show-current", cwd=worktree) == branch
+        assert git("show", ":tracked.txt", cwd=worktree) == "staged edit"
+        assert (worktree / "tracked.txt").read_text() == "unstaged edit\n"
+        assert (worktree / "new.py").read_text() == "# untracked source\n"
+        assert storm_checkout != worktree
+        assert git("rev-parse", "HEAD", cwd=storm_checkout) == trusted
+        assert git("status", "--porcelain", cwd=storm_checkout) == ""
+
+    assert_edits_survive(launched["cwd"])
+    # A fresh dispatcher can also retire and replace the supervisor without cleaning the chat's checkout.
+    rig.runners.summaries.pop(head)
+    rig.tick(100, service_from_disk())
+    replacement = rig.runners.launched[-1]
+    assert replacement["activation_id"] != head and replacement["role"] == "supervisor"
+    assert_edits_survive(replacement["cwd"])
+
+    rig.ask(
+        replacement["activation_id"],
+        "spawn_task",
+        title="Address review",
+        brief="Follow up on the chat's PR.",
+        base="trunk",
+        pr=number,
+    )
+    follow_up = rig.tick(101, service_from_disk())
+    worker = rig.runners.launched[-1]
+    assert worker["role"] == "mender", follow_up
+    assert git("rev-parse", "HEAD", cwd=worker["cwd"]) == published
+    assert_edits_survive(replacement["cwd"])
+    # The worker can use the published branch name without competing with the parked checkout.
+    git("switch", "-c", branch, cwd=worker["cwd"])
+    assert git("rev-parse", "HEAD", cwd=worktree) == published
+
+
+def test_promoting_a_taken_over_storm_keeps_its_saved_task_work(tmp_path):
+    rig = Rig(tmp_path)
+    job = rig.service.job_id
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args, cwd=remote):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    git("init", "-qb", "trunk")
+    (remote / "tracked.txt").write_text("trusted base\n")
+    git("add", "tracked.txt")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "trusted base")
+    rig.forgejo.branches["trunk"] = git("rev-parse", "HEAD")
+
+    def service_from_disk():
+        service = rig.make(job)
+        service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+        return service
+
+    service = service_from_disk()
+    rig.tick(0, service)
+    head = rig.runners.launched[-1]["activation_id"]
+    rig.ask(head, "spawn_task", title="First task", brief="Work on the adapter.", base="trunk")
+    rig.tick(1, service)
+    worker = rig.runners.launched[-1]
+    assert worker["role"] == "mender"
+    slot = worker["cwd"]
+    (slot / "tracked.txt").write_text("unpublished edit\n")
+    (slot / "new.py").write_text("# unpublished source\n")
+    ref = service.work.tasks.wip_ref(1)
+
+    storms.stop(rig.web, job)
+    rig.tick(2, service)
+    rig.tick(3, service)
+    assert not slot.exists()
+    old_repo = tmp_path / "watch" / job / "repo.git"
+    saved = git("rev-parse", "--verify", ref, cwd=old_repo)
+    assert git("show", f"{saved}:tracked.txt", cwd=old_repo) == "unpublished edit"
+
+    commands.demote_storm(rig.web, job)
+    service = service_from_disk()
+    service.idle_hibernate_seconds = 0
+    takeover = rig.tick(4, service)
+    chat = rig.runners.launched[-1]
+    sid = chat["activation_id"]
+    assert takeover["sweep"]["dispatched"] == [sid]
+    assert rig.web.session(sid)["persona"] == "implementer"
+    _saved_chat(tmp_path, service.work.session_root_of(sid) or sid)
+    rig.runners.summaries[sid].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
+    rig.tick(5, service, sweep=False)
+    rig.tick(6, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernated"
+
+    rig.web.promote_conversation(job)
+    service = service_from_disk()
+    rig.tick(7, service)
+    head = rig.runners.launched[-1]
+    assert head["role"] == "supervisor"
+    rig.ask(head["activation_id"], "spawn_task", title="Recover edits", brief=f"Recover {ref}.", base="trunk")
+    rig.tick(8, service_from_disk())
+    recovery = rig.runners.launched[-1]
+    assert recovery["role"] == "mender"
+    assert f"Firestorm saved unpublished work at {ref} ({saved})" in rig.runners.prompts[recovery["activation_id"]]
+    assert git("rev-parse", "--verify", ref, cwd=recovery["cwd"]) == saved
+    git("cherry-pick", "--no-commit", saved, cwd=recovery["cwd"])
+    assert (recovery["cwd"] / "tracked.txt").read_text() == "unpublished edit\n"
+    assert (recovery["cwd"] / "new.py").read_text() == "# unpublished source\n"
+
+
+@pytest.mark.parametrize("retirement", ["lost", "closed_again"])
+def test_reopen_prompt_is_delivered_once_even_across_restarts(tmp_path, monkeypatch, retirement):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    first = rig.runners.launched[-1]["activation_id"]
+    _saved_chat(tmp_path, first)
+    rig.settle(first)
+    rig.web.close_conversation(job)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(first)["status"] == "archived"
+
+    opening = "Publish the release now."
+    launch = rig.web.conversation_configuration(job)
+    rig.web.reopen_conversation(job, prompt=opening)
+    assert rig.web.conversation_configuration(job) == launch
+    # Lose the first replacement before it can deliver the staged reopen message.
+    rig.tick(2, service, sweep=False)
+    failed = rig.runners.launched[-1]["activation_id"]
+    assert failed != first and opening not in rig.runners.prompts[failed]
+    rig.runners.summaries.pop(failed)
+    rig.tick(100, service, sweep=False)
+    resumed = rig.runners.launched[-1]["activation_id"]
+    assert resumed not in {first, failed}
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    try:
+        asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
+        [(key, text)] = rig.runners.messages[resumed]
+        assert key.startswith("reopen:") and text == opening
+        assert rig.web.q.session_message(idempotency_key=key).status == "accepted"
+        rig.settle(resumed)
+        if retirement == "lost":
+            rig.runners.summaries.pop(resumed)
+        else:
+            rig.web.close_conversation(job)
+            rig.tick(101, service, sweep=False)
+            rig.web.reopen_conversation(job)
+        service = rig.make(job)
+        rig.tick(200, service, sweep=False)
+        fresh = rig.runners.launched[-1]["activation_id"]
+        assert fresh != resumed and rig.runners.launched[-1]["worker_session_root"] == first
+        assert opening not in rig.runners.prompts[fresh]
+        asyncio.run(runtime._deliver_pending_session_messages(fresh, rig.runners.messenger(fresh)))
+        assert rig.runners.messages == {resumed: [(key, opening)]}
+    finally:
+        runtime.store.db.close()
+
+
+def test_one_stalled_runner_does_not_block_other_conversation_outboxes(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    blocked_job = commands.create_agent(rig.web, mode="implementer", task="Review an image.")["job_id"]
+    healthy_job = commands.create_agent(rig.web, mode="implementer", task="Review the adapter.")["job_id"]
+    rig.tick(0, rig.make(blocked_job))
+    blocked = rig.runners.launched[-1]["activation_id"]
+    rig.tick(1, rig.make(healthy_job))
+    healthy = rig.runners.launched[-1]["activation_id"]
+    assert healthy != blocked
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(tmp_path / "activations"))
+    runtime = app_module.Runtime()
+
+    async def exercise():
+        started = asyncio.Event()
+        never = asyncio.Event()
+        sent = asyncio.Event()
+
+        async def send(sid, key, message, attachments):
+            if sid == blocked:
+                started.set()
+                await never.wait()  # The Pi process never drains an owner-message write.
+            else:
+                await started.wait()
+            result = await rig.runners.messenger(sid).send_message(key, message, attachments)
+            sent.set()
+            return result
+
+        async def snapshot():
+            return {"is_streaming": True, "last_sequence": 0}
+
+        async def initial():
+            return {"status": "accepted"}
+
+        def client(sid):
+            async def send_message(key, message, attachments):
+                return await send(sid, key, message, attachments)
+            return SimpleNamespace(snapshot=snapshot, send_message=send_message, initial_status=initial)
+
+        async def tail(*_args):
+            await never.wait()
+
+        monkeypatch.setattr(runtime, "runner_client", client)
+        monkeypatch.setattr(runtime, "_tail_runner", tail)
+        try:
+            for sid in (blocked, healthy):
+                assert (await runtime.message(sid, f"Continue {sid}", sid, []))["status"] == "queued"
+            async with asyncio.timeout(2):
+                await runtime.start_runner_tails()
+                await sent.wait()
+            assert rig.web.q.session_message(idempotency_key=healthy).status == "accepted"
+            assert rig.web.q.session_message(idempotency_key=blocked).status == "sending"
+            await runtime._reconcile_runners()  # A second pass must not send either message again.
+            assert rig.runners.messages == {healthy: [(healthy, f"Continue {healthy}")]}
+        finally:
+            await runtime.stop_runner_tails()
+            runtime.store.db.close()
+        assert rig.web.q.session_message(idempotency_key=blocked).status == "uncertain"
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "quiet_ready,activation_started",
+    [(True, True), (False, False), (False, True)],
+    ids=["resumed-quietly", "waiting-for-opening", "opening-raced-status-read"],
+)
+def test_conversation_outbox_accepts_legacy_quiet_ready_runners(
+    tmp_path, monkeypatch, quiet_ready, activation_started,
+):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    sid = "legacy-chat"
+    rig.web.register_activation(
+        activation_id=sid, job_id=job, role="implementer", task_ref=f"goal:{job}", tasking="Pair on the adapter."
+    )
+    ready = {"activation_id": sid, "sequence": 1, "type": "runner_ready", "pi": {"isStreaming": False}}
+    if quiet_ready:
+        ready["start_idle"] = True
+    rig.web.append_runner_event(sid, ready)
+    rig.web.queue_director_message(job, sid, "after-upgrade", "Continue from the saved session.")
+
+    async def initial_status():
+        return {"status": "absent", "result": None}
+
+    # The old summary does not expose start_idle. activation_started can also be true
+    # if a normal opening was submitted between the two RPCs.
+    rig.runners.summaries[sid] = {"phase": "running", "agent_phase": "idle", "activation_started": activation_started}
+    client = rig.runners.messenger(sid)
+    monkeypatch.setattr(client, "initial_status", initial_status)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = Runtime()  # The new web process sees the already-running activation and its recorded events.
+    try:
+        for _ in range(2):
+            asyncio.run(runtime._deliver_pending_session_messages(sid, client))
+        assert rig.web.q.session_message(idempotency_key="after-upgrade").status == (
+            "accepted" if quiet_ready else "queued"
+        )
+        assert rig.runners.messages == (
+            {sid: [("after-upgrade", "Continue from the saved session.")]} if quiet_ready else {}
+        )
+    finally:
+        runtime.store.db.close()
+
+
+def test_rejected_first_prompt_does_not_block_conversation_messages(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    start = Runners.Client.start_activation
+    rejected = []
+
+    async def reject_once(client, **kwargs):
+        assert kwargs["message"]  # This is a normal opening prompt, not a quiet wake.
+        if not rejected:
+            sid = kwargs["activation_id"]
+            rejected.append(sid)
+            assert (await runtime.message(sid, "before launch finished", "early", []))["status"] == "queued"
+            return {"status": "rejected"}
+        return await start(client, **kwargs)
+
+    monkeypatch.setattr(Runners.Client, "start_activation", reject_once)
+    try:
+        rig.tick(0, service)
+        [first] = rejected
+        assert rig.web.session(first)["status"] == "archived"
+        rig.tick(1, service, sweep=False)
+        fresh = rig.runners.launched[-1]["activation_id"]
+        assert fresh != first and rig.web.session(fresh)["status"] == "running"
+        assert asyncio.run(runtime.message(fresh, "now continue", "later", []))["status"] == "queued"
+        asyncio.run(runtime._deliver_pending_session_messages(fresh, rig.runners.messenger(fresh)))
+        assert rig.runners.messages == {fresh: [("early", "before launch finished"), ("later", "now continue")]}
+    finally:
+        runtime.store.db.close()
+
+
+@pytest.mark.parametrize("unsafe", ["rebase", "detached"])
+def test_unsafe_checkout_keeps_the_chat_available_after_the_idle_timeout(tmp_path, monkeypatch, unsafe):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 15
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(path, *args, check=True):
+        return subprocess.run(["git", "-C", str(path), *args], check=check, capture_output=True, text=True)
+
+    def commit(path, contents):
+        (path / "file").write_text(contents + "\n")
+        git(path, "add", "file")
+        git(path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", contents)
+
+    git(remote, "init", "-qb", "trunk")
+    commit(remote, "base")
+    service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+    rig.tick(0, service)
+    launch = rig.runners.launched[-1]
+    sid, worktree = launch["activation_id"], launch["cwd"]
+    _saved_chat(tmp_path, sid)
+    commit(worktree, "local edit")
+    if unsafe == "rebase":
+        commit(remote, "upstream edit")
+        git(worktree, "fetch", str(remote), "trunk")
+        assert git(worktree, "rebase", "FETCH_HEAD", check=False).returncode != 0
+        reason = "a merge, rebase, or other Git operation is in progress"
+    else:
+        git(worktree, "switch", "--detach")
+        reason = "HEAD is detached"
+    conflicts = git(worktree, "ls-files", "-u").stdout
+    assert bool(conflicts) == (unsafe == "rebase")
+    rig.runners.summaries[sid]["phase"] = "running"
+    rig.settle(sid)
+    rig.tick(1, service, sweep=False)
+    rig.tick(30, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "running" and not rig.runners.stopped
+    assert rig.web.session_activity(sid, "running") == {"phase": "idle", "label": "Idle", "hibernation_blocker": reason}
+    [case] = service.work.running()
+    assert service.admission_phase(case) == "idle"
+    assert rig.web.q.conversation_hibernation(session_id=sid).checkout is None
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = app_module.Runtime()
+    try:
+        asyncio.run(runtime.message(sid, "Recover the checkout", "recover", []))
+        asyncio.run(runtime._deliver_pending_session_messages(sid, rig.runners.messenger(sid)))
+        assert rig.runners.messages == {sid: [("recover", "Recover the checkout")]}
+        assert git(worktree, "ls-files", "-u").stdout == conflicts
+    finally:
+        runtime.store.db.close()
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_auto_closed_parked_chat_keeps_unpublished_work_until_archived(tmp_path, bounded):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web,
+        mode="implementer",
+        task="Pair on the adapter.",
+        bounded=bounded,
+        started_by=commands.EXTERNAL_APEX if bounded else None,
+    )["job_id"]
+    service = rig.make(job)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    def commit(cwd, text):
+        git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", text)
+
+    git(remote, "init", "-qb", "trunk")
+    (remote / "adapter.py").write_text("# published\n")
+    git(remote, "add", "adapter.py")
+    commit(remote, "published")
+    service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+    service.idle_hibernate_seconds = 0
+    rig.tick(0, service)
+    chat = rig.runners.launched[-1]
+    parked, head = chat["activation_id"], chat["cwd"]
+    transcript = _saved_chat(tmp_path, parked)
+    branch = git(head, "branch", "--show-current")
+    git(head, "push", "origin", f"HEAD:refs/heads/{branch}")
+    pr = pull(31, head_ref=branch, head_repo=service.config.repo, base_repo=service.config.repo,
+              state="closed", merged=True, head_sha=git(head, "rev-parse", "HEAD"))
+    rig.web.register_pr_ownership(service.config.repo_key, pr, job)
+
+    (head / "adapter.py").write_text("# local commit\n")
+    git(head, "add", "adapter.py")
+    commit(head, "local commit")
+    local = git(head, "rev-parse", "HEAD")
+    (head / "adapter.py").write_text("# staged edit\n")
+    git(head, "add", "adapter.py")
+    (head / "adapter.py").write_text("# unstaged edit\n")
+    (head / "new.py").write_text("# untracked source\n")
+    if bounded:
+        rig.ask(parked, "finish", summary="The validation is complete.")
+    rig.runners.summaries[parked].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(parked)["status"] == "hibernated"
+    if bounded:
+        assert not rig.web.close_conversation(job, idle_sessions=(), auto_close_at=NOW)
+        rig.web.append_runner_event(
+            parked,
+            {
+                "activation_id": parked,
+                "sequence": 1,
+                "type": "runner_stopped",
+                "stop_command_id": f"hibernate:{parked}",
+            },
+        )
+        rig.tick(3, service, sweep=False)
+        assert rig.web.job(job)["state"] == "done"
+    else:
+        assert rig.web.close_conversation(job, idle_sessions=(), auto_close_at=NOW)
+    now = datetime.now(timezone.utc) + timedelta(days=1)
+    manager = SimpleNamespace(stop_orphaned=lambda _sid: True)
+
+    assert asyncio.run(collect_worktrees(rig.web, manager, tmp_path, 100, now=now)) == []
+    assert rig.web.job(job)["worktree_collected_at"] is None
+    assert git(head, "rev-parse", "HEAD") == local != git(remote, "rev-parse", branch)
+    assert git(head, "show", ":adapter.py") == "# staged edit"
+    assert (head / "adapter.py").read_text() == "# unstaged edit\n"
+    assert (head / "new.py").read_text() == "# untracked source\n"
+
+    storms.archive(rig.web, job, tmp_path)
+    assert asyncio.run(collect_worktrees(rig.web, manager, tmp_path, 100, now=now)) == [job]
+    assert not head.exists() and not (head.parent / "repo.git").exists()
+    assert transcript.is_file()
+
+
+@pytest.mark.parametrize(("state", "parked"), [("done", False), ("stopped", False), ("archived", False), ("done", True)])
+def test_terminal_worktree_gc_preserves_history_and_reopens_published_branch(tmp_path, state, parked):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args, cwd=remote):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    def commit(text):
+        (remote / "published").write_text(text)
+        git("add", "published")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", text)
+
+    git("init", "-qb", "trunk")
+    commit("trusted base")
+    service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+    rig.tick(0, service)
+    first = rig.runners.launched[-1]["activation_id"]
+    transcript = _saved_chat(tmp_path, first)
+    activation = transcript.parent.parent
+    branch = f"arrdem/{job}-work"
+    git("checkout", "-qb", branch)
+    commit("new on remote")
+    published = git("rev-parse", "HEAD")
+    # Reserving and publishing a newer branch does not change the chat's actual checkout.
+    other = f"arrdem/{job}-other"
+    git("checkout", "-qb", other, "trunk")
+    commit("unrelated published branch")
+    service.work.records.add_branch(job, other, "trunk", git("rev-parse", "HEAD"), NOW + timedelta(seconds=1))
+    root = tmp_path / "watch" / job
+    assert git("branch", "--show-current", cwd=root / "head") == branch
+    if parked:
+        # This workspace can genuinely be restored from its published branch after collection.
+        git("fetch", "origin", branch, cwd=root / "head")
+        git("merge", "--ff-only", "FETCH_HEAD", cwd=root / "head")
+        service.idle_hibernate_seconds = 0
+        rig.runners.summaries[first].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
+        rig.tick(2, service, sweep=False)
+        rig.tick(3, service, sweep=False)
+        assert rig.web.session(first)["status"] == "hibernated"
+        assert rig.web.q.conversation_hibernation(session_id=first).checkout
+    # A conversation demoted from a storm can also have a separate supervisor clone.
+    storm = ReviewCheckout(root / "storm", str(remote))
+    storm.checkout_at(root / "storm" / "head", storm.fetch_ref("trunk"))
+    runtime = tmp_path / "driver" / first
+    runtime.mkdir(parents=True, exist_ok=True)
+    journal = activation / "events.jsonl"
+    journal.write_text("runner journal")
+    token = activation / "activation.token"
+    token.write_text("runtime token")
+    ledger = tmp_path / "ledgers" / job / "plan.jsonl"
+    artifact = tmp_path / "artifacts" / "receipt"
+    for path in (ledger, artifact):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("durable")
+    rig.web.append(first, job, "message_end", {"role": "assistant", "message": "durable"})
+
+    alive = True
+    manager = SimpleNamespace(stop_orphaned=lambda _sid: not alive)
+
+    def gc(at):
+        return asyncio.run(collect_worktrees(rig.web, manager, tmp_path, 100, now=at))
+
+    now = datetime.now(timezone.utc)
+    assert gc(now + timedelta(days=1)) == []  # Running job and live activation.
+    if state != "stopped":
+        commands.close_conversation(rig.web, job)
+    else:
+        storms.stop(rig.web, job)
+    assert gc(now + timedelta(days=1)) == []  # A live row or a runner still present.
+    rig.tick(5, service)
+    expected_status = "hibernated" if parked else "archived"
+    assert rig.web.session(first)["status"] == expected_status
+    if state == "archived":
+        storms.archive(rig.web, job, tmp_path)
+    assert (root / "head").exists() and (root / "repo.git").exists()
+    closed_at = datetime.fromisoformat(rig.web.job(job)["state_changed_at"]).replace(tzinfo=timezone.utc)
+    assert gc(closed_at + timedelta(seconds=200)) == []  # The DB row ended; its process has not.
+    alive = False
+    if state != "archived":
+        assert gc(closed_at + timedelta(seconds=99)) == []
+    at = closed_at + timedelta(seconds=0 if state == "archived" else 100)
+    assert gc(at) == [job]
+    assert all(not path.exists() for path in (root / "head", root / "storm", root / "repo.git", runtime, token))
+    assert all(path.is_file() for path in (transcript, journal, artifact, ledger))
+    assert rig.web.session(first)["status"] == expected_status
+    assert rig.web.q.conversation_hibernation(session_id=first) is None
+    assert [event["message"] for event in rig.web.events(first)] == ["durable"]
+    assert rig.web.job(job)["worktree_collected_at"] == at.isoformat()
+    assert gc(at + timedelta(days=1)) == []
+    assert rig.web.job(job)["worktree_collected_at"] == at.isoformat()
+    if state == "archived":
+        with pytest.raises(ValueError, match="cannot reopen"):
+            rig.web.reopen_conversation(job)
+        return
+
+    rig.web.reopen_conversation(job)
+    rig.tick(200, service, sweep=False)
+    assert rig.web.job(job)["worktree_collected_at"] is None
+    assert git("branch", "--show-current", cwd=root / "head") == branch
+    assert git("rev-parse", "HEAD", cwd=root / "head") == published
+    resumed = rig.runners.launched[-1]
+    assert resumed["activation_id"] != first and resumed["worker_session_root"] == first
+
+
+@pytest.mark.parametrize("retirement", ["settles", "driver_timeout", "driver_timeout_restart"])
+def test_close_waits_for_compaction_before_reopening_the_same_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retirement: str
+) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, mode="implementer", task="Review the checkout.")["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    head = launch["activation_id"]
+    rig.settle(head)
+    _chat_journal(rig, head).append({"type": "command_result", "command_id": f"initial:{head}", "status": "accepted"})
+    finished = False
+    timed_out = False
+    orphan_polls = []
+    stop = Runners.Client.stop_after_settled
+
+    async def stop_after_settled(driver, activation_id):
+        if timed_out:
+            raise TimeoutError
+        if not finished:
+            return {"status": "compacting"}
+        return await stop(driver, activation_id)
+
+    def stop_orphaned(activation_id):
+        orphan_polls.append(activation_id)
+        if not finished:
+            return False
+        rig.runners.stopped.append(activation_id)
+        del rig.runners.summaries[activation_id]
+        return True
+
+    monkeypatch.setattr(Runners.Client, "stop_after_settled", stop_after_settled)
+    monkeypatch.setattr(rig.runners, "stop_orphaned", stop_orphaned, raising=False)
+    commands.close_conversation(rig.web, owner)
+    rig.tick(10, service)
+    assert head in service.stopping and rig.runners.stopped == []
+    rig.web.reopen_conversation(owner)
+    service.work.records.event(owner, "Please address the review.", NOW + timedelta(seconds=15))
+    timed_out = retirement != "settles"
+    if retirement == "driver_timeout_restart":
+        service = rig.make(owner)
+    rig.tick(20, service)
+    assert len(rig.runners.launched) == 1 and head in service.stopping
+    assert orphan_polls == ([head] if timed_out else [])
+    finished = True
+    rig.tick(30, service, sweep=False)
+    assert orphan_polls == ([head, head] if timed_out else [])
+    assert head not in service.stopping and rig.runners.stopped == [head]
+    _, replacement = rig.runners.launched
+    assert replacement["start_idle"] is True
+    assert replacement["activation_id"] not in rig.runners.prompts
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError, TimeoutError])
+def test_close_reaps_a_missing_or_unresponsive_runner(tmp_path: Path, monkeypatch, error) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, mode="summit", task="Review the checkout.")["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    head = launch["activation_id"]
+    rig.settle(head)
+
+    async def unavailable(_driver, _activation):
+        raise error
+
+    orphaned = []
+    monkeypatch.setattr(Runners.Client, "stop_after_settled", unavailable)
+    monkeypatch.setattr(
+        rig.runners, "stop_orphaned", lambda activation: orphaned.append(activation) or True, raising=False
+    )
+    commands.close_conversation(rig.web, owner)
+    rig.tick(10, service)
+    assert orphaned == [head] and head not in service.stopping
+    assert rig.web.session(head)["status"] == "archived"
+
+
+def test_demoting_a_running_head_requests_detach_compaction_once(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path)
+    head = rig.start()
+    detached = []
+
+    async def compact_detached(_driver, activation):
+        detached.append(activation)
+
+    monkeypatch.setattr(Runners.Client, "compact_detached", compact_detached, raising=False)
+    rig.web.submit_watch_trigger("sv-netauth", source="ordinary-sweep")
+    commands.demote_storm(rig.web, "sv-netauth")
+    restarted = rig.make("sv-netauth")
+    rig.tick(10, restarted, sweep=False)
+    rig.tick(20, restarted)
+    assert detached == [head] and rig.runners.stopped == []
+
+
+def test_chat_register_pr_requires_an_authoritative_branch_assignment(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, mode="implementer", task="Inspect a PR.")["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    session = launch["activation_id"]
+    config = service.config
+    pr = pull(71, head_ref="someone-elses/custom-branch", author=config.login,
+              head_repo=config.repo, base_repo=config.repo)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.checkout.checked_out_branch = pr.head_ref
+    rig.ask(session, "register_pr", pr=pr.number)
+    rig.settle(session)
+    rig.tick(10, service)
+    assert "must be on a branch assigned to this job" in rig.told(session)
+    assert not rig.web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
+
+    branch = "arrdem/feature/custom-stack"
+    rig.ask(session, "create_branch", branch=branch)
+    rig.tick(20, service)
+    assert rig.forgejo.branch_head(branch)
+    registered = replace(pr, number=72, head_ref=branch)
+    rig.forgejo.pulls[registered.number] = registered
+    rig.ask(session, "register_pr", pr=registered.number)
+    rig.tick(30, service)
+    assert rig.web.q.pr_owner(repo=config.repo_key, pr_number=registered.number).owner_job_id == owner
 
 
 def test_a_loose_apex_steers_a_storm_and_receives_the_result_in_chat(tmp_path: Path) -> None:
@@ -313,6 +1857,15 @@ def test_prime_keeps_one_external_incident_across_heads_and_routes_it_only_on_an
     assert "Unassigned handoff" in rig.told(head) and "run 7497" in rig.told(head)
     assert not rig.web.has_open_consultation_for_session(head)
     assert rig.web.job(work.config.id)["state"] == "running"
+
+    commands.create_supervisor(rig.web, name="sibling", title="Sibling", goal="Check timing", project=DEFAULT_PROJECT)
+    sibling = rig.make("sv-sibling")
+    rig.tick(12, sibling)
+    [sibling_head] = [row["activation_id"] for row in rig.runners.launched if row["campaign_id"] == "sv-sibling"]
+    rig.settle(sibling_head)
+    rig.tick(14, sibling)  # consume the normal first idle wake before the repair is assigned
+    before = rig.told(sibling_head)
+
     rig.ask(head, "record_external_incident", **incident, run=7536, head_sha="d" * 40, repair_base=WORKING)
     rig.tick(20)
     rig.ask(head, "record_external_incident", **incident, run=7320, head_sha="a" * 40, repair_base=WORKING)
@@ -323,6 +1876,20 @@ def test_prime_keeps_one_external_incident_across_heads_and_routes_it_only_on_an
     assert independent.title == "Independent work"
     assert repair.base == WORKING and incident["repair_path"] in repair.brief and "7536" in repair.brief
     assert sum("routed to task 2" in event.text for event in work.records.events(work.config.id)) == 1
+
+    now = NOW + timedelta(seconds=31)
+    events = rig.web.topics.digest("sv-sibling", now)
+    assert [(event["kind"], event["source_job"], event["event_key"]) for event in events] == [
+        ("working_on", work.config.id, "2"),
+        ("working_on", work.config.id, "1"),
+    ]
+    assert repair.title in events[0]["summary"] and independent.title in events[1]["summary"]
+    launches = len(rig.runners.launched)
+    assert not rig.tick(31, sibling, sweep=False)["sweep"]
+    assert rig.told(sibling_head) == before
+    assert len(rig.runners.launched) == launches
+    assert rig.web.pending_session_messages(sibling_head) == []
+    assert rig.web.continuation_commands(sibling_head) == []
 
 
 def _working_rebase_repo(rig: Rig, tmp_path: Path, monkeypatch, *, conflict=False):
@@ -473,16 +2040,161 @@ def test_a_prime_rotates_between_turns_only_for_a_changed_bound_harness(tmp_path
     assert "Your branches" in rig.runners.prompts[current.activation_id]
 
 
+def _chat_journal(rig: Rig, activation_id: str) -> EventJournal:
+    return EventJournal(rig.runners.root / "activations" / activation_id / "events.jsonl", activation_id)
+
+
+@pytest.mark.parametrize("mode", ["summit", "investigate", "implementer"])
+def test_conversation_rotates_idle_without_replaying_its_launch_prompt(tmp_path: Path, monkeypatch, mode: str):
+    rig = Rig(tmp_path)
+    task = "Investigate the checkout."
+    owner = commands.create_agent(rig.web, mode=mode, task=task)["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [first] = rig.runners.launched
+    head = first["activation_id"]
+    assert head.endswith("-1") and task in rig.runners.prompts[head]
+
+    journal = _chat_journal(rig, head)
+    journal.append({"type": "command_result", "command_id": f"initial:{head}", "status": "accepted"})
+    rig.settle(head)
+    session_id = "adcd1296-bc94-44f3-a9ca-2f0bea6ebeaf"
+    saved = journal.path.parent / "pi-session" / f"date_{session_id}.jsonl"
+    saved.parent.mkdir()
+    saved.touch()
+    monkeypatch.setattr(
+        rig.runners, "prime_harness", lambda sid: ("old-harness", None) if sid == head else None, raising=False
+    )
+
+    # New dispatcher release, same conversation and checkout.
+    service = rig.make(owner)
+    result = rig.tick(10, service)
+    assert len(rig.runners.launched) == 2, result
+    _, replacement = rig.runners.launched
+    new_head = replacement["activation_id"]
+    previous, current = service.work.records.heads(owner)
+    assert previous.state == "rotated" and new_head.endswith("-2")
+    assert current.session_root == replacement["worker_session_root"] == head
+    assert replacement["worker_pi_session_id"] == session_id
+    assert replacement["start_idle"] is True
+    assert rig.runners.summaries[new_head]["agent_phase"] == "idle"
+
+    # Even after the startup recovery grace and a dispatcher restart, no turn was sent.
+    rig.tick(200, rig.make(owner))
+    assert set(rig.runners.prompts) == {head}
+    assert not rig.runners.messages.get(new_head)
+
+
+@pytest.mark.parametrize("reboot_before_handoff", [False, True])
+def test_replacement_gets_first_prompt_before_carrying_queued_chat(tmp_path: Path, monkeypatch, reboot_before_handoff):
+    rig = Rig(tmp_path)
+    task = "Inspect the checkout."
+    owner = commands.create_agent(rig.web, mode="summit", task=task)["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [first] = rig.runners.launched
+    head = first["activation_id"]
+    journal = _chat_journal(rig, head)
+    journal.append({"type": "activation_prompt", "command_id": f"initial:{head}", "message": task})
+    journal.append({"type": "command_result", "command_id": f"initial:{head}", "status": "rejected"})
+    rig.web.queue_director_message(owner, head, "queued-follow-up", "Please report what you find.")
+    del rig.runners.summaries[head]
+
+    start = Runners.Client.start_activation
+
+    async def start_then_check_queue(client, **kwargs):
+        activation_id = kwargs["activation_id"]
+        assert rig.web.pending_session_messages(activation_id) == []
+        assert rig.web.q.session_message(idempotency_key="queued-follow-up").session_id == head
+        result = await start(client, **kwargs)
+        _chat_journal(rig, activation_id).append(
+            {"type": "command_result", "command_id": f"initial:{activation_id}", "status": "accepted"}
+        )
+        return result
+
+    monkeypatch.setattr(Runners.Client, "start_activation", start_then_check_queue)
+    with monkeypatch.context() as patch:
+        if reboot_before_handoff:
+            patch.setattr(rig.web, "resume_conversation_delivery", lambda *_: None)
+        rig.tick(200, service)
+    _, replacement = rig.runners.launched
+    new_head = replacement["activation_id"]
+    assert not replacement.get("start_idle")
+    assert rig.runners.prompts[new_head] == task
+
+    if reboot_before_handoff:
+        assert rig.web.pending_session_messages(new_head) == []
+        rig.tick(210, rig.make(owner))
+    [queued] = rig.web.pending_session_messages(new_head)
+    assert queued.idempotency_key == "queued-follow-up"
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = Runtime()
+    try:
+        asyncio.run(runtime._deliver_pending_session_messages(new_head, rig.runners.messenger(new_head)))
+    finally:
+        runtime.store.db.close()
+    assert rig.runners.messages[new_head] == [("queued-follow-up", "Please report what you find.")]
+
+
+@pytest.mark.parametrize("mode", ["investigate", "implementer"])
+def test_conversation_rotation_delivers_queued_chat_and_notices_to_replacement(tmp_path: Path, monkeypatch, mode):
+    rig = Rig(tmp_path)
+    task = "Investigate the checkout."
+    owner = commands.create_agent(rig.web, mode=mode, task=task)["conversation_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [first] = rig.runners.launched
+    head = first["activation_id"]
+    journal = _chat_journal(rig, head)
+    journal.append({"type": "activation_prompt", "command_id": f"initial:{head}", "message": task})
+    journal.append({"type": "agent_start"})  # Pi began the turn even if the RPC receipt was lost.
+    rig.settle(head)
+    rig.web.queue_director_message(owner, head, "queued-chat", "Please check the status.")
+    rig.web.queue_director_message(owner, head, "unknown-chat", "This may have been delivered.")
+    rig.web.q.set_session_message_status(status="uncertain", idempotency_key="unknown-chat")
+    rig.web.db.commit()
+    service.work.records.event(owner, "A review arrived.", NOW + timedelta(seconds=20))
+
+    # The old runner exited while the delivery was queued, before a web sweep.
+    del rig.runners.summaries[head]
+    rig.tick(200, service)
+    _, replacement = rig.runners.launched
+    new_head = replacement["activation_id"]
+    assert replacement["start_idle"] is True and "worker_session_root" not in replacement
+    assert not rig.web.claim_session_message("queued-chat", session_id=head)
+    [queued] = rig.web.pending_session_messages(new_head)
+    assert (queued.idempotency_key, queued.status) == ("queued-chat", "queued")
+    assert rig.web.q.session_message(idempotency_key="unknown-chat").session_id == head
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = Runtime()
+    try:
+        asyncio.run(runtime._deliver_pending_session_messages(new_head, rig.runners.messenger(new_head)))
+    finally:
+        runtime.store.db.close()
+    rig.tick(210, service)
+    assert rig.web.q.session_message(idempotency_key="queued-chat").status == "accepted"
+    assert ("queued-chat", "Please check the status.") in rig.runners.messages[new_head]
+    assert "A review arrived." in rig.told(new_head)
+    assert set(rig.runners.prompts) == {head}
+    assert task not in rig.told(new_head)
+
+    # An ambiguous receipt cannot be replayed by a replacement or hold up promotion forever.
+    assert rig.web.session(head)["status"] == "archived"
+    assert rig.web.promote_conversation(owner)["job_id"] == owner
+    receipt = rig.web.q.session_message(idempotency_key="unknown-chat")
+    assert (receipt.session_id, receipt.status) == (head, "uncertain")
+    assert all(key != "unknown-chat" for key, _ in rig.runners.messages[new_head])
+
+
 def test_coordinator_rebases_an_assigned_pr_with_the_exact_head_lease(tmp_path: Path, monkeypatch):
     rig = Rig(tmp_path)
-    graph = rig.web.graph_bundle("sv-netauth")
-    rig.web.add_graph_bundle(
+    cfg = rig.web.storm_configuration("sv-netauth")
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace(
-            "    follow_up =", "    rebase = rebase_workflow(automatic = False),\n    follow_up ="
-        ),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "rebase": {"automatic": False}},
         note="enable explicit rebases",
     )
     head = rig.start()
@@ -530,14 +2242,11 @@ def test_supervisor_retargets_a_child_after_its_parent_merges_and_restacks_only_
     monkeypatch,
 ):
     rig = Rig(tmp_path)
-    graph = rig.web.graph_bundle("sv-netauth")
-    rig.web.add_graph_bundle(
+    cfg = rig.web.storm_configuration("sv-netauth")
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace(
-            "    follow_up =", "    rebase = rebase_workflow(automatic = True),\n    follow_up ="
-        ),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "rebase": {"automatic": True}},
         note="enable automatic restacks",
     )
     rig.start()
@@ -792,18 +2501,17 @@ def test_a_pull_request_into_the_heads_branch_merges_when_approved_at_head_and_g
     # It says where it landed: a squash merge makes a new commit the head never appears in.
     assert f"It landed on it as {rig.forgejo.branches[WORKING][:10]}." in rig.told(head)
     assert rig.forgejo.pulls[1402].state == "open"
+    [event] = rig.web.topics.digest("sv-netauth", NOW + timedelta(seconds=300))
+    assert (event["kind"], event["event_key"]) == ("pr_merged", "1401")
 
 
 def test_external_merge_reports_landed_commit_and_finishes_work_on_the_pr(tmp_path: Path):
     rig = Rig(tmp_path)
-    graph = rig.web.graph_bundle("sv-netauth")
-    rig.web.add_graph_bundle(
+    cfg = rig.web.storm_configuration("sv-netauth")
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace(
-            "    follow_up =", "    rebase = rebase_workflow(automatic = False),\n    follow_up ="
-        ),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "rebase": {"automatic": False}},
         note="enable explicit rebases",
     )
     head = rig.start()
@@ -811,7 +2519,10 @@ def test_external_merge_reports_landed_commit_and_finishes_work_on_the_pr(tmp_pa
     rig.ask(head, "spawn_task", title="Task", brief="b", base=WORKING)
     rig.tick(60)
     [mender] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
-    pr = pull(1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, head_sha="a" * 40)
+    pr = pull(
+        1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING,
+        base_repo=rig.service.config.repo, head_sha="a" * 40,
+    )
     rig.forgejo.pulls[pr.number] = pr
     rig.tick(120)
     work = rig.service.work
@@ -826,6 +2537,9 @@ def test_external_merge_reports_landed_commit_and_finishes_work_on_the_pr(tmp_pa
     assert mender not in rig.runners.summaries
     [rebase] = rig.dispatch.watches.status("sv-netauth")["rebases"]
     assert rebase["state"] == "cancelled"
+    rig.tick(200)
+    [event] = rig.web.topics.digest("sv-netauth", NOW + timedelta(seconds=200))
+    assert (event["kind"], event["event_key"]) == ("pr_merged", "1401")
 
 
 def test_only_director_answered_consultations_can_unlock_p0_review_dismissal(tmp_path: Path):
@@ -978,9 +2692,9 @@ def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard
     head = rig.start()
     rig.ask(head, "spawn_supervisor", name="ledgers", title="Build the ledgers", goal="Build every missing ledger.")
     rig.tick(60)
-    child = rig.web.graph_bundle("sv-ledgers")
-    assert child["revision"] == 2 and 'parent = "sv-netauth"' in child["source"]
-    assert '"/docs/book"' in child["source"]  # it reads what its parent reads
+    child = rig.web.storm_configuration("sv-ledgers")
+    assert child["revision"] == 1 and child["options"]["parent"] == "sv-netauth"
+    assert "/docs/book" in child["options"]["readable"]  # it reads what its parent reads
     under = rig.make("sv-ledgers")
     rig.tick(70, service=under)
     [child_head] = [
@@ -1010,13 +2724,12 @@ def test_a_changed_goal_redrives_the_head_on_a_fresh_session(tmp_path: Path):
     rig = Rig(tmp_path)
     head = rig.start()
     _save_session(tmp_path, head)
-    graph = rig.web.graph_bundle("sv-netauth")
+    cfg = rig.web.storm_configuration("sv-netauth")
     goal = "Merge partial migrations into the working branch as soon as CI there is green."
-    rig.web.add_graph_bundle(
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace(commands._literal(GOAL), commands._literal(goal)),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "goal": goal},
         note="the director restated the goal",
     )
     rig.tick(60)
@@ -1165,6 +2878,7 @@ def test_an_activations_worktree_and_scratch_go_when_it_ends_and_its_session_log
 
 def test_assignment_tokens_reserve_room_for_finishing_and_bound_child_supervisors(tmp_path: Path):
     rig = Rig(tmp_path, apex=True)
+    rig.service.scheduler = Scheduler(policy_source=lambda: (1, "capacity(slots = 1)"))
     head = rig.start()
     rig.settle(head)
     rig.ask(head, "create_branch", branch=WORKING)
@@ -1187,9 +2901,11 @@ def test_assignment_tokens_reserve_room_for_finishing_and_bound_child_supervisor
     assert "4/4 assignment tokens in use" in rig.told(head)
     assert "Finish existing work first" in rig.told(head)
     # The shared queue uses its first worker slot on the open PR despite earlier fresh requests.
-    assert [launch["task_ref"] for launch in rig.runners.launched if launch["role"] == "mender"][0].startswith(
-        "span:3@"
-    )
+    workers = [launch["task_ref"] for launch in rig.runners.launched if launch["role"] == "mender"]
+    assert workers[0].startswith("span:3@") and len(workers) == 3
+    resources = rig.service.resource_usage()
+    assert resources["slots_used"] == 3
+    assert resources["allocation"]["used"] == {"implementer": 2, "finisher": 1, "supervisor": 1}
 
 
 def test_workflow_provisions_only_the_secrets_declared_for_a_role(tmp_path: Path):
@@ -1204,16 +2920,12 @@ def test_workflow_provisions_only_the_secrets_declared_for_a_role(tmp_path: Path
         "CREDENTIALS_DIRECTORY": str(credentials),
         "OP_SERVICE_ACCOUNT_TOKEN": "ambient-op-token",
     }
-    bundle = rig.web.graph_bundle("sv-netauth")
+    cfg = rig.web.storm_configuration("sv-netauth")
     manifest = {"mender": {"OP_SERVICE_ACCOUNT_TOKEN": "op-service-account", "ARTIFACTS_TOKEN": "artifacts"}}
-    source = bundle["source"].replace(
-        '    role = "supervisor",', f'    role = "supervisor",\n    runner_secrets = {json.dumps(manifest)},', 1
-    )
-    rig.web.add_graph_bundle(
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=bundle["revision"],
-        source=source,
-        persona_refs=bundle["persona_refs"],
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "runner_secrets": manifest},
         note="Provision worker secrets",
     )
     head = rig.start()

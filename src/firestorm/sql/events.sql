@@ -171,6 +171,13 @@ SELECT
 FROM event
 WHERE session_id = :session_id AND kind = 'message_end' AND json_extract(body, '$.message.role') = 'assistant';
 
+-- name: runner-ready-mode?
+SELECT json_type(body, '$.start_idle') IS 'true' AS start_idle
+FROM event
+WHERE session_id = :session_id AND kind = 'runner_ready'
+ORDER BY seq DESC
+LIMIT 1;
+
 -- name: activation-command-events
 SELECT
     kind,

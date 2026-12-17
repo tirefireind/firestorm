@@ -15,12 +15,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
-from firestorm.watch.config import WatchConfig
+from firestorm.watch.config import CHIT, WatchConfig
+from firestorm.watch.sources import EventRecord, SnapshotComplete, SnapshotPoll, read_snapshot, snapshot_records
 
 #: What a sweep asks chit, in the order a reading lists it: the frontier first.
 TURNS = (("ready", ()), ("held", ("--held",)), ("blocked", ("--blocked",)))
@@ -122,8 +124,28 @@ class ChitCli:
         return done.stdout.strip() if done.returncode == 0 else ""
 
 
+@dataclass(frozen=True)
+class ChitFrontier:
+    kind = CHIT
+
+    chit: ChitCli
+    settings: Callable[[], WatchConfig]
+
+    def poll(self, cursor: str | None, now: datetime) -> list[EventRecord[Ticket | SnapshotComplete]]:
+        config = self.settings()
+        tree = config.chit_root
+        sha = self.chit.head(tree)
+        scoped = [("-m", milestone) for milestone in config.policy.milestones] or [()]
+        tickets: dict[str, Ticket] = {}
+        for turn, flags in TURNS:
+            for milestone in scoped:
+                for item in parse_frontier(self.chit.run(tree, "ready", "--json", *flags, *milestone), turn):
+                    tickets.setdefault(item.id, item)
+        return snapshot_records(self.kind, now, tickets.values(), key=lambda item: item.id, revision=sha)
+
+
 class Frontier:
-    """The frontier source's own half of a watch: it reads, and starts nothing."""
+    """Publish chit's observed frontier; start nothing."""
 
     owed = "nothing"
 
@@ -148,15 +170,7 @@ class Frontier:
     def release(self, _now: datetime) -> list[dict[str, Any]]:
         return []
 
-    async def sweep(self, now: datetime, summary: dict[str, Any]) -> None:
-        config = self.config
-        tree = config.chit_root
-        sha = self.chit.head(tree)
-        scoped = [("-m", milestone) for milestone in config.policy.milestones] or [()]
-        tickets: dict[str, Ticket] = {}
-        for turn, flags in TURNS:
-            for milestone in scoped:
-                for item in parse_frontier(self.chit.run(tree, "ready", "--json", *flags, *milestone), turn):
-                    tickets.setdefault(item.id, item)
-        summary["open"] = sum(item.turn == "ready" for item in tickets.values())
-        self.store.replace_tickets(config.id, list(tickets.values()), sha, now)
+    async def sweep(self, now: datetime, summary: dict[str, Any], *, poll: SnapshotPoll[Ticket]) -> None:
+        sha, tickets = read_snapshot(poll)
+        summary["open"] = sum(item.turn == "ready" for item in tickets)
+        self.store.replace_tickets(self.config.id, tickets, sha, now)

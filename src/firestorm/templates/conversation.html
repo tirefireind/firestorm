@@ -1,42 +1,60 @@
 {% extends "shell.html" %}
 {% block title %}{{ conversation['title'] }} · Firestorm{% endblock %}
+{% block head %}{% if session_pane %}{% include "session_assets.html" %}{% endif %}{% endblock %}
 {% block head_title %}
 <h1 class="masthead-title">{{ conversation['title'] }}</h1>
-<nav class="masthead-nav">
-  {% if not closed %}<button type="button" id="close-conversation">Close conversation</button>{% endif %}
+<nav class="masthead-nav" aria-label="Conversation controls">
+  {% if session_pane %}{% include "session_tools.html" %}{% endif %}
+  {% if not closed %}<button type="button" id="close-conversation" title="End this conversation and return home">End chat</button>{% else %}<button type="button" id="reopen-conversation" title="Reopen this conversation">Reopen</button>{% endif %}
+  <details class="conversation-actions">
+    <summary>Actions</summary>
+    <div class="conversation-actions-panel">
+      <button type="button" id="fork-conversation"{% if text_only %} disabled title="Text-only conversations cannot be forked"{% elif fork %} disabled title="Nested forks are unavailable until Git snapshot operations are isolated"{% endif %}>Fork into chat</button>
+      {% if not closed and templates and not fork and not text_only %}
+      <form id="conversation-promote" class="conversation-promote">
+        <label for="promote-template">Promote to storm</label>
+        <div class="conversation-promote-controls">
+          <select id="promote-template" name="template">
+            {% for tpl in templates %}
+            <option value="{{ tpl['name'] }}">{{ tpl['name'] }} ({{ tpl['scope'] }})</option>
+            {% endfor %}
+          </select>
+          <button type="submit">Promote</button>
+        </div>
+      </form>
+      {% endif %}
+      {% if history or focused_session %}
+      <section aria-label="Session history">
+        <h2>Sessions</h2>
+        <ul>
+          {% if focused_session %}<li><a href="/conversations/{{ conversation['id']|urlencode }}">Latest session</a></li>{% endif %}
+          {% for activation in history %}<li>
+            <a href="/conversations/{{ conversation['id']|urlencode }}?{{ {'session': activation['id']}|urlencode }}">{{ activation['started_at'] }} · {{ activation['status'] }}</a>
+          </li>{% endfor %}
+        </ul>
+      </section>
+      {% endif %}
+    </div>
+  </details>
 </nav>
 {% endblock %}
 {% block main %}
-<div class="conversation-meta">
-  <p>{{ role }} · {% if closed %}{{ 'Closing…' if session and session['status'] in ('running', 'unknown') else 'Closed' }}
-    {% elif conversation['state'] == 'paused' %}Paused{% elif session %}{{ session['status']|capitalize }}{% else %}Queued{% endif %}</p>
-  {% if storms %}
-  <form id="conversation-storm">
-    <label for="storm-membership">Storm</label>
-    <select id="storm-membership" name="storm_id">
-      <option value="">Independent</option>
-      {% for storm in storms %}
-      <option value="{{ storm['id'] }}"{% if storm['id'] == conversation['storm_id'] %} selected{% endif %}>{{ storm['title'] }}</option>
-      {% endfor %}
-    </select>
-    <button type="submit" disabled>Save</button>
-  </form>
+  {% if fork %}
+  <p class="muted">Forked from <a href="/jobs/{{ conversation['parent_job_id']|urlencode }}">{{ conversation['parent_job_id'] }}</a>{% if conversation.get('forked_from_seq') is not none %} at event {{ conversation['forked_from_seq'] }}{% endif %} · detached interactive chat</p>
+  <p class="muted">Promotion is unavailable for local-only forks until autonomous Git is isolated.</p>
   {% endif %}
-  {% if history or focused_session %}
-  <details class="conversation-history">
-    <summary>Sessions</summary>
-    <ul>
-      {% if focused_session %}<li><a href="/conversations/{{ conversation['id']|urlencode }}">Latest session</a></li>{% endif %}
-      {% for activation in history %}<li>
-        <a href="/conversations/{{ conversation['id']|urlencode }}?{{ {'session': activation['id']}|urlencode }}">{{ activation['started_at'] }} · {{ activation['status'] }}</a>
-      </li>{% endfor %}
-    </ul>
-  </details>
-  {% endif %}
-</div>
 <p id="conversation-status" class="muted" role="status" hidden></p>
-{% if transcript_url %}
-<iframe class="conversation-frame" title="Conversation with {{ conversation['title'] }}" src="{{ transcript_url }}"></iframe>
+<details class="conversation-waits" id="conversation-waits"{% if not (waits.values()|select|list) %} hidden{% endif %}>
+  <summary><strong>Waiting on…</strong> <span id="wait-summary"></span></summary>
+  <ul id="wait-details">
+    {% for item in waits.running_children %}<li><a href="{{ item.url }}">{{ item.title }}</a> · {{ item.phase }}</li>{% endfor %}
+    {% for item in waits.pending_timers %}<li>{{ item.reason }} · <time datetime="{{ item.wake_at }}">{{ item.wake_at }}</time></li>{% endfor %}
+    {% for item in waits.pending_consultations %}<li><a href="{{ item.url }}">{{ item.title }}</a> · awaiting owner</li>{% endfor %}
+    {% for item in waits.auto_wakes %}<li>{% if item.url %}<a href="{{ item.url }}">{{ item.title }}</a>{% else %}{{ item.title }}{% endif %} · {{ item.phase }}</li>{% endfor %}
+  </ul>
+</details>
+{% if session_pane %}
+{% include "session_pane.html" %}
 {% elif not closed %}
 <p class="muted">Waiting for an agent.</p>
 {% endif %}
@@ -46,16 +64,22 @@
 const conversationId = {{ conversation['id']|tojson }};
 const api = `/api/conversations/${encodeURIComponent(conversationId)}`;
 const closeButton = document.querySelector('#close-conversation');
-const stormForm = document.querySelector('#conversation-storm');
+const reopenButton = document.querySelector('#reopen-conversation');
+const promoteForm = document.querySelector('#conversation-promote');
 const status = document.querySelector('#conversation-status');
+const returnUrl = {{ (('/?project=' ~ conversation['project']|urlencode) if conversation['project'] else '/')|tojson }};
 
-async function updateConversation(button, action, url, options) {
+async function updateConversation(button, action, url, options, redirectTo = null) {
   button.disabled = true;
   status.hidden = true;
   try {
     const response = await fetch(url, options);
     if (!response.ok) throw new Error((await response.json()).error || `Unable to ${action}`);
-    location.reload();
+    if (redirectTo) {
+      location.href = redirectTo;
+    } else {
+      location.reload();
+    }
   } catch (error) {
     status.textContent = error.message;
     status.hidden = false;
@@ -63,35 +87,135 @@ async function updateConversation(button, action, url, options) {
   }
 }
 
-closeButton?.addEventListener('click', () => updateConversation(closeButton, 'close the conversation', `${api}/close`, {method: 'POST'}));
-if (stormForm) {
-  const storm = stormForm.elements.storm_id;
-  const save = stormForm.querySelector('button');
-  const original = storm.value;
-  storm.addEventListener('change', () => { save.disabled = storm.value === original; });
-  stormForm.addEventListener('submit', event => {
-    event.preventDefault();
-    updateConversation(save, 'change the storm', api, {
-      method: 'PATCH', headers: {'content-type': 'application/json'}, body: JSON.stringify({storm_id: storm.value || null})
+closeButton?.addEventListener('click', () => updateConversation(closeButton, 'end the conversation', `${api}/close`, {method: 'POST'}, returnUrl));
+reopenButton?.addEventListener('click', () => updateConversation(reopenButton, 'reopen the conversation', `${api}/reopen`, {method: 'POST', headers: {'content-type': 'application/json'}, body: '{}'}));
+
+document.querySelector('#fork-conversation').addEventListener('click', async event => {
+  const value = prompt('Fork into a detached interactive chat. Event sequence to fork at (leave blank for latest):', '');
+  if (value === null) return;
+  const seq = value.trim();
+  if (seq && (!/^\d+$/.test(seq) || !Number.isSafeInteger(Number(seq)))) {
+    status.textContent = 'Enter a nonnegative event sequence number.';
+    status.hidden = false;
+    return;
+  }
+  const button = event.currentTarget;
+  button.disabled = true;
+  status.hidden = true;
+  try {
+    const response = await fetch(`${api}/fork`, {
+      method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify(seq ? {at_seq: Number(seq)} : {}),
     });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Unable to fork conversation');
+    location.assign(result.url);
+  } catch (error) {
+    status.textContent = error.message;
+    status.hidden = false;
+    button.disabled = false;
+  }
+});
+
+
+if (promoteForm) {
+  const submit = promoteForm.querySelector('button');
+  promoteForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const template = promoteForm.elements.template.value;
+    if (!confirm(`Promote this conversation into a semi-autonomous storm using template ${template}? Its transcript and ledgers stay intact.`)) return;
+    submit.disabled = true;
+    status.hidden = true;
+    try {
+      const response = await fetch(`${api}/promote`, {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({template}),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Unable to promote conversation');
+      location.assign(result.url);
+    } catch (error) {
+      status.textContent = error.message;
+      status.hidden = false;
+      submit.disabled = false;
+    }
   });
 }
 
 const owner = {{ conversation['job_id']|tojson }};
 const initial = {{ (session['id'] if session else none)|tojson }};
-const wasArchived = {{ (session is not none and session['status'] == 'archived')|tojson }};
+const initialStatus = {{ (session['status'] if session else none)|tojson }};
 const wasClosed = {{ closed|tojson }};
 const focused = {{ focused_session|tojson }};
 const terminal = new Set({{ ['archived', 'done', 'stopped']|tojson }});
-if (!wasClosed || (initial && !wasArchived)) {
-  liveFeed(`/ws/jobs/${encodeURIComponent(owner)}/sessions`, {message: packet => {
-    if (packet.type !== 'sessions') return;
-    const id = focused || packet.current_session_id;
-    const current = packet.sessions.find(session => session.id === id);
-    if (id !== initial || Boolean(current?.status === 'archived') !== wasArchived || terminal.has(packet.job_state) !== wasClosed) {
-      location.reload();
-    }
-  }});
+const waitsPanel = document.querySelector('#conversation-waits');
+const waitSummary = document.querySelector('#wait-summary');
+const waitDetails = document.querySelector('#wait-details');
+let waits = {{ waits|tojson }};
+
+function countdown(at) {
+  const seconds = Math.ceil((Date.parse(at) - Date.now()) / 1000);
+  if (seconds <= 0) return ' due';
+  if (seconds < 60) return ` in ${seconds}s`;
+  const minutes = Math.ceil(seconds / 60);
+  return minutes < 60 ? ` in ${minutes}m` : ` in ${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
+
+function updateWaitSummary() {
+  const parts = [];
+  function count(items, label) {
+    if (items.length) parts.push(`${items.length} ${label}${items.length === 1 ? '' : 's'}`);
+  }
+  count(waits.running_children, 'sub-agent');
+  const [next, ...later] = waits.pending_timers;
+  if (next) {
+    const reason = next.reason.length > 60 ? `${next.reason.slice(0, 59)}…` : next.reason;
+    parts.push(`timer${countdown(next.wake_at)} (“${reason}”)${later.length ? ` +${later.length}` : ''}`);
+  }
+  count(waits.pending_consultations, 'consultation');
+  count(waits.auto_wakes, 'automatic wake');
+  waitSummary.textContent = parts.join(' · ');
+  waitsPanel.hidden = parts.length === 0;
+}
+
+function updateWaits(next) {
+  if (JSON.stringify(waits) === JSON.stringify(next)) return;
+  waits = next;
+  const rows = [];
+  function add(item, detail) {
+    const row = document.createElement('li');
+    if (item.url) {
+      const link = document.createElement('a');
+      link.href = item.url;
+      link.textContent = item.title;
+      row.append(link);
+    } else {
+      row.append(item.title);
+    }
+    row.append(` · ${detail}`);
+    rows.push(row);
+  }
+  for (const child of waits.running_children) add(child, child.phase);
+  for (const timer of waits.pending_timers) add({title: timer.reason}, new Date(timer.wake_at).toLocaleString());
+  for (const question of waits.pending_consultations) add(question, 'awaiting owner');
+  for (const watch of waits.auto_wakes) add(watch, watch.phase);
+  waitDetails.replaceChildren(...rows);
+  updateWaitSummary();
+}
+updateWaitSummary();
+setInterval(() => { if (waits.pending_timers.length) updateWaitSummary(); }, 5000);
+
+liveFeed(`/ws/jobs/${encodeURIComponent(owner)}/sessions?wakes=1`, {message: packet => {
+  if (packet.type !== 'sessions') return;
+  const id = focused || packet.current_session_id;
+  const current = packet.sessions.find(session => session.id === id);
+  if ((current?.id ?? null) !== initial || (current?.status ?? null) !== initialStatus || terminal.has(packet.job_state) !== wasClosed) {
+    location.reload();
+    return;
+  }
+  if (packet.wakes) updateWaits(packet.wakes);
+  {% if session_pane %}sessionPane.updateActivity(current?.activity);{% endif %}
+}});
 </script>
 {% endblock %}

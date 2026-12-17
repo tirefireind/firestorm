@@ -1,0 +1,79 @@
+{% extends "shell.html" %}
+{% block title %}{{ project }} · Firestorm{% endblock %}
+{% block head_title %}
+<div class="project-header">
+  <h1>{{ project }}</h1>
+  <div class="project-header-meta">
+    <span class="muted">Trusted ref <code>{{ selected_project['trusted_ref'] }}</code></span>
+    <span class="project-badge{% if reconcile['error'] %} project-badge-error{% endif %}"{% if reconcile_time %} title="{{ reconcile_time['label'] }}{% if reconcile['error'] %} · {{ reconcile['error'] }}{% endif %}"{% endif %}>
+      {% if reconcile %}
+      Reconcile: {{ 'no Stormfile' if reconcile['status'] == 'absent' else reconcile['status'] }}{% if reconcile['commit'] %} · <code title="{{ reconcile['commit'] }}">{{ reconcile['commit'][:12] }}</code>{% endif %}
+      {% else %}Not reconciled{% endif %}
+    </span>
+    <button type="button" class="composer-chip" id="reconcile-project" data-project="{{ project }}">Reconcile</button>
+    <a href="/projects">Project settings</a>
+  </div>
+  <span class="project-reconcile-status muted" role="status"></span>
+</div>
+{% endblock %}
+{% block main %}
+<div class="project-ops">
+  <section class="project-compose" aria-labelledby="project-compose-title">
+    <h2 id="project-compose-title">Detached Chat</h2>
+    {% set project_bound = true %}
+    {% include "composer.html" %}
+  </section>
+  {% if questions %}
+  <section class="project-panel project-questions" aria-labelledby="project-questions-title">
+    <h2 id="project-questions-title">Pending Questions <span class="project-badge">{{ questions|length }}</span></h2>
+    <ul class="project-rows">
+      {% for question in questions %}
+      <li><a href="{{ question['url'] }}">{{ question['title'] }}</a> <span class="project-row-meta muted">{{ question['owner'] }}</span></li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  <div class="project-grid">
+    <section class="project-panel" aria-labelledby="project-work-title">
+      <h2 id="project-work-title">Active Work</h2>
+      <h3>Storms and watches</h3>
+      {% if flows %}
+      <ul class="project-rows">
+        {% for flow in flows %}
+        <li>
+          <a href="/jobs/{{ flow['id']|urlencode }}">{{ flow['title'] }}</a>
+          <span class="project-row-meta muted">{{ flow['family'] }} · {{ flow['state']|replace('_', ' ') }} · <span{% if flow['live'] %} class="activity-live"{% endif %}>{{ flow['live'] }} live</span></span>
+          <span class="project-row-meta muted">Last sweep {% if flow['last_sweep'] %}<time datetime="{{ flow['last_sweep']['iso'] }}">{{ flow['last_sweep']['label'] }}</time>{% else %}—{% endif %}</span>
+          {% for kind, turns in flow['turns']|groupby('item_kind') %}
+          <span class="project-row-meta">{{ turns|sum(attribute='total') }} {{ kind }} · {% for turn in turns %}{{ turn['total'] }} {{ turn['turn']|replace('_', ' ') }}{% if not loop.last %}, {% endif %}{% endfor %}</span>
+          {% endfor %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}<p class="project-empty muted">No active storms or watches.</p>{% endif %}
+      <h3>Conversations</h3>
+      {% if chats %}
+      <ul class="project-rows">
+        {% for chat in chats %}
+        <li>
+          <a href="/conversations/{{ chat['id']|urlencode }}">{{ chat['title'] }}</a>
+          {% set badge = chat['badge'] %}
+          <span class="project-row-meta muted">{{ chat['role'] }} · <span{% if badge %} title="{{ badge['detail'] }}"{% if badge['phase'] != 'paused' %} class="activity-live"{% endif %}{% endif %}>{{ badge['label'] if badge else 'idle' if chat['state'] == 'idle' else chat['activity'] }}</span></span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}<p class="project-empty muted">No active conversations.</p>{% endif %}
+    </section>
+    <section class="project-panel project-events" aria-labelledby="project-events-title">
+      <div class="project-panel-head">
+        <h2 id="project-events-title">Recent Project Events</h2>
+        <a href="{{ events_url }}">More events →</a>
+      </div>
+      {% set filter_url = project_url ~ '?filter=' %}
+      {% include "project_event_stream.html" %}
+    </section>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/app/slash_complete.js"></script><script src="/app/composer.js"></script><script src="/app/project_home.js"></script>{% endblock %}

@@ -1,12 +1,15 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Workflow · Firestorm</title><link rel="icon" type="image/svg+xml" href="/app/favicon.svg"><link rel="stylesheet" href="/static/tfi.css"><link rel="stylesheet" href="/app/layout.css"><link rel="stylesheet" href="/app/notifications.css"><script src="/app/live.js"></script><script defer src="/app/notifications.js"></script></head>
-<body class="wide"><header class="masthead"><a class="masthead-brand" href="/"><img src="/app/favicon.svg" alt=""> FIRESTORM <small>workflow</small></a><nav class="masthead-nav"><a href="/jobs/{{ job['id']|urlencode }}/settings">settings</a> · <a href="/jobs/{{ job['id']|urlencode }}">agents</a></nav></header>
-<h1>{{ job['title'] }}</h1>
+{% extends "shell.html" %}
+{% block title %}Workflow · {{ job['title'] }}{% endblock %}
+{% block head_title %}{% include "storm_nav.html" %}{% endblock %}
+{% block main %}
 {% if self_graph %}
-  {% include "self_graph.html" %}
-  <p><a href="/api/bundles/{{ self_graph['manifest_id']|urlencode }}">View applied bundle →</a></p>
+  <section aria-label="Applied workflow" data-drawer="hidden">
+    {% include "self_graph.html" %}
+    <p><a href="/api/bundles/{{ self_graph['manifest_id']|urlencode }}">View applied bundle →</a></p>
+    {% include "drawer.html" %}
+  </section>
 {% else %}
   <section class="self-graph" aria-label="Storm graph">
-    <h2>Storm graph</h2>
     {% if workflow_svg %}<div class="graph-wrap">{{ workflow_svg|safe }}</div>
     {% else %}<p class="muted">Graphviz <code>dot</code> is unavailable.</p>{% endif %}
   </section>
@@ -16,4 +19,5 @@
 .self-graph .graph-wrap{overflow:auto;background:var(--tfi-white);border:1px solid var(--tfi-light-grey);padding:.5rem}
 .self-graph .graph-wrap svg{max-width:100%;height:auto}
 .self-graph pre{overflow:auto;font-size:.8rem}
-</style></body></html>
+</style>
+{% endblock %}

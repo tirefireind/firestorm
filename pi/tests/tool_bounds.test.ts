@@ -66,7 +66,7 @@ test("deadline kills a child holding stdout after shell exits", {timeout: 5000},
 test("codemode receives a bounded deadline and result budget", async t => {
 	const { hooks } = await fixture(t, {default: 600});
 	const input = {code: '// @options: {"max_output_tokens":999999,"timeout_ms":99999999}\nreturn 42'};
-	hooks.get("tool_call")({toolName:"codemode",input});
+	await hooks.get("tool_call")({toolName:"codemode",input});
 	const opts = JSON.parse(input.code.split("\n")[0].replace("// @options: ", ""));
 	assert.ok(opts.max_output_tokens <= 4096 && opts.timeout_ms <= 600000);
 	assert.ok(input.code.endsWith("return 42"));
@@ -128,6 +128,6 @@ test("a command's deadline is the role's policy, whatever the command, and never
 test("codemode's batch deadline is the role's policy too", async t => {
 	const { hooks } = await fixture(t, {default: 1800, bash: 7200});
 	const input = {code: '// @options: {"timeout_ms":99999999}\nreturn 1'};
-	hooks.get("tool_call")({toolName: "codemode", input});
+	await hooks.get("tool_call")({toolName: "codemode", input});
 	assert.equal(JSON.parse(input.code.split("\n")[0].replace("// @options: ", "")).timeout_ms, 7200 * 1000);
 });

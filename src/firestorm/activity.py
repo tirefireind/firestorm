@@ -21,9 +21,42 @@ ACTIVITY_EVENTS = (
     "auto_retry_start",
     "compaction_start",
     "compaction_end",
+    "auto_compaction_started",
+    "auto_compaction_finished",
     "pi_process_exited",
     "rpc_protocol_error",
 )
+
+
+WORKING_PHASES = frozenset({"starting", "active", "waiting", "thinking", "responding", "tool"})
+
+# Highest-priority phase first, for a sidebar row that represents several agents.
+SIDEBAR_PHASE_LABELS = {
+    "tool": "Working",
+    "model": "Model working",
+    "active": "Working",
+    "hibernation_blocked": "Hibernation blocked",
+    "idle": "Live & idle",
+    "paused": "Paused",
+    "failed": "Runner error",
+    "unknown": "Unknown",
+}
+
+
+def sidebar_activity(activity: dict[str, str]) -> dict[str, str]:
+    """Collapse detailed runner phases to the sidebar's small set of badges."""
+    phase = activity["phase"]
+    if phase == "idle" and (blocker := activity.get("hibernation_blocker")):
+        return {"phase": "hibernation_blocked", "label": SIDEBAR_PHASE_LABELS["hibernation_blocked"], "detail": blocker}
+    if phase in {"waiting", "thinking", "responding"}:
+        phase = "model"
+    elif phase in {"starting", "retrying", "compacting"}:
+        phase = "active"
+    elif phase.startswith("waiting_"):
+        phase = "idle"  # The agent is settled, waiting for a decision or reply.
+    elif phase not in SIDEBAR_PHASE_LABELS:
+        phase = "unknown"
+    return {"phase": phase, "label": SIDEBAR_PHASE_LABELS[phase], "detail": activity["label"]}
 
 
 def activity_for_event(event: dict[str, Any]) -> dict[str, str] | None:
@@ -72,10 +105,12 @@ def activity_for_event(event: dict[str, Any]) -> dict[str, str] | None:
         return {"phase": "idle", "label": "Idle"}
     if kind == "auto_retry_start":
         return {"phase": "waiting", "label": "Retrying model"}
-    if kind == "compaction_start":
+    if kind in {"compaction_start", "auto_compaction_started"}:
         return {"phase": "active", "label": "Compacting context"}
-    if kind == "compaction_end":
+    if kind == "compaction_end" and event.get("willRetry"):
         return {"phase": "active", "label": "Resuming request"}
+    if kind in {"compaction_end", "auto_compaction_finished"}:
+        return {"phase": "idle", "label": "Idle"}
     if kind == "pi_process_exited":
         return {"phase": "failed", "label": "Pi exited"}
     if kind == "rpc_protocol_error":

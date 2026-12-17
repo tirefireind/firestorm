@@ -149,4 +149,19 @@ WHERE watch_id = :watch_id AND pr = :pr AND state = 'failed' AND manifest_id <> 
 
 -- name: retry-workflow-run!
 UPDATE workflow_run SET state = 'stale'
-WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld');
+WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld', 'dry_run');
+
+-- name: live-acceptance-decisions
+SELECT * FROM workflow_run
+WHERE watch_id = :watch_id AND state = 'needs_decision'
+    AND json_extract(result_json, '$.consultation_id') IS NOT NULL;
+
+-- name: acceptance-decision-runs
+SELECT * FROM workflow_run
+WHERE
+    watch_id = :watch_id AND pr = :pr AND state IN ('needs_decision', 'stale')
+    AND json_extract(result_json, '$.consultation_id') IS NOT NULL
+ORDER BY rowid DESC;
+
+-- name: retire-workflow!
+UPDATE workflow_run SET state = 'stale' WHERE id = :id;

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache
 
-from firestorm.statechart import DecisionTrace, StateChart
+from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.forgejo import VERDICT_STATES, PullRequest, Review
 
 OUT_OF_SCOPE, AUTHOR, SETTLING, REVIEWER, DIRECTOR = ("out_of_scope", "author", "settling", "reviewer", "director")
@@ -97,6 +97,7 @@ def _reviews(reviews: Sequence[Review]) -> list[dict]:
 
 
 def _decision(chart: StateChart, result: dict) -> Decision:
+    validate_turn_result(result)
     return Decision(result["turn"], result["reason"], result["dispatch"], result.get("sha"), chart.trace(result))
 
 
@@ -112,12 +113,16 @@ def hold(pr: PullRequest, *, now: datetime, policy: Policy) -> tuple[str | None,
 
 
 def scope(
-    pr: PullRequest, *, now: datetime, policy: Policy, active_hold: bool = False, chart: StateChart | None = None
+    pr: PullRequest, *, now: datetime, policy: Policy, active_hold: bool = False, chart: StateChart | None = None,
+    observe: Callable[[DecisionTrace], None] | None = None,
 ) -> Decision | None:
     """Run the same entry chart before requesting expensive forge observations."""
     chart = chart or _review_chart()
     result = chart.decide({**_pull(pr, now), "scope_only": True, "active_hold": active_hold}, _policy(policy))
-    return None if result.get("action") == "observe" else _decision(chart, result)
+    decision = None if result.get("action") == "observe" else _decision(chart, result)
+    if observe is not None:
+        observe(chart.trace(result))
+    return decision
 
 
 def verdicts_at_head(
@@ -161,11 +166,19 @@ def decide(
     now: datetime,
     policy: Policy,
     equivalent_heads: set[str] | frozenset[str] = frozenset(),
+    approval_applies: Callable[[Review], bool] | None = None,
     managed: bool = False,
     awaiting_rebase: bool = False,
     chart: StateChart | None = None,
 ) -> Decision:
     chart = chart or _review_chart()
+    if approval_applies is not None and equivalent_heads:
+        # Applied charts have a strict PullObservation schema. Use the existing equivalent_heads
+        # field, and suppress inheritance only after selecting the verdict so an older one cannot revive.
+        eligible = [review for review in reviews if review.user != pr.author]
+        verdict = verdicts_at_head(eligible, pr.head_sha, equivalent_heads).get(policy.reviewer_login)
+        if verdict is not None and verdict.commit_id != pr.head_sha and not approval_applies(verdict):
+            equivalent_heads = frozenset()
     result = chart.decide(
         {
             **_pull(pr, now),

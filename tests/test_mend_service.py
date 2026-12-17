@@ -7,7 +7,7 @@ import json
 import re
 import shutil
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,6 +18,7 @@ from firestorm.bundles.personas import default_persona
 from firestorm.driver.main import _source_jobs
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.store import Store
+from firestorm.watch import commands
 from firestorm.watch.cases import read_packet, read_watch_status
 from firestorm.watch.checkout import CheckoutError, Fetched, ReviewCheckout
 from firestorm.watch.forgejo import ForgejoError
@@ -204,6 +205,8 @@ def test_restack_uses_the_nearest_recorded_ancestor_and_keeps_only_the_pr_net_ch
     candidate = git.candidate(fetched)
     assert candidate is not None and git.paths(f"{base}..{candidate}") == {"contribution"}
     assert git.patch_equivalent(fetched, candidate, ())
+    assert checkout.review_patches_match((fork, head), (base, candidate))
+    assert not checkout.review_patches_match((common, head), (base, candidate))
     assert (checkout.repo / "shared").read_text() == "new stack\n"
     assert not (checkout.repo / "prerequisite").exists()
 
@@ -518,6 +521,24 @@ def test_a_queued_automatic_rebase_rechecks_git_before_touching_a_slot(
     assert not rig.runners.launched
 
 
+@pytest.mark.parametrize("active", [True, None])
+def test_mend_sweep_persists_passed_and_closed_scope_checks(tmp_path: Path, active) -> None:
+    rig = Rig(tmp_path, [span(41, DOCK, active=active)])
+    assert rig.tick()["sweep"]["error"] is None
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+    gates = [row for row in rows if row.phase == "scope"]
+    assert len(gates) == 1
+    observation = json.loads(gates[0].observation_json)
+    assert observation["facts"]["scope_only"] is True
+    assert observation["decision_slot"] == "turn"
+    if active:
+        assert observation["outcome"]["action"] == "observe"
+        assert any(row.phase == "settled" for row in rows)
+    else:
+        assert observation["outcome"]["turn"] == "out_of_scope"
+        assert len(rows) == 1  # The same gate isn't recorded again as a full turn.
+
+
 def test_a_sweep_starts_one_mender_at_trunk_head_for_the_oldest_span_that_is_its_turn(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(41, DOCK), span(14, CLOCK), span(52, ROLL, active=None)])
     rig.midden.signals[CLOCK] = {"passes": 31, "fails": 4, "timeouts": 3, "timing_dependent": True}
@@ -607,12 +628,25 @@ def test_a_reported_pull_request_is_believed_once_the_forge_shows_it_and_the_spa
     [second] = done["sweep"]["dispatched"]
     assert rig.runners.launched[-1]["task_ref"] == f"span:41@{TRUNK}"
     assert rig.turns() == {14: ("review", "#1301 waits for a review"), 41: ("mender", "repair started in slot 0")}
-    # Merged: the span is burn-in's until it closes, and then it is nobody's.
-    rig.forgejo.pulls[1301] = replace(
-        rig.forgejo.pulls[1301], state="closed", merged=True, closed_at=NOW + timedelta(hours=1)
+    # A bound prime can read the topic without a review watch observing the merge.
+    commands.create_supervisor(
+        rig.web,
+        name="reader",
+        title="Topic reader",
+        goal="Read repair topics",
+        project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"], "trusted_ref": "trunk"},
     )
+    assert rig.web.topics.digest("sv-reader", NOW + timedelta(seconds=10)) == []
+
+    # Merged: the span is burn-in's until it closes, and then it is nobody's.
+    merged_at = NOW + timedelta(hours=1)
+    rig.forgejo.pulls[1301] = replace(rig.forgejo.pulls[1301], state="closed", merged=True, closed_at=merged_at)
     rig.sweep(7200)
     assert rig.turns()[14] == ("burnin", "repaired by #1301; the span closes when burn-in passes on trunk")
+    rig.sweep(7250)  # repeated observation of the same merge
+    [event] = rig.web.topics.digest("sv-reader", NOW + timedelta(seconds=7250))
+    assert (event["kind"], event["event_key"]) == ("pr_merged", "1301")
+    assert datetime.fromisoformat(event["at"]) == merged_at
     del rig.midden.spans[14]
     rig.sweep(7300)
     assert set(rig.turns()) == {41}
@@ -752,7 +786,12 @@ def test_midden_being_down_fails_the_sweep_and_loses_nothing(tmp_path: Path) -> 
     # The turns shown are the last ones read, not an empty table.
     assert set(rig.turns()) == {14, 41}
     rig.midden.down = False
-    assert rig.sweep(20)["sweep"]["error"] is None and rig.last_error() is None
+    rig.midden.spans.clear()
+    rig.save(trusted_ref="integration")
+    assert rig.sweep(20)["sweep"] == {"reason": "trigger:test", "open": 0, "dispatched": [], "error": None}
+    assert rig.turns() == {} and rig.last_error() is None
+    assert rig.midden.asked == ["trunk", "trunk", "integration"]
+    assert len(rig.tokens) == 2  # A new ref is a poll input, not a new client.
 
 
 def test_a_missing_midden_credential_or_the_wrong_account_runs_nothing_and_says_so(tmp_path: Path) -> None:
@@ -1090,7 +1129,10 @@ def test_one_scheduler_answers_a_reviewer_before_it_starts_a_review_or_a_repair(
     [first] = asyncio.run(shared.grant(services, NOW + timedelta(seconds=601)))
     assert (first["job"], first["key"], first["class"]) == ("cl-mend", "span:14", "unblock")
     assert mend.turns()[14][1].startswith("follow-up on #1301 started in slot 0")
-    assert review.turns()[20] == ("reviewer", "ready for review; waiting: the instance is running 1 of 1 agents")
+    assert review.turns()[20] == (
+        "reviewer",
+        "ready for review; waiting: the instance has 0 of 2 compute free; this needs 1",
+    )
     # The mending job's own single slot is taken first: that is what holds its repair.
     assert mend.turns()[41] == ("mender", "ready for repair; waiting for a free slot")
     # The follow-up finishes; the review goes before the new repair.

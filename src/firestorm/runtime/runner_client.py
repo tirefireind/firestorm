@@ -8,13 +8,29 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+from firestorm.commands_catalog import Command
+
+_CAUSAL_MAILBOX_OPERATION = "send_causal_mailbox_message"
+
+
+class RunnerNotConnected(OSError):
+    """A mailbox attempt failed to connect before sending any command bytes."""
+
 
 class RunnerRejected(RuntimeError):
     """The runner explicitly declined a command before accepting it."""
 
 
+class RunnerUnsupported(RunnerRejected):
+    """This resident definitively refused an operation before admitting any input."""
+
+
 class RunnerSuspended(RunnerRejected):
     """A worker message is durable in web state and awaits an execution permit."""
+
+
+class RunnerBusy(RunnerSuspended):
+    """The runner definitively deferred a fresh input before admitting it."""
 
 
 class DriverClient:
@@ -24,7 +40,12 @@ class DriverClient:
         self.driver_socket = driver_socket
 
     async def _request(self, socket_path: Path, request: dict[str, Any]) -> dict[str, Any]:
-        reader, writer = await asyncio.open_unix_connection(socket_path)
+        try:
+            reader, writer = await asyncio.open_unix_connection(socket_path)
+        except OSError as exc:
+            if request.get("operation") == _CAUSAL_MAILBOX_OPERATION:
+                raise RunnerNotConnected(exc.errno, exc.strerror, exc.filename) from exc
+            raise
         try:
             writer.write(json.dumps(request, ensure_ascii=False).encode() + b"\n")
             await writer.drain()
@@ -75,13 +96,22 @@ class DriverClient:
             raise RuntimeError(result.get("error", "runner initial status failed"))
         return {"status": result["status"], "result": result.get("result")}
 
-    async def stop_after_settled(self, activation_id: str) -> dict[str, Any]:
-        """Ask the bound runner to end only after its last accepted turn settles."""
+    async def compact_detached(self, activation_id: str) -> None:
+        """Ask a live detached session to compact as soon as it is idle."""
+        result = await self._request(
+            self.driver_socket, {"operation": "compact_detached", "activation_id": activation_id}
+        )
+        if not result.get("ok") and result.get("error") != "unsupported driver operation":
+            raise RuntimeError(result.get("error", "runner rejected detach request"))
+
+    async def stop_after_settled(self, activation_id: str, *, hibernate_at: int | None = None) -> dict[str, Any]:
+        """Fence a settled turn; hibernation also pins which turn was observed idle."""
         result = await self._request(
             self.driver_socket,
             {
                 "operation": "stop_after_settled",
-                "command_id": f"stop:{activation_id}",
+                "command_id": f"hibernate:{activation_id}" if hibernate_at is not None else f"stop:{activation_id}",
+                **({"hibernate_at": hibernate_at} if hibernate_at is not None else {}),
             },
         )
         if not result.get("ok"):
@@ -128,6 +158,12 @@ class RunnerClient(DriverClient):
             raise RuntimeError(result.get("error", "runner snapshot failed"))
         return result["snapshot"]
 
+    async def commands(self) -> list[Command]:
+        result = await self._request(self.control_socket, {"operation": "commands"})
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner command catalog unavailable"))
+        return result["commands"]
+
     async def context_usage(self) -> dict[str, Any] | None:
         return (await self.context_details()).get("context_usage")
 
@@ -138,19 +174,28 @@ class RunnerClient(DriverClient):
         return result
 
     async def send_message(
-        self, command_id: str, message: str, attachments: list[dict[str, Any]] | None = None
+        self,
+        command_id: str,
+        message: str,
+        attachments: list[dict[str, Any]] | None = None,
+        *,
+        expires_at: float | None = None,
     ) -> dict[str, Any]:
         result = await self._request(
             self.control_socket,
             {
-                "operation": "send_message",
+                # A legacy resident must not merge a mailbox input into an unrelated live turn.
+                "operation": _CAUSAL_MAILBOX_OPERATION if expires_at is not None else "send_message",
                 "command_id": command_id,
                 "message": message,
                 "attachments": attachments or [],
+                **({"expires_at": expires_at} if expires_at is not None else {}),
             },
         )
         if not result.get("ok"):
             error = result.get("error", "runner command failed")
+            if expires_at is not None and error == "unsupported operation":
+                raise RunnerUnsupported(error)
             if any(
                 reason in error
                 for reason in (
@@ -160,6 +205,8 @@ class RunnerClient(DriverClient):
                 )
             ):
                 raise RunnerRejected(error)
+            if "retry causal input when settled" in error:
+                raise RunnerBusy(error)
             if "storm execution is suspended" in error:
                 raise RunnerSuspended(error)
             raise RuntimeError(error)

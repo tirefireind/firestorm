@@ -1,3 +1,21 @@
 {
-  "type": "module"
+  "name": "@tirefire/firestorm-pi",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Firestorm's extensions for Pi workers and director dashboards",
+  "keywords": ["pi-package", "firestorm"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/firestorm-watch.ts",
+      "./src/hashline.ts",
+      "./src/lsp-diagnostics.ts",
+      "./src/ttsr.ts",
+      "./src/ast-grep.ts",
+      "./src/checkpoint-rewind.ts"
+    ]
+  }
 }

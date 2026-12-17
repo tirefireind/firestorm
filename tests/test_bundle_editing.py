@@ -145,7 +145,18 @@ def test_the_console_reads_and_revises_an_applied_bundle_and_never_its_goal(
     monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(instance))
     runtime = app_module.Runtime()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
-    create_supervisor(runtime.store, name="no-sim-godot", title="No sim", goal="The old goal.")
+    create_supervisor(
+        runtime.store,
+        name="no-sim-godot",
+        title="No sim",
+        goal="The old goal.",
+        project={
+            "name": "contact-light/source",
+            "forge": "https://git.tirefireind.us",
+            "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+            "trusted_ref": "trunk",
+        },
+    )
     client = TestClient(
         Starlette(
             routes=[
@@ -178,7 +189,7 @@ def test_the_console_reads_and_revises_an_applied_bundle_and_never_its_goal(
             },
         )
         assert goal.status_code in (404, 405)
-        assert runtime.store.graph_bundle("sv-no-sim-godot")["source"].count("The old goal.") == 1
+        assert runtime.store.storm_configuration("sv-no-sim-godot")["options"]["goal"] == "The old goal."
         capacity = client.post(
             "/api/bundles/capacity",
             json={

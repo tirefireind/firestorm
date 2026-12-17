@@ -14,3 +14,185 @@ ol {
   min-width: 2.4rem;
   font-size: .8rem;
 }
+
+.masthead-nav {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .6rem;
+  flex-wrap: wrap;
+}
+
+.storm-tabs {
+  gap: .25rem;
+}
+
+.storm-tabs > a {
+  padding: .35rem .55rem;
+  border-radius: 4px;
+}
+
+.storm-tabs > a[aria-current="page"] {
+  color: var(--tfi-black);
+  background: var(--tfi-cream);
+  box-shadow: inset 0 -2px var(--tfi-orange);
+}
+
+@keyframes live-indicator-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: .35;
+    transform: scale(.82);
+  }
+}
+
+.live-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  font-weight: 600;
+  color: var(--tfi-dark-grey);
+}
+
+.live-indicator::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: .55rem;
+  height: .55rem;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: var(--tfi-dark-grey);
+}
+
+.live-indicator[data-connected="false"]:not([data-phase])::before,
+.live-indicator[data-phase="idle"]::before,
+.live-indicator.activity-idle::before {
+  background: transparent;
+  border: 2px solid var(--tfi-dark-grey);
+  animation: none;
+}
+
+.live-indicator[data-phase="tool"] {
+  color: var(--tfi-blue, #2563eb);
+}
+
+.live-indicator[data-phase="tool"]::before {
+  background: var(--tfi-blue, #2563eb);
+  border: 0;
+  animation: live-indicator-pulse 1.25s ease-in-out infinite;
+}
+
+/* A diamond distinguishes model work from ordinary activity even without color. */
+.live-indicator:is([data-phase="model"], [data-phase="waiting"], [data-phase="thinking"], [data-phase="responding"]) {
+  --model-status-color: light-dark(#6d28a8, #c79dff);
+  color: var(--model-status-color);
+}
+
+.live-indicator:is([data-phase="model"], [data-phase="waiting"], [data-phase="thinking"], [data-phase="responding"])::before {
+  background: var(--model-status-color);
+  border: 0;
+  border-radius: 1px;
+  rotate: 45deg;
+  animation: live-indicator-pulse 1.25s ease-in-out infinite;
+}
+
+.live-indicator:is(
+  [data-phase="active"],
+  [data-phase="starting"],
+  [data-phase="retrying"],
+  [data-phase="compacting"]
+) {
+  color: var(--status-ok, var(--tfi-green, #3a8a3a));
+}
+
+.live-indicator:is(
+  [data-phase="active"],
+  [data-phase="starting"],
+  [data-phase="retrying"],
+  [data-phase="compacting"]
+)::before {
+  background: var(--status-ok, var(--tfi-green, #3a8a3a));
+  border: 0;
+  animation: live-indicator-pulse 1.25s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-indicator:is([data-phase])::before {
+    animation: none;
+  }
+}
+
+.live-indicator[data-phase="question"],
+.live-indicator.activity-needs-you {
+  color: var(--tfi-orange-dark);
+}
+
+.live-indicator[data-phase="question"]::before,
+.live-indicator.activity-needs-you::before {
+  background: var(--tfi-orange-dark);
+  border: 0;
+}
+
+.live-indicator.activity-queued::before {
+  background: var(--tfi-yellow);
+  border: 0;
+}
+
+.live-indicator[data-phase="failed"] {
+  color: var(--tfi-red);
+}
+
+.live-indicator[data-phase="failed"]::before {
+  background: var(--tfi-red);
+  border: 0;
+}
+
+.live-indicator.activity-paused::before {
+  background: var(--tfi-dark-grey);
+  border: 0;
+}
+
+.live-indicator:is(.activity-closed, .activity-stopped, .activity-done, .activity-archived)::before {
+  background: var(--tfi-light-grey);
+  border: 0;
+}
+
+/* Sheets (static/sheets.js) — the bell's notifications, the gear's page controls, anything a
+   button opens. On a phone every one drops from under the bar (or its button: --sheet-top) over a
+   dimmed page, which a tap puts away; wider screens keep each sheet's own popover styling. */
+@media (max-width: 760px) {
+  .sheet:not([hidden]) {
+    position: fixed;
+    z-index: 29;
+    top: var(--sheet-top, 3.4rem);
+    left: 0;
+    right: 0;
+    width: auto;
+    max-height: calc(100dvh - var(--sheet-top, 3.4rem) - 2rem);
+    overflow: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+    padding: .8rem calc(.9rem + env(safe-area-inset-right)) 1rem calc(.9rem + env(safe-area-inset-left));
+    background: var(--tfi-cream);
+    border-bottom: 1px solid var(--tfi-light-grey);
+    border-radius: 0 0 12px 12px;
+    box-shadow: 0 12px 28px rgb(0 0 0 / 22%);
+  }
+
+  html.sheet-open body {
+    overflow: hidden;
+  }
+
+  html.sheet-open body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 28;
+    background: rgb(20 18 16 / 35%);
+  }
+}

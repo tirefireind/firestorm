@@ -7,6 +7,9 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from firestorm.runtime.roles import TANK_CONTEXT_FILE
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,14 @@ def shared_tool_cache(cache_root: Path, name: str) -> Path:
     return directory.resolve()
 
 
+def project_scratch_path(project_root: Path) -> Path | None:
+    """Return only the checkout's own .tmp directory, never a symlink to another host path."""
+    scratch = project_root / ".tmp"
+    if scratch.is_absolute() and not scratch.is_symlink() and scratch.is_dir() and scratch.resolve() == scratch:
+        return scratch
+    return None
+
+
 def prepare_control_sandbox(
     session_dir: Path,
     executable: str,
@@ -35,16 +46,22 @@ def prepare_control_sandbox(
     artifact_dir: Path | None = None,
     extension_path: Path | None = None,
     git_store_readonly: bool = False,
+    local_only: bool = False,
     extra_readable: tuple[Path, ...] = (),
     ledger_home: Path | None = None,
     cache_root: Path | None = None,
+    isolated_worktree: bool = False,
 ) -> ControlSandbox:
     """Expose Pi, its session, and only the worktree access allowed for this role."""
+    if isolated_worktree and (
+        extra_readable or git_store_readonly or ledger_home or cache_root or bazel_cache_dir or artifact_dir
+    ):
+        raise ValueError("an isolated worktree cannot borrow paths or Git storage from the host")
     if git_store_readonly and writable_worktree is None:
         raise ValueError("a read-only Git store applies to a writable worktree")
     if readable_worktree is not None and writable_worktree is not None:
         raise ValueError("a Pi worktree cannot be both read-only and writable")
-    if (writable_worktree is None) != (bazel_cache_dir is None):
+    if not isolated_worktree and (writable_worktree is None) != (bazel_cache_dir is None):
         raise ValueError("Bazel cache must be explicit for a writable worktree")
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -60,12 +77,13 @@ def prepare_control_sandbox(
     session_dir = session_dir.resolve()
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     private_cwd = session_dir.parent / "control-cwd"
-    if writable_worktree is None:
+    if writable_worktree is None and not isolated_worktree:
         if private_cwd.is_symlink():
             raise RuntimeError("control working directory must not be a symlink")
         private_cwd.mkdir(mode=0o700, exist_ok=True)
-    extension_entry = (extension_path or Path(__file__).resolve().parents[3] / "pi/src/index.ts").resolve()
-    if extension_entry.name != "index.ts" or extension_entry.parent.name != "src" or not extension_entry.is_file():
+    entry_name = "tank-files.ts" if isolated_worktree else "index.ts"
+    extension_entry = (extension_path or Path(__file__).resolve().parents[3] / "pi/src" / entry_name).resolve()
+    if extension_entry.name != entry_name or extension_entry.parent.name != "src" or not extension_entry.is_file():
         raise RuntimeError("Firestorm Pi extension is unavailable to the control sandbox")
     extension = extension_entry.parent.parent
     home = Path.home()
@@ -77,7 +95,7 @@ def prepare_control_sandbox(
         raise RuntimeError("Pi agent directory must not be a symlink")
     allowed_config = {"auth.json", "auth.json.lock", "models.json", "models-store.json"}
     config_masks: list[tuple[Path, bool]] = []
-    if config.is_dir():
+    if config.is_dir() and not isolated_worktree:
         neutral = session_dir.parent / "empty-config.json"
         if neutral.is_symlink():
             raise RuntimeError("neutral Pi configuration must not be a symlink")
@@ -88,16 +106,31 @@ def prepare_control_sandbox(
                 raise RuntimeError("Pi agent directory contains a symlink")
             if entry.name not in allowed_config:
                 config_masks.append((entry, entry.is_dir()))
-    mounts: list[tuple[Path, Path, str]] = [(session_dir, session_dir, "--bind"), (extension, extension, "--ro-bind")]
-    if config.is_dir():
-        mounts.append((config, config, "--bind"))
-        for name in ("models.json", "models-store.json"):
-            path = config / name
-            if path.is_file():
-                mounts.append((path, path, "--ro-bind"))
-    if writable_worktree is None:
-        mounts.insert(0, (private_cwd, private_cwd, "--bind"))
+    mounts: list[tuple[Path, Path, str]] = [(session_dir, session_dir, "--bind")]
+    tank_config = Path("/tmp/firestorm-fish-config")
+    if isolated_worktree:
+        mounts.append((extension_entry, extension_entry, "--ro-bind"))
+        # Pi locks the auth file even to read a valid credential. Keep the parent
+        # in this runner's private /tmp, and bind only the trusted files read-only.
+        for name in ("auth.json", "models.json", "models-store.json"):
+            source = config / name
+            if source.is_symlink():
+                raise RuntimeError("tank provider configuration must not be a symlink")
+            if source.is_file():
+                mounts.append((source, tank_config / name, "--ro-bind"))
+    else:
+        mounts.append((extension, extension, "--ro-bind"))
+        if config.is_dir():
+            mounts.append((config, config, "--bind"))
+            for name in ("models.json", "models-store.json"):
+                path = config / name
+                if path.is_file():
+                    mounts.append((path, path, "--ro-bind"))
+        if writable_worktree is None:
+            mounts.insert(0, (private_cwd, private_cwd, "--bind"))
     if readable_worktree is not None:
+        if isolated_worktree and readable_worktree.is_symlink():
+            raise RuntimeError("isolated worktree must not be a symlink")
         readable_worktree = readable_worktree.resolve()
         if not readable_worktree.is_dir():
             raise RuntimeError("read-only worktree is unavailable")
@@ -109,7 +142,7 @@ def prepare_control_sandbox(
             if path.is_symlink() or not path.is_absolute() or not path.exists():
                 raise RuntimeError(f"extra readable path is unavailable: {path}")
             mounts.append((path.resolve(), path.resolve(), "--ro-bind"))
-    cwd = private_cwd
+    cwd = readable_worktree if isolated_worktree and readable_worktree is not None else private_cwd
     cache_env: dict[str, str] = {}
     if writable_worktree is not None:
         if writable_worktree.is_symlink():
@@ -117,6 +150,11 @@ def prepare_control_sandbox(
         writable_worktree = writable_worktree.resolve()
         if not writable_worktree.is_dir():
             raise RuntimeError("worker worktree is unavailable")
+        if isolated_worktree:
+            # Never consult the tank's writable .git to decide which host paths to mount.
+            mounts.append((writable_worktree, writable_worktree, "--bind"))
+            cwd = writable_worktree
+    if writable_worktree is not None and not isolated_worktree:
         try:
             common = Path(
                 subprocess.check_output(
@@ -130,6 +168,11 @@ def prepare_control_sandbox(
             raise RuntimeError("worker worktree has no usable Git common directory") from exc
         if not common.is_dir():
             raise RuntimeError("worker Git common directory is unavailable")
+        if local_only:
+            assert bazel_cache_dir is not None
+            expected = bazel_cache_dir.parent / "repo.git"
+            if expected.is_symlink() or common != expected.resolve():
+                raise RuntimeError("a local-only fork must use its independent Git store")
         mounts.append((writable_worktree, writable_worktree, "--bind"))
         if git_store_readonly:
             # A critic reads history and keeps its own index; it never moves a ref.
@@ -165,10 +208,7 @@ def prepare_control_sandbox(
         bazel_cache.mkdir(parents=True, mode=0o700, exist_ok=True)
         mounts.append((bazel_cache, home / ".cache/bazel", "--bind"))
         if cache_root is not None:
-            for name, target, variable in (
-                ("dotslash", home / ".cache/dotslash", "DOTSLASH_CACHE"),
-                ("cohesion", home / ".cache/contact-light/cohesion", "COHESION_CACHE_DIR"),
-            ):
+            for name, target, variable in (("dotslash", home / ".cache/dotslash", "DOTSLASH_CACHE"),):
                 shared = shared_tool_cache(cache_root, name)
                 if shared.is_relative_to(writable_worktree) or shared.is_relative_to(common):
                     raise RuntimeError("shared tool caches must be outside the worktree and Git store")
@@ -176,10 +216,8 @@ def prepare_control_sandbox(
                 cache_env[variable] = str(target)
         for path in (
             home / ".local",
-            home / ".gitconfig",
-            home / ".config/git",
-            common.parent.parent / "docs",
-            common.parent.parent / "scratch",
+            *((home / ".gitconfig", home / ".config/git") if not local_only else ()),
+            *((common.parent.parent / "docs", common.parent.parent / "scratch") if not local_only else ()),
         ):
             if path.exists() and not path.is_symlink():
                 mounts.append((path, path, "--ro-bind"))
@@ -200,10 +238,11 @@ def prepare_control_sandbox(
         cwd = writable_worktree
     # Tattle beside Firestorm's extension, read-only, for every role: the extension's Pi entry imports
     # it whether or not the role works ledgers, so a Pi without it fails before it starts.
-    tattle = extension_entry.parents[3] / "tattle" / "pi"
-    if not (tattle / "src" / "extension.ts").is_file():
-        raise RuntimeError("tattle is unavailable beside the Firestorm extension")
-    mounts.append((tattle.resolve(), tattle.resolve(), "--ro-bind"))
+    if not isolated_worktree:
+        tattle = extension_entry.parents[3] / "tattle" / "pi"
+        if not (tattle / "src" / "extension.ts").is_file():
+            raise RuntimeError("tattle is unavailable beside the Firestorm extension")
+        mounts.append((tattle.resolve(), tattle.resolve(), "--ro-bind"))
     if ledger_home is not None:
         # The job's tattle ledgers, writable. The home belongs to the job: no activation's ending removes it.
         if ledger_home.is_symlink() or not ledger_home.is_absolute() or not ledger_home.is_dir():
@@ -215,7 +254,7 @@ def prepare_control_sandbox(
     if resolver.is_relative_to("/run") and resolver.is_file():
         mounts.append((resolver.parent, resolver.parent, "--ro-bind"))
     parents = {parent for _src, target, _kind in mounts for parent in target.parents if parent != Path("/")}
-    parents.add(config)
+    parents.add(tank_config if isolated_worktree else config)
     cache = home / ".cache"
     parents.add(cache)
     args = [
@@ -239,9 +278,7 @@ def prepare_control_sandbox(
         "--ro-bind",
         "/etc",
         "/etc",
-        "--dev-bind",
-        "/dev",
-        "/dev",
+        *(["--dev", "/dev"] if isolated_worktree else ["--dev-bind", "/dev", "/dev"]),
         "--proc",
         "/proc",
         "--tmpfs",
@@ -272,10 +309,14 @@ def prepare_control_sandbox(
     # An agent that builds finds Firestorm's guard as its bazel first, whatever process runs bazel.
     path = (
         f"{extension / 'bin'}:{writable_worktree / 'bin'}:{home}/.local/bin:/usr/bin:/bin"
-        if writable_worktree is not None
+        if writable_worktree is not None and not isolated_worktree
         else "/usr/bin:/bin"
     )
     env = {"PATH": path, "HOME": str(home), "LANG": os.environ.get("LANG", "C.UTF-8"), **cache_env}
+    if isolated_worktree:
+        env.update(PI_CODING_AGENT_DIR=str(tank_config), FIRESTORM_TANK_CONTEXT=str(session_dir / TANK_CONTEXT_FILE))
+    if local_only:
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
     if artifact_dir is not None:
         env["CL_SHOT_ARTIFACT_ROOT"] = str(artifact_dir)
     if ledger_home is not None:
@@ -293,6 +334,7 @@ def prepare_critic_sandbox(
     readable_paths: tuple[Path, ...] = (),
     extension_path: Path | None = None,
     cache_root: Path | None = None,
+    local_only: bool = False,
 ) -> ControlSandbox:
     """Let a reviewing Pi build and test one checkout without moving any Git ref."""
     return prepare_control_sandbox(
@@ -303,6 +345,7 @@ def prepare_critic_sandbox(
         artifact_dir=artifact_dir,
         extension_path=extension_path,
         git_store_readonly=True,
+        local_only=local_only,
         extra_readable=readable_paths,
         cache_root=cache_root,
     )
@@ -319,6 +362,7 @@ def prepare_mender_sandbox(
     extension_path: Path | None = None,
     ledger_home: Path | None = None,
     cache_root: Path | None = None,
+    local_only: bool = False,
 ) -> ControlSandbox:
     """Let a repairing Pi commit in one checkout of its watch's own clone. The clone is
     writable, as a worker's is: a commit and a branch are objects and refs in it."""
@@ -332,6 +376,7 @@ def prepare_mender_sandbox(
         extra_readable=readable_paths,
         ledger_home=ledger_home,
         cache_root=cache_root,
+        local_only=local_only,
     )
 
 
@@ -357,7 +402,36 @@ def prepare_supervisor_sandbox(
     )
 
 
-def forge_environment(forge: dict[str, str]) -> dict[str, str]:
+def _forge_ssh_origin(worktree: Path, host: str, repo: str) -> str | None:
+    """Recognize only an SSH origin for this credential's Forgejo repository."""
+    result = subprocess.run(
+        ["git", "config", "--local", "--get", "remote.origin.url"],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    origin = result.stdout.strip()
+    if result.returncode or not origin or "\n" in origin:
+        return None
+    https = urlsplit(host)
+    if https.scheme != "https" or not https.hostname:
+        return None
+    if origin.startswith("ssh://"):
+        ssh = urlsplit(origin)
+        hostname, path = ssh.hostname, ssh.path.lstrip("/")
+    elif ":" in origin and "://" not in origin:
+        authority, path = origin.split(":", 1)
+        hostname = authority.rsplit("@", 1)[-1].lower()
+    else:
+        return None
+    if hostname == https.hostname and path in {repo, f"{repo}.git"}:
+        return origin
+    return None
+
+
+def forge_environment(forge: dict[str, str], *, worktree: Path | None = None) -> dict[str, str]:
     """What a source's agent is given of a forge account, as its process environment.
 
     `token`, `host` and `repo` make `fj` work unconfigured. With `user`, `name` and
@@ -392,4 +466,9 @@ def forge_environment(forge: dict[str, str]) -> dict[str, str]:
                 ),
             }
         )
+        if worktree is not None and (origin := _forge_ssh_origin(worktree, forge["host"], forge["repo"])):
+            # Use the provisioned HTTPS identity, not the host's SSH keys or system SSH config.
+            # The override is activation-local; the shared clone keeps its SSH origin for the dispatcher.
+            url = f"{forge['host'].rstrip('/')}/{forge['repo']}.git"
+            env.update(GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_2=f"url.{url}.insteadOf", GIT_CONFIG_VALUE_2=origin)
     return env

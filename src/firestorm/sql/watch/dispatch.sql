@@ -276,6 +276,28 @@ WHERE id = :watch_id;
 -- name: upsert-watch!
 INSERT INTO watch (id) VALUES (:watch_id) ON CONFLICT (id) DO NOTHING;
 
+-- name: project-watch-sweeps
+SELECT id AS watch_id, last_sweep_at FROM watch
+WHERE id IN (SELECT value FROM json_each(:jobs));
+
+-- name: project-watch-turns
+WITH watch_items AS (
+    SELECT watch_id, 'PRs' AS item_kind, turn FROM watch_observation
+    WHERE watch_id IN (SELECT value FROM json_each(:jobs))
+    UNION ALL
+    SELECT watch_id, 'spans' AS item_kind, turn FROM mend_observation
+    WHERE watch_id IN (SELECT value FROM json_each(:jobs))
+    UNION ALL
+    SELECT watch_id, 'tickets' AS item_kind, turn FROM ticket_observation
+    WHERE watch_id IN (SELECT value FROM json_each(:jobs))
+    UNION ALL
+    SELECT watch_id, 'tasks' AS item_kind, state AS turn FROM supervisor_task
+    WHERE closed_at IS NULL AND watch_id IN (SELECT value FROM json_each(:jobs))
+)
+SELECT watch_id, item_kind, turn, COUNT(*) AS total FROM watch_items
+GROUP BY watch_id, item_kind, turn
+ORDER BY watch_id, item_kind, turn;
+
 -- name: record-sweep!
 UPDATE watch SET last_sweep_at = :at, last_sweep_reason = :reason, last_error = :error
 WHERE id = :watch_id;
@@ -298,6 +320,24 @@ SELECT * FROM watch_case
 WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha
 ORDER BY attempt;
 
+-- name: latest-review-case-at-head?
+SELECT * FROM watch_case
+WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha
+ORDER BY attempt DESC LIMIT 1;
+
+-- name: published-review-cases-at-head
+SELECT * FROM watch_case
+WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha
+    AND review_id IS NOT NULL AND state IN ('posted', 'retired');
+
+-- name: review-cases-for-publication
+-- The review ID is forge-local. Match the URL too when both forge responses supplied it.
+SELECT * FROM watch_case
+WHERE
+    pr = :pr AND head_sha = :head_sha AND review_id = :review_id
+    AND (coalesce(review_url, '') = '' OR :review_url = '' OR review_url = :review_url)
+    AND state IN ('posted', 'retired');
+
 -- name: cases-for-pull
 SELECT * FROM watch_case
 WHERE watch_id = :watch_id AND pr = :pr
@@ -309,8 +349,8 @@ WHERE watch_id = :watch_id
 ORDER BY started_at DESC, activation_id DESC LIMIT :limit;
 
 -- name: insert-case!
-INSERT INTO watch_case (activation_id, watch_id, pr, head_sha, base_ref, base_sha, attempt, slot, state, started_at)
-VALUES (:activation_id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :attempt, :slot, 'running', :started_at);
+INSERT INTO watch_case (activation_id, watch_id, pr, head_sha, base_ref, base_sha, attempt, slot, state, started_at, patch_base_sha)
+VALUES (:activation_id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :attempt, :slot, 'running', :started_at, :patch_base_sha);
 
 -- name: insert-packet!
 INSERT INTO watch_packet (activation_id, graph_revision, persona_revision, actor, prompt)
@@ -327,7 +367,7 @@ WHERE id = :watch_id;
 -- name: finish-case!
 UPDATE watch_case SET
     state = :state, verdict = :verdict, review_id = :review_id, review_url = :review_url,
-    detail = :detail, finished_at = :finished_at
+    detail = :detail, finished_at = :finished_at, pr_detail = :pr_detail
 WHERE activation_id = :activation_id AND state = 'running';
 
 -- name: retire-cases!
@@ -343,7 +383,7 @@ ORDER BY started_at, activation_id;
 -- name: release-held!
 UPDATE watch_case SET
     state = :state, review_id = :review_id, review_url = :review_url,
-    detail = :detail, finished_at = :finished_at
+    detail = :detail, finished_at = :finished_at, pr_detail = :pr_detail
 WHERE activation_id = :activation_id AND state IN ('held', 'awaiting_ci');
 
 -- name: clear-observations!
@@ -496,8 +536,8 @@ LEFT JOIN supervisor_task_test_policy AS policy ON task.watch_id = policy.watch_
 WHERE task.watch_id = :watch_id AND task.task = :task;
 
 -- name: insert-supervisor-task!
-INSERT INTO supervisor_task (watch_id, task, title, brief, base, state, created_at, pr)
-VALUES (:watch_id, :task, :title, :brief, :base, 'open', :created_at, :pr);
+INSERT INTO supervisor_task (watch_id, task, title, brief, base, state, created_at, pr, plan_root_id)
+VALUES (:watch_id, :task, :title, :brief, :base, 'open', :created_at, :pr, :plan_root_id);
 
 -- name: allow-supervisor-task-tests!
 INSERT INTO supervisor_task_test_policy (watch_id, task) VALUES (:watch_id, :task);
@@ -520,6 +560,9 @@ SELECT * FROM supervisor_branch
 WHERE watch_id = :watch_id
 ORDER BY created_at, branch;
 
+-- name: supervisor-branch-owners
+SELECT watch_id FROM supervisor_branch WHERE branch = :branch ORDER BY watch_id;
+
 -- name: insert-supervisor-branch!
 INSERT OR IGNORE INTO supervisor_branch (watch_id, branch, base, sha, created_at)
 VALUES (:watch_id, :branch, :base, :sha, :created_at);
@@ -539,13 +582,18 @@ SELECT * FROM supervisor_event
 WHERE watch_id = :watch_id AND delivered_at IS NULL
 ORDER BY seq;
 
+-- name: pending-supervisor-wake?
+SELECT 1 AS found FROM supervisor_event
+WHERE watch_id = :watch_id AND delivered_at IS NULL AND ambient = 0
+LIMIT 1;
+
 -- name: insert-supervisor-event!
-INSERT INTO supervisor_event (watch_id, seq, at, text, ambient)
+INSERT INTO supervisor_event (watch_id, seq, at, text, ambient, plan_root_id)
 VALUES (
     :watch_id, (
         SELECT COALESCE(MAX(seq), 0) + 1 FROM supervisor_event
         WHERE watch_id = :watch_id
-    ), :at, :text, :ambient
+    ), :at, :text, :ambient, :plan_root_id
 );
 
 -- name: deliver-supervisor-events!
@@ -595,7 +643,7 @@ SELECT
     activation_id,
     finished_at
 FROM supervisor_head
-WHERE watch_id = :watch_id AND state <> 'running'
+WHERE watch_id = :watch_id AND state NOT IN ('running', 'hibernated')
 UNION ALL
 SELECT
     activation_id,
@@ -625,12 +673,12 @@ WHERE watch_id = :watch_id AND span = :span;
 
 
 -- name: put-scheduler-state!
-INSERT INTO scheduler_state (id, policy_revision, fault, slots, compute, slots_used, compute_used, at)
-VALUES (1, :policy_revision, :fault, :slots, :compute, :slots_used, :compute_used, :at)
+INSERT INTO scheduler_state (id, policy_revision, fault, slots, compute, slots_used, compute_used, at, usage)
+VALUES (1, :policy_revision, :fault, :slots, :compute, :slots_used, :compute_used, :at, :usage)
 ON CONFLICT (
     id) DO UPDATE SET policy_revision = excluded.policy_revision, fault = excluded.fault,
 slots = excluded.slots, compute = excluded.compute, slots_used = excluded.slots_used,
-compute_used = excluded.compute_used, at = excluded.at;
+compute_used = excluded.compute_used, at = excluded.at, usage = excluded.usage;
 
 -- name: clear-scheduler-requests!
 DELETE FROM scheduler_request;
@@ -1185,6 +1233,25 @@ WITH RECURSIVE equivalent (sha) AS (
 SELECT sha FROM equivalent
 WHERE sha <> :head_sha;
 
+-- name: equivalent-review-patch?
+-- Each publication proves equivalence from its recorded fork to its destination base,
+-- not necessarily from the patch the reviewer saw. Follow only matching patch endpoints.
+WITH RECURSIVE equivalent (head_sha, patch_base_sha) AS (
+    SELECT CAST(:head_sha AS TEXT), CAST(:patch_base_sha AS TEXT)
+    UNION
+    SELECT edge.head_sha, fork.fork_sha
+    FROM equivalent
+    INNER JOIN watch_rebase AS edge
+        ON edge.new_head_sha = equivalent.head_sha AND edge.base_sha = equivalent.patch_base_sha
+    INNER JOIN rebase_fork AS fork ON
+        fork.watch_id = edge.watch_id AND fork.pr = edge.pr
+        AND fork.head_sha = edge.head_sha AND fork.base_sha = edge.base_sha
+    WHERE edge.repo_key = :repo_key AND edge.pr = :pr AND edge.state = 'published' AND edge.patch_equivalent = 1
+)
+
+SELECT head_sha FROM equivalent
+WHERE head_sha = :reviewed_head_sha AND patch_base_sha = :reviewed_patch_base_sha;
+
 -- name: migration_0021_task_test_policy#
 CREATE TABLE supervisor_task_test_policy (
     watch_id TEXT NOT NULL,
@@ -1301,8 +1368,9 @@ SELECT head_sha FROM mend_case
 WHERE watch_id = :watch_id AND branch = :branch AND head_sha <> '';
 
 -- name: remember-rebase-fork!
-INSERT OR IGNORE INTO rebase_fork (watch_id, pr, head_sha, base_sha, fork_sha)
-VALUES (:watch_id, :pr, :head_sha, :base_sha, :fork_sha);
+INSERT INTO rebase_fork (watch_id, pr, head_sha, base_sha, fork_sha)
+VALUES (:watch_id, :pr, :head_sha, :base_sha, :fork_sha)
+ON CONFLICT (watch_id, pr, head_sha, base_sha) DO UPDATE SET fork_sha = excluded.fork_sha;
 
 -- name: rebase-fork?
 SELECT fork_sha FROM rebase_fork
@@ -1728,3 +1796,260 @@ CREATE TABLE workflow_future (
     activation_id TEXT PRIMARY KEY
 );
 CREATE INDEX workflow_futures_by_run ON workflow_future (run_id);
+-- name: migration_0034_scheduler_usage#
+ALTER TABLE scheduler_state ADD COLUMN usage TEXT NOT NULL DEFAULT '{}';
+
+-- name: migration_0037_review_merges#
+CREATE TABLE review_merge (
+    watch_id TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    method TEXT,
+    PRIMARY KEY (watch_id, pr)
+);
+
+-- name: recorded-pull-owners
+SELECT watch_id FROM supervisor_branch WHERE branch = :branch
+UNION
+SELECT watch_id FROM supervisor_task WHERE pr = :pr;
+
+-- name: record-review-merge!
+INSERT INTO review_merge (watch_id, pr, head_sha, base_ref, observed_at, method, title, opened_at, merged_at)
+VALUES (:watch_id, :pr, :head_sha, :base_ref, :observed_at, :method, :title, :opened_at, :merged_at)
+ON CONFLICT (watch_id, pr) DO UPDATE SET
+    title = COALESCE(NULLIF(review_merge.title, ''), excluded.title),
+    opened_at = COALESCE(review_merge.opened_at, excluded.opened_at),
+    merged_at = COALESCE(review_merge.merged_at, excluded.merged_at);
+
+-- name: review-merges
+SELECT * FROM review_merge
+WHERE watch_id = :watch_id
+ORDER BY observed_at DESC, pr DESC
+LIMIT :limit;
+
+-- name: migration_0038_review_findings#
+CREATE TABLE review_finding (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    review_id INTEGER NOT NULL,
+    finding_index INTEGER NOT NULL,
+    headline TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    files_json TEXT NOT NULL,
+    embedding_json TEXT,
+    embedding_space TEXT,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (repo, pr_number, review_id, finding_index)
+);
+CREATE INDEX review_findings_by_space ON review_finding (repo, pr_number, embedding_space, head_sha);
+
+CREATE TABLE review_finding_rejection (
+    activation_id TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+-- name: insert-review-finding!
+INSERT INTO review_finding (
+    repo, pr_number, head_sha, review_id, finding_index, headline, body_text,
+    files_json, embedding_json, embedding_space, recorded_at
+) VALUES (
+    :repo, :pr_number, :head_sha, :review_id, :finding_index, :headline, :body_text,
+    :files_json, :embedding_json, :embedding_space, :recorded_at
+) ON CONFLICT (repo, pr_number, review_id, finding_index) DO NOTHING;
+
+-- name: recorded-review-findings?
+SELECT 1 AS found FROM review_finding
+WHERE repo = :repo AND pr_number = :pr_number AND review_id = :review_id
+LIMIT 1;
+
+-- name: prior-review-findings
+SELECT * FROM review_finding
+WHERE repo = :repo AND pr_number = :pr_number AND embedding_space = :embedding_space
+AND head_sha <> :head_sha AND embedding_json IS NOT NULL
+ORDER BY recorded_at DESC, review_id DESC, finding_index;
+
+-- name: review-finding-rejection?
+SELECT * FROM review_finding_rejection WHERE activation_id = :activation_id;
+
+-- name: insert-review-finding-rejection!
+INSERT INTO review_finding_rejection (activation_id, watch_id, repo, pr_number, head_sha, detail_json, recorded_at)
+VALUES (:activation_id, :watch_id, :repo, :pr_number, :head_sha, :detail_json, :recorded_at)
+ON CONFLICT (activation_id) DO NOTHING;
+
+-- name: migration_0039_pr_status_projection#
+-- Last projection acknowledged by Forgejo. The verdicts themselves are observed separately.
+CREATE TABLE pr_status_projection (
+    watch_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    context TEXT NOT NULL,
+    state TEXT NOT NULL,
+    description TEXT NOT NULL,
+    target_url TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (watch_id, repo, pr, head_sha, context)
+);
+
+-- name: pr-status-projection?
+SELECT * FROM pr_status_projection
+WHERE watch_id = :watch_id AND repo = :repo AND pr = :pr AND head_sha = :head_sha AND context = :context;
+
+-- name: put-pr-status-projection!
+INSERT INTO pr_status_projection (watch_id, repo, pr, head_sha, context, state, description, target_url, updated_at)
+VALUES (:watch_id, :repo, :pr, :head_sha, :context, :state, :description, :target_url, :updated_at)
+ON CONFLICT (watch_id, repo, pr, head_sha, context) DO UPDATE SET
+    state = excluded.state, description = excluded.description,
+    target_url = excluded.target_url, updated_at = excluded.updated_at;
+
+-- name: migration_0041_auto_rebase#
+-- Claim before running Git. A crash after the claim is fail-closed for this exact snapshot.
+CREATE TABLE auto_rebase (
+    id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL,
+    watch_id TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
+    finished_at TEXT,
+    outcome TEXT CHECK (outcome IN ('rebased', 'conflict', 'noop', 'failed')),
+    detail TEXT,
+    new_head_sha TEXT,
+    UNIQUE (repo, pr, head_sha, base_sha)
+);
+
+-- name: claim-auto-rebase<!
+INSERT INTO auto_rebase (repo, watch_id, pr, head_sha, base_sha, attempted_at)
+VALUES (:repo, :watch_id, :pr, :head_sha, :base_sha, :at)
+ON CONFLICT (repo, pr, head_sha, base_sha) DO UPDATE SET
+    watch_id = excluded.watch_id, attempted_at = excluded.attempted_at,
+    finished_at = NULL, outcome = NULL, detail = NULL, new_head_sha = NULL
+-- Let already-open PRs retry the retired fork-point veto once after upgrade.
+WHERE auto_rebase.outcome = 'noop' AND auto_rebase.detail IN (
+    'no verified fork point: first observed base is not the merge base',
+    'no verified fork point: integration base dropped a previously seen tip'
+)
+RETURNING id;
+
+-- name: record-merge-replay-conflict<!
+-- A verified scratch replay is stronger evidence than an earlier inconclusive attempt.
+INSERT INTO auto_rebase (repo, watch_id, pr, head_sha, base_sha, attempted_at, finished_at, outcome, detail)
+VALUES (:repo, :watch_id, :pr, :head_sha, :base_sha, :at, :at, 'conflict', :detail)
+ON CONFLICT (repo, pr, head_sha, base_sha) DO UPDATE SET
+    watch_id = excluded.watch_id, finished_at = excluded.finished_at, outcome = excluded.outcome,
+    detail = excluded.detail
+WHERE auto_rebase.outcome IN ('failed', 'noop')
+RETURNING id;
+
+-- name: auto-rebase-conflict?
+SELECT 1 FROM auto_rebase
+WHERE repo = :repo AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha AND outcome = 'conflict';
+
+-- name: finish-auto-rebase!
+UPDATE auto_rebase
+SET finished_at = :at, outcome = :outcome, detail = :detail, new_head_sha = :new_head_sha
+WHERE id = :id;
+
+-- name: migration_0042_auto_rebase_first_base#
+-- Keep the first observed base for each immutable head and branch pairing. A
+-- rollback must not establish a new replay boundary for a previously seen head.
+CREATE TABLE auto_rebase_first_base (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    head_ref TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    PRIMARY KEY (repo, pr, head_ref, head_sha, base_ref)
+);
+
+-- Keep Forgejo base observations across head and eligibility changes.
+CREATE TABLE auto_rebase_observed_base (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    base_ref TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    PRIMARY KEY (repo, pr, base_ref, base_sha)
+);
+
+-- name: migration_0043_retire_auto_rebase_base_history#
+DROP TABLE auto_rebase_first_base;
+DROP TABLE auto_rebase_observed_base;
+
+-- name: migration_0044_plan_work_roots#
+ALTER TABLE supervisor_task ADD COLUMN plan_root_id TEXT;
+ALTER TABLE supervisor_event ADD COLUMN plan_root_id TEXT;
+
+-- name: migration_0045_review_patch_base#
+ALTER TABLE watch_case ADD COLUMN patch_base_sha TEXT;
+
+-- name: migration_0046_review_merge_facts#
+-- What the forge said about a merged pull request when the watch saw it merge: its title, so the
+-- scoreboard can name a landed change after the open-PR observation is gone, and when it was
+-- opened and merged. Rows from before this are NULL; readers fall back to the watch's own times.
+ALTER TABLE review_merge ADD COLUMN title TEXT;
+ALTER TABLE review_merge ADD COLUMN opened_at TEXT;
+ALTER TABLE review_merge ADD COLUMN merged_at TEXT;
+
+-- name: scoreboard-landed
+-- Include earlier observations of the same PR when another watch saw the merge more recently;
+-- the board consolidates those facts before assigning the PR to a window.
+SELECT
+    m.pr, m.title, m.merged_at, m.observed_at, m.opened_at,
+    (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = m.watch_id AND h.pr = m.pr) AS first_seen_at
+FROM review_merge m
+WHERE m.watch_id = :watch_id;
+
+-- name: scoreboard-open
+-- The review watch's in-scope open pull requests: whose turn it is and since when.
+SELECT
+    o.pr, o.title, o.turn, o.reason, o.since,
+    (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = o.watch_id AND h.pr = o.pr) AS first_seen_at
+FROM watch_observation o
+WHERE o.watch_id = :watch_id AND o.turn NOT IN ('out_of_scope', 'merged');
+
+-- name: scoreboard-reviews
+-- Only published verdicts count: workflow reviewer cases are reports, not separate rounds.
+-- Older workflow publications have no recorded timestamp; they still count as rounds.
+WITH published AS (
+    SELECT pr, activation_id AS id, review_id, verdict, finished_at AS published_at
+    FROM watch_case
+    WHERE watch_id = :watch_id AND state = 'posted'
+    UNION ALL
+    SELECT pr, id, json_extract(result_json, '$.review_id'), json_extract(result_json, '$.verdict'),
+           json_extract(result_json, '$.published_at')
+    FROM workflow_run
+    WHERE watch_id = :watch_id AND state = 'posted'
+)
+SELECT p.*,
+    (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = :watch_id AND h.pr = p.pr) AS first_seen_at
+FROM published p
+WHERE p.verdict IN ('approve', 'request_changes');
+
+-- name: scoreboard-watch-start?
+-- When the watch first saw anything: pull requests it found already open then have no true opening time.
+SELECT MIN(first_seen_at) AS first_seen_at FROM watch_head WHERE watch_id = :watch_id;
+
+-- name: migration_0047_auto_rebase_review_handoff#
+-- Host publication receipt, not a verdict or a cached status. Recheck the native review at use.
+ALTER TABLE auto_rebase ADD COLUMN approval_handoff_json TEXT;
+CREATE INDEX auto_rebase_review_output ON auto_rebase (repo, pr, new_head_sha, base_sha)
+WHERE outcome = 'rebased' AND approval_handoff_json IS NOT NULL;
+
+-- name: put-auto-rebase-review-handoff!
+UPDATE auto_rebase SET approval_handoff_json = :handoff
+WHERE id = :id AND outcome = 'rebased';
+
+-- name: auto-rebase-review-handoffs
+SELECT * FROM auto_rebase
+WHERE repo = :repo AND watch_id = :watch_id AND pr = :pr AND new_head_sha = :head_sha
+  AND base_sha = :base_sha AND outcome = 'rebased' AND approval_handoff_json IS NOT NULL;

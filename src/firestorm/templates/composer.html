@@ -1,0 +1,43 @@
+{% set initial_mode = default_mode|default('implementer') %}
+<form class="composer" id="composer">
+<input type="hidden" name="project" value="{{ project }}">
+<input type="hidden" name="mode" value="{{ initial_mode }}">
+<div class="slash-composer">
+  <textarea name="task" required rows="{{ 3 if project_bound else 4 }}" placeholder="{{ 'What should the agent do? Type / for commands and skills…' if project_bound else 'Start a session, or type / for commands and skills…' }}" aria-label="Task" aria-autocomplete="list" aria-controls="slash-menu" data-slash-url="/api/commands?project={{ project|urlencode }}"></textarea>
+  <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Commands and skills" hidden></div>
+</div>
+{% if not project_bound %}
+<div class="composer-template-row" id="template-row" hidden>
+{% if templates %}
+<label>Storm template
+<select name="template" class="composer-chip" aria-label="Storm template">
+  {% for tpl in templates %}<option value="{{ tpl['name'] }}">{{ tpl['name'] }} ({{ tpl['scope'] }})</option>{% endfor %}
+</select>
+</label>
+{% else %}
+<p class="muted">No storm templates are applied for {{ project }} yet.{% if selected_project and selected_project['stormfile_path'] %} Add <code>{{ selected_project['stormfile_path'] }}</code> on trunk{% else %} Configure a Stormfile path in <a href="/projects">Projects</a>{% endif %} or apply a global storm template first.</p>
+{% endif %}
+</div>
+{% endif %}
+<details class="composer-more"><summary>+ Readable paths</summary><textarea name="readable" rows="2" placeholder="One path per line the agent may read outside its checkout"></textarea></details>
+<div class="composer-bar">
+<div class="composer-settings">
+{% if not project_bound %}
+<div class="composer-options">
+<button type="button" class="composer-chip project-pick-open" title="The repository the agent works in"><span>{{ project }}</span><span aria-hidden="true">▾</span></button>
+<button type="button" class="composer-chip role-pick-open" title="How the agent works"><span>{{ modes[initial_mode]['label'] }}</span><span aria-hidden="true">▾</span></button>
+</div>
+{% endif %}
+<div class="composer-options composer-model-options">
+<select name="model" class="composer-chip" aria-label="Model and provider" title="{{ default_chat_model.provider }}/{{ default_chat_model.model }}">
+  <option value="{{ default_chat_model.provider }}/{{ default_chat_model.model }}">{{ default_chat_model.provider }}/{{ default_chat_model.model }}</option>
+</select>
+<select name="thinking" class="composer-chip" aria-label="Effort" title="Reasoning effort for this conversation">
+  {% for effort in effort_levels %}<option value="{{ effort }}"{% if effort == default_chat_model.thinking %} selected{% endif %}>{{ 'Extra high' if effort == 'xhigh' else effort|capitalize }} effort</option>{% endfor %}
+</select>
+</div>
+</div>
+<button type="submit">{{ 'Start chat' if project_bound else 'Start' }}</button>
+</div>
+<p class="composer-status muted" role="status"></p>
+</form>

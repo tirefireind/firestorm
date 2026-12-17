@@ -4,20 +4,36 @@
 INSERT INTO job (id, title, tracker, state, dispatch_managed)
 VALUES (:id, :title, :tracker, 'running', :dispatch_managed)
 ON CONFLICT (
-    id) DO UPDATE SET title = excluded.title,
+    id) DO UPDATE SET title = CASE WHEN job.title_pinned THEN job.title ELSE excluded.title END,
 dispatch_managed = MAX(job.dispatch_managed, excluded.dispatch_managed), updated_at = CURRENT_TIMESTAMP;
 
 -- name: job?
 SELECT * FROM job
 WHERE id = :id;
 
+-- name: set-job-title!
+UPDATE job SET title = :title, updated_at = CURRENT_TIMESTAMP
+WHERE id = :job_id AND NOT title_pinned AND title != :title;
+
+-- name: set-owner-job-title!
+UPDATE job SET title = COALESCE(:title, title), title_pinned = :pinned, updated_at = CURRENT_TIMESTAMP
+WHERE id = :job_id AND (title != COALESCE(:title, title) OR title_pinned != :pinned);
+
 -- name: set-job-state!
-UPDATE job SET state = :state, updated_at = CURRENT_TIMESTAMP
+UPDATE job SET
+    state = :state,
+    updated_at = CURRENT_TIMESTAMP,
+    state_changed_at = CASE WHEN state <> :state THEN CURRENT_TIMESTAMP ELSE state_changed_at END,
+    worktree_collected_at = CASE WHEN :state = 'running' THEN NULL ELSE worktree_collected_at END
 WHERE id = :job_id;
 
 -- name: set-job-project!
 UPDATE job SET project = :project, project_forge = NULLIF(:forge, '')
 WHERE id = :job_id;
+
+-- name: set-job-parent!
+UPDATE job SET parent_job_id = :parent_job_id
+WHERE id = :job_id AND parent_job_id IS NULL;
 
 -- name: jobs
 SELECT
@@ -28,10 +44,11 @@ SELECT
     ) AS session_count
 FROM job AS j
 WHERE
-    :include_conversations OR NOT EXISTS (
+    substr(j.tracker, 1, 5) != 'tank:'
+    AND (:include_conversations OR NOT EXISTS (
         SELECT 1 FROM conversation AS c
         WHERE c.job_id = j.id
-    )
+    ))
 ORDER BY j.updated_at DESC;
 
 -- name: register-session!
@@ -52,7 +69,7 @@ END;
 UPDATE agent_session SET
     status = :status,
     ended_at = CASE
-        WHEN :status != 'archived' THEN NULL
+        WHEN :status NOT IN ('archived', 'hibernated') THEN NULL
         ELSE COALESCE(ended_at, :ended_at, CURRENT_TIMESTAMP)
     END
 WHERE id = :id;
@@ -94,6 +111,11 @@ SELECT
 FROM agent_session AS s LEFT JOIN agent_identity AS i ON s.id = i.session_id
 WHERE s.job_id = :job_id
 ORDER BY s.id;
+
+-- name: job-has-session-persona?
+SELECT EXISTS (
+    SELECT 1 FROM agent_session WHERE job_id = :job_id AND persona = :persona
+) AS present;
 
 -- name: job-sessions-with-activity
 -- Each of a job's sessions, its agent, when it last did anything, and what of it needs the owner.
@@ -201,3 +223,19 @@ WHERE id = :id;
 SELECT * FROM agent_session
 WHERE job_id = :job_id AND status = 'running'
 ORDER BY id LIMIT 1;
+
+-- name: scoreboard-sessions
+-- Agent sessions started in each UTC hour since :since, by persona. started_at is SQLite's
+-- `YYYY-MM-DD HH:MM:SS`; :since is ISO, so the space becomes a T before comparing.
+SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, persona, COUNT(*) AS started
+FROM agent_session
+WHERE replace(started_at, ' ', 'T') >= :since
+GROUP BY hour, persona
+ORDER BY hour, persona;
+
+-- name: scoreboard-live-sessions
+-- Agent sessions running now, by persona.
+SELECT persona, COUNT(*) AS running
+FROM agent_session
+WHERE status = 'running' AND ended_at IS NULL
+GROUP BY persona;

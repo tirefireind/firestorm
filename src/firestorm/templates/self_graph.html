@@ -1,3 +1,16 @@
-{# A job an applied bundle names, drawn from its self-graph: the SVG where Graphviz is installed, the
-   contract of each minion it is or reaches, the actions its Stormfile adds, and the graph as its agent reads it. #}
-{% if self_graph %}<section class="self-graph" aria-label="Storm graph"><h2>Storm graph</h2><p class="muted">{{ self_graph['rule'] }} · from the applied bundle {{ self_graph['manifest_id'][:19] }}{% if self_graph['actors'] %} · runs {{ self_graph['actors']|join(', ') }}{% endif %}</p>{% if self_graph['svg'] %}<div class="graph-wrap">{{ self_graph['svg']|safe }}</div>{% endif %}<ul class="contracts">{% for contract in self_graph['contracts'] %}<li>{{ contract }}</li>{% endfor %}</ul>{% if self_graph.get('actions') %}<h3>Its own actions</h3><ul class="own-actions">{% for entry in self_graph['actions'] %}<li><code>{{ entry['name'] }}</code>({{ entry['takes']|join('; ') }}): {{ entry['doc'] }}</li>{% endfor %}</ul>{% endif %}<details{% if not self_graph['svg'] %} open{% endif %}><summary>As its agent reads it</summary><pre>{{ self_graph['ascii'] }}</pre></details></section>{% endif %}
+{# An applied job's graph and contracts. DOT and the inspector use the same node and edge IDs. #}
+{% import "graph_svg.html" as drawing %}
+{% if self_graph %}
+<section class="self-graph" aria-label="Storm graph" data-storm-graph data-job-id="{{ job['id'] }}" data-events-url="/api/events">
+  <p class="muted">{{ self_graph['rule'] }} · from the applied bundle {{ self_graph['manifest_id'][:19] }}{% if self_graph['actors'] %} · runs {{ self_graph['actors']|join(', ') }}{% endif %}</p>
+  <p class="muted">Select a node to inspect its live activity. <a href="/events?{{ {'job_id': job['id']}|urlencode }}">All storm events →</a></p>
+  <script type="application/json" data-graph-metadata>{{ {'nodes': self_graph['nodes'], 'edges': self_graph['edges']}|tojson }}</script>
+  {% if self_graph['svg'] %}{{ drawing.graph(self_graph['svg'], self_graph.get('svg_tall')) }}{% endif %}
+  <ul class="graph-node-list"{% if self_graph['svg'] %} hidden{% endif %} aria-label="Graph nodes">
+    {% for id, node in self_graph['nodes'].items() %}<li><button type="button" data-graph-node="{{ id }}" aria-expanded="false" aria-controls="drawer">{{ node.label|replace('\n', ' · ') }}</button><span data-node-badge aria-hidden="true"></span></li>{% endfor %}
+  </ul>
+  <ul class="contracts">{% for contract in self_graph['contracts'] %}<li>{{ contract }}</li>{% endfor %}</ul>
+  {% if self_graph.get('actions') %}<h3>Its own actions</h3><ul class="own-actions">{% for entry in self_graph['actions'] %}<li><code>{{ entry['name'] }}</code>({{ entry['takes']|join('; ') }}): {{ entry['doc'] }}</li>{% endfor %}</ul>{% endif %}
+  <details{% if not self_graph['svg'] %} open{% endif %}><summary>As its agent reads it</summary><pre>{{ self_graph['ascii'] }}</pre></details>
+</section>
+{% endif %}

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from firestorm.watch.forgejo import PullRequest, Review, parse_pull, parse_review
+from firestorm.watch.forgejo import Forgejo, PullRequest, Review, parse_pull, parse_review
 from firestorm.watch.policy import (
     AUTHOR,
     DIRECTOR,
@@ -149,6 +149,29 @@ def test_an_equivalent_head_carries_only_a_still_valid_approval() -> None:
     assert decision([approval, review("REQUEST_CHANGES", HEAD, at=4)]).turn == AUTHOR
 
 
+def test_an_inapplicable_carried_approval_does_not_revive_an_older_one() -> None:
+    newer = review("APPROVED", OLD, at=3)
+    older = review("APPROVED", OLDER)
+
+    checked = []
+
+    def applies(candidate):
+        checked.append(candidate)
+        return candidate == older
+
+    def decision(reviews):
+        return decide(
+            PR, reviews, first_seen=QUIET, cases=(), now=NOW, policy=POLICY,
+            equivalent_heads={OLD, OLDER}, approval_applies=applies,
+        )
+
+    rejected = decision([newer, older])  # Intentionally unsorted.
+    assert rejected.dispatch and rejected.last_reviewed_sha == OLD
+    assert decision([newer, older, review("APPROVED", HEAD, at=2)]).turn == DIRECTOR
+    assert decision([newer, older, review("REQUEST_CHANGES", HEAD, at=2)]).turn == AUTHOR
+    assert checked == [newer]  # Neither the older nor the exact-head verdict is checked.
+
+
 def test_verdict_selection_can_only_choose_observed_head_or_patch_equivalent_reviews() -> None:
     older = review("APPROVED", OLD)
     current = review("COMMENT", HEAD, at=1)
@@ -262,3 +285,24 @@ def test_forge_payloads_parse_to_the_fields_the_policy_reads() -> None:
     assert parse_review({"id": 3, "state": "APPROVED", "commit_id": HEAD, "user": None}) is None
     parsed = parse_review({"id": 3, "state": "APPROVED", "commit_id": HEAD, "user": {"login": "claude-reviewer"}})
     assert (parsed.user, parsed.commit_id, parsed.dismissed) == ("claude-reviewer", HEAD, False)
+
+
+def test_mergeability_must_be_confirmed_by_forgejo() -> None:
+    assert not parse_pull({"number": 7}).mergeable
+    assert not parse_pull({"number": 7, "mergeable": None}).mergeable
+    assert parse_pull({"number": 7, "mergeable": True}).mergeable
+
+
+def test_forgejo_squash_merge_pins_the_head_and_explicitly_deletes_the_branch(monkeypatch) -> None:
+    forge = Forgejo("https://forge", "o/r", "test")
+    calls = []
+    monkeypatch.setattr(forge, "_call", lambda method, path, **kwargs: calls.append((method, path, kwargs["body"])))
+    forge.merge(7, head_sha=HEAD, message="", style="squash", delete_branch_after_merge=True)
+    assert calls == [
+        ("POST", "/repos/o/r/pulls/7/merge", {
+            "Do": "squash",
+            "head_commit_id": HEAD,
+            "merge_message_field": "",
+            "delete_branch_after_merge": True,
+        }),
+    ]

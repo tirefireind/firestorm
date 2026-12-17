@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from functools import cache
 
-from firestorm.statechart import DecisionTrace, StateChart
+from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.ci_triage import TriageResult
 from firestorm.watch.forgejo import PullRequest
 from firestorm.watch.midden import Span
@@ -205,6 +205,7 @@ def _pull(pr: RepairPull, span: Span, now: datetime, policy: MendPolicy) -> dict
 
 
 def _decision(chart: StateChart, result: dict) -> MendDecision:
+    validate_turn_result(result)
     return MendDecision(
         result["turn"],
         result["reason"],
@@ -217,11 +218,17 @@ def _decision(chart: StateChart, result: dict) -> MendDecision:
     )
 
 
-def scope(span: Span, *, policy: MendPolicy, chart: StateChart | None = None) -> MendDecision | None:
+def scope(
+    span: Span, *, policy: MendPolicy, chart: StateChart | None = None,
+    observe: Callable[[DecisionTrace], None] | None = None,
+) -> MendDecision | None:
     """Check chart scope before fetching pull requests for the span."""
     chart = chart or _mend_chart()
     result = chart.decide({**_span(span, None, policy), "scope_only": True}, _policy(policy))
-    return None if result.get("action") == "observe" else _decision(chart, result)
+    decision = None if result.get("action") == "observe" else _decision(chart, result)
+    if observe is not None:
+        observe(chart.trace(result))
+    return decision
 
 
 def decide(

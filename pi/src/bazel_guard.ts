@@ -17,7 +17,7 @@ function preferences(): Preferences {
 		p.exclude_build_tags.some((t: unknown) => typeof t !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(t))))) throw new Error("Invalid Firestorm command guard");
 	return p;
 }
-const INVOCATION = /\bbazel(?:isk)?((?:\s+-\S+)*)\s+([a-z][a-z_-]*)\b/g;
+const INVOCATION = /\bbazel(?:isk)?((?:\s+-\S+)*?)\s+(--version(?=\s|[;&|<>]|$)|[a-z][a-z_-]*\b)/g;
 const END = /&&|\|\||;|\||\n|(?<![>&<0-9])&(?![&>])/g;
 const START = /&&|\|\||;|\||\n/g;
 const ENVIRONMENT = /(?:^|\s)(?:export\s+)?(?:HOME|BAZEL_[A-Z0-9_]*)=/;
@@ -35,7 +35,8 @@ export const BACKGROUND_REFUSED = "Bazel run in the background (nohup, setsid or
 
 /** Check shared-capacity constraints before applying the selected tag exclusions. */
 export function checkInvocation(startup: string[], verb: string, args: string[], policy = preferences()): { args: string[] } | { refused: string } {
-	if (startup.length) return { refused: STARTUP_REFUSED };
+	// Bazel's standalone version flag exits without starting or moving a server.
+	if (startup.length || (verb === "--version" && args.length)) return { refused: STARTUP_REFUSED };
 	if (FORBIDDEN_VERBS.has(verb)) return { refused: VERB_REFUSED };
 	const end = args.indexOf("--");
 	const own = end < 0 ? args : args.slice(0, end), program = end < 0 ? [] : args.slice(end);

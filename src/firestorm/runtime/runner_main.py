@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 
-from firestorm.bundles.personas import ALL_ROLES
-from firestorm.runtime.runner_host import RunnerHost, run_host
+from firestorm.runtime.roles import RUNNER_ROLES
+from firestorm.runtime.runner_host import IDLE_COMPACTION_SECONDS, MIN_COMPACTION_TOKENS, RunnerHost, run_host
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--activation-id", required=True)
-    parser.add_argument("--role", choices=list(ALL_ROLES), default="mender")
+    parser.add_argument("--role", choices=RUNNER_ROLES, default="mender")
     parser.add_argument("--task-ref")
     parser.add_argument("--cwd", required=True, type=Path)
     parser.add_argument("--session-dir", required=True, type=Path)
@@ -29,10 +30,24 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--request-parameters-json", default="{}")
     parser.add_argument("--budget-json", default="{}")
     parser.add_argument("--tool-timeouts-json", default="{}")
+    parser.add_argument(
+        "--idle-compaction-seconds",
+        type=float,
+        default=os.environ.get("FIRESTORM_IDLE_COMPACTION_SECONDS", IDLE_COMPACTION_SECONDS),
+        help="seconds of idle before compaction; zero disables Firestorm compaction",
+    )
+    parser.add_argument(
+        "--min-compaction-tokens",
+        type=int,
+        default=os.environ.get("FIRESTORM_MIN_COMPACTION_TOKENS", MIN_COMPACTION_TOKENS),
+        help="minimum current Pi context tokens for Firestorm compaction",
+    )
     parser.add_argument("--resume-runner", action="store_true", help="resume a stopped runner and its saved Pi session")
+    parser.add_argument("--start-idle", action="store_true", help="continue a conversation without an initial prompt")
     parser.add_argument(
         "--bazel-cache-dir", type=Path, help="critic and mender only: Bazel output root shared by a watch"
     )
+    parser.add_argument("--ci-diagnostics", action="store_true", help="expose CI diagnostics to this source role")
     parser.add_argument("--cache-root", type=Path, help="instance cache root for shared checkout tools")
     parser.add_argument(
         "--readable-path",
@@ -65,6 +80,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--forge-file", type=Path, help="source roles only: private JSON file with forge credentials and runner secrets"
     )
+    parser.add_argument("--local-only", action="store_true", help="fork: no forge credentials or shared Git config")
     return parser
 
 
@@ -84,14 +100,19 @@ async def _run(args: argparse.Namespace) -> None:
         request_parameters_json=args.request_parameters_json,
         budget_json=args.budget_json,
         tool_timeouts_json=args.tool_timeouts_json,
+        idle_compaction_seconds=args.idle_compaction_seconds,
+        min_compaction_tokens=args.min_compaction_tokens,
         allow_restart=args.resume_runner,
+        start_idle=args.start_idle,
         role=args.role,
         task_ref=args.task_ref,
         bazel_cache_dir=args.bazel_cache_dir,
         cache_root=args.cache_root,
         readable_paths=tuple(args.readable_path),
         forge_file=args.forge_file,
+        local_only=args.local_only,
         ledger_home=args.ledger_home,
+        ci_diagnostics=args.ci_diagnostics,
         agent_id=args.agent_id,
         ship_when_green=args.ship_when_green,
         checks_json=args.worker_checks,

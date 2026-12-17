@@ -23,7 +23,11 @@
   const count = document.createElement('span');
   count.className = 'notification-count';
   count.textContent = '0';
-  toggle.append(label, count);
+  // The kit's bell (tfi.css .tfi-bell): the phone top bar shows it in place of the word.
+  const bell = document.createElement('span');
+  bell.className = 'tfi-bell';
+  bell.setAttribute('aria-hidden', 'true');
+  toggle.append(bell, label, count);
 
   const panel = document.createElement('section');
   panel.id = 'notification-panel';
@@ -47,20 +51,9 @@
   let currentItems = [];
   const dismissed = new Set();
 
-  function setOpen(open) {
-    panel.hidden = !open;
-    toggle.setAttribute('aria-expanded', String(open));
-  }
-  toggle.addEventListener('click', () => setOpen(panel.hidden));
-  document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !panel.hidden) {
-      setOpen(false);
-      toggle.focus();
-    }
-  });
-  document.addEventListener('click', event => {
-    if (!panel.hidden && !anchor.contains(event.target)) setOpen(false);
-  });
+  // Opening, closing, Escape, outside taps and one-sheet-at-a-time are sheets.js's, shared with
+  // every other sheet a button opens (the phone bar's page-controls gear).
+  window.FirestormSheet.attach(toggle, panel);
 
   function render(items) {
     items = items.filter(item => !dismissed.has(item.id));
@@ -90,12 +83,13 @@
         title.textContent = item.title;
         link.append(title);
         const meta = document.createElement('small');
-        const source = item.state === 'incident' ? 'Agent session' : 'Question from';
+        const standalone = item.state !== 'awaiting_owner';
+        const source = item.state === 'notification' ? `${item.severity} · Agent session` :
+          item.state === 'incident' ? 'Agent session' : 'Question from';
         meta.textContent = item.url.startsWith('/conversations/') ? `${source} ${item.session_id}` :
           `${item.job_id} · ${source.toLowerCase()} ${item.session_id}`;
         detail.append(link, meta);
-        const incident = item.state === 'incident';
-        if (incident) {
+        if (standalone) {
           const question = document.createElement('p');
           question.textContent = item.question;
           detail.insertBefore(question, meta);
@@ -107,8 +101,8 @@
         }
         const button = document.createElement('button');
         button.type = 'button';
-        button.textContent = incident ? 'Dismiss' : 'X';
-        if (!incident) {
+        button.textContent = standalone ? 'Dismiss' : 'X';
+        if (!standalone) {
           button.className = 'pane-close';
           button.title = 'Dismiss notification';
           button.setAttribute('aria-label', 'Dismiss notification');
@@ -124,22 +118,7 @@
         ? `Needs your attention: ${arrivals[0].title}`
         : `${arrivals.length} new agent notifications need your attention.`;
     }
-    syncFlowAttention(items);
     window.dispatchEvent(new CustomEvent('firestorm:notifications', {detail: {items}}));
-  }
-
-  // Every flow's badge in the sidebar counts the same items as the bell, so answering or ignoring
-  // a question clears it where it was asked without a reload.
-  function syncFlowAttention(items) {
-    const byFlow = new Map();
-    for (const item of items) if (item.job_id) byFlow.set(item.job_id, (byFlow.get(item.job_id) || 0) + 1);
-    for (const flow of document.querySelectorAll('.sidebar-entry[data-flow-id]')) {
-      const badge = flow.querySelector(':scope > a .flow-attention');
-      if (!badge) continue;
-      const pending = byFlow.get(flow.dataset.flowId) || 0;
-      badge.textContent = pending ? String(pending) : '';
-      badge.hidden = !pending;
-    }
   }
 
   panel.addEventListener('click', async event => {
@@ -162,7 +141,11 @@
     }
   });
 
-  window.liveFeed('/ws/notifications', {
-    message: packet => { if (packet.type === 'notifications') render(packet.items); },
+  const sidebar = document.querySelector('.sidebar-projects[data-refresh]');
+  window.liveFeed(sidebar ? '/ws/notifications?sidebar=1' : '/ws/notifications', {
+    message: packet => {
+      if (packet.type === 'notifications') render(packet.items);
+      else if (packet.type === 'sidebar_changed') window.dispatchEvent(new Event('firestorm:sidebar'));
+    },
   });
 })();

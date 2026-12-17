@@ -6,20 +6,36 @@ import argparse
 import asyncio
 import fcntl
 import json
+import logging
 import os
+import sqlite3
 import sys
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from firestorm.bundles.binding import active_manifest, standing_targets
+from firestorm.bundles.reconcile import reconcile_projects, refresh_project_directions
 from firestorm.driver.notifications import NotificationDelivery, validate_notification_url
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.mailbox_host import MailboxHost
 from firestorm.runtime.activation import ActivationManager
 from firestorm.store import Store, dispatched
 from firestorm.watch.cases import record_queue
 from firestorm.watch.config import TRACKER_BY_KIND
+from firestorm.watch.lifecycle import collect_worktrees, seconds
+from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
+from firestorm.watch.tanks import TankService
+from firestorm.watch.timer_service import TimerService
+from firestorm.watch.tuner import Advisor, observe_slots
+from firestorm.watch.webhook_service import WebhookService
+
+_LOG = logging.getLogger(__name__)
+_DIRECTION_REFRESH_INTERVAL = 60.0
 
 
 def _config(path: Path) -> tuple[Path, Path, dict[str, Any] | None]:
@@ -32,7 +48,8 @@ def _config(path: Path) -> tuple[Path, Path, dict[str, Any] | None]:
         raise ValueError("legacy PR1089 campaigns are no longer supported; configure source-driven watches")
     if not data.get("web_state"):
         raise ValueError("dispatch configuration requires web_state")
-    web_state = Path(data["web_state"]).expanduser().resolve()
+    # The artifact directory is relative to the configured database path, even if the file is a symlink.
+    web_state = Path(data["web_state"]).expanduser().absolute()
     notification_webhook = data.get("notification_webhook")
     if notification_webhook is not None:
         if not isinstance(notification_webhook, dict) or set(notification_webhook) != {"url", "console_url"}:
@@ -47,6 +64,26 @@ def _source_jobs(web_store: Store) -> list[str]:
     return sorted(row["id"] for row in web_store.jobs(include_conversations=True) if dispatched(row["tracker"]))
 
 
+async def _sleep_or_wake(wake_file: Path, interval: float) -> None:
+    """Sleep up to `interval` seconds, returning early within ~0.25s if `wake_file` is touched."""
+    try:
+        before = wake_file.stat().st_mtime_ns
+    except OSError:
+        before = 0
+    deadline = asyncio.get_running_loop().time() + interval
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(0.25, remaining))
+        try:
+            after = wake_file.stat().st_mtime_ns
+        except OSError:
+            after = 0
+        if after != before:
+            return
+
+
 def _register_applied_jobs(web_store: Store, instance_root: Path) -> None:
     for config, found in standing_targets(instance_root).values():
         web_store.register_bundle_job(
@@ -56,6 +93,26 @@ def _register_applied_jobs(web_store: Store, instance_root: Path) -> None:
             project=config.repo,
             forge=config.forgejo_url,
         )
+
+
+def _maintain_directions(web_state: Path, instance_root: Path, stop: Event, *, once: bool) -> None:
+    """One background sweep at a time, with a cooldown measured from completion."""
+    while not stop.is_set():
+        try:
+            # Do not share the dispatch tick's SQLite connection or hold a transaction over Git.
+            store = Store(web_state, seed_demo=False, migrate=False)
+            with closing(store.db):
+                for project in store.projects():
+                    if stop.is_set():
+                        return
+                    try:
+                        refresh_project_directions(store, project, instance_root)
+                    except Exception:  # noqa: BLE001 - One project's optional advice must not stop the sweep.
+                        _LOG.exception("Direction refresh failed for %s", project["name"])
+        except Exception:  # noqa: BLE001 - Retry a failed sweep without taking down dispatch.
+            _LOG.exception("Could not enumerate projects for direction refresh")
+        if once or stop.wait(_DIRECTION_REFRESH_INTERVAL):
+            return
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -71,15 +128,20 @@ async def _run(args: argparse.Namespace) -> int:
             if os.environ.get("FIRESTORM_WORKSPACE_ROOT")
             else Path(__file__).resolve().parents[5]
         )
+        worktree_ttl = seconds(os.environ, "FIRESTORM_DONE_WORKTREE_TTL_SECONDS", 24 * 60 * 60)
+        migrate = os.environ.get("FIRESTORM_SCHEMA_MANAGED") != "1"
+        store = DispatchStore(instance_root / "dispatch.sqlite3", migrate=migrate)
+        web_store = Store(web_state, seed_demo=False, migrate=migrate)
         runner_bin = os.environ.get("FIRESTORM_RUNNER_BIN")
         manager = ActivationManager(
             instance_root=instance_root,
             runner_command=[runner_bin] if runner_bin else ["bazel", "run", "//projects/firestorm:runner", "--"],
+            artifact_root=web_store.artifact_root,
             workspace_root=repo_root,
         )
-        migrate = os.environ.get("FIRESTORM_SCHEMA_MANAGED") != "1"
-        store = DispatchStore(instance_root / "dispatch.sqlite3", migrate=migrate)
-        web_store = Store(web_state, seed_demo=False, migrate=migrate)
+        timers = TimerService(store.db, instance_root)
+        mailbox_host = MailboxHost(store.watches.mailbox, web_store, instance_root)
+        repair_delivery = ReviewRepairDelivery(web_store, store.watches, instance_root)
         notifier = (
             NotificationDelivery(
                 web_store,
@@ -90,19 +152,45 @@ async def _run(args: argparse.Namespace) -> int:
             if notification_webhook
             else None
         )
+        tanks = TankService(web_store, manager, instance_root, pi=os.environ.get("FIRESTORM_PI", "pi"))
         watch_services: dict[str, WatchService] = {}
+        webhooks = WebhookService(web_store, instance_root)
         scheduler = Scheduler(
             policy_source=lambda: (lambda row: (row["revision"], row["source"]))(web_store.instance_bundle()),
             record=lambda state, waiting: record_queue(store.watches, state, waiting),
         )
+        advisor = Advisor(web_store)
+        stop_directions = Event()
+        direction_worker = asyncio.create_task(
+            asyncio.to_thread(_maintain_directions, web_state, instance_root, stop_directions, once=args.once)
+        )
         try:
             print(json.dumps({"ready": "dispatch"}), flush=True)
             applied = None
+            last_reconcile = 0.0
+            last_maintenance: float | None = None
+            loop = asyncio.get_running_loop()
             while True:
+                tanks.tick()
+                now_mono = loop.time()
+                if last_maintenance is None or now_mono - last_maintenance >= 3600.0:
+                    store.maintenance()
+                    last_maintenance = now_mono
+                if now_mono - last_reconcile >= 60.0:
+                    for outcome in reconcile_projects(web_store, instance_root, fetch=True):
+                        if outcome.get("status") in ("installed", "error"):
+                            print(json.dumps({"reconcile": outcome}), flush=True)
+                    last_reconcile = now_mono
                 seen = active_manifest(instance_root)
                 if seen != applied:
                     _register_applied_jobs(web_store, instance_root)
+                    timers.refresh()
                     applied = seen
+                for outcome in timers.run_once(datetime.now(UTC)):
+                    failed = "error" in outcome
+                    print(json.dumps(outcome), file=sys.stderr if failed else sys.stdout, flush=True)
+                    if failed and args.once:
+                        return 1
                 for job_id in _source_jobs(web_store):
                     if job_id not in watch_services:
                         watch_services[job_id] = WatchService(
@@ -124,15 +212,56 @@ async def _run(args: argparse.Namespace) -> int:
                         )
                         if args.once:
                             return 1
-                if watch_services:
-                    try:
-                        started = await scheduler.grant(watch_services)
-                        if started:
-                            print(json.dumps({"admitted": started}), flush=True)
-                    except Exception as exc:
-                        print(json.dumps({"scheduler_error": str(exc)}), file=sys.stderr, flush=True)
-                        if args.once:
+                try:
+                    for outcome in webhooks.run_once():
+                        failed = outcome["status"] == "failed"
+                        print(json.dumps(outcome), file=sys.stderr if failed else sys.stdout, flush=True)
+                        if failed and args.once:
                             return 1
+                except sqlite3.Error as exc:
+                    print(json.dumps({"ingress_error": type(exc).__name__}), file=sys.stderr, flush=True)
+                    if args.once:
+                        return 1
+                try:
+                    collected = await collect_worktrees(web_store, manager, instance_root, worktree_ttl)
+                    if collected:
+                        print(json.dumps({"worktree_gc": collected}), flush=True)
+                except Exception as exc:
+                    print(json.dumps({"worktree_gc_error": str(exc)}), file=sys.stderr, flush=True)
+                    if args.once:
+                        return 1
+                try:
+                    started = await scheduler.grant(watch_services)
+                    if started:
+                        print(json.dumps({"admitted": started}), flush=True)
+                except Exception as exc:
+                    print(json.dumps({"scheduler_error": str(exc)}), file=sys.stderr, flush=True)
+                    if args.once:
+                        return 1
+                else:
+                    if not scheduler.fault:
+                        now = datetime.now(UTC)
+                        try:
+                            advisor.run(
+                                scheduler.policy,
+                                scheduler.revision,
+                                now,
+                                lambda: observe_slots(instance_root, web_store, watch_services, scheduler, now),
+                            )
+                        except Exception as exc:  # noqa: BLE001 -- advisory failures must not interrupt dispatch
+                            print(json.dumps({"tuner_error": str(exc)[:300]}), file=sys.stderr, flush=True)
+                try:
+                    await repair_delivery.run_once()
+                except Exception as exc:  # noqa: BLE001 -- an outbox failure must not stop other dispatch work
+                    print(json.dumps({"pr_repair_delivery_error": str(exc)}), file=sys.stderr, flush=True)
+                    if args.once:
+                        return 1
+                try:
+                    await mailbox_host.run_once()
+                except Exception as exc:
+                    print(json.dumps({"mailbox_error": str(exc)}), file=sys.stderr, flush=True)
+                    if args.once:
+                        return 1
                 if notifier:
                     try:
                         deliveries = await notifier.run_once()
@@ -144,10 +273,15 @@ async def _run(args: argparse.Namespace) -> int:
                             return 1
                 if args.once:
                     return 0
-                await asyncio.sleep(args.interval)
+                await _sleep_or_wake(instance_root / "dispatch.wake", args.interval)
         finally:
-            store.db.close()
-            web_store.db.close()
+            if not args.once:
+                stop_directions.set()
+            try:
+                await asyncio.gather(direction_worker, tanks.close())
+            finally:
+                store.db.close()
+                web_store.db.close()
 
 
 def main() -> int:

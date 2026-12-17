@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from firestorm.chat_models import validate_chat_model
+from firestorm.titles import MAX_JOB_TITLE
 from firestorm.watch.efficacy import Thresholds
 from firestorm.watch.mend_policy import MendPolicy
 from firestorm.watch.policy import Policy
@@ -32,6 +33,32 @@ from firestorm.watch.policy import Policy
 REVIEW, MEND, LEDGER, CHIT = "forgejo_pull_requests", "midden_flake_spans", "sinbin_ledger", "chit_frontier"
 SUPERVISE = "supervisor"
 DEFAULT_MERGE_MODE = "auto"
+AUTO_MERGE_METHODS = ("squash", "merge", "rebase", "rebase-merge", "fast-forward-only")
+
+
+def human_gated_ref(ref: str, trusted_ref: str) -> bool:
+    return ref.removeprefix("refs/heads/") in {"trunk", trusted_ref.removeprefix("refs/heads/")}
+
+
+def validate_auto_merge_bases(bases: tuple[str, ...] | list[str], trusted_ref: str) -> None:
+    if not isinstance(bases, (list, tuple)) or not all(isinstance(base, str) and base for base in bases):
+        raise ValueError("auto_merge_bases must be a list of branch names")  # noqa: TRY004
+    for base in bases:
+        if human_gated_ref(base, trusted_ref):
+            raise ValueError(
+                f"auto_merge_bases must not include human-gated branch {base!r} (trusted_ref: {trusted_ref!r})"
+            )
+
+
+def validate_auto_rebase_bases(bases: list[str] | tuple[str, ...], merge_bases: list[str] | tuple[str, ...]) -> None:
+    if not isinstance(bases, (list, tuple)):
+        raise ValueError("auto_rebase_bases must be a list or tuple")  # noqa: TRY004
+    if not all(isinstance(base, str) and base for base in bases):
+        raise ValueError("auto_rebase_bases entries must be nonempty branch names")
+    if not set(bases).issubset(merge_bases):
+        raise ValueError("auto_rebase_bases must be a subset of auto_merge_bases")
+
+
 # Old saved source options may omit the prefix while repair branches already exist.
 _LEGACY_BRANCH_PREFIXES = json.loads(files("firestorm").joinpath("charts", "legacy_branch_prefixes.json").read_text())
 
@@ -113,7 +140,10 @@ _SUPERVISE_OPTIONAL = {
     "template",
     "chat_model",
     "initial_prompt",
+    "text_only",
 }
+#: Machine callers can submit untrusted text without granting model tools.
+TEXT_ONLY_MODE = "text-only"
 #: A prime's numbered subgoals: acceptance criteria or guardrails the director adds to its goal.
 MAX_SUBGOALS, MAX_SUBGOAL = 20, 500
 #: The minions a prime can bring online: implementers for its tasks (and their follow-ups), and the
@@ -121,7 +151,7 @@ MAX_SUBGOALS, MAX_SUBGOAL = 20, 500
 MINIONS = ("mend", "rebase")
 #: The longest goal a supervisor is given: it is part of its workflow revision.
 MAX_GOAL = 32768
-MAX_SUPERVISOR_TITLE = 120
+MAX_SUPERVISOR_TITLE = MAX_JOB_TITLE
 _CREDENTIAL = r"env:[A-Z][A-Z0-9_]*|op://\S.*"
 
 
@@ -170,6 +200,9 @@ class WatchConfig:
     max_nudges: int = 2
     dry_run: bool = False
     sign_reviews: bool = True
+    auto_merge_bases: tuple[str, ...] = ()
+    auto_rebase_bases: tuple[str, ...] = ()
+    auto_merge_method: str = "squash"
     trigger_bound: bool = False
     webhook_events: tuple[str, ...] = ()
     agent_token: bool = True
@@ -192,6 +225,7 @@ class WatchConfig:
     apex: bool = False
     initial_prompt: str | None = None
     interactive: bool = False
+    text_only: bool = False
     template: str | None = None
     chat_model: dict[str, str] | None = None
     title: str = ""
@@ -207,6 +241,12 @@ class WatchConfig:
     watchdog_every_seconds: int = 900
     watchdog_thresholds: Thresholds = field(default_factory=Thresholds)
     merge_mode: str = DEFAULT_MERGE_MODE
+
+    def __post_init__(self) -> None:
+        validate_auto_merge_bases(self.auto_merge_bases, self.trusted_ref)
+        validate_auto_rebase_bases(self.auto_rebase_bases, self.auto_merge_bases)
+        if self.auto_merge_method not in AUTO_MERGE_METHODS:
+            raise ValueError(f"auto_merge_method must be one of {', '.join(AUTO_MERGE_METHODS)}")
 
     @property
     def roles(self) -> tuple[str, ...]:
@@ -465,7 +505,7 @@ def _mend(
         or not re.fullmatch(r"[^<>\s@]+@[^<>\s@]+", email)
     ):
         raise ValueError(f"{where}repair.author_name and repair.author_email must name a commit author")
-    if options.get("agent_credential") is False:
+    if options.get("agent_credential") is False and kind != SUPERVISE:
         raise ValueError(f"{where}a mender opens its own pull request, so it holds the forge credential")
     forge = options.get("midden_forge", "tirefire") if kind == MEND else ""
     if kind == MEND and (not isinstance(forge, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", forge)):
@@ -523,8 +563,13 @@ def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, 
     interactive = options.get("interactive", False)
     if not isinstance(interactive, bool):
         raise ValueError(f"{where}interactive is True or False")
-    if interactive and (apex or parent or _minions(options, where)):
-        raise ValueError(f"{where}an interactive implementer has no minions, parent or apex authority")
+    if interactive and (parent or _minions(options, where)):
+        raise ValueError(f"{where}an interactive chat session has no minions or parent")
+    text_only = options.get("text_only", False)
+    if not isinstance(text_only, bool):
+        raise ValueError(f"{where}text_only is True or False")  # noqa: TRY004 -- invalid launch configuration
+    if text_only and (apex or interactive or parent or _minions(options, where) or options.get("readable")):
+        raise ValueError(f"{where}a text-only session has no tools, extra paths, minions, or parent")
     title = options.get("title", "")
     if not isinstance(title, str) or "\n" in title or len(title) > MAX_SUPERVISOR_TITLE:
         raise ValueError(f"{where}title is one line of at most {MAX_SUPERVISOR_TITLE} characters")
@@ -540,6 +585,7 @@ def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, 
         apex=apex,
         initial_prompt=initial_prompt,
         interactive=interactive,
+        text_only=text_only,
         template=template,
         chat_model=validate_chat_model(options["chat_model"]) if "chat_model" in options else None,
         other_roles=OTHER_ROLES_BY_KIND[SUPERVISE],

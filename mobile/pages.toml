@@ -1,0 +1,90 @@
+# Firestorm pages for squint (//projects/squint) to look at on iOS.
+#
+#   ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 bignode &   # the live console
+#   uv run python -m squint shoot projects/firestorm/mobile/pages.toml
+#
+# Ids are scraped off the landing page so this keeps working as storms come and go.
+base_url = "http://127.0.0.1:8766"
+
+[[discover]]
+name = "job"
+page = "/"
+href = '^/jobs/[^/]+$'
+
+[[discover]]
+name = "conversation"
+page = "/"
+href = '^/conversations/[^/]+$'
+
+[[discover]]
+name = "session"
+page = "/events"
+href = '^/sessions/[^/?]+$'
+
+[[discover]]
+name = "watch"
+page = "/instance"
+href = '^/watches/[^/]+$'
+
+[[pages]]
+name = "home"
+path = "/"
+scroll = true
+notes = "Landing: project picker, new-session composer, sidebar of storms and conversations."
+
+[[pages]]
+name = "scoreboard"
+path = "/scoreboard"
+scroll = true
+notes = "Landed-PR scoreboard: now and windowed tallies, open pull requests by whose turn, landings."
+
+[[pages]]
+name = "projects"
+path = "/projects"
+scroll = true
+
+[[pages]]
+name = "events"
+path = "/events"
+
+[[pages]]
+name = "instance"
+path = "/instance"
+
+[[pages]]
+name = "jobs"
+path = "/jobs"
+notes = "Answers 500 on the live console as of 2026-12-16."
+
+[[pages]]
+name = "job"
+path = "{job}"
+scroll = true
+settle_ms = 10000
+notes = "A storm: graph, plan, ledgers, sessions. Server takes ~7s to render it (2026-12-16)."
+
+[[pages]]
+name = "job-workflow"
+path = "{job}/workflow"
+
+[[pages]]
+name = "job-settings"
+path = "{job}/settings"
+
+[[pages]]
+name = "conversation"
+path = "{conversation}"
+scroll = true
+notes = "Detached chat — the default flow after PR 1074; the page most likely to be used from a phone."
+
+[[pages]]
+name = "session"
+path = "{session}"
+scroll = true
+settle_ms = 12000
+notes = "Redirects to its storm page with ?session=; ~9.5s to render (2026-12-16)."
+
+[[pages]]
+name = "watch"
+path = "{watch}"
+scroll = true

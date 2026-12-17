@@ -104,12 +104,13 @@ def _observed_conformance(definitions: list[Any], traces: list[Any]) -> dict[str
 def validate_instance(instance_root: Path, *, since: str = "2026-11-28T00:00:00+00:00") -> dict[str, Any]:
     mend_chart = StateChart.from_defs("mend_turn.star")
     with (
-        closing(read_only(instance_root / "dispatch.sqlite3")) as ddb,
+        closing(read_only(instance_root / "dispatch.sqlite3", database="dispatch")) as ddb,
         closing(
             read_only(
                 instance_root / "state.sqlite3"
                 if (instance_root / "state.sqlite3").is_file()
-                else instance_root / "web.sqlite3"
+                else instance_root / "web.sqlite3",
+                database="web",
             )
         ) as sdb,
     ):

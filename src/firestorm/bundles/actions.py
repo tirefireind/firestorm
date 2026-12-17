@@ -30,6 +30,7 @@ BINDINGS = {
     "tasks.spawn": "spawn_task",
     "tasks.stop": "stop_task",
     "pulls.open": "open_pull",
+    "pulls.register": "register_pr",
     "pulls.edit": "edit_pull",
     "pulls.close": "close_pull",
     "pulls.rebase": "rebase_pull",
@@ -40,12 +41,14 @@ BINDINGS = {
     "branches.adopt": "adopt_branch",
     "branches.refresh": "refresh_trusted_ref",
     "incidents.record": "record_external_incident",
+    "topics.negative_finding": "record_negative_finding",
     "ledgers.track": "track_ledger",
     "ledgers.untrack": "untrack_ledger",
     "goal.grade": "grade_turn",
     "goal.steer": "steer_goal",
     "goal.queue_item": "queue_plan_item",
     "goal.finish": "finish",
+    "job.set_title": "set_title",
     "minions.attach": "attach_minion",
     "minions.invoke": "invoke_minion",
     "primes.spawn": "spawn_supervisor",
@@ -59,6 +62,7 @@ BINDINGS = {
     "storms.archive": "archive_storm",
     "storms.start_conversation": "start_conversation",
     "storms.close_conversation": "close_conversation",
+    "storms.retire_legacy_helper": "retire_legacy_helper",
     "storms.answer_consultation": "answer_consultation",
     "plans.discard": "discard_plan_items",
 }
@@ -71,12 +75,14 @@ def _limits() -> dict[str, Any]:
     """The limits the host enforces elsewhere too, so the declaration does not restate them."""
     from firestorm.goal_loop import GRADES, MAX_FOCUS_ITEMS, MAX_FOCUS_LEDGERS  # noqa: PLC0415
     from firestorm.watch.commands import BRANCH, MAX_BRIEF  # noqa: PLC0415 -- commands reads this module
+    from firestorm.titles import MAX_JOB_TITLE  # noqa: PLC0415
     from firestorm.watch.config import MAX_GOAL  # noqa: PLC0415
 
     return {
         "BRANCH": r"(?!.*\.\.)" + BRANCH.pattern,
         "MAX_BRIEF": MAX_BRIEF,
         "MAX_GOAL": MAX_GOAL,
+        "MAX_JOB_TITLE": MAX_JOB_TITLE,
         "GRADES": list(GRADES),
         "MAX_FOCUS_LEDGERS": MAX_FOCUS_LEDGERS,
         "MAX_FOCUS_ITEMS": MAX_FOCUS_ITEMS,
@@ -258,12 +264,21 @@ def target_actions(bundle: Any, target: dict[str, Any]) -> Actions:
 
 
 def for_job(
-    instance: Path | None, job_id: str, *, template: str | None = None, invoke: bool = False
+    instance: Path | None,
+    job_id: str,
+    *,
+    template: str | None = None,
+    invoke: bool = False,
+    repository: tuple[str, str] | None = None,
 ) -> Actions:
     """What job `job_id` may ask for: its applied target's own actions besides every prime's."""
     from firestorm.bundles.binding import resolve  # noqa: PLC0415 -- binding reads bundles, which read this
 
-    found = resolve(instance, job_id, template=template, invoke=invoke) if instance is not None else None
+    found = (
+        resolve(instance, job_id, template=template, invoke=invoke, repository=repository)
+        if instance is not None
+        else None
+    )
     return target_actions(found.bundle, found.target) if found is not None else prime_actions()
 
 

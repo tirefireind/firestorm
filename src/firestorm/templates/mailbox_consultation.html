@@ -1,0 +1,44 @@
+{% extends "shell.html" %}
+{% block title %}Mailbox incident · Firestorm{% endblock %}
+{% block head_title %}<h1 class="masthead-title">Mailbox incident</h1>{% endblock %}
+{% block main %}
+<section aria-labelledby="incident-title">
+  <h2 id="incident-title">{{ consultation.title }}</h2>
+  <blockquote class="consultation-body markdown" data-markdown>{{ consultation.question }}</blockquote>
+  <p>{{ consultation.understanding }}</p>
+  <p>State: <strong>{{ consultation.state }}</strong></p>
+  <p>This is a host-owned incident. Acknowledging or dismissing it records your decision and releases its owner hold; it never resends the failed input or waits for a runner.</p>
+  {% if consultation.state in ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'discussing') %}
+  <form id="mailbox-decision"><label>Owner note <textarea name="message" maxlength="60000"></textarea></label>
+    <button type="submit">Acknowledge failed delivery</button>
+    <button type="button" id="dismiss-incident">Dismiss incident</button>
+    <p id="decision-status" role="status"></p>
+  </form>
+  <script>
+  const form = document.querySelector('#mailbox-decision');
+  const cid = {{ consultation.id|tojson }}, revision = {{ consultation.revision|tojson }};
+  const key = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  async function decide(dismiss) {
+    const status = document.querySelector('#decision-status');
+    const note = form.elements.message.value;
+    const response = await fetch(`/api/consultations/${encodeURIComponent(cid)}/${dismiss ? 'ignore' : 'reply'}`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(dismiss ? {expected_revision: revision, note} :
+        {expected_revision: revision, idempotency_key: key, option_id: 'acknowledge', message: note})
+    });
+    const result = await response.json();
+    if (!response.ok) { status.textContent = result.error || 'Could not record decision'; return; }
+    location.reload();
+  }
+  form.addEventListener('submit', event => { event.preventDefault(); decide(false).catch(error => {
+    document.querySelector('#decision-status').textContent = error.message;
+  }); });
+  document.querySelector('#dismiss-incident').addEventListener('click', () => decide(true).catch(error => {
+    document.querySelector('#decision-status').textContent = error.message;
+  }));
+  </script>
+  {% endif %}
+  <a href="/jobs/{{ consultation.job_id|urlencode }}">Back to job</a>
+</section>
+{% endblock %}
+{% block scripts %}{% include "markdown_scripts.html" %}{% endblock %}

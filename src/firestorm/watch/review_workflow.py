@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from collections.abc import Iterator
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
@@ -14,16 +15,18 @@ from uuid import uuid4
 
 import jinja2
 
-from firestorm.bundles.binding import actor_settings
+from firestorm.bundles.binding import actor_settings, apply_param_values
 from firestorm.bundles.manifest import Bundle, BundleError, read
 from firestorm.bundles.prompt_fragments import packaged_fragments
+from firestorm.bundles.review_report import ACCEPTANCE_ACTOR, validate_acceptance_report
 from firestorm.bundles.runtime import FlowError, FlowHost, record
+from firestorm.pr_events import revision
 from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
+from firestorm.watch.review_snapshot import base_advance_matches, reviewed_patch_changed, workflow_publication_id
 
 _ACTIVE = ("running", "held")
 _REPLAY_BACKSTOP = timedelta(seconds=30)
-_PUBLICATION = re.compile(r"^<!-- firestorm-workflow:([a-f0-9]{32}|[a-f0-9]{64}) -->$", re.MULTILINE)
 
 
 def _pull_input(pr: PullRequest) -> dict[str, Any]:
@@ -51,14 +54,16 @@ def _digest(value: Any) -> str:
     return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _declared_actors(value: Any) -> set[str]:
-    if isinstance(value, dict):
-        if value.get("kind") == "actor_bundle":
-            return {_digest(value)}
-        return set().union(*(_declared_actors(member) for member in value.values()))
-    if isinstance(value, list):
-        return set().union(*(_declared_actors(member) for member in value))
-    return set()
+def _requires_acceptance(attrs: dict[str, Any]) -> bool:
+    return any(actor["name"] == ACCEPTANCE_ACTOR for actor in _declared_actors(attrs))
+
+
+def _declared_actors(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, dict) and value.get("kind") == "actor_bundle":
+        yield value
+    elif isinstance(value, (dict, list)):
+        for member in value.values() if isinstance(value, dict) else value:
+            yield from _declared_actors(member)
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,9 @@ class ReviewFlow:
             raise FlowError("a flow key must return a nonempty string up to 512 characters")
         if group is not None and (not isinstance(group, str) or not group.strip() or len(group) > 512):
             raise FlowError("a flow supersession group must return a nonempty string up to 512 characters")
+        # Opting in requires a separate run even if a technical-only run already owns the snapshot.
+        if _requires_acceptance(self.attrs):
+            key = f"acceptance:{_digest(key)}"
         return key, group
 
     def resources(self, pr: PullRequest) -> dict[str, Any]:
@@ -123,33 +131,41 @@ class ReviewWorkflow:
         self._prepared = ReviewFlow(bundle, target, FlowHost(bundle, implementation))
         return self._prepared
 
-    def _snapshot_matches(self, pr: PullRequest, run: Any) -> bool:
+    def _pinned_flow(self, manifest_id: str, values: dict[str, Any]) -> ReviewFlow:
+        """Replay against the immutable definition and the effective values saved at admission."""
+        flow = self._load(manifest_id)
+        if not values:
+            return flow  # Includes historic runs with no parameter snapshot.
+        target = deepcopy(flow.target)
+        try:
+            apply_param_values(target, flow.bundle.manifest.get("params", {}), values)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise FlowError(f"invalid parameter snapshot for {manifest_id}: {exc}") from exc
+        return replace(flow, target=target)
+
+    def _merge_snapshot_matches(self, pr: PullRequest, run: Any) -> bool:
         if pr.state != "open" or pr.merged or pr.head_sha != run.head_sha or pr.base_ref != run.base_ref:
             return False
         if pr.base_sha == run.base_sha:
             return True
-        patch = json.loads(run.event_json).get("change", {}).get("patch")
-        if not patch:
+        event = json.loads(run.event_json)
+        # Acceptance certifies this delivery against a pinned base, not an equivalent patch.
+        if event.get("acceptance_required"):
             return False
-        key = (pr.number, pr.base_ref, pr.head_sha, pr.base_sha, run.base_sha, patch["from_sha"], pr.mergeable)
+        patch = event.get("change", {}).get("patch")
+        return bool(patch) and self.base_matches(pr, run.base_sha, patch["from_sha"])
+
+    def base_matches(self, pr: PullRequest, reviewed_base_sha: str, patch_base_sha: str) -> bool:
+        """Prove a moved base only advanced and did not change the workflow's reviewed patch."""
+        key = (pr.number, pr.base_ref, pr.head_sha, pr.base_sha, reviewed_base_sha, patch_base_sha, pr.mergeable)
         if key in self._base_checks:
             self._base_checks.move_to_end(key)
             return self._base_checks[key]
-        checkout = self.review.checkout
-        fetched = checkout.local_pull(pr.head_sha, pr.base_sha) or checkout.fetch(
-            pr.number, pr.base_ref, self.review.config.trusted_ref
+        matches = base_advance_matches(
+            pr, reviewed_base_sha, patch_base_sha, self.review.checkout, self.review.config.trusted_ref,
         )
-        if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
-            raise CheckoutError("pull request moved while checking the flow snapshot")
-        matches = (
-            fetched.merge_base == patch["from_sha"]
-            and checkout.merge_base(run.base_sha, pr.base_sha) == run.base_sha
-        )
-        if matches and not pr.mergeable:
-            clean = checkout.pull_merges_cleanly(pr, self.review.config.trusted_ref)
-            if clean is None:
-                return False
-            matches = clean
+        if matches is None:
+            return False  # Don't cache an inconclusive mergeability check.
         self._base_checks[key] = matches
         if len(self._base_checks) > 256:
             self._base_checks.popitem(last=False)
@@ -158,21 +174,54 @@ class ReviewWorkflow:
     def _matches(self, pr: PullRequest, run: Any) -> bool:
         if run.state == "failed" and run.manifest_id != self.review.service.bound.manifest_id:
             return False
-        if not self._snapshot_matches(pr, run):
+        # The run owns the head on this target branch. The base commit pins its
+        # input patch, but is not grounds to replace the run or replay a review.
+        if pr.state != "open" or pr.merged or pr.head_sha != run.head_sha or pr.base_ref != run.base_ref:
+            return False
+        event = json.loads(run.event_json)
+        # Acceptance certifies the delivery at a pinned base, unlike a technical review.
+        if pr.base_sha != run.base_sha and event.get("acceptance_required"):
             return False
         if run.flow_key is None or run.state == "failed":
             return True
         try:
-            return (run.flow_key, run.supersession_group) == self._load(run.manifest_id).identity(pr)
+            identity_input = pr
+            if pr.base_sha != run.base_sha:
+                # Mergeability belongs to the head/base pair too, so a base advance or
+                # the resulting mergeability change cannot alter the run's declared key.
+                identity_input = replace(
+                    pr, base_sha=run.base_sha, mergeable=event.get("pr", {}).get("mergeable", pr.mergeable),
+                )
+            identity = self._pinned_flow(run.manifest_id, event.get("param_values", {})).identity(identity_input)
+            return (run.flow_key, run.supersession_group) == identity
         except FlowError:
             # The stored run owns this snapshot. Failing its replay records the actionable error.
             return True
 
-    def run(self, pr: PullRequest) -> Any:
-        rows = self.review.cases.q.workflow_matching_runs(
+    def requires_acceptance(self) -> bool:
+        target = self.review.service.bound.target or {}
+        return _requires_acceptance(target.get("attr") or {})
+
+    def _runs(self, pr: PullRequest) -> Any:
+        return self.review.cases.q.workflow_matching_runs(
             watch_id=self.review.config.id, pr=pr.number, head_sha=pr.head_sha, base_ref=pr.base_ref
         )
-        return next((row for row in rows if self._matches(pr, row)), None)
+
+    def run(self, pr: PullRequest) -> Any:
+        required = self.requires_acceptance()
+        return next((
+            row for row in self._runs(pr)
+            if (not required or json.loads(row.event_json).get("acceptance_required")) and self._matches(pr, row)
+        ), None)
+
+    def acceptance_state(self, pr: PullRequest) -> str:
+        run = self.run(pr)
+        if run and run.base_sha == pr.base_sha:
+            result = json.loads(run.result_json or "{}")
+            if result.get("acceptance_live"):
+                verdict = (result.get("acceptance") or {}).get("acceptance_verdict")
+                return {"accepted": "success", "rejected": "failure"}.get(verdict, "pending")
+        return "pending"
 
     def wants_replay(self, now: datetime, *, freed: bool) -> bool:
         return bool(
@@ -190,13 +239,72 @@ class ReviewWorkflow:
                 next_replay_at=(now + _REPLAY_BACKSTOP).astimezone(UTC).isoformat(),
             )
 
-    def reconcile(self, opened: dict[int, PullRequest]) -> None:
+    def reconcile(
+        self, opened: dict[int, PullRequest], blocked: set[int], now: datetime, *, closed: dict[int, PullRequest],
+    ) -> None:
+        # Fence publication first. Children can be reaped independently after a crash.
         cases = self.review.cases
-        rows = cases.q.live_workflow_runs(watch_id=self.review.config.id).fetchall()
-        stale = [run.id for run in rows if (pr := opened.get(run.pr)) is None or not self._matches(pr, run)]
-        with cases.db:
-            for run_id in stale:
-                cases.q.finish_workflow_run(id=run_id, state="stale", result_json=None)
+        for run in cases.q.live_workflow_runs(watch_id=self.review.config.id).fetchall():
+            pr = opened.get(run.pr)
+            reason = self.review.snapshot_change(pr, run)
+            if reason is None and pr is not None and pr.head_sha:
+                event = json.loads(run.event_json)
+                patch = event.get("change", {}).get("patch") or {}
+                if event.get("acceptance_required") and pr.base_sha != run.base_sha:
+                    reason = "acceptance_base_changed"
+                elif run.pr in blocked:
+                    reason = "review_repair_circuit_open"
+                elif not self._matches(pr, run):
+                    reason = "workflow_identity_changed"
+                elif reviewed_patch_changed(
+                    pr,
+                    run.base_sha,
+                    patch.get("from_sha"),
+                    self.review.checkout,
+                    self.review.config.trusted_ref,
+                ):
+                    reason = "patch_changed"
+            if reason:
+                result = {"cancellation_reason": reason}
+                stale = self.review.stale_detail(run, pr or closed.get(run.pr))
+                outcome = {"state": "stale", "pr_detail": stale}
+                with cases.db:
+                    cases.q.finish_workflow_run(id=run.id, state="stale", result_json=json.dumps(result))
+                    self._record_result(run, outcome, None, now)
+
+    def inactive_reason(self, activation_id: str) -> str | None:
+        run = self.review.cases.review_workflow(activation_id)
+        if not run or run.state in _ACTIVE:
+            return None
+        result = json.loads(run.result_json or "{}") if run.state == "stale" else {}
+        return result.get("cancellation_reason") or "workflow_retired"
+    def _record_result(self, run: Any, outcome: dict[str, Any], verdict: str | None, now: datetime) -> None:
+        review = self.review
+        state = outcome["state"]
+        review.cases.record_pr_feed_fact(
+            review.config.id, run.pr, now, "review_result", [run.id, state],
+            {**review.pr_location(run.pr), **revision(run), **outcome.get("pr_detail", {}),
+             "state": state, "outcome": state, "verdict": verdict, "verdict_source": "firestorm_workflow",
+             "review_url": outcome.get("review_url"), "summary": f"Workflow review {state} · PR #{run.pr}",
+             "action_required": False},
+        )
+
+    def reconcile_acceptance_questions(self, opened: dict[int, PullRequest]) -> None:
+        cases, store = self.review.cases, self.review.service.web_store
+        for run in cases.q.live_acceptance_decisions(watch_id=self.review.config.id).fetchall():
+            cid = json.loads(run.result_json)["consultation_id"]
+            pr = opened.get(run.pr)
+            if pr is None or not self._merge_snapshot_matches(pr, run):
+                store.supersede_acceptance_question(cid)
+            else:
+                # A crash after retiring the question but before retiring its run must not
+                # strand a PR that has already returned to that snapshot.
+                question = store.consultation_by_id(cid)
+                if not question or question["state"] != "superseded":
+                    continue
+            with cases.db:
+                # Keep the result so a recorded clarification remains available to later runs.
+                cases.q.retire_workflow(id=run.id)
 
     def _schedule(self, run_id: str, wake_at: datetime) -> None:
         with self.review.cases.db:
@@ -220,21 +328,62 @@ class ReviewWorkflow:
             return (received if received.tzinfo else received.replace(tzinfo=UTC)) >= deadline
         return True
 
-    def current_reviews(self, pr: PullRequest, reviews: list[Review]) -> list[Review]:
-        """Exclude known publications for prior snapshots of an otherwise identical head."""
+    def current_reviews(self, pr: PullRequest, reviews: list[Review], *, for_merge: bool = False) -> list[Review]:
+        """A forge verdict at this head survives base movement, even if the old run went stale."""
         result = []
         for entry in reviews:
             if entry.user == self.review.config.login and entry.commit_id == pr.head_sha:
-                marker = _PUBLICATION.search(entry.body)
-                if marker:
-                    run = self.review.cases.q.workflow_run_by_id(id=marker[1])
-                    if (
-                        run and run.pr == pr.number and run.watch_id == self.review.config.id
-                        and (run.state == "stale" or not self._matches(pr, run))
-                    ):
-                        continue
+                if run_id := workflow_publication_id(entry):
+                    run = self.review.cases.q.workflow_run_by_id(id=run_id)
+                    if run and run.pr == pr.number and run.watch_id == self.review.config.id:
+                        if run.base_ref != pr.base_ref:
+                            continue
+                        if (for_merge or json.loads(run.event_json).get("acceptance_required")) and (
+                            run.state == "stale"
+                            or not self._matches(pr, run)
+                            or not self._merge_snapshot_matches(pr, run)
+                        ):
+                            continue
             result.append(entry)
         return result
+
+    def approval_snapshot(
+        self, pr: PullRequest, approval: Review, reviews: list[Review],
+    ) -> tuple[str, str, str | None] | None:
+        """Resolve the exact technical publication, excluding dry-run and acceptance results."""
+        if not (run := next(iter(self._runs(pr)), None)):
+            case = self.review.cases.q.latest_review_case_at_head(
+                watch_id=self.review.config.id,
+                pr=pr.number,
+                head_sha=pr.head_sha,
+            )
+            if case and (case.state, case.verdict, case.review_id, case.base_ref) == (
+                "posted",
+                "approve",
+                approval.id,
+                pr.base_ref,
+            ):
+                # Older legacy rows may have only the reviewed base tip.
+                return case.activation_id, case.base_sha, case.patch_base_sha
+            return None
+        if workflow_publication_id(approval) != run.id or run.state != "posted":
+            return None
+        if [entry.id for entry in reviews if self.publication(run, [entry])] != [approval.id]:
+            return None
+        event, result = json.loads(run.event_json), json.loads(run.result_json or "{}")
+        pins, patch = event.get("pr", {}), event.get("change", {}).get("patch") or {}
+        if (
+            event.get("dry_run")
+            or event.get("acceptance_required")
+            or result.get("acceptance")
+            or result.get("verdict") != "approve"
+            or (pins.get("head_repo"), pins.get("head_ref"), pins.get("base_repo"))
+            != (pr.head_repo, pr.head_ref, pr.base_repo)
+            or patch.get("to_sha") != pr.head_sha
+            or not patch.get("from_sha")
+        ):
+            return None
+        return run.id, run.base_sha, patch["from_sha"]
 
     def publication(self, run: Any, reviews: list[Review]) -> Review | None:
         marker = f"<!-- firestorm-workflow:{run.id} -->"
@@ -286,29 +435,68 @@ class ReviewWorkflow:
             change["previous_review"] = previous["review"] if incremental else None
         return change
 
+    def _decision_runs(self, number: int) -> Any:
+        return self.review.cases.q.acceptance_decision_runs(watch_id=self.review.config.id, pr=number)
+
+    def _decision_clarification(self, run: Any, owner_job_id: str) -> dict[str, str] | None:
+        event = json.loads(run.event_json)
+        if (event.get("acceptance_assignment") or {}).get("owner_job_id") != owner_job_id:
+            return None
+        cid = json.loads(run.result_json)["consultation_id"]
+        return self.review.service.web_store.acceptance_clarification(cid, owner_job_id)
+
+    def _clarification(self, pr: PullRequest, owner_job_id: str) -> dict[str, str] | None:
+        for run in self._decision_runs(pr.number):
+            if run.base_ref == pr.base_ref and (clarification := self._decision_clarification(run, owner_job_id)):
+                return clarification
+        return None
+
+    def retry_answered_decisions(self, number: int) -> None:
+        review = self.review
+        if not (assignment := review.service.web_store.pr_original_assignment(review.config.repo_key, number)):
+            return
+        with review.cases.db:
+            for run in self._decision_runs(number).fetchall():
+                if run.state == "needs_decision" and self._decision_clarification(run, assignment["owner_job_id"]):
+                    review.cases.q.retire_workflow(id=run.id)
+
     def _start(self, pr: PullRequest, reviews: list[Review], args: tuple[Any, ...]) -> Any:
         review, watch_id = self.review, self.review.config.id
-        manifest_id = review.service.bound.manifest_id
+        bound = review.service.bound
+        manifest_id, values = bound.manifest_id, bound.param_values
         fetched = review.checkout.fetch(pr.number, pr.base_ref, review.config.trusted_ref)
         if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
             raise CheckoutError("pull request moved while snapshotting the review flow")
         error = None
         key, group, resources, legacy = f"{pr.number}@{pr.head_sha}", None, {}, False
         pinned_directions = ""
+        assignment, clarification = None, None
+        acceptance_required = self.requires_acceptance()
+        if acceptance_required:
+            key = f"acceptance:{_digest(key)}"
         try:
-            binding = self._load(manifest_id)
+            binding = self._pinned_flow(manifest_id, values)
             key, group = binding.identity(pr)
             resources = binding.resources(pr)
             legacy = binding.host.legacy
             pinned_directions = review._storm_instructions(pr, bundle=binding.bundle)
+            if acceptance_required:
+                assignment = review.acceptance_assignment(pr)
+                if assignment:
+                    clarification = self._clarification(pr, assignment["owner_job_id"])
         except FlowError as exc:
             error = str(exc)
         event = {
             "change": self._change(pr, fetched, manifest_id, legacy=legacy),
             "pr": _pull_input(pr),
             "manifest_id": manifest_id,
+            "param_values": values,
+            "dry_run": review.config.dry_run,
             "resources": resources,
             "director_context": pinned_directions,
+            "acceptance_required": acceptance_required,
+            **({"acceptance_assignment": assignment} if assignment else {}),
+            **({"acceptance_clarification": clarification} if clarification else {}),
             "actor_context": review.actor_context(pr, reviews, *args[2:6], fetched, forge_access=False),
             "ci": {"state": args[2], "contexts": args[3]},
             "reviews": [
@@ -374,17 +562,16 @@ class ReviewWorkflow:
         self, run: Any, pr: PullRequest, reviews: list[Review], args: tuple[Any, ...], now: datetime
     ) -> list[Any]:
         review = self.review
-        binding = self._load(run.manifest_id)
-        binding.identity(pr)
+        event = json.loads(run.event_json)
+        binding = self._pinned_flow(run.manifest_id, event.get("param_values", {}))
         rows = [row for row in review.cases.q.workflow_futures(run_id=run.id).fetchall() if row.state != "retired"]
         attempts = Counter(row.future_key for row in rows)
         latest = {row.future_key: row for row in rows}
         first = {row.future_key: row for row in reversed(rows)}
         effects = {effect.future_key: effect for effect in review.cases.q.workflow_effects(run_id=run.id)}
         settled: dict[str, Any] = {}
-        event = json.loads(run.event_json)
         attrs = binding.replay_attrs()
-        declared_actors = _declared_actors(binding.attrs)
+        declared_actors = {_digest(actor) for actor in _declared_actors(binding.attrs)}
         for _ in range(33):  # Each synchronous replay must settle one of the 32 possible futures.
             plan = binding.host.replay(event, attrs, settled, resources=event.get("resources"))
             offers, timestamp, fingerprints = [], len(settled), {}
@@ -392,6 +579,14 @@ class ReviewWorkflow:
             for key, request in plan["actors"].items():
                 if _digest(request["actor"]) not in declared_actors:
                     raise FlowError(f"actor future {key} must select an actor bundle declared on the target")
+                if request["actor"]["name"] == ACCEPTANCE_ACTOR and not event.get("acceptance_assignment"):
+                    # Nothing from the PR can substitute for an immutable task. Do not spend a slot guessing.
+                    settled[key] = {"state": "reported", "report": {
+                        "lens": "acceptance", "acceptance_verdict": "inconclusive",
+                        "summary": "No immutable original assignment is available for this pull request.",
+                        "missing_verification": "A recorded original assignment from the registered PR owner.",
+                    }}
+                    continue
                 fingerprint = fingerprints[key] = _digest(request)
                 effect = effects.get(key)
                 row = latest.get(key)
@@ -454,7 +649,11 @@ class ReviewWorkflow:
             return []
         if plan["publications"]:
             [publication] = plan["publications"]
-            self._post(run, pr, reviews, publication, now, sign=binding.attrs.get("sign"), legacy=binding.host.legacy)
+            self._post(
+                run, pr, reviews, publication, now, sign=binding.attrs.get("sign"), legacy=binding.host.legacy,
+                # Pinned attrs also cover runs persisted before the effective execution guard was recorded.
+                dry_run=bool(event.get("dry_run") or binding.attrs.get("dry_run")),
+            )
             return []
         self._schedule(run.id, min(next_wakeups))
         return [
@@ -477,15 +676,28 @@ class ReviewWorkflow:
         template = settings["template_source"]
         if template is None:
             raise FlowError(f"pull future {key} needs a bundled prompt")
+        acceptance = request["actor"]["name"] == ACCEPTANCE_ACTOR
+        context = event.get("actor_context")
+        if acceptance:
+            clarification = event.get("acceptance_clarification") or {}
+            # For older runs replay the text they pinned; never consult mutable owner messages here.
+            owner_clarification = clarification.get("text", "")
+            if "question" in clarification:
+                owner_clarification = f"Question: {clarification['question']}\n\nOwner answer: {clarification['answer']}"
+            context = {
+                **context,
+                "original_assignment": event["acceptance_assignment"]["original_assignment"],
+                "owner_clarification": owner_clarification,
+            }
         return self.review._request(
             *args,
             future=(run.id, key, fingerprint),
             expires_at=expires_at,
             template=template,
-            report_protocol=binding.report_protocol,
-            pinned_directions=event.get("director_context", ""),
-            pinned_context=event.get("actor_context"),
-            inputs=request["inputs"],
+            report_protocol="" if acceptance else binding.report_protocol,
+            pinned_directions="" if acceptance else event.get("director_context", ""),
+            pinned_context=context,
+            inputs={**request["inputs"], "lens": key},
             actor=settings["persona"] | {"tool_timeouts": settings["tool_timeouts"], "manifest_id": run.manifest_id},
         )
 
@@ -499,8 +711,11 @@ class ReviewWorkflow:
         *,
         sign: bool | None,
         legacy: bool,
+        dry_run: bool,
     ) -> None:
         review = self.review
+        if not self.running_in(run.id):
+            return  # A replay of a superseded run must never publish.
         result = publication["result"]
         verdict = result.get("verdict") if isinstance(result, dict) else None
         if verdict not in ("approve", "request_changes", "no_verdict"):
@@ -513,6 +728,22 @@ class ReviewWorkflow:
             publish = verdict != "no_verdict"
         if type(publish) is not bool:
             raise FlowError("a pull flow must declare whether its result goes to the forge")
+        acceptance = result.get("acceptance")
+        decision = False
+        event = json.loads(run.event_json)
+        if acceptance is not None:
+            try:
+                validate_acceptance_report(acceptance)
+            except ValueError as exc:
+                raise FlowError(str(exc)) from exc
+            acceptance_verdict = acceptance["acceptance_verdict"]
+            decision = acceptance_verdict == "needs_decision"
+            if acceptance_verdict in ("inconclusive", "needs_decision") and (publish or verdict != "no_verdict"):
+                raise FlowError("unresolved acceptance cannot publish a verdict")
+            if acceptance_verdict == "rejected" and verdict != "request_changes":
+                raise FlowError("rejected acceptance requires changes")
+            if acceptance_verdict != "inconclusive" and not event.get("acceptance_assignment"):
+                raise FlowError("acceptance requires a pinned original assignment")
         limit = publication["max_body_chars"]
         if limit is None and legacy:
             limit = 59000
@@ -528,18 +759,38 @@ class ReviewWorkflow:
             head_sha=run.head_sha,
             base_sha=run.base_sha,
             base_ref=run.base_ref,
+            patch_base_sha=(event.get("change", {}).get("patch") or {}).get("from_sha"),
             activation_id=run.id,
         )
         marker = f"<!-- firestorm-workflow:{run.id} -->"
         posted = self.publication(run, reviews)
-        if posted:
-            outcome = {"state": "posted", "review_url": posted.html_url}
+        expected_event = {"approve": "APPROVED", "request_changes": "REQUEST_CHANGES", "no_verdict": "COMMENT"}[verdict]
+        if decision and (dry_run or review.config.dry_run):
+            outcome = {"state": "dry_run"}
+        elif decision:
+            current = review.forgejo.pull(pr.number)
+            if not self._matches(current, run) or review._superseded(current, case, now):
+                outcome = {"state": "stale", "pr_detail": review.stale_detail(run, current)}
+            else:
+                consultation = review.route_acceptance_decision(
+                    current, event["acceptance_assignment"]["owner_job_id"], acceptance, base_sha=run.base_sha,
+                    prior_consultation_id=(event.get("acceptance_clarification") or {}).get("id"),
+                )
+                outcome = {"state": "needs_decision"}
+                if consultation:
+                    result = {**result, "consultation_id": consultation}
+        elif posted:
+            outcome = {"state": "posted", "review_id": posted.id, "review_url": posted.html_url}
+            if not dry_run and not posted.dismissed and posted.state == expected_event:
+                review._status_after_verdict(pr, now, verdict)
         elif not publish:
             outcome = {"state": "no_verdict" if verdict == "no_verdict" else "withheld"}
+            if not dry_run and verdict == "no_verdict" and acceptance is None:
+                review._status_after_verdict(pr, now, verdict)
         else:
             current = review.forgejo.pull(pr.number)
             if not self._matches(current, run):
-                outcome = {"state": "stale"}
+                outcome = {"state": "stale", "pr_detail": review.stale_detail(run, current)}
             else:
                 outcome = review._post(
                     case,
@@ -549,8 +800,34 @@ class ReviewWorkflow:
                     sign=sign,
                     event="COMMENT" if verdict == "no_verdict" else None,
                     manifest_id=run.manifest_id,
+                    dry_run=dry_run,
+                    require_exact_base=bool(event.get("acceptance_required")),
                 )
-        self._finish(run.id, outcome["state"], result)
+                pr = current
+        if (
+            not (dry_run or review.config.dry_run)
+            and outcome["state"] == "posted"
+            and (not posted or (not posted.dismissed and posted.state == expected_event))
+        ):
+            if posted and expected_event == "REQUEST_CHANGES":
+                review.recover_review_findings(pr.number, posted, now)
+            patch = event.get("change", {}).get("patch") or {}
+            review.repairs.route(
+                pr, result, outcome, base_sha=run.base_sha, patch_base_sha=patch.get("from_sha"),
+                require_exact_base=bool(event.get("acceptance_required")),
+            )
+        if acceptance is not None:
+            result = {
+                **result,
+                "acceptance_live": not (dry_run or review.config.dry_run)
+                and outcome["state"] in ("posted", "no_verdict", "needs_decision"),
+            }
+        if outcome["state"] == "posted":
+            published_at = posted.submitted_at if posted else now
+            result = {**result, "review_id": outcome["review_id"], "published_at": published_at.isoformat()}
+        with review.cases.db:
+            review.cases.q.finish_workflow_run(id=run.id, state=outcome["state"], result_json=json.dumps(result))
+            self._record_result(run, outcome, verdict, now)
         review.cases.note(review.config.id, pr.number, f"flow {outcome['state']}: {summary}"[:300])
         review._answer(case, result, outcome["state"], outcome.get("review_url"), now, pr=pr, include_body=True)
 

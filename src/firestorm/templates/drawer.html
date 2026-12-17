@@ -1,0 +1,30 @@
+{# One drawer shell. Each view owns only the content it puts inside. #}
+<div class="drawer-cape"></div>
+<div class="drawer-slot">
+  <aside id="drawer" class="drawer" aria-labelledby="drawer-title">
+    <div class="drawer-head">
+      <h3 id="drawer-title" tabindex="-1">Details</h3>
+      <button id="drawer-close" class="pane-close" type="button" aria-label="Close details">X</button>
+    </div>
+    <div class="drawer-scroll">
+      {% if drawer_resources %}
+      <div data-drawer-view="resources" hidden>
+        <div id="drawer-body" class="drawer-body"><div id="drawer-assignment"></div><div id="drawer-job"><p class="muted">Loading…</p></div></div>
+        <form id="slip-form" class="slip-form"><h4>Slip an item onto a ledger</h4><label>Ledger <input name="ledger" value="plan" required pattern="[a-z][a-z0-9_-]{0,40}"></label><label>Item <input name="item" required pattern="[a-z0-9][a-z0-9-]{0,80}" placeholder="walker-owner"></label><label>Done when <textarea name="done" rows="2" required></textarea></label><label>Depends on <input name="depends" placeholder="other-item, another"></label><label>Note <input name="note"></label><button type="submit">Slip onto ledger</button><p id="slip-status" class="muted" role="status"></p></form>
+      </div>
+      {% endif %}
+      {% if self_graph %}
+      <div data-drawer-view="node" hidden>
+        <p class="muted" data-node-window></p>
+        <dl class="node-health" data-node-health></dl>
+        <details class="node-edges" open><summary>Incoming &amp; outgoing edges</summary><div data-node-edges></div></details>
+        <div class="node-events-head"><h4>Live events</h4><a data-node-all>Full stream →</a></div>
+        <p class="muted" data-node-status role="status"></p>
+        <div class="event-rows" data-node-events></div>
+      </div>
+      {% endif %}
+    </div>
+  </aside>
+</div>
+<script src="/app/drawer.js" defer></script>
+{% if self_graph %}<script src="/app/graph_inspector.js" defer></script>{% endif %}

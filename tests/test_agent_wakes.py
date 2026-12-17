@@ -1,0 +1,509 @@
+"""The activation bridge, durable wake outbox, and console waits and notifications."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+from starlette.testclient import TestClient
+
+from firestorm import app as console
+from firestorm.runtime.journal import EventJournal
+from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
+from firestorm.watch import commands
+
+JOB = "conv-test"
+ORIGIN = "activation-head"
+NOW = datetime(2030, 1, 2, 12, tzinfo=UTC)
+EMPTY = {"running_children": [], "pending_timers": [], "pending_consultations": [], "auto_wakes": []}
+
+
+def open_conversation(store, job, *, mode="summit", started_by=None, parent_job_id=None):
+    title = f"Conversation {job}"
+    options = commands._supervisor_options(
+        job_id=job,
+        title=title,
+        goal="Do work",
+        project={"name": "owner/repo", "forge": "https://forge.test"},
+    )
+    store.register_conversation_config(
+        job, title, mode, options=options, defaults={}, started_by=started_by, parent_job_id=parent_job_id,
+    )
+
+
+def register_head(store, activation, job=JOB):
+    store.register_activation(
+        activation_id=activation,
+        job_id=job,
+        role="supervisor",
+        task_ref=f"goal:{job}",
+        tasking="Head",
+    )
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    path = tmp_path / "web.sqlite3"
+    runner_root = tmp_path / "activations"
+    monkeypatch.setenv("FIRESTORM_STATE", str(path))
+    monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(runner_root))
+    monkeypatch.delenv("FIRESTORM_INSTANCE_ROOT", raising=False)
+    monkeypatch.delenv("FIRESTORM_SCHEMA_MANAGED", raising=False)
+    runtime = console.Runtime()
+    monkeypatch.setattr(console, "runtime", runtime, raising=False)
+    open_conversation(runtime.store, JOB)
+    register_head(runtime.store, ORIGIN)
+    token_path = runner_root / ORIGIN / "activation.token"
+    token_path.parent.mkdir(parents=True)
+    token_path.write_text("activation-secret")
+    # Do not enter the ASGI lifespan: this fixture supplies its own runtime and clock.
+    with (
+        closing(runtime.store.db),
+        closing(TestClient(console.app, headers={"Authorization": "Bearer activation-secret"})) as client,
+    ):
+        yield runtime, client, path
+
+
+def signal(client, operation, request_id, **params):
+    return client.post(
+        f"/api/agent/signals/{operation}",
+        json={
+            "activation_id": ORIGIN,
+            "idempotency_key": request_id,
+            **params,
+        },
+    )
+
+
+def test_withdraw_own_question_cancels_a_queued_reply_without_sending(rig):
+    runtime, client, _ = rig
+    store = runtime.store
+    question = client.post(
+        "/api/agent/consult",
+        json={
+            "activation_id": ORIGIN,
+            "idempotency_key": "ask-before-withdraw",
+            "title": "Validation scope",
+            "question": "Is the second validation still needed?",
+            "decision_needed": "Choose a scope.",
+            "understanding": "The first validation passed.",
+            "unresolved_reason": "The second might be redundant.",
+            "options": [
+                {"id": "both", "label": "Validate both", "consequence": "Check both patches.", "recommended": True},
+                {"id": "one", "label": "Validate one", "consequence": "Leave the second unchecked."},
+            ],
+        },
+    )
+    assert question.status_code == 200, question.text
+    cid = question.json()["consultation_id"]
+    store.answer_consultation_durable(
+        job_id=JOB, consultation_id=cid, expected_revision=1, key="pending-answer", message="Tell me more."
+    )
+    params = {"consultation_id": cid, "expected_revision": 1, "reason": "Both validations passed independently."}
+    # Even another live session in the same job cannot withdraw this session's question.
+    register_head(store, "other")
+    other = runtime.runner_root / "other" / "activation.token"
+    other.parent.mkdir()
+    other.write_text("activation-secret")
+    response = client.post(
+        "/api/agent/signals/withdraw-consultation",
+        json={"activation_id": "other", "idempotency_key": "bad-withdraw", **params},
+    )
+    assert response.status_code == 400
+    assert store.q.reply(idempotency_key="pending-answer").status == "queued"
+    for _ in range(2):
+        withdrawn = signal(client, "withdraw-consultation", "withdraw", **params)
+        assert withdrawn.json() == {"ok": True, "question_state": "superseded"}
+    assert store.q.reply(idempotency_key="pending-answer").status == "cancelled"
+    assert not store.awaiting_owner_input_for_session(ORIGIN)
+    assert not store.q.conversation_has_pending_consultation(job_id=JOB)
+    assert not store.q.conversation_has_pending_reply(job_id=JOB)
+    assert not store.conversation_wake_pending(JOB)
+    assert store.job(JOB)["state"] == "running"
+
+
+def test_schedule_replace_and_cancel_through_activation_bridge(rig):
+    runtime, client, _ = rig
+    store = runtime.store
+
+    def schedule(request_id, seconds, reason, clamped):
+        before = datetime.now(UTC)
+        response = signal(client, "wake-in", request_id, seconds=seconds, key="check-pr", reason=reason)
+        after = datetime.now(UTC)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        offset = timedelta(seconds=clamped)
+        assert before + offset <= datetime.fromisoformat(result["wake_at"]) <= after + offset
+        return result
+
+    first = schedule("first", 0, "Original follow-up", 10)
+    later = schedule("replacement", 100_000, "Check PR #1113", 86400)
+    assert later["wake_id"] != first["wake_id"]
+    assert store.q.agent_wake(id=first["wake_id"]).state == "cancelled"
+    assert signal(client, "wake-in", "first", seconds=0, key="check-pr", reason="Original follow-up").json() == first
+    assert signal(client, "cancel-wake", "stale-cancel", key=first["wake_id"]).json()["cancelled"] is False
+    assert client.get(f"/api/conversations/{JOB}/wakes").json()["pending_timers"] == [
+        {
+            "id": later["wake_id"],
+            "key": "check-pr",
+            "wake_at": later["wake_at"],
+            "reason": "Check PR #1113",
+        }
+    ]
+    cancelled = signal(client, "cancel-wake", "cancel", key="check-pr").json()
+    assert cancelled["cancelled"] is True
+    renewed = signal(client, "wake-in", "renewed", seconds=15, key="check-pr", reason="Try again").json()
+    assert signal(client, "cancel-wake", "cancel", key="check-pr").json() == cancelled
+    assert store.q.agent_wake(id=renewed["wake_id"]).state == "pending"
+    assert signal(client, "cancel-wake", "cancel-renewed", key="check-pr").json()["cancelled"] is True
+    anonymous = signal(client, "wake-in", "anonymous", seconds=15, reason="Another follow-up").json()
+    assert anonymous["key"] == anonymous["wake_id"]
+    assert signal(client, "cancel-wake", "by-id", key=anonymous["wake_id"]).json()["cancelled"] is True
+    assert not store.pending_session_messages(ORIGIN)
+    assert client.get(f"/api/conversations/{JOB}/wakes").json() == EMPTY
+    assert signal(client, "wake-in", "bad-delay", seconds=True, reason="Invalid").status_code == 400
+
+
+def test_credential_and_job_ownership_are_enforced(rig):
+    runtime, client, _ = rig
+    result = client.post(
+        "/api/agent/signals/notify",
+        headers={"Authorization": "Bearer wrong"},
+        json={
+            "activation_id": ORIGIN,
+            "idempotency_key": "bad-token",
+            "title": "No",
+            "body": "No",
+        },
+    )
+    assert result.status_code == 401
+    assert not runtime.store.needs_attention()
+    open_conversation(runtime.store, "other")
+    register_head(runtime.store, "other-head", "other")
+    other = runtime.store.schedule_agent_wake("other-head", "req", 10, "Different job", now=NOW)
+    assert signal(client, "cancel-wake", "cross-job", key=other["wake_id"]).json()["cancelled"] is False
+    assert runtime.store.q.agent_wake(id=other["wake_id"]).state == "pending"
+
+
+def test_due_wake_publication_and_delivery_survive_restarts(rig):
+    runtime, client, path = rig
+    wake = runtime.store.schedule_agent_wake(ORIGIN, "w", 10, "Check PR #1113", "pr", now=NOW)
+    due = NOW + timedelta(seconds=10)
+    assert runtime.store.fire_due_agent_wakes(JOB, due - timedelta(microseconds=1)) == (0, False)
+
+    dispatch = Store(path)
+    assert dispatch.fire_due_agent_wakes(JOB, due) == (1, False)
+    dispatch.db.close()
+    dispatch = Store(path, migrate=False)
+    try:
+        assert dispatch.fire_due_agent_wakes(JOB, due + timedelta(hours=1)) == (0, False)
+        assert dispatch.q.agent_wake(id=wake["wake_id"]).state == "fired"
+        assert dispatch.q.agent_wake(id=wake["wake_id"]).fired_at == due.isoformat()
+        [message] = dispatch.pending_session_messages(ORIGIN)
+        assert message.idempotency_key == AGENT_WAKE_MESSAGE_PREFIX + wake["wake_id"]
+        assert message.message == "[Scheduled wake] Check PR #1113"
+    finally:
+        dispatch.db.close()
+
+    # A lost bridge response retries the same runner command, not a second wake.
+    send = AsyncMock(side_effect=[ConnectionError("web connection lost"), {"status": "accepted"}])
+    runner = type("Runner", (), {"send_notice": send, "initial_status": AsyncMock(return_value={"status": "accepted"})})()
+    for _ in range(3):
+        asyncio.run(runtime._deliver_pending_session_messages(ORIGIN, runner))
+    assert [args.args for args in send.await_args_list] == [(message.idempotency_key, message.message)] * 2
+    assert not runtime.store.pending_session_messages(ORIGIN)
+    events = client.get("/api/events", params={"job_id": JOB, "kind": "trigger"}).json()["events"]
+    [event] = [item for item in events if item["source"] == "agent_wake_fired"]
+    assert event["detail"]["wake_id"] == wake["wake_id"]
+
+
+def test_fired_wake_does_not_enter_or_displace_director_context(rig):
+    runtime, _, _ = rig
+    store = runtime.store
+    with store.db:
+        store.q.insert_session_message(
+            idempotency_key="owner-1",
+            session_id=ORIGIN,
+            message="Keep changes small",
+            status="accepted",
+            attachments="[]",
+        )
+    before = store.director_directives(JOB, limit=1)
+    assert [row["text"] for row in before] == ["Keep changes small"]
+    wake = store.schedule_agent_wake(ORIGIN, "timer", 10, "Check on review", now=NOW)
+    assert store.fire_due_agent_wakes(JOB, NOW + timedelta(seconds=10)) == (1, False)
+    [message] = store.pending_session_messages(ORIGIN)
+    assert message.idempotency_key == AGENT_WAKE_MESSAGE_PREFIX + wake["wake_id"]
+    assert store.director_directives(JOB, limit=1) == before
+    assert store.claim_agent_wake_message(message.idempotency_key, ORIGIN)
+    assert store.finish_session_message_delivery(message.idempotency_key, "accepted", session_id=ORIGIN)
+    assert store.director_directives(JOB) == before
+
+
+@pytest.mark.parametrize("evidence", ["intent", "missing", "incomplete", "accepted", "rejected"])
+def test_retired_claim_respects_journal_evidence_and_surfaces_failures(rig, tmp_path, evidence):
+    runtime, client, path = rig
+    store = runtime.store
+    wake = store.schedule_agent_wake(ORIGIN, "timer", 10, "Check deployment", now=NOW)
+    due = NOW + timedelta(seconds=10)
+    assert store.fire_due_agent_wakes(JOB, due) == (1, False)
+    key = AGENT_WAKE_MESSAGE_PREFIX + wake["wake_id"]
+    assert store.claim_agent_wake_message(key, ORIGIN)
+    assert store.finish_session_message_delivery(key, "uncertain", session_id=ORIGIN)
+    journal_path = tmp_path / "events.jsonl"
+    if evidence != "missing":
+        journal = EventJournal(journal_path, ORIGIN)
+        journal.append({"type": "runner_started"}, durable=True)
+        if evidence == "incomplete":
+            with journal_path.open("ab") as stream:
+                stream.write(b'{"type": "command_intent"')
+        else:
+            journal.append({"type": "command_intent", "command_id": key}, durable=True)
+            if evidence in ("accepted", "rejected"):
+                journal.append({"type": "command_result", "command_id": key, "status": evidence}, durable=True)
+    store.set_session_status(ORIGIN, "archived")
+    dispatch = Store(path, migrate=False)
+    with closing(dispatch.db):
+        for _ in range(2):
+            dispatch.recover_retired_agent_wakes(ORIGIN, journal_path)
+            assert dispatch.fire_due_agent_wakes(JOB, due) == (0, False)
+    status = evidence if evidence in ("accepted", "rejected") else "unconfirmed"
+    assert store.q.session_message(idempotency_key=key).status == status
+    events = client.get("/api/events", params={"job_id": JOB, "kind": "notification"}).json()["events"]
+    if status == "accepted":
+        assert not store.needs_attention() and not events
+    else:
+        [notification] = store.needs_attention()
+        assert notification["severity"] == "warning" and "Check deployment" in notification["question"]
+        [event] = events
+        assert event["detail"]["wake_id"] == wake["wake_id"]
+        assert event["detail"]["delivery_status"] == status
+
+
+def test_missing_head_is_readmitted_and_queued_wake_follows_on_retirement(rig):
+    runtime, _, _ = rig
+    store = runtime.store
+    wake = store.schedule_agent_wake(ORIGIN, "one", 10, "Resume follow-up", now=NOW)
+    store.set_session_status(ORIGIN, "archived")
+    store.set_job_state(JOB, "done")
+    due = NOW + timedelta(seconds=10)
+    assert store.fire_due_agent_wakes(JOB, due) == (0, True)
+    assert store.job(JOB)["state"] == "running"
+    assert store.q.agent_wake(id=wake["wake_id"]).state == "pending"
+    register_head(store, "next-head")
+    assert store.fire_due_agent_wakes(JOB, due) == (1, False)
+    store.set_session_status("next-head", "archived")
+    assert store.fire_due_agent_wakes(JOB, due) == (0, True)
+    register_head(store, "final-head")
+    store.resume_conversation_delivery(JOB, "final-head")
+    assert not store.pending_session_messages("final-head")  # Only the wake path may retarget it.
+    assert store.fire_due_agent_wakes(JOB, due) == (0, False)
+    assert not store.pending_session_messages("next-head")
+    [message] = store.pending_session_messages("final-head")
+    assert message.idempotency_key == AGENT_WAKE_MESSAGE_PREFIX + wake["wake_id"]
+    assert not store.claim_agent_wake_message(message.idempotency_key, "next-head")
+
+
+def test_retired_worker_does_not_leave_a_wake_or_route_it_to_the_head(rig):
+    runtime, _, _ = rig
+    store = runtime.store
+    store.register_activation(
+        activation_id="worker",
+        job_id=JOB,
+        role="mender",
+        task_ref="span:2",
+        tasking="Repair tests",
+    )
+    fired = store.schedule_agent_wake("worker", "one", 10, "Wake before worker stops", now=NOW)
+    pending = store.schedule_agent_wake("worker", "two", 30, "Wake after worker stops", now=NOW)
+    assert store.fire_due_agent_wakes(JOB, NOW + timedelta(seconds=10)) == (1, False)
+    store.set_session_status("worker", "archived")
+    assert store.fire_due_agent_wakes(JOB, NOW + timedelta(seconds=30)) == (0, False)
+    assert store.q.session_message(idempotency_key=AGENT_WAKE_MESSAGE_PREFIX + fired["wake_id"]).status == "rejected"
+    assert store.q.agent_wake(id=pending["wake_id"]).state == "cancelled"
+    assert not store.pending_session_messages(ORIGIN)
+
+
+def test_pause_preserves_wake_but_end_chat_cancels_it(rig):
+    runtime, _, _ = rig
+    store = runtime.store
+    timer = store.schedule_agent_wake(ORIGIN, "pause", 10, "Wait until resumed", now=NOW)
+    store.set_job_state(JOB, "paused")
+    due = NOW + timedelta(seconds=10)
+    assert store.fire_due_agent_wakes(JOB, due) == (0, False)
+    assert store.q.agent_wake(id=timer["wake_id"]).state == "pending"
+    store.close_conversation(JOB)
+    assert store.fire_due_agent_wakes(JOB, due) == (0, False)
+    assert store.q.agent_wake(id=timer["wake_id"]).state == "cancelled"
+    assert store.job(JOB)["state"] == "done"
+
+
+def test_end_chat_prevents_replaying_a_retired_claim(rig, tmp_path):
+    runtime, _, _ = rig
+    store = runtime.store
+    wake = store.schedule_agent_wake(ORIGIN, "timer", 10, "Do not reopen", now=NOW)
+    due = NOW + timedelta(seconds=10)
+    assert store.fire_due_agent_wakes(JOB, due) == (1, False)
+    key = AGENT_WAKE_MESSAGE_PREFIX + wake["wake_id"]
+    assert store.claim_agent_wake_message(key, ORIGIN)
+    store.close_conversation(JOB)
+    journal = EventJournal(tmp_path / "events.jsonl", ORIGIN)
+    journal.append({"type": "runner_started"}, durable=True)
+    store.set_session_status(ORIGIN, "archived")
+    store.recover_retired_agent_wakes(ORIGIN, journal.path)
+    assert store.q.session_message(idempotency_key=key).status == "rejected"
+    assert store.fire_due_agent_wakes(JOB, due) == (0, False)
+    assert store.job(JOB)["state"] == "done"
+    assert not store.needs_attention()
+
+
+def test_notify_posts_once_to_the_bell_and_events_without_an_owner_wait(rig):
+    runtime, client, _ = rig
+    params = {"title": "Build ready", "body": "Review is optional.", "severity": "warning"}
+    first = signal(client, "notify", "notification", **params)
+    assert first.status_code == 200, first.text
+    assert signal(client, "notify", "notification", **params).json() == first.json()
+    nid = first.json()["notification_id"]
+    assert runtime.store.job(JOB)["state"] == "running"
+    assert runtime.store.session(ORIGIN)["status"] == "running"
+    assert client.get(f"/api/conversations/{JOB}/wakes").json() == EMPTY
+    with client.websocket_connect("/ws/notifications") as ws:
+        [item] = ws.receive_json()["items"]
+    assert (item["id"], item["title"], item["question"], item["severity"], item["state"]) == (
+        nid,
+        "Build ready",
+        "Review is optional.",
+        "warning",
+        "notification",
+    )
+    [event] = client.get("/api/events", params={"job_id": JOB, "kind": "notification"}).json()["events"]
+    assert event["source"] == "agent_notification"
+    assert event["detail"]["notification_id"] == nid and event["detail"]["body"] == params["body"]
+    assert "Build ready" in client.get("/events", params={"kind": "notification"}).text
+    assert client.post(f"/api/notifications/{nid}/read").status_code == 200
+    assert runtime.store.needs_attention() == []
+
+
+def test_waits_api_and_conversation_page_show_only_current_waits(rig):
+    runtime, client, _ = rig
+    store = runtime.store
+    url = f"/api/conversations/{JOB}/wakes"
+    page = f"/conversations/{JOB}"
+    assert client.get("/api/conversations/no-such-id/wakes").status_code == 404
+    assert client.get(url).json() == EMPTY
+    assert 'id="conversation-waits" hidden' in client.get(page).text
+    open_conversation(store, "child", parent_job_id=JOB)
+    register_head(store, "child-head", "child")
+    open_conversation(store, "legacy-child", started_by=JOB)
+    open_conversation(store, "unrelated")
+    open_conversation(store, "other-child", parent_job_id="unrelated", started_by=JOB)
+    register_head(store, "unrelated-head", "unrelated")
+    storm = commands.create_supervisor(
+        store,
+        name="inherited",
+        title="Inherited child",
+        goal="Work on a slice",
+        parent=JOB,
+        project={"name": "owner/repo", "forge": "https://forge.test"},
+    )["job_id"]
+    store.register_activation(
+        activation_id="worker",
+        job_id=JOB,
+        role="mender",
+        task_ref="span:2",
+        tasking="Repair tests",
+    )
+    question = client.post(
+        "/api/agent/consult",
+        json={
+            "activation_id": ORIGIN,
+            "idempotency_key": "question",
+            "title": "Pick a strategy",
+            "question": "Which policy should we use?",
+            "decision_needed": "Pick a strategy.",
+            "understanding": "Both could work.",
+            "unresolved_reason": "Needs the owner.",
+            "options": [
+                {"id": "a", "label": "A", "consequence": "Do A", "recommended": True},
+                {"id": "b", "label": "B", "consequence": "Do B"},
+            ],
+        },
+    )
+    assert question.status_code == 200, question.text
+    cid = question.json()["consultation_id"]
+    timer = store.schedule_agent_wake(ORIGIN, "timer", 60, "Recheck deployment", now=NOW)
+    waits = client.get(url).json()
+    assert {row["id"] for row in waits["running_children"]} == {"child", "legacy-child", "worker", storm}
+    assert waits["running_children"][0] == {
+        "id": "child",
+        "title": "Conversation child",
+        "url": "/conversations/child",
+        "phase": "starting",
+    }
+    assert [row["id"] for row in waits["pending_timers"]] == [timer["wake_id"]]
+    assert [row["id"] for row in waits["pending_consultations"]] == [cid]
+    rendered = client.get(page).text
+    assert 'id="conversation-waits">' in rendered and "Waiting on…" in rendered
+    assert 'href="/conversations/child"' in rendered and "Recheck deployment" in rendered
+    store.close_conversation("child")
+    store.close_conversation("legacy-child")
+    store.set_job_state(storm, "done")
+    store.set_session_status("worker", "archived")
+    store.cancel_agent_wake(ORIGIN, "cancel", timer["wake_id"])
+    store.q.move_consultation(id=cid, state="ignored")
+    store.db.commit()
+    assert client.get(url).json() == EMPTY
+    assert 'id="conversation-waits" hidden' in client.get(page).text
+
+
+def test_running_conversation_receives_live_wake_updates(rig):
+    _, client, path = rig
+    writer = Store(path, migrate=False)
+    with closing(writer.db), client.websocket_connect(f"/ws/jobs/{JOB}/sessions?wakes=1") as ws:
+        assert ws.receive_json()["wakes"] == EMPTY
+        timer = writer.schedule_agent_wake(ORIGIN, "live", 30, "Live update", now=NOW)
+        [row] = ws.receive_json()["wakes"]["pending_timers"]
+        assert row["id"] == timer["wake_id"]
+        writer.cancel_agent_wake(ORIGIN, "cancel", timer["wake_id"])
+        assert ws.receive_json()["wakes"] == EMPTY
+
+
+def test_job_feed_preserves_idle_for_watchers_when_hibernation_is_blocked(rig):
+    _, client, path = rig
+    writer = Store(path, migrate=False)
+    reason = "HEAD is detached"
+    with closing(writer.db), client.websocket_connect(f"/ws/jobs/{JOB}/sessions") as ws:
+        [session] = ws.receive_json()["sessions"]
+        assert session["status"] == "running" and session["activity"]["phase"] == "starting"
+        writer.record_hibernation(ORIGIN, reason=reason)
+        writer.append_runner_event(ORIGIN, {"activation_id": ORIGIN, "sequence": 1, "type": "agent_settled"})
+        [session] = ws.receive_json()["sessions"]
+        assert session["status"] == "running"
+        assert session["activity"] == {"phase": "idle", "label": "Idle", "hibernation_blocker": reason}
+        assert session["sidebar_badge"] == {
+            "phase": "hibernation_blocked",
+            "label": "Hibernation blocked",
+            "detail": reason,
+        }
+
+
+def test_review_repair_watches_in_conversation_waits(rig):
+    runtime, client, _ = rig
+    store = runtime.store
+    job = "conv-implementer"
+    open_conversation(store, job, mode="implementer")
+    with store.db:
+        for pr, status in ((12, "open"), (13, "merged")):
+            store.q.record_pr_owner(
+                repo="owner/repo",
+                pr_number=pr,
+                owner_job_id=job,
+                head_ref=f"work-{pr}",
+                base_ref="trunk",
+                state=status,
+            )
+    [item] = client.get(f"/api/conversations/{job}/wakes").json()["auto_wakes"]
+    assert item["kind"] == "review_repair" and item["url"].endswith("/pulls/12")

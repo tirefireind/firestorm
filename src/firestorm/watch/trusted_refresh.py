@@ -101,7 +101,7 @@ class TrustedRefreshes:
     def _finish(self, row: Any, state: str, detail: str, now: datetime) -> None:
         with self.q.transaction(mode="IMMEDIATE") as tx:
             tx.finish_working_ref_rebase(watch_id=self.job, target=row.target, state=state, detail=detail)
-            tx.insert_supervisor_event(watch_id=self.job, at=now.isoformat(), text=detail, ambient=0)
+            tx.insert_supervisor_event(watch_id=self.job, at=now.isoformat(), text=detail, ambient=0, plan_root_id=None)
 
     def _git(self, path: Path) -> GitRebase:
         return GitRebase(path, self.work.tasks._forge_account(), skip_lfs=True)

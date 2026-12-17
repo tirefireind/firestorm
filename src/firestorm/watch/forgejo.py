@@ -1,7 +1,8 @@
-"""The Forgejo a watch reads, and the one write it makes: a review bound to a commit."""
+"""The Forgejo API used by watches to observe and act on pull requests."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.error
@@ -13,10 +14,30 @@ from typing import Any
 
 VERDICT_STATES = ("APPROVED", "REQUEST_CHANGES")
 GREEN = ("success", "warning")
+_MAX_ERROR_JSON_BYTES = 65_536
 
 
 class ForgejoError(RuntimeError):
-    pass
+    def __init__(
+        self, message: str, *, status: int | None = None, api_message: str | None = None,
+        api_data: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.api_message = api_message
+        self.api_data = api_data
+
+
+class ForgejoMergeNeedsUpdate(ForgejoError):
+    """The merge endpoint explicitly enforced the up-to-date branch protection rule."""
+
+
+class ForgejoMergeRebaseConflict(ForgejoError):
+    """The merge endpoint reported a stopped rebase; Git must still verify it."""
+
+    def __init__(self, message: str, *, commit_sha: str) -> None:
+        super().__init__(message, status=409)
+        self.commit_sha = commit_sha
 
 
 def _stamp(value: str | None) -> datetime:
@@ -66,6 +87,8 @@ class Review:
     body: str
     submitted_at: datetime
     html_url: str
+    # Older servers (and malformed responses) are not evidence of equivalence.
+    stale: bool | None = None
 
 
 def parse_pull(data: dict[str, Any]) -> PullRequest:
@@ -93,7 +116,7 @@ def parse_pull(data: dict[str, Any]) -> PullRequest:
             if data.get("merged_at") or data.get("closed_at")
             else None
         ),
-        mergeable=data.get("mergeable") is not False,
+        mergeable=data.get("mergeable") is True,
         merge_commit_sha=data.get("merge_commit_sha") or None,
     )
 
@@ -111,21 +134,25 @@ def parse_review(data: dict[str, Any]) -> Review | None:
         body=data.get("body") or "",
         submitted_at=_stamp(data.get("submitted_at")),
         html_url=data.get("html_url") or "",
+        stale=data["stale"] if isinstance(data.get("stale"), bool) else None,
     )
 
 
 #: Statuses that annotate the checks rather than being one. sift posts what CI forgave from
 #: inside the job, minutes before the job's own check reports.
 ANNOTATIONS = ("ci/forgiven",)
+STATUS_DESCRIPTION_LIMIT = 140
 
 
-def failed_action_runs(host: str, repo: str, contexts: list[dict[str, str]]) -> list[int]:
+def failed_action_runs(
+    host: str, repo: str, contexts: list[dict[str, str]], *, states: tuple[str, ...] = ("failure",)
+) -> list[int]:
     """Read repo-local run numbers from failed checks that link to this Forgejo repository."""
     site = urllib.parse.urlsplit(host)
     prefix = site.path.rstrip("/") + f"/{repo}/actions/runs/"
     runs = set()
     for context in contexts:
-        if context.get("status") != "failure":
+        if context.get("status") not in states:
             continue
         try:
             target = urllib.parse.urlsplit(context.get("target_url", ""))
@@ -145,6 +172,7 @@ def ci_verdict(contexts: list[dict[str, str]]) -> str:
     """What a commit's checks say, from each one's own status. Never Forgejo's combined state:
     that ranks warning above pending, so a job still running beside a warning reads as warning.
     An annotation alone is no verdict, and any check not finished is pending."""
+    contexts = [context for context in contexts if not context["context"].startswith("firestorm/")]
     if not contexts:
         return "none"
     checks = [context["status"] for context in contexts if context["context"] not in ANNOTATIONS]
@@ -188,22 +216,48 @@ class Forgejo:
         )
 
     def _call(
-        self, method: str, path: str, *, query: dict[str, Any] | None = None, body: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         try:
             with urllib.request.urlopen(
-                self._request(method, path, query=query, body=body), timeout=self._timeout
+                self._request(method, path, query=query, body=body),
+                timeout=self._timeout if timeout is None else timeout,
             ) as response:
                 return json.loads(response.read() or b"null")
         except urllib.error.HTTPError as exc:
-            raise ForgejoError(f"{method} {path} -> {exc.code}: {exc.read()[:300].decode(errors='replace')}") from exc
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            # Parse the complete bounded body, not the much shorter diagnostic prefix.
+            raw, api_data = b"", None
+            try:
+                with exc:
+                    raw = exc.read(_MAX_ERROR_JSON_BYTES + 1)
+                if len(raw) <= _MAX_ERROR_JSON_BYTES:
+                    decoded = json.loads(raw)
+                    if isinstance(decoded, dict):
+                        api_data = decoded
+            except (OSError, http.client.HTTPException, ValueError, RecursionError):
+                pass
+            api_message = api_data.get("message") if api_data else None
+            detail = raw[:300].decode(errors="replace")
+            raise ForgejoError(
+                f"{method} {path} -> {exc.code}: {detail}", status=exc.code,
+                api_message=api_message if isinstance(api_message, str) else None, api_data=api_data,
+            ) from exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             raise ForgejoError(f"{method} {path} failed: {exc}") from exc
 
-    def _pages(self, path: str, query: dict[str, Any] | None = None, *, limit: int = 50) -> list[Any]:
+    def _pages(
+        self, path: str, query: dict[str, Any] | None = None, *, limit: int = 50, key: str | None = None
+    ) -> list[Any]:
         rows: list[Any] = []
         for page in range(1, 41):
-            batch = self._call("GET", path, query={**(query or {}), "limit": limit, "page": page})
+            data = self._call("GET", path, query={**(query or {}), "limit": limit, "page": page})
+            batch = data[key] if key else data
             rows.extend(batch or [])
             if not batch or len(batch) < limit:
                 return rows
@@ -238,7 +292,11 @@ class Forgejo:
 
     def actions_jobs(self, run: int) -> list[dict[str, Any]]:
         """The jobs of this repository's run number `run`."""
-        data = self._call("GET", f"{self._repo}/actions/runs/{self._run_id(run)}/jobs")
+        return self._actions_jobs(self._run_id(run))
+
+    def _actions_jobs(self, run_id: int, *, timeout: float | None = None) -> list[dict[str, Any]]:
+        options = {"timeout": timeout} if timeout is not None else {}
+        data = self._call("GET", f"{self._repo}/actions/runs/{run_id}/jobs", **options)
         if isinstance(data, dict):
             data = data.get("jobs", data.get("workflow_runs"))
         if not isinstance(data, list) or not all(isinstance(job, dict) for job in data):
@@ -250,20 +308,35 @@ class Forgejo:
         return [review for review in parsed if review]
 
     def ci(self, sha: str) -> tuple[str, list[dict[str, str]]]:
-        """The verdict of the commit's checks (none when nothing reported) and the newest status
-        per context."""
-        data = self._call("GET", f"{self._repo}/commits/{sha}/status")
+        """Repository CI's verdict, plus the newest status per context (including Firestorm)."""
+        # This endpoint paginates the contexts. A green first page is not enough to merge.
+        statuses = self._pages(f"{self._repo}/commits/{sha}/status", key="statuses")
         contexts: dict[str, dict[str, str]] = {}
-        for status in data.get("statuses") or []:
+        for status in statuses:
             contexts.setdefault(
                 str(status.get("context") or ""),
                 {
                     "context": str(status.get("context") or ""),
                     "status": str(status.get("status") or ""),
+                    "description": str(status.get("description") or ""),
                     "target_url": str(status.get("target_url") or ""),
                 },
             )
         return ci_verdict(list(contexts.values())), list(contexts.values())
+
+    def set_commit_status(
+        self, sha: str, *, context: str, state: str, description: str, target_url: str | None = None
+    ) -> None:
+        if state not in ("pending", "success", "failure", "error"):
+            raise ValueError(f"invalid commit status state: {state!r}")
+        body = {
+            "context": context,
+            "state": state,
+            "description": description[:STATUS_DESCRIPTION_LIMIT],
+        }
+        if target_url is not None:
+            body["target_url"] = target_url
+        self._call("POST", f"{self._repo}/statuses/{sha}", body=body)
 
     def rerun_action_run(self, run: int) -> None:
         """Rerun every job of this repository's finished run number `run`."""
@@ -294,6 +367,58 @@ class Forgejo:
                         return "\n".join(chunks)
         return "\n".join(chunks)
 
+    def failed_job_log_tails(self, head_sha: str, run_numbers: tuple[int, ...]) -> list[dict[str, Any]]:
+        """Resolve web run numbers to API IDs at this exact head, then read a few failed jobs."""
+        timeout = 1.0  # Caller also enforces an overall deadline across requests.
+        data = self._call(
+            "GET", f"{self._repo}/actions/runs", query={"head_sha": head_sha, "limit": 10}, timeout=timeout
+        )
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            return []
+        tails = []
+        remaining = 3  # Bound attempts, not just successful downloads.
+        for run in runs[:10]:
+            if not isinstance(run, dict) or run.get("commit_sha") != head_sha:
+                continue
+            number, run_id = run.get("index_in_repo"), run.get("id")
+            if number not in run_numbers or type(run_id) is not int or run_id <= 0:
+                continue
+            try:
+                jobs = self._actions_jobs(run_id, timeout=timeout)
+            except ForgejoError:
+                continue
+            for job in jobs:
+                if str(job.get("conclusion") or job.get("status") or "").lower() not in {"failure", "failed", "error"}:
+                    continue
+                job_id = job.get("id")
+                if type(job_id) is not int or job_id <= 0:
+                    continue
+                remaining -= 1
+                if tail := self._job_log_tail(job_id, timeout=timeout):
+                    tails.append({"run": number, "job": job_id, "text": tail})
+                if not remaining:
+                    return tails
+        return tails
+
+    def _job_log_tail(self, job: int, *, timeout: float) -> str:
+        # The API streams from the start, so a capped prefix is not a tail. Skip logs that
+        # exceed the download budget rather than silently passing startup output as evidence.
+        max_download = 8 * 1024 * 1024
+        try:
+            request = self._request("GET", f"{self._repo}/actions/jobs/{job}/logs", accept="text/plain")
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = response.read(max_download + 1)
+        except (OSError, http.client.HTTPException):
+            return ""
+        if not data or len(data) > max_download:
+            return ""
+        max_tail = 6 * 1024
+        lines = data[-max_tail:].splitlines()
+        clipped = len(data) > max_tail or len(lines) > 80
+        tail = b"\n".join(lines[-80:]).decode(errors="replace")
+        return ("[Earlier log output omitted]\n" if clipped else "") + tail
+
     def _label_id(self, name: str) -> int:
         for label in self._pages(f"{self._repo}/labels"):
             if label.get("name") == name:
@@ -306,15 +431,32 @@ class Forgejo:
     def remove_label(self, number: int, name: str) -> None:
         self._call("DELETE", f"{self._repo}/issues/{number}/labels/{self._label_id(name)}")
 
+    def _branch(self, name: str) -> dict[str, Any]:
+        try:
+            return self._call("GET", f"{self._repo}/branches/{urllib.parse.quote(name, safe='')}")
+        except ForgejoError as exc:
+            if exc.status == 404:
+                return {}
+            raise
+
     def branch_head(self, name: str) -> str | None:
         """Where a branch is on the forge, or None where it has no such branch."""
-        try:
-            data = self._call("GET", f"{self._repo}/branches/{urllib.parse.quote(name, safe='')}")
-        except ForgejoError as exc:
-            if "-> 404" in str(exc):
-                return None
-            raise
+        data = self._branch(name)
         return str((data.get("commit") or {}).get("id") or "") or None
+
+    def unprotected_branch_head(self, name: str) -> str | None:
+        """Return the tip only if Forgejo confirms the branch is unprotected."""
+        data = self._branch(name)
+        if data.get("protected") is False:
+            return str((data.get("commit") or {}).get("id") or "") or None
+        return None
+
+    def writable_branch_head(self, name: str) -> str | None:
+        """Only unprotected branches explicitly writable by this identity are rewrite candidates."""
+        data = self._branch(name)
+        if data.get("protected") is False and data.get("user_can_push") is True:
+            return str((data.get("commit") or {}).get("id") or "") or None
+        return None
 
     def create_branch(self, name: str, start: str) -> str:
         """Make a branch at the forge's own head of `start`; returns where it points."""
@@ -344,12 +486,29 @@ class Forgejo:
     def allows_fast_forward_only(self) -> bool:
         return self._call("GET", self._repo).get("allow_fast_forward_only_merge") is True
 
-    def merge(self, number: int, *, head_sha: str, message: str, style: str) -> None:
-        self._call(
-            "POST",
-            f"{self._repo}/pulls/{number}/merge",
-            body={"Do": style, "head_commit_id": head_sha, "merge_message_field": message},
-        )
+    def merge(
+        self, number: int, *, head_sha: str, message: str, style: str, delete_branch_after_merge: bool = False
+    ) -> None:
+        body: dict[str, Any] = {"Do": style, "head_commit_id": head_sha, "merge_message_field": message}
+        if delete_branch_after_merge:
+            body["delete_branch_after_merge"] = True
+        try:
+            self._call("POST", f"{self._repo}/pulls/{number}/merge", body=body)
+        except ForgejoError as exc:
+            # Forgejo CheckPullBranchProtections -> ErrDisallowedToMerge (v17).
+            # Other 405s (including required checks and approvals) are not permission to rewrite.
+            outdated = "not allowed to merge [reason: The head branch is behind the base branch]"
+            if exc.status == 405 and exc.api_message == outdated:
+                raise ForgejoMergeNeedsUpdate(str(exc), status=exc.status, api_message=exc.api_message) from exc
+            # v17 serializes models.ErrRebaseConflicts directly, without a message field.
+            data = exc.api_data or {}
+            commit_sha = data.get("CommitSHA")
+            if (
+                exc.status == 409 and style in ("rebase", "rebase-merge") and data.get("Style") == style
+                and isinstance(commit_sha, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit_sha)
+            ):
+                raise ForgejoMergeRebaseConflict(str(exc), commit_sha=commit_sha) from exc
+            raise
 
     def dismiss_review(self, number: int, review_id: int, *, reason: str) -> None:
         review = parse_review(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -13,6 +14,7 @@ from typing import Any
 
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
 MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
+RPC_COMMAND_TIMEOUT_SECONDS = 30
 
 
 def pi_subprocess_environment(base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -21,6 +23,10 @@ def pi_subprocess_environment(base_env: dict[str, str] | None = None) -> dict[st
     for name in ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE", "PYTHONUSERBASE"):
         child_env.pop(name, None)
     return child_env
+
+
+class CommandExpired(TimeoutError):
+    """The command was never written to Pi because its admission deadline elapsed."""
 
 
 class PiRpcProcess:
@@ -67,7 +73,10 @@ class PiRpcProcess:
         )
         return cls(proc, on_event)
 
-    async def command(self, kind: str, *, request_id: str | None = None, **fields: Any) -> dict[str, Any]:
+    async def command(
+        self, kind: str, *, request_id: str | None = None, timeout: float | None = RPC_COMMAND_TIMEOUT_SECONDS,
+        expires_at: float | None = None, **fields: Any
+    ) -> dict[str, Any]:
         if not self.process.stdin or self.process.returncode is not None:
             raise RuntimeError("Pi RPC process is not running")
         request_id = request_id or str(uuid.uuid4())
@@ -75,10 +84,13 @@ class PiRpcProcess:
         self.pending[request_id] = future
         record = {"id": request_id, "type": kind, **fields}
         try:
-            async with self._writer_lock:
-                self.process.stdin.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
-                await self.process.stdin.drain()
-            return await asyncio.wait_for(future, timeout=30)
+            async with asyncio.timeout(timeout):
+                async with self._writer_lock:
+                    if expires_at is not None and time.time() >= expires_at:
+                        raise CommandExpired("message expired before Pi admission")
+                    self.process.stdin.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
+                    await self.process.stdin.drain()
+                return await future
         finally:
             self.pending.pop(request_id, None)
 

@@ -13,19 +13,23 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from test_supervise import WORKING, Rig
-from watch_rig import NOW, pull
+from test_supervise import WORKING, Rig, _chat_journal, _opened, _saved_chat
+from watch_rig import NOW, pull, sha
 
-from firestorm.bundles import editing
+from firestorm import scoreboard
+from firestorm.bundles import editing, stormfile
 from firestorm.bundles.actions import for_job
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.editing import revise_actor
 from firestorm.bundles.manifest import BundleError, build_stormfile, install
 from firestorm.bundles.mirror import mirror, mirror_text, self_graph
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
+from firestorm.events_view import EventFilters, read_events
 from firestorm.watch import commands
 from firestorm.watch.forgejo import ForgejoError
+from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.service import WatchService
+from firestorm.watch.supervise import Records
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light"
 SECRETS = {
@@ -62,6 +66,8 @@ def apply(
     implementer: str | None = None,
     actions: str | None = None,
     skills: str | None = None,
+    review_settings: str = "",
+    panel: bool = False,
 ) -> None:
     """The Contact Light bundle applied to `instance`; with `implementer`, its tasks' prompt is the project's own;
     with `actions`, a library whose OWN actions its prime template declares."""
@@ -74,6 +80,14 @@ def apply(
             'storm.env_secret("FIRESTORM_TEST_ACTOR_SECRET")',
         )
     )
+    if review_settings:
+        text = stormfile.read_text().replace('    name = "cl-review",', '    name = "cl-review",\n' + review_settings)
+        stormfile.write_text(text)
+    if panel:
+        text = stormfile.read_text().replace("cl_review = review_minion(", "cl_review = review_panel(").replace(
+            "    critic = critic_bundle,", '    lenses = [review_lens("logic", "Check logic", critic_bundle)],',
+        )
+        stormfile.write_text('load("//projects/firestorm/defs:review_panel.star", "review_panel", "review_lens")\n' + text)
     if implementer is not None:
         (project / "prompts").mkdir(exist_ok=True)
         (project / "prompts" / "implementer.md.j2").write_text(implementer)
@@ -99,19 +113,739 @@ def apply(
 def test_a_prime_storm_is_the_template_invoked_as_itself(tmp_path: Path) -> None:
     instance = tmp_path / "instance"
     apply(instance, tmp_path)
-    seen = mirror(instance, "sv-no-sim-godot", title="No simulation in Godot", minions=("mend", "rebase"), invoke=True)
+    repo = ("https://git.tirefireind.us", "contact-light/source")
+    # Without an explicit matching repository, invoke=True must NOT wildcard-match another repo's bundle.
+    assert mirror(instance, "sv-no-sim-godot", invoke=True) is None
+    assert mirror(instance, "sv-no-sim-godot", repository=("https://git.tirefireind.us", "other/repo"), invoke=True) is None
+    seen = mirror(instance, "sv-no-sim-godot", title="No simulation in Godot", minions=("mend", "rebase"), repository=repo, invoke=True)
     assert seen["ascii"].startswith("prime sv-no-sim-godot (from cl-prime): No simulation in Godot")
     [tasks, review, rebase] = seen["contracts"]
     assert "It owns the branches arrdem/sv-no-sim-godot-<item>-<slug>." in tasks
     assert rebase.startswith("cl-rebase (rebase_minion)")
     # Another storm from the same template is itself, and a storm without the rebase minion does not reach it.
-    other = mirror(instance, "sv-procgen", title="Procgen content", minions=("mend",), invoke=True)
+    other = mirror(instance, "sv-procgen", title="Procgen content", minions=("mend",), repository=repo, invoke=True)
     assert other["ascii"].startswith("prime sv-procgen (from cl-prime): Procgen content")
     assert [line.split(" ")[0] for line in other["contracts"]] == ["cl-tasks", "cl-review"]
     assert "arrdem/sv-procgen-<item>-<slug>" in other["contracts"][0]
     # A standing minion is its own target; a job no bundle declares has none.
     assert self_graph(instance, "cl-review")["rule"] == "review_minion"
     assert mirror(instance, "cl-review") is None and self_graph(instance, "cl-elsewhere") is None
+
+
+INTEGRATION = "arrdem/firestorm-review"
+PROJECT = "contact-light/source"
+
+
+def _merge_watch(
+    tmp_path: Path, *, dry_run: bool = False, auto_rebase: bool = False, panel: bool = False,
+) -> tuple[Rig, WatchService]:
+    rig = Rig(tmp_path)
+    rebase = f'\n    auto_rebase_bases = ["{INTEGRATION}"],' if auto_rebase else ""
+    apply(
+        tmp_path,
+        tmp_path,
+        review_settings=f'    auto_merge_bases = ["{INTEGRATION}"],\n    dry_run = {dry_run},' + rebase,
+        panel=panel,
+    )
+    if panel:
+        rig.checkout.patch = lambda old, new: {"from_sha": old, "to_sha": new, "files": [], "text": ""}
+    _register_applied_jobs(rig.web, tmp_path)
+    rig.forgejo.login = "claude-reviewer"
+    watch = rig.make("cl-review")
+    watch.environ.update(SECRETS)
+    return rig, watch
+
+
+def test_review_watch_binds_auto_rebase_opt_in(tmp_path: Path) -> None:
+    rig, watch = _merge_watch(tmp_path, auto_rebase=True)
+    rig.tick(0, service=watch)
+    assert watch.config.auto_rebase_bases == (INTEGRATION,)
+
+
+def _merge_pull(number: int, **changes):
+    return pull(number, **({"head_repo": PROJECT, "base_repo": PROJECT, "base_ref": INTEGRATION} | changes))
+
+
+def _detached_owner(rig: Rig, *, mode: str = "implementer") -> tuple[str, str]:
+    owner = commands.create_agent(rig.web, mode=mode, project=PROJECT, task="Implement a fix.")["conversation_id"]
+    _tick_detached_owner(rig, rig.make(owner), 0)
+    [sid] = rig.web.active_conversation_sessions(owner)
+    rig.settle(sid)
+    _chat_journal(rig, sid).append({"type": "command_result", "command_id": f"initial:{sid}", "status": "accepted"})
+    return owner, sid
+
+
+def _tick_detached_owner(rig: Rig, worker: WatchService, after: float, *, sweep: bool = True) -> None:
+    worker.environ.update(SECRETS)
+    login, rig.forgejo.login = rig.forgejo.login, "claude"
+    try:
+        tick = rig.tick(after, service=worker, sweep=sweep)
+    finally:
+        rig.forgejo.login = login
+    assert not tick.get("fault") and not tick.get("admission_failed"), tick
+
+
+def _auto_close_events(rig: Rig, owner: str) -> list[dict]:
+    events = read_events(rig.web, rig.dispatch_path, EventFilters(job_id=owner, kind="lifecycle"))["events"]
+    return [event for event in events if event["source"] == "conversation_auto_closed"]
+
+
+def test_review_approval_squash_merges_and_closes_the_detached_owner(tmp_path: Path) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    rig.forgejo.pulls[pr.number] = pr
+    Records(rig.dispatch.watches).add_branch(owner, pr.head_ref, pr.base_ref, pr.head_sha, NOW)
+    # Let the first-seen window elapse before admitting a critic.
+    rig.tick(0, service=watch)
+    rig.tick(301, service=watch)
+    assert watch.config.auto_merge_bases == (INTEGRATION,)
+    assert watch.config.auto_rebase_bases == ()
+    assert watch.config.auto_merge_method == "squash"
+    [activation] = [row["activation_id"] for row in rig.runners.launched if row["role"] == "critic"]
+    rig.web.record_pr_review(
+        command_id="review", activation_id=activation, pr=pr.number, head_sha=pr.head_sha,
+        verdict="approve", body="Looks good.", summary="Approved.", checks=[],
+    )
+    # The posted verdict triggers the merge without needing a later poll.
+    rig.tick(302, service=watch, sweep=False)
+    assert [p["event"] for p in rig.forgejo.posted] == ["APPROVED"]
+    assert rig.forgejo.merged == [(pr.number, pr.head_sha)]
+    assert rig.forgejo.merge_styles == ["squash"]
+    assert rig.forgejo.deleted_merge_branches == [pr.head_ref]
+
+    # The merge itself schedules a sweep even if it happened outside a periodic poll.
+    rig.tick(303, service=watch, sweep=False)
+    assert rig.web.conversation(owner)["state"] == "done"
+    [event] = _auto_close_events(rig, owner)
+    assert event["session_id"] == sid
+    assert event["detail"]["reason"] == "owned_prs_merged"
+    assert event["detail"]["merged_prs"] == [pr.number]
+    rig.tick(304, service=watch)
+    assert _auto_close_events(rig, owner) == [event]
+    [merge] = rig.dispatch.watches.status(watch.job_id)["merges"]
+    assert (merge["pr"], merge["head_sha"], merge["base_ref"], merge["method"]) == (
+        pr.number, pr.head_sha, INTEGRATION, "squash",
+    )
+    feed = read_events(rig.web, rig.dispatch_path, EventFilters(job_id=watch.job_id))["events"]
+    [merged] = [event for event in feed if event["source"] == "pr_merged"]
+    [review] = [event for event in feed if event["source"] == "review_result" and event["detail"]["state"] == "posted"]
+    assert merged["pr_url"] and merged["id"] != review["id"]
+    for event in (merged, review):
+        detail = event["detail"]
+        assert event["pr"] == pr.number
+        assert (detail["repo"], detail["head_sha"], detail["base_ref"], detail["base_sha"]) == (
+            PROJECT, pr.head_sha, pr.base_ref, pr.base_sha,
+        )
+    assert merged["detail"]["outcome"] == "merged"
+    assert merged["detail"]["merge_commit_sha"] == sha(pr.number + 100_000) != pr.head_sha
+    assert review["detail"]["verdict"] == "approve"
+    assert review["detail"]["verdict_source"] == "firestorm_reviewer"
+    assert "merge_commit_sha" not in review["detail"]
+
+
+def test_merge_result_waits_for_forgejo_to_report_its_commit(tmp_path: Path, monkeypatch) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    # An approval waiting on CI is neither a merge nor an operator action.
+    rig.forgejo.ci_states[pr.head_sha] = "pending"
+    rig.tick(0, service=watch)
+    assert not rig.forgejo.merged
+
+    original = rig.forgejo.pull
+
+    def without_commit(number):
+        return replace(original(number), merge_commit_sha=None)
+
+    def outcomes():
+        feed = read_events(rig.web, rig.dispatch_path, EventFilters(job_id=watch.job_id, kind="lifecycle"))["events"]
+        return [event for event in feed if event["pr"] == pr.number]
+
+    assert not outcomes()
+    rig.forgejo.ci_states[pr.head_sha] = "success"
+    monkeypatch.setattr(rig.forgejo, "pull", without_commit)
+    rig.tick(1, service=watch)
+    assert rig.forgejo.merged == [(pr.number, pr.head_sha)]
+    assert not outcomes()
+    assert rig.web.topics.pending_pr_merges(watch.config.forgejo_url, PROJECT) == {pr.number}
+
+    monkeypatch.setattr(rig.forgejo, "pull", original)
+    rig.tick(2, service=watch)
+    [merged] = outcomes()
+    assert merged["source"] == "pr_merged"
+    assert merged["detail"]["merge_commit_sha"] == sha(pr.number + 100_000)
+    assert merged["detail"]["base_sha"] == pr.base_sha
+    rig.tick(3, service=watch)
+    assert outcomes() == [merged]
+
+
+@pytest.mark.parametrize("base_change", ["rewrite", "absorbed_commit"])
+def test_base_incompatible_with_review_does_not_merge_or_restart_the_review(tmp_path: Path, base_change: str) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, _ = _detached_owner(rig)
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work", base_sha="e" * 40)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = "pending"
+    Records(rig.dispatch.watches).add_branch(owner, pr.head_ref, pr.base_ref, pr.head_sha, NOW)
+    rig.tick(0, service=watch)
+    rig.tick(301, service=watch)
+    [launch] = [row for row in rig.runners.launched if row["role"] == "critic"]
+
+    rig.web.record_pr_review(
+        command_id="review", activation_id=launch["activation_id"], pr=pr.number, head_sha=pr.head_sha,
+        verdict="approve", body="Looks good.", summary="Approved.", checks=[],
+    )
+    rig.tick(302, service=watch, sweep=False)
+    assert [p["event"] for p in rig.forgejo.posted] == ["APPROVED"]
+    assert not rig.forgejo.merged
+
+    # A later base move cannot authorize a merge or undo a completed publication.
+    current = replace(pr, base_sha="b" * 40)
+    rig.forgejo.pulls[pr.number] = current
+    if base_change == "absorbed_commit":
+        rig.checkout.descends.update({(pr.base_sha, current.base_sha), (current.base_sha, pr.head_sha)})
+    rig.forgejo.ci_states[pr.head_sha] = "success"
+    rig.tick(303, service=watch)
+    assert not rig.forgejo.merged
+    assert [row for row in rig.runners.launched if row["role"] == "critic"] == [launch]
+
+
+_PANEL_BLOCKER = {
+    "severity": "P1", "file": "worker.py", "line": 14, "title": "Duplicate write",
+    "claim": "Retry repeats a completed write.", "reproduction": "Fail acknowledgement after commit.",
+}
+
+
+def _record_panel_report(rig, pr, launch, *, findings=()):
+    rig.web.record_pr_review(
+        command_id="report", activation_id=launch["activation_id"], pr=pr.number, head_sha=pr.head_sha,
+        verdict="no_verdict", body="Report.", summary="Report.", checks=[],
+        report={"lens": "logic", "verdict_hint": "approve", "summary": "Reviewed.", "findings": list(findings)},
+    )
+
+
+@pytest.mark.parametrize("changed_patch", [False, True])
+def test_review_base_advance_only_authorizes_repair_for_the_same_patch(
+    tmp_path: Path,
+    monkeypatch,
+    changed_patch: bool,
+) -> None:
+    rig, watch = _merge_watch(tmp_path, panel=True)
+    owner, _ = _detached_owner(rig)
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    rig.forgejo.pulls[pr.number] = pr
+    rig.tick(0, service=watch)
+    rig.web.register_pr_ownership(watch.config.repo_key, pr, owner)
+    rig.tick(301, service=watch)
+    [launch] = [row for row in rig.runners.launched if row["role"] == "critic"]
+
+    current = replace(pr, base_sha="b" * 40)
+    rig.checkout.descends.add((pr.base_sha, current.base_sha))
+    if changed_patch:
+        rig.checkout.descends.add((current.base_sha, current.head_sha))
+    post = rig.forgejo.post_review
+
+    def advance_during_post(*args, **kwargs):
+        # Move after the last review check: repair must independently revalidate the posted verdict.
+        result = post(*args, **kwargs)
+        rig.forgejo.pulls[pr.number] = current
+        return result
+
+    monkeypatch.setattr(rig.forgejo, "post_review", advance_during_post)
+    _record_panel_report(rig, pr, launch, findings=[_PANEL_BLOCKER])
+    rig.tick(302, service=watch, sweep=False)
+    assert [p["event"] for p in rig.forgejo.posted] == ["REQUEST_CHANGES"]
+    [posted] = rig.forgejo.reviews(pr.number)
+    route = rig.web.q.repair_decision(repo=watch.config.repo_key, publication=f"pr:{pr.number}:review:{posted.id}")
+    assert json.loads(route.decision)["action"] == ("ignore" if changed_patch else "enqueue_repair"), route
+    repairs = rig.web.q.outstanding_pr_repairs(repo=watch.config.repo_key).fetchall()
+    if changed_patch:
+        assert not repairs
+    else:
+        [repair] = repairs
+        assert (repair.base_sha, repair.validated_base_sha) == (pr.base_sha, current.base_sha)
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_panel_retries_repair_validation_without_reposting(tmp_path: Path, monkeypatch, moved: bool) -> None:
+    rig, watch = _merge_watch(tmp_path, panel=True)
+    owner, session = _detached_owner(rig)
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    rig.forgejo.pulls[pr.number] = pr
+    rig.tick(0, service=watch)
+    rig.web.register_pr_ownership(watch.config.repo_key, pr, owner)
+    rig.tick(301, service=watch)
+    [launch] = [row for row in rig.runners.launched if row["role"] == "critic"]
+    pull_live, failures = rig.forgejo.pull, []
+
+    def unavailable_once(number):
+        if rig.forgejo.posted and not failures:
+            failures.append(number)
+            raise ForgejoError("GET pull -> 503", status=503)
+        return pull_live(number)
+
+    monkeypatch.setattr(rig.forgejo, "pull", unavailable_once)
+    _record_panel_report(rig, pr, launch, findings=[_PANEL_BLOCKER])
+    rig.tick(302, service=watch, sweep=False)
+    assert failures == [pr.number]
+    assert watch.work.workflows.run(pr).state == "posted"
+    assert not rig.web.pending_session_messages(session)
+
+    if moved:
+        current = replace(pr, base_sha="b" * 40)
+        rig.checkout.descends.update({(pr.base_sha, current.base_sha), (current.base_sha, pr.head_sha)})
+        rig.forgejo.pulls[pr.number] = current
+    # Reload the publisher and let its backstop recheck the durable route without a new trigger.
+    watch = rig.make(watch.job_id)
+    watch.environ.update(SECRETS)
+    delivery = ReviewRepairDelivery(
+        rig.web, watch.store, rig.runners.root, environ=SECRETS,
+        forge=lambda *_: rig.forgejo, messenger=rig.runners.messenger,
+    )
+    for when in (320, 340):
+        tick = rig.tick(when, service=watch, sweep=False)
+        assert not tick["sweep"] or tick["sweep"]["error"] is None, tick
+        asyncio.run(delivery.run_once(now=NOW + timedelta(seconds=when)))
+    assert [post["event"] for post in rig.forgejo.posted] == ["REQUEST_CHANGES"]
+    assert len(rig.runners.messages.get(session, ())) == (0 if moved else 1)
+    [posted] = rig.forgejo.reviews(pr.number)
+    route = rig.web.q.repair_decision(repo=watch.config.repo_key, publication=f"pr:{pr.number}:review:{posted.id}")
+    assert json.loads(route.decision)["action"] == ("ignore" if moved else "enqueue_repair")
+
+
+@pytest.mark.parametrize("panel", [False, True])
+@pytest.mark.parametrize("base_change", ["rewrite", "absorbed_commit", "unchanged_patch"])
+def test_supervisor_only_lands_a_firestorm_approval_for_a_compatible_snapshot(
+    tmp_path: Path, panel: bool, base_change: str,
+) -> None:
+    rig, watch = _merge_watch(tmp_path, panel=panel)
+    rig.forgejo.login = "claude"
+    prime = rig.start()
+    rig.ask(prime, "create_branch", branch=WORKING)
+    rig.ask(prime, "spawn_task", title="Task", brief="b", base=WORKING)
+    rig.tick(5)
+    rig.forgejo.login = "claude-reviewer"
+    pr = _merge_pull(31, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, base_sha="e" * 40)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.tick(10, service=watch)
+    rig.tick(311, service=watch)
+    [launch] = [launch for launch in rig.runners.launched if launch["role"] == "critic"]
+
+    if panel:
+        _record_panel_report(rig, pr, launch)
+    else:
+        rig.web.record_pr_review(
+            command_id="review", activation_id=launch["activation_id"], pr=pr.number, head_sha=pr.head_sha,
+            verdict="approve", body="Looks good.", summary="Approved.", checks=[],
+        )
+    rig.tick(312, service=watch, sweep=False)
+    assert [p["event"] for p in rig.forgejo.posted] == ["APPROVED"]
+    assert not rig.forgejo.merged  # The review watch doesn't own this base.
+    current = replace(pr, base_sha="b" * 40)
+    rig.forgejo.pulls[pr.number] = current
+    if base_change != "rewrite":
+        rig.checkout.descends.add((pr.base_sha, current.base_sha))
+    if base_change == "absorbed_commit":
+        rig.checkout.descends.add((current.base_sha, current.head_sha))
+    rig.tick(313)
+    if base_change != "unchanged_patch":
+        assert not rig.forgejo.merged
+        # An independent approval for the current patch can still authorize the merge.
+        rig.forgejo.review(pr.number, "human-reviewer", "APPROVED", pr.head_sha)
+        rig.tick(314)
+    assert rig.forgejo.merged == [(pr.number, pr.head_sha)]
+
+
+@pytest.mark.parametrize(
+    ("panel", "proof", "carries", "applied_before_upgrade"),
+    [
+        (True, "same_patch", True, False),
+        (True, "different_fork", False, False),
+        (True, "base_absorbed_commits", False, False),
+        (True, "old_rebase", True, False),
+        (False, "refreshed_working_branch", True, False),
+        (False, "different_fork", False, False),
+        (True, "same_patch", True, True),
+        (True, "different_fork", False, True),
+    ],
+)
+def test_supervisor_and_review_watch_agree_on_carried_approvals(
+    tmp_path: Path, monkeypatch, panel: bool, proof: str, carries: bool, applied_before_upgrade: bool,
+) -> None:
+    # The turn chart from before the dispatcher upgrade (e17976d0). Only bundle construction
+    # sees this source; all subsequent sweeps run the new dispatcher against the already-applied bundle.
+    previous_turn = FIXTURE.parent / "review_upgrade" / "review_turn.star"
+    resolve_label = stormfile.resolve_label
+
+    def previous_label(label, *args, **kwargs):
+        if label == "//projects/firestorm/defs:review_turn.star":
+            return previous_turn
+        return resolve_label(label, *args, **kwargs)
+
+    with monkeypatch.context() as build:
+        if applied_before_upgrade:
+            build.setattr(stormfile, "resolve_label", previous_label)
+        rig, watch = _merge_watch(tmp_path, panel=panel)
+    rig.forgejo.login = "claude"
+    prime = rig.start()
+    rig.ask(prime, "create_branch", branch=WORKING)
+    rig.tick(5)
+    rig.forgejo.login = "claude-reviewer"
+    reviewed_patch_base = "e" * 40  # FakeCheckout's common ancestor when the base tip is not on the PR head.
+    original = _merge_pull(
+        31, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, base_sha=reviewed_patch_base if panel else "a" * 40,
+    )
+    rig.forgejo.pulls[original.number] = original
+    rig.tick(10, service=watch)
+    if applied_before_upgrade:
+        assert json.loads(watch.bound.turn_chart.definition)["source"] == previous_turn.read_text()
+    rig.tick(311, service=watch)
+    [launch] = [launch for launch in rig.runners.launched if launch["role"] == "critic"]
+    if panel:
+        _record_panel_report(rig, original, launch)
+    else:
+        rig.web.record_pr_review(
+            command_id="review", activation_id=launch["activation_id"], pr=original.number, head_sha=original.head_sha,
+            verdict="approve", body="Looks good.", summary="Approved.", checks=[],
+        )
+    rig.tick(312, service=watch, sweep=False)
+    [posted] = rig.forgejo.reviews(original.number)
+    assert posted.state == "APPROVED" and ("<!-- firestorm-workflow:" in posted.body) == panel
+    if not panel:
+        case = rig.dispatch.watches.q.watch_case(activation_id=launch["activation_id"])
+        assert case.state == "posted" and case.review_id == posted.id and case.patch_base_sha == reviewed_patch_base
+
+    rebased = replace(original, base_sha="b" * 40, head_sha="c" * 40)
+    current = rebased if proof != "base_absorbed_commits" else replace(rebased, base_sha="d" * 40)
+    rig.checkout.descends.add((current.base_sha, current.head_sha))
+    if proof != "refreshed_working_branch":
+        rig.checkout.descends.add((original.base_sha, rebased.base_sha))
+    else:
+        assert rig.checkout.merge_base(original.base_sha, current.base_sha) != original.base_sha
+    rig.forgejo.pulls[current.number] = current
+    rig.forgejo.ci_states[current.head_sha] = "success"
+    config, q = rig.service.config, rig.dispatch.watches.q
+    key = dict(watch_id=config.id, pr=current.number, head_sha=original.head_sha, base_sha=rebased.base_sha)
+    q.remember_rebase(**key, span=1, updated_at=NOW.isoformat())
+    if proof != "old_rebase":
+        fork = "f" * 40 if proof == "different_fork" else reviewed_patch_base
+        q.remember_rebase_fork(**key, fork_sha=fork)
+    q.finish_rebase(**key, state="published", detail="pushed", updated_at=NOW.isoformat(), activation_id=None)
+    q.record_rebase_publication(**key, repo_key=config.repo_key, new_head_sha=rebased.head_sha, patch_equivalent=1)
+
+    fallback_checks = []
+
+    def compare_patches(reviewed, live):
+        fallback_checks.append((reviewed, live))
+        return proof == "old_rebase"
+
+    monkeypatch.setattr(rig.checkout, "review_patches_match", compare_patches, raising=False)
+
+    def sweep_review():
+        rig.tick(313, service=watch)
+        rig.tick(614, service=watch)
+        return [item["task_ref"] for item in rig.runners.launched if item["role"] == "critic"]
+
+    original_ref = f"pr:{original.number}@{original.head_sha}"
+    if carries:
+        assert sweep_review() == [original_ref]
+        rig.tick(615)
+        assert rig.forgejo.merged == [(current.number, current.head_sha)]
+    else:
+        rig.tick(313)
+        assert not rig.forgejo.merged
+        assert sweep_review() == [original_ref, f"pr:{current.number}@{current.head_sha}"]
+    if proof in {"same_patch", "refreshed_working_branch"}:
+        assert not fallback_checks
+    else:
+        assert set(fallback_checks) == {((reviewed_patch_base, original.head_sha), (current.base_sha, current.head_sha))}
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_supervised_panel_change_request_requires_the_reviewed_patch(tmp_path: Path, compatible: bool) -> None:
+    rig, watch = _merge_watch(tmp_path, panel=True)
+    rig.forgejo.login = "claude"
+    _opened(rig, rig.start())
+    [original] = rig.forgejo.pulls.values()
+    rig.forgejo.login = "claude-reviewer"
+    rig.tick(100, service=watch)
+    rig.tick(401, service=watch)
+    [launch] = [launch for launch in rig.runners.launched if launch["role"] == "critic"]
+
+    _record_panel_report(rig, original, launch, findings=[_PANEL_BLOCKER])
+    rig.tick(402, service=watch, sweep=False)
+    assert [post["event"] for post in rig.forgejo.posted] == ["REQUEST_CHANGES"]
+
+    current = replace(original, base_sha="b" * 40)
+    rig.checkout.descends.add((original.base_sha, current.base_sha))
+    if not compatible:
+        # The base brought in a prefix of the reviewed commits, leaving a smaller but clean patch.
+        rig.checkout.descends.add((current.base_sha, current.head_sha))
+    rig.forgejo.pulls[current.number] = current
+
+    tasks = rig.service.work.tasks
+    rig.tick(403)
+    if compatible:
+        [case] = tasks.running()
+        assert case.kind == "follow_up" and case.needs == "changes_requested"
+    else:
+        assert not tasks.running()
+        rig.forgejo.ci_states[current.head_sha] = "failure"
+        rig.tick(404 + rig.service.config.policy.verdict_wait_seconds)
+        [case] = tasks.running()
+        assert case.kind == "follow_up" and case.needs == "ci_failing"
+        assert _PANEL_BLOCKER["title"] not in rig.runners.prompts[case.activation_id]
+
+
+def test_merge_sweep_requires_the_latest_exact_head_approval_and_an_eligible_pull(tmp_path: Path) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    conflict = _merge_pull(10, mergeable=False)
+    draft = _merge_pull(11, draft=True)
+    wip = _merge_pull(12, title="WIP: not ready")
+    trunk = _merge_pull(13, base_ref="trunk")
+    not_allowed = _merge_pull(14, base_ref="arrdem/other")
+    superseded = _merge_pull(15)
+    foreign = _merge_pull(16)
+    for pr in (conflict, draft, wip, trunk, not_allowed, superseded, foreign):
+        rig.forgejo.pulls[pr.number] = pr
+        login = "other-reviewer" if pr == foreign else rig.forgejo.login
+        rig.forgejo.review(pr.number, login, "APPROVED", pr.head_sha)
+    rig.forgejo.review(superseded.number, rig.forgejo.login, "REQUEST_CHANGES", superseded.head_sha)
+    rig.tick(0, service=watch)
+    assert not rig.forgejo.merge_styles
+
+    rebased = replace(conflict, mergeable=True, head_sha="a" * 40)
+    rig.forgejo.pulls[conflict.number] = rebased
+    rig.tick(1, service=watch)
+    assert not rig.forgejo.merge_styles
+
+    rig.forgejo.review(rebased.number, rig.forgejo.login, "APPROVED", rebased.head_sha)
+    rig.forgejo.refuse_merges = 1
+    rig.tick(2, service=watch)
+    assert not rig.forgejo.merged
+    rig.tick(3, service=watch)
+    assert rig.forgejo.merged == [(rebased.number, rebased.head_sha)]
+
+
+def test_merge_rechecks_the_live_base_and_trusted_ref(tmp_path: Path, monkeypatch) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    monkeypatch.setattr(rig.forgejo, "pull", lambda _number: replace(pr, base_ref="trunk"))
+    rig.tick(0, service=watch)
+    assert not rig.forgejo.merge_styles
+
+    object.__setattr__(watch.config, "auto_merge_bases", ("trunk",))
+    with pytest.raises(ValueError, match="auto_merge_bases.*trunk"):
+        watch.work._maybe_auto_merge(pr, NOW)
+    assert not rig.forgejo.merge_styles
+
+
+def test_dry_run_does_not_merge_an_already_approved_pull(tmp_path: Path) -> None:
+    rig, watch = _merge_watch(tmp_path, dry_run=True)
+    pr = _merge_pull(31)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    rig.tick(0, service=watch)
+    assert not rig.forgejo.merge_styles
+
+
+@pytest.mark.parametrize("second_merged", [False, True])
+def test_observed_merges_close_only_the_owner_of_the_last_open_pull(tmp_path: Path, second_merged: bool) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, _ = _detached_owner(rig)
+    other, _ = _detached_owner(rig)
+    first = _merge_pull(31, base_ref="trunk", head_ref=f"arrdem/{owner}-work")
+    second = _merge_pull(32, base_ref="trunk", head_ref="arrdem/custom-branch")
+    unmerged = _merge_pull(33, base_ref="trunk", head_ref=f"arrdem/{other}-work")
+    fork = _merge_pull(34, base_ref="trunk", head_ref=first.head_ref, head_repo="fork/source")
+    repo = f"https://git.tirefireind.us/{PROJECT}"
+    for pr, job in ((first, owner), (second, owner), (unmerged, other)):
+        rig.web.register_pr_ownership(repo, pr, job)
+    rig.forgejo.pulls.update({pr.number: pr for pr in (first, second, unmerged, fork)})
+    rig.tick(0, service=watch)
+    rig.forgejo.pulls[first.number] = replace(first, state="closed", merged=True)
+    rig.forgejo.close_pull(unmerged.number)
+    rig.tick(1, service=watch)
+    assert rig.web.conversation(owner)["state"] == "running"
+    assert rig.web.conversation(other)["state"] == "running"
+
+    rig.forgejo.pulls[second.number] = replace(second, state="closed", merged=second_merged)
+    Records(rig.dispatch.watches).event(owner, "Routine review update.", NOW, ambient=True)
+    rig.tick(2, service=watch)
+    assert rig.web.conversation(owner)["state"] == "done"
+    assert rig.web.conversation(other)["state"] == "running"
+    [event] = _auto_close_events(rig, owner)
+    expected = [first.number, second.number] if second_merged else [first.number]
+    assert event["detail"]["merged_prs"] == expected
+    assert not rig.forgejo.merged
+    merges = rig.dispatch.watches.status(watch.job_id)["merges"]
+    assert [(merge["pr"], merge["method"]) for merge in merges] == [(number, None) for number in reversed(expected)]
+
+
+@pytest.mark.parametrize("blocker", [None, "hibernating", "input", "pending_trigger", "recorded_wake"])
+def test_last_owned_merge_closes_a_hibernated_implementer_without_waking_it(
+    tmp_path: Path, blocker: str | None,
+) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    [launch] = rig.runners.launched
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    rig.web.register_pr_ownership(f"https://git.tirefireind.us/{PROJECT}", pr, owner)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.tick(1, service=watch)
+
+    transcript = _saved_chat(tmp_path, sid)
+    rig.runners.summaries[sid]["phase"] = "running"
+    worker = rig.make(owner)
+    worker.idle_hibernate_seconds = 1
+    _tick_detached_owner(rig, worker, 2, sweep=False)
+    _tick_detached_owner(rig, worker, 3, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    if blocker != "hibernating":
+        _tick_detached_owner(rig, worker, 4, sweep=False)
+        assert rig.web.session(sid)["status"] == "hibernated"
+
+    if blocker == "input":
+        rig.web.queue_director_message(owner, sid, "follow-up", "Check the results")
+    elif blocker in {"pending_trigger", "recorded_wake"}:
+        rig.web.submit_watch_trigger(owner, source="console", reason="wake")
+        if blocker == "recorded_wake":
+            rig.web.take_watch_triggers(owner)
+            assert rig.web.conversation_wake_pending(owner)
+
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=True)
+    rig.tick(5, service=watch)
+    if blocker:
+        assert rig.web.conversation(owner)["state"] == "running"
+        assert not _auto_close_events(rig, owner)
+    else:
+        assert rig.web.conversation(owner)["state"] == "done"
+        [event] = _auto_close_events(rig, owner)
+        assert event["session_id"] == sid
+        assert event["detail"]["merged_prs"] == [pr.number]
+        _tick_detached_owner(rig, worker, 6, sweep=False)
+        assert launch["cwd"].is_dir() and transcript.is_file()
+    assert [row for row in rig.runners.launched if row["campaign_id"] == owner] == [launch]
+
+
+def test_reopened_conversation_stays_open_until_a_new_owned_merge(tmp_path: Path) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, previous = _detached_owner(rig)
+    repo = f"https://git.tirefireind.us/{PROJECT}"
+    first = _merge_pull(31, head_ref=f"arrdem/{owner}-work", state="closed", merged=True)
+    rig.web.register_pr_ownership(repo, first, owner)
+    rig.forgejo.pulls[first.number] = first
+    rig.tick(1, service=watch)
+    assert rig.web.conversation(owner)["state"] == "done"
+
+    worker = rig.make(owner)
+    _tick_detached_owner(rig, worker, 2)
+    rig.web.reopen_conversation(owner)
+    _tick_detached_owner(rig, worker, 3)
+    [resumed] = rig.web.active_conversation_sessions(owner)
+    assert resumed != previous and rig.runners.summaries[resumed]["agent_phase"] == "idle"
+
+    rig.tick(4, service=watch)
+    assert rig.web.conversation(owner)["state"] == "running"
+    assert len(_auto_close_events(rig, owner)) == 1
+
+    second = _merge_pull(32, head_ref=first.head_ref)
+    rig.web.register_pr_ownership(repo, second, owner)
+    rig.forgejo.pulls[second.number] = replace(second, state="closed", merged=True)
+    rig.tick(5, service=watch)
+    assert rig.web.conversation(owner)["state"] == "done"
+    assert len(_auto_close_events(rig, owner)) == 2
+
+
+@pytest.mark.parametrize("blocker", ["turn", "tool", "input", "consultation", "supervisor_wake", "timer", "no_runner"])
+def test_reconciliation_retries_merged_owner_only_once_it_is_idle(tmp_path: Path, blocker: str) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    rig.web.register_pr_ownership(f"https://git.tirefireind.us/{PROJECT}", pr, owner)
+    # Merged before the first review sweep: only the ownership ledger knows to look for it.
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=True)
+    summary = rig.runners.summaries[sid]
+    if blocker == "turn":
+        summary.update(agent_phase="running", is_streaming=True)
+    elif blocker == "tool":
+        summary.update(active_tools=1)
+    elif blocker == "input":
+        rig.web.queue_director_message(owner, sid, "follow-up", "Check the results")
+    elif blocker == "consultation":
+        with rig.web.db:
+            rig.web.q.open_consultation(
+                id="consult",
+                job_id=owner,
+                session_id=sid,
+                state="awaiting_owner",
+                revision=1,
+                title="Check results",
+                question="Do the results match?",
+                decision_needed="",
+                understanding="",
+                options="[]",
+                unresolved_reason="",
+                evidence_refs="[]",
+                blocked_scope="",
+                independent_work="[]",
+                affected_assignments="[]",
+            )
+    elif blocker == "supervisor_wake":
+        Records(rig.dispatch.watches).event(owner, "Report the review result.", NOW)
+    elif blocker == "timer":
+        rig.web.schedule_agent_wake(sid, "wake", 10, "Check the merged PR", "merge", now=NOW)
+    else:
+        del rig.runners.summaries[sid]
+    rig.tick(1, service=watch)
+    assert rig.web.conversation(owner)["state"] == "running"
+    assert not _auto_close_events(rig, owner)
+
+    if blocker == "turn":
+        rig.settle(sid)
+    elif blocker == "tool":
+        summary.update(active_tools=0)
+    elif blocker == "input":
+        assert rig.web.claim_session_message("follow-up", session_id=sid)
+        rig.web.finish_session_message_delivery("follow-up", "accepted")
+        rig.settle(sid)
+    elif blocker == "consultation":
+        rig.web.answer_consultation_durable(
+            job_id=owner, consultation_id="consult", expected_revision=1, key="ignore-consult", message="", ignore=True
+        )
+        with rig.web.db:
+            rig.web.q.set_reply_status(status="accepted", idempotency_key="ignore:consult")
+        rig.settle(sid)
+    elif blocker == "supervisor_wake":
+        _tick_detached_owner(rig, rig.make(owner), 1.5)
+        assert "Report the review result." in rig.told(sid)
+        rig.settle(sid)
+    elif blocker == "timer":
+        assert rig.web.cancel_agent_wake(sid, "cancel", "merge")["cancelled"]
+    else:
+        rig.runners.summaries[sid] = summary
+    rig.tick(2, service=watch)
+    assert rig.web.conversation(owner)["state"] == "done"
+    assert len(_auto_close_events(rig, owner)) == 1
+
+
+def test_idle_apex_and_unowned_implementer_stay_open(tmp_path: Path) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    apex, _ = _detached_owner(rig, mode="summit")
+    implementer, _ = _detached_owner(rig)
+    for number, owner in ((31, apex), (32, implementer)):
+        pr = _merge_pull(number, state="closed", merged=True, head_ref=f"arrdem/{owner}-work")
+        rig.forgejo.pulls[number] = pr
+        if owner == apex:
+            rig.web.register_pr_ownership(f"https://git.tirefireind.us/{PROJECT}", pr, owner)
+    rig.tick(1, service=watch)
+    for owner in (apex, implementer):
+        assert rig.web.conversation(owner)["state"] == "running"
+        assert not _auto_close_events(rig, owner)
 
 
 def test_review_workflow_fans_out_resumes_and_routes_the_next_patch(tmp_path: Path) -> None:
@@ -138,6 +872,8 @@ schema = storm.actor(
 )
 cl_review = review_minion(
     workflow = storm.function("//projects/firestorm/defs:review.star", "review_workflow"),
+    on_verdict = storm.function(":repair_route.star", "ignore_here"),
+    max_repairs = 1,
     workflow_options = struct(
         reviewers = [
             struct(
@@ -156,6 +892,12 @@ cl_review = review_minion(
         .replace("quiet = duration.minutes(5)", "quiet = duration.minutes(0)")
     )
     stormfile.write_text(text)
+    (project / "repair_route.star").write_text(
+        'def ignore_here(facts):\n'
+        '    if facts.pr != 31 or facts.max_repairs != 1 or facts.owner_job_id != None:\n'
+        '        fail("unexpected facts")\n'
+        '    return {"action": "ignore"}\n',
+    )
     template = project / "reviewers" / "schema.md.j2"
     template.parent.mkdir()
     template.write_text("Review PR {{ pr }} at {{ head_sha }} for schema compatibility.")
@@ -166,14 +908,16 @@ cl_review = review_minion(
     rig.forgejo.pulls[candidate.number] = candidate
     rig.forgejo.login = "claude-reviewer"
     original_head = candidate.head_sha
-    incremental_head, uncovered_head, retry_head, invalid_head = [value * 40 for value in ("9", "8", "7", "6")]
+    incremental_head, uncovered_head, retry_head, invalid_head, replacement_head = [
+        value * 40 for value in ("9", "8", "7", "6", "c")
+    ]
 
     def patch(old, new):
         if (old, new) == (original_head, incremental_head):
             paths = ["src/fix.py"]
         elif new == uncovered_head:
             paths = ["docs/guide.md"]
-        elif new == retry_head:
+        elif new in (retry_head, replacement_head):
             paths = ["schema.sql"]
         else:
             paths = ["schema.sql", "src/fix.py"]
@@ -231,6 +975,7 @@ cl_review = review_minion(
     original_run = watch.work.workflows.run(candidate)
     assert original_run.flow_key == f"31@{original_head}"
     assert original_run.supersession_group == "31"
+    assert rig.forgejo.statuses[original_head, "firestorm/review"]["status"] == "pending"
     finding = {
         "severity": "P2",
         "path": "schema.sql",
@@ -256,7 +1001,7 @@ cl_review = review_minion(
     assert not rig.forgejo.posted
     assert watch.work.workflows.run(candidate).id == original_run.id
     assert len(launches) == 2
-    assert base_checks == [(candidate.head_sha, candidate.base_sha)]
+    assert base_checks == [(candidate.head_sha, candidate.base_sha)]  # Observe the new patch once, not per lens.
     rig.checkout.local_pull = before_local
     watch = service()
     report(second, candidate, [finding])
@@ -276,6 +1021,12 @@ cl_review = review_minion(
     [published] = rig.forgejo.posted
     assert published["body"].count("Missing validation") == 1
     assert "(integration, schema)" in published["body"]
+    assert rig.forgejo.statuses[original_head, "firestorm/review"]["status"] == "success"
+    assert rig.forgejo.statuses[original_head, "firestorm/ready"]["status"] == "success"
+    route = rig.web.q.repair_decision(repo=watch.config.repo_key, publication="pr:31:review:1")
+    assert json.loads(route.decision) == {"action": "ignore"}
+    assert json.loads(route.facts)["head_sha"] == original_head
+    assert route.policy_revision == watch.bound.manifest_id
     assert len(launches) == 2
 
     candidate = replace(candidate, head_sha=incremental_head)
@@ -290,12 +1041,24 @@ cl_review = review_minion(
     assert len(rig.forgejo.posted) == 2
     assert rig.forgejo.posted[-1]["body"].count("Missing validation") == 1
 
+    # Read the board after the two verdicts were published (one recovered after a lost reply).
+    # The three reviewer cases are workflow reports, not three review rounds.
+    merged_at = NOW + timedelta(seconds=40)
+    rig.dispatch.watches.record_review_merge(job, replace(candidate, closed_at=merged_at), merged_at)
+    board = scoreboard.read_scoreboard(
+        rig.dispatch_path, rig.web, now=merged_at, reviews=[(job, watch.config.repo, watch.config.repo_key)]
+    )
+    assert [row["pr"] for row in board["landed"]] == [candidate.number]
+    assert board["landed"][0]["facts"][-1] == "2 rounds"
+    assert next(tile for tile in board["windowed"] if tile.label == "To first review, p50").value != "—"
+
     candidate = replace(candidate, head_sha=uncovered_head)
     rig.forgejo.pulls[candidate.number] = candidate
     rig.checkout.descends.add((incremental_head, uncovered_head))
     tick(watch, 42)
     uncovered = watch.work.workflows.run(candidate)
     assert uncovered.state == "no_verdict"
+    assert rig.forgejo.statuses[uncovered_head, "firestorm/review"]["status"] == "error"
     assert "No reviewer matched the new changes" in json.loads(uncovered.result_json)["body"]
     assert len(launches) == 3 and len(rig.forgejo.posted) == 2
 
@@ -305,7 +1068,7 @@ cl_review = review_minion(
     assert len(launches) == 4
     stale_run = watch.work.workflows.run(candidate)
     stale_activation = launches[-1]["activation_id"]
-    candidate = replace(candidate, base_sha="c" * 40)
+    candidate = replace(candidate, head_sha=replacement_head)
     rig.forgejo.pulls[candidate.number] = candidate
     tick(watch, 66)
     assert rig.dispatch.watches.q.workflow_run_by_id(id=stale_run.id).state == "stale"
@@ -332,7 +1095,7 @@ cl_review = review_minion(
     ]
     assert len(launches) == 6 and len(rig.forgejo.posted) == 2
 
-    candidate = replace(candidate, head_sha=incremental_head)
+    candidate = replace(candidate, head_sha="a" * 40)
     rig.forgejo.pulls[candidate.number] = candidate
     tick(watch, 190)
     assert len(launches) == 8
@@ -370,10 +1133,22 @@ cl_review = review_minion(
     assert prior.state == "stale" and prior.result_json == failed.result_json
 
 
-def test_a_conversation_model_reaches_the_project_bound_interactive_runner(tmp_path: Path) -> None:
+def test_a_conversation_model_reaches_the_project_bound_interactive_runner(tmp_path: Path, monkeypatch) -> None:
     rig = Rig(tmp_path)
     instance = rig.runners.root
     apply(instance, tmp_path)
+    monkeypatch.setattr(
+        rig.web,
+        "projects",
+        lambda: [
+            {
+                "name": "contact-light/source",
+                "forge": "https://git.tirefireind.us",
+                "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+                "trusted_ref": "trunk",
+            }
+        ],
+    )
     selected = {"provider": "openrouter", "model": "google/gemini-4-carbon", "thinking": "xhigh"}
     created = commands.create_agent(
         rig.web,
@@ -433,6 +1208,151 @@ def test_a_live_storm_binds_its_agents_from_the_applied_bundle_and_its_revisions
     assert rig.runners.prompts[second["activation_id"]].endswith("A revised implementer prompt.")
 
 
+@pytest.mark.parametrize("initially_open", [True, False])
+def test_live_review_scope_gate_is_recorded_and_replayed(tmp_path, initially_open):
+    from firestorm.bundles.replay import replay_stormfile
+    from firestorm.statechart import StateChart
+
+    source = """
+def observe(facts, prior):
+    if facts.get("scope_only", False):
+        GATE
+    return step.dispatch(turn = "reviewer", reason = "review", action = "review")
+policy = storm.machine(name = "policy", entry = observe, args = [dict, dict], decision = True)
+"""
+    opened = 'return step.classical(action = "observe")'
+    closed = 'return step.wait(turn = "author", reason = "candidate scope hold")'
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    job = rig.web.create_source_job("review", instance_root=tmp_path)["job_id"]
+    pr = pull(31, head_repo="contact-light/source", base_repo="contact-light/source")
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.login = "claude-reviewer"
+    watch = WatchService(
+        job, store=rig.dispatch.watches, web_store=rig.web, manager=rig.runners, instance_root=tmp_path,
+        environ=SECRETS, forge=lambda *_: rig.forgejo, checkout=lambda *_: rig.checkout,
+        driver=rig.runners.driver, messenger=rig.runners.messenger, runner_ready_timeout=1,
+    )
+    assert watch.refresh(NOW) is None
+    watch.bound = replace(watch.bound,
+        target={**watch.bound.target, "invoked_from": "watch", "declared_scope": None},
+        turn_chart=StateChart.from_source(source.replace("GATE", opened if initially_open else closed), "policy"))
+    result = rig.tick(0, watch)
+    assert result["sweep"]["error"] is None, result
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+    assert sum(row.phase == "scope" for row in rows) == 1
+    assert any(launch["role"] == "critic" for launch in rig.runners.launched) is initially_open
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "policy.star").write_text(source.replace("GATE", closed if initially_open else opened))
+    (candidate / "rules.star").write_text("""
+def run(ctx):
+    return ctx.actions.complete("not executed")
+rule = storm.rule(name = "gate-rule", attrs = {}, implementation = storm.function(":rules.star", "run"),
+                  decisions = {"turn": storm.machine_ref(":policy.star", "policy")})
+""")
+    stormfile = candidate / "Stormfile"
+    stormfile.write_text('load(":rules.star", "rule")\napply([flowset(name = "shadow", flows = [rule(name = "watch")])])\n')
+    report = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    if initially_open:
+        assert report["counts"]["newly_suppressed"] == 1 and report["unavailable"] == 0
+        assert report["samples"]["newly_suppressed"][0]["phase"] == "scope"
+    else:
+        assert report["counts"]["newly_dispatched"] == 0 and report["unavailable"] == 1
+        assert "downstream" in report["unavailable_samples"][0]["reason"]
+    (candidate / "policy.star").write_text(source.replace("GATE", opened if initially_open else closed))
+    report = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    assert report["counts"]["unchanged"] == len(rows) and report["unavailable"] == 0
+
+
+@pytest.mark.parametrize("global_template", [False, True])
+def test_replay_of_a_live_template_invocation_matches_its_declared_template(tmp_path: Path, global_template) -> None:
+    from firestorm.bundles.replay import replay_stormfile
+
+    rig = Rig(tmp_path)
+    head = rig.start()
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(5)
+    apply(rig.runners.root, tmp_path)
+    if global_template:
+        stormfile = tmp_path / "stormfile/Stormfile"
+        stormfile.write_text(stormfile.read_text()
+                             .replace('name = "cl-prime",\n    repo = REPO,', 'name = "cl-prime",\n    repo = None,')
+                             .replace('name = "cl-tasks",\n    repo = REPO,', 'name = "cl-tasks",\n    repo = None,'))
+        install(build_stormfile(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+        configuration = rig.web.storm_configuration("sv-netauth")
+        rig.web.revise_storm_configuration(
+            "sv-netauth", expected_revision=configuration["revision"],
+            options={**configuration["options"], "template": "cl-prime"}, note="Invoke global template",
+        )
+    rig.ask(head, "spawn_task", title="Replay this invocation", brief="b", base=WORKING)
+    snapshot = rig.tick(60)
+    assert not snapshot.get("fault"), snapshot
+    target = rig.service.bound.target
+    assert target["name"] == "sv-netauth" and target["invoked_from"] == "cl-prime"
+    since = (NOW + timedelta(seconds=60)).isoformat()
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=since).fetchall()
+    assert rows and all(row.watch_id == "sv-netauth" for row in rows)
+    report = replay_stormfile(tmp_path / "stormfile/Stormfile", rig.runners.root, since=since)
+    assert report["replayed"] == len(rows)
+    assert report["unmatched"] == report["unavailable"] == 0
+    assert report["counts"]["unchanged"] == len(rows)
+    for row in rows:
+        observation = json.loads(row.observation_json)
+        assert observation["invoked_from"] == "cl-prime"
+        assert observation["decision_slot"] == "turn"
+        assert observation["target_scope"] == (None if global_template else ["https://git.tirefireind.us", "contact-light/source"])
+
+
+@pytest.mark.parametrize("other_forge,other_repo", [
+    ("https://git.tirefireind.us", "other/source"),
+    ("https://other.test", "other/source"),
+])
+def test_replay_separates_same_named_templates_in_two_active_repository_bundles(tmp_path, other_forge, other_repo):
+    from test_supervise import register_test_project
+    from firestorm.bundles.replay import replay_stormfile
+
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    other = tmp_path / "other-bundle"
+    shutil.copytree(tmp_path / "stormfile", other)
+    stormfile_b = other / "Stormfile"
+    stormfile_b.write_text(stormfile_b.read_text()
+                          .replace('name = "contact-light"', 'name = "other-bundle"')
+                          .replace("contact-light/source", other_repo)
+                          .replace("https://git.tirefireind.us", other_forge))
+    install(build_stormfile(stormfile_b), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    project = {"name": other_repo, "forge": other_forge,
+               "clone": other_forge + "/" + other_repo + ".git", "trusted_ref": "trunk"}
+    register_test_project(rig.web, tmp_path / "other-checkout", project)
+    commands.create_supervisor(rig.web, name="other", title="Other repo", goal="g", project=project,
+                               instance_root=tmp_path, template="cl-prime")
+    service_b = rig.make("sv-other")
+    head_a = rig.start()
+    started_b = rig.tick(0, service=service_b)
+    assert not started_b.get("fault"), started_b
+    head_b = service_b.work.records.heads("sv-other")[-1].activation_id
+    for head, service, branch in ((head_a, rig.service, WORKING), (head_b, service_b, "arrdem/sv-other-working")):
+        rig.ask(head, "create_branch", branch=branch)
+        assert not rig.tick(5, service=service).get("fault")
+        rig.ask(head, "spawn_task", title="Replay this scope", brief="b", base=branch)
+        result = rig.tick(60, service=service)
+        assert not result.get("fault"), result
+        assert service.bound.target["invoked_from"] == "cl-prime"
+    assert rig.service.bound.manifest_id != service_b.bound.manifest_id
+    since = (NOW + timedelta(seconds=60)).isoformat()
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=since).fetchall()
+    assert {row.watch_id for row in rows} == {"sv-netauth", "sv-other"}
+    for candidate, job, foreign in ((tmp_path / "stormfile/Stormfile", "sv-netauth", "sv-other"),
+                                     (stormfile_b, "sv-other", "sv-netauth")):
+        report = replay_stormfile(candidate, tmp_path, since=since)
+        assert report["replayed"] == report["counts"]["unchanged"] == sum(row.watch_id == job for row in rows)
+        assert report["unmatched"] == sum(row.watch_id == foreign for row in rows)
+        assert {sample["watch_id"] for sample in report["samples"]["unchanged"]} == {job}
+        assert {sample["watch_id"] for sample in report["unmatched_samples"]} == {foreign}
+        assert report["unavailable"] == 0
+
+
 def test_capacity_for_the_dispatcher_and_admission_comes_from_the_applied_invocation(tmp_path: Path) -> None:
 
     rig = Rig(tmp_path)
@@ -455,7 +1375,7 @@ def test_capacity_for_the_dispatcher_and_admission_comes_from_the_applied_invoca
     assert config.allocation.tokens == 21
     assert config.allocation.limits == {"implementer": 20, "finisher": 20, "supervisor": 1}
     assert commands.job_settings(rig.web, "sv-netauth", instance_root=instance).allocation == config.allocation
-    another = resolve(instance, "sv-other", invoke=True)
+    another = resolve(instance, "sv-other", repository=("https://git.tirefireind.us", "contact-light/source"), invoke=True)
     tasks = another.target["attr"]["minion_ref"]["ref"]
     assert another.targets[tasks]["attr"]["slots"] == 6
     assert another.target["attr"]["allocation"]["tokens"] == 16
@@ -503,7 +1423,12 @@ def test_new_applied_jobs_store_settings_without_creating_graph_bundles(tmp_path
     rig = Rig(tmp_path)
     apply(rig.runners.root, tmp_path)
     made = commands.create_supervisor(
-        rig.web, name="new-goal", title="Use Stormfile", goal="Carry the plan.", instance_root=rig.runners.root
+        rig.web,
+        name="new-goal",
+        title="Use Stormfile",
+        goal="Carry the plan.",
+        project=rig.web.projects()[0],
+        instance_root=rig.runners.root,
     )
     job_id = made["job_id"]
     assert rig.web.graph_bundle(job_id) is None
@@ -517,8 +1442,9 @@ def test_new_applied_jobs_store_settings_without_creating_graph_bundles(tmp_path
 
 def test_a_storm_template_declares_its_own_actions_over_the_same_bindings(tmp_path: Path) -> None:
     instance = tmp_path / "instance"
+    repo = ("https://git.tirefireind.us", "contact-light/source")
     apply(instance, tmp_path, actions=OWN_ACTIONS)
-    actions = for_job(instance, "sv-procgen", invoke=True)
+    actions = for_job(instance, "sv-procgen", repository=repo, invoke=True)
     assert {"retire_pull", "open_working_branch", "spawn_task", "close_pull"} <= set(actions.manifest)
     assert actions.manifest["retire_pull"]["args"]["reason"]["max_len"] == 80
     assert actions.effects("retire_pull", {"pr": 9, "reason": "dup"}) == [
@@ -531,12 +1457,12 @@ def test_a_storm_template_declares_its_own_actions_over_the_same_bindings(tmp_pa
     assert "retire_pull" not in for_job(instance, "cl-review").manifest
     assert "retire_pull" not in for_job(instance, "cl-elsewhere").manifest
     # The storm sees its own actions, and what each takes, in its mirror and on its graph.
-    text = mirror_text(mirror(instance, "sv-procgen", title="Procgen", minions=("mend",), invoke=True))
+    text = mirror_text(mirror(instance, "sv-procgen", title="Procgen", minions=("mend",), repository=repo, invoke=True))
     assert (
         "- retire_pull(pr: int >= 1, the pull request; reason: string <= 80 chars, why it is retired): "
         "Close a pull request with a note saying why."
     ) in text
-    assert [entry["name"] for entry in self_graph(instance, "sv-procgen", invoke=True)["actions"]] == [
+    assert [entry["name"] for entry in self_graph(instance, "sv-procgen", repository=repo, invoke=True)["actions"]] == [
         "open_working_branch",
         "retire_pull",
     ]
@@ -565,9 +1491,21 @@ def test_a_live_storm_carries_out_its_own_actions_and_its_head_is_given_them(tmp
     assert f"created {WORKING} from the forge's trunk" in rig.told(head)
 
 
-def test_interactive_implementer_uses_the_project_actor_and_waits_for_the_director(tmp_path: Path) -> None:
+def test_interactive_implementer_uses_the_project_actor_and_waits_for_the_director(tmp_path: Path, monkeypatch) -> None:
     rig = Rig(tmp_path)
     apply(rig.runners.root, tmp_path)
+    monkeypatch.setattr(
+        rig.web,
+        "projects",
+        lambda: [
+            {
+                "name": "contact-light/source",
+                "forge": "https://git.tirefireind.us",
+                "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+                "trusted_ref": "trunk",
+            }
+        ],
+    )
     job = commands.create_agent(rig.web, task="Implement the adapter with me.", mode="implementer")["job_id"]
     service = rig.make(job)
     tick = rig.tick(0, service=service)
@@ -575,11 +1513,9 @@ def test_interactive_implementer_uses_the_project_actor_and_waits_for_the_direct
     assert len(rig.runners.launched) == 1, tick
     [launch] = rig.runners.launched
     assert launch["role"] == "implementer"
-    assert launch["model_config"]["model"] == "gpt-6.1-sol"
-    assert {str(path) for path in launch["readable_paths"]} >= {
-        "/home/user/Documents/hobby/contact-light/docs",
-        "/home/user/Documents/hobby/contact-light/chit",
-    }
+    assert launch["model_config"]["model"] == "gpt-6.2-sol"
+    # Detached conversations do not silently bind to a project's prime storm mounts or storm graph.
+    assert launch["readable_paths"] == ()
     assert launch["forge_file"].is_file()
     assert not launch.get("ship_when_green") and not launch.get("actions_manifest")
     head = launch["activation_id"]

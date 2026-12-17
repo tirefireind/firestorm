@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from firestorm import app as app_module
+from firestorm.driver.scheduler import DispatchStore
 from firestorm.watch import commands
 
 
@@ -27,7 +29,12 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     runtime = app_module.Runtime()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
     commands.create_supervisor(
-        runtime.store, name="drawer", title="Drawer", goal="Retire the walker owners.", mode="summit"
+        runtime.store,
+        name="drawer",
+        title="Drawer",
+        goal="Retire the walker owners.",
+        mode="summit",
+        project={"name": "o/r", "forge": "https://forge", "clone": "ssh://forge/o/r.git", "trusted_ref": "trunk"},
     )
     commands.set_job_subgoals(runtime.store, "sv-drawer", ["Merge partial migrations."], note="test")
     plan = tmp_path / "instance" / "ledgers" / "sv-drawer" / "plan.jsonl"
@@ -60,7 +67,8 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             routes=[
                 route
                 for route in app_module.app.routes
-                if isinstance(route, Route) and route.path.startswith("/api/jobs/{job_id}/")
+                if isinstance(route, Route)
+                and (route.path.startswith("/api/jobs/{job_id}/") or route.endpoint == app_module.activation_view)
             ]
         )
     )
@@ -71,15 +79,99 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_the_drawer_shows_the_jobs_resources_goal_and_live_ledgers(console) -> None:
     _app, _runtime, client = console
     drawer = client.get("/api/jobs/sv-drawer/drawer").json()
+    assert drawer["assignment"] is None
     assert drawer["goal"] == "Retire the walker owners." and drawer["subgoals"] == ["Merge partial migrations."]
     resources = drawer["resources"]
-    assert resources["repo"] == "contact-light/source" and resources["minions"] == [] and resources["tokens"] == 4
+    assert resources["repo"] == "o/r" and resources["minions"] == [] and resources["tokens"] == 4
     [plan] = drawer["ledgers"]
     assert plan["name"] == "plan"
     items = {item["id"]: item for item in plan["items"]}
     assert (items["walker-owner"]["status"], items["walker-owner"]["holder"]) == ("claimed", "mender-7")
     assert (items["walker-reader"]["status"], items["walker-reader"]["unmet"]) == ("waiting", ["walker-owner"])
     assert client.get("/api/jobs/sv-nobody/drawer").status_code == 404
+
+
+def test_the_drawer_serves_the_selected_activations_launch_packet(console) -> None:
+    _app, runtime, client = console
+    job, session, head = "sv-drawer", "review-1", "a" * 40
+    actor = {"provider": "openai", "model": "gpt-6.2-sol", "thinking": "high", "budget": {}}
+    prompt = "Review the change.\n\nTreat <markup> as text."
+    dispatch = DispatchStore(runtime.driver_path)
+    try:
+        dispatch.watches.ensure(job)
+        dispatch.watches.start_case(
+            activation_id=session,
+            watch_id=job,
+            pr=42,
+            head_sha=head,
+            base_ref="trunk",
+            base_sha="b" * 40,
+            attempt=1,
+            slot=0,
+            now=datetime.now(timezone.utc),
+            graph_revision=3,
+            persona_revision=2,
+            actor=actor,
+            prompt=prompt,
+        )
+    finally:
+        dispatch.db.close()
+    runtime.store.register_activation(
+        activation_id=session, job_id=job, role="critic", task_ref=f"pr:42@{head}", tasking="Review PR #42"
+    )
+    runtime.store.record_pr_review(
+        command_id="review-verdict",
+        activation_id=session,
+        pr=42,
+        head_sha=head,
+        verdict="approve",
+        body="The change passes.",
+        summary="Checks passed.",
+        checks=[],
+    )
+    # Pi can report the same response twice; observed usage should only count it once.
+    for sequence in (1, 2):
+        runtime.store.append_runner_event(
+            session,
+            {
+                "activation_id": session,
+                "sequence": sequence,
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "responseId": "response-1",
+                    "usage": {"input": 300, "output": 45, "totalTokens": 345, "cost": {"total": 0.0123}},
+                },
+            },
+        )
+    runtime.store.set_session_status(session, "archived")
+
+    drawer = client.get(f"/api/jobs/{job}/drawer", params={"session": session})
+    assert drawer.status_code == 200
+    assignment = drawer.json()["assignment"]
+    assert assignment["session_id"] == session and assignment["task_ref"] == f"pr:42@{head}"
+    assert assignment["actor_config"] == actor and assignment["prompt"] == prompt
+    assert assignment["result"]["state"] == "approve" and assignment["result"]["summary"] == "Checks passed."
+    assert (assignment["usage"]["total_tokens"], assignment["usage"]["cost_usd"]) == (345, 0.0123)
+    assert drawer.json()["ledgers"][0]["name"] == "plan"
+
+    direct = client.get(f"/jobs/{job}/activations/{session}?show_prompt=1")
+    assert direct.status_code == 200 and 'id="assignment"' in direct.text
+    assert "<details open>" in direct.text and "Treat &lt;markup&gt; as text." in direct.text
+
+
+def test_the_drawer_never_serves_another_jobs_launch_packet(console) -> None:
+    _app, runtime, client = console
+    runtime.store.register_job("other", "Other job", "tattle:other")
+    for job, session in (("sv-drawer", "local-runner"), ("other", "other-runner")):
+        runtime.store.register_activation(
+            activation_id=session, job_id=job, role="implementer", task_ref=f"goal:{job}", tasking="Implement"
+        )
+    for session in ("other-runner", "missing-runner"):
+        assert client.get("/api/jobs/sv-drawer/drawer", params={"session": session}).status_code == 404
+    local = client.get("/api/jobs/sv-drawer/drawer", params={"session": "local-runner"}).json()["assignment"]
+    assert local["task_ref"] == "goal:sv-drawer"
+    assert local["prompt"] is None and local["actor_config"] is None and local["result"] is None
 
 
 def test_the_director_slips_an_item_onto_a_ledger_from_the_drawer(console, tmp_path: Path) -> None:
@@ -112,12 +204,11 @@ def test_the_director_slips_an_item_onto_a_ledger_from_the_drawer(console, tmp_p
     assert not (tmp_path / "instance" / "ledgers" / "escape.jsonl").exists()
 
 
-def test_the_drawer_is_hidden_or_a_popover_over_the_whole_conversation(console) -> None:
-    """Hidden until asked for; then a half-width popover over the conversation, from its right edge at its
-    full height, with a cape that dismisses it. There is no third, narrower state."""
-
-    app, _runtime, _client = console
-    page = asyncio.run(
+def _job_with_open_session(app, runtime) -> str:
+    runtime.store.register_activation(
+        activation_id="drawer-render", job_id="sv-drawer", role="supervisor", task_ref="goal:sv-drawer", tasking="Demo"
+    )
+    return asyncio.run(
         app.job_view(
             Request(
                 {
@@ -125,23 +216,39 @@ def test_the_drawer_is_hidden_or_a_popover_over_the_whole_conversation(console) 
                     "method": "GET",
                     "scheme": "http",
                     "path": "/jobs/sv-drawer",
-                    "query_string": b"",
+                    "query_string": b"session=drawer-render",
                     "headers": [],
                     "path_params": {"job_id": "sv-drawer"},
                 }
             )
         )
     ).body.decode()
+
+
+def test_the_drawer_is_hidden_or_a_popover_over_the_whole_conversation(console, monkeypatch) -> None:
+    """Hidden until asked for; then a half-width popover over the conversation, from its right edge at its
+    full height, with a cape that dismisses it. There is no third, narrower state."""
+    app, runtime, _client = console
+    graph = {"manifest_id": "applied-drawer", "rule": "prime", "nodes": {"prime": {"label": "Prime"}}, "edges": []}
+    monkeypatch.setattr(app, "_self_graph", lambda job_id: graph)
+    page = _job_with_open_session(app, runtime)
     # The conversation holds sections of its own; it ends where the page's main pane does.
     conversation = page.split('<section class="conversation"')[1].split("</main>")[0]
     assert re.match(r'[^>]*data-drawer="hidden"', conversation)
     chat = conversation.split('id="chat-pane"')[1].split('<aside id="drawer"')[0]
     assert 'id="drawer-toggle"' in chat
-    # The drawer and its cape are the conversation's own, not the chat frame's: they span all of it.
-    drawer = conversation.split('<aside id="drawer"')[1]
-    assert 'class="drawer-cape"' in conversation.split('<aside id="drawer"')[0].split('id="chat-frame"')[1]
+    # The overlay is a sibling of the chat pane so it can cover the whole conversation.
+    drawer = conversation.split('<aside id="drawer"', 1)[1].split("</aside>", 1)[0]
+    assert '<section id="session-pane"' in chat
+    assert re.search(r'</script>\s*</div>\s*<div class="drawer-cape"', chat)
     assert 'id="drawer-close"' in drawer and 'id="slip-form"' in drawer
+    assert 'id="drawer-assignment"' in drawer.split('id="drawer-body"')[1]
     assert 'id="drawer-expand"' not in page and "data-drawer=peek" not in page
+    assert 'id="graph-node-inspector"' not in page
+    assert page.count('id="drawer"') == 1
+    assert 'data-graph-node="prime" aria-expanded="false" aria-controls="drawer"' in conversation
+    assert 'data-drawer-view="resources" hidden' in drawer
+    assert 'data-drawer-view="node" hidden' in drawer and "data-node-events" in drawer
 
 
 def test_the_drawer_ranks_open_work_and_leaves_landed_work_out(console, tmp_path: Path) -> None:
@@ -177,34 +284,23 @@ def test_the_drawer_ranks_open_work_and_leaves_landed_work_out(console, tmp_path
 def test_the_drawer_is_called_details_and_closes_like_the_conversation(console) -> None:
     """The drawer's head lies over the conversation's controls: it is called Details, and its close button
     is the conversation's own, an X styled the same, in a head as tall as the controls it covers."""
-    app, _runtime, _client = console
-    page = asyncio.run(
-        app.job_view(
-            Request(
-                {
-                    "type": "http",
-                    "method": "GET",
-                    "scheme": "http",
-                    "path": "/jobs/sv-drawer",
-                    "query_string": b"",
-                    "headers": [],
-                    "path_params": {"job_id": "sv-drawer"},
-                }
-            )
-        )
-    ).body.decode()
+    app, runtime, _client = console
+    page = _job_with_open_session(app, runtime)
     assert "Resources &amp; ledgers" not in page and "Resources & ledgers" not in page
     assert (
         '<button id="drawer-toggle" type="button" aria-expanded="false" aria-controls="drawer">Details</button>' in page
     )
     assert '<button id="close-chat" class="pane-close" type="button" aria-label="Close conversation">X</button>' in page
-    assert "<h3>Details</h3>" in page
+    assert '<h3 id="drawer-title" tabindex="-1">Details</h3>' in page
     assert '<button id="drawer-close" class="pane-close" type="button" aria-label="Close details">X</button>' in page
     # One rule styles both; the drawer's head takes the height of the controls it lies over.
     layout = (Path(app.__file__).parent / "static" / "layout.css").read_text()
     assert ".drawer-modes button{" not in page
-    assert 'href="/app/layout.css"' in page and ".pane-close {" in layout
-    assert "matchHead" in page
+    # The stylesheet is linked by path with a content-hash query for cache busting; the path is what counts.
+    assert re.search(r'href="/app/layout\.css(\?v=[0-9a-f]+)?"', page) and ".pane-close {" in layout
+    assert 'src="/app/drawer.js" defer' in page
+    drawer_script = (Path(app.__file__).parent / "static" / "drawer.js").read_text()
+    assert "matchHead" in drawer_script
 
 
 def test_the_current_storm_title_and_its_agent_expander_are_separate_controls(console) -> None:
@@ -235,7 +331,14 @@ def test_the_current_storm_title_and_its_agent_expander_are_separate_controls(co
 
 def test_the_sidebar_hides_inactive_flows_until_asked(console) -> None:
     app, runtime, _client = console
-    commands.create_supervisor(runtime.store, name="quiet", title="A quiet prime", goal="Nothing doing.", mode="summit")
+    commands.create_supervisor(
+        runtime.store,
+        name="quiet",
+        title="A quiet prime",
+        goal="Nothing doing.",
+        mode="summit",
+        project={"name": "o/r", "forge": "https://forge", "clone": "ssh://forge/o/r.git", "trusted_ref": "trunk"},
+    )
     page = asyncio.run(
         app.job_view(
             Request(
@@ -255,7 +358,8 @@ def test_the_sidebar_hides_inactive_flows_until_asked(console) -> None:
     assert "inactive" in quiet
     assert 'class="sidebar-inactive-toggle"' in page and "Show 1 inactive" in page
     assert (
-        '<span class="activity activity-idle">idle</span>' in page.split('data-flow-id="sv-quiet"')[1].split("</li>")[0]
+        'activity-idle" data-connected="false" title="Goals · No live agents">No live agents</span>'
+        in page.split('data-flow-id="sv-quiet"')[1].split("</li>")[0]
     )
 
 
@@ -303,5 +407,5 @@ def test_every_storm_has_its_lifecycle_controls_and_archives_only_when_nothing_r
     archived = page()
     assert "Archive storm</button>" in archived and "Already archived" in archived
     assert 'class="sidebar-archive" data-flow-id="sv-drawer"' not in archived
-    # The console says storm.
-    assert "Storm graph" in archived and "Workflow graph" not in archived and "All jobs" not in archived
+    masthead = archived.split('<header class="masthead pane-head">', 1)[1].split("</header>", 1)[0]
+    assert ">Overview</a>" in masthead and "Storm graph" not in masthead

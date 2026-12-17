@@ -21,11 +21,14 @@ def _review_panel(mandatory = False, default = None):
 def _mount_list(mandatory = False, default = []):
     return _attr("mount_list", mandatory, default)
 
-def _int(mandatory = False, default = 0, doc = "", min = None, max = None, kind = None):
-    return _attr("int", mandatory, default, doc = doc, min = min, max = max, kind = kind)
+def _int(mandatory = False, default = 0, doc = "", min = None, max = None, kind = None, tunable = False):
+    return _attr("int", mandatory, default, doc = doc, min = min, max = max, kind = kind, **({"tunable": True} if tunable else {}))
 
-def _bool(mandatory = False, default = False, doc = ""):
-    return _attr("bool", mandatory, default, doc = doc)
+def _float(mandatory = False, default = 0.0, doc = "", min = None, max = None, tunable = False):
+    return _attr("float", mandatory, default, doc = doc, min = min, max = max, tunable = tunable)
+
+def _bool(mandatory = False, default = False, doc = "", tunable = False):
+    return _attr("bool", mandatory, default, doc = doc, **({"tunable": True} if tunable else {}))
 
 def _string(
         mandatory = False,
@@ -36,7 +39,8 @@ def _string(
         max_len = None,
         pattern = None,
         kind = None,
-        strip = False):
+        strip = False,
+        tunable = False):
     """A string. `pattern` is a regular expression the whole value (stripped, with `strip`) must match;
     the host checks it, since Starlark has none. `kind` names it in a refusal."""
     return _attr(
@@ -50,6 +54,7 @@ def _string(
         pattern = pattern,
         kind = kind,
         strip = strip,
+        **({"tunable": True} if tunable else {})
     )
 
 def _string_list(mandatory = False, default = [], doc = "", min_len = None, max_len = None, pattern = None, kind = None):
@@ -84,14 +89,19 @@ def _allocation(mandatory = False, default = None):
 def _workflow(mandatory = False, default = None):
     return _attr("workflow", mandatory, default)
 
+def _function(mandatory = False, default = None):
+    return _attr("function", mandatory, default)
+
 attr = struct(
     repo = _repo,
+    function = _function,
     actor_bundle = _actor_bundle,
     identity = _identity,
     mount_list = _mount_list,
     prompt = _prompt,
     review_panel = _review_panel,
     int = _int,
+    float = _float,
     bool = _bool,
     string = _string,
     string_list = _string_list,
@@ -106,6 +116,7 @@ attr = struct(
 # Attr types whose values are built by a host constructor, by the kind that constructor stamps.
 _KINDS = {
     "git_repo": "git_repo",
+    "function": "function",
     "actor_bundle": "actor_bundle",
     "forge_identity": "forge_identity",
     "duration": "duration",
@@ -122,7 +133,7 @@ def _is_actor(value):
         type(value.get("name")) == "string" and value["name"] and
         type(value.get("role")) == "string" and value["role"] and
         _kind_of(value.get("template")) == "prompt" and
-        _kind_of(value.get("model")) == "model" and
+        _kind_of(value.get("model")) in ["model", "storm_param"] and
         type(value.get("env")) == "dict"
     )
 
@@ -200,6 +211,17 @@ def _check_panel_retry(retry, where):
         fail("%s: retry cap must cover the initial delay" % where)
 
 def _checked(target, rule, field, spec, value):
+    if _kind_of(value) == "storm_param":
+        where = "%s (%s): %s" % (target, rule, field)
+        if not spec.get("tunable") or value["schema"]["kind"] != spec["type"]:
+            fail("%s does not accept this dynamic parameter" % where)
+        if spec.get("min_len") != None or spec.get("max_len") != None or spec.get("pattern") != None or spec.get("strip"):
+            fail("%s: dynamic strings use allowed values, not length, strip or pattern constraints" % where)
+        _checked_static(target, rule, field, spec, value["default"])
+        return value
+    return _checked_static(target, rule, field, spec, value)
+
+def _checked_static(target, rule, field, spec, value):
     """The value an attr holds in the built target, or a failure naming what is wrong with it."""
     kind = spec["type"]
     where = "%s (%s): %s" % (target, rule, field)
@@ -229,9 +251,9 @@ def _checked(target, rule, field, spec, value):
             fail("%s must be one of %s" % (where, spec["values"]) if spec["values"] else "%s must be a string" % where)
         if spec.get("max_len") != None and len(value) > spec["max_len"]:
             fail("%s must be at most %d characters" % (where, spec["max_len"]))
-    elif kind == "int":
-        if type(value) != "int":
-            fail("%s must be a int" % where)
+    elif kind in ("int", "float"):
+        if type(value) != kind and not (kind == "float" and type(value) == "int"):
+            fail("%s must be a %s" % (where, kind))
         if (spec.get("min") != None and value < spec["min"]) or (spec.get("max") != None and value > spec["max"]):
             fail("%s must be within %s..%s" % (where, spec.get("min"), spec.get("max")))
     elif kind == "object":
@@ -355,6 +377,17 @@ def flow_rule(
             "attachments": attachments,
             "template": template,
         }
+        param_attrs = {
+            field: {
+                "min": attrs[field].get("min"),
+                "max": attrs[field].get("max"),
+                "allowed": attrs[field].get("values") or None,
+            }
+            for field, value in values.items()
+            if _kind_of(value) == "storm_param"
+        }
+        if param_attrs:
+            built["param_attrs"] = param_attrs
         if rule_actions or actions:
             built["actions"] = _own_actions(name, rule_actions + actions)
         return built

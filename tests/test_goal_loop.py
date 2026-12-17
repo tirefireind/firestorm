@@ -13,9 +13,10 @@ from types import SimpleNamespace
 import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
-from test_supervise import NOW, WORKING, Rig
+from test_supervise import NOW, WORKING, Rig, _apply_bundle
 
 from firestorm import app as app_module
+from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.flows.ledgers import Ledger, digest
 from firestorm.goal_loop import goal_loop_ledgers
 from firestorm.lookout import build_lookout
@@ -362,13 +363,40 @@ def test_any_storm_reads_a_storms_burndown_and_searches_its_plan(tmp_path: Path)
     assert owners["rows"] == [f"row {n}" for n in range(7)]
 
 
+def test_create_then_send_cannot_bypass_recipient_before_first_bind(tmp_path: Path):
+    rig = Rig(tmp_path, apex=True)
+    _apply_bundle(rig.runners.root, tmp_path, "deny-mailbox")
+    stormfile = tmp_path / "stormfile-deny-mailbox" / "Stormfile"
+    stormfile.write_text(stormfile.read_text().replace('name = "prime",', 'name = "prime", accepts = [],'))
+    install(
+        build_stormfile(stormfile),
+        rig.runners.root,
+        environ={"FIRESTORM_AUTHOR_TOKEN": "a", "FIRESTORM_REVIEWER_TOKEN": "r", "FIRESTORM_MIDDEN_TOKEN": "m"},
+        read_1password=lambda _: True,
+    )
+    head = rig.start()
+    rig.ask(head, "create_storm", name="denied", title="Denied actor", goal="Do work.", template="cl-prime")
+    rig.ask(head, "send_storm_message", job="sv-denied", message="Do not deliver this.")
+    rig.tick(10)
+    assert rig.web.job("sv-denied")
+    assert json.loads(rig.dispatch.watches.mailbox.policy("sv-denied")["accepts"]) == []
+    assert not rig.dispatch.watches.mailbox.messages()
+    rig.settle(head)
+    rig.tick(20)
+    assert "undeclared directed edge" in rig.told(head)
+    recipient = rig.make("sv-denied")
+    rig.tick(30, service=recipient)
+    assert not rig.dispatch.watches.mailbox.messages()
+
+
 def test_a_prime_steers_another_storm_in_its_project_without_restarting_it(tmp_path: Path) -> None:
     """Across storms a prime tells another's prime something, restates its subgoals, prunes and extends its plan
     (superseding what the new item absorbs), and starts a new storm; never its own storm this way."""
 
     rig = Rig(tmp_path, apex=True)
+    _apply_bundle(rig.runners.root, tmp_path, "goal_loop_bundle")
     head = rig.start()
-    commands.create_supervisor(rig.web, name="other", title="Other", goal="Other goal.")
+    commands.create_supervisor(rig.web, name="other", title="Other", goal="Other goal.", project=rig.web.projects()[0])
     commands.set_job_subgoals(rig.web, "sv-other", ["First.", "Second."], note="test")
     plan = tmp_path / "ledgers" / "sv-other" / "plan.jsonl"
     plan.parent.mkdir(parents=True, exist_ok=True)
@@ -399,9 +427,10 @@ def test_a_prime_steers_another_storm_in_its_project_without_restarting_it(tmp_p
     rig.settle(head)
     rig.tick(20)
     told = rig.told(head)
-    assert "sv-netauth says: Rebase onto my branch." in [
-        row.text for row in Records(rig.dispatch.watches).events("sv-other")
-    ]
+    [message] = rig.dispatch.watches.mailbox.messages()
+    assert (message["from_actor"], message["to_actor"], message["state"]) == ("sv-netauth", "sv-other", "queued")
+    assert json.loads(message["payload_json"])["message"] == "sv-netauth: Rebase onto my branch."
+    assert not Records(rig.dispatch.watches).events("sv-other")
     assert commands.job_subgoals(rig.web, "sv-other") == ["Second.", "Third."]
     states = {item["id"]: item for item in packaged_tracker(plan).state()["items"]}
     assert (states["a"]["status"], states["b"]["status"], states["c"]["status"]) == ("discarded", "discarded", "ready")
@@ -415,7 +444,7 @@ def test_only_the_directors_apex_session_crosses_into_another_storm(tmp_path: Pa
     director's apex session's alone. A prime still asks for a review, a structured request."""
     rig = Rig(tmp_path)
     head = rig.start()
-    commands.create_supervisor(rig.web, name="other", title="Other", goal="Other goal.")
+    commands.create_supervisor(rig.web, name="other", title="Other", goal="Other goal.", project=rig.web.projects()[0])
     for action, payload in (
         ("send_storm_message", {"job": "sv-other", "message": "hi"}),
         ("steer_subgoals", {"job": "sv-other", "add": "More."}),

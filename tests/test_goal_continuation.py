@@ -18,13 +18,11 @@ from firestorm.watch import commands
 
 
 def with_subgoals(rig: Rig, subgoals: list[str]) -> None:
-    graph = rig.web.graph_bundle("sv-netauth")
-    listed = ", ".join(commands._literal(subgoal) for subgoal in subgoals)
-    rig.web.add_graph_bundle(
+    cfg = rig.web.storm_configuration("sv-netauth")
+    rig.web.revise_storm_configuration(
         "sv-netauth",
-        expected_revision=graph["revision"],
-        persona_refs=graph["persona_refs"],
-        source=graph["source"].replace("    follow_up =", f"    subgoals = [{listed}],\n    follow_up =", 1),
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "subgoals": subgoals},
         note="Subgoals",
     )
 
@@ -76,7 +74,13 @@ def test_the_console_restates_a_primes_goal_and_subgoals(tmp_path: Path, monkeyp
     monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
     runtime = app_module.Runtime()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
-    commands.create_supervisor(runtime.store, name="goals", title="Goals", goal="The first goal.")
+    commands.create_supervisor(
+        runtime.store,
+        name="goals",
+        title="Goals",
+        goal="The first goal.",
+        project={"name": "o/r", "forge": "https://forge", "clone": "ssh://forge/o/r.git", "trusted_ref": "trunk"},
+    )
     client = TestClient(
         Starlette(
             routes=[
@@ -121,6 +125,7 @@ def test_the_console_restates_a_primes_goal_and_subgoals(tmp_path: Path, monkeyp
                 )
             )
         ).body.decode()
-        assert "name:'/goal'" in page and "name:'/subgoal'" in page
+        assert 'data-slash-url="/api/commands?session_id=sv-head-1"' in page
+        assert 'src="/app/slash_complete.js"' in page
     finally:
         runtime.store.db.close()

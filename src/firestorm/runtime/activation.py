@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES, WATCH_ROLES
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
+from firestorm.runtime.roles import RUNNER_ROLES, TANK_READER, TANK_ROLES, TANK_WRITER
 from firestorm.runtime.suspension import resume_activation, suspend_activation
 from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
 from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
@@ -32,13 +33,16 @@ LEDGER_TOOLS = (
     "ledger_queue,ledger_claim,ledger_checkpoint,ledger_discover,ledger_block,ledger_release,ledger_integrate,"
     "ledger_discard,ledger_rows,ledger_read"
 )
+AGENT_SIGNAL_TOOLS = "firestorm_wake_in,firestorm_cancel_wake,firestorm_notify"
 ROLE_TOOLS: dict[str, str] = {
-    "critic": "read,bash,grep,find,ls,codemode,firestorm_log,firestorm_submit_review",
-    "mender": "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,firestorm_consult",
-    INTERACTIVE_IMPLEMENTER: "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_consult",
-    "supervisor": "read,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult",
+    "critic": "read,bash,grep,find,ls,codemode,firestorm_log,firestorm_submit_review,firestorm_directions",
+    "mender": "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,firestorm_consult,firestorm_directions",
+    INTERACTIVE_IMPLEMENTER: "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult,firestorm_directions",
+    "supervisor": "read,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult,firestorm_directions",
     "watchdog": "read,grep,find,ls,firestorm_log,firestorm_look,firestorm_watchdog",
     SEARCH: "read,grep,find,ls",
+    TANK_READER: "read,grep,find,ls",
+    TANK_WRITER: "read,grep,find,ls,edit,write",
 }
 
 
@@ -54,7 +58,13 @@ def prime_harness_digests(
         except OSError:
             return None
 
-    return digest(extension), digest(actions or (extension.parent.parent / "actions.json"))
+    tool_digest = digest(extension)
+    if tool_digest is not None:
+        # The entrypoint imports the worker battery from the same immutable
+        # release directory. A plugin-only change is a harness change too.
+        modules = sorted(extension.parent.glob("*.ts"))
+        tool_digest = hashlib.sha256(json.dumps([(path.name, digest(path)) for path in modules]).encode()).hexdigest()
+    return tool_digest, digest(actions or (extension.parent.parent / "actions.json"))
 
 
 @dataclass(frozen=True)
@@ -235,10 +245,13 @@ class ActivationManager:
         worker_session_root: str | None = None,
         worker_pi_session_id: str | None = None,
         recover_only: bool = False,
+        start_idle: bool = False,
         bazel_cache_dir: Path | None = None,
         readable_paths: Sequence[Path] = (),
         forge_file: Path | None = None,
+        local_only: bool = False,
         ledger_home: Path | None = None,
+        ci_diagnostics: bool = False,
         agent_id: str | None = None,
         ship_when_green: bool = False,
         checks_json: str | None = None,
@@ -249,18 +262,28 @@ class ActivationManager:
         test_target: str | None = None,
         skill_paths: Sequence[Path] = (),
         system_prompt: str | None = None,
+        text_only: bool = False,
     ) -> ManagedActivation:
         self.tmux.session_name(activation_id)  # validate before deriving any filesystem path
-        if role not in WATCH_ROLES:
+        if role not in RUNNER_ROLES:
             raise ValueError("invalid activation role")
+        if text_only and (
+            role != "supervisor"
+            or any((readable_paths, forge_file, ledger_home, ci_diagnostics, actions_manifest, skill_paths))
+        ):
+            raise ValueError("a text-only activation cannot take tools, credentials, or extra paths")
+        if role in TANK_ROLES and readable_paths:
+            raise ValueError("a tank cannot mount extra readable paths")
         if bazel_cache_dir is None or (forge_file and role not in SOURCE_ROLES):
             raise ValueError("watch activations require a Bazel cache, and only source roles take a forge credential")
+        if local_only and forge_file is not None:
+            raise ValueError("local-only fork activations cannot receive forge credentials")
         if ledger_home is not None and role not in LEDGER_ROLES:
-            raise ValueError("a ledger home is for a supervisor and its menders")
-        if actions_manifest is not None and role != "supervisor":
-            raise ValueError("an actions manifest is for a supervisor's head")
-        if system_prompt is not None and role != "supervisor":
-            raise ValueError("an appended system prompt is for a supervisor's head")
+            raise ValueError("a ledger home is for a supervisor, mender, or interactive chat")
+        if actions_manifest is not None and role not in {"supervisor", INTERACTIVE_IMPLEMENTER}:
+            raise ValueError("an actions manifest is for a supervisor or interactive chat")
+        if system_prompt is not None and role not in {"supervisor", INTERACTIVE_IMPLEMENTER, *TANK_ROLES}:
+            raise ValueError("an appended system prompt is for a supervisor or interactive room")
         if worker_session_root is not None:
             # A mender resumes the repair it opened a pull request for;
             # a supervisor's head, lost with its runner, resumes itself.
@@ -382,10 +405,29 @@ class ActivationManager:
             "--pi-arg=--no-mcp",
             "--pi-arg=--no-skills",
             "--pi-arg=--no-prompt-templates",
-            "--pi-arg=--extension",
-            "--pi-arg=" + str(PI_EXTENSION),
         ]
-        if role in SOURCE_ROLES:
+        if text_only:
+            # Untrusted findings go to the model with an empty toolset, even on resume.
+            command.extend(["--pi-arg=--no-tools", "--pi-arg=--no-context-files"])
+        elif role in TANK_ROLES:
+            # A cold tmux server can inherit the dispatcher's Bazel runfiles.
+            # The independently built runner must resolve its own runfiles.
+            command[:0] = ["/usr/bin/env", "-u", "RUNFILES_DIR", "-u", "RUNFILES_MANIFEST_FILE"]
+            # File editing is the writable room's only additional capability.
+            # Do not load any project-local config or generic execution tools.
+            command.extend(
+                [
+                    "--pi-arg=--no-context-files",
+                    "--pi-arg=--no-approve",
+                    "--pi-arg=--no-themes",
+                    "--pi-arg=--offline",
+                    "--pi-arg=--extension",
+                    "--pi-arg=" + str(PI_EXTENSION.with_name("tank-files.ts")),
+                ]
+            )
+        else:
+            command.extend(["--pi-arg=--extension", "--pi-arg=" + str(PI_EXTENSION)])
+        if not text_only and role in SOURCE_ROLES:
             command.extend(
                 [
                     "--pi-arg=--extension",
@@ -419,19 +461,34 @@ class ActivationManager:
             command.extend(["--pi-arg=--skill", f"--pi-arg={local_skill}"])
         if resume_runner:
             command.append("--resume-runner")
-        tools = ROLE_TOOLS[role]
-        if ledger_home is not None:
-            tools = f"{tools},{LEDGER_TOOLS}"
-            command.extend(["--ledger-home", str(ledger_home)])
-        if role != SEARCH:
-            tools += ",firestorm_ci_diagnostics"
-        command.extend(["--pi-arg=--tools", f"--pi-arg={tools}", "--bazel-cache-dir", str(bazel_cache_dir)])
+        if start_idle:
+            command.append("--start-idle")
+        if not text_only:
+            tools = ROLE_TOOLS[role]
+            if role in {"critic", "supervisor", "mender", INTERACTIVE_IMPLEMENTER}:
+                tools += ",checkpoint,rewind"
+            if role in {"critic", "mender", INTERACTIVE_IMPLEMENTER}:
+                tools += ",ast_grep"
+            if role in {"mender", INTERACTIVE_IMPLEMENTER}:
+                tools += ",ast_edit,lsp"
+            if ledger_home is not None:
+                tools = f"{tools},{LEDGER_TOOLS}"
+                command.extend(["--ledger-home", str(ledger_home)])
+            if ci_diagnostics and role in SOURCE_ROLES:
+                tools += ",firestorm_ci_diagnostics"
+                command.append("--ci-diagnostics")
+            if role in SOURCE_ROLES:
+                tools = f"{tools},{AGENT_SIGNAL_TOOLS}"
+            command.extend(["--pi-arg=--tools", f"--pi-arg={tools}"])
+        command.extend(["--bazel-cache-dir", str(bazel_cache_dir)])
         for path in readable_paths:
             command.extend(["--readable-path", str(path)])
         if actions_manifest is not None:
             command.extend(["--actions-manifest", str(actions_manifest)])
         if forge_file is not None:
             command.extend(["--forge-file", str(forge_file)])
+        if local_only:
+            command.append("--local-only")
         for flag, val in (("--agent-id", agent_id), ("--task-ref", task_ref)):
             if val is not None:
                 command.extend([flag, val])
@@ -460,7 +517,13 @@ class ActivationManager:
         # service paths; the py_venv_binary runner resolves its own imports.
         runner_environment = {
             key: os.environ[key]
-            for key in ("PATH", "FIRESTORM_BRIDGE_URL", "FIRESTORM_WORKSPACE_ROOT")
+            for key in (
+                "PATH",
+                "FIRESTORM_BRIDGE_URL",
+                "FIRESTORM_WORKSPACE_ROOT",
+                "FIRESTORM_IDLE_COMPACTION_SECONDS",
+                "FIRESTORM_MIN_COMPACTION_TOKENS",
+            )
             if key in os.environ
         }
         tmux_activation = self.tmux.launch(

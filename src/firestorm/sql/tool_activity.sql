@@ -39,6 +39,16 @@ WHERE
 SELECT COALESCE(MAX(seq), 0) AS cursor FROM event
 WHERE session_id = :session_id;
 
+-- name: console-history-window?
+-- The raw scan is bounded and uses the covering (session_id, seq) index, without reading bodies.
+SELECT MIN(seq) AS oldest, MAX(seq) AS newest, COUNT(*) AS scanned
+FROM (
+    SELECT seq FROM event
+    WHERE session_id = :session_id AND seq <= :through
+    ORDER BY seq DESC
+    LIMIT :chunk_size
+);
+
 -- name: console-events-page
 SELECT
     seq,
@@ -53,14 +63,14 @@ FROM event
 WHERE
     session_id = :session_id
     AND kind NOT IN ('message_update', 'tool_execution_update')
-    AND (:before IS NULL OR seq < :before)
-ORDER BY seq DESC
-LIMIT :page_size;
+    AND seq BETWEEN :oldest AND :newest
+ORDER BY seq DESC;
 
 -- name: pending-tool-calls
 SELECT
     json_extract(start.body, '$.toolCallId') AS id,
     json_extract(start.body, '$.toolName') AS name,
+    start.seq,
     CAST(strftime('%s', start.created_at) AS INTEGER) AS started_epoch
 FROM event AS start
 WHERE

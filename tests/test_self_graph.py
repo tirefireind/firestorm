@@ -45,6 +45,7 @@ def test_the_whole_flowset_renders_every_flow_once() -> None:
 def test_the_dot_graph_has_the_targets_their_edges_and_their_triggers() -> None:
     dot = render_dot(build_stormfile(STORMFILE))
     assert dot.startswith("digraph firestorm {") and dot.rstrip().endswith("}")
+    assert "rankdir=TB;" in dot
     assert '"cl-prime" -> "cl-tasks" [label="minion_ref"];' in dot
     assert '"cl-prime" -> "cl-watchdog" [label="watchdog_ref"];' in dot
     assert '"cl-tasks" -> "cl-rebase" [label="rebase_ref"];' in dot

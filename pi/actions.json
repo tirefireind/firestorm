@@ -168,9 +168,15 @@
   "close_conversation": {
    "aliases": [],
    "args": {
+    "force": {
+     "default": false,
+     "doc": "close even if the conversation is busy",
+     "mandatory": false,
+     "type": "bool"
+    },
     "job": {
      "default": "",
-     "doc": "the conversation ID",
+     "doc": "the child conversation ID",
      "kind": "job",
      "mandatory": true,
      "max_len": null,
@@ -193,7 +199,7 @@
      "values": []
     }
    },
-   "doc": "the director's apex session only: close a conversation"
+   "doc": "the director's apex session only: close an idle conversation you started"
   },
   "close_pull": {
    "aliases": [],
@@ -279,6 +285,18 @@
      "type": "string",
      "values": []
     },
+    "project": {
+     "default": "",
+     "doc": "target project owner/repo; defaults to this session's project",
+     "kind": "project",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
     "subgoals": {
      "default": [],
      "doc": "its first numbered subgoals",
@@ -291,7 +309,7 @@
     },
     "template": {
      "default": "",
-     "doc": "the prime template to invoke; the project's by default",
+     "doc": "the prime template to invoke (repo-scoped or global)",
      "kind": "template",
      "mandatory": false,
      "max_len": null,
@@ -314,7 +332,7 @@
      "values": []
     }
    },
-   "doc": "the director's apex session only: start a new independent storm, sv-<name>, from the project's prime template, with its own goal and subgoals; it shares the project's review and rebase minions"
+   "doc": "the director's apex session only: start a new independent storm, sv-<name>, from a repo-scoped or global prime template, with its own goal and subgoals"
   },
   "discard_plan_items": {
    "aliases": [],
@@ -535,7 +553,7 @@
      "values": []
     }
    },
-   "doc": "you are done, and whoever you answer to hears it"
+   "doc": "explicitly complete a prime goal or bounded Apex helper assignment"
   },
   "grade_turn": {
    "aliases": [],
@@ -961,6 +979,36 @@
    },
    "doc": "record a repeatable external failure and its repair target. Reuse the same key across runs and heads. Supply repair_base only when your storm is authorized to assign the repair on its owned branch"
   },
+  "record_negative_finding": {
+   "aliases": [],
+   "args": {
+    "key": {
+     "default": "",
+     "doc": "stable lowercase key for the finding; reuse it when retrying",
+     "kind": null,
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "summary": {
+     "default": "",
+     "doc": "what did not work and the evidence, without secrets",
+     "kind": null,
+     "mandatory": true,
+     "max_len": 240,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "share a verified dead end as passive context for sibling primes in your project. This does not wake or assign work to anyone"
+  },
   "refresh_trusted_ref": {
    "aliases": [],
    "args": {
@@ -978,6 +1026,21 @@
     }
    },
    "doc": "rebase your owned working branch onto the current trusted ref. Firestorm pins both heads, replays outstanding working commits and lease-checks publication. The existing integration PR keeps its review and CI workflow at the new head"
+  },
+  "register_pr": {
+   "aliases": [],
+   "args": {
+    "pr": {
+     "default": 0,
+     "doc": "the pull request to register",
+     "kind": "number",
+     "mandatory": true,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    }
+   },
+   "doc": "register an open pull request on your branch for this session"
   },
   "request_review": {
    "aliases": [],
@@ -1051,9 +1114,72 @@
    },
    "doc": "the director's apex session only: resume a paused, stopped or done storm"
   },
+  "retire_legacy_helper": {
+   "aliases": [],
+   "args": {
+    "evidence": {
+     "default": "",
+     "doc": "independently verified completion evidence with references; confirm transcript, forge and workspace review",
+     "kind": "text",
+     "mandatory": false,
+     "max_len": 4000,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "expected_event": {
+     "default": 0,
+     "doc": "transcript event cursor from the reviewed dry-run",
+     "kind": "number",
+     "mandatory": false,
+     "max": null,
+     "min": 1,
+     "type": "int"
+    },
+    "expected_head": {
+     "default": "",
+     "doc": "current head ID from the reviewed dry-run",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "job": {
+     "default": "",
+     "doc": "one selected legacy conversation ID",
+     "kind": "job",
+     "mandatory": true,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z][a-z0-9_-]{0,63}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "the starting Apex only: dry-run one legacy helper, or retire it with independently verified completion evidence and the reviewed head and event; retain its workspace"
+  },
   "send_storm_message": {
    "aliases": [],
    "args": {
+    "correlation_id": {
+     "default": "",
+     "doc": "causal sequence ID (inherited from parent when omitted)",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
     "job": {
      "default": "",
      "doc": "the other storm or conversation ID",
@@ -1066,6 +1192,23 @@
      "type": "string",
      "values": []
     },
+    "kind": {
+     "default": "",
+     "doc": "directed message kind",
+     "kind": null,
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": null,
+     "strip": false,
+     "type": "string",
+     "values": [
+      "request",
+      "notice",
+      "reply",
+      "escalation"
+     ]
+    },
     "message": {
      "default": "",
      "doc": "what to tell it",
@@ -1074,6 +1217,30 @@
      "max_len": 60000,
      "min_len": null,
      "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "message_id": {
+     "default": "",
+     "doc": "stable mailbox idempotency key (host-generated when omitted)",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,128}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "parent_msg_id": {
+     "default": "",
+     "doc": "message this actor is replying to or continuing",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
      "strip": false,
      "type": "string",
      "values": []
@@ -1089,9 +1256,36 @@
      "strip": false,
      "type": "string",
      "values": []
+    },
+    "ttl_seconds": {
+     "default": 0,
+     "doc": "seconds to wait for acknowledgement before dead-lettering (default 3600)",
+     "kind": "number",
+     "mandatory": false,
+     "max": null,
+     "min": 1,
+     "type": "int"
     }
    },
    "doc": "the director's apex session only: message a storm in any project by its ID, or address a conversation"
+  },
+  "set_title": {
+   "aliases": [],
+   "args": {
+    "title": {
+     "default": "",
+     "doc": "short, descriptive title",
+     "kind": null,
+     "mandatory": true,
+     "max_len": 120,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": false,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "give your own conversation or storm a short display title unless the director pinned it; does not change the task or goal"
   },
   "spawn_supervisor": {
    "aliases": [
@@ -1253,6 +1447,12 @@
   "start_conversation": {
    "aliases": [],
    "args": {
+    "bounded": {
+     "default": false,
+     "doc": "delegate a finite assignment; the helper calls finish and retires once safely idle",
+     "mandatory": false,
+     "type": "bool"
+    },
     "mode": {
      "default": "",
      "doc": "conversation or storm mode",
@@ -1317,7 +1517,7 @@
      "values": []
     }
    },
-   "doc": "the director's apex session only: start an interactive implementer, investigation, or Apex conversation, or start a prime storm"
+   "doc": "the director's apex session only: start a conversation, delegate a bounded helper, or start a prime storm"
   },
   "steer_goal": {
    "aliases": [],

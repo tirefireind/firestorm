@@ -143,7 +143,7 @@ def read(path: Path | None, web: Any, watch_id: str, start: datetime, end: datet
     latest = None
     if path is not None and path.is_file():
         try:
-            with closing(read_only(path)) as db:
+            with closing(read_only(path, database="dispatch")) as db:
                 q = Queries(db)
                 spans = [
                     Span(r.kind, r.started, r.ended, r.activation_id, r.label, r.reported_s)

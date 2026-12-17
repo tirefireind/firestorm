@@ -1,15 +1,32 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Instance policy · Firestorm</title><link rel="icon" type="image/svg+xml" href="/app/favicon.svg"><link rel="stylesheet" href="/static/tfi.css"><link rel="stylesheet" href="/app/layout.css"><link rel="stylesheet" href="/app/notifications.css"><script src="/app/live.js"></script><script defer src="/app/notifications.js"></script></head>
-<body class="wide"><header class="masthead"><a class="masthead-brand" href="/"><img src="/app/favicon.svg" alt=""> FIRESTORM <small>instance</small></a><nav class="masthead-nav"><a href="/">jobs</a></nav></header>
+{% extends "shell.html" %}
+{% set sidebar_page = "Instance" %}
+{% block title %}Instance policy · Firestorm{% endblock %}
+{% block heading %}Instance{% endblock %}
+{% block main %}
 <h1>Instance policy · revision {{ status['revision'] }}</h1>
-<p>What this Firestorm runs at once across every job, and in what order. Every job's source offers the work it found; the dispatcher admits it highest class first, oldest first within a class, while the instance has slots and compute to spare and the job has a free slot of its own.</p>
+<p>Each job sets its own worker slots and allocation. The instance policy prioritizes worker requests and can limit active worker compute. It does not hold detached chats or storm heads.</p>
 {% set policy = status['policy'] %}{% set queue = status['queue'] %}
+<section class="plain-section"><h2>Conversation worktree GC</h2>
+<p>{{ status.worktree_gc.collected }} workspaces collected{% if status.worktree_gc.last_collected_at %} · last collected {{ status.worktree_gc.last_collected_at }}{% endif %}.</p></section>
 <section class="plain-section"><h2>Admission queue</h2>
-{% if queue %}<p>As of {{ queue['at'][:19] }}: {{ queue['slots_used'] }} of {{ queue['slots'] }} agents and {{ queue['compute_used'] }} of {{ queue['compute'] }} compute in use, on policy revision {{ queue['policy_revision'] }}.{% if queue['fault'] %} <strong>{{ queue['fault'] }}</strong>{% endif %}</p>
+{% if queue %}<p>As of {{ queue['at'][:19] }}: {{ queue['slots_used'] }} active workers, {{ queue['compute_used'] }}{% if queue['compute'] is not none %} of {{ queue['compute'] }}{% endif %} compute in use, on policy revision {{ queue['policy_revision'] }}.{% if queue['fault'] %} <strong>{{ queue['fault'] }}</strong>{% endif %}</p>
+{% if queue.get('activity') %}{% set activity = queue['activity'] %}
+<p>Dispatched sessions (including chats and heads): {{ activity['active'] }} active, {{ activity['idle'] }} idle, {{ activity['paused'] }} paused{% if activity['unknown'] %}, {{ activity['unknown'] }} unknown{% endif %}.</p>
+{% endif %}
 <table class="queue"><thead><tr><th>Class</th><th>Job</th><th>Item</th><th>Role</th><th>Compute</th><th>Waiting since</th><th>Why it waits</th></tr></thead><tbody>
 {% for row in queue['waiting'] %}<tr><td>{{ row['request_class'] }}</td><td>{% set conversation = conversations.get(row['job_id']) %}{% if conversation %}<a href="/conversations/{{ conversation['id']|urlencode }}">{{ conversation['title'] }}</a>{% else %}<a href="/watches/{{ row['job_id']|urlencode }}">{{ row['job_id'] }}</a>{% endif %}</td><td>{{ row['item'] }}</td><td>{{ row['role'] }}</td><td>{{ row['compute'] }}</td><td>{{ row['waiting_since'][:16] }}</td><td>{{ row['reason'] }}; {{ row['held'] }}</td></tr>{% else %}<tr><td colspan="7">Nothing is waiting.</td></tr>{% endfor %}
-</tbody></table>{% else %}<p class="muted">No dispatcher has admitted anything yet.</p>{% endif %}</section>
+</tbody></table>{% else %}<p class="muted">No dispatcher snapshot yet.</p>{% endif %}</section>
+{% if queue and queue.get('resources') %}
+<section class="plain-section"><h2>Per-job resources</h2>
+<p>Checkout slots and assignment tokens stay reserved until released, even if a session is idle or paused.</p>
+<table class="queue"><thead><tr><th>Job</th><th>Checkout slots held</th><th>Allocation tokens held</th></tr></thead><tbody>
+{% for job, resources in queue['resources'].items() %}{% set allocation = resources['allocation'] %}
+<tr><td><a href="/jobs/{{ job|urlencode }}">{{ job }}</a></td><td>{{ resources['slots_used'] }} / {{ resources['slots'] }}</td>
+<td>{% if allocation %}{{ allocation['used'].values()|sum }} / {{ allocation['tokens'] }}{% for bucket, limit in allocation['limits'].items() %} · {{ bucket }} {{ allocation['used'][bucket] }} / {{ limit }}{% endfor %}{% else %}—{% endif %}</td></tr>
+{% endfor %}</tbody></table></section>
+{% endif %}
 <form id="instance-editor" class="tfi-box" data-revision="{{ current['revision'] }}"><h2>Edit the policy</h2>
-{% if policy.get('error') %}<p><strong>{{ policy['error'] }}</strong></p>{% else %}<p>{{ policy['slots'] }} agents, {{ policy['compute'] }} compute; costs {{ policy['costs']|tojson }}; priority {{ policy['priority']|join(' → ') }}{% if policy['admit_hook'] %}; with an admit() hook{% endif %}.</p>{% endif %}
+{% if policy.get('error') %}<p><strong>{{ policy['error'] }}</strong></p>{% else %}<p>{% if policy['compute'] is none %}No compute ceiling{% else %}{{ policy['compute'] }} worker compute{% endif %}; costs {{ policy['costs']|tojson }}; priority {{ policy['priority']|join(' → ') }}{% if policy['admit_hook'] %}; with an admit() hook{% endif %}.{% if policy['slots'] is not none %} Legacy slots value: {{ policy['slots'] }} (available to the hook, not an instance cap).{% endif %}</p>{% endif %}
 <label for="instance-note">Revision note</label><input id="instance-note" required maxlength="500" placeholder="What changed and why?">
 <label for="instance-source">Instance Starlark</label><textarea id="instance-source" rows="28" spellcheck="false">{{ current['source'] }}</textarea>
 <div class="actions"><button type="submit">Save new revision</button><span id="save-status" role="status"></span></div></form>
@@ -17,4 +34,5 @@
 <script>
 const editor=document.querySelector('#instance-editor'),status=document.querySelector('#save-status');
 editor.addEventListener('submit',async event=>{event.preventDefault();status.textContent='Saving…';try{const response=await fetch('/api/instance/bundles',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({expected_revision:Number(editor.dataset.revision),source:document.querySelector('#instance-source').value,note:document.querySelector('#instance-note').value})});const result=await response.json();if(!response.ok)throw new Error(result.error||'save failed');location.reload()}catch(error){status.textContent=`Could not save: ${error.message}`}});
-</script><style>.tfi-box{max-width:85rem}.tfi-box label{display:block;margin:1rem 0 .3rem}.tfi-box input,.tfi-box textarea{display:block;width:100%;padding:.5rem;font:inherit;background:var(--tfi-white);border:1px solid var(--tfi-light-grey)}.tfi-box textarea{font-size:.85rem;line-height:1.4;tab-size:2}.actions{display:flex;align-items:center;gap:1rem;margin-top:1rem}.history{margin:2rem 0;max-width:85rem}.history details{border-top:1px solid var(--tfi-light-grey);padding:.6rem 0}.history pre{overflow:auto;white-space:pre;max-height:32rem;background:var(--tfi-white);padding:.6rem;font-size:.8rem}.queue{width:100%;border-collapse:collapse}.queue th,.queue td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid var(--tfi-light-grey);vertical-align:top}</style></body></html>
+</script><style>#instance-editor{max-width:85rem;min-width:0}#instance-editor label{display:block;margin:1rem 0 .3rem}#instance-editor :is(input,textarea){display:block;width:100%;box-sizing:border-box;padding:.5rem;font:inherit;background:var(--tfi-white);border:1px solid var(--tfi-light-grey)}#instance-editor textarea{font-size:.85rem;line-height:1.4;tab-size:2}.actions{display:flex;align-items:center;gap:1rem;margin-top:1rem}.history{margin:2rem 0;max-width:85rem}.history details{border-top:1px solid var(--tfi-light-grey);padding:.6rem 0}.history pre{overflow:auto;white-space:pre;max-height:32rem;background:var(--tfi-white);padding:.6rem;font-size:.8rem}.queue{width:100%;border-collapse:collapse}.queue th,.queue td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid var(--tfi-light-grey);vertical-align:top}</style>
+{% endblock %}

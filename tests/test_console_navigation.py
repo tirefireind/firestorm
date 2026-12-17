@@ -3,23 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
+import re
 import shutil
 import subprocess
+from contextlib import closing
+from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import pytest
+from starlette.applications import Starlette
 from starlette.requests import Request
+from starlette.testclient import TestClient
 
 from firestorm import app as app_module
+from firestorm import flow_page
 from firestorm.app import Runtime
 from firestorm.chat_models import PiModelCatalog
+from firestorm.driver.scheduler import DispatchStore
 from firestorm.flow_page import working_refs
+from firestorm.mailbox_host import MailboxHost
 from firestorm.navigation import navigation
 from firestorm.projects import forge_of
-from firestorm.watch.commands import create_agent, job_settings, supervisor_repo
+from firestorm.store import HISTORY_SCAN_CAP, Store
+from firestorm.watch import cross_storm
+from firestorm.watch.commands import create_agent, create_supervisor, job_settings
+from firestorm.watch.config import TEXT_ONLY_MODE
 
 DETAILS = {
     "decision_needed": "Choose the adapter scope.",
@@ -81,6 +95,16 @@ def _initial_events(page) -> list[dict]:
     return json.loads(body.split('<script id="initial-events" type="application/json">', 1)[1].split("</script>", 1)[0])
 
 
+def _assert_inline_session(page: str, session: str) -> None:
+    assert "<iframe" not in page and "postMessage" not in page
+    assert f'data-session-id="{session}"' in page
+    for element_id in ("events", "composer", "tools-mode", "reply", "attachment-files", "context-ring", "live-state"):
+        assert len(re.findall(rf'<[^>]+\sid="{element_id}"', page)) == 1
+    assert f'data-slash-url="/api/commands?session_id={session}"' in page
+    assert 'src="/app/slash_complete.js"' in page
+    assert f"/ws/sessions/{session}?after=" in page
+
+
 def _checkout(root: Path, origin: str | None = ORIGIN, default: str | None = "trunk") -> Path:
     root.mkdir(parents=True)
     git = ["git", "-C", str(root)]
@@ -110,6 +134,201 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     runtime.store.db.close()
 
 
+def test_home_lists_pending_questions_across_projects_under_the_prompt(console, tmp_path: Path) -> None:
+    app, runtime, storm_question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "my_repo")))
+    made = create_agent(store, task="Try the adapter", mode="implementer")
+    owner = made["job_id"]
+    session = "draft-runner"
+    store.register_activation(
+        activation_id=session, job_id=owner, role="implementer", task_ref=f"goal:{owner}", tasking="Try the adapter"
+    )
+    question = asyncio.run(
+        runtime.question(owner, "Choose the <adapter>", "Which one?", details=DETAILS, session_id=session)
+    )
+
+    # Opening or dismissing a notification is not the same as answering its question.
+    for notice in store.needs_attention():
+        store.mark_notification_read(notice["id"])
+    assert store.needs_attention() == []
+    page = _get(app.index, "/", {"project": "arrdem/source"}).body.decode()
+    start = page.index('<form class="composer" id="composer">')
+    section = page.index('<section class="pending-questions"')
+    questions = page[section : page.index("</section>", section)]
+    assert page.index("</form>", start) < section
+    assert 'data-slash-url="/api/commands?project=arrdem/source"' in page
+    assert 'src="/app/slash_complete.js"' in page
+    assert f'href="{made["url"]}?session={session}&amp;question={question}"' in questions
+    assert f'href="/jobs/demo-job?session=buer-001&amp;question={storm_question}"' in questions
+    assert "Choose the &lt;adapter&gt;" in questions and "Adapter contract" in questions
+    # On a phone the questions are the page: the stage says so, each card names who asks and how long
+    # it has waited, and the composer folds behind New session.
+    assert '<section class="composer-stage has-waiting">' in page
+    assert "2 agents are waiting on you" in questions
+    assert questions.count('class="waiting-card"') == 2
+    assert "Try the adapter · implementer" in questions
+    assert "asked 1m ago" in questions
+    assert '<button type="button" class="composer-reveal" aria-expanded="false">New session</button>' in questions
+
+    for pending in (question, storm_question):
+        response = _post(
+            app.consultation_ignore,
+            f"/api/consultations/{pending}/ignore",
+            {"expected_revision": 1, "note": "No longer needed."},
+            consultation_id=pending,
+        )
+        assert response.status_code == 200
+    assert b"pending-questions-heading" not in _get(app.index, "/", {}).body
+
+
+def _mailbox_control_request(page, action: str, note: str) -> dict:
+    script = Path(__file__).with_name("mailbox_incident_controls.mjs")
+    result = subprocess.run(
+        [os.environ["FIRESTORM_TEST_NODE"], str(script), action, note],
+        input=page.content,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("answer", ["reply", "option", "ignore"])
+@pytest.mark.parametrize("historical_session", [False, True])
+def test_mailbox_incident_resolves_without_runner_outbox(console, tmp_path, answer, historical_session):
+    app, runtime, _ = console
+    store = runtime.store
+    store.register_job("incident-job", "Mailbox incident", "goal:contact-light/source")
+    if historical_session:
+        store.register_activation(
+            activation_id="gone", job_id="incident-job", role="supervisor", task_ref="goal", tasking="work"
+        )
+        store.set_session_status("gone", "archived")
+    message_id = "deploy/123"
+    dispatch = DispatchStore(tmp_path / "dispatch.sqlite3")
+    try:
+        mailbox = dispatch.watches.mailbox
+        mailbox.configure("incident-job", {})
+        mailbox.configure("demo-job", {})
+        mailbox.send("incident-job", "demo-job", {"message": "Deploy"}, id=message_id, ttl_seconds=1, now=0)
+        asyncio.run(MailboxHost(mailbox, store, tmp_path).run_once(now=1))
+        failed = mailbox.get(message_id)
+        assert failed["state"] == "dead_lettered"
+    finally:
+        dispatch.db.close()
+
+    assert store.job("incident-job")["state"] == "needs_owner"
+    notice = next(n for n in store.needs_attention() if n["job_id"] == "incident-job")
+    cid = notice["consultation_id"]
+    client = TestClient(app.app, base_url="http://127.0.0.1:8765")
+    page = client.get(notice["url"])
+    assert page.status_code == 200 and "host-owned incident" in page.text
+    assert re.fullmatch(r"[a-zA-Z0-9_-]+", cid)
+    assert message_id in page.text
+    assert json.loads(store.consultation_by_id(cid)["evidence_refs"]) == [f"actor_message:{message_id}"]
+    assert store.mailbox_consultation(failed) == cid
+
+    note = "Recorded and understood."
+    api_url = f"/api/consultations/{quote(cid, safe='')}"
+    assert client.get(api_url).json()["state"] == "awaiting_owner"
+    url = f"{api_url}/{'ignore' if answer == 'ignore' else 'reply'}"
+    if answer == "reply":
+        body = {"expected_revision": 1, "idempotency_key": "incident-answer", "message": note}
+    else:
+        request = _mailbox_control_request(page, answer, note)
+        assert request["url"] == url
+        body = request["body"]
+        assert body["expected_revision"] == 1
+        if answer == "ignore":
+            assert body["note"] == note
+        else:
+            assert body["option_id"] == "acknowledge"
+            assert body["message"] == note and body["idempotency_key"]
+
+    response = client.post(url, json=body)
+    assert response.status_code == 200, response.text
+    if answer != "ignore":
+        repeated = client.post(url, json=body)
+        assert repeated.status_code == 200 and repeated.json()["duplicate"]
+        assert store.q.reply(idempotency_key=body["idempotency_key"]) is None
+    assert store.consultation_by_id(cid)["state"] == ("ignored" if answer == "ignore" else "applied")
+    assert store.job("incident-job")["state"] == "running"
+    assert store.q.reply(idempotency_key=f"ignore:{cid}") is None
+    assert not store.unread_question_notification(cid, 1)
+    assert any(row["role"] == "owner" for row in store.consultation_messages(cid))
+
+
+def test_legacy_slash_mailbox_incident_can_be_dismissed(console) -> None:
+    app, runtime, _ = console
+    store = runtime.store
+    store.register_job("incident-job", "Mailbox incident", "goal:contact-light/source")
+    failed = {
+        "id": "deploy/123#retry?",
+        "from_actor": "incident-job",
+        "to_actor": "demo-job",
+        "correlation_id": "failure",
+        "dead_letter_reason": "TTL expired",
+    }
+    # A deployment may already have committed this old-format ID before upgrading.
+    cid = f"mailbox:{failed['id']}"
+    with store.q.transaction(mode="IMMEDIATE") as tx:
+        tx.open_consultation(
+            id=cid,
+            job_id="incident-job",
+            session_id="",
+            state="awaiting_owner",
+            revision=1,
+            title="Actor mailbox delivery failed",
+            question=f"Message {failed['id']} failed",
+            decision_needed="Dismiss the incident",
+            understanding="Sender recovery failed",
+            options="[]",
+            unresolved_reason="No runner",
+            evidence_refs=json.dumps([f"actor_message:{failed['id']}"]),
+            blocked_scope="mailbox:failure",
+            independent_work="[]",
+            affected_assignments="[]",
+        )
+        tx.notify_owner_of_question(id=cid, consultation_id=cid, revision=1)
+        tx.job_needs_owner(job_id="incident-job")
+    assert store.mailbox_consultation(failed) == cid
+    notice = next(n for n in store.needs_attention() if n["job_id"] == "incident-job")
+    client = TestClient(app.app)
+    settings = client.get("/jobs/incident-job/settings")
+    assert settings.status_code == 200 and f'href="{notice["url"]}"' in settings.text
+    page = client.get(notice["url"])
+    assert page.status_code == 200
+    request = _mailbox_control_request(page, "ignore", "Old incident resolved.")
+    assert request["url"] == f"/api/consultations/{quote(cid, safe='')}/ignore"
+    ignored = client.post(request["url"], json=request["body"])
+    assert ignored.status_code == 200 and ignored.json()["question_state"] == "ignored"
+    assert store.job("incident-job")["state"] == "running"
+    assert not store.unread_question_notification(cid, 1)
+
+
+def test_job_page_surfaces_directed_mailbox_pressure(console, tmp_path) -> None:
+    app, runtime, _ = console
+    runtime.driver_path = tmp_path / "dispatch.sqlite3"
+    dispatch = DispatchStore(runtime.driver_path)
+    try:
+        mailbox = dispatch.watches.mailbox
+        mailbox.configure("demo-job", {"max_queue_depth": 1})
+        mailbox.configure("director", {})
+        mailbox.send("director", "demo-job", {"message": "one"}, id="one", now=0)
+        mailbox.send("director", "demo-job", {"message": "two"}, id="two", now=1)
+        page = _get(app.job_view, "/jobs/demo-job", {}, job_id="demo-job")
+        assert page.status_code == 200
+        text = page.body.decode()
+        assert "Directed actor mailboxes" in text
+        assert "Correlation critical paths" in text
+        assert "Parked inbound / outbound" in text
+        assert "demo-job" in text and "1 / 0" in text
+    finally:
+        dispatch.db.close()
+
+
 def test_session_and_consultation_links_redirect_to_the_job_pane(console) -> None:
     app, _runtime, question = console
     for page, expected in (
@@ -132,8 +351,195 @@ def test_session_and_consultation_links_redirect_to_the_job_pane(console) -> Non
     ):
         assert page.status_code == 303 and page.headers["location"] == expected
 
-    embedded = _get(app.session_view, "/sessions/buer-001", {"embed": "1", "question": question}, session_id="buer-001")
-    assert embedded.status_code == 200 and f'"id": "{question}"'.encode() in embedded.body
+    legacy = _get(app.session_view, "/sessions/buer-001", {"embed": "1", "question": question}, session_id="buer-001")
+    assert legacy.status_code == 200 and f'"id": "{question}"'.encode() in legacy.body
+    _assert_inline_session(legacy.body.decode(), "buer-001")
+
+    # The canonical destination renders the same transcript and the JSON API still pages its events.
+    page = _get(app.job_view, "/jobs/demo-job", {"session": "buer-001", "question": question}, job_id="demo-job")
+    events = _get(app.session_events, "/api/sessions/buer-001/events", {}, session_id="buer-001")
+    assert events.status_code == 200
+    assert _initial_events(page) == _initial_events(legacy)
+    assert any(event.get("consultation_id") == question for event in json.loads(events.body)["items"])
+
+
+def test_archived_session_events_page_forward_from_cursor(console):
+    app, runtime, _ = console
+    store = runtime.store
+    store.register_activation(
+        activation_id="worker", job_id="demo-job", role="implementer", task_ref="test", tasking="Test worker"
+    )
+    saved = store.append("worker", "demo-job", "message_end", {"message": "Already rendered"})
+    suffix = []
+    for n in range(85):
+        # Global event sequences can have gaps in an individual session.
+        store.append("buer-001", "demo-job", "agent_settled", {})
+        suffix.append(store.append("worker", "demo-job", "message_end", {"message": str(n)}))
+    store.set_session_status("worker", "archived")
+
+    def events(**query):
+        return _get(app.session_events, "/api/sessions/worker/events", query, session_id="worker")
+
+    first = events(after=str(saved["seq"]))
+    assert first.status_code == 200
+    page = json.loads(first.body)
+    assert page == {"items": suffix[:80], "has_more": True}
+    assert json.loads(events(after=str(page["items"][-1]["seq"])).body) == {"items": suffix[80:], "has_more": False}
+    assert json.loads(events(after=str(suffix[-1]["seq"])).body) == {"items": [], "has_more": False}
+    assert json.loads(events(after="0").body)["items"][0] == saved
+    for query in ({"after": "-1"}, {"after": "abc"}, {"after": str(2**63)}, {"before": "1", "after": "0"}):
+        assert events(**query).status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("route", "tab", "body_marker"),
+    [
+        ("/jobs/{job_id}", "Overview", 'id="overview"'),
+        ("/events", "Events", "Event stream"),
+        ("/jobs/{job_id}/effectiveness", "Effectiveness", "Spend by role"),
+        ("/jobs/{job_id}/settings", "Settings", "Execution state graph"),
+        ("/jobs/{job_id}/workflow", None, 'aria-label="Storm graph"'),
+    ],
+)
+def test_storm_pages_share_the_shell_and_tabs(console, route, tab, body_marker) -> None:
+    app, _runtime, _question = console
+    routes = {entry.path: entry.endpoint for entry in app.app.routes if hasattr(entry, "endpoint")}
+    job_id = "demo-job"
+    query = {"job_id": job_id} if tab == "Events" else {}
+    response = _get(routes[route], route.format(job_id=job_id), query, job_id=job_id)
+    assert response.status_code == 200
+    page = response.body.decode()
+    assert '<body class="shell">' in page and '<aside class="sidebar"' in page
+    assert re.search(r'href="/app/shell\.css\?v=[0-9a-f]{12}"', page)
+    assert '<h1 class="masthead-title">Demo Job</h1>' in page
+    assert 'class="masthead-brand"' not in page
+    assert body_marker in page
+
+    tabs = page.split('<nav class="masthead-nav storm-tabs"', 1)[1].split("</nav>", 1)[0]
+    assert re.findall(r'<a href="([^"]+)"[^>]*>([^<]+)</a>', tabs) == [
+        ("/jobs/demo-job", "Overview"),
+        ("/events?job_id=demo-job", "Events"),
+        ("/jobs/demo-job/effectiveness", "Effectiveness"),
+        ("/jobs/demo-job/settings", "Settings"),
+    ]
+    assert "·" not in tabs
+    assert re.findall(r'aria-current="page">([^<]+)', tabs) == ([tab] if tab else [])
+    sidebar = page.split('<aside class="sidebar"', 1)[1].split("</aside>", 1)[0]
+    live = tab == "Overview"
+    refresh = f"/api/sidebar?job={job_id}" + ("&amp;live=1" if live else "")
+    assert f'data-refresh="{refresh}"' in sidebar
+    assert f'href="/jobs/{job_id}" aria-current="page"' in sidebar
+    assert ('id="active-list"' in sidebar) == live
+    if not live:
+        assert f'href="/jobs/{job_id}?session=buer-001"' in sidebar
+
+
+@pytest.mark.parametrize(
+    ("path", "current", "body_marker"),
+    [
+        ("/scoreboard", "Scoreboard", "Open pull requests"),
+        ("/projects", "Projects", "Add a project"),
+        ("/jobs", "Storms", "Job instances"),
+        ("/events", "Events", "Event stream"),
+        ("/tanks", "Fish tanks", "Start a fish tank"),
+        ("/instance", "Instance", "Admission queue"),
+    ],
+)
+def test_global_pages_share_the_sidebar_footer(console, path, current, body_marker) -> None:
+    app, _runtime, _question = console
+    view = next(route.endpoint for route in app.app.routes if route.path == path)
+    response = _get(view, path, {})
+    assert response.status_code == 200
+    page = response.body.decode()
+    assert '<body class="shell">' in page and '<aside class="sidebar"' in page
+    assert 'class="masthead-brand"' not in page
+    assert body_marker in page
+    footer = page.split('<nav class="sidebar-foot-nav"', 1)[1].split("</nav>", 1)[0]
+    assert re.findall(r'<a href="([^"]+)"[^>]*>([^<]+)</a>', footer) == [
+        ("/scoreboard", "Scoreboard"),
+        ("/projects", "Projects"),
+        ("/jobs", "Storms"),
+        ("/events", "Events"),
+        ("/tanks", "Fish tanks"),
+        ("/instance", "Instance"),
+    ]
+    assert re.findall(r'aria-current="page">([^<]+)', footer) == [current]
+
+
+def test_storm_renders_the_session_inline_with_tools_and_details_in_the_chat_header(console) -> None:
+    app, _runtime, _question = console
+    page = _get(app.job_view, "/jobs/demo-job", {"session": "buer-001"}, job_id="demo-job").body.decode()
+    header = page.split('<div class="chat-head">', 1)[1].split('<p id="close-chat-status"', 1)[0]
+    assert 'aria-controls="drawer">Details</button>' in header
+    assert 'Tools <select id="tools-mode"' in header
+    assert "assignment-link" not in page and ">Assignment</a>" not in header
+    _assert_inline_session(page, "buer-001")
+    overview = _get(app.job_view, "/jobs/demo-job", {}, job_id="demo-job").body
+    assert b'<div id="overview" class="overview">' in overview
+    assert b'id="session-pane"' not in overview and b"<iframe" not in overview
+
+
+@pytest.mark.parametrize(
+    ("name", "browser_mime", "stored_mime"),
+    [
+        ("Notes.MD", "", "text/markdown"),
+        ("Notes.MD", "application/octet-stream", "text/markdown"),
+        ("Notes.MD", "text/markdown", "text/markdown"),
+        ("notes.yaml", "application/yaml", "text/plain"),
+    ],
+)
+def test_text_upload_is_downloadable_from_the_transcript(console, name: str, browser_mime: str, stored_mime: str) -> None:
+    app, runtime, _question = console
+    content = "# Scratch notes\nA UTF-8 example: café\n".encode()
+    path = "/api/sessions/buer-001/messages"
+    response = _post(
+        app.send_message,
+        path,
+        {
+            "message": "",
+            "idempotency_key": "notes",
+            "attachments": [{"name": name, "mime_type": browser_mime, "data": base64.b64encode(content).decode()}],
+        },
+        session_id="buer-001",
+    )
+    assert response.status_code == 200
+    page = _get(app.session_view, "/sessions/buer-001", {"embed": "1"}, session_id="buer-001")
+    assert b'accept="image/png,image/jpeg,image/webp,image/gif,.txt,' in page.body
+    assert b".csv,.md,.markdown" in page.body
+    assert b"link.download=item.name" in page.body
+    turn = next(event for event in _initial_events(page) if event["type"] == "message_end")
+    (attachment,) = turn["attachments"]
+    assert turn["message"] == "" and attachment["name"] == name
+    assert attachment["mime_type"] == stored_mime and attachment["id"].endswith(Path(name).suffix.lower())
+    row = runtime.store.artifact(attachment["id"])
+    assert Path(row["path"]).read_bytes() == content
+    assert b"Scratch notes" not in page.body
+    download = _get(app.artifact, attachment["url"], {}, artifact_id=attachment["id"])
+    assert download.headers["content-type"].startswith(stored_mime)
+    assert download.headers["content-disposition"] == "attachment"
+    assert Path(download.path).read_bytes() == content
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [(b"invalid\xff", "valid UTF-8"), (b"binary\x00", "not binary data"), (b"x" * ((512 << 10) + 1), "512 KiB")],
+)
+def test_bad_text_uploads_are_rejected_without_saving_an_artifact(console, content: bytes, error: str) -> None:
+    app, runtime, _question = console
+    response = _post(
+        app.send_message,
+        "/api/sessions/buer-001/messages",
+        {
+            "message": "Read this",
+            "idempotency_key": "bad-notes",
+            "attachments": [
+                {"name": "notes.md", "mime_type": "text/markdown", "data": base64.b64encode(content).decode()}
+            ],
+        },
+        session_id="buer-001",
+    )
+    assert response.status_code == 409 and error in json.loads(response.body)["error"]
+    assert not any(runtime.store.artifact_root.iterdir())
 
 
 def test_event_and_question_links_point_read_old_entries_and_ignore_foreign_events(console) -> None:
@@ -166,6 +572,116 @@ def test_event_and_question_links_point_read_old_entries_and_ignore_foreign_even
     assert b"focusEvent=null;" in page.body and other not in {event["seq"] for event in _initial_events(page)}
 
 
+def _history_deltas(store: Store, count: int) -> int:
+    payload = json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "x"}})
+    with store.db:
+        for _ in range(count):
+            seq = store.q.insert_event(job_id="demo-job", session_id="buer-001", kind="message_update", body=payload)
+    return seq
+
+
+def test_transcript_history_crosses_streamed_deltas_in_one_request(console) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    earlier = store.append("buer-001", "demo-job", "message_end", {"message": {"role": "user", "content": "Earlier"}})
+    _history_deltas(store, 1_601)
+    newer = store.append("buer-001", "demo-job", "message_end", {"message": {"role": "assistant", "content": "Newer"}})
+    for _ in range(30):
+        # These aren't streaming deltas, but appendEvent still discards them.
+        store.append("buer-001", "demo-job", "message_start", {"message": {"role": "assistant"}})
+    latest = _history_deltas(store, 800)
+
+    with TestClient(Starlette(routes=app.app.routes)) as client:
+        path = "/api/sessions/buer-001/events"
+        response = client.get(path, params={"before": newer["seq"]})
+        assert response.status_code == 200
+        previous = response.json()
+        assert previous["items"][-1] == earlier
+        assert previous["next_before"] is None
+        assert previous["has_earlier"] is False
+
+        initial = client.get(path).json()
+        assert initial["latest_seq"] == latest
+        assert [item["seq"] for item in initial["items"][-2:]] == [earlier["seq"], newer["seq"]]
+
+    page = _get(app.session_view, "/sessions/buer-001", {"embed": "1"}, session_id="buer-001")
+    assert _initial_events(page) == initial["items"]
+    assert b"let oldest=null" in page.body
+
+
+def test_transcript_history_cursors_preserve_every_displayable_event(console) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    # Use a separate session to get an exact ledger of entries, with foreign sequence gaps.
+    store.register_activation(
+        activation_id="paged", job_id="demo-job", role="implementer", task_ref="goal:demo-job", tasking="Pages"
+    )
+    store.append("paged", "demo-job", "tool_execution_update", {})
+    expected = []
+    examples = (
+        ("message_end", {"message": {"role": "assistant", "content": [{"type": "toolCall", "name": "read"}]}}),
+        ("consultation", {"state": "expired"}),
+        ("lead_disposition", {"summary": "Reviewed"}),
+        ("delivery", {"status": "delivered"}),
+        ("firestorm_notice", {"message": "An update"}),
+        ("budget_limit_reached", {}),
+        ("budget_policy_replaced", {}),
+        ("tool_execution_start", {"toolCallId": "call", "toolName": "read"}),
+        ("tool_execution_end", {"toolCallId": "call", "result": "x" * 70_000}),
+    )
+    for kind, payload in examples * 8:
+        expected.append(store.append("paged", "demo-job", kind, payload)["seq"])
+        store.append("paged", "demo-job", "firestorm_notice_echo", {})
+        store.append("paged", "demo-job", "message_end", {"message": {"role": "assistant", "content": []}})
+        store.append(
+            "paged",
+            "demo-job",
+            "message_end",
+            {"message": {"role": "custom", "customType": "firestorm_notice", "content": "echo"}},
+        )
+        store.append("buer-001", "demo-job", "delivery", {})
+
+    with TestClient(Starlette(routes=app.app.routes)) as client:
+        path = "/api/sessions/paged/events"
+        before = expected[-1] + 20
+        seen = []
+        for size in (25, 25, 22):
+            response = client.get(path, params={"before": before})
+            assert response.status_code == 200
+            page = response.json()
+            assert len(page["items"]) == size
+            assert page["has_earlier"] == (size == 25)
+            assert {item["type"] for item in page["items"]} >= {"message_end", "large_event", "tool_execution_start"}
+            seqs = [item["seq"] for item in page["items"]]
+            assert seqs == sorted(seqs) and seqs[-1] < before
+            if page["has_earlier"]:
+                assert 0 < page["next_before"] < seqs[0]
+            else:
+                assert page["next_before"] is None
+            seen[:0] = seqs
+            before = page["next_before"]
+
+    assert seen == expected
+
+
+def test_transcript_history_scan_cap_returns_an_advancing_cursor_even_for_an_empty_window(console) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    earlier = store.append("buer-001", "demo-job", "message_end", {"message": {"role": "user", "content": "Earlier"}})
+    cap_end = _history_deltas(store, HISTORY_SCAN_CAP)
+    path = "/api/sessions/buer-001/events"
+    with TestClient(Starlette(routes=app.app.routes)) as client:
+        page = client.get(path).json()
+        assert page == {"items": [], "has_earlier": True, "next_before": earlier["seq"] + 1, "latest_seq": cap_end}
+        prior = client.get(path, params={"before": page["next_before"]}).json()
+        assert prior["items"][-1] == earlier
+        assert prior["has_earlier"] is False
+
+    initial = _get(app.session_view, "/sessions/buer-001", {"embed": "1"}, session_id="buer-001")
+    assert _initial_events(initial) == []
+    assert f"let oldest={page['next_before']}".encode() in initial.body
+
+
 def test_agent_name_resolution_opens_newest_activation_or_the_one_holding_event(console) -> None:
     app, runtime, _question = console
 
@@ -195,7 +711,10 @@ def test_agent_name_resolution_opens_newest_activation_or_the_one_holding_event(
     assert runtime.store.resolve_session("demo-job", "sv-a-9") == "sv-a-9"
     assert runtime.store.resolve_session("demo-job", "nobody") is None
     page = _get(app.job_view, "/jobs/demo-job", {"session": "head:demo-job", "event": str(older)}, job_id="demo-job")
-    assert b'linkedSession="sv-a-9"' in page.body
+    assert b'data-session-id="sv-a-9"' in page.body
+    assert _initial_events(page)[-1]["seq"] == older
+    assert b'id="fork-storm"' in page.body
+    assert b'/fork`' in page.body
 
 
 def test_working_refs_and_navigation_activity_summary() -> None:
@@ -224,6 +743,9 @@ def test_working_refs_and_navigation_activity_summary() -> None:
             if job == "sv-live"
             else []
         ),
+        session_activity=lambda session, _status, *, include_since: (
+            {"phase": "idle", "label": "Idle"} if session == "a" else {"phase": "tool", "label": "Running bash"}
+        ),
         needs_attention=lambda: [{"job_id": "sv-asks"}],
         projects=list,
         conversations=list,
@@ -237,6 +759,26 @@ def test_working_refs_and_navigation_activity_summary() -> None:
         "sv-done": ("finished", True),
     }
     assert project["inactive"] == 1
+    assert flows["sv-live"]["badge"]["label"] == "1 working · 1 live & idle"
+    assert [(row["id"], row["badge"]["phase"]) for row in flows["sv-live"]["agents"]] == [("a", "idle"), ("b", "tool")]
+    assert flows["sv-idle"]["badge"] is None  # An idle job without any live agent is not "Live & idle".
+
+
+@pytest.mark.parametrize("state", ["stopped", "done", "archived"])
+def test_terminal_storm_badge_stays_inactive_while_the_runner_drains(console, state) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.register_job("sv-ended", "Ended", "goal:o/r")
+    store.register_activation(activation_id="ending", job_id="sv-ended", role="mender", task_ref="pr:1", tasking="Fix")
+    store.set_job_state("sv-ended", state)
+    project = next(project for project in navigation(store)["projects"] if project["name"] == "o/r")
+    [flow] = project["flows"]
+    assert flow["activity"] == state and flow["badge"] is None
+    assert not flow["active"] and not flow["agents"] and project["live"] == 0 and project["inactive"] == 1
+    assert flow["has_live_sessions"]  # Archiving must still be gated on the actual live runners.
+
+    page = _get(app.sidebar_fragment, "/api/sidebar", {}).body.decode()
+    assert f'activity-{state}" data-connected="false" title="Goals · {state}">{state}</span>' in page
 
 
 @pytest.mark.parametrize(
@@ -254,7 +796,11 @@ def test_forge_of_parses_origin_urls(origin, forge, name) -> None:
 
 
 def test_project_registration_validation_and_agent_creation(console, tmp_path: Path) -> None:
-    _app, runtime, _question = console
+    app, runtime, _question = console
+    # Cold boot with zero projects renders cleanly without crashing.
+    cold = _get(app.index, "/", {})
+    assert cold.status_code == 200 and b"Add a project to start chatting" in cold.body
+
     checkout = _checkout(tmp_path / "work" / "source", default="main")
     (checkout / "deep").mkdir()
     added = runtime.store.add_project(path=str(checkout / "deep"))
@@ -264,11 +810,15 @@ def test_project_registration_validation_and_agent_creation(console, tmp_path: P
         "forge": "https://git.tirefireind.us",
         "clone": ORIGIN,
         "trusted_ref": "main",
+        "stormfile_path": "",
+        "has_stormfile": False,
     }
+    # Default create_agent opens a detached chat conversation, NOT a storm.
     made = create_agent(runtime.store, task="Tidy the build.", project="arrdem/source")
-    assert runtime.store.job(made["job_id"])["tracker"] == "goal:arrdem/source"
-    source = runtime.store.graph_bundle(made["job_id"])["source"]
-    assert 'repo = "arrdem/source"' in source and 'trusted_ref = "main"' in source
+    assert made["kind"] == "conversation"
+    assert runtime.store.job(made["job_id"])["tracker"] == "conversation:arrdem/source"
+    settings = job_settings(runtime.store, made["job_id"])
+    assert settings.repo == "arrdem/source" and settings.trusted_ref == "main" and settings.apex
 
     (tmp_path / "plain").mkdir()
     for path, complaint in (
@@ -292,6 +842,8 @@ def test_composer_modes_apex_prompt_and_model_selection(
     console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, runtime, _question = console
+    checkout = _checkout(tmp_path / "composer_repo", default="trunk")
+    runtime.store.add_project(path=str(checkout))
     monkeypatch.setenv("PYTHONHOME", "/packaged/firestorm/python")
     pi = tmp_path / "pi-model-fixture"
     pi.write_text(
@@ -314,8 +866,13 @@ def test_composer_modes_apex_prompt_and_model_selection(
     chosen = {"provider": "openrouter", "model": "google/gemini-4-carbon", "thinking": "xhigh"}
     start = routes["/api/agents"]
     task = "Survey the repository. ".ljust(200, "é") + "!\nKeep this second line."
+    # Default mode on /api/agents (when mode is omitted) is detached chat ("implementer").
+    default_resp = _post(start, "/api/agents", {"task": "Just chat", "project": "arrdem/source", "chat_model": chosen})
+    assert default_resp.status_code == 200
+    assert json.loads(default_resp.body)["kind"] == "conversation"
+
     resp = _post(
-        start, "/api/agents", {"task": task, "mode": "summit", "project": supervisor_repo(), "chat_model": chosen}
+        start, "/api/agents", {"task": task, "mode": "summit", "project": "arrdem/source", "chat_model": chosen}
     )
     assert resp.status_code == 200
     result = json.loads(resp.body)
@@ -336,14 +893,16 @@ def test_composer_modes_apex_prompt_and_model_selection(
         assert list(settings.subgoals) == expected_subgoals
         assert runtime.store.conversation(made["conversation_id"])["mode"] == mode
         assert runtime.store.storm_configuration(owner) is None and runtime.store.graph_bundle(owner) is None
-    with pytest.raises(ValueError, match="mode is one of implementer, summit, prime, investigate"):
+    with pytest.raises(ValueError, match="mode is one of implementer, summit, investigate, prime"):
         create_agent(runtime.store, task="x", mode="wizard")
 
 
-def test_project_sidebar_opens_storms_and_conversations_directly(console) -> None:
+def test_project_sidebar_opens_storms_and_conversations_directly(console, tmp_path: Path, monkeypatch) -> None:
     app, runtime, _question = console
     store = runtime.store
-    project = supervisor_repo()
+    checkout = _checkout(tmp_path / "sidebar_repo", default="trunk")
+    store.add_project(path=str(checkout))
+    project = "arrdem/source"
     made = create_agent(store, task="Explore the adapter", mode="implementer")
     conversation = made["conversation_id"]
     storm = create_agent(store, task="Ship the adapter", mode="prime")["job_id"]
@@ -351,30 +910,559 @@ def test_project_sidebar_opens_storms_and_conversations_directly(console) -> Non
     assert made["job_id"] not in {row["id"] for row in store.jobs()}
 
     page = _get(app.index, "/", {"project": project})
+    assert b'name="mode" value="implementer"' in page.body
     assert f'href="/jobs/{storm}"'.encode() in page.body
     assert f'href="/conversations/{conversation}"'.encode() in page.body
     assert f'href="/jobs/{made["job_id"]}"'.encode() not in page.body
 
+    monkeypatch.setattr(app, "_instance", lambda: tmp_path)
+    monkeypatch.setattr(app, "available_templates", lambda *_args, **_kwargs: [{"name": "prime", "scope": "global"}])
     queued = _get(app.conversation_view, made["url"], {}, conversation_id=conversation)
     assert queued.status_code == 200
     assert b"Waiting for an agent." in queued.body and b"<iframe" not in queued.body
+    assert b"conversation-storm" not in queued.body
+    assert b'<form id="conversation-promote"' in queued.body
+    assert b'id="fork-conversation"' in queued.body
+    assert b'JSON.stringify(seq ? {at_seq: Number(seq)} : {})' in queued.body
     assert f'href="{made["url"]}" aria-current="page"'.encode() in queued.body
 
+    owner = made["job_id"]
+    store.register_activation(
+        activation_id="exploring", job_id=owner, role="implementer", task_ref="prompt", tasking="Explore"
+    )
+    store.append("exploring", owner, "turn_start", {"type": "turn_start"})
+    working = _get(app.sidebar_fragment, "/api/sidebar", {"project": project}).body.decode()
+    assert 'data-phase="model" title="Implementer · Waiting for model…">Model working</span>' in working
+
     store.attach_conversation(conversation, storm)
+    store.append("exploring", owner, "agent_settled", {"type": "agent_settled"})
     nav = navigation(store, conversation_id=conversation)
     section = next(row for row in nav["projects"] if row["name"] == project)
-    assert section["conversations"] == []
-    flow = next(row for row in section["flows"] if row["id"] == storm)
-    assert flow["conversations"][0]["id"] == conversation
-    assert flow["conversations"][0]["selected"]
+    [flow] = section["entries"]
+    assert flow["id"] == storm
+    [child] = flow["children"]
+    assert child["id"] == conversation and child["selected"]
+    assert flow["active"] and flow["tree_badge"] == child["badge"]
+    assert child["badge"]["phase"] == "idle"
     attached = _get(app.conversation_view, made["url"], {}, conversation_id=conversation)
     assert f'id="agents-{storm}"'.encode() in attached.body
-    assert f'<option value="{storm}" selected>'.encode() in attached.body
+    assert 'data-phase="idle" title="Implementer · Idle">Live &amp; idle</span>'.encode() in attached.body
+    assert b'id="conversation-storm"' not in attached.body
 
 
-def test_loose_conversation_keeps_its_bookmarks_after_its_runner_changes(console) -> None:
+class _SidebarMarkup(HTMLParser):
+    """Parse the fragment into a tree, also used by the sidebar JavaScript fixture."""
+
+    def __init__(self, html: str):
+        super().__init__()
+        self.root = {"tag": "nav", "attrs": {}, "children": []}
+        self.stack = [self.root]
+        self.feed(html)
+        assert self.stack == [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = {"tag": tag, "attrs": dict(attrs), "children": []}
+        self.stack[-1]["children"].append(node)
+        self.stack.append(node)
+
+    def handle_endtag(self, tag):
+        assert self.stack.pop()["tag"] == tag
+
+
+def _sidebar(app, **query: str) -> str:
+    return _get(app.sidebar_fragment, "/api/sidebar", query).body.decode()
+
+
+def _project_tree(store, **selection):
+    return next(row for row in navigation(store, **selection)["projects"] if row["name"] == "arrdem/source")
+
+
+def test_sidebar_nests_apex_spawned_conversations_and_storms(console, tmp_path: Path, monkeypatch) -> None:
     app, runtime, _question = console
     store = runtime.store
+    project = store.add_project(path=str(_checkout(tmp_path / "tree")))
+    other = store.add_project(path=str(_checkout(tmp_path / "other", origin=ORIGIN.replace("/source", "/other"))))
+    apex = create_agent(store, task="Apex parent", mode="summit", project=project["name"])["job_id"]
+    now = datetime.now(UTC)
+
+    def spawn(owner: str, action: str, **payload) -> str:
+        work = SimpleNamespace(
+            config=SimpleNamespace(id=owner, repo=project["name"]),
+            service=SimpleNamespace(web_store=store, instance_root=None),
+        )
+        result = asyncio.run(cross_storm.carry_out(work, action, payload, now))
+        return result.split()[3]
+
+    child = spawn(apex, "start_conversation", task="Child investigation", mode="investigate")
+    grandchild = spawn(child, "start_conversation", task="Grandchild chat", mode="implementer", project=other["name"])
+    storm = spawn(apex, "create_storm", name="rollout", goal="Ship it", title="Rollout storm")
+    delegated = create_supervisor(
+        store, name="delegated", title="Delegated", goal="Verify it", project=project, parent=storm
+    )["job_id"]
+    loose = create_agent(store, task="Independent conversation", project=project["name"])["job_id"]
+    # Simulate a legacy delegated prime that only had the workflow setting.
+    cfg = store.storm_configuration(delegated)
+    store.register_job("sv-legacy", "Legacy prime", "goal:arrdem/source")
+    with store.db:
+        store.wq.import_storm_configuration(
+            job_id="sv-legacy",
+            source_name="goal",
+            kind=cfg["kind"],
+            options=json.dumps(cfg["options"]),
+            defaults=json.dumps(cfg["defaults"]),
+        )
+    assert store.job("sv-legacy")["parent_job_id"] is None
+    # The links exist before runner admission. Reopening preserves them and repairs the old storm.
+    reopened = Store(tmp_path / "state.sqlite3")
+    with closing(reopened.db):
+        assert reopened.conversation(child)["storm_id"] is None
+        assert reopened.conversation_for_job(child)["parent_job_id"] == apex
+        assert reopened.conversation(grandchild)["parent_job_id"] == child
+        assert reopened.job(storm)["parent_job_id"] == apex
+        assert reopened.job("sv-legacy")["parent_job_id"] == storm
+    assert job_settings(store, storm).parent == ""  # An independent storm, not a delegated prime.
+    assert store.job(delegated)["parent_job_id"] == job_settings(store, delegated).parent == storm
+
+    section = _project_tree(store, conversation_id=grandchild)
+    roots = {item["id"]: item for item in section["entries"]}
+    assert roots.keys() == {apex, loose}
+    assert {item["id"] for item in section["flows"]} == {storm, delegated, "sv-legacy"}  # Main pane catalog.
+    branches = {item["id"]: item for item in roots[apex]["children"]}
+    assert branches.keys() == {child, storm}
+    assert {item["id"] for item in branches[storm]["children"]} == {delegated, "sv-legacy"}
+    assert [item["id"] for item in branches[child]["children"]] == [grandchild]
+    assert navigation(store, conversation_id=grandchild)["current_project"] == other["name"]
+
+    html = _sidebar(app, conversation=grandchild)
+    tree = _SidebarMarkup(html)
+    section = next(node for node in tree.root["children"] if node["attrs"].get("data-project") == project["name"])
+    [roots] = [node for node in section["children"] if node["tag"] == "ul"]
+    apex_row = next(node for node in roots["children"] if node["attrs"].get("data-flow-id") == apex)
+
+    def children_of(row):
+        [expander] = [node for node in row["children"] if node["attrs"].get("class") == "sidebar-expander"]
+        [container] = [
+            node for node in row["children"] if node["attrs"].get("id") == expander["attrs"]["aria-controls"]
+        ]
+        [attached] = [
+            node for node in container["children"] if node["attrs"].get("class") == "sidebar-agents sidebar-attached"
+        ]
+        assert attached["tag"] == "ul"
+        return {node["attrs"]["data-flow-id"]: node for node in attached["children"]}
+
+    rendered = children_of(apex_row)
+    assert children_of(rendered[child]).keys() == {grandchild}
+    assert children_of(rendered[storm]).keys() == {delegated, "sv-legacy"}
+    for owner in (child, grandchild, storm, delegated):
+        assert html.count(f'data-flow-id="{owner}"') == 1
+
+    store.attach_conversation(child, storm)
+    assert store.conversation(child)["parent_job_id"] == apex
+    [moved] = [row for row in _project_tree(store)["entries"] if row["id"] == apex]
+    [storm_branch] = moved["children"]
+    assert {item["id"] for item in storm_branch["children"]} == {child, delegated, "sv-legacy"}
+    store.attach_conversation(child, None)
+    assert f'id="agents-{child}"' in _sidebar(app, conversation=grandchild)
+
+    monkeypatch.setattr(app, "_instance", lambda: tmp_path)
+    monkeypatch.setattr(app, "available_templates", lambda *_a, **_kw: [{"name": "prime", "scope": "global"}])
+    def pages():
+        chat = _get(app.conversation_view, f"/conversations/{child}", {}, conversation_id=child).body.decode()
+        job = _get(app.job_view, f"/jobs/{storm}", {}, job_id=storm).body.decode()
+        return chat, job
+    chat, job = pages()
+    assert 'id="conversation-promote"' in chat and "Forked from" not in chat
+    for html, button in ((chat, "fork-conversation"), (job, "fork-storm")):
+        assert "disabled" not in html.split(f'id="{button}"', 1)[1].split("</button>", 1)[0]
+        assert "Forked from" not in html
+    # Persisted fork provenance is distinct from the ordinary spawn edges above.
+    with store.db:
+        for owner in (child, storm):
+            store.q.insert_execution_fork(
+                job_id=owner, parent_job_id=apex, forked_from_seq=1, branch="arrdem/fork-work",
+                branch_source="parent_head", commit_sha="a" * 40,
+            )
+    chat, job = pages()
+    assert 'id="conversation-promote"' not in chat and "Forked from" in chat
+    for html, button in ((chat, "fork-conversation"), (job, "fork-storm")):
+        control = html.split(f'id="{button}"', 1)[1].split("</button>", 1)[0]
+        assert "disabled" in control and "Nested forks are unavailable" in control
+
+
+def test_text_only_conversation_cannot_be_forked(console, tmp_path: Path, monkeypatch) -> None:
+    app, runtime, _ = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "tree")))
+    made = create_agent(store, task="Classify this historical review", mode=TEXT_ONLY_MODE)
+    cid = made["conversation_id"]
+    monkeypatch.setattr(runtime, "driver_path", tmp_path / "dispatch.sqlite3")
+
+    def unexpected_snapshot(*args, **kwargs):
+        raise AssertionError("text-only transcripts must not enter fork snapshot preparation")
+
+    monkeypatch.setattr(Store, "fork_snapshot", unexpected_snapshot)
+    before = store.conversations()
+    with TestClient(Starlette(routes=app.app.routes)) as client:
+        response = client.post(f"/api/conversations/{cid}/fork", json={})
+        assert response.status_code == 409
+        assert response.json() == {"error": "cannot fork a text-only conversation"}
+        assert store.conversations() == before
+
+        page = client.get(f"/conversations/{cid}")
+        assert page.status_code == 200
+        button = page.text.split('id="fork-conversation"', 1)[1].split("</button>", 1)[0]
+        assert "disabled" in button and "Text-only conversations cannot be forked" in button
+
+
+def test_sidebar_keeps_inactive_ancestors_visible_for_live_selected_or_awaiting_children(
+    console, tmp_path: Path
+) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "tree")))
+    apex = create_agent(store, task="Closed Apex", mode="summit")["job_id"]
+    child = create_agent(store, task="Closed child", parent_job_id=apex)["job_id"]
+    leaf = create_agent(store, task="Leaf chat", parent_job_id=child)["job_id"]
+    for owner in (apex, child):
+        store.close_conversation(owner)
+
+    def branches(**selection):
+        [root] = _project_tree(store, **selection)["entries"]
+        return [root, root["children"][0]]
+
+    assert all(not item["expanded"] for item in branches())  # A queued grandchild need not open the branches.
+    store.register_activation(
+        activation_id="leaf-runner", job_id=leaf, role="implementer", task_ref="goal", tasking="Work"
+    )
+    assert all(item["active"] and item["expanded"] and item["tree_live"] == 1 for item in branches())
+    live = _sidebar(app)
+    for owner in (apex, child, leaf):
+        row = live.split(f'data-flow-id="{owner}"', 1)[1].split("</a>", 1)[0]
+        assert 'data-phase="active"' in row and ">Working</span>" in row
+    for owner in (apex, child):
+        assert f'aria-expanded="true" aria-controls="agents-{owner}"' in live
+        assert f'id="agents-{owner}" hidden' not in live
+
+    sibling = create_agent(store, task="Idle sibling", parent_job_id=child)["job_id"]
+    store.register_activation(
+        activation_id="sibling-runner", job_id=sibling, role="implementer", task_ref="goal", tasking="Wait"
+    )
+    store.append("sibling-runner", sibling, "agent_settled", {"type": "agent_settled"})
+    store.append("leaf-runner", leaf, "turn_start", {"type": "turn_start"})
+    for ancestor in branches():
+        assert ancestor["tree_live"] == 2 and ancestor["badge"] is None
+        assert ancestor["tree_badge"]["phase"] == "model"
+        assert ancestor["tree_badge"]["label"] == "1 model working · 1 live & idle"
+    mixed = _sidebar(app)
+    assert mixed.count('>1 model working · 1 live &amp; idle</span>') == 2
+    store.append("leaf-runner", leaf, "agent_settled", {"type": "agent_settled"})
+    assert all(ancestor["tree_badge"]["label"] == "2 live & idle" for ancestor in branches())
+    store.close_conversation(sibling)
+    store.set_session_status("sibling-runner", "archived")
+
+    store.close_conversation(leaf)
+    store.set_session_status("leaf-runner", "archived")
+    assert all(not item["expanded"] and not item["active"] for item in branches())
+    assert all(item["active"] and item["expanded"] for item in branches(conversation_id=leaf))
+    selected = _sidebar(app, conversation=leaf)
+    assert f'href="/conversations/{leaf}" aria-current="page"' in selected
+    assert selected.count('aria-expanded="true"') == 2
+
+    store.reopen_conversation(leaf)
+    store.set_session_status("leaf-runner", "running")
+    asyncio.run(runtime.question(leaf, "Check scope", "What should I do?", details=DETAILS, session_id="leaf-runner"))
+    store.set_session_status("leaf-runner", "archived")
+    assert all(item["active"] and item["expanded"] and item["tree_attention"] == 1 for item in branches())
+
+
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct-child", "grandchild"])
+def test_sidebar_prefers_explicit_attachment_to_a_spawned_storm(console, tmp_path: Path, indirect: bool) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "tree")))
+    apex = create_agent(store, task="Apex parent", mode="summit")["job_id"]
+    intermediate = [create_agent(store, task="Child chat", parent_job_id=apex)["job_id"]] if indirect else []
+    spawn_parent = intermediate[0] if intermediate else apex
+    storm = create_agent(store, task="Child storm", mode="prime", parent_job_id=spawn_parent)["job_id"]
+
+    def assert_chain(*owners: str) -> None:
+        entries = _project_tree(store, conversation_id=apex)["entries"]
+        for owner in owners:
+            [entry] = entries
+            assert entry["job_id"] == owner
+            entries = entry["children"]
+        assert entries == []
+
+        def rendered_paths(node, path=()):
+            if node["tag"] == "li" and (owner := node["attrs"].get("data-flow-id")):
+                path = (*path, owner)
+                yield path
+            for child in node["children"]:
+                yield from rendered_paths(child, path)
+
+        tree = _SidebarMarkup(_sidebar(app, conversation=apex)).root
+        [section] = [node for node in tree["children"] if node["attrs"].get("data-project") == "arrdem/source"]
+        assert list(rendered_paths(section)) == [owners[:depth] for depth in range(1, len(owners) + 1)]
+
+    assert_chain(apex, *intermediate, storm)
+    assert store.attach_conversation(apex, storm)["storm_id"] == storm
+    assert_chain(storm, apex, *intermediate)
+    assert store.job(storm)["parent_job_id"] == spawn_parent
+    assert store.attach_conversation(apex, None)["storm_id"] is None
+    assert_chain(apex, *intermediate, storm)
+
+
+def test_sidebar_breaks_cycles_and_recency_sorts_each_level() -> None:
+    def chat(owner, opened, state="running", parent=None):
+        return {
+            "id": owner,
+            "job_id": owner,
+            "parent_job_id": parent,
+            "created_at": opened,
+            "title": owner,
+            "project": "arrdem/source",
+            "forge": "forge",
+            "mode": "summit",
+            "state": state,
+        }
+
+    store = SimpleNamespace(
+        jobs=list,
+        sessions=lambda _owner: [],
+        needs_attention=list,
+        projects=list,
+        conversations=lambda: [
+            chat("cycle-a", "01", parent="cycle-b"),
+            chat("cycle-b", "02", "paused", parent="cycle-a"),
+            chat("self", "00", "done", parent="self"),
+            chat("orphan", "03", parent="missing"),
+            chat("queue-old", "10", parent="cycle-a"),
+            chat("queue-new", "11", parent="cycle-a"),
+            chat("paused-newer", "12", "paused", parent="cycle-a"),
+            chat("closed-newest", "13", "done", parent="cycle-a"),
+        ],
+    )
+    roots = _project_tree(store)["entries"]
+    assert [row["id"] for row in roots] == ["orphan", "cycle-a", "cycle-b", "self"]
+    assert [row["id"] for row in roots[1]["children"]] == ["queue-new", "queue-old", "paused-newer", "closed-newest"]
+    assert all(not row["children"] for row in roots[1]["children"])
+
+
+def test_sidebar_search_reveals_matching_descendant_and_restores_folds(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "tree")))
+    apex = create_agent(store, task="Top-level Apex", mode="summit")["job_id"]
+    child = create_agent(store, task="Closed intermediate", parent_job_id=apex)["job_id"]
+    leaf = create_agent(store, task="Needle grandchild", parent_job_id=child)["job_id"]
+    sibling = create_agent(store, task="Unrelated sibling", parent_job_id=apex)["job_id"]
+    for owner in (apex, child, leaf):
+        store.close_conversation(owner)
+    tree = _SidebarMarkup(_sidebar(app)).root
+    subprocess.run(
+        [
+            os.environ["FIRESTORM_TEST_NODE"],
+            str(Path(__file__).with_name("sidebar_search.mjs")),
+            apex,
+            child,
+            leaf,
+            sibling,
+        ],
+        input=json.dumps(tree),
+        text=True,
+        check=True,
+    )
+
+
+@pytest.mark.timeout(4)
+def test_conversation_loads_with_an_unresponsive_runner(console, tmp_path: Path, monkeypatch) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "conversation_repo")))
+    made = create_agent(store, task="Read the archived output", mode="implementer")
+    session = "slow-runner"
+    store.register_activation(
+        activation_id=session, job_id=made["job_id"], role="implementer", task_ref="goal", tasking="Read output"
+    )
+    message = {"role": "assistant", "content": "Already stored before the runner stopped responding."}
+    store.append(session, made["job_id"], "message_end", {"message": message})
+
+    async def snapshot():
+        await asyncio.Future()  # The runner accepts the request but never sends a reply.
+
+    monkeypatch.setattr(runtime, "runner_client", lambda _session_id: SimpleNamespace(snapshot=snapshot))
+    page = _get(app.conversation_view, made["url"], {}, conversation_id=made["conversation_id"])
+    assert page.status_code == 200
+    assert b'id="close-conversation"' in page.body
+    _assert_inline_session(page.body.decode(), session)
+    assert _initial_events(page)[-1]["message"] == message
+
+
+def test_conversation_masthead_groups_secondary_actions(console, tmp_path: Path, monkeypatch) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "conversation_repo")))
+    made = create_agent(store, task="Explore the adapter", mode="implementer")
+    conversation, owner, url = made["conversation_id"], made["job_id"], made["url"]
+
+    def masthead(query: dict[str, str]) -> str:
+        response = _get(app.conversation_view, url, query, conversation_id=conversation)
+        assert response.status_code == 200
+        header = response.body.decode().split('<header class="masthead pane-head">', 1)[1].split("</header>", 1)[0]
+        assert '<h1 class="masthead-title">Explore the adapter</h1>' in header
+        assert '<nav class="masthead-nav"' in header and "conversation-state" not in header
+        return header
+
+    monkeypatch.setattr(app, "_instance", lambda: None)
+    queued = masthead({})
+    assert "End chat" in queued and 'id="fork-conversation"' in queued
+    assert "conversation-promote" not in queued and "<h2>Sessions</h2>" not in queued
+    assert 'id="tools-mode"' not in queued
+
+    for session in ("previous-runner", "current-runner"):
+        store.register_activation(
+            activation_id=session, job_id=owner, role="implementer", task_ref=f"goal:{owner}", tasking="Explore"
+        )
+    monkeypatch.setattr(app, "_instance", lambda: tmp_path)
+    monkeypatch.setattr(app, "available_templates", lambda *_a, **_kw: [{"name": "prime", "scope": "global"}])
+    focused = masthead({"session": "current-runner"})
+    primary, actions = focused.split('<details class="conversation-actions">', 1)
+    assert "End chat" in primary and "conversation-promote" not in primary
+    assert 'Tools <select id="tools-mode"' in primary
+    assert "<summary>Actions</summary>" in actions
+    assert 'id="conversation-promote"' in actions and "Promote to storm" in actions
+    assert "<h2>Sessions</h2>" in actions and "Latest session" in actions
+    assert f'href="{url}?session=previous-runner"' in actions
+    assert actions.count("</details>") == 1
+    assert 'id="fork-conversation"' in actions and 'id="fork-conversation"' not in primary
+    with monkeypatch.context() as fork_ui:
+        fork_ui.setattr(store, "fork_metadata", lambda job: {"parent_job_id": "parent"} if job == owner else {})
+        forked = masthead({"session": "current-runner"})
+        fork_button = forked.split('id="fork-conversation"', 1)[1].split("</button>", 1)[0]
+        assert "disabled" in fork_button and "Nested forks are unavailable" in fork_button
+        assert "conversation-promote" not in forked and "End chat" in forked
+
+    store.close_conversation(conversation)
+    closed = masthead({})
+    assert "Reopen" in closed and "End chat" not in closed
+    assert "<h2>Sessions</h2>" in closed and "conversation-promote" not in closed
+
+
+@pytest.mark.parametrize(
+    ("goal", "subgoals"), [("", []), ("Review changes to trunk.", []), ("", ["Keep the queue current."])]
+)
+def test_standing_watch_overview_shows_only_real_goals(console, tmp_path: Path, monkeypatch, goal, subgoals) -> None:
+    app, runtime, _question = console
+    job = "standing-review"
+    runtime.store.register_bundle_job(
+        job, "Standing review", "review:arrdem/source", project="arrdem/source", forge="https://git.tirefireind.us"
+    )
+    monkeypatch.setattr(app, "_instance", lambda: tmp_path)
+    config = SimpleNamespace(goal=goal, trusted_ref="trunk", slots=1)
+    monkeypatch.setattr(flow_page, "standing_targets", lambda _instance: {job: (config, None)})
+    monkeypatch.setattr(app, "job_subgoals", lambda _store, _job: subgoals)
+    page = _get(app.job_view, f"/jobs/{job}", {}, job_id=job)
+    assert page.status_code == 200
+    assert (b'<section class="flow-goal-section"' in page.body) == bool(goal or subgoals)
+    assert (b'class="flow-goal" data-markdown' in page.body) == bool(goal)
+    assert (b'<ol class="goal-subgoals">' in page.body) == bool(subgoals)
+    for text in ([goal] if goal else []) + subgoals:
+        assert text.encode() in page.body
+
+
+def test_job_graph_starts_expanded_with_no_duplicate_heading(console, monkeypatch) -> None:
+    app, _runtime, _question = console
+    graph = dict(rule="review", manifest_id="test", nodes={}, edges={}, svg="<svg></svg>")
+    monkeypatch.setattr(app, "_self_graph", lambda _job: graph)
+    page = _get(app.job_view, "/jobs/demo-job", {}, job_id="demo-job")
+    assert page.status_code == 200
+    assert b'<details class="self-graph-wrap" open><summary>Storm graph</summary>' in page.body
+    assert b'<section class="self-graph" aria-label="Storm graph"' in page.body
+    assert b"<h2>Storm graph</h2>" not in page.body
+
+
+def test_sidebar_fragment_tracks_agent_and_storm_lifecycle(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "live_sidebar_repo")))
+    routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
+    project = {"project": "arrdem/source"}
+
+    def fragment(query: dict[str, str] | None = None) -> bytes:
+        response = _get(routes["/api/sidebar"], "/api/sidebar", project if query is None else query)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert b"<!doctype" not in response.body and b"<main" not in response.body
+        return response.body
+
+    page = _get(app.index, "/", project)
+    assert b'data-refresh="/api/sidebar?project=arrdem%2Fsource"' in page.body
+    assert b"Review the adapter" not in fragment()
+
+    start = _post(routes["/api/agents"], "/api/agents", {"task": "Review the adapter <draft>", **project})
+    assert start.status_code == 200
+    made = json.loads(start.body)
+    conversation, job, url = made["conversation_id"], made["job_id"], made["url"]
+    link = f'href="{url}"'.encode()
+    current = b' aria-current="page"'
+    queued = fragment()
+    assert link in queued and link + current not in queued
+    assert b"Review the adapter &lt;draft&gt;" in queued and b"activity-queued" in queued
+    assert b'class="sidebar-project open" data-project="arrdem/source"' in queued
+    assert link + current in fragment({"conversation": conversation})
+
+    entries = store.sidebar_entries()
+    assert store.set_job_title(job, "Review the adapter interface")
+    renamed = store.sidebar_entries()
+    assert renamed != entries
+    assert not store.set_job_title(job, " Review the adapter interface ")
+    assert store.sidebar_entries() == renamed
+    renamed_fragment = fragment({"conversation": conversation})
+    assert b"Review the adapter interface" in renamed_fragment
+    assert b"Review the adapter &lt;draft&gt;" not in renamed_fragment
+    assert link + current in renamed_fragment
+
+    store.register_activation(
+        activation_id="fresh-runner", job_id=job, role="implementer", task_ref=f"goal:{job}", tasking="Review"
+    )
+    assert b"activity-live" in fragment({"conversation": conversation})
+
+    promote = "/api/conversations/{conversation_id}/promote"
+    reply = _post(routes[promote], promote, {"title": "Ship the adapter"}, conversation_id=conversation)
+    assert reply.status_code == 200, reply.body
+    storm_link = f'href="/jobs/{job}"'.encode()
+    promoted = fragment()
+    assert link not in promoted and storm_link in promoted
+    assert f'href="/jobs/{job}?session=fresh-runner"'.encode() in promoted
+    static_storm = fragment({"job": job})
+    assert storm_link + current in static_storm
+    assert f'href="/jobs/{job}?session=fresh-runner"'.encode() in static_storm
+    assert b'id="active-list"' not in static_storm
+    active_storm = fragment({"job": job, "live": "1"})
+    assert storm_link + current in active_storm
+    assert b'id="past-list"' not in active_storm
+    assert b'<details class="history">' not in active_storm
+    assert active_storm.count(b'id="active-list"') == 1
+
+    demote = "/api/jobs/{job_id}/demote"
+    reply = _post(routes[demote], demote, {}, job_id=job)
+    assert reply.status_code == 200, reply.body
+    demoted = fragment({"job": job})
+    assert link in demoted and storm_link not in demoted and b'id="active-list"' not in demoted
+
+    close = "/api/conversations/{conversation_id}/close"
+    reply = _post(routes[close], close, {}, conversation_id=conversation)
+    assert reply.status_code == 200
+    store.set_session_status("fresh-runner", "archived")
+    closed = fragment({"conversation": conversation})
+    assert link + current in closed and b'activity-done" data-connected="false"' in closed
+    assert b"sidebar-conversation inactive" in fragment()
+
+
+def test_loose_conversation_keeps_its_bookmarks_after_its_runner_changes(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    checkout = _checkout(tmp_path / "bookmarks_repo", default="trunk")
+    store.add_project(path=str(checkout))
     made = create_agent(store, task="Try the adapter", mode="implementer")
     conversation = made["conversation_id"]
     owner = made["job_id"]
@@ -387,13 +1475,15 @@ def test_loose_conversation_keeps_its_bookmarks_after_its_runner_changes(console
     event = store.console_events_page("first", limit=1)["items"][-1]["seq"]
 
     latest = _get(app.conversation_view, made["url"], {}, conversation_id=conversation)
-    assert b'src="/sessions/replacement?embed=1"' in latest.body
+    _assert_inline_session(latest.body.decode(), "replacement")
     bookmarked = _get(app.session_view, "/sessions/first", {"event": str(event)}, session_id="first")
     assert bookmarked.headers["location"] == f"{made['url']}?session=first&event={event}"
     historical = _get(
         app.conversation_view, made["url"], {"session": "first", "event": str(event)}, conversation_id=conversation
     )
-    assert f'src="/sessions/first?embed=1&amp;event={event}"'.encode() in historical.body
+    assert b'data-session-id="first"' in historical.body
+    assert b"<iframe" not in historical.body and b'id="composer"' not in historical.body
+    assert _initial_events(historical)[-1]["seq"] == event
     transcript = _get(app.session_view, "/sessions/first", {"embed": "1", "event": str(event)}, session_id="first")
     assert transcript.status_code == 200
     assert f"{made['url']}?session=first".encode() in transcript.body
@@ -420,6 +1510,54 @@ def test_loose_conversation_keeps_its_bookmarks_after_its_runner_changes(console
     assert consultation.headers["location"] == question_url
 
 
+def test_session_counts_and_folds_pending_tools_during_replay_and_live_feed(console, monkeypatch) -> None:
+    app, runtime, _question = console
+    session = "tool-count-session"
+
+    async def snapshot():
+        return {"capabilities": ["cancel_tool_call"], "tool_timeouts": {"bash": 600}}
+
+    monkeypatch.setattr(runtime, "runner_client", lambda _session: SimpleNamespace(snapshot=snapshot))
+    runtime.store.register_activation(
+        activation_id=session, job_id="demo-job", role="implementer", task_ref="goal:demo-job", tasking="Demo"
+    )
+    for _ in range(30):
+        runtime.store.append(session, "demo-job", "delivery", {"status": "historical"})
+    for kind, payload in (
+        ("tool_execution_start", {"toolCallId": "before-reply"}),
+        ("tool_execution_end", {"toolCallId": "before-reply"}),
+        (
+            "message_end",
+            {"message": {"role": "assistant", "content": "Checking [the conversation](/conversations/other) now."}},
+        ),
+        ("tool_execution_start", {"toolCallId": "after-reply"}),
+        ("tool_execution_end", {"toolCallId": "after-reply"}),
+        ("tool_execution_start", {"toolCallId": "large", "toolName": "bash", "args": {"command": "x" * 70_000}}),
+    ):
+        asyncio.run(runtime.emit(session, kind, **payload))
+    page = _get(app.job_view, "/jobs/demo-job", {"session": session}, job_id="demo-job")
+    assert page.status_code == 200
+    marked = Path(app.__file__).with_name("static") / "vendor" / "marked.js"
+    seq = _initial_events(page)[-1]["seq"]
+    event = _get(app.session_event_detail, f"/api/sessions/{session}/events/{seq}", {}, session_id=session, seq=seq)
+    assert event.status_code == 200
+    result = subprocess.run(
+        [os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("session_tool_count.mjs")), str(marked)],
+        input=json.dumps({"html": page.body.decode(), "tool_start": json.loads(event.body)}).encode(),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
+def test_session_composer_uses_an_accessible_name_without_a_visible_reply_label(console) -> None:
+    app, _runtime, _question = console
+    page = _get(app.session_view, "/sessions/buer-001", {"embed": "1"}, session_id="buer-001")
+    assert b'<label for="reply">' not in page.body
+    assert b'<textarea id="reply" rows="3" aria-label="Message to agent" placeholder=' in page.body
+
+
 def test_consultation_reply_and_ignore_endpoints(console) -> None:
     app, runtime, question = console
     resp = _post(
@@ -440,3 +1578,80 @@ def test_consultation_reply_and_ignore_endpoints(console) -> None:
     )
     assert json.loads(ignored.body) == {"ok": True, "question_state": "ignored"}
     assert "Keep it private." in runtime.store.q.reply(idempotency_key=f"ignore:{question}").message
+
+
+def test_projects_page_mount_update_and_remove(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    checkout = _checkout(tmp_path / "mounted" / "source", default="trunk")
+
+    def call_api(method: str, body: dict | None = None):
+        raw = json.dumps(body).encode() if body is not None else b""
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            sent = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": method,
+                "scheme": "http",
+                "path": "/api/projects",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "path_params": {},
+            },
+            receive=receive,
+        )
+        return asyncio.run(app.projects_api(request))
+
+    assert json.loads(call_api("GET").body) == {"projects": []}
+    added = call_api("POST", {"path": str(checkout), "stormfile_path": "Stormfile"})
+    assert added.status_code == 200
+    assert json.loads(added.body)["project"]["name"] == "arrdem/source"
+
+    page = _get(app.projects_view, "/projects", {})
+    assert page.status_code == 200 and b"arrdem/source" in page.body and b"Remove" in page.body
+
+    updated = call_api("PATCH", {"path": str(checkout), "stormfile_path": "ops/Stormfile"})
+    assert updated.status_code == 200
+    assert json.loads(updated.body)["project"]["stormfile_path"] == "ops/Stormfile"
+
+    cleared = call_api("PATCH", {"path": str(checkout), "stormfile_path": ""})
+    assert cleared.status_code == 200
+    assert json.loads(cleared.body)["project"]["stormfile_path"] == ""
+    assert json.loads(call_api("GET").body)["projects"][0]["stormfile_path"] == ""
+
+    removed = call_api("DELETE", {"path": str(checkout)})
+    assert removed.status_code == 200
+    assert json.loads(call_api("GET").body) == {"projects": []}
+    assert call_api("DELETE", {"path": str(checkout)}).status_code == 409
+
+
+def test_storms_page_states_dispatch_managed_storms_from_their_rows(console) -> None:
+    app, runtime, _ = console
+    store = runtime.store
+    store.register_job("live-storm", "Live storm", "goal:o/live", dispatch_managed=True)
+    store.register_activation(
+        activation_id="live-001", job_id="live-storm", role="supervisor", task_ref="goal:live-storm", tasking="Go"
+    )
+    store.register_job("quiet-storm", "Quiet storm", "goal:o/quiet", dispatch_managed=True)
+    store.register_job("held-storm", "Held storm", "goal:o/held", dispatch_managed=True)
+    store.set_job_state("held-storm", "paused")
+
+    response = _get(app.jobs_view, "/jobs", {})
+
+    assert response.status_code == 200
+    rows = {
+        title: state
+        for title, state in re.findall(
+            r'<strong>([^<]+)</strong>.*?<span class="state">([^<]+)</span>', response.body.decode()
+        )
+    }
+    assert rows["Live storm"] == "running"
+    assert rows["Quiet storm"] == "idle"
+    assert rows["Held storm"] == "paused"

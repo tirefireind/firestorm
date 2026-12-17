@@ -1,13 +1,30 @@
 {% extends "shell.html" %}
+{% set storm_tab = "Overview" %}
 {% block title %}{{ job['title'] }} · Firestorm{% endblock %}
-{% block flow_agents %}<div class="agent-list sidebar-live" aria-label="Agent sessions"><p id="feed-status" class="muted">Connecting…</p><span id="active-count" hidden></span><div id="active-list"></div><details class="history"><summary>Past sessions <span id="past-count"></span></summary><div id="past-list"></div></details></div>{% endblock %}
-{% block head_title %}<h1 class="masthead-title">{{ job['title'] }}</h1><nav class="masthead-nav"><a href="/jobs/{{ job['id']|urlencode }}/workflow">Storm graph</a> · <a href="/jobs/{{ job['id']|urlencode }}/effectiveness">Effectiveness</a> · <a href="/jobs/{{ job['id']|urlencode }}/settings">Settings</a></nav>{% endblock %}
-{% block main %}<section class="conversation" aria-label="Conversation" data-drawer="hidden"><div id="overview" class="overview"><p class="eyebrow flow-lead">{{ job['tracker'] }}</p><p class="flow-status"><span id="campaign-state">{{ job['state'] }}</span> · <span id="storm-live-count">{{ flow['live'] }} live</span>{% if flow['slots'] %} of {{ flow['slots'] }} slots{% endif %} · {{ '{:,}'.format(flow['credits']) }} credits in 24 h ({{ '{:,}'.format(flow['calls']) }} model calls){% if flow['retries'] %} · <a href="/api/usage" title="Retries Pi made through provider backpressure, by cause">{{ flow['retries'] }} provider retr{{ 'y' if flow['retries'] == 1 else 'ies' }} ({{ flow['backoff_s'] }} s backed off)</a>{% endif %}<span id="agent-summary" hidden></span></p>
+{% block head %}{% include "session_assets.html" %}{% endblock %}
+{% block head_title %}{% include "storm_nav.html" %}{% endblock %}
+{% block main %}<section class="conversation" aria-label="Conversation" data-drawer="hidden"><div id="overview" class="overview"{% if session_pane %} hidden{% endif %}><p class="eyebrow flow-lead">{{ job['tracker'] }}</p><p class="flow-status"><span id="campaign-state">{{ job['state'] }}</span> · <span id="storm-live-count">{{ flow['live'] }} live</span>{% if flow['slots'] %} of {{ flow['slots'] }} slots{% endif %} · {{ '{:,}'.format(flow['credits']) }} credits in 24 h ({{ '{:,}'.format(flow['calls']) }} model calls){% if flow['retries'] %} · <a href="/api/usage" title="Retries Pi made through provider backpressure, by cause">{{ flow['retries'] }} provider retr{{ 'y' if flow['retries'] == 1 else 'ies' }} ({{ flow['backoff_s'] }} s backed off)</a>{% endif %}<span id="agent-summary" hidden></span></p>
 <p id="overview-attention" class="needs-you" {% if not consultation %}hidden{% endif %}>{% if consultation %}<a href="/jobs/{{ job['id']|urlencode }}?{{ {'session': consultation['session_id'], 'question': consultation['id']}|urlencode }}">Needs you: {{ consultation['title'] }} →</a>{% endif %}</p>
- {% set held = job['state'] in ('paused', 'stopped', 'done', 'archived') %}<div class="storm-controls" data-state="{{ job['state'] }}">{% if job['state'] != 'archived' %}<button type="button" class="play-button" data-lifecycle="{{ 'play' if held else 'pause' }}">{{ '▶ Play' if held else 'Ⅱ Pause' }}</button>{% if job['state'] != 'stopped' %}<button type="button" class="storm-stop" data-lifecycle="stop" data-confirm="Stop storm {{ job['title'] }}? This stops the prime and all running agent sessions.">■ Stop storm</button>{% endif %}{% endif %}<button type="button" class="storm-archive" data-lifecycle="archive" data-confirm="Archive storm {{ job['title'] }}? Its checkouts are removed; its ledgers and history stay."{% if storm_live or job['state'] == 'archived' %} disabled title="{{ 'Stop it or let it finish first: agents are running' if storm_live else 'Already archived' }}"{% endif %}>Archive storm</button><span class="muted storm-state">Storm {{ job['state']|replace('_', ' ') }}{% if job['state'] == 'paused' and storm_live %} · {{ storm_live }} session{{ 's' if storm_live != 1 else '' }} retained{% endif %}</span><span id="storm-status" class="muted" role="status"></span></div>
-<section class="flow-goal-section" aria-label="Goal"><h3>Goal</h3><div class="flow-goal" data-markdown>{{ flow['goal'] }}</div>{% if subgoals %}<h4 class="goal-subgoals-head">Subgoals</h4><ol class="goal-subgoals">{% for subgoal in subgoals %}<li>{{ subgoal }}</li>{% endfor %}</ol>{% endif %}</section>
-{% if self_graph %}<details class="self-graph-wrap"><summary>Storm graph</summary>{% include "self_graph.html" %}</details>{% endif %}
+ {% set held = job['state'] in ('paused', 'stopped', 'done', 'archived') %}<div class="storm-controls" data-state="{{ job['state'] }}" data-page-control><button type="button" id="fork-storm"{% if fork %} disabled title="Nested forks are unavailable until Git snapshot operations are isolated"{% endif %}>Fork into chat</button>{% if job['state'] != 'archived' %}<button type="button" class="storm-control-primary" data-lifecycle="{{ 'play' if held else 'pause' }}">{{ '▶ Play' if held else 'Ⅱ Pause' }}</button>{% if job['tracker'].startswith('goal:') %}<button type="button" class="storm-demote" id="storm-demote" data-confirm="Pause autonomy on {{ job['title'] }} and take over in interactive chat on its working branch?">Take over in chat</button>{% endif %}{% if job['state'] != 'stopped' %}<button type="button" class="storm-control-danger" data-lifecycle="stop" data-confirm="Stop storm {{ job['title'] }}? This stops the prime and all running agent sessions.">■ Stop storm</button>{% endif %}{% endif %}<button type="button" class="storm-archive storm-control-danger" data-lifecycle="archive" data-confirm="Archive storm {{ job['title'] }}? Its checkouts are removed; its ledgers and history stay."{% if storm_live or job['state'] == 'archived' %} disabled title="{{ 'Stop it or let it finish first: agents are running' if storm_live else 'Already archived' }}"{% endif %}>Archive storm</button><span class="muted storm-state">Storm {{ job['state']|replace('_', ' ') }}{% if job['state'] == 'paused' and storm_live %} · {{ storm_live }} session{{ 's' if storm_live != 1 else '' }} retained{% endif %}</span><span id="storm-status" class="muted" role="status"></span></div>
+{% if flow['goal'] or subgoals %}
+<section class="flow-goal-section" aria-label="Goal">
+  <h3>Goal</h3>
+  {% if flow['goal'] %}<div class="flow-goal" data-markdown>{{ flow['goal'] }}</div>{% endif %}
+  {% if subgoals %}<h4 class="goal-subgoals-head">Subgoals</h4><ol class="goal-subgoals">{% for subgoal in subgoals %}<li>{{ subgoal }}</li>{% endfor %}</ol>{% endif %}
+</section>
+{% endif %}
+{% if self_graph %}<details class="self-graph-wrap" open><summary>Storm graph</summary>{% include "self_graph.html" %}</details>{% endif %}
 {% macro ledger_table(rows, completed=false) %}<table class="ledger-table"><thead><tr><th>Ledger</th><th class="num">Now</th><th class="num">Start</th><th class="num">Δ</th><th class="num">Trunk</th><th>History</th></tr></thead><tbody>{% for row in rows %}<tr class="ledger-row{% if row['state'] != 'tracked' %} untracked{% endif %}" data-ref="{{ row['ref'] }}" data-name="{{ row['name'] }}" title="{{ row['reason'] }}"><td><button type="button" class="ledger-open">{{ row['name'] }}</button></td><td class="num">{{ '0 rows — done' if completed else (row['count'] if row['present'] else 'absent') }}</td><td class="num">{{ row['baseline'] if row['baseline'] is not none else '–' }}</td><td class="num">{% if row['delta'] is not none %}{{ '%+d'|format(row['delta']) }}{% else %}–{% endif %}</td><td class="num">{{ row['trunk_count'] if row['trunk_count'] is not none else '–' }}</td><td>{{ row['sparkline']|safe }}<small class="muted">{{ row['history']|length }} sample{{ '' if row['history']|length == 1 else 's' }}{% if row['sha'] %} · {{ row['sha'][:10] }}{% endif %}</small></td></tr>{% endfor %}</tbody></table>{% endmacro %}
+{% if mailbox and mailbox.actors %}
+<section class="mailbox-flow" aria-labelledby="mailbox-flow-title">
+  <h3 id="mailbox-flow-title">Directed actor mailboxes</h3>
+  <p class="muted">Disjoint wall-time cycles; mailbox wait counts parked outbound work while the actor is otherwise idle. Provider wait is measured from runner events.</p>
+  <table><thead><tr><th>Actor</th><th>Active queue</th><th>Parked inbound / outbound</th><th>Active</th><th>Mailbox wait</th><th>Provider wait</th><th>Idle</th><th>Bottleneck</th></tr></thead><tbody>
+  {% for actor in mailbox.actors %}<tr><td>{{ actor.actor }}</td><td>{{ actor.queue_depth }}</td><td>{{ actor.backpressured_depth }} / {{ actor.outbound_parked }}</td><td>{{ '%.1fs'|format(actor.active_s) }}</td><td>{{ '%.1fs'|format(actor.waiting_mailbox_s) }}</td><td>{{ '%.1fs'|format(actor.waiting_provider_s) }}</td><td>{{ '%.1fs'|format(actor.idle_s) }}</td><td>{{ actor.bottleneck or 'none measured' }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if mailbox.critical_paths %}<details><summary>Correlation critical paths</summary><ul>{% for path in mailbox.critical_paths %}<li><code>{{ path.correlation_id }}</code>: {{ path.sequence|join(' → ') }} · {{ '%.1fs'|format(path.duration_s) }} · bottleneck {{ path.bottleneck_actor or 'none measured' }}</li>{% endfor %}</ul></details>{% endif %}
+</section>
+{% endif %}
 {% if pipeline %}
 {% macro pipeline_duration(seconds) -%}
   {%- if seconds is none -%}—{%- elif seconds < 60 -%}{{ seconds|round|int }}s
@@ -44,14 +61,68 @@
 <details class="ledger-more"><summary>{{ dormant_ledgers|length }} dormant / unchanged ledgers</summary>{% if dormant_ledgers %}{{ ledger_table(dormant_ledgers) }}{% endif %}</details><div id="ledger-rows" class="ledger-rows" aria-live="polite" hidden></div></section>{% endif %}
 <script id="initial-ledgers" type="application/json">{{ ledgers|tojson }}</script>{% if ledgers and ledgers['tracked'] %}<script src="/app/echarts.min.js"></script>{% endif %}
 <details class="task-queue" aria-label="Task dependency graph"><summary class="queue-head"><h3>Task graph</h3><span id="queue-summary" class="muted"></span></summary><div id="queue-graph" class="queue-graph"></div><div id="queue-detail" class="queue-detail" aria-live="polite"></div></details>
-<p class="muted">Select an agent on the left to open its live conversation.</p></div><div id="chat-pane" class="chat-pane" hidden><div class="chat-head"><span id="chat-title"></span><div class="chat-actions"><a id="assignment-link" hidden>Assignment</a><button id="drawer-toggle" type="button" aria-expanded="false" aria-controls="drawer">Details</button><button id="close-chat" class="pane-close" type="button" aria-label="Close conversation">X</button></div></div><p id="close-chat-status" role="status" hidden></p><iframe id="chat-frame" title="Agent conversation"></iframe></div><div class="drawer-cape"></div><aside id="drawer" class="drawer" aria-label="Details"><div class="drawer-head"><h3>Details</h3><div class="drawer-modes"><button id="drawer-close" class="pane-close" type="button" aria-label="Close details">X</button></div></div><div class="drawer-scroll"><div id="drawer-body" class="drawer-body"><p class="muted">Loading…</p></div><form id="slip-form" class="slip-form"><h4>Slip an item onto a ledger</h4><label>Ledger <input name="ledger" value="plan" required pattern="[a-z][a-z0-9_-]{0,40}"></label><label>Item <input name="item" required pattern="[a-z0-9][a-z0-9-]{0,80}" placeholder="walker-owner"></label><label>Done when <textarea name="done" rows="2" required></textarea></label><label>Depends on <input name="depends" placeholder="other-item, another"></label><label>Note <input name="note"></label><button type="submit">Slip onto ledger</button><p id="slip-status" class="muted" role="status"></p></form></div></aside></section>{% endblock %}
-{% block scripts %}<script src="/app/vendor/marked.js"></script><script id="initial-sessions" type="application/json">{{ sessions|tojson }}</script><script id="initial-task-queue" type="application/json">{{ task_queue|tojson }}</script><script src="/app/vendor/dompurify.js"></script><script>document.querySelectorAll('[data-markdown]').forEach(el=>{if(window.marked&&window.DOMPurify)el.innerHTML=DOMPurify.sanitize(marked.parse(el.textContent,{gfm:true}),{USE_PROFILES:{html:true}})})</script>
+<p class="muted">Select an agent on the left to open its live conversation.</p></div>
+{% if session_pane %}
+<div id="chat-pane" class="chat-pane">
+  <div class="chat-head">
+    <span id="chat-title">{{ session_pane.session['display_name'] or session_pane.session['daemon'] }} · {{ session_pane.session['tasking'] }}</span>
+    <div class="chat-actions">
+      {% include "session_tools.html" %}
+      <button id="drawer-toggle" type="button" aria-expanded="false" aria-controls="drawer">Details</button>
+      <button id="close-chat" class="pane-close" type="button" aria-label="Close conversation">X</button>
+    </div>
+  </div>
+  <p id="close-chat-status" role="status" hidden></p>
+  {% include "session_pane.html" %}
+</div>
+{% endif %}
+{% with drawer_resources=true %}{% include "drawer.html" %}{% endwith %}</section>{% endblock %}
+{% block scripts %}<script id="initial-sessions" type="application/json">{{ sessions|tojson }}</script><script id="initial-task-queue" type="application/json">{{ task_queue|tojson }}</script>
+<script id="storm-overview-script">
+(() => {
+  const overview = document.querySelector('#overview');
+  const jobId = {{ job['id']|tojson }};
+  const status = overview.querySelector('#storm-status');
+  // Only server-rendered controls may change a storm's lifecycle. The transcript is a sibling of the overview.
+  for (const button of overview.querySelectorAll(':scope > .storm-controls > button[data-lifecycle]')) {
+    button.addEventListener('click', async () => {
+      const {lifecycle: action, confirm: prompt} = button.dataset;
+      if (prompt && !confirm(prompt)) return;
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+      try {
+        const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/lifecycle`, {
+          method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({action}),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'refused');
+        location.reload();
+      } catch (error) {
+        status.textContent = `Could not ${action}: ${error.message}`;
+        button.removeAttribute('aria-busy');
+        button.disabled = false;
+      }
+    });
+  }
+  const goal = overview.querySelector(':scope > .flow-goal-section > [data-markdown]');
+  if (goal && window.marked && window.DOMPurify) {
+    goal.innerHTML = window.DOMPurify.sanitize(window.marked.parse(goal.textContent, {gfm: true}), {
+      USE_PROFILES: {html: true}, ALLOW_DATA_ATTR: false,
+      FORBID_TAGS: ['style'], FORBID_ATTR: ['id', 'name', 'target', 'style'],
+    });
+  }
+})();
+</script>
 <script>
-const jobId={{ job['id']|tojson }},activeList=document.querySelector('#active-list'),pastList=document.querySelector('#past-list'),overview=document.querySelector('#overview'),chatPane=document.querySelector('#chat-pane'),frame=document.querySelector('#chat-frame'),feedStatus=document.querySelector('#feed-status');
-let selected=null,openInteractive=new URLSearchParams(location.search).has('conversation'),clockOffset=0,currentSessions=[],notificationItems=null;
+const jobId={{ job['id']|tojson }},activeList=document.querySelector('#active-list'),pastList=document.querySelector('#past-list'),feedStatus=document.querySelector('#feed-status');
+const overview = document.querySelector('#overview');
+const selected={{ (session_pane.session['id'] if session_pane else none)|tojson }};
+let selectedStatus={{ (session_pane.session['status'] if session_pane else none)|tojson }};
+let openInteractive=!selected&&new URLSearchParams(location.search).has('conversation'),clockOffset=0,currentSessions=[],notificationItems=null;
 // A link names a session by its agent where that name picks it: the newest activation going by it.
 function linkRef(s){if(!s?.agent_name)return s?.id;const newest=currentSessions.filter(o=>o.agent_name===s.agent_name).sort((a,b)=>String(b.started_at).localeCompare(String(a.started_at)))[0];return newest?.id===s.id?s.agent_name:s.id}
-function conversationUrl(sessionId,questionId,eventSeq){const query=new URLSearchParams({session:sessionId});if(questionId)query.set('question',questionId);if(eventSeq)query.set('event',eventSeq);return `/jobs/${encodeURIComponent(jobId)}?${query}`}
+const overviewUrl=`/jobs/${encodeURIComponent(jobId)}`;
+function conversationUrl(sessionId,questionId){const query=new URLSearchParams({session:sessionId});if(questionId)query.set('question',questionId);return `${overviewUrl}?${query}`}
 // What a role is called where people read it: prime -> minion -> daemon. Stored roles are unchanged.
 function roleName(persona){return persona==='supervisor'?'prime':persona==='implementer'?'interactive implementer':persona}
 function renderOverviewAttention(){
@@ -60,7 +131,6 @@ function renderOverviewAttention(){
   target.hidden=!items.length;
   if(!items.length){target.replaceChildren();return}
   const first=items[0],link=document.createElement('a');link.href=first.session_id?conversationUrl(first.session_id,first.consultation_id):first.url;link.textContent=items.length===1?`Needs you: ${first.title} →`:`${items.length} items need your attention →`;
-  link.addEventListener('click',event=>{const session=currentSessions.find(s=>s.id===first.session_id);if(session){event.preventDefault();openChat(session,first.consultation_id);renderSessions(currentSessions)}});
   target.replaceChildren(link);
 }
 window.addEventListener('firestorm:notifications',event=>{notificationItems=event.detail.items;renderOverviewAttention();if(currentSessions.length)renderSessions(currentSessions)});
@@ -93,7 +163,7 @@ function taskDetail(queue,task){
  if(task.next){const next=document.createElement('p');next.textContent=`Next: ${task.next}`;detail.append(next)}
  if(task.dependencies.length){const deps=document.createElement('p');deps.textContent=`Unmet dependencies: ${task.dependencies.map(dep=>`${dep.id} (${dep.status})`).join(', ')}`;detail.append(deps)}
  if(task.cycle){const cycle=document.createElement('p');cycle.textContent='Dependency cycle needs repair.';detail.append(cycle)}
- if(task.session_id){const link=document.createElement('a');link.href=conversationUrl(task.session_id);link.textContent='Open worker conversation →';link.addEventListener('click',event=>{const session=currentSessions.find(s=>s.id===task.session_id);if(session){event.preventDefault();openChat(session);renderSessions(currentSessions)}});detail.append(link)}
+ if(task.session_id){const link=document.createElement('a');link.href=conversationUrl(task.session_id);link.textContent='Open worker conversation →';detail.append(link)}
  for(const node of document.querySelectorAll('#queue-graph g.task-node'))node.classList.toggle('selected',node.id===`task_${queue.items.findIndex(item=>item.id===task.id)}`);
 }
 function renderTaskQueue(queue){
@@ -119,40 +189,31 @@ function renderTaskQueue(queue){
  const task=queue.items.find(item=>item.id===selectedTaskRef)||queue.items.find(item=>item.status==='blocked')||queue.items[0];
  selectedTaskRef=task?.id||null;taskDetail(queue,task);
 }
-function closeChat(){selected=null;frame.removeAttribute('src');chatPane.hidden=true;overview.hidden=false;history.replaceState(null,'',`/jobs/${encodeURIComponent(jobId)}`)}
-function openChat(session,questionId=session.attention_question_id,eventSeq=null){selected=session.id;document.querySelector('#chat-title').textContent=`${(session.display_name||session.daemon)} · ${session.tasking}`;const assignment=document.querySelector('#assignment-link');assignment.hidden=false;assignment.href=`/jobs/${encodeURIComponent(jobId)}/activations/${encodeURIComponent(session.id)}?show_prompt=1#assignment`;frame.src=`/sessions/${encodeURIComponent(session.id)}?embed=1${questionId?`&question=${encodeURIComponent(questionId)}`:''}${eventSeq?`&event=${encodeURIComponent(eventSeq)}`:''}`;overview.hidden=true;chatPane.hidden=false;history.replaceState(null,'',conversationUrl(linkRef(session),questionId,eventSeq))}
+function closeChat(){location.assign(overviewUrl)}
 function renderSessions(sessions){
   const selectedWasLive=currentSessions.some(s=>s.id===selected&&s.status!=='archived');
   currentSessions=sessions;renderOverviewAttention();
   const archiveButton=document.querySelector('.storm-archive'),stormState=archiveButton?.parentElement.dataset.state;
   const running=sessions.filter(s=>s.status==='running'||s.status==='unknown').length;
   document.querySelector('#storm-live-count').textContent=`${running} live`;
-  const sidebarArchive=document.querySelector('.sidebar-flow.selected .sidebar-archive');
-  if(sidebarArchive)sidebarArchive.hidden=running>0;
   if(archiveButton&&stormState!=='archived'){
     archiveButton.disabled=running>0||archiveButton.getAttribute('aria-busy')==='true';
     archiveButton.title=running?'Stop it or let it finish first: agents are running':'';
     if(stormState==='stopped'){
       document.querySelector('.storm-state').textContent=running?'Stopping sessions…':'Storm stopped';
-      const activity=document.querySelector('.sidebar-flow.selected .activity');
-      if(activity){
-        activity.textContent=running?`${running} live`:'stopped';
-        activity.className=running?'activity activity-live':'activity activity-stopped';
-        const project=activity.closest('.sidebar-project');
-        if(!running&&!project.querySelector('.activity-live'))project.querySelector('.live-dot')?.remove();
-      }
     }
   }
-  if(selectedWasLive&&sessions.some(s=>s.id===selected&&s.status==='archived'))frame.src=frame.src;
   if(openInteractive){
     const implementer=sessions.find(session=>session.persona==='implementer'&&session.status==='running');
-    if(implementer){openInteractive=false;openChat(implementer)}
+    if(implementer){
+      openInteractive=false;
+      location.replace(conversationUrl(linkRef(implementer),implementer.attention_question_id));
+    }
   }
-  const live=sessions.filter(s=>s.status!=='archived'),past=sessions.filter(s=>s.status==='archived');
+  const live=sessions.filter(s=>s.status!=='archived');
+  const past=sessions.filter(s=>s.status==='archived').sort((a,b)=>String(b.ended_at||b.started_at||'').localeCompare(String(a.ended_at||a.started_at||'')));
   document.querySelector('#active-count').textContent=`(${live.length})`;
-  document.querySelector('#past-count').textContent=`(${past.length})`;
   document.querySelector('#agent-summary').textContent=`${live.length} active session${live.length===1?'':'s'}`;
-  if(selected&&!sessions.some(s=>s.id===selected))closeChat();
   function row(s,isLive){
     const a=document.createElement('a');
     const needsYou=notificationItems===null?s.attention_count:notificationItems.some(item=>item.session_id===s.id);
@@ -166,7 +227,8 @@ function renderSessions(sessions){
     const role=document.createElement('small');role.textContent=`${(s.display_name||s.daemon)} · ${s.tasking}`;
     a.append(head,role);
     if(isLive){
-      const activity=document.createElement('small');activity.className='agent-activity';activity.textContent=s.activity?.label||'Starting runner';
+      const activity=document.createElement('small');activity.className='agent-activity live-indicator';
+      activity.dataset.phase=s.sidebar_badge.phase;activity.textContent=s.sidebar_badge.label;activity.title=s.sidebar_badge.detail;
       const age=document.createElement('small');age.className='age';age.dataset.epoch=s.last_update_epoch;age.textContent=ageText(s.last_update_epoch);
       a.append(activity);if(s.activity?.phase!=='paused')a.append(age);
     }else{
@@ -181,18 +243,17 @@ function renderSessions(sessions){
       }
       a.append(timing);
     }
-    a.addEventListener('click',e=>{e.preventDefault();openChat(s);renderSessions(sessions)});
     return a;
   }
   // The coordinator is pinned at the top; every other live agent hangs under it, grouped by role.
   function liveTree(){const coordinator=s=>s.persona==='supervisor'||s.persona==='orchestrator';const heads=live.filter(coordinator),groups={};for(const s of live.filter(s=>!coordinator(s)))(groups[s.persona]??=[]).push(s);const branch=document.createElement('div');branch.className=heads.length?'agent-tree':'agent-groups';for(const [role,members] of Object.entries(groups).sort(([a],[b])=>a.localeCompare(b))){const label=document.createElement('p');label.className='agent-group';label.textContent=`${roleName(role)} · ${members.length}`;branch.append(label,...members.map(s=>row(s,true)))}return [...heads.map(s=>row(s,true)),...(branch.childElementCount?[branch]:[])]}
   activeList.replaceChildren(...(live.length?liveTree():[Object.assign(document.createElement('p'),{className:'muted',textContent:'No active sessions.'})]));
-  pastList.replaceChildren(...(past.length?past.map(s=>row(s,false)):[Object.assign(document.createElement('p'),{className:'muted',textContent:'No past sessions.'})]));
+  if(pastList)pastList.replaceChildren(...(past.length?past.map(s=>row(s,false)):[Object.assign(document.createElement('p'),{className:'muted',textContent:'No past sessions.'})]));
   const sidebarSearch=document.querySelector('.sidebar-search');
   if(sidebarSearch.value.trim())sidebarSearch.dispatchEvent(new Event('input'));
 }
 const closeChatButton=document.querySelector('#close-chat'),closeChatStatus=document.querySelector('#close-chat-status');
-closeChatButton.addEventListener('click',async()=>{
+closeChatButton?.addEventListener('click',async()=>{
   const session=currentSessions.find(item=>item.id===selected);
   closeChatStatus.hidden=true;
   if(session?.persona!=='implementer'||session.status==='archived'){closeChat();return}
@@ -268,17 +329,10 @@ async function drawBurndown(node) {
   });
   observer.observe(node);
 }
-document.querySelectorAll('.burndown').forEach(node=>{if(!node.closest('details:not([open])'))drawBurndown(node)});document.querySelectorAll('.ledger-more').forEach(more=>more.addEventListener('toggle',()=>{if(more.open)more.querySelectorAll('.burndown:not([data-drawn])').forEach(drawBurndown)}));
+overview.querySelectorAll('#ledger-panel .burndown').forEach(node=>{if(!node.closest('details:not([open])'))drawBurndown(node)});overview.querySelectorAll('#ledger-panel .ledger-more').forEach(more=>more.addEventListener('toggle',()=>{if(more.open)more.querySelectorAll('.burndown:not([data-drawn])').forEach(drawBurndown)}));
 // A tracked ledger's rows open in place, with what its last sample added and removed.
-document.querySelectorAll('.ledger-open').forEach(button=>button.addEventListener('click',async()=>{const row=button.closest('.ledger-row'),box=document.querySelector('#ledger-rows');box.hidden=false;box.textContent='Loading rows…';try{const response=await fetch(`/api/watches/${encodeURIComponent(jobId)}/ledgers?${new URLSearchParams({ref:row.dataset.ref,name:row.dataset.name})}`);const data=await response.json();if(!response.ok)throw new Error(data.error||'unavailable');const head=document.createElement('p');head.innerHTML='';const title=document.createElement('strong');title.textContent=`${data.name} on ${data.ref}`;head.append(title,` · ${data.count} rows at ${String(data.sha).slice(0,10)}`);const change=document.createElement('ul');change.className='ledger-change';for(const [key,count] of Object.entries(data.removed||{})){const li=document.createElement('li');li.className='removed';li.textContent=`− ${key}${count>1?` ×${count}`:''}`;change.append(li)}for(const [key,count] of Object.entries(data.added||{})){const li=document.createElement('li');li.className='added';li.textContent=`+ ${key}${count>1?` ×${count}`:''}`;change.append(li)}const rows=document.createElement('details');const summary=document.createElement('summary');summary.textContent=`All ${data.rows.length} rows`;const list=document.createElement('ol');list.className='ledger-row-list';for(const key of data.rows){const li=document.createElement('li');li.textContent=key;list.append(li)}rows.append(summary,list);box.replaceChildren(head,...(change.children.length?[change]:[]),rows)}catch(error){box.textContent=`Could not load rows: ${error.message}`}}));
+overview.querySelectorAll('#ledger-panel .ledger-open').forEach(button=>button.addEventListener('click',async()=>{const row=button.closest('.ledger-row'),box=document.querySelector('#ledger-rows');box.hidden=false;box.textContent='Loading rows…';try{const response=await fetch(`/api/watches/${encodeURIComponent(jobId)}/ledgers?${new URLSearchParams({ref:row.dataset.ref,name:row.dataset.name})}`);const data=await response.json();if(!response.ok)throw new Error(data.error||'unavailable');const head=document.createElement('p');head.innerHTML='';const title=document.createElement('strong');title.textContent=`${data.name} on ${data.ref}`;head.append(title,` · ${data.count} rows at ${String(data.sha).slice(0,10)}`);const change=document.createElement('ul');change.className='ledger-change';for(const [key,count] of Object.entries(data.removed||{})){const li=document.createElement('li');li.className='removed';li.textContent=`− ${key}${count>1?` ×${count}`:''}`;change.append(li)}for(const [key,count] of Object.entries(data.added||{})){const li=document.createElement('li');li.className='added';li.textContent=`+ ${key}${count>1?` ×${count}`:''}`;change.append(li)}const rows=document.createElement('details');const summary=document.createElement('summary');summary.textContent=`All ${data.rows.length} rows`;const list=document.createElement('ol');list.className='ledger-row-list';for(const key of data.rows){const li=document.createElement('li');li.textContent=key;list.append(li)}rows.append(summary,list);box.replaceChildren(head,...(change.children.length?[change]:[]),rows)}catch(error){box.textContent=`Could not load rows: ${error.message}`}}));
 document.querySelector('.masthead-title').addEventListener('click',()=>{if(selected)closeChat()});
-// Every storm plays, pauses, stops and archives; the destructive ones ask first.
-for(const button of document.querySelectorAll('.storm-controls [data-lifecycle]'))button.addEventListener('click',async()=>{
-  if(button.dataset.confirm&&!confirm(button.dataset.confirm))return;
-  const status=document.querySelector('#storm-status');button.disabled=true;button.setAttribute('aria-busy','true');
-  try{const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/lifecycle`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:button.dataset.lifecycle})});
-    const result=await response.json();if(!response.ok)throw new Error(result.error||'refused');location.reload()}
-  catch(error){status.textContent=`Could not ${button.dataset.lifecycle}: ${error.message}`;button.removeAttribute('aria-busy');button.disabled=false}});
 function updateGoalLoop(loop) {
   const banner = document.querySelector('#goal-loop-status');
   if (!banner) return;
@@ -299,15 +353,57 @@ function updateGoalLoop(loop) {
   time.title = date;
   time.textContent = date.slice(0, 16).replace('T', ' ');
 }
-function connect(){liveFeed(`/ws/jobs/${encodeURIComponent(jobId)}/sessions`,{state:name=>{feedStatus.textContent=name==='live'?'● Live':name==='ended'?'○ Storm unavailable':'○ Reconnecting…'},message:packet=>{if(packet.type!=='sessions')return;clockOffset=packet.server_epoch*1000-Date.now();renderSessions(packet.sessions);renderTaskQueue(packet.task_queue);updateGoalLoop(packet.goal_loop)}})}
-renderSessions(JSON.parse(document.querySelector('#initial-sessions').textContent));{const params=new URLSearchParams(location.search),linked=params.get('session'),linkedSession={{ linked_session|tojson }},session=linked&&currentSessions.find(s=>s.id===(linkedSession||linked));if(session){openChat(session,params.get('question')||(params.get('event')?null:session.attention_question_id),params.get('event'));renderSessions(currentSessions)}}renderTaskQueue(JSON.parse(document.querySelector('#initial-task-queue').textContent));setInterval(()=>document.querySelectorAll('.age').forEach(el=>el.textContent=ageText(el.dataset.epoch)),1000);setInterval(()=>document.querySelectorAll('.finished-ago').forEach(el=>el.textContent=finishedText(el.dataset.epoch)),60000);connect();
+liveFeed(`/ws/jobs/${encodeURIComponent(jobId)}/sessions`, {
+  state: name => {feedStatus.textContent=name==='live'?'● Live':name==='ended'?'○ Storm unavailable':'○ Reconnecting…'},
+  message: packet => {
+    if (packet.type !== 'sessions') return;
+    {% if session_pane %}
+    const current = packet.sessions.find(session => session.id === selected);
+    if (!current) { closeChat(); return; }
+    if (current.status !== selectedStatus) {
+      if (current.status !== 'archived') { location.reload(); return; }
+      // A worker finishing must not reset the open Details drawer or its ledger form.
+      sessionPane.archive();
+      selectedStatus = current.status;
+    }
+    sessionPane.updateActivity(current.activity);
+    {% endif %}
+    clockOffset=packet.server_epoch*1000-Date.now();
+    renderSessions(packet.sessions);
+    renderTaskQueue(packet.task_queue);
+    updateGoalLoop(packet.goal_loop);
+  },
+});
+renderSessions(JSON.parse(document.querySelector('#initial-sessions').textContent));
+renderTaskQueue(JSON.parse(document.querySelector('#initial-task-queue').textContent));
+setInterval(()=>document.querySelectorAll('.age').forEach(el=>el.textContent=ageText(el.dataset.epoch)),1000);
+setInterval(()=>document.querySelectorAll('.finished-ago').forEach(el=>el.textContent=finishedText(el.dataset.epoch)),60000);
 
-// Beside the conversation: the job's resources and its live ledgers, and slipping an item onto one.
+// Beside the conversation: the session's assignment and the job's resources and live ledgers.
 (()=>{
-const toggle=document.querySelector('#drawer-toggle'),drawer=document.querySelector('#drawer'),body=document.querySelector('#drawer-body'),slip=document.querySelector('#slip-form'),slipStatus=document.querySelector('#slip-status');
-const order=['claimed','blocked','review','ready','waiting','integrated'];let timer=null;
+const toggle=document.querySelector('#drawer-toggle'),drawer=document.querySelector('#drawer'),slip=document.querySelector('#slip-form'),slipStatus=document.querySelector('#slip-status');
+const conversation=drawer.closest('[data-drawer]');
+const assignment=document.querySelector('#drawer-assignment'),jobDetails=document.querySelector('#drawer-job');
+const order=['claimed','blocked','review','ready','waiting','integrated'];let timer=null,requestId=0,renderedAssignment=null;
 const el=(tag,text,cls)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node};
+function renderAssignment(data){
+  const snapshot=JSON.stringify(data);
+  if(snapshot===renderedAssignment)return;
+  renderedAssignment=snapshot;
+  const fields=el('dl'),add=(label,value)=>{const cell=el('dd');cell.append(value);fields.append(el('dt',label),cell)};
+  add('Task',data.task_ref?el('code',data.task_ref):'No task reference recorded.');
+  add('Actor config',data.actor_config?el('code',JSON.stringify(data.actor_config)):'No actor config saved.');
+  add('Outcome',data.result?`${data.result.state} · ${data.result.summary}`:'No submitted result recorded.');
+  add('Observed usage',`${data.usage.total_tokens.toLocaleString()} tokens · $${data.usage.cost_usd.toFixed(5)}`);
+  const prompt=data.prompt?el('details',undefined,'drawer-prompt'):el('p','Launch prompt has not been saved.','muted');
+  if(data.prompt){
+    prompt.open=assignment.querySelector('details')?.open??false;
+    prompt.append(el('summary','Launch prompt'),el('pre',data.prompt));
+  }
+  assignment.replaceChildren(el('h4','Assignment and launch packet'),fields,prompt);
+}
 function render(data){
+  if(data.assignment)renderAssignment(data.assignment);
   const parts=[];
   const r=data.resources||{},dl=el('dl');
   const rows=[['Repository',r.repo&&`${r.repo} @ ${r.trusted_ref}`],['Readable',(r.readable||[]).join(', ')||'none'],['Minions',r.minions?(r.minions.join(', ')||'none'):null],['Tokens',r.tokens==null?null:(r.usage?`${Object.values(r.usage).reduce((a,b)=>a+b,0)}/${r.tokens} in use`:`${r.tokens}`)]];
@@ -343,30 +439,60 @@ function render(data){
     if(gone.length)parts.push(el('p',`${gone.join(', ')} omitted`,'muted'));
   }
   if(!(data.ledgers||[]).length)parts.push(el('p','No ledgers yet.','muted'));
-  body.replaceChildren(...parts);
+  jobDetails.replaceChildren(...parts);
 }
 async function refresh(){
-  try{const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/drawer`);if(response.ok)render(await response.json())}catch(error){}
+  if(!selected||conversation.dataset.drawer==='hidden')return;
+  const request=++requestId;
+  try{
+    const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/drawer?${new URLSearchParams({session:selected})}`);
+    if(!response.ok)throw new Error('Details unavailable');
+    const data=await response.json();
+    if(request===requestId)render(data);
+  }catch(error){
+    if(request===requestId&&!renderedAssignment)assignment.replaceChildren(el('p','Could not load the assignment.','muted'));
+  }
 }
-const conversation=document.querySelector('.conversation');
-// Hidden, or a popover over the conversation with a cape that dismisses it.
-// The drawer's head lies over the conversation's controls: as tall as they are, to the pixel.
-const drawerHead=drawer.querySelector('.drawer-head'),controls=document.querySelector('.chat-head');
-function matchHead(){
-  if(!controls||!controls.offsetParent){drawerHead.style.height='';return}
-  drawerHead.style.height=`${controls.getBoundingClientRect().bottom-conversation.getBoundingClientRect().top}px`;
+document.querySelector('#fork-storm').addEventListener('click',async event=>{
+  const value=prompt('Fork into a detached interactive chat (the parent storm keeps running). Event sequence to fork at (leave blank for latest):','');
+  if(value===null)return;
+  const seq=value.trim(),status=document.querySelector('#storm-status');
+  if(seq&&(!/^\d+$/.test(seq)||!Number.isSafeInteger(Number(seq)))){status.textContent='Enter a nonnegative event sequence number.';return}
+  const button=event.currentTarget;button.disabled=true;status.textContent='Forking into chat…';
+  try{
+    const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/fork`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(seq?{at_seq:Number(seq)}:{})});
+    const result=await response.json();if(!response.ok)throw new Error(result.error||'Unable to fork storm');
+    location.assign(result.url);
+  }catch(error){status.textContent=error.message;button.disabled=false}
+});
+const stormDemote=overview.querySelector(':scope > .storm-controls > #storm-demote');
+if(stormDemote){
+  // The phone layout moves these controls out of the overview after handlers are bound.
+  const status=overview.querySelector(':scope > .storm-controls > #storm-status');
+  stormDemote.addEventListener('click',async()=>{
+    if(!confirm(stormDemote.dataset.confirm))return;
+    stormDemote.disabled=true;
+    status.textContent='Switching to chat…';
+    try{
+      const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/demote`,{method:'POST'});
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error||'Could not switch to chat');
+      location.assign(result.url);
+    }catch(error){
+      status.textContent=error.message;
+      stormDemote.disabled=false;
+    }
+  });
 }
-addEventListener('resize',()=>{if(conversation.dataset.drawer!=='hidden')matchHead()});
-function setMode(mode){
-  conversation.dataset.drawer=mode;
-  toggle.setAttribute('aria-expanded',String(mode!=='hidden'));
+toggle?.addEventListener('click',()=>{
+  if(toggle.getAttribute('aria-expanded')==='true'){window.firestormDrawer.close();return}
+  window.firestormDrawer.open('resources',toggle);
+  refresh();timer=setInterval(refresh,15000);
+});
+drawer.querySelector('[data-drawer-view="resources"]').addEventListener('firestorm:drawer-close',()=>{
   clearInterval(timer);timer=null;
-  if(mode!=='hidden'){matchHead();refresh();timer=setInterval(refresh,15000)}
-}
-toggle.addEventListener('click',()=>setMode(conversation.dataset.drawer==='hidden'?'expanded':'hidden'));
-document.querySelector('#drawer-close').addEventListener('click',()=>setMode('hidden'));
-document.querySelector('.drawer-cape').addEventListener('click',()=>setMode('hidden'));
-document.addEventListener('keydown',event=>{if(event.key==='Escape'&&conversation.dataset.drawer==='expanded')setMode('hidden')});
+  requestId++;
+});
 slip.addEventListener('submit',async event=>{
   event.preventDefault();const data=new FormData(slip);slipStatus.textContent='Slipping…';
   const depends=String(data.get('depends')||'').split(',').map(s=>s.trim()).filter(Boolean);
@@ -385,9 +511,9 @@ slip.addEventListener('submit',async event=>{
 .pipeline-flow dl div{min-width:max-content}
 .pipeline-flow dt{color:var(--muted,#5b6065);font-size:.9rem}
 .pipeline-flow dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums}
-.storm-controls{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap;margin:1rem 0}.storm-controls .play-button{min-width:8rem;min-height:2.6rem;font-size:1rem}.storm-stop,.storm-archive{font-size:.85rem}.self-graph-wrap{margin:.6rem 0}.self-graph-wrap>summary{cursor:pointer;font-weight:600}.self-graph h2{font-size:1rem}.self-graph .graph-wrap{overflow:auto;border:1px solid var(--tfi-light-grey);padding:.4rem}.self-graph .graph-wrap svg{max-width:100%;height:auto}.self-graph pre{overflow:auto;font-size:.8rem}.ledger-panel{margin:1rem 0}.goal-loop{margin:.4rem 0}.goal-loop [hidden]{display:none}.grade{display:inline-block;padding:.05rem .45rem;border-radius:999px;font-size:.75rem;font-weight:700;border:1px solid var(--tfi-light-grey)}.grade-progress{background:var(--tfi-green, #3a7d44);color:#fff;border-color:transparent}.grade-verified_wait{background:var(--tfi-cream)}.grade-no_progress{background:var(--tfi-yellow);border-color:transparent}.grade-blocked{background:var(--tfi-red);color:#fff;border-color:transparent}.goal-subgoals-head{margin:.8rem 0 .2rem;font-size:.9rem}.goal-subgoals{margin:.2rem 0 .6rem;padding-left:2rem}.burndown-head{display:flex;gap:.6rem;align-items:baseline;margin-top:.6rem}.burndown-head h4{margin:0;font-size:.9rem}.burndown{width:100%;min-height:2rem;margin-bottom:.6rem}.ledger-table{width:100%;border-collapse:collapse;font-size:.85rem}.ledger-table th,.ledger-table td{padding:.25rem .4rem;border-bottom:1px solid var(--tfi-light-grey);text-align:left;vertical-align:middle}.ledger-table .num{text-align:right;font-variant-numeric:tabular-nums}.ledger-table tr.untracked{opacity:.55}.ledger-open{all:unset;cursor:pointer;color:var(--tfi-blue);text-decoration:underline}.sparkline{vertical-align:middle;margin-right:.4rem;color:var(--tfi-orange)}.ledger-rows{margin-top:.6rem;font-size:.85rem}.ledger-change{list-style:none;padding:0;margin:.3rem 0}.ledger-change .removed{color:var(--tfi-dark-grey)}.ledger-change .added{color:var(--tfi-orange)}.ledger-row-list{max-height:16rem;overflow:auto;font-family:monospace}.ledger-plan{margin:.25rem 0}.masthead{margin-bottom:.35rem}.masthead-title{flex:1;min-width:12rem;margin:0;font-size:1.15rem;line-height:1.2;overflow-wrap:anywhere}body:has(#chat-pane:not([hidden])) .masthead-title{cursor:pointer}
-.sidebar-live{margin:.2rem 0 .6rem .5rem;font-size:.82rem}.sidebar-live .agent-row{padding:.45rem .3rem}.flow-lead{margin:.6rem 0}.flow-goal-section{margin:1rem 0}.flow-goal-section h3{font-size:1rem;margin:0 0 .3rem}.flow-goal{line-height:1.45;padding:.2rem .8rem;border-left:3px solid var(--tfi-orange);background:var(--tfi-white)}.flow-goal p,.flow-goal ul,.flow-goal ol{margin:.5rem 0}.flow-status{margin:.4rem 0 1rem;color:var(--tfi-dark-grey)}.ledger-more,.task-queue{margin:.8rem 0}.ledger-more>summary,.task-queue>summary{cursor:pointer}.task-queue>summary h3{display:inline;font-size:1rem}.agent-list h2{font-size:1rem;margin:.2rem 0}.agent-list h2 small{font-size:.8rem;font-weight:400}.agent-list>p{font-size:.75rem}.agent-row{display:flex;flex-direction:column;gap:.1rem;padding:.65rem .4rem;color:inherit;text-decoration:none;border-top:1px solid var(--tfi-light-grey);overflow-wrap:anywhere}.agent-row:hover,.agent-row.selected{background:var(--tfi-cream)}.agent-row strong{font-weight:600}.agent-row small{font-size:.75rem;color:var(--tfi-dark-grey)}.agent-row .agent-activity{color:var(--tfi-orange-dark)}.agent-row.needs-attention{border-left:4px solid var(--tfi-yellow);padding-left:.55rem}.agent-row-head{display:flex;align-items:baseline;justify-content:space-between;gap:.4rem}.agent-tree{margin-left:.5rem;padding-left:.6rem;border-left:2px solid var(--tfi-light-grey)}.agent-group{margin:.7rem 0 .1rem;font-size:.72rem;letter-spacing:.04em;text-transform:uppercase;color:var(--tfi-dark-grey)}.agent-attention{flex:none;color:var(--tfi-orange-dark);font-size:.7rem;font-weight:bold}.history{margin-top:1.3rem;font-size:.85rem}.history summary{cursor:pointer}.conversation{min-width:0;padding:.4rem 0 1rem;display:flex;flex-direction:column;flex:1 0 auto}body:has(#chat-pane:not([hidden])) .pane{overflow:hidden;padding-bottom:0}body:has(#chat-pane:not([hidden])) .conversation{flex:1 1 0;min-height:0;padding-bottom:0}.overview{width:100%}.overview-head{display:flex;align-items:start;justify-content:space-between;gap:1rem}.overview h2{font-size:1.35rem;margin:.2rem 0}.eyebrow{margin:0;color:var(--tfi-dark-grey);font-size:.75rem}.play-control{display:flex;align-items:center;gap:1.5rem;margin:2rem 0}.play-button{font-size:1.2rem;min-width:11rem;min-height:3.5rem;padding:.65rem 1.25rem;background:var(--tfi-orange);border:1px solid var(--tfi-black);cursor:pointer;flex:none}.play-button:disabled{opacity:.5;cursor:not-allowed}#play-status{max-width:34rem;margin:0;line-height:1.4}.chat-pane{flex:1 1 0;min-height:0;display:flex;flex-direction:column}.chat-pane[hidden],.overview[hidden]{display:none}.chat-head{display:flex;justify-content:space-between;align-items:center;padding-bottom:.6rem;border-bottom:1px solid var(--tfi-light-grey)}.chat-head button{font-size:.8rem}#chat-frame{border:0;width:100%;flex:1 1 0;min-height:0}.muted{color:var(--tfi-dark-grey)}.needs-you{border-left:4px solid var(--tfi-yellow);padding-left:.7rem}@media(max-width:700px){.conversation{padding-left:0}.play-control{align-items:flex-start;flex-direction:column;gap:.75rem}}
-.chat-actions{display:flex;align-items:center;gap:.8rem}
-.conversation{position:relative}.drawer{position:absolute;top:0;right:0;bottom:0;width:50%;display:none;flex-direction:column;background:var(--tfi-white);border-left:1px solid var(--tfi-light-grey);font-size:.82rem;z-index:3}.conversation[data-drawer=expanded] .drawer{display:flex;box-shadow:-18px 0 48px rgb(0 0 0 / 22%);z-index:5}.drawer-cape{display:none;position:absolute;inset:0;background:rgb(20 18 16 / 30%);z-index:4}.conversation[data-drawer=expanded] .drawer-cape{display:block}.drawer-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;box-sizing:border-box;padding:.4rem .8rem .6rem;border-bottom:1px solid var(--tfi-light-grey)}.drawer-head h3{margin:0;font-size:.9rem}.drawer-modes{display:flex;gap:.4rem}.drawer-scroll{flex:1 1 0;min-height:0;overflow-y:auto;padding:.4rem .8rem .8rem}.drawer h4{margin:.8rem 0 .3rem;font-size:.85rem}.drawer dl{display:grid;grid-template-columns:auto 1fr;gap:.15rem .6rem;margin:0}.drawer dt{color:var(--tfi-dark-grey)}.drawer dd{margin:0;overflow-wrap:anywhere}.drawer ol{margin:.2rem 0;padding-left:2rem}.focus-ledgers{width:100%;border-collapse:collapse;margin:.2rem 0}.focus-ledgers th,.focus-ledgers td{text-align:left;padding:.15rem .3rem;border-bottom:1px solid var(--tfi-light-grey)}.focus-ledgers td+td,.focus-ledgers th+th{text-align:right}#drawer-toggle{background:transparent;color:var(--tfi-black);border:1px solid var(--tfi-light-grey)}#drawer-toggle:hover,#drawer-toggle[aria-expanded=true]{border-color:var(--tfi-orange)}#drawer-toggle[aria-expanded=true]{background:var(--tfi-cream)}.ledger-group{margin:.4rem 0}.ledger-group h5{margin:.3rem 0 .1rem;font-size:.78rem;text-transform:uppercase;color:var(--tfi-dark-grey)}.ledger-item{padding:.25rem 0;border-top:1px solid var(--tfi-light-grey)}.ledger-item small{display:block;color:var(--tfi-dark-grey)}.slip-form{display:flex;flex-direction:column;gap:.35rem;margin-top:1rem}.slip-form label{display:flex;flex-direction:column;gap:.1rem}.slip-form input,.slip-form textarea{font:inherit;padding:.3rem .45rem;border:1px solid var(--tfi-light-grey);border-radius:4px}.chat-actions a[hidden]{display:none}
+.self-graph-wrap{margin:.6rem 0}.self-graph-wrap>summary{cursor:pointer;font-weight:600}.self-graph h2{font-size:1rem}.self-graph .graph-wrap{overflow:auto;border:1px solid var(--tfi-light-grey);padding:.4rem}.self-graph .graph-wrap svg{max-width:100%;height:auto}.self-graph pre{overflow:auto;font-size:.8rem}.ledger-panel{margin:1rem 0}.goal-loop{margin:.4rem 0}.goal-loop [hidden]{display:none}.grade{display:inline-block;padding:.05rem .45rem;border-radius:999px;font-size:.75rem;font-weight:700;border:1px solid var(--tfi-light-grey)}.grade-progress{background:var(--tfi-green, #3a7d44);color:#171426;border-color:transparent}.grade-verified_wait{background:var(--tfi-cream)}.grade-no_progress{background:var(--tfi-yellow);border-color:transparent}.grade-blocked{background:var(--tfi-red);color:var(--tfi-white);border-color:transparent}.goal-subgoals-head{margin:.8rem 0 .2rem;font-size:.9rem}.goal-subgoals{margin:.2rem 0 .6rem;padding-left:2rem}.burndown-head{display:flex;gap:.6rem;align-items:baseline;margin-top:.6rem}.burndown-head h4{margin:0;font-size:.9rem}.burndown{width:100%;min-height:2rem;margin-bottom:.6rem}.ledger-table{width:100%;border-collapse:collapse;font-size:.85rem}.ledger-table th,.ledger-table td{padding:.25rem .4rem;border-bottom:1px solid var(--tfi-light-grey);text-align:left;vertical-align:middle}.ledger-table .num{text-align:right;font-variant-numeric:tabular-nums}.ledger-table tr.untracked{opacity:.55}.ledger-open{all:unset;cursor:pointer;color:var(--tfi-blue);text-decoration:underline}.sparkline{vertical-align:middle;margin-right:.4rem;color:var(--tfi-orange)}.ledger-rows{margin-top:.6rem;font-size:.85rem}.ledger-change{list-style:none;padding:0;margin:.3rem 0}.ledger-change .removed{color:var(--tfi-dark-grey)}.ledger-change .added{color:var(--tfi-orange)}.ledger-row-list{max-height:16rem;overflow:auto;font-family:monospace}.ledger-plan{margin:.25rem 0}.masthead{margin-bottom:.35rem}.masthead-title{flex:1;min-width:12rem;margin:0;font-size:1.15rem;line-height:1.2;overflow-wrap:anywhere}body:has(#chat-pane:not([hidden])) .masthead-title{cursor:pointer}
+.sidebar-live{margin:.2rem 0 .6rem .5rem;font-size:.82rem}.sidebar-live .agent-row{padding:.45rem .3rem}.flow-lead{margin:.6rem 0}.flow-goal-section{margin:1rem 0}.flow-goal-section h3{font-size:1rem;margin:0 0 .3rem}.flow-goal{line-height:1.45;padding:.2rem .8rem;border-left:3px solid var(--tfi-orange);background:var(--tfi-white)}.flow-goal p,.flow-goal ul,.flow-goal ol{margin:.5rem 0}.flow-status{margin:.4rem 0 1rem;color:var(--tfi-dark-grey)}.ledger-more,.task-queue{margin:.8rem 0}.ledger-more>summary,.task-queue>summary{cursor:pointer}.task-queue>summary h3{display:inline;font-size:1rem}.agent-list h2{font-size:1rem;margin:.2rem 0}.agent-list h2 small{font-size:.8rem;font-weight:400}.agent-list>p{font-size:.75rem}.agent-row{display:flex;flex-direction:column;gap:.1rem;padding:.65rem .4rem;color:inherit;text-decoration:none;border-top:1px solid var(--tfi-light-grey);overflow-wrap:anywhere}.agent-row:hover,.agent-row.selected{background:var(--tfi-cream)}.agent-row strong{font-weight:600}.agent-row small{font-size:.75rem;color:var(--tfi-dark-grey)}.agent-row .agent-activity{color:var(--tfi-orange-dark)}.agent-row.needs-attention{border-left:4px solid var(--tfi-yellow);padding-left:.55rem}.agent-row-head{display:flex;align-items:baseline;justify-content:space-between;gap:.4rem}.agent-tree{margin-left:.5rem;padding-left:.6rem;border-left:2px solid var(--tfi-light-grey)}.agent-group{margin:.7rem 0 .1rem;font-size:.72rem;letter-spacing:.04em;text-transform:uppercase;color:var(--tfi-dark-grey)}.agent-attention{flex:none;color:var(--tfi-orange-dark);font-size:.7rem;font-weight:bold}.history{margin-top:1.3rem;font-size:.85rem}.history summary{cursor:pointer}.conversation{min-width:0;padding:.4rem 0 1rem;display:flex;flex-direction:column;flex:1 0 auto}.overview{width:100%}.overview-head{display:flex;align-items:start;justify-content:space-between;gap:1rem}.overview h2{font-size:1.35rem;margin:.2rem 0}.eyebrow{margin:0;color:var(--tfi-dark-grey);font-size:.75rem}.muted{color:var(--tfi-dark-grey)}.needs-you{border-left:4px solid var(--tfi-yellow);padding-left:.7rem}@media(max-width:700px){.conversation{padding-left:0}.play-control{align-items:flex-start;flex-direction:column;gap:.75rem}}
+.chat-actions{display:flex;align-items:center;gap:.8rem}.chat-tools-toggle{display:inline-flex;align-items:center;gap:.35rem;font-size:.8rem;color:var(--tfi-dark-grey);white-space:nowrap}.chat-tools-toggle select{font:inherit;padding:.15rem .3rem}
+.focus-ledgers{width:100%;border-collapse:collapse;margin:.2rem 0}.focus-ledgers th,.focus-ledgers td{text-align:left;padding:.15rem .3rem;border-bottom:1px solid var(--tfi-light-grey)}.focus-ledgers td+td,.focus-ledgers th+th{text-align:right}#drawer-toggle{background:transparent;color:var(--tfi-black);border:1px solid var(--tfi-light-grey)}#drawer-toggle:hover,#drawer-toggle[aria-expanded=true]{border-color:var(--tfi-orange)}#drawer-toggle[aria-expanded=true]{background:var(--tfi-cream)}.ledger-group{margin:.4rem 0}.ledger-group h5{margin:.3rem 0 .1rem;font-size:.78rem;text-transform:uppercase;color:var(--tfi-dark-grey)}.ledger-item{padding:.25rem 0;border-top:1px solid var(--tfi-light-grey)}.ledger-item small{display:block;color:var(--tfi-dark-grey)}.slip-form{display:flex;flex-direction:column;gap:.35rem;margin-top:1rem}.slip-form label{display:flex;flex-direction:column;gap:.1rem}.slip-form input,.slip-form textarea{font:inherit;padding:.3rem .45rem;border:1px solid var(--tfi-light-grey);border-radius:4px}.drawer-assignment{margin-bottom:.8rem;padding-bottom:.6rem;border-bottom:1px solid var(--tfi-light-grey)}.drawer-assignment:empty{display:none}.drawer-prompt{margin:.5rem 0 .2rem}.drawer-prompt>summary{cursor:pointer;font-weight:600;color:var(--tfi-black)}.drawer-prompt pre{margin:.4rem 0 0;padding:.55rem .65rem;background:var(--tfi-cream);border:1px solid var(--tfi-light-grey);border-radius:4px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto;font-size:.76rem}
 .task-queue{margin:1.5rem 0 1rem}.queue-head{display:flex;align-items:baseline;justify-content:space-between;gap:1rem}.queue-head h3{font-size:1rem;margin:0}.queue-head .muted{font-size:.78rem}.queue-graph{overflow:auto;max-height:62vh;margin-top:.55rem}.queue-graph svg{display:block;max-width:none}.queue-graph g.task-node{cursor:pointer}.queue-graph g.task-node:hover path,.queue-graph g.task-node.selected path{stroke-width:2.7}.queue-detail{border-top:1px solid var(--tfi-light-grey);padding:.7rem 0;overflow-wrap:anywhere}.queue-detail h4{font-size:.9rem;margin:0}.queue-detail p{font-size:.8rem;margin:.35rem 0;line-height:1.4}.queue-detail-state{color:var(--tfi-orange-dark);font-weight:600}.queue-detail a{font-size:.8rem}
 </style>{% endblock %}

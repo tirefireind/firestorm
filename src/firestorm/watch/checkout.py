@@ -7,20 +7,24 @@ so the second review in a slot starts warm.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import Any
 
 from firestorm.watch.forgejo import PullRequest
 
 _COMMIT_ID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _MERGE_CACHE_SIZE = 512
+_MERGE_FETCH_RETRY_SECONDS = 30
 
 
 def legacy_refresh_branch(ref: str) -> bool:
@@ -30,6 +34,21 @@ def legacy_refresh_branch(ref: str) -> bool:
 
 class CheckoutError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class ResumeCheckout:
+    """Identity of a retained local workspace, never evidence of branch ownership."""
+
+    path: str
+    git_dir: str
+    worktree_id: tuple[int, int]
+    git_dir_id: tuple[int, int]
+    branch: str
+    sha: str
+
+    def checkpoint(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True)
 
 
 @dataclass(frozen=True)
@@ -45,6 +64,14 @@ class Fetched:
         return self.fork_sha or self.merge_base
 
 
+def patch_id(run: Callable[..., str], commits: str, paths: tuple[str, ...]) -> str:
+    patch = run(
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--unified=0",
+        commits, "--", *paths,
+    )
+    return run("patch-id", "--verbatim", stdin=patch).partition(" ")[0]
+
+
 class ReviewCheckout:
     def __init__(self, root: Path, clone_url: str, *, timeout: float = 1800) -> None:
         self.root = root
@@ -52,10 +79,16 @@ class ReviewCheckout:
         self.clone_url = clone_url
         self.timeout = timeout
         self._merge_checks: dict[tuple[str, str], bool] = {}
-        self._merge_fetches: dict[tuple[int, str, str], None] = {}
+        self._merge_fetch_retry_at: dict[tuple[int, str, str], float] = {}
 
     def _git_process(
-        self, *args: str, cwd: Path | None = None, index: Path | None = None, skip_lfs: bool = False
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        index: Path | None = None,
+        skip_lfs: bool = False,
+        timeout: float | None = None,
+        stdin: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         if skip_lfs:
@@ -66,9 +99,10 @@ class ReviewCheckout:
             return subprocess.run(
                 ["git", *args],
                 cwd=cwd or self.repo,
+                input=stdin,
                 text=True,
                 capture_output=True,
-                timeout=self.timeout,
+                timeout=self.timeout if timeout is None else timeout,
                 check=False,
                 env=env,
             )
@@ -135,6 +169,28 @@ class ReviewCheckout:
         limit = 200_000
         return {"from_sha": old, "to_sha": new, "files": paths, "text": diff[:limit], "truncated": len(diff) > limit}
 
+    def review_patches_match(self, original: tuple[str, str], current: tuple[str, str]) -> bool:
+        """Recheck a full patch when an older equivalent rebase lacks a saved source fork."""
+        if not all(_COMMIT_ID.fullmatch(sha) for sha in (*original, *current)):
+            return False
+
+        def run(*args: str, stdin: str | None = None) -> str:
+            result = self._git_process(*args, stdin=stdin, timeout=45)
+            if result.returncode:
+                raise CheckoutError(f"git {args[0]} failed while checking the review patch")
+            return result.stdout
+
+        return patch_id(run, "..".join(original), ()) == patch_id(run, "..".join(current), ())
+
+    def review_diff(self, old: str, new: str, option: str) -> subprocess.CompletedProcess[str]:
+        """Run a read-only snapshot check against the pinned pair in the mirror."""
+        if not _COMMIT_ID.fullmatch(old) or not _COMMIT_ID.fullmatch(new):
+            raise CheckoutError("a review diff needs two commit IDs")
+        options = {"stat": ("--stat", "--stat-count=118"), "check": ("--check",)}
+        return self._git_process(
+            "--no-pager", "diff", "--no-ext-diff", "--no-textconv", *options[option], old, new, "--", timeout=3
+        )
+
     def merges_cleanly(self, base_sha: str, head_sha: str) -> bool | None:
         """Check exact commits in the mirror without changing a ref, index, or worktree."""
         pair = (base_sha, head_sha)
@@ -158,25 +214,29 @@ class ReviewCheckout:
         return clean
 
     def pull_merges_cleanly(self, pr: PullRequest, trusted_ref: str) -> bool | None:
-        """Fetch missing objects once and verify the immutable pair the forge reported."""
+        """Verify the immutable pair, throttling fetches while its objects are missing."""
         pair = (pr.base_sha, pr.head_sha)
         result = self.merges_cleanly(*pair)
         if result is not None or not all(_COMMIT_ID.fullmatch(sha) for sha in pair):
             return result
         key = (pr.number, *pair)
-        if key in self._merge_fetches:
+        retry_at = self._merge_fetch_retry_at.get(key)
+        if retry_at is not None and monotonic() < retry_at:
             return None
         try:
             for sha in pair:
                 self._git("cat-file", "-e", f"{sha}^{{commit}}")
         except CheckoutError:
-            if len(self._merge_fetches) >= _MERGE_CACHE_SIZE:
-                self._merge_fetches.pop(next(iter(self._merge_fetches)))
-            self._merge_fetches[key] = None
             try:
                 self.fetch(pr.number, pr.base_ref, trusted_ref)
             except CheckoutError:
                 return None
+            finally:
+                # A transport failure or a fetch that saw newer refs isn't a verdict
+                # on this pair. Retry missing objects later, not on every caller's check.
+                if key not in self._merge_fetch_retry_at and len(self._merge_fetch_retry_at) >= _MERGE_CACHE_SIZE:
+                    self._merge_fetch_retry_at.pop(next(iter(self._merge_fetch_retry_at)))
+                self._merge_fetch_retry_at[key] = monotonic() + _MERGE_FETCH_RETRY_SECONDS
             return self.merges_cleanly(*pair)
         return None
 
@@ -253,6 +313,18 @@ class ReviewCheckout:
         """One file as it stands at a commit. Raises CheckoutError where it does not exist."""
         return self._git("show", f"{sha}:{path}")
 
+    def review_doc(self, sha: str, path: str) -> str:
+        """Read a trusted blob verbatim for the prompt, without consulting the worktree."""
+        done = self._git_process("--no-pager", "show", f"{sha}:{path}", timeout=3)
+        if done.returncode:
+            raise CheckoutError(f"could not read trusted document {path}")
+        return done.stdout
+
+    def has_blob(self, sha: str, path: str) -> bool:
+        """Check the pinned Git tree, never the reviewed worktree."""
+        result = self._git_process("cat-file", "-t", f"{sha}:{path}")
+        return result.returncode == 0 and result.stdout.strip() == "blob"
+
     def remote_branch(self, name: str) -> str | None:
         """Where the forge has a branch, if it has it: a repair's branch an earlier attempt pushed."""
         self.ensure_clone()
@@ -264,6 +336,24 @@ class ReviewCheckout:
             return None
         refs = self._git("for-each-ref", "--format=%(refname) %(objectname)", ref)
         return dict(line.split(" ", 1) for line in refs.splitlines()).get(ref)
+
+    def import_wip_once(self, source: Path, namespace: str) -> None:
+        """Carry saved WIP into a split worker clone without importing the chat's branches."""
+        receipt = self.repo / "firestorm-wip-imported"
+        if receipt.is_file() or not (source / "HEAD").is_file():
+            return
+        self.ensure_clone()
+        refs = self._git("for-each-ref", "--format=%(refname)", namespace, cwd=source).splitlines()
+        existing = set(self._git("for-each-ref", "--format=%(refname)", namespace).splitlines())
+        missing = [f"{ref}:{ref}" for ref in refs if ref not in existing]
+        if missing:
+            self._git("fetch", "--atomic", "--no-tags", "--no-write-fetch-head", "--", str(source), *missing)
+        # Retry a failed import on the next sweep. Once done, don't resurrect refs
+        # that the menders subsequently clear, even if the dispatcher restarts.
+        try:
+            receipt.touch()
+        except OSError as exc:
+            raise CheckoutError(f"could not record the saved WIP import: {exc}") from exc
 
     def save_wip(self, worktree: Path, trunk_sha: str, ref: str) -> str | None:
         """Save the working tree and its commit history without touching the runner's index or branch."""
@@ -301,18 +391,20 @@ class ReviewCheckout:
             self._git("update-ref", "-d", ref)
 
     def drop_branch(self, name: str) -> None:
-        """Forget a local branch an earlier attempt left. A slot an earlier activation left
-        on that branch is detached first: every worktree of this clone is one of its slots,
-        and the next activation in it resets it anyway."""
+        """Forget a local branch an earlier attempt left. Detach only reusable slots,
+        which the next activation resets anyway; other worktrees may hold unpublished work."""
         try:
             self._git("show-ref", "--verify", "--quiet", f"refs/heads/{name}")
         except CheckoutError:
             return
         worktree = None
-        for line in self._git("worktree", "list", "--porcelain").splitlines():
-            if line.startswith("worktree "):
-                worktree = Path(line[len("worktree ") :])
-            elif line == f"branch refs/heads/{name}" and worktree is not None:
+        slots = (self.root / "slots").resolve()
+        for field in self._git("worktree", "list", "--porcelain", "-z").split("\0"):
+            if field.startswith("worktree "):
+                worktree = Path(field[len("worktree ") :])
+            elif field == f"branch refs/heads/{name}" and worktree is not None:
+                if worktree.resolve().parent != slots:
+                    raise CheckoutError(f"refusing to drop {name}: it is checked out outside a reusable slot")
                 self._git("checkout", "--force", "--detach", cwd=worktree)
         self._git("branch", "-D", name)
 
@@ -334,13 +426,18 @@ class ReviewCheckout:
             parent.chmod(parent.stat().st_mode | stat.S_IRWXU)
             function(name)
 
+        if path == self.root / "head" and (path / ".git").is_file():
+            # Keep the final committed tip reachable after normal runner teardown.
+            # Do not snapshot dirty files; forks copy committed state only.
+            head = self._git("rev-parse", "--verify", "HEAD^{commit}", cwd=path)
+            self._git("update-ref", "refs/firestorm/saved-head", head)
         if path.exists() or path.is_symlink():
             shutil.rmtree(path, onexc=writable)
         if (self.repo / "HEAD").is_file():
             self._git("worktree", "prune")
 
-    def checkout_session(self, path: Path, branch: str, sha: str) -> Path:
-        """Start a conversation on its own branch or recover its worktree with its edits intact."""
+    def checkout_session(self, path: Path, branch: str, sha: str, *, owned: tuple[str, ...] = ()) -> Path:
+        """Start a conversation or retain its worktree on any of its recorded PR branches."""
         self.ensure_clone()
         if not (path / ".git").is_file():
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -351,9 +448,91 @@ class ReviewCheckout:
                 self._git("worktree", "add", "-b", branch, str(path), sha)
             else:
                 self._git("worktree", "add", str(path), branch)
-        if self._git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=path) != branch:
-            raise CheckoutError(f"conversation worktree is no longer on {branch}")
+        if self.session_branch(path) not in (branch, *owned):
+            raise CheckoutError(f"conversation worktree is not on a recorded branch (expected {branch})")
         return path
+
+    def session_branch(self, path: Path) -> str:
+        return self._git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=path)
+
+    def resume_checkout(self, path: Path) -> ResumeCheckout:
+        """Inspect the managed head in place, without fetching, refreshing the index, or running filters."""
+
+        def read_git(*args: str) -> str:
+            result = self._git_process(
+                "--no-optional-locks", "--no-lazy-fetch", "-c", "core.fsmonitor=false", *args, cwd=path, timeout=2
+            )
+            if result.returncode:
+                if args[0] == "symbolic-ref" and result.returncode == 1:
+                    raise CheckoutError("HEAD is detached")
+                raise CheckoutError(f"Git could not verify the workspace ({args[0]})")
+            return result.stdout.rstrip("\n")
+
+        try:
+            gitfile = path / ".git"
+            marker = "gitdir: "
+            if (
+                path != self.root / "head"
+                or path.is_symlink()
+                or not path.is_dir()
+                or gitfile.is_symlink()
+                or not gitfile.is_file()
+            ):
+                raise CheckoutError("managed worktree is missing or has been replaced")
+            entry = gitfile.read_text().rstrip("\n")
+            admin_root = self.repo / "worktrees"
+            git_dir = (path / entry.removeprefix(marker)).resolve()
+            if (
+                not entry.startswith(marker)
+                or self.repo.is_symlink()
+                or admin_root.is_symlink()
+                or git_dir.parent != admin_root.resolve()
+                or (admin_root / git_dir.name).is_symlink()
+                or not git_dir.is_dir()
+                or (git_dir / (git_dir / "commondir").read_text().rstrip("\n")).resolve() != self.repo.resolve()
+                or (git_dir / (git_dir / "gitdir").read_text().rstrip("\n")).resolve() != gitfile.resolve()
+            ):
+                raise CheckoutError("worktree is not registered to its managed repository")
+            if read_git(
+                "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"
+            ).splitlines() != [str(path.resolve()), str(git_dir), str(self.repo.resolve())]:
+                raise CheckoutError("Git does not resolve to the managed worktree and repository")
+            if any((git_dir / name).exists() for name in ("index.lock", "HEAD.lock")):
+                raise CheckoutError("Git has a workspace lock")
+            if any(
+                (git_dir / name).exists()
+                for name in (
+                    "rebase-merge",
+                    "rebase-apply",
+                    "MERGE_HEAD",
+                    "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD",
+                    "BISECT_START",
+                    "sequencer",
+                )
+            ):
+                raise CheckoutError("a merge, rebase, or other Git operation is in progress")
+            if read_git("ls-files", "--unmerged"):
+                raise CheckoutError("the index has unresolved conflicts")
+            ref = read_git("symbolic-ref", "--quiet", "--no-recurse", "HEAD")
+            if not ref.startswith("refs/heads/"):
+                raise CheckoutError("HEAD does not point to a local branch")
+            sha = read_git("rev-parse", "--verify", "HEAD^{commit}")
+            if not _COMMIT_ID.fullmatch(sha) or read_git("show-ref", "--verify", "--hash", ref) != sha:
+                raise CheckoutError("the local branch tip is not a verifiable commit")
+            worktree, admin = path.stat(), git_dir.stat()
+            return ResumeCheckout(
+                str(path),
+                str(git_dir),
+                (worktree.st_dev, worktree.st_ino),
+                (admin.st_dev, admin.st_ino),
+                ref.removeprefix("refs/heads/"),
+                sha,
+            )
+        except CheckoutError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise CheckoutError("managed worktree identity could not be verified") from exc
 
     def checkout_at(self, path: Path, sha: str, *, skip_lfs: bool = False) -> Path:
         """Put one commit in a worktree of this clone at `path`, discarding whatever was left there."""

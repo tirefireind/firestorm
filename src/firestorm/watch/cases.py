@@ -10,13 +10,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from firestorm._watch_queries import MendCase, Queries, WatchCase
+from firestorm._watch_queries import MendCase, PrStatusProjection, Queries, WatchCase
 
 from firestorm.connections import read_only
 from firestorm.flows.ledgers import delta
+from firestorm.mailbox import Mailbox
+from firestorm.pr_events import exact_sha, location, revision
 from firestorm.statechart import DecisionTrace
 from firestorm.watch.audit import ResourceAudit, pull_resource
 from firestorm.watch.config import SUPERVISOR_BUCKETS
+from firestorm.watch.finding_similarity import Finding, FindingMatch, PriorFinding
+from firestorm.watch.forgejo import PullRequest
 from firestorm.watch.ledger_tracking import LedgerTracking
 from firestorm.watch.mend_policy import MendView
 from firestorm.watch.policy import REVIEWER, SETTLING, CaseView
@@ -44,6 +48,13 @@ def _stamp(now: datetime) -> str:
     return now.astimezone(timezone.utc).isoformat()
 
 
+def _forge_stamp(value: datetime | None) -> str | None:
+    """A time the forge reported, if it reported one. Forge times are UTC, aware or not."""
+    if not isinstance(value, datetime):
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
+
+
 def _when(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
@@ -55,10 +66,106 @@ class WatchStore:
         self.q = Queries(db)
         if migrate:
             self.q.migrate()
+        self.mailbox = Mailbox(db, migrate=migrate)
         self.mends = MendCases(self)
+
+    def branch_owner(self, web: Any, repo_key: str, project: str, branch: str) -> str | None:
+        """Resolve one authoritative branch assignment; a shared login cannot disambiguate two."""
+        candidates = []
+        for row in self.q.supervisor_branch_owners(branch=branch):
+            job = web.job(row.watch_id)
+            if job and job["state"] != "archived" and web.job_repository(row.watch_id) == (
+                repo_key.removesuffix(f"/{project}"), project,
+            ):
+                candidates.append(row.watch_id)
+        return candidates[0] if len(candidates) == 1 else None
+
+    def observe_pr_owner(self, web: Any, repo_key: str, project: str, pr: PullRequest) -> str | None:
+        if (pr.head_repo, pr.base_repo) != (project, project):
+            return None
+        known = web.q.pr_owner(repo=repo_key, pr_number=pr.number)
+        if known:
+            web.observe_owned_pr(repo_key, pr)
+            return known.owner_job_id
+        if owner := self.branch_owner(web, repo_key, project, pr.head_ref):
+            return web.register_pr_ownership(repo_key, pr, owner)
+        return None
 
     def pull_held(self, repo_key: str, number: int, *, except_activation: str | None = None) -> bool:
         return self.q.active_pull_hold(resource=pull_resource(repo_key, number), holder=except_activation) is not None
+
+    def prior_review_findings(self, repo: str, pr: int, head_sha: str, space: str) -> list[PriorFinding]:
+        return [
+            PriorFinding(
+                Finding(row.headline, row.body_text, tuple(json.loads(row.files_json))),
+                row.review_id, row.head_sha, tuple(json.loads(row.embedding_json)),
+            )
+            for row in self.q.prior_review_findings(repo=repo, pr_number=pr, head_sha=head_sha, embedding_space=space)
+        ]
+
+    def record_review_findings(
+        self,
+        repo: str,
+        pr: int,
+        head_sha: str,
+        review_id: int,
+        findings: list[Finding],
+        vectors: list[tuple[float, ...]] | None,
+        space: str | None,
+        now: datetime,
+    ) -> None:
+        with self.db:
+            for index, finding in enumerate(findings):
+                self.q.insert_review_finding(
+                    repo=repo, pr_number=pr, head_sha=head_sha, review_id=review_id,
+                    finding_index=index, headline=finding.headline, body_text=finding.body_text,
+                    files_json=json.dumps(finding.files), embedding_json=json.dumps(vectors[index]) if vectors else None,
+                    embedding_space=space if vectors else None, recorded_at=_stamp(now),
+                )
+
+    def record_review_finding_rejection(
+        self, watch_id: str, repo: str, case: Any, match: FindingMatch, now: datetime
+    ) -> dict[str, Any]:
+        with self.db:
+            self.q.insert_review_finding_rejection(
+                activation_id=case.activation_id, watch_id=watch_id, repo=repo, pr_number=case.pr, head_sha=case.head_sha,
+                detail_json=json.dumps({"head_sha": case.head_sha, **asdict(match)}), recorded_at=_stamp(now),
+            )
+        return self.review_finding_rejection(case.activation_id)
+
+    def review_finding_rejection(self, activation_id: str) -> dict[str, Any] | None:
+        record = self.q.review_finding_rejection(activation_id=activation_id)
+        return json.loads(record.detail_json) if record else None
+
+    def projected_status(self, watch_id: str, repo: str, pr: PullRequest, context: str) -> PrStatusProjection | None:
+        return self.q.pr_status_projection(
+            watch_id=watch_id, repo=repo, pr=pr.number, head_sha=pr.head_sha, context=context
+        )
+
+    def record_projected_status(
+        self,
+        watch_id: str,
+        repo: str,
+        pr: PullRequest,
+        context: str,
+        *,
+        state: str,
+        description: str,
+        target_url: str | None,
+        now: datetime,
+    ) -> None:
+        with self.db:
+            self.q.put_pr_status_projection(
+                watch_id=watch_id,
+                repo=repo,
+                pr=pr.number,
+                head_sha=pr.head_sha,
+                context=context,
+                state=state,
+                description=description,
+                target_url=target_url,
+                updated_at=_stamp(now),
+            )
 
     def _close_transition(self, watch_id: str, chart: str, entity_key: str, stamp: str) -> None:
         open_row = self.q.open_state_transition(watch_id=watch_id, chart=chart, entity_key=entity_key)
@@ -113,9 +220,15 @@ class WatchStore:
         now: datetime,
         *,
         phase: str = "settled",
+        decision_slot: str = "turn",
+        invoked_from: str | None = None,
+        target_scope: tuple[str, str] | None = None,
     ) -> None:
         with self.db:
-            self._record_decision(watch_id, entity_key, revision, trace, _stamp(now), phase=phase)
+            self._record_decision(
+                watch_id, entity_key, revision, trace, _stamp(now), phase=phase,
+                decision_slot=decision_slot, invoked_from=invoked_from, target_scope=target_scope,
+            )
 
     def _record_decision(
         self,
@@ -126,15 +239,30 @@ class WatchStore:
         stamp: str,
         *,
         phase: str = "settled",
+        decision_slot: str = "turn",
+        invoked_from: str | None = None,
+        target_scope: tuple[str, str] | None = None,
     ) -> None:
         if trace is None:
             return
+        observation_json = trace.observation_json
+        if observation_json is not None:
+            observation = json.loads(observation_json)
+            observation["decision_slot"] = decision_slot
+            observation["target_scope"] = target_scope
+            if invoked_from is not None:
+                observation["invoked_from"] = invoked_from
+            observation_json = json.dumps(observation, separators=(",", ":"))
         path = json.dumps(trace.path, separators=(",", ":"))
         key = {"watch_id": watch_id, "chart": trace.chart, "entity_key": entity_key, "phase": phase}
-        before = self.q.latest_decision_trace(**key)
-        new = (revision, trace.digest, path, trace.exit, trace.action)
-        if before and (before.revision, before.digest, before.path, before.exit_kind, before.effect) == new:
-            return
+        # A snapshot is an observation at this time, even when its inputs/outcome repeat.
+        # Deduplicating it would leave holes in --since windows and retention coverage.
+        if trace.observation_json is None:
+            before = self.q.latest_decision_trace(**key)
+            if before and (
+                before.revision, before.digest, before.path, before.exit_kind, before.effect, before.observation_json
+            ) == (revision, trace.digest, path, trace.exit, trace.action, None):
+                return
         self.q.insert_decision_definition(chart=trace.chart, digest=trace.digest, definition_json=trace.definition)
         self.q.insert_decision_trace(
             **key,
@@ -144,7 +272,15 @@ class WatchStore:
             exit_kind=trace.exit,
             effect=trace.action,
             observed_at=stamp,
+            observation_json=observation_json,
         )
+
+    def prune_observations(self, now: datetime, *, retention: timedelta = timedelta(days=30)) -> int:
+        """Expire replay inputs, not the existing path/exit telemetry or its definitions."""
+        if retention <= timedelta(0):
+            raise ValueError("observation retention must be positive")
+        with self.db:
+            return self.q.prune_decision_observations(before=_stamp(now - retention))
 
     def ensure(self, watch_id: str) -> None:
         with self.db:
@@ -154,9 +290,39 @@ class WatchStore:
         row = self.q.watch_row(watch_id=watch_id)
         return _when(row.last_sweep_at) if row else None
 
-    def record_sweep(self, watch_id: str, *, reason: str, error: str | None, now: datetime) -> None:
+    def sweep_watermark(self) -> tuple[int, int]:
+        row = self.q.feed_watermark()
+        return row.trace_id, row.transition_id
+
+    def record_sweep(
+        self,
+        watch_id: str,
+        *,
+        reason: str,
+        error: str | None,
+        now: datetime,
+        watermark: tuple[int, int] | None = None,
+        triggers: tuple[str, ...] = (),
+        released: bool = False,
+    ) -> None:
         with self.db:
-            self.q.record_sweep(watch_id=watch_id, at=_stamp(now), reason=reason, error=error)
+            at = _stamp(now)
+            self.q.record_sweep(watch_id=watch_id, at=at, reason=reason, error=error)
+            trace_id, transition_id = watermark if watermark is not None else self.sweep_watermark()
+            traces = self.q.feed_sweep_traces(watch_id=watch_id, trace_id=trace_id)
+            changed = traces.first_trace is not None or self.q.feed_sweep_changed(
+                watch_id=watch_id, transition_id=transition_id
+            ) is not None
+            self.q.insert_watch_sweep_event(
+                watch_id=watch_id,
+                at=at,
+                reason=reason,
+                error=error,
+                noop=int(reason in {"interval", "flow_replay"} and not (error or changed or released or triggers)),
+                triggers=json.dumps(triggers),
+                first_trace=traces.first_trace,
+                last_trace=traces.last_trace,
+            )
 
     def observe_head(self, watch_id: str, pr: int, head_sha: str, now: datetime) -> datetime:
         with self.db:
@@ -172,9 +338,19 @@ class WatchStore:
     def case(self, activation_id: str) -> WatchCase | None:
         return self.q.watch_case(activation_id=activation_id)
 
-    def views(self, watch_id: str, pr: int, head_sha: str) -> list[CaseView]:
+    def review_workflow(self, activation_id: str) -> Any:
+        future = self.q.workflow_future(activation_id=activation_id)
+        return self.q.workflow_run_by_id(id=future.run_id) if future else None
+
+    def views(self, watch_id: str, pr: int, head_sha: str, *, obsolete: frozenset[str] = frozenset()) -> list[CaseView]:
+        # A withheld repeat is terminal at this head, including for pinned turn charts that
+        # predate the gate. Give the chart its existing escalation input, not a retryable failure.
+        states = {"duplicate_finding": "no_verdict"}
         return [
-            CaseView(state=case.state, attempt=case.attempt, finished_at=_when(case.finished_at), detail=case.detail)
+            CaseView(
+                state="stale" if case.activation_id in obsolete else states.get(case.state, case.state), attempt=case.attempt,
+                finished_at=_when(case.finished_at), detail=case.detail,
+            )
             for case in self.q.ordinary_review_cases(watch_id=watch_id, pr=pr, head_sha=head_sha).fetchall()
         ]
 
@@ -204,6 +380,7 @@ class WatchStore:
         actor: dict[str, Any],
         prompt: str,
         future: tuple[str, str, str] | None = None,
+        patch_base_sha: str | None = None,
     ) -> None:
         stamp = _stamp(now)
         with self.db:
@@ -215,6 +392,7 @@ class WatchStore:
                 head_sha=head_sha,
                 base_ref=base_ref,
                 base_sha=base_sha,
+                patch_base_sha=patch_base_sha,
                 attempt=attempt,
                 slot=slot,
                 started_at=stamp,
@@ -250,9 +428,14 @@ class WatchStore:
     def finished(self, watch_id: str) -> dict[str, str | None]:
         return {row.activation_id: row.finished_at for row in self.q.finished_activations(watch_id=watch_id).fetchall()}
 
-    def record_error(self, watch_id: str, error: str | None) -> None:
+    def record_error(self, watch_id: str, error: str | None, now: datetime) -> None:
         with self.db:
             self.q.record_watch_error(watch_id=watch_id, error=error)
+            if error:
+                self.q.insert_watch_sweep_event(
+                    watch_id=watch_id, at=_stamp(now), reason="workflow_binding", error=error,
+                    noop=0, triggers="[]", first_trace=None, last_trace=None,
+                )
 
     def finish_case(
         self,
@@ -264,8 +447,12 @@ class WatchStore:
         review_id: int | None = None,
         review_url: str | None = None,
         detail: str = "",
+        cancellation_reason: str | None = None,
+        pr_detail: dict[str, Any] | None = None,
     ) -> bool:
-        if state not in {"posted", "reported", "held", "awaiting_ci", "stale", "no_verdict", "failed", "expired"}:
+        if state not in {
+            "posted", "reported", "held", "awaiting_ci", "stale", "no_verdict", "failed", "expired", "duplicate_finding",
+        }:
             raise ValueError("invalid terminal case state")
         stamp = _stamp(now)
         with self.db:
@@ -278,6 +465,7 @@ class WatchStore:
                     review_id=review_id,
                     review_url=review_url,
                     detail=detail[:600],
+                    pr_detail=json.dumps(pr_detail) if pr_detail else None,
                     finished_at=stamp,
                 )
             )
@@ -287,7 +475,7 @@ class WatchStore:
                     "review_case",
                     f"pr:{case.pr}",
                     state,
-                    f"finish:{state}",
+                    f"finish:{state}:{cancellation_reason}" if cancellation_reason else f"finish:{state}",
                     stamp,
                     terminal=state not in {"held", "awaiting_ci"},
                     force=True,
@@ -306,8 +494,9 @@ class WatchStore:
         review_id: int | None = None,
         review_url: str | None = None,
         detail: str = "",
+        pr_detail: dict[str, Any] | None = None,
     ) -> bool:
-        if state not in {"posted", "stale", "failed", "held", "awaiting_ci"}:
+        if state not in {"posted", "stale", "failed", "held", "awaiting_ci", "duplicate_finding"}:
             raise ValueError("invalid state for a held verdict")
         stamp = _stamp(now)
         with self.db:
@@ -319,6 +508,7 @@ class WatchStore:
                     review_id=review_id,
                     review_url=review_url,
                     detail=detail[:600],
+                    pr_detail=json.dumps(pr_detail) if pr_detail else None,
                     finished_at=stamp,
                 )
             )
@@ -352,13 +542,25 @@ class WatchStore:
         return self.q.open_review_requests(review_watch=review_watch).fetchall()
 
     def tell_requester(
-        self, request: Any, state: str, text: str, now: datetime, *, close: bool = False, ambient: bool = False
+        self,
+        request: Any,
+        state: str,
+        text: str,
+        now: datetime,
+        *,
+        close: bool = False,
+        ambient: bool = False,
+        root_id: str | None = None,
     ) -> None:
         """Tell whoever asked for a review what became of it, once for each thing there is to say."""
         with self.db:
             if text != request.told:
                 self.q.insert_supervisor_event(
-                    watch_id=request.requester, at=_stamp(now), text=text[:4000], ambient=int(ambient)
+                    watch_id=request.requester,
+                    at=_stamp(now),
+                    text=text[:4000],
+                    ambient=int(ambient),
+                    plan_root_id=root_id,
                 )
             if close:
                 self.q.close_review_request(id=request.id, state=state, told=text, closed_at=_stamp(now))
@@ -369,6 +571,83 @@ class WatchStore:
         """Say why a pull request in the reviewer's turn has, or has not, started."""
         with self.db:
             self.q.set_observation_reason(watch_id=watch_id, pr=pr, reason=reason[:300])
+
+    def observe_pr_heads(self, watch_id: str, forge: str, repo: str, pulls: list[PullRequest], now: datetime) -> None:
+        """Compare complete Forgejo observations, independently of review and rebase results."""
+        repo_key = f"{forge.rstrip('/')}/{repo}"
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            for pr in pulls:
+                if (
+                    pr.base_repo != repo
+                    or pr.state != "open"
+                    or pr.merged
+                    or not exact_sha(pr.head_sha)
+                    or not all((pr.head_repo, pr.head_ref, pr.base_ref))
+                ):
+                    continue
+                head = pr.head_sha.lower()
+                prior = tx.briefing_observed_head(repo_key=repo_key, pr=pr.number)
+                same_refs = prior and (prior.head_repo, prior.head_ref, prior.base_ref) == (
+                    pr.head_repo,
+                    pr.head_ref,
+                    pr.base_ref,
+                )
+                if same_refs and prior.head_sha == head:
+                    continue
+                generation = prior.generation + 1 if prior else 0
+                tx.set_briefing_observed_head(
+                    repo_key=repo_key,
+                    pr=pr.number,
+                    head_sha=head,
+                    head_repo=pr.head_repo,
+                    head_ref=pr.head_ref,
+                    base_ref=pr.base_ref,
+                    generation=generation,
+                )
+                if same_refs:
+                    tx.record_pr_feed_fact(
+                        watch_id=watch_id,
+                        pr=pr.number,
+                        at=_stamp(now),
+                        source="pr_head_changed",
+                        dedupe_key=json.dumps((repo_key, pr.number, generation)),
+                        session_id=None,
+                        detail=json.dumps(
+                            {
+                                **location(forge, repo, pr.number),
+                                **revision(pr),
+                                "head_sha": head,
+                                "previous_head_sha": prior.head_sha,
+                                "new_head_sha": head,
+                                "outcome": "head_changed",
+                                "action_required": False,
+                                "summary": f"Change pushed · PR #{pr.number}",
+                            }
+                        ),
+                    )
+
+    def record_pr_feed_fact(
+        self, watch_id: str, pr: int, now: datetime, source: str, key: Any, detail: dict[str, Any],
+        *, session_id: str | None = None,
+    ) -> None:
+        self.q.record_pr_feed_fact(
+            watch_id=watch_id, pr=pr, at=_stamp(now), source=source, detail=json.dumps(detail),
+            dedupe_key=json.dumps(key), session_id=session_id,
+        )
+
+    def record_review_merge(self, watch_id: str, pr: Any, now: datetime, *, method: str | None = None) -> None:
+        with self.db:
+            self.q.record_review_merge(
+                watch_id=watch_id,
+                pr=pr.number,
+                head_sha=pr.head_sha,
+                base_ref=pr.base_ref,
+                observed_at=_stamp(now),
+                method=method,
+                title=getattr(pr, "title", None),
+                opened_at=_forge_stamp(getattr(pr, "created_at", None)),
+                merged_at=_forge_stamp(getattr(pr, "closed_at", None)),
+            )
 
     def _pipeline_wait(self, watch_id: str, item: str, phase: str | None, stamp: str) -> None:
         self.q.finish_pipeline_wait(watch_id=watch_id, item=item, phase=phase, at=stamp)
@@ -407,7 +686,10 @@ class WatchStore:
                 self._record_transition(
                     watch_id, "review_turn", f"pr:{row['pr']}", row["turn"], row["reason"][:80] or "sweep", stamp
                 )
-                self._record_decision(watch_id, f"pr:{row['pr']}", row["head_sha"], row.get("trace"), stamp)
+                self._record_decision(
+                    watch_id, f"pr:{row['pr']}", row["head_sha"], row.get("trace"), stamp,
+                    invoked_from=row.get("invoked_from"), target_scope=row.get("target_scope"),
+                )
                 before = prior.get(row["pr"])
                 since = (
                     before.since
@@ -464,6 +746,7 @@ class WatchStore:
         return {
             "watch": asdict(row) if row else None,
             "pulls": [asdict(item) for item in self.q.observations(watch_id=watch_id).fetchall()],
+            "merges": [asdict(item) for item in self.q.review_merges(watch_id=watch_id, limit=limit).fetchall()],
             "cases": [asdict(item) for item in self.q.recent_cases(watch_id=watch_id, limit=limit).fetchall()],
             "spans": [asdict(item) for item in self.q.mend_observations(watch_id=watch_id).fetchall()],
             "repairs": [asdict(item) for item in self.q.recent_mend_cases(watch_id=watch_id, limit=limit).fetchall()],
@@ -647,6 +930,7 @@ class MendCases:
                     row.get("decision_revision", row["open_sha"]),
                     row.get("trace"),
                     stamp,
+                    invoked_from=row.get("invoked_from"), target_scope=row.get("target_scope"),
                 )
                 self.q.insert_mend_observation(
                     watch_id=watch_id,
@@ -663,7 +947,7 @@ class MendCases:
 def _read_db(path: Path | None, fn: Any) -> Any:
     if path is None or not path.is_file():
         return None
-    with closing(read_only(path)) as db:
+    with closing(read_only(path, database="dispatch")) as db:
         try:
             return fn(WatchStore(db, migrate=False))
         except sqlite3.OperationalError:
@@ -684,6 +968,22 @@ def read_supervisor_usage(path: Path | None, watch_id: str) -> dict[str, int]:
 def read_watch_status(path: Path, watch_id: str, *, limit: int = 50) -> dict[str, Any] | None:
     status = _read_db(path, lambda store: store.status(watch_id, limit=limit))
     return status if status and status["watch"] else None
+
+
+def read_project_watches(path: Path | None, job_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """A compact snapshot of a project's watches, without reading their cases or ledger history."""
+    jobs = json.dumps(job_ids)
+
+    def load(store: WatchStore) -> dict[str, dict[str, Any]]:
+        watches = {
+            row.watch_id: {**asdict(row), "turns": []} for row in store.q.project_watch_sweeps(jobs=jobs).fetchall()
+        }
+        for row in store.q.project_watch_turns(jobs=jobs).fetchall():
+            if row.watch_id in watches:
+                watches[row.watch_id]["turns"].append(asdict(row))
+        return watches
+
+    return (_read_db(path, load) or {}) if job_ids else {}
 
 
 def read_efficacy(path: Path, watch_id: str, *, limit: int = 20) -> dict[str, Any] | None:
@@ -770,10 +1070,15 @@ def record_queue(store: WatchStore, state: dict[str, Any], waiting: list[dict[st
     """Keep the admission queue's latest picture, for the console and MCP."""
     with store.db:
         store.q.put_scheduler_state(
-            **{
-                key: state[key]
-                for key in ("policy_revision", "fault", "slots", "compute", "slots_used", "compute_used", "at")
-            }
+            policy_revision=state["policy_revision"],
+            fault=state["fault"],
+            # Existing NOT NULL columns use zero for unset; valid limits are positive.
+            slots=state["slots"] or 0,
+            compute=state["compute"] or 0,
+            slots_used=state["slots_used"],
+            compute_used=state["compute_used"],
+            at=state["at"],
+            usage=json.dumps({key: state[key] for key in ("activity", "resources") if key in state}),
         )
         still_waiting = {(row["job"], row["key"]) for row in waiting if row["held"] != "its job is not running"}
         for before in store.q.scheduler_requests().fetchall():
@@ -807,10 +1112,16 @@ def record_queue(store: WatchStore, state: dict[str, Any], waiting: list[dict[st
 def read_queue(path: Path) -> dict[str, Any] | None:
     def _load(store: WatchStore) -> dict[str, Any] | None:
         state = store.q.scheduler_state()
-        return (
-            None
-            if state is None
-            else {**asdict(state), "waiting": [asdict(r) for r in store.q.scheduler_requests().fetchall()]}
-        )
+        if state is None:
+            return None
+        result = asdict(state)
+        usage = json.loads(result.pop("usage"))
+        return {
+            **result,
+            "slots": state.slots or None,
+            "compute": state.compute or None,
+            **usage,
+            "waiting": [asdict(r) for r in store.q.scheduler_requests().fetchall()],
+        }
 
     return _read_db(path, _load)

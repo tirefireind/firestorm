@@ -9,32 +9,38 @@ import logging
 import os
 import shutil
 import sqlite3
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 import jinja2
 
 from firestorm.agents import agent_id
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH
 from firestorm.bundles.actions import for_job, prime_actions
 from firestorm.bundles.binding import (
+    Resolved,
     active_manifest,
     applied_chart,
     applied_config,
-    Resolved,
+    bind_event_source,
     credential_reference,
     job_binding,
     resolve,
-    standing_targets,
+    standing_job_settings,
+    standing_target_for_job,
 )
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES, WATCH_ROLES
 from firestorm.bundles.runtime import FlowHost
-from firestorm.statechart import StateChart
+from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import DriverClient, RunnerClient
-from firestorm.storms import ARCHIVED, PAUSED, STOPPED
+from firestorm.statechart import StateChart
+from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
+from firestorm.trackers.tattle import ensure_plan_default
+from firestorm.watch import commands
 from firestorm.watch.audit import (
     ASSIGNMENT,
     CREDENTIAL,
@@ -48,13 +54,27 @@ from firestorm.watch.audit import (
 from firestorm.watch.cases import WatchStore
 from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.chit import ChitCli, ChitError, Frontier
-from firestorm.watch.config import CHIT, LEDGER, MEND, REVIEW, SUPERVISE, WatchConfig, resolve_credential, validate_source
+from firestorm.watch.ci_diagnostics import RunnerDiagnostics
+from firestorm.watch.config import (
+    CHIT,
+    LEDGER,
+    MEND,
+    REVIEW,
+    SUPERVISE,
+    TRACKER_BY_KIND,
+    WatchConfig,
+    resolve_credential,
+    validate_source,
+)
 from firestorm.watch.duty_records import observe_decision, project
-from firestorm.watch.forgejo import Forgejo, ForgejoError
+from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
+from firestorm.watch.lifecycle import seconds
 from firestorm.watch.mend import Mending
 from firestorm.watch.midden import Midden, MiddenError
 from firestorm.watch.review import Reviewing
+from firestorm.watch.review_repair import DEFAULT_REPAIR_POLICY
 from firestorm.watch.scheduler import Request, Scheduler
+from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
 from firestorm.workflow import OrchestrationWorkflow
 
@@ -62,48 +82,8 @@ from firestorm.workflow import OrchestrationWorkflow
 WORK = {REVIEW: Reviewing, MEND: Mending, LEDGER: Mending, CHIT: Frontier, SUPERVISE: Supervising}
 #: A runner may take this long to open its sockets before its absence means it is gone.
 STARTUP_GRACE = timedelta(seconds=90)
+_RUNNER_INPUT_EVENTS = {"activation_prompt", "owner_message", "firestorm_notice"}
 log = logging.getLogger(__name__)
-
-
-def _keep_operator_controls(
-    applied: WatchConfig, current: WatchConfig, *, explicit_branch_prefix: bool
-) -> WatchConfig:
-    """Carry forward execution and scope restrictions during a legacy-to-Stormfile rebind."""
-    policy = applied.policy
-    existing = current.policy
-    if applied.kind == REVIEW:
-        policy = replace(
-            policy,
-            min_pr=existing.min_pr,
-            only_pulls=existing.only_pulls,
-            max_age_seconds=existing.max_age_seconds,
-            exclude_labels=tuple(dict.fromkeys([*policy.exclude_labels, *existing.exclude_labels])),
-            max_attempts=existing.max_attempts,
-            redispatch_after_seconds=existing.redispatch_after_seconds,
-            redispatch_backoff_cap_seconds=existing.redispatch_backoff_cap_seconds,
-        )
-    elif applied.kind in (MEND, LEDGER):
-        policy = replace(
-            policy,
-            branch_prefix=policy.branch_prefix if explicit_branch_prefix else existing.branch_prefix,
-            labels=existing.labels,
-            only_spans=existing.only_spans,
-            exclude_labels=existing.exclude_labels,
-            min_age_seconds=existing.min_age_seconds,
-            max_attempts=existing.max_attempts,
-            redispatch_after_seconds=existing.redispatch_after_seconds,
-            redispatch_backoff_cap_seconds=existing.redispatch_backoff_cap_seconds,
-        )
-    return replace(
-        applied,
-        policy=policy,
-        enabled=current.enabled,
-        dry_run=applied.dry_run or current.dry_run,
-        agent_token=current.agent_token,
-        max_nudges=current.max_nudges,
-        runner_secrets=current.runner_secrets,
-        readable_paths=current.readable_paths,
-    )
 
 
 def _never_started(summary: dict[str, Any]) -> bool:
@@ -141,10 +121,15 @@ class Bound:
     bundle: Any = None
     turn_chart: StateChart | None = None
     review_verdicts: Callable[..., Any] | None = None
+    on_review_verdict: Callable[..., Any] | None = None
+    max_repairs: int | None = None
     rebase_conflict_phase: Callable[..., Any] | None = None
     skills: dict[str, tuple[Path, ...]] = field(default_factory=dict)
     #: The applied bundles this revision was bound against: a new one rebinds.
     bundles: str | None = None
+    overrides: dict[str, Any] = field(default_factory=dict)
+    param_values: dict[str, Any] = field(default_factory=dict)
+    advisory_slots: tuple[str, int, int] | None = None
     #: The actions the job's head may take, written for its tool, where its Stormfile adds its own.
     actions_manifest: Path | None = None
 
@@ -194,6 +179,9 @@ class WatchService:
             )
         )
         self.runner_ready_timeout = runner_ready_timeout
+        self.idle_hibernate_seconds = seconds(self.environ, "FIRESTORM_IDLE_HIBERNATE_SECONDS", 900)
+        self._idle_heads: dict[str, tuple[int, datetime]] = {}
+        self._parking_missing_since: dict[str, datetime] = {}
         #: Admits what the sweeps offer. The dispatcher shares one across every job and
         #: admits after all of them have ticked; a service on its own admits for itself.
         self.scheduler = scheduler or Scheduler()
@@ -201,13 +189,15 @@ class WatchService:
         self.bound: Bound | None = None
         self.conversation: dict[str, Any] | None = None
         self.binding: tuple[str, ...] | None = None
-        #: The kind of source's own half: its clients, its sweep and what it does with an answer.
+        #: The source's policy and its already-authorized clients.
         self.work: Any = None
+        self.source: EventSource[Any] | None = None
         self.fault: str | None = None
         self.faulted: tuple[int, datetime] | None = None
         self.store.ensure(job_id)
         self._finished_sessions = self.store.finished(job_id)
         self._may_have_suspended = True
+        self._suspended: set[str] = set()
         self._duty_at: datetime | None = None
         self._duty_pause_state = "unknown"
         self._settled_primes: dict[str, tuple[int, float]] = {}
@@ -256,55 +246,67 @@ class WatchService:
             return self.fault
         try:
             seen = active_manifest(self.instance_root)
+            overrides = self.web_store.tunable_overrides(self.job_id, now=now) if seen and not self.conversation else {}
             if (
                 self.bound is None
                 or self.bound.graph_revision != revision
                 or self.bound.bundles != seen
+                or self.bound.overrides != overrides
                 or (settings is not None and self.bound.workflow is not None)
             ):
                 job = self.web_store.job(self.job_id) or {}
                 repository = job.get("tracker", "").partition(":")[2]
-                direct = standing_targets(self.instance_root).get(self.job_id) if seen and not self.conversation else None
-                if direct and direct[0].repo == repository and (
-                    not job.get("project_forge") or job["project_forge"] == direct[0].forgejo_url
-                ):
+                direct = None
+                if seen and not self.conversation:
+                    direct = standing_target_for_job(self.instance_root, self.job_id, job, overrides=overrides)
+                if direct:
                     if settings is None and bundle is not None:
                         settings = self.web_store.import_storm_configuration(self.job_id, bundle)
                     settings_revision = settings["revision"] if settings else revision
-                    config = direct[0]
-                    if settings and settings["kind"] == config.kind:
-                        existing = validate_source(self.job_id, settings["kind"], settings["options"])
-                        config = _keep_operator_controls(
-                            config, existing, explicit_branch_prefix=bool(direct[1].target["attr"].get("branch_prefix"))
-                        )
-                    self._bind({"revision": settings_revision}, seen=seen, native=True, direct=(config, direct[1]))
+                    config = standing_job_settings(direct, settings)
+                    self._bind(
+                        {"revision": settings_revision}, seen=seen, native=True,
+                        direct=(config, direct[1]), overrides=overrides,
+                    )
                 elif self.bound and self.bound.config.trigger_bound:
-                    self.bound = replace(self.bound, config=replace(self.config, enabled=False), bundles=seen)
+                    self.bound = replace(
+                        self.bound, config=replace(self.config, enabled=False), bundles=seen, overrides=overrides
+                    )
                 else:
                     if current is None:
                         raise ValueError("the job has no workflow")
                     if settings is None and seen and not self.conversation:
                         forge = job.get("project_forge")
-                        applied = resolve(
-                            self.instance_root,
-                            self.job_id,
-                            title=job.get("title"),
-                            repository=(forge, repository) if forge else None,
-                            invoke=job.get("tracker", "").startswith("goal:"),
+                        applied = (
+                            resolve(
+                                self.instance_root,
+                                self.job_id,
+                                title=job.get("title"),
+                                repository=(forge, repository),
+                                invoke=job.get("tracker", "").startswith("goal:"),
+                            )
+                            if forge and repository
+                            else None
                         )
                         if applied and applied.target["attr"].get("repo", {}).get("repo") == repository:
                             settings = self.web_store.import_storm_configuration(self.job_id, bundle)
-                    self._bind(settings or bundle, seen=seen, native=settings is not None)
+                    self._bind(settings or bundle, seen=seen, native=settings is not None, overrides=overrides)
             fault, self.faulted = None, None
         except (ValueError, ForgejoError, MiddenError, jinja2.TemplateError) as exc:
             fault, self.faulted = f"workflow revision cannot run: {exc}"[:300], (revision, now)
         if fault != self.fault:
             self.fault = fault
-            self.store.record_error(self.job_id, fault)
+            self.store.record_error(self.job_id, fault, now)
         return fault
 
     def _bind(
-        self, definition: dict[str, Any], *, seen: str | None, native: bool, direct: tuple[WatchConfig, Resolved] | None = None
+        self,
+        definition: dict[str, Any],
+        *,
+        seen: str | None,
+        native: bool,
+        overrides: dict[str, Any],
+        direct: tuple[WatchConfig, Resolved] | None = None,
     ) -> None:
         workflow = None
         persona_revisions = {}
@@ -336,6 +338,20 @@ class WatchService:
             persona_revisions = {role: definition["persona_refs"][role] for role in config.roles}
         environment = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
         job = self.web_store.job(self.job_id) or {}
+        repo_spec = (
+            {
+                "kind": "git_repo",
+                "name": config.repo.split("/")[-1],
+                "forge": config.forgejo_url.rstrip("/"),
+                "repo": config.repo,
+                "clone": config.clone_url,
+                "trusted_ref": config.trusted_ref,
+            }
+            if config.repo and config.forgejo_url
+            else None
+        )
+        repo_key = (config.forgejo_url.rstrip("/"), config.repo) if config.repo and config.forgejo_url else None
+        # Detached conversations never bind to a project's storm template or attach a storm graph.
         found = (
             job_binding(
                 self.instance_root,
@@ -344,17 +360,15 @@ class WatchService:
                 title=job.get("title"),
                 minions=config.minions if config.kind == SUPERVISE and not config.interactive else None,
                 interactive=config.interactive,
-                repository=(
-                    (config.forgejo_url.rstrip("/"), config.repo)
-                    if native or config.interactive or self.conversation
-                    else None
-                ),
+                repository=repo_key,
+                project_repo=repo_spec,
                 template=config.template,
-                project_default=self.conversation is not None,
+                project_default=False,
                 invoke=config.kind == SUPERVISE and not config.interactive,
                 resolved=direct[1] if direct else None,
+                overrides=overrides,
             )
-            if seen
+            if seen and not self.conversation
             else None
         )
         if config.template and found is None:
@@ -395,8 +409,17 @@ class WatchService:
             policy_target = found["target"] if found else {}
         turn = policy_target.get("decisions", {}).get("turn")
         turn_chart = applied_chart(found["bundle"], turn) if turn else None
-        review_verdicts = rebase_conflict_phase = None
+        review_verdicts = rebase_conflict_phase = on_review_verdict = None
+        max_repairs = None
         if found:
+            if config.kind == REVIEW:
+                attrs = found["target"]["attr"]
+                max_repairs = attrs.get("max_repairs")
+                route = attrs.get("on_verdict")
+                # Use the installed default with the host circuit breaker even when
+                # an applied bundle still pins the old, policy-side budget check.
+                if route and route != DEFAULT_REPAIR_POLICY:
+                    on_review_verdict = partial(FlowHost(found["bundle"]).call, route)
             review_ref = (found["target"]["attr"].get("review_ref") or {}).get("ref")
             reviewer = found["targets"].get(review_ref, {})
             if select := reviewer.get("decisions", {}).get("verdicts_at_head"):
@@ -410,10 +433,12 @@ class WatchService:
             if found
             else {}
         )
+        work, source = self.work, self.source
         if config.binding != self.binding:
             # Reads the credentials and checks who they are before anything is started.
-            self.work, self.binding = WORK[config.kind](self, config), config.binding
-        self.bound = Bound(
+            work = WORK[config.kind](self, config)
+            source = bind_event_source(config.kind, work)
+        bound = Bound(
             graph_revision=definition["revision"],
             workflow=workflow,
             config=config,
@@ -428,18 +453,41 @@ class WatchService:
             bundle=found["bundle"] if found else None,
             turn_chart=turn_chart,
             review_verdicts=review_verdicts,
+            on_review_verdict=on_review_verdict,
+            max_repairs=max_repairs,
             rebase_conflict_phase=rebase_conflict_phase,
             skills=skills,
             bundles=seen,
+            overrides=overrides,
+            param_values=found["resolved"].param_values if found else {},
+            advisory_slots=found["resolved"].advisory_slots(config) if found else None,
             actions_manifest=self._actions_manifest(
-                None if self.conversation else seen, config.template, invoke=config.kind == SUPERVISE
+                None if self.conversation else seen,
+                config.template,
+                invoke=config.kind == SUPERVISE,
+                repository=repo_key,
             ),
         )
+        role = INTERACTIVE_IMPLEMENTER if config.interactive else (config.role or HEAD)
+        declaration = (found or {}).get("roles", {}).get(role, {}).get("mailbox", {})
+        self.store.mailbox.configure(config.id, {**declaration, "primary_role": role})
+        self.work, self.source, self.binding, self.bound = work, source, config.binding, bound
 
-    def _actions_manifest(self, seen: str | None, template: str | None, *, invoke: bool) -> Path | None:
+    def _actions_manifest(
+        self,
+        seen: str | None,
+        template: str | None,
+        *,
+        invoke: bool,
+        repository: tuple[str, str] | None = None,
+    ) -> Path | None:
         """Where the job's head reads what it may ask for, when its applied Stormfile adds actions of its own;
         None when it has only every prime's, which its tool already knows."""
-        actions = for_job(self.instance_root, self.job_id, template=template, invoke=invoke) if seen else prime_actions()
+        actions = (
+            for_job(self.instance_root, self.job_id, template=template, invoke=invoke, repository=repository)
+            if seen
+            else prime_actions()
+        )
         if actions is prime_actions():
             return None
         content = (json.dumps(actions.manifest_document(), indent=1, sort_keys=True) + "\n").encode()
@@ -451,6 +499,15 @@ class WatchService:
             staged.write_bytes(content)
             staged.replace(path)
         return path
+
+    def notify_review_merge(self, pr: PullRequest) -> None:
+        """A successful host merge is reason to refresh review watches' normal PR snapshots."""
+        config = self.config
+        for job in self.web_store.jobs():
+            if job["tracker"] == f"{TRACKER_BY_KIND[REVIEW]}:{config.repo}" and (
+                job.get("project_forge") or config.forgejo_url
+            ).rstrip("/") == config.forgejo_url.rstrip("/"):
+                self.web_store.submit_watch_trigger(job["id"], source="host_pr_merge", reason=f"PR #{pr.number} merged")
 
     async def run_once(self, *, now: datetime | None = None) -> dict[str, Any]:
         now = now or datetime.now(timezone.utc)
@@ -468,6 +525,7 @@ class WatchService:
                 self.release_resources(activation_id)
         state = (self.web_store.job(self.job_id) or {}).get("state")
         if self.work is not None and state == PAUSED:
+            self._idle_heads.clear()
             self._withdraw()
             self._may_have_suspended = True
             pending = await self._set_running_suspension("pause_activation")
@@ -493,26 +551,72 @@ class WatchService:
             self._withdraw()
             return result
         self._settled_primes.clear()
-        result["collected"] = await self._collect(now)
+        reviewing = isinstance(self.work, Reviewing)
+        reason, triggers = None, ()
+        pulls, observation_error = None, None
+        if reviewing:
+            # On an already-due sweep, fence the observed revision before even reading a report
+            # or deciding that the old reviewer has timed out. Reuse this poll for scheduling.
+            reason, triggers = await self._due(now, freed=bool(stopped))
+            if reason or self.bound.manifest_id != old_manifest:
+                try:
+                    pulls, result["collected"] = await self.work.observe(now, partial(self.source.poll, None, now))
+                except (ForgejoError, CheckoutError) as exc:
+                    observation_error = exc
+        result["collected"] += await self._collect(now)
+        if self.conversation and state == "running":
+            self._retire_finished_helper(now)
+        fired, needs_head = self.web_store.fire_due_agent_wakes(self.job_id, now)
+        if fired:
+            result["agent_wakes_fired"] = fired
         self._observe_prime_duty(now, "unknown")
-        reason = self._due(now, freed=bool(result["collected"]))
+        if reason is None and (not reviewing or result["collected"]):
+            reason, triggers = await self._due(now, freed=bool(result["collected"]))
+        if reason is None and needs_head and (self.job_id, "head") not in self.scheduler.waiting:
+            reason = "scheduled_wake"
+        if reason is None and stopped and self.conversation and state != DONE:
+            reason = "runner_retired"  # A reopen may have arrived while the old Pi session was compacting.
         if reason is None and self.config.allocation != old_allocation:
             reason = "allocation_changed"
         if reason is None and self.bound.manifest_id != old_manifest:
             reason = "bundle_changed"
         if reason:
-            # Before the sweep, so it reads the turn a release just changed.
-            result["collected"] += self.work.release(now)
+            watermark = self.store.sweep_watermark()
             summary: dict[str, Any] = {"reason": reason, "open": 0, "dispatched": [], "error": None}
+            released = []
             try:
-                await self.work.sweep(now, summary)
+                if observation_error:
+                    raise observation_error
+                if reviewing and pulls is None:
+                    pulls, retired = await self.work.observe(now, partial(self.source.poll, None, now))
+                    result["collected"] += retired
+                # Before the sweep, so it reads the turn a release just changed.
+                released = self.work.release(now)
+                result["collected"] += released
+                if reviewing:
+                    await self.work.sweep(now, summary, pulls=pulls)
+                elif self.source is None:
+                    await self.work.sweep(now, summary)
+                else:
+                    # These sources are full snapshots. The trigger queue and event
+                    # feed watermark are not source cursors. Poll at the sweep's
+                    # existing read point, after any policy preparation.
+                    await self.work.sweep(now, summary, poll=partial(self.source.poll, None, now))
             except (ForgejoError, MiddenError, CheckoutError, ChitError) as exc:
                 summary["error"] = str(exc)[:300]
                 searches = getattr(self.work, "searches", None)
                 if searches is not None:
                     searches.reset()
             # A sweep on the last good revision does not hide that the current one cannot run.
-            self.store.record_sweep(self.config.id, reason=reason, error=summary["error"] or self.fault, now=now)
+            self.store.record_sweep(
+                self.config.id,
+                reason=reason,
+                error=summary["error"] or self.fault,
+                now=now,
+                watermark=watermark,
+                triggers=triggers,
+                released=bool(released),
+            )
             result["sweep"] = summary
         if self.own_scheduler:
             admission = await self.scheduler.grant({self.job_id: self}, now)
@@ -524,6 +628,49 @@ class WatchService:
             elif started:
                 result["started"] = started
         return result
+
+    def _retire_finished_helper(self, now: datetime) -> None:
+        """Close through the normal conversation path, only after the runner has durably parked."""
+        web, job = self.web_store, self.job_id
+        if not (web.conversation_configuration(job) or {}).get("bounded"):
+            return
+        parked = web.q.hibernated_conversation_head(job_id=job)
+        if not parked or not (receipt := web.q.conversation_finish_request(session_id=parked.id, parked=True)):
+            return
+
+        def pending_mail(job_id: str) -> bool:
+            return self.store.mailbox.has_pending(job_id) or bool(self.store.q.pending_supervisor_wake(watch_id=job_id))
+
+        if web.close_conversation(
+            self.conversation["id"],
+            idle_sessions=(),
+            auto_close_at=now,
+            finished_head=parked.id,
+            has_pending_mail=pending_mail,
+        ):
+            parent = self.conversation["parent_job_id"]
+            if parent and (web.job(parent) or {}).get("state") == "running":
+                summary = json.loads(receipt.body)["summary"]
+                self.work.records.event(parent, f"Helper {job} finished: {summary}", now)
+                web.submit_watch_trigger(parent, source="watchdog", reason=f"helper {job} finished")
+            commands.wake_dispatcher(self.instance_root)
+
+    async def reconcile_conversation_closures(self, now: datetime) -> None:
+        """Retry after a fresh PR snapshot, even if an owner was busy when its last PR merged."""
+        web = self.web_store
+        for candidate in web.q.conversation_merge_candidates(repo=self.config.repo_key).fetchall():
+            conversation = web.conversation(candidate.id)
+            if conversation is None:
+                continue
+            job_id = conversation["job_id"]
+            idle = await commands.idle_conversation_sessions(web, job_id, self.instance_root, driver=self.driver)
+            if (
+                idle is not None
+                and not self.store.q.pending_supervisor_wake(watch_id=job_id)
+                and not any(row["to_actor"] == job_id for row in self.store.mailbox.pending())
+                and web.close_conversation(candidate.id, idle_sessions=idle, auto_close_at=now)
+            ):
+                commands.wake_dispatcher(self.instance_root)
 
     def _observe_prime_duty(self, now: datetime, pause_state: str) -> None:
         if self.bound is None or self.config.kind != SUPERVISE or self.config.interactive or self.conversation:
@@ -551,7 +698,7 @@ class WatchService:
             max_gap_s=45,
         )
 
-    def _due(self, now: datetime, *, freed: bool) -> str | None:
+    async def _due(self, now: datetime, *, freed: bool) -> tuple[str | None, tuple[str, ...]]:
         triggers = self.web_store.take_watch_triggers(self.config.id)
         if self.config.trigger_bound:
             triggers = [
@@ -561,21 +708,33 @@ class WatchService:
                 or trigger["source"].removeprefix("webhook:") in self.config.webhook_events
             ]
         if triggers:
+            if any(trigger["source"] == DETACH_CONVERSATION_TRIGGER for trigger in triggers):
+                detach = getattr(self.work, "compact_detached_head", None)
+                if self.conversation and detach:
+                    await detach()
             for item in sorted({item for trigger in triggers for item in trigger["retry"]}):
                 self.work.retire(item)
-            return "trigger:" + ",".join(sorted({trigger["source"] for trigger in triggers}))
+            return "trigger:" + ",".join(sorted({trigger["source"] for trigger in triggers})), tuple(
+                trigger["id"] for trigger in triggers
+            )
+        if (
+            self.conversation
+            and not self.work.running()
+            and self.web_store.conversation_wake_pending(self.job_id)
+        ):
+            return "conversation_wake", ()
         last = self.store.last_sweep(self.config.id)
         if last is None:
-            return "startup"
+            return "startup", ()
         if self.config.interval_seconds and now - last >= timedelta(seconds=self.config.interval_seconds):
-            return "interval"
+            return "interval", ()
         wants_replay = getattr(self.work, "wants_replay", None)
         if wants_replay and wants_replay(now, freed=freed):
-            return "flow_replay"
+            return "flow_replay", ()
         # A slot freed while this job had work waiting: read the forge again before it starts.
         if self.backlog and freed:
-            return "slot_freed"
-        return None
+            return "slot_freed", ()
+        return None, ()
 
     # -- starting an activation ---------------------------------------------
 
@@ -590,7 +749,23 @@ class WatchService:
         searches = getattr(self.work, "searches", None)
         if searches is not None:
             cases.extend(searches.stopping())
+        if isinstance(self.work, Reviewing):
+            # A fenced review still occupies instance capacity until its stop is safe.
+            cases.extend(
+                case
+                for sid in sorted(self.stopping)
+                if (case := self.store.case(sid))
+                and any(row.kind == SLOT for row in self.store.q.held_resources(activation_id=sid))
+            )
         return cases
+
+    def admission_phase(self, case: Any) -> str:
+        if isinstance(self.work, Reviewing) and case.activation_id in self.stopping:
+            return "starting"  # Conservatively charge compute until the runner stop is confirmed.
+        if case.activation_id in self._suspended:
+            return "paused"
+        # A dispatch case exists before the runner may have published its first event.
+        return self.web_store.session_activity(case.activation_id, "running", include_since=False)["phase"]
 
     async def yield_search(self, case: Any, now: datetime) -> bool:
         state = (self.web_store.job(self.job_id) or {}).get("state")
@@ -598,10 +773,28 @@ class WatchService:
             return False
         return await self.work.searches.yield_slot(case, now, "eligible work needs the capacity")
 
-    def free_slots(self) -> list[int]:
-        live = {case.slot for case in self.work.running()}
+    def occupied_slots(self) -> set[int]:
+        # An idle or suspended runner does not use compute, but still owns its checkout.
+        live = {case.slot for case in self.work.running() if case.slot >= 0}
         leased = {int(row.resource) for row in self.store.q.held_watch_slots(watch_id=self.job_id).fetchall()}
-        return sorted(set(range(self.config.slots)) - live - leased)
+        return live | leased
+
+    def free_slots(self) -> list[int]:
+        return sorted(set(range(self.config.slots)) - self.occupied_slots())
+
+    def resource_usage(self) -> dict[str, Any]:
+        allocation = self.config.allocation
+        return {
+            "slots": self.config.slots,
+            "slots_used": len(self.occupied_slots()),
+            "allocation": {
+                "tokens": allocation.tokens,
+                "limits": dict(allocation.limits),
+                "used": self.store.supervisor_usage(self.job_id),
+            }
+            if allocation
+            else None,
+        }
 
     def activation_id(self, prefix: str, item: int, sha: str, attempt: int) -> str:
         # Short: an activation's socket paths must fit Linux's 107 bytes.
@@ -633,6 +826,82 @@ class WatchService:
         )
         return saved[-1].stem.rpartition("_")[2] if saved else None
 
+    def _runner_events(self, activation_id: str) -> Iterator[dict[str, Any]]:
+        # Read directly even if the web process has not yet tailed the old runner.
+        path = self.instance_root / "activations" / activation_id / "events.jsonl"
+        try:
+            with path.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        break
+                    yield json.loads(line)
+        except FileNotFoundError:
+            pass
+
+    def initial_prompt_accounted_for(self, activation_id: str) -> bool:
+        """Whether to suppress the launch prompt: it was delivered or this runner resumed idle."""
+        initial = f"initial:{activation_id}"
+        pending = False
+        for event in self._runner_events(activation_id):
+            kind = event.get("type")
+            if kind == "runner_ready" and event.get("start_idle") is True:
+                return True
+            if kind in _RUNNER_INPUT_EVENTS:
+                pending = event.get("command_id") == initial
+            if kind == "command_result" and event.get("command_id") == initial:
+                if event.get("status") == "accepted":
+                    return True
+                pending = False
+            if kind == "agent_start" and pending:
+                return True  # Pi started before the runner could journal its RPC result.
+        return False
+
+    def runner_may_have_taken_input(self, activation_id: str) -> bool:
+        # Prompt events are durable before the RPC to Pi. An absent result does not prove
+        # the command had no effect. Startup readiness by itself, though, is not input.
+        turn_events = _RUNNER_INPUT_EVENTS | {"agent_start"}
+        return any(event.get("type") in turn_events for event in self._runner_events(activation_id))
+
+    def _launch_readable_paths(self, role: str, worktree: Path) -> tuple[Path, ...]:
+        if role == SEARCH:
+            return ()
+        readable = self.config.readable_paths
+        if role == "critic" or role not in WATCH_ROLES or not self.config.repo:
+            return readable
+        project = self.web_store.project(self.config.repo)
+        if (
+            not project
+            or project.get("error")
+            or not project.get("path")
+            or project.get("forge") != self.config.forgejo_url.rstrip("/")
+        ):
+            return readable
+        if scratch := project_scratch_path(Path(project["path"])):
+            # Web state may live outside the dispatcher instance and has its own artifact root.
+            instance = self.instance_root.resolve()
+            managed = (
+                worktree.resolve(),
+                *((instance / name).resolve() for name in ("activations", "watch", "ledgers", "artifacts")),
+                self.web_store.state_path,
+                self.web_store.artifact_root.resolve(),
+            )
+            overlap = next(
+                (root for root in managed if scratch.is_relative_to(root) or root.is_relative_to(scratch)), None
+            )
+            if instance.is_relative_to(scratch):
+                overlap = instance
+            if overlap is None:
+                return tuple(dict.fromkeys((*readable, scratch)))
+            log.warning(
+                "Project scratch mount skipped for %s: %s overlaps private Firestorm path %s. "
+                "Keep the instance, web database, and artifact storage outside the registered project's .tmp "
+                "to enable scratch access.",
+                self.job_id,
+                scratch,
+                overlap,
+            )
+        return readable
+
     async def launch(
         self,
         *,
@@ -645,6 +914,7 @@ class WatchService:
         forge: dict[str, str] | None,
         now: datetime,
         resume: tuple[str, str] | None = None,
+        start_idle: bool = False,
         role: str | None = None,
         actor_override: dict[str, Any] | None = None,
         model_override: dict[str, str] | None = None,
@@ -659,19 +929,28 @@ class WatchService:
         checks_json: str | None = None,
         guard_json: str | None = None,
         hold_pull: int | None = None,
+        root_id: str | None = None,
+        causes: tuple[str, ...] = (),
     ) -> str | None:
         """Start one activation of one of the source's roles, its first by default. Returns why it
         did not start, if it did not. `resume` is the activation whose Pi session this one
-        continues, and that session's id."""
+        continues, and that session's id. `start_idle` continues a conversation without a new turn."""
         bound = self.bound
         role = role or self.config.role
+        # Persisted forks must not inspect or inherit the project scratch/readable mounts.
+        local_only = bool(self.web_store.fork_metadata(self.config.id))
+        text_only = self.config.text_only
+        readable_paths = () if local_only or text_only else self._launch_readable_paths(role, worktree)
+        if "readable" in context:
+            context = {**context, "readable": [str(path) for path in readable_paths]}
         # Only what the workflow's input manifest declares reaches the template.
-        prompt = (
-            prompt_override
-            if prompt_override is not None
-            else bound.templates[role].render(**{name: context[name] for name in bound.inputs[role]})
-        )
-        prompt = prompt_prefix + prompt
+        prompt = ""
+        if not start_idle:
+            prompt = prompt_prefix + (
+                prompt_override
+                if prompt_override is not None
+                else bound.templates[role].render(**{name: context[name] for name in bound.inputs[role]})
+            )
         actor = actor_override if actor_override is not None else bound.actors[role]
         if role == "critic" and "max_elapsed_seconds" not in actor["budget"]:
             actor = {**actor, "budget": {**actor["budget"], "max_elapsed_seconds": 3600}}
@@ -697,15 +976,30 @@ class WatchService:
         )
         agent = agent_id(self.config.id, self.config.kind, role, task_ref, activation_id)
         self.audit.bind(agent, role, activation_id, now)
+        # Mutable actor options must not restore a fork's ambient remote authority.
+        if local_only or text_only:
+            forge = None
         try:
+            self.web_store.register_activation(
+                activation_id=activation_id,
+                job_id=self.config.id,
+                role=role,
+                task_ref=task_ref,
+                tasking=tasking[:200],
+                root_id=root_id,
+                causes=causes,
+                now=now,
+            )
             secrets = (
-                self._runner_secrets("mender")
+                {}
+                if local_only or text_only
+                else self._runner_secrets("mender")
                 if role == INTERACTIVE_IMPLEMENTER
                 else self._runner_secrets(role)
                 if actor_override is None
                 else {}
             )
-            for variable, marker in actor.get("secret_env", {}).items():
+            for variable, marker in ({} if local_only or text_only else actor.get("secret_env", {})).items():
                 reference = credential_reference(marker)
                 privileged = {"OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "OP_CONNECT_HOST"}
                 if variable in privileged or reference.removeprefix("env:") in privileged:
@@ -715,7 +1009,11 @@ class WatchService:
                     raise ValueError(f"actor environment variable {variable} contains a null byte")
                 secrets[variable] = value
             credential = self._credential_file(activation_id, forge, secrets) if forge or secrets else None
-            ledger_home = self.ledger_home() if role in LEDGER_ROLES and not self.conversation else None
+            ledger_home = (
+                self.ledger_home()
+                if not text_only and role in LEDGER_ROLES and (not self.conversation or role == INTERACTIVE_IMPLEMENTER)
+                else None
+            )
             self.audit.record(activation_id, WORKSPACE, str(worktree), "acquire", now)
             slot = next((case.slot for case in self.work.running() if case.activation_id == activation_id), None)
             if slot is not None and slot >= 0:  # A head holds none: its case marks that with -1.
@@ -728,6 +1026,9 @@ class WatchService:
                 ship_when_green
                 if ship_when_green is not None
                 else self.config.kind == SUPERVISE and role == "mender" and not task_ref.startswith("trusted-refresh:")
+            )
+            ci_diagnostics = not text_only and role in SOURCE_ROLES and RunnerDiagnostics.configured_for(
+                self.environ, self.config.forgejo_url, self.config.repo
             )
             activation = self.manager.launch(
                 campaign_id=self.config.id,
@@ -743,12 +1044,15 @@ class WatchService:
                 },
                 agent_id=agent,
                 bazel_cache_dir=self.instance_root / "watch" / self.config.id / "bazel-cache",
-                readable_paths=() if role == SEARCH else self.config.readable_paths,
+                readable_paths=readable_paths,
                 forge_file=credential,
+                ci_diagnostics=ci_diagnostics,
+                **({"local_only": True} if local_only else {}),
+                **({"text_only": True} if text_only else {}),
                 **({"ledger_home": ledger_home} if ledger_home else {}),
                 **(
                     {"actions_manifest": bound.actions_manifest}
-                    if role == "supervisor" and bound.actions_manifest
+                    if not text_only and role in {"supervisor", INTERACTIVE_IMPLEMENTER} and bound.actions_manifest
                     else {}
                 ),
                 **({"ship_when_green": True} if use_ship else {}),
@@ -762,6 +1066,7 @@ class WatchService:
                 **({"skill_paths": skill_paths} if skill_paths else {}),
                 **({"system_prompt": system_prompt} if system_prompt is not None else {}),
                 **({"worker_session_root": resume[0], "worker_pi_session_id": resume[1]} if resume else {}),
+                **({"start_idle": True} if start_idle else {}),
             )
             self.audit.record(
                 activation_id,
@@ -782,9 +1087,6 @@ class WatchService:
                 )
             if ledger_home is not None:
                 self.audit.record(activation_id, LEDGER_HOME, str(ledger_home), "use", now)
-            self.web_store.register_activation(
-                activation_id=activation_id, job_id=self.config.id, role=role, task_ref=task_ref, tasking=tasking[:200]
-            )
             client = self.driver(activation.driver_socket)
             deadline = asyncio.get_running_loop().time() + self.runner_ready_timeout
             while True:
@@ -795,9 +1097,16 @@ class WatchService:
                     if asyncio.get_running_loop().time() >= deadline:
                         raise TimeoutError("runner did not become ready")
                     await asyncio.sleep(0.2)
-            await client.start_activation(
-                activation_id=activation_id, role=role, task_ref=task_ref, task_revision=None, message=prompt
-            )
+            started = start_idle
+            if not start_idle:
+                initial = await client.start_activation(
+                    activation_id=activation_id, role=role, task_ref=task_ref, task_revision=None, message=prompt
+                )
+                if initial["status"] == "rejected":
+                    raise RuntimeError("runner rejected the initial prompt")
+                started = initial["status"] in {"accepted", "uncertain"}
+            if self.conversation and started:
+                self.web_store.resume_conversation_delivery(self.job_id, activation_id)
         except Exception as exc:
             detail = f"launch failed: {exc}"
             try:
@@ -830,6 +1139,8 @@ class WatchService:
         they stay on disk afterwards for audit and recovery."""
         home = self.instance_root / "ledgers" / self.config.id
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if (self.config.kind == SUPERVISE and not self.conversation) or (home / "plan.jsonl").is_file():
+            ensure_plan_default(home)
         return home
 
     def _credential_file(self, activation_id: str, forge: dict[str, str] | None, secrets: dict[str, str]) -> Path:
@@ -850,8 +1161,24 @@ class WatchService:
     async def _collect(self, now: datetime) -> list[dict[str, Any]]:
         finished = []
         owed = self.work.owed  # what the agent was to hand back: "a verdict", "an outcome"
-        for case in self.work.running():
-            answer = self.work.result(case.activation_id)
+        running = self.work.running()
+        live = {case.activation_id for case in running}
+        self._idle_heads = {sid: held for sid, held in self._idle_heads.items() if sid in live}
+        self._parking_missing_since = {sid: at for sid, at in self._parking_missing_since.items() if sid in live}
+        for case in running:
+            sid = case.activation_id
+            is_head = self.keeps_alive(case)
+            detached_head = bool(self.conversation and is_head)
+            session = self.web_store.session(sid) if is_head else None
+            # Promotion can remove the conversation while its head is still parking.
+            parking = bool(session and session["status"] in {"hibernating", "hibernated"})
+            if parking and self._finish_hibernation(sid, now):
+                finished.append({"activation_id": sid, "state": "hibernated"})
+                continue
+            if isinstance(self.work, Reviewing) and (retired := await self.work.retire_inactive(case, now)):
+                finished.append(retired)
+                continue
+            answer = self.work.result(sid)
             if answer:
                 finished.append(await self.work.deliver(case, answer, now))
                 continue
@@ -861,12 +1188,29 @@ class WatchService:
                 continue
             socket = self.instance_root / "driver" / case.activation_id / "driver.sock"
             try:
-                summary = await self.driver(socket).summary()
-            except (OSError, ConnectionError, RuntimeError):
-                if now - datetime.fromisoformat(case.started_at) > STARTUP_GRACE:
+                summary = await asyncio.wait_for(self.driver(socket).summary(), timeout=5)
+            except (OSError, RuntimeError, TimeoutError):
+                self._idle_heads.pop(sid, None)
+                # The stop protocol closes listeners before it writes the exit receipt.
+                absent_since = (
+                    self._parking_missing_since.setdefault(sid, now)
+                    if parking
+                    else datetime.fromisoformat(case.started_at)
+                )
+                if now - absent_since > STARTUP_GRACE:
                     finished.append(await self.work.abandoned(case, now, f"runner is gone without {owed}"))
                 continue
-            self.audit.alias(case.activation_id, summary.get("agent_name"), now)
+            self._parking_missing_since.pop(sid, None)
+            if parking:
+                if summary.get("phase") == "stopping":
+                    continue
+                # A restart before the runner accepted the request, or a stop refused by its fence.
+                self.web_store.set_session_status(sid, "running")
+                self._idle_heads.pop(sid, None)
+            if detached_head and summary.get("initial_status") == "rejected":
+                finished.append(await self.close(sid, "failed", now, detail="runner rejected the initial prompt"))
+                continue
+            self.audit.alias(sid, summary.get("agent_name"), now)
             if (
                 summary.get("role") == HEAD
                 and summary.get("agent_phase") == "settled"
@@ -890,11 +1234,18 @@ class WatchService:
             if _never_started(summary) and now - datetime.fromisoformat(case.started_at) > STARTUP_GRACE:
                 # Launched, but the dispatcher that launched it went away before handing it its task: the
                 # runner waits for a task nobody will send. Hand it the one it was launched for.
-                await self._restart_activation(case.activation_id, summary, socket)
+                if await self._restart_activation(sid, summary, socket) == "rejected" and detached_head:
+                    finished.append(await self.close(sid, "failed", now, detail="runner rejected the initial prompt"))
                 continue
             if summary["budget"]["state"] != "within":
                 finished.append(await self.work.abandoned(case, now, f"activation budget reached without {owed}"))
-            elif self.keeps_alive(case):
+            elif is_head:
+                if detached_head and session and not _never_started(summary):
+                    initial_status = summary.get("initial_status", "accepted")
+                    if initial_status in {"accepted", "uncertain"}:
+                        self.web_store.resume_conversation_delivery(self.job_id, sid)
+                    if initial_status == "accepted":
+                        await self._hibernate_if_idle(case, summary, socket, now)
                 continue  # Settled is waiting: a head is woken by what it is told, never nudged.
             elif summary["agent_phase"] == "settled" and not summary["is_streaming"]:
                 sequence = self.web_store.undriven_settled_sequence(case.activation_id, summary["last_sequence"])
@@ -913,27 +1264,105 @@ class WatchService:
                     self.web_store.queue_continuation(case.activation_id, sequence)
         return finished
 
-    async def _restart_activation(self, activation_id: str, summary: dict[str, Any], socket: Path) -> None:
+    async def _hibernate_if_idle(self, case: Any, summary: dict[str, Any], socket: Path, now: datetime) -> None:
+        sid = case.activation_id
+        legacy = "settled_sequence" not in summary
+        sequence = summary.get("last_sequence" if legacy else "settled_sequence")
+        settled = summary.get("agent_phase") == "settled" or (
+            summary.get("start_idle") and summary.get("agent_phase") == "idle"
+        )
+        if (
+            summary.get("phase") != "running"
+            or not settled
+            or summary.get("is_streaming")
+            or summary.get("execution_suspended")
+            or type(sequence) is not int
+            or sequence <= 0
+        ):
+            self._idle_heads.pop(sid, None)
+            return
+        observed, since = self._idle_heads.get(sid, (None, now))
+        if observed != sequence:
+            since = now
+            self._idle_heads[sid] = (sequence, since)
+        if (
+            (now - since).total_seconds() < self.idle_hibernate_seconds
+            and not (
+                (self.web_store.conversation_configuration(self.job_id) or {}).get("bounded")
+                and self.web_store.q.conversation_finish_request(session_id=sid, parked=False)
+            )
+        ):
+            return
+        try:
+            checkout = self.work.hibernation_checkout()
+            if not self.saved_session(self.work.session_root_of(sid) or sid):
+                raise CheckoutError("saved Pi session is unavailable")
+        except CheckoutError as exc:
+            self.web_store.record_hibernation(sid, reason=str(exc))
+            return  # Leave the runner resident if a replacement could not resume it.
+        # Persist before the delivery fence and settled stop. A refused park does not use
+        # this checkpoint: only a head with a hibernation exit receipt can resume from it.
+        self.web_store.record_hibernation(sid, checkout=checkout.checkpoint() if checkout else None)
+        if not self.web_store.begin_hibernation(self.job_id, sid):
+            return
+        try:
+            # Already-resident runners from before this release still support the settled stop fence.
+            guard = {} if legacy else {"hibernate_at": sequence}
+            stopped = await asyncio.wait_for(self.driver(socket).stop_after_settled(sid, **guard), timeout=5)
+            if stopped["status"] != "accepted":
+                # The runner may first compact. It still owns the session and can take input.
+                self.web_store.set_session_status(sid, "running")
+        except RuntimeError:
+            self.web_store.set_session_status(sid, "running")
+            self._idle_heads.pop(sid, None)
+        except (OSError, TimeoutError):
+            pass  # A lost response is not a refusal; check for the exit receipt on the next tick.
+
+    def _finish_hibernation(self, sid: str, now: datetime) -> bool:
+        root = self.instance_root / "activations"
+        try:
+            receipt = json.loads((driver_directory(root, sid) / "exit.json").read_text())
+        except (OSError, ValueError):
+            return False
+        if not isinstance(receipt, dict) or (
+            receipt.get("activation_id") != sid
+            or receipt.get("stop_command_id") not in {f"hibernate:{sid}", f"stop:{sid}"}
+        ):
+            return False
+        self.web_store.set_session_status(sid, "hibernated", ended_at=now.isoformat())
+        (root / sid / "forge.json").unlink(missing_ok=True)
+        self.audit.release_all(sid, now, detail="hibernated after idle timeout")
+        self.work.finish(sid, "hibernated", now=now, detail="hibernated after idle timeout")
+        return True
+
+    async def _restart_activation(self, activation_id: str, summary: dict[str, Any], socket: Path) -> str | None:
         packet = self.store.q.packet(activation_id=activation_id)
         if packet is None:
             log.warning("runner %s never started its activation and has no recorded prompt", activation_id)
-            return
+            return None
         log.warning("runner %s never started its activation; handing it its task again", activation_id)
         # The same command id the launch used: a runner that did receive it answers that it already has.
-        await self.driver(socket).start_activation(
+        result = await self.driver(socket).start_activation(
             activation_id=activation_id,
             role=summary["role"],
             task_ref=summary["task_ref"],
             task_revision=None,
             message=packet.prompt,
         )
+        return result["status"]
 
     async def _set_running_suspension(self, operation: str) -> list[str]:
         pending = []
         apply = getattr(self.manager, operation, None)
-        for case in self.work.running():
+        running = self.work.running()
+        self._suspended.intersection_update(case.activation_id for case in running)
+        for case in running:
             try:
                 if apply and await asyncio.to_thread(apply, case.activation_id):
+                    if operation == "pause_activation":
+                        self._suspended.add(case.activation_id)
+                    else:
+                        self._suspended.discard(case.activation_id)
                     continue
             except (OSError, RuntimeError, ValueError) as exc:
                 log.warning("%s failed for %s: %s", operation, case.activation_id, exc)
@@ -955,29 +1384,57 @@ class WatchService:
 
     async def stop(self, activation_id: str) -> bool:
         """Stop a finished activation, keeping its lease while the runner refuses or is shutting down."""
-        cancelled = (self.web_store.job(self.job_id) or {}).get("state") == STOPPED
+        cancelled = (
+            (self.web_store.job(self.job_id) or {}).get("state") == STOPPED
+            or self.web_store.conversation_closed(self.job_id)
+        )
+        # Once finish is recorded, reopening the job cannot make this runner live
+        # again. The same retirement is reconstructed in `stopping` on restart.
+        # Review retirement is durable, even when the startup reaper runs before config binding.
+        case = self.store.case(activation_id)
+        abort_review = bool(
+            case
+            and case.watch_id == self.job_id
+            and (
+                case.state in {"stale", "expired"}
+                or (case.state == "held" and case.detail == "review-repair circuit open")
+                or self.superseded_review_child(activation_id)
+            )
+        )
+        force_if_unreachable = (
+            abort_review or cancelled or activation_id in self.stopping or activation_id in self._finished_sessions
+        )
         resume = getattr(self.manager, "resume_activation", None)
         if resume:
             try:
                 if not await asyncio.to_thread(resume, activation_id):
-                    return await self._stop_orphaned(activation_id) if cancelled else False
+                    return await self._stop_orphaned(activation_id) if force_if_unreachable else False
             except (OSError, RuntimeError, ValueError) as exc:
                 log.warning("could not release suspension for finished runner %s: %s", activation_id, exc)
-                return await self._stop_orphaned(activation_id) if cancelled else False
+                return await self._stop_orphaned(activation_id) if force_if_unreachable else False
         try:
             socket = driver_directory(self.instance_root / "activations", activation_id) / "driver.sock"
             driver = self.driver(socket)
-            await asyncio.wait_for(driver.stop_after_settled(activation_id), timeout=5)
-            return True
+            stopped = await asyncio.wait_for(driver.stop_after_settled(activation_id), timeout=5)
+            return stopped["status"] == "accepted"
         except TimeoutError:
-            return await self._stop_orphaned(activation_id) if cancelled else False
+            return await self._stop_orphaned(activation_id) if force_if_unreachable else False
         except (OSError, ConnectionError):
             pass
         except ValueError:
             return False
         except RuntimeError as exc:
+            if abort_review:
+                # Use the runner's immutable assignment, not the watch's current role/config.
+                # If the initial prompt raced the fence or Pi cannot confirm abort, stop the
+                # identity-checked runner and keep its slot until the process exits.
+                stopped = await self._interrupt_and_stop(driver, activation_id)
+                return stopped if stopped is not None else await self._stop_orphaned(activation_id)
             if cancelled:
-                if str(exc) == "Pi turn is not settled" and await self._interrupt_and_stop(driver, activation_id):
+                if (
+                    str(exc) == "Pi turn is not settled"
+                    and await self._interrupt_and_stop(driver, activation_id) is True
+                ):
                     return True
             elif str(exc) != "initial activation command is not accepted":
                 return False
@@ -990,10 +1447,11 @@ class WatchService:
                     return False
         return await self._stop_orphaned(activation_id)
 
-    async def _interrupt_and_stop(self, driver: Any, activation_id: str) -> bool:
+    async def _interrupt_and_stop(self, driver: Any, activation_id: str) -> bool | None:
+        """True on accepted stop, False on graceful shutdown in progress, None if unconfirmed."""
         session = self.web_store.session(activation_id)
         if not session or session["job_id"] != self.job_id:
-            return False
+            return None
         try:
             result = await asyncio.wait_for(
                 driver.interrupt_activation(
@@ -1006,11 +1464,11 @@ class WatchService:
                 timeout=5,
             )
             if result["status"] != "confirmed":
-                return False
-            await asyncio.wait_for(driver.stop_after_settled(activation_id), timeout=5)
-            return True
-        except (OSError, RuntimeError, ValueError):
-            return False
+                return None
+            stopped = await asyncio.wait_for(driver.stop_after_settled(activation_id), timeout=5)
+            return stopped["status"] == "accepted"
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            return None
 
     async def _stop_orphaned(self, activation_id: str) -> bool:
         stop_orphaned = getattr(self.manager, "stop_orphaned", None)
@@ -1031,10 +1489,14 @@ class WatchService:
             return False
         return True
 
-    async def reap(self) -> list[str]:
-        """Repeat the stop request to every finished runner that has not yet agreed."""
+    def superseded_review_child(self, activation_id: str) -> bool:
+        run = self.store.review_workflow(activation_id)
+        return bool(run and run.watch_id == self.job_id and run.state in {"stale", "superseded"})
+
+    async def reap(self, *, only: set[str] | None = None) -> list[str]:
+        """Repeat the stop request to finished runners that have not yet agreed."""
         stopped = []
-        for activation_id in sorted(self.stopping):
+        for activation_id in sorted(self.stopping if only is None else self.stopping & only):
             if await self.stop(activation_id):
                 self.stopping.discard(activation_id)
                 # Already released activations are also reaped on startup. Their old slot
@@ -1051,18 +1513,20 @@ class WatchService:
             return
         try:
             session = self.web_store.session(activation_id)
-            if (
-                session
-                and session["job_id"] == self.job_id
-                and (session["status"] != "archived" or session["ended_at"] is None)
-            ):
-                self.web_store.set_session_status(
-                    activation_id, "archived", ended_at=self._finished_sessions[activation_id]
-                )
+            if session and session["job_id"] == self.job_id:
+                if session["status"] != "archived" or session["ended_at"] is None:
+                    self.web_store.set_session_status(
+                        activation_id, "archived", ended_at=self._finished_sessions[activation_id]
+                    )
+                if activation_id not in self.stopping:
+                    # Archival alone is not a fence: in-flight deliveries may still reach a live runner.
+                    journal = self.instance_root / "activations" / activation_id / "events.jsonl"
+                    self.web_store.recover_retired_agent_wakes(activation_id, journal)
         except (sqlite3.Error, OSError, RuntimeError) as exc:
-            log.warning("could not archive finished session %s: %s", activation_id, exc)
+            log.warning("could not archive or reconcile finished session %s: %s", activation_id, exc)
         else:
-            self._finished_sessions.pop(activation_id, None)
+            if activation_id not in self.stopping:
+                self._finished_sessions.pop(activation_id, None)
 
     def release_resources(self, activation_id: str) -> None:
         """Once an activation's runner has stopped: its worktree goes, with the scratch in it,
@@ -1079,6 +1543,8 @@ class WatchService:
             return
         self.audit.release_all(activation_id, datetime.now(timezone.utc), detail="runner stopped")
         self.unreleased.discard(activation_id)
+        if self.conversation:
+            return  # Retain conversation tool receipts alongside its saved transcript.
         root_of = getattr(self.work, "session_root_of", lambda _activation_id: None)
         live = {
             session

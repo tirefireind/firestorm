@@ -13,6 +13,10 @@ WHERE
         'awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner',
         'response_queued', 'delivering', 'discussing'
     )
+    AND (NOT :agent_only OR (
+        json_extract(evidence_refs, '$[2]') IS NOT 'firestorm/acceptance'
+        AND id NOT IN (SELECT consultation_id FROM pr_repair_circuit WHERE consultation_id IS NOT NULL)
+    ))
 ORDER BY rowid DESC LIMIT 1;
 
 -- name: consultation?
@@ -56,7 +60,7 @@ WHERE
         SELECT 1
         FROM reply AS r
         WHERE
-            r.consultation_id = c.id
+            r.consultation_id = c.id AND c.state NOT IN ('superseded', 'expired')
             AND r.status IN ('queued', 'sending', 'uncertain', 'rejected')
     ))
 LIMIT 1;  -- noqa: AM09
@@ -65,13 +69,14 @@ LIMIT 1;  -- noqa: AM09
 SELECT 1 AS found FROM consultation AS c
 WHERE
     c.session_id = :session_id
+    AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id)
     AND (
         c.state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering')
         OR EXISTS (
             SELECT 1
             FROM reply AS r
             WHERE
-                r.consultation_id = c.id
+                r.consultation_id = c.id AND c.state NOT IN ('superseded', 'expired')
                 AND r.status IN ('queued', 'sending', 'uncertain', 'rejected')
         )
     )
@@ -139,6 +144,22 @@ SELECT
 FROM consultation_application
 WHERE consultation_id = :consultation_id AND decision_revision = :decision_revision
 ORDER BY assignment_id;
+
+-- name: pending-owner-questions
+-- Questions awaiting the owner, newest first: who asks (the storm or conversation, and the asking
+-- agent's persona), what they need decided, and when the owner was first told.
+SELECT
+    c.id AS consultation_id, c.job_id, c.session_id, c.title, COALESCE(chat.project, j.project) AS project,
+    j.title AS job_title,
+    s.persona,
+    c.decision_needed,
+    (SELECT MIN(n.created_at) FROM notification AS n WHERE n.consultation_id = c.id) AS asked_at
+FROM consultation AS c
+INNER JOIN job AS j ON c.job_id = j.id
+LEFT JOIN conversation AS chat ON c.job_id = chat.job_id
+LEFT JOIN agent_session AS s ON c.session_id = s.id
+WHERE c.state = 'awaiting_owner'
+ORDER BY c.rowid DESC;
 
 -- name: unread-owner-questions
 SELECT
@@ -280,12 +301,26 @@ SELECT
     evidence_refs
 FROM consultation;
 
+-- name: active-consultation-owner-session?
+SELECT id FROM agent_session
+WHERE
+    job_id = :job_id AND status = 'running' AND task_ref = 'goal:' || job_id
+    AND persona IN ('supervisor', 'implementer')
+ORDER BY started_at DESC, rowid DESC LIMIT 1;
+
 -- name: deliverable-replies
--- Replies the session's runner still owes: queued, in flight, or uncertain, for a consultation
--- that is delivering an answer, has resolved to a decision, or was dismissed.
+-- A claimed reply stays with its receiver for receipt reconciliation. Until claimed, ordinary
+-- replies address the asker; acceptance replies address the running goal session.
 SELECT r.* FROM reply AS r INNER JOIN consultation AS c ON r.consultation_id = c.id
 WHERE
-    c.session_id = :session_id AND r.status IN ('queued', 'sending', 'uncertain')
+    :session_id = COALESCE(r.delivery_session_id, CASE WHEN json_extract(c.evidence_refs, '$[2]') = 'firestorm/acceptance' THEN (
+        SELECT s.id FROM agent_session AS s
+        WHERE
+            s.job_id = c.job_id AND s.status = 'running' AND s.task_ref = 'goal:' || c.job_id
+            AND s.persona IN ('supervisor', 'implementer')
+        ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1
+    ) ELSE c.session_id END)
+    AND r.status IN ('queued', 'sending', 'uncertain')
     AND (
         c.state IN ('response_queued', 'delivering')
         OR (c.state IN ('resolved', 'applied') AND c.decision_revision > 0)
@@ -300,6 +335,19 @@ WHERE idempotency_key = :idempotency_key;
 -- name: set-reply-status!
 UPDATE reply SET status = :status
 WHERE idempotency_key = :idempotency_key;
+
+-- name: bind-reply-delivery!
+UPDATE reply SET delivery_session_id = :session_id, status = 'sending'
+WHERE idempotency_key = :idempotency_key;
+
+-- name: consultation-has-in-flight-reply?
+SELECT 1 AS found FROM reply
+WHERE consultation_id = :consultation_id AND status IN ('sending', 'uncertain')
+LIMIT 1;
+
+-- name: cancel-queued-consultation-replies!
+UPDATE reply SET status = 'cancelled'
+WHERE consultation_id = :consultation_id AND status = 'queued';
 
 -- name: queue-reply!
 INSERT INTO reply (idempotency_key, consultation_id, message, status, attachments)
@@ -357,14 +405,17 @@ UPDATE job SET state = 'needs_owner', updated_at = CURRENT_TIMESTAMP
 WHERE id = :job_id AND state NOT IN ('paused', 'stopped', 'done', 'archived');
 
 -- name: overdue-owner-questions
--- Owner-facing question revisions whose in-app notification is older than the cutoff.
+-- Acceptance and review-repair decisions block a PR until the owner responds, not until a timer fires.
 SELECT
     c.id,
     c.session_id,
     c.job_id,
     c.revision
 FROM consultation AS c INNER JOIN notification AS n ON c.id = n.consultation_id AND c.revision = n.revision
-WHERE c.state = 'awaiting_owner' AND n.recipient = 'owner' AND n.channel = 'in_app' AND n.created_at <= :cutoff;
+WHERE
+    c.state = 'awaiting_owner' AND n.recipient = 'owner' AND n.channel = 'in_app' AND n.created_at <= :cutoff
+    AND json_extract(c.evidence_refs, '$[2]') IS NOT 'firestorm/acceptance'
+    AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id);
 
 -- name: expire-owner-question!
 UPDATE consultation SET state = :state
@@ -381,6 +432,7 @@ FROM consultation AS c
 WHERE
     c.job_id = :job_id
     AND c.state IN ('awaiting_owner', 'response_queued', 'delivering')
+    AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id)
 LIMIT 1;  -- noqa: AM09
 
 -- name: owner-held-jobs
@@ -410,6 +462,16 @@ FROM session_message
 WHERE session_id = :session_id AND status IN ('queued', 'sending', 'uncertain')
 ORDER BY rowid;
 
+-- name: claim-session-message!
+UPDATE session_message SET status = 'sending'
+WHERE idempotency_key = :idempotency_key AND session_id = :session_id
+    AND status IN ('queued', 'sending', 'uncertain')
+    AND EXISTS (SELECT 1 FROM agent_session WHERE id = :session_id AND status = 'running');
+
+-- name: finish-session-message-delivery!
+UPDATE session_message SET status = :status
+WHERE idempotency_key = :idempotency_key AND (:session_id IS NULL OR session_id = :session_id) AND status = 'sending';
+
 -- name: set-session-message-status!
 UPDATE session_message SET status = :status
 WHERE idempotency_key = :idempotency_key;
@@ -426,6 +488,7 @@ WITH recent AS (
         s.started_at
     FROM session_message AS m INNER JOIN agent_session AS s ON m.session_id = s.id
     WHERE s.job_id = :job_id AND m.status != 'rejected' AND trim(m.message) != ''
+        AND m.idempotency_key NOT GLOB 'agent-wake:*'
     ORDER BY m.rowid DESC LIMIT :limit
 )
 

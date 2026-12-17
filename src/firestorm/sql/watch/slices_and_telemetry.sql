@@ -290,13 +290,38 @@ CREATE INDEX decision_trace_observed ON decision_chart_trace (observed_at);
 INSERT OR IGNORE INTO decision_chart_definition (chart, digest, definition_json)
 VALUES (:chart, :digest, :definition_json);
 
+-- name: migration_0037_decision_observations#
+ALTER TABLE decision_chart_trace ADD COLUMN observation_json TEXT;
+
+-- WatchStore normalizes observed_at and these cutoffs to UTC ISO-8601. Lexical comparisons
+-- preserve microsecond boundaries and use decision_trace_observed without a function scan.
+-- name: prune-decision-observations!
+UPDATE decision_chart_trace SET observation_json = NULL
+WHERE observed_at < :before AND observation_json IS NOT NULL;
+
+-- name: replay-decision-observations
+SELECT id, watch_id, entity_key, revision, phase, chart, digest, observed_at, observation_json
+FROM decision_chart_trace
+WHERE observed_at >= :since
+  AND observation_json IS NOT NULL
+ORDER BY observed_at, id;
+
+-- name: begin-replay-snapshot!
+BEGIN;
+
+-- name: replay-observation-coverage?
+SELECT COUNT(*) AS total, COUNT(observation_json) AS replayable
+FROM decision_chart_trace
+WHERE observed_at >= :since;
+
 -- name: latest-decision-trace?
 SELECT
     revision,
     digest,
     path,
     exit_kind,
-    effect
+    effect,
+    observation_json
 FROM decision_chart_trace
 WHERE watch_id = :watch_id AND chart = :chart AND entity_key = :entity_key AND phase = :phase
 ORDER BY id DESC
@@ -304,10 +329,10 @@ LIMIT 1;
 
 -- name: insert-decision-trace!
 INSERT INTO decision_chart_trace (
-    watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, observed_at
+    watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, observed_at, observation_json
 )
 VALUES (
-    :watch_id, :entity_key, :revision, :phase, :chart, :digest, :path, :exit_kind, :effect, :observed_at
+    :watch_id, :entity_key, :revision, :phase, :chart, :digest, :path, :exit_kind, :effect, :observed_at, :observation_json
 );
 
 -- name: oplog-decision-definitions

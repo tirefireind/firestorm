@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import os
 import secrets
@@ -22,14 +23,19 @@ from firestorm import storms
 from firestorm.app import Runtime
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.editing import revise_actor, revise_capacity
+from firestorm.bundles.personas import SOURCE_ROLES
+from firestorm.bundles.reconcile import project_direction_source
+from firestorm.directions import DirectionCapture, DirectionProject
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
 from firestorm.lookout import build_lookout, read_cross_storm_claims
+from firestorm.mailbox import Mailbox
 from firestorm.statechart import StateChart
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands, duty_records
 from firestorm.watch.cases import WatchStore, read_efficacy, read_ledgers, read_only
 from firestorm.watch.config import REVIEW, SUPERVISE
 from firestorm.watch.hotspots import read_hotspots
+from firestorm.watch.legacy_retirement import legacy_retirement
 from firestorm.watch.telemetry import read_telemetry
 
 Lifecycle = Literal[
@@ -37,7 +43,7 @@ Lifecycle = Literal[
 ]
 ConversationMode = Literal["implementer", "summit", "investigate", "prime"]
 LooseMode = Literal["implementer", "summit", "investigate"]
-ConversationSteering = Literal["session_message", "consultation_reply", "consultation_ignore"]
+ConversationSteering = Literal["session_message", "consultation_reply", "consultation_ignore", "consultation_withdraw"]
 Steering = ConversationSteering | Literal["goal", "subgoals"]
 TaskAction = Literal[
     "spawn_task", "stop_task", "close_pull", "dismiss_review", "track_ledger", "untrack_ledger", "exempt_ledger_rows"
@@ -140,8 +146,15 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         }
 
     def start_conversation(
-        task: str, mode: ConversationMode, model: str | None, readable: list[str] | None
+        task: str,
+        mode: ConversationMode,
+        model: str | None,
+        readable: list[str] | None,
+        parent_job_id: str | None,
+        bounded: bool,
     ) -> dict[str, Any]:
+        if parent_job_id is not None:
+            scoped_session_owner(parent_job_id)
         project = store.project(repository_name)
         if not project or project.get("error") or project["forge"].rstrip("/") != forge:
             raise ValueError("this repository needs an instance project configuration")
@@ -159,6 +172,9 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
             mode=mode,
             instance_root=instance,
             chat_model=chat_model,
+            started_by=commands.EXTERNAL_APEX,
+            bounded=bounded,
+            parent_job_id=parent_job_id,
         )
 
     @server.tool()
@@ -181,17 +197,60 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
 
     @server.tool()
     def conversation_start(
-        task: str, mode: LooseMode = "implementer", model: str | None = None, readable: list[str] | None = None
+        task: str,
+        mode: LooseMode = "implementer",
+        model: str | None = None,
+        readable: list[str] | None = None,
+        parent_job_id: str | None = None,
+        bounded: bool = False,
     ) -> dict[str, Any]:
-        """Start a conversation and return its ID and direct console URL, even while it waits for a runner."""
-        return start_conversation(task, mode, model, readable)
+        """Start a chat or bounded helper, optionally under a parent job in this repository."""
+        return start_conversation(task, mode, model, readable, parent_job_id, bounded)
 
     @server.tool()
-    def conversation_close(conversation_id: str) -> dict[str, Any]:
-        """Close or cancel a conversation while preserving its transcript."""
-        scoped_conversation(conversation_id)
-        commands.close_conversation(store, conversation_id)
+    async def close_conversation(conversation_id: str, force: bool = False) -> dict[str, Any]:
+        """Close an idle conversation started by this repository's external Apex, or force it closed."""
+
+        def has_pending_mail(job_id: str) -> bool:
+            with closing(read_only(dispatch, database="dispatch")) as db:
+                return Mailbox(db, migrate=False).has_pending(job_id)
+
+        await commands.close_child_conversation(
+            store,
+            scoped_conversation(conversation_id),
+            caller=commands.EXTERNAL_APEX,
+            instance_root=instance,
+            has_pending_mail=has_pending_mail,
+            force=force,
+        )
         return conversation_view(scoped_conversation(conversation_id))
+
+    @server.tool()
+    async def retire_legacy_helper(
+        conversation_id: str,
+        expected_head: str | None = None,
+        expected_event: int | None = None,
+        evidence: str | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run one legacy helper we started, or retire it with all three review arguments.
+
+        Independently verify the completed assignment, transcript, workspace and forge before
+        giving evidence. Pass the reviewed head and event from the dry-run. No force or archive.
+        """
+        return await legacy_retirement(
+            store.state_path,
+            dispatch,
+            scoped_conversation(conversation_id)["id"],
+            caller=commands.EXTERNAL_APEX,
+            expected_head=expected_head,
+            expected_event=expected_event,
+            evidence=evidence,
+        )
+
+    @server.tool()
+    async def conversation_close(conversation_id: str, force: bool = False) -> dict[str, Any]:
+        """Alias for close_conversation: close only a conversation this Apex started."""
+        return await close_conversation(conversation_id, force=force)
 
     @server.tool()
     def conversation_attach(conversation_id: str, storm_id: str | None = None) -> dict[str, Any]:
@@ -244,7 +303,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         job = store.job(job_id)
         found = read_ledgers(dispatch, job_id) or {}
         ledgers = goal_loop_ledgers(tracked_rows(found), [config.trusted_ref])
-        with closing(read_only(dispatch)) as db:
+        with closing(read_only(dispatch, database="dispatch")) as db:
             watch = WatchStore(db, migrate=False)
             spans = {row.span: row for row in watch.q.mend_observations(watch_id=job_id).fetchall()}
             tasks = [
@@ -362,6 +421,56 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         return found
 
     @server.tool()
+    async def direction_capture(
+        request_id: str,
+        source_kind: Literal["consultation", "correction", "recurring_note"],
+        source_ref: str,
+        role: str,
+        topic: str,
+        body: str,
+        path: str,
+        source_revision: int | None = None,
+        symbol: str | None = None,
+        rejected_because: str | None = None,
+        reconsider_if: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly index an owner-authored lesson in this repository, never raw chat.
+
+        Use a resolved consultation ID and its question revision, the `seq` of a delivered director
+        message from `session_transcript` (as a string), or a stable recurring note key. Give the
+        lesson (not the transcript), its target actor role and topic, and a repository-relative trusted
+        anchor. Use a rejection reason to record a failed approach. Retry with the same request ID;
+        use a new ID to re-verify.
+        """
+        if role not in SOURCE_ROLES:
+            raise ValueError(f"direction role must be one of {', '.join(SOURCE_ROLES)}")
+        entry = DirectionCapture(
+            request_id=request_id,
+            source_kind=source_kind,
+            source_ref=source_ref,
+            source_revision=source_revision,
+            role=role,
+            topic=topic,
+            body=body,
+            path=path,
+            symbol=symbol,
+            rejected_because=rejected_because,
+            reconsider_if=reconsider_if,
+        )
+        identity = DirectionProject(forge, repository_name)
+        row_id = store.directions.captured(identity, entry)
+        if row_id is None:
+            project = store.project(repository_name)
+            if not project or project.get("forge", "").rstrip("/") != forge:
+                raise ValueError("direction capture needs this repository's registered project")
+            source = await asyncio.to_thread(project_direction_source, project, instance, refresh=True)
+            row_id = store.directions.capture(source, entry)
+        return {
+            **asdict(store.directions.inspect(identity, row_id)),
+            "source": {"kind": entry.source_kind, "ref": entry.source_ref, "revision": entry.source_revision},
+        }
+
+    @server.tool()
     async def watches_inspect(
         watch_id: str | None = None,
         trigger_sweep: bool = False,
@@ -401,7 +510,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         return store.instance_bundle()
 
     @server.tool()
-    def storm_lifecycle(
+    async def storm_lifecycle(
         action: Lifecycle,
         job_id: str | None = None,
         template: str | None = None,
@@ -412,40 +521,59 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         model: str | None = None,
         session_id: str | None = None,
         readable: list[str] | None = None,
+        force: bool = False,
+        parent_job_id: str | None = None,
+        bounded: bool = False,
     ) -> dict[str, Any]:
-        """Play, pause, stop, archive, start/close an interactive/Apex conversation, or instantiate a template."""
+        """Manage storms and this Apex's conversations.
+
+        New conversations and storms can name a parent job in this repository. Force skips idleness when closing.
+        """
         if action == "start_conversation":
             if not goal or not goal.strip():
                 raise ValueError("starting a conversation needs a task/opening message in goal")
-            return start_conversation(goal, mode, model, readable)
+            return start_conversation(goal, mode, model, readable, parent_job_id, bounded)
         if action == "close_conversation":
             if not job_id:
                 raise ValueError("closing a conversation needs a job_id")
-            if store.conversation_for_job(job_id):
-                conversation = scoped_conversation(job_id, legacy_job=True)
-                if session_id:
-                    session = store.session(session_id)
-                    if not session or session["job_id"] != job_id:
-                        raise ValueError("this conversation has no such session")
-                closed = conversation_close(conversation["id"])
-                return {"job_id": job_id, "session_id": session_id, "state": closed["state"]}
-            scoped(job_id, SUPERVISE)
-            sid = session_id or next((s["id"] for s in store.sessions(job_id) if s["status"] == "running"), None)
-            if not sid:
-                raise ValueError("this storm has no running conversation session")
-            commands.close_implementer(store, job_id, sid)
-            return {"job_id": job_id, "session_id": sid, "state": store.job(job_id)["state"]}
+            conversation = scoped_conversation(job_id, legacy_job=True)
+            if session_id:
+                session = store.session(session_id)
+                if not session or session["job_id"] != job_id:
+                    raise ValueError("this conversation has no such session")
+            closed = await close_conversation(conversation["id"], force=force)
+            return {"job_id": job_id, "session_id": session_id, "state": closed["state"]}
         if action == "instantiate_template":
-            found = resolve(instance, template, repository=(forge, repository_name)) if template else None
-            if not found or found.target["rule"] != "prime":
-                raise ValueError("no such applied prime template in this repository")
             project = store.project(repository_name)
             if not project or project.get("error") or project["forge"].rstrip("/") != forge:
                 raise ValueError("this repository needs an instance project configuration")
+            found = (
+                resolve(
+                    instance,
+                    template,
+                    repository=(forge, repository_name),
+                    project_repo=commands._project_repo_spec(project),
+                    template=template,
+                    invoke=True,
+                )
+                if template
+                else None
+            )
+            if not found or found.target["rule"] != "prime":
+                raise ValueError("no such applied prime template in this repository")
             if not name or not title or not goal or not goal.strip():
                 raise ValueError("starting a storm needs a name, title and goal")
+            if parent_job_id is not None:
+                scoped_session_owner(parent_job_id)
             return commands.create_supervisor(
-                store, name=name, title=title, goal=goal, project=project, instance_root=instance, template=template
+                store,
+                name=name,
+                title=title,
+                goal=goal,
+                project=project,
+                instance_root=instance,
+                template=template,
+                parent_job_id=parent_job_id,
             )
         if not job_id:
             raise ValueError("a lifecycle command needs a job ID")
@@ -469,13 +597,22 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         option_id: str | None,
     ) -> dict[str, Any]:
         if action == "session_message":
-            sid = session_id or next((s["id"] for s in store.sessions(job_id) if s["status"] == "running"), None)
+            sid = session_id
+            if sid is None and store.conversation_for_job(job_id):
+                target = store.q.conversation_message_session(job_id=job_id)
+                sid = target.id if target else None
             if sid is None:
-                raise ValueError("there is no live session to message")
-            return store.queue_director_message(job_id, sid, key, message or "")
+                sid = next((s["id"] for s in store.sessions(job_id) if s["status"] == "running"), None)
+            if sid is None:
+                raise ValueError("there is no live or hibernated session to message")
+            result = store.queue_director_message(job_id, sid, key, message or "")
+            commands.wake_dispatcher(instance)
+            return result
         question = store.consultation_by_id(consultation_id) if consultation_id else None
         if not question or question["job_id"] != job_id or expected_revision is None:
             raise ValueError("provide a consultation ID in this conversation or storm and its revision")
+        if action == "consultation_withdraw":
+            return store.supersede_agent_question(consultation_id, expected_revision, message or "")
         if action == "consultation_ignore":
             return await runtime.ignore_question(consultation_id, expected_revision, note=message or "")
         return await runtime.reply(
@@ -498,7 +635,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         expected_revision: int | None = None,
         option_id: str | None = None,
     ) -> dict[str, Any]:
-        """Queue a director message, reply to a consultation, or ignore a consultation."""
+        """Queue a director message, reply to or ignore a consultation, or withdraw it (message is the reason)."""
         job_id = scoped_conversation(conversation_id)["job_id"]
         return await steer_session_owner(
             job_id,
@@ -526,7 +663,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
     ) -> dict[str, Any]:
         """Queue a director message, revise the goal or subgoals, or answer a consultation."""
         key = _id(job_id, action, request_id)
-        if action in ("session_message", "consultation_ignore", "consultation_reply"):
+        if action in ("session_message", "consultation_ignore", "consultation_reply", "consultation_withdraw"):
             if store.conversation_for_job(job_id):
                 scoped_conversation(job_id, legacy_job=True)
             else:
@@ -717,9 +854,10 @@ def main() -> int:
     token = os.environ.get("FIRESTORM_APEX_TOKEN", "")
     if args.transport != "stdio" and not token.strip():
         parser.error("HTTP transports require FIRESTORM_APEX_TOKEN")
-    default = commands.packaged_project()
+    if not args.repository:
+        parser.error("--repository is required (e.g. https://git.example.com/owner/repo)")
     try:
-        repository = args.repository or f"{default['forge'].rstrip('/')}/{default['name']}"
+        repository = args.repository
         _repository(repository)
     except ValueError as exc:
         parser.error(str(exc))

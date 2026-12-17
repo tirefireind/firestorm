@@ -10,19 +10,39 @@ each. A command that cannot be meant is refused here, before anything is queued.
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import json
+import os
 import re
+import shutil
+import stat
+import subprocess
+import uuid
+from collections.abc import Callable
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from firestorm import storms
+from firestorm.bundles.binding import (
+    adapter,
+    applied_job_settings,
+    resolve,
+    standing_job_settings,
+    standing_targets,
+    standing_target_for_job,
+)
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
-from firestorm.bundles.binding import adapter, applied_job_settings, resolve, standing_targets
 from firestorm.chat_models import validate_chat_model
+from firestorm.envelopes import command_cause
+from firestorm.runtime.paths import driver_directory
+from firestorm.runtime.runner_client import DriverClient
+from firestorm.titles import normalize_job_title
 from firestorm.watch.cases import read_supervisor_usage
-from firestorm.watch.config import MAX_GOAL, MAX_SUPERVISOR_TITLE, SUPERVISE, validate_source
+from firestorm.watch.config import MAX_GOAL, MAX_SUPERVISOR_TITLE, SUPERVISE, TEXT_ONLY_MODE, WatchConfig, validate_source
 
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}")
 #: The longest brief a task is handed. A brief names the task's part of the goal; the goal and the
@@ -30,15 +50,39 @@ BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}")
 MAX_BRIEF = 400
 
 
-def _actions(instance_root: Path | None = None, job_id: str | None = None, *, template: str | None = None) -> Any:
+def wake_dispatcher(instance_root: Path | None) -> None:
+    """Nudge a sleeping dispatcher loop to tick immediately (within ~0.25s)."""
+    if instance_root is None:
+        return
+    try:
+        wake = instance_root / "dispatch.wake"
+        wake.parent.mkdir(parents=True, exist_ok=True)
+        wake.touch(exist_ok=True)
+    except OSError:
+        pass
+
+
+def _actions(
+    instance_root: Path | None = None,
+    job_id: str | None = None,
+    *,
+    template: str | None = None,
+    repository: tuple[str, str] | None = None,
+) -> Any:
     """What a prime may ask for: every prime's actions as `prime_actions.star` declares them, and those its
     job's applied Stormfile adds."""
     from firestorm.bundles.actions import for_job, prime_actions  # noqa: PLC0415 -- they read limits from here
 
-    return for_job(instance_root, job_id, template=template, invoke=True) if job_id is not None else prime_actions()
+    return (
+        for_job(instance_root, job_id, template=template, invoke=True, repository=repository)
+        if job_id is not None
+        else prime_actions()
+    )
 
 
 def _checked(action: str, payload: Any, actions: Any = None) -> dict[str, Any]:
+    if action == "set_title" and isinstance(payload, dict) and "title" in payload:
+        payload = {**payload, "title": normalize_job_title(payload["title"])}
     payload = (actions or _actions()).check(action, payload)
     if action == "edit_pull" and not ({"title", "body"} & set(payload)):
         raise ValueError("edit_pull changes a title, a body or both")
@@ -91,6 +135,7 @@ APEX_ONLY = frozenset(
         "create_storm",
         "start_conversation",
         "close_conversation",
+        "retire_legacy_helper",
         "answer_consultation",
         "pause_storm",
         "resume_storm",
@@ -103,7 +148,15 @@ APEX_ONLY = frozenset(
     }
 )
 
-CONVERSATION_ACTIONS = APEX_ONLY - {"spawn_supervisor", "stop_supervisor"}
+CONVERSATION_APEX_ACTIONS = APEX_ONLY - {"spawn_supervisor", "stop_supervisor"}
+
+
+def conversation_allows_action(mode: str, action: str) -> bool:
+    return (
+        action == "set_title"
+        or mode in {"summit", "implementer"} and action in CONVERSATION_APEX_ACTIONS
+        or mode == "implementer" and action in {"create_branch", "open_pull", "register_pr"}
+    )
 
 
 def assignment_bucket(action: str, payload: dict[str, Any]) -> str | None:
@@ -121,23 +174,42 @@ def job_template(store: Any, job_id: str) -> str | None:
     return (store.storm_configuration(job_id) or {}).get("options", {}).get("template")
 
 
-def job_settings(store: Any, job_id: str, *, instance_root: Path | None = None) -> Any:
-    """A storm's configuration, including the capacity set for it in the applied bundle."""
+def job_settings(store: Any, job_id: str, *, instance_root: Path | None = None) -> WatchConfig:
+    """Effective settings, combining an applied target with its saved operator controls."""
     from firestorm.workflow import OrchestrationWorkflow  # noqa: PLC0415 -- workflow imports this package
 
-    if instance_root and (direct := standing_targets(instance_root).get(job_id)):
-        return direct[0]
-    if row := store.conversation_configuration(job_id) or store.storm_configuration(job_id):
-        config = validate_source(job_id, row["kind"], row["options"])
-    else:
-        bundle = store.current_graph_bundle(job_id)
-        if bundle is None:
-            raise ValueError("supervisor workflow is unavailable")
+    conversation = store.conversation_configuration(job_id)
+    row = conversation or store.storm_configuration(job_id)
+    if row is None and (bundle := store.current_graph_bundle(job_id)):
         workflow = OrchestrationWorkflow()
         workflow.load(source=bundle["source"], personas=bundle["personas"])
-        [source] = workflow.sources.values()
-        config = replace(source["settings"], id=job_id)
-    return applied_job_settings(instance_root, config)
+        [row] = workflow.sources.values()
+    overrides = store.tunable_overrides(job_id) if instance_root and not conversation else {}
+    if instance_root and not conversation:
+        direct = standing_target_for_job(instance_root, job_id, store.job(job_id) or {}, overrides=overrides)
+        if direct:
+            return standing_job_settings(direct, row)
+    if row is None:
+        raise ValueError("supervisor workflow is unavailable")
+    config = replace(row["settings"], id=job_id) if "settings" in row else validate_source(job_id, row["kind"], row["options"])
+    return applied_job_settings(instance_root, config, overrides=overrides)
+
+
+def pr_repair_publisher_settings(
+    store: Any, watch_id: str, repo: str, *, instance_root: Path | None, requires_standing_target: bool,
+) -> WatchConfig | None:
+    """Return the publisher's transport settings only while it admits work for this repo."""
+    job = store.job(watch_id)
+    if not job or job["state"] in storms.HELD:
+        return None
+    config = job_settings(store, watch_id, instance_root=instance_root)
+    if not config.enabled or config.dry_run or config.repo_key != repo:
+        return None
+    # A saved config can outlive an applied target. Only a verdict published
+    # by a legacy watch can use that config without a live standing binding.
+    if requires_standing_target and not config.trigger_bound:
+        return None
+    return config
 
 
 #: Each minion a prime can name, what it does, the action invoking it is, and what that takes.
@@ -323,19 +395,28 @@ def submit(
     if not isinstance(command_id, str) or not 1 <= len(command_id) <= 128:
         raise ValueError("a command needs a bounded command id")
     session = store.session(activation_id)
-    if not session or session["persona"] != "supervisor" or session["status"] != "running":
-        raise ValueError("supervisor activation is not live")
+    if not session or session["persona"] not in ("supervisor", INTERACTIVE_IMPLEMENTER) or session["status"] != "running":
+        raise ValueError("supervisor or interactive chat activation is not live")
     job_id = session["job_id"]
     conversation = store.conversation_for_job(job_id)
     selected = job_template(store, job_id)
+    settings = job_settings(store, job_id)
     actions = _actions(
         instance_root or (dispatch_path.parent if dispatch_path is not None else None),
         None if conversation else job_id,
         template=selected,
+        repository=(settings.forgejo_url.rstrip("/"), settings.repo),
     )
     action = actions.aliases.get(action, action)
-    if conversation and (conversation["mode"] != "summit" or action not in CONVERSATION_ACTIONS):
+    if conversation and not (
+        conversation_allows_action(conversation["mode"], action)
+        or action == "finish" and (store.conversation_configuration(job_id) or {}).get("bounded")
+    ):
         raise ValueError(f"{action} is unavailable in this conversation")
+    if store.fork_metadata(job_id) and action not in {"finish", "set_title", "grade_turn", "record_negative_finding"}:
+        # Removing a raw token is not enough if the host can be asked to use it
+        # as a confused deputy. Promotion is not a grant of scoped forge authority.
+        raise ValueError(f"{action} is unavailable to a local-only fork")
     payload = _checked(action, payload, actions)
     if action == "dismiss_review" and job_settings(store, job_id).apex:
         raise ValueError("dismiss_review is for the prime that owns the pull request's target branch")
@@ -349,7 +430,9 @@ def submit(
     if action == "attach_minion":
         minion_kind(store, job_id, payload["minion"])
     _require_minion(store, job_id, action)
-    return _queue(store, dispatch_path, command_id, job_id, activation_id, action, payload, "supervisor")
+    result = _queue(store, dispatch_path, command_id, job_id, activation_id, action, payload, "supervisor")
+    wake_dispatcher(instance_root or (dispatch_path.parent if dispatch_path is not None else None))
+    return result
 
 
 EXTERNAL_APEX = "director:apex-mcp"
@@ -395,6 +478,14 @@ def _queue(
         bucket = assignment_bucket(action, payload)
         if bucket is not None:
             _reserve_assignment(store, dispatch_path, job_id, bucket)
+        root = store.envelopes.active_root(activation_id)
+        if root is None and activation_id == EXTERNAL_APEX and action == "spawn_task":
+            at = datetime.now(UTC).timestamp()
+            control = command_cause(command_id)
+            root = store.envelopes.begin(control, "control", at)
+            store.envelopes.finish(control, at)
+        if root:
+            store.envelopes.link(command_cause(command_id), root)
         store.wq.insert_supervisor_command(
             id=command_id,
             job_id=job_id,
@@ -403,12 +494,32 @@ def _queue(
             payload=json.dumps(payload),
             payload_hash=digest,
         )
+        if action == "finish" and (store.conversation_configuration(job_id) or {}).get("bounded"):
+            # Commit the typed receipt with command deduplication, before the runner can take more input.
+            if store.session(activation_id)["status"] != "running":
+                raise ValueError("the helper's activation is no longer running")
+            store.q.insert_event(
+                job_id=job_id,
+                session_id=activation_id,
+                kind="conversation_finish_requested",
+                body=json.dumps(
+                    {
+                        "type": "conversation_finish_requested",
+                        "command_id": command_id,
+                        "summary": payload["summary"],
+                        "recorded_at": datetime.now(UTC).isoformat(),
+                    }
+                ),
+            )
+            # No result prompt back to the helper: it would start another turn after finish.
+            store.wq.take_supervisor_command(id=command_id)
+            return {"command_id": command_id, "duplicate": False}
     store.submit_watch_trigger(job_id, source=trigger, reason=action)
     return {"command_id": command_id, "duplicate": False}
 
 
 def take(store: Any, job_id: str) -> list[dict[str, Any]]:
-    """Claim pending commands while holding their capacity until the dispatcher settles them."""
+    """Claim pending commands and keep them visible until the dispatcher settles them."""
     with store.db:
         # A single dispatcher consumes commands serially. A previous claim still
         # held at the next sweep means its dispatcher was interrupted.
@@ -416,7 +527,7 @@ def take(store: Any, job_id: str) -> list[dict[str, Any]]:
         pending = store.wq.pending_supervisor_commands(job_id=job_id).fetchall()
         for command in pending:
             if store.wq.take_supervisor_command(id=command.id):
-                store.wq.reserve_taken_assignment(id=command.id)
+                store.wq.reserve_taken_supervisor_command(id=command.id)
     return [{**asdict(command), "payload": json.loads(command.payload)} for command in pending]
 
 
@@ -533,52 +644,146 @@ def set_job_subgoals(store: Any, job_id: str, subgoals: list[str], *, note: str)
     return True
 
 
-def packaged_project() -> dict[str, str]:
-    """The project the packaged supervisor workflow names: the one agents start in by default."""
-    from firestorm.workflow import packaged_chart  # noqa: PLC0415 -- workflow imports this package
-
-    source = packaged_chart("supervise")
-    found = {key: re.search(rf'(?m)^\s*{key} = "([^"]*)",', source) for key in PROJECT_SETTINGS}
-    if not all(found.values()):
-        raise ValueError("the packaged supervisor workflow does not name its project")
-    settings = {key: match.group(1) for key, match in found.items()}
-    return {"name": settings.pop("repo"), **settings}
-
-
-#: How an agent started from the console works, as the prime it starts: its minions (None keeps the
-#: packaged workflow's), its assignment tokens, and subgoals that hold it to the mode.
+#: How an agent started from the console works. The default is a detached chat session
+#: (`implementer`) with both coding tools and Apex storm-control tools; storms (`prime`) are
+#: started explicitly against a Starlark template.
 AGENT_MODES: dict[str, dict[str, Any]] = {
-    # The three ways the director starts work, then a read-only look.
     "implementer": {
-        "label": "Interactive implementer",
+        "label": "Chat",
         "minions": [],
         "tokens": 1,
         "interactive": True,
+        "apex": True,
         "subgoals": [],
-        "does": "Work directly with a coding agent on its own branch of this project. It waits for "
-        "your messages until you close the conversation.",
+        "does": "Detached chat session on its own branch of this project: read, edit, run tests, "
+        "and inspect or manage storms across Firestorm.",
     },
     "summit": {
-        "label": "Apex session",
+        "label": "Apex (read-only)",
         "minions": [],
+        "apex": True,
         "subgoals": [],
-        "does": "Your apex session: a conversation with no minions that reads every storm and the checkout, "
-        "and is the only one that steers, pauses, stops or starts other storms. It starts with your message.",
+        "does": "Detached read-only Apex conversation that inspects and steers storms across Firestorm.",
+    },
+    "investigate": {
+        "label": "Investigate (read-only)",
+        "minions": [],
+        "subgoals": ["Investigate and report what you find; change nothing."],
+        "does": "Detached read-only conversation over the checkout, CI, history and sessions; changes nothing.",
     },
     "prime": {
         "label": "Drive a goal (a new storm)",
         "minions": None,
         "subgoals": [],
-        "does": "A new storm from the project's prime template: it plans, spawns tasks and merges approved, "
-        "green pull requests into its branches until the goal is done, in its own domain.",
-    },
-    "investigate": {
-        "label": "Investigate",
-        "minions": [],
-        "subgoals": ["Investigate and report what you find; change nothing."],
-        "does": "A read-only conversation over the checkout, CI, history and every job's sessions; it changes nothing.",
+        "does": "Start a new autonomous storm from a Starlark prime template (from this project's "
+        "Stormfile or an explicitly chosen global template).",
     },
 }
+
+
+def _project_repo_spec(project: dict[str, Any]) -> dict[str, Any]:
+    forge = project["forge"].rstrip("/")
+    repo = project["name"]
+    return {
+        "kind": "git_repo",
+        "name": repo.split("/")[-1],
+        "forge": forge,
+        "repo": repo,
+        "clone": project.get("clone") or f"{forge}/{repo}.git",
+        "trusted_ref": project.get("trusted_ref") or "trunk",
+    }
+
+
+def _default_supervisor_defaults() -> dict[str, Any]:
+    """Structured actor/prompt/input defaults for detached conversations and Starlark storms."""
+    from firestorm.bundles.personas import default_persona  # noqa: PLC0415
+
+    sup_cfg, sup_tpl = default_persona("supervisor")
+    mend_cfg, mend_tpl = default_persona("mender", "prompts/implementer.md.j2")
+    return {
+        "templates": {"supervisor": sup_tpl, "mender": mend_tpl, INTERACTIVE_IMPLEMENTER: mend_tpl},
+        "inputs": {
+            "supervisor": [
+                "job", "title", "goal", "parent", "repo", "forge_url", "trusted_ref", "trusted_sha",
+                "checkout", "readable", "branch_prefix", "login", "slots", "resumed", "state",
+            ],
+            "mender": [
+                "repo", "goal", "span", "label", "brief", "branch", "trusted_ref", "trusted_sha",
+                "attempts", "login", "author_name", "author_email", "push_url", "hold_label",
+                "branch_sha", "follow_up", "resumed", "wip",
+            ],
+        },
+        "actors": {
+            "supervisor": {**sup_cfg, "tool_timeouts": {"default": 120}},
+            "mender": {**mend_cfg, "tool_timeouts": {"default": 1800, "bash": 3600}},
+            INTERACTIVE_IMPLEMENTER: {**mend_cfg, "tool_timeouts": {"default": 1800, "bash": 3600}},
+        },
+    }
+
+
+def _supervisor_options(
+    *,
+    job_id: str,
+    title: str,
+    goal: str,
+    project: dict[str, Any],
+    parent: str = "",
+    readable: list[str] | None = None,
+    minions: list[str] | None = None,
+    subgoals: list[str] | None = None,
+    tokens: int | None = None,
+    apex: bool = False,
+    interactive: bool = False,
+    initial_prompt: str | None = None,
+    template: str | None = None,
+    chat_model: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    repo_spec = _project_repo_spec(project)
+    author_login = os.environ.get("FIRESTORM_AUTHOR_LOGIN", "claude")
+    author_name = os.environ.get("FIRESTORM_AUTHOR_NAME", author_login)
+    author_email = os.environ.get("FIRESTORM_AUTHOR_EMAIL", f"{author_login}@claude.ai")
+    branch_ns = os.environ.get("FIRESTORM_BRANCH_PREFIX", "arrdem").strip("/")
+    options: dict[str, Any] = {
+        "title": title,
+        "goal": goal,
+        "parent": parent,
+        "forge": repo_spec["forge"],
+        "repo": repo_spec["repo"],
+        "clone": repo_spec["clone"],
+        "login": author_login,
+        "credential": "env:FIRESTORM_AUTHOR_TOKEN",
+        "role": "supervisor",
+        "trusted_ref": repo_spec["trusted_ref"],
+        "every_seconds": 60,
+        "slots": 4,
+        "allocation": {"tokens": int(tokens) if tokens is not None else 4},
+        "readable": [str(Path(path).expanduser()) for path in readable or []],
+        "repair": {
+            "branch_prefix": f"{branch_ns}/{job_id}-" if branch_ns else f"{job_id}-",
+            "author_name": author_name,
+            "author_email": author_email,
+            "max_pull_requests": 3,
+            "burnin_days": 1,
+            "max_open": 12,
+        },
+        "follow_up": {"max_rounds": 5, "hold_label": "wip", "hold_hours": 12, "verdict_wait_hours": 4},
+        "retry": {"after_seconds": 1800, "cap_seconds": 21600, "attempts": 3, "nudges": 2},
+    }
+    if apex:
+        options["apex"] = True
+    if interactive:
+        options["interactive"] = True
+    if minions is not None:
+        options["minions"] = list(minions)
+    if subgoals:
+        options["subgoals"] = list(subgoals)
+    if initial_prompt is not None:
+        options["initial_prompt"] = initial_prompt
+    if template is not None:
+        options["template"] = template
+    if chat_model is not None:
+        options["chat_model"] = validate_chat_model(chat_model)
+    return options
 
 
 def supervisor_source(
@@ -658,17 +863,18 @@ def create_supervisor(
     goal: str,
     parent: str = "",
     readable: list[str] | None = None,
-    project: dict[str, str] | None = None,
+    project: dict[str, Any] | None = None,
     mode: str = "prime",
     apex: bool = False,
     instance_root: Path | None = None,
     template: str | None = None,
     chat_model: dict[str, str] | None = None,
     initial_prompt: str | None = None,
+    subgoals: list[str] | None = None,
+    parent_job_id: str | None = None,
+    root_id: str | None = None,
 ) -> dict[str, Any]:
-    """Start a supervisor on its own goal with the project's applied prime template."""
-    from firestorm.workflow import packaged_chart  # noqa: PLC0415 -- workflow imports this package
-
+    """Start a supervisor on its own goal with an applied Starlark prime template for the project."""
     payload = _checked(
         "spawn_supervisor", {"name": name, "title": title, "goal": goal, **({"readable": readable} if readable else {})}
     )
@@ -677,51 +883,55 @@ def create_supervisor(
         raise ValueError(f"there is already a job {job_id}")
     if mode not in AGENT_MODES:
         raise ValueError(f"mode is one of {', '.join(AGENT_MODES)}")
+    if project is None:
+        raise ValueError("starting a storm requires a registered project")
     shape = AGENT_MODES[mode]
-    source = supervisor_source(
-        packaged_chart("supervise"),
+    repo_spec = _project_repo_spec(project)
+    if instance_root is not None:
+        found = resolve(
+            instance_root,
+            job_id,
+            repository=(repo_spec["forge"], repo_spec["repo"]),
+            project_repo=repo_spec,
+            template=template,
+            invoke=True,
+        )
+        if found is None:
+            if template is not None:
+                raise ValueError(f"storm template {template!r} is not applied for {repo_spec['repo']}")
+            raise ValueError(
+                f"no storm template is applied for {repo_spec['repo']}; add a Stormfile or name a global storm template"
+            )
+    elif template is not None:
+        raise ValueError("the named prime template is not applied to this repository")
+    options = _supervisor_options(
         job_id=job_id,
         title=title,
         goal=goal,
-        parent=parent,
-        readable=[str(Path(path).expanduser()) for path in readable or []],
         project=project,
+        parent=parent,
+        readable=readable,
         minions=shape["minions"],
-        subgoals=shape["subgoals"],
+        subgoals=subgoals if subgoals is not None else shape["subgoals"],
         tokens=shape.get("tokens"),
-        apex=apex,
-        interactive=shape.get("interactive", False),
+        apex=apex or bool(shape.get("apex")),
+        interactive=bool(shape.get("interactive")),
         initial_prompt=initial_prompt,
+        template=template,
+        chat_model=chat_model,
     )
-    if template is not None:
-        source = source.replace(
-            'role = "supervisor",', f'role = "supervisor",\n    template = {_literal(template)},', 1
-        )
-    source = _with_chat_model(source, chat_model)
-    tracker = "goal:" + _repo(source)
-    if instance_root:
-        repository = project or packaged_project()
-        if resolve(
-            instance_root,
-            job_id,
-            repository=(repository["forge"].rstrip("/"), repository["name"]),
-            template=template,
-            invoke=True,
-        ):
-            store.register_storm(job_id, title, tracker, source)
-            return {"job_id": job_id, "configuration_revision": 1}
-    if template is not None:
-        raise ValueError("the named prime template is not applied to this repository")
-    revision = store.register_job(
+    tracker = "goal:" + repo_spec["repo"]
+    store.register_storm_config(
         job_id,
         title,
         tracker,
-        chart="supervise",
-        configured_source=source,
-        note=f"Goal of {job_id}" + (f", under {parent}" if parent else ""),
-        project=project or packaged_project(),
+        options=options,
+        defaults=_default_supervisor_defaults(),
+        parent_job_id=parent_job_id,
+        root_id=root_id,
     )
-    return {"job_id": job_id, "graph_revision": revision}
+    wake_dispatcher(instance_root)
+    return {"job_id": job_id, "configuration_revision": 1}
 
 
 def create_agent(
@@ -730,24 +940,40 @@ def create_agent(
     task: str,
     readable: list[str] | None = None,
     project: str | None = None,
-    mode: str = "prime",
+    mode: str = "implementer",
+    template: str | None = None,
     instance_root: Path | None = None,
     chat_model: dict[str, str] | None = None,
+    started_by: str | None = None,
+    bounded: bool = False,
+    parent_job_id: str | None = None,
+    root_id: str | None = None,
 ) -> dict[str, Any]:
-    """Start a project conversation or publish a storm for the dispatcher."""
+    """Start a project chat or a Starlark storm, optionally as a descendant of its caller."""
     from firestorm.names import generate  # noqa: PLC0415 -- names is a leaf; keep commands' imports lean
-    from firestorm.workflow import packaged_chart  # noqa: PLC0415 -- workflow imports this package
 
     if not isinstance(task, str) or not task.strip():
         raise ValueError("describe the task")
-    if mode not in AGENT_MODES:
-        raise ValueError(f"mode is one of {', '.join(AGENT_MODES)}")
+    text_only = mode == TEXT_ONLY_MODE
+    if not text_only and mode not in AGENT_MODES:
+        raise ValueError(f"mode is one of {', '.join((*AGENT_MODES, TEXT_ONLY_MODE))}")
+    if bounded and (not started_by or mode in {TEXT_ONLY_MODE, "prime"}):
+        raise ValueError("bounded completion requires a conversation delegated by Apex")
+    if text_only and (readable or template is not None):
+        raise ValueError("a text-only session cannot take extra paths or a storm template")
     if len(task) > MAX_GOAL:
         raise ValueError(f"the opening message is limited to {MAX_GOAL} characters")
-    apex = mode == "summit"
-    chosen = store.project(project) if project else packaged_project()
-    if chosen is None:
-        raise ValueError(f"there is no project {project}")
+    if project:
+        chosen = store.project(project)
+        if chosen is None:
+            raise ValueError(f"there is no project {project}")
+    else:
+        valid = [item for item in store.projects() if not item.get("error")]
+        if not valid:
+            raise ValueError("no projects are configured; add a project checkout first")
+        if len(valid) > 1:
+            raise ValueError("pick a project")
+        chosen = valid[0]
     if chosen.get("error"):
         raise ValueError(chosen["error"])
     prefix = "sv" if mode == "prime" else "conv"
@@ -765,30 +991,50 @@ def create_agent(
             store,
             name=name,
             title=title,
-            goal=brief,
+            goal=task,
             readable=readable,
             project=chosen,
+            template=template,
             instance_root=instance_root,
             chat_model=chat_model,
+            parent_job_id=parent_job_id,
+            root_id=root_id,
         )
         return {**made, "kind": "storm", "url": f"/jobs/{owner_id}"}
 
-    shape = AGENT_MODES[mode]
-    source = supervisor_source(
-        packaged_chart("supervise"),
+    shape = {"subgoals": []} if text_only else AGENT_MODES[mode]
+    summit = mode == "summit"
+    apex = bool(shape.get("apex"))
+    options = _supervisor_options(
         job_id=owner_id,
         title=title,
-        goal="Respond to the director's messages in this Apex session." if apex else brief,
-        readable=[str(Path(path).expanduser()) for path in readable or []],
+        goal="Respond to the director's messages in this Apex session." if summit else brief,
         project=chosen,
+        readable=readable,
         minions=[],
         subgoals=shape["subgoals"],
         tokens=shape.get("tokens"),
         apex=apex,
-        interactive=shape.get("interactive", False),
-        initial_prompt=task if apex else None,
+        interactive=bool(shape.get("interactive")),
+        initial_prompt=task if summit else None,
+        chat_model=chat_model,
     )
-    store.register_conversation(owner_id, title, mode, _with_chat_model(source, chat_model))
+    if text_only:
+        # Persist the launch restriction so reopens and other dispatch processes enforce it too.
+        options["text_only"] = True
+    store.register_conversation_config(
+        owner_id,
+        title,
+        mode,
+        options=options,
+        defaults=_default_supervisor_defaults(),
+        started_by=started_by,
+        bounded=bounded,
+        original_assignment=task,
+        parent_job_id=parent_job_id,
+        root_id=root_id,
+    )
+    wake_dispatcher(instance_root)
     return {
         "kind": "conversation",
         "conversation_id": owner_id,
@@ -808,6 +1054,557 @@ def close_conversation(store: Any, conversation_id: str) -> None:
     store.close_conversation(conversation_id)
 
 
+async def idle_conversation_sessions(
+    store: Any, job_id: str, instance_root: Path, *, driver=DriverClient
+) -> tuple[str, ...] | None:
+    """Return the probed session IDs, or None if a runner is busy or cannot confirm it is idle."""
+    sessions = store.active_conversation_sessions(job_id)
+    for sid in sessions:
+        try:
+            socket = driver_directory(instance_root / "activations", sid) / "driver.sock"
+            summary = await asyncio.wait_for(driver(socket).summary(), timeout=5)
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            return None
+        phase = summary.get("agent_phase")
+        if (
+            summary.get("phase", "running") != "running"
+            or not (phase == "settled" or (phase == "idle" and summary.get("activation_started")))
+            or summary.get("is_streaming")
+            or summary.get("active_tools")
+            or summary.get("pending_messages")
+        ):
+            return None
+    return sessions
+
+
+async def close_child_conversation(
+    store: Any,
+    conversation: dict[str, Any],
+    *,
+    caller: str,
+    instance_root: Path,
+    has_pending_mail: Callable[[str], bool],
+    force: bool = False,
+    driver=DriverClient,
+) -> None:
+    """Close only a conversation created by this Apex; force bypasses idleness, not ownership."""
+    job_id = conversation["job_id"]
+    if job_id == caller:
+        raise ValueError("an Apex cannot close its own conversation")
+    if (store.conversation_configuration(job_id) or {}).get("started_by") != caller:
+        raise ValueError("an Apex can only close a conversation it started")
+    if store.conversation_closed(job_id):
+        return
+    idle = None if force else await idle_conversation_sessions(store, job_id, instance_root, driver=driver)
+    if not force and idle is None:
+        raise ValueError("conversation is busy or its runner is unavailable; use force to close it")
+    # Recheck mail under the same console transaction as the close, after the async runner probe.
+    closed = store.close_conversation(conversation["id"], idle_sessions=idle, has_pending_mail=has_pending_mail)
+    if not closed and not store.conversation_closed(job_id):
+        raise ValueError(
+            "conversation has pending input or pending actor mailbox messages, "
+            "or its active session changed; use force to close it"
+        )
+    wake_dispatcher(instance_root)
+
+
+def promote_conversation(
+    store: Any,
+    conversation_id: str,
+    *,
+    goal: str | None = None,
+    title: str | None = None,
+    template: str | None = None,
+    instance_root: Path | None = None,
+) -> dict[str, Any]:
+    """Promote a detached conversation into a semi-autonomous storm against a Starlark template."""
+    if store.fork_metadata(conversation_id):
+        raise ValueError("cannot promote a local-only fork until autonomous Git is isolated")
+    conversation = store.conversation(conversation_id)
+    if conversation is None:
+        raise ValueError(f"there is no conversation {conversation_id}")
+    if instance_root is not None:
+        project = store.project(conversation["project"])
+        repo_spec = _project_repo_spec(project) if project and not project.get("error") else None
+        found = resolve(
+            instance_root,
+            conversation["job_id"],
+            repository=(conversation["forge"].rstrip("/"), conversation["project"]),
+            project_repo=repo_spec,
+            template=template,
+            invoke=True,
+        )
+        if found is None:
+            if template is not None:
+                raise ValueError(f"storm template {template!r} is not applied for {conversation['project']}")
+            raise ValueError(
+                f"no storm template is applied for {conversation['project']}; add a Stormfile or name a global storm template"
+            )
+    promoted = store.promote_conversation(conversation_id, goal=goal, title=title, template=template)
+    store.submit_watch_trigger(promoted["job_id"], source="console", reason="promoted to storm")
+    wake_dispatcher(instance_root)
+    return promoted
+
+
+def demote_storm(store: Any, job_id: str, *, instance_root: Path | None = None) -> dict[str, Any]:
+    """Pause a storm's autonomy and convert it back into an interactive chat session."""
+    demoted = store.demote_storm(job_id)
+    store.submit_watch_trigger(job_id, source=storms.DETACH_CONVERSATION_TRIGGER, reason="demoted to chat")
+    wake_dispatcher(instance_root)
+    return demoted
+
+
+def fork_conversation(
+    store: Any, conversation_id: str, *, at_seq: int | None = None, instance_root: Path | None = None
+) -> dict[str, Any]:
+    """Fork a detached conversation, never its runner, queued inputs or autonomous work."""
+    conversation = store.conversation(conversation_id)
+    if conversation is None:
+        raise ValueError(f"there is no conversation {conversation_id}")
+    return _fork_execution(store, conversation["job_id"], at_seq=at_seq, instance_root=instance_root)
+
+
+def fork_storm(
+    store: Any, job_id: str, *, at_seq: int | None = None, instance_root: Path | None = None
+) -> dict[str, Any]:
+    """Fork a goal storm into a NEW interactive implementer conversation, not a storm."""
+    job = store.job(job_id)
+    if job is None or store.conversation_for_job(job_id) or not job["tracker"].startswith("goal:"):
+        raise ValueError(f"there is no goal storm {job_id}")
+    return _fork_execution(store, job_id, at_seq=at_seq, instance_root=instance_root)
+
+
+def _fork_path(root: Path, *parts: str) -> Path:
+    """Do not follow persisted paths outside this instance, including internal symlinks."""
+    path = root
+    for part in parts:
+        if not part or part in {".", ".."} or "/" in part or "\\" in part:
+            raise ValueError("unsafe fork artifact path")
+        path = path / part
+        if path.is_symlink():
+            raise ValueError("fork artifacts must not contain symlinks")
+    if not path.resolve().is_relative_to(root):
+        raise ValueError("fork artifact is outside the instance")
+    return path
+
+
+def _fork_remote_url(value: str) -> str:
+    url = urlsplit(value)
+    if url.scheme in {"http", "https"}:
+        # Credentials may be embedded in either a forge API URL or a clone URL.
+        return url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+    return value
+
+
+def _fork_git(repo: Path, *args: str) -> str:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
+    }
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("fork git operation did not finish") from exc
+    if result.returncode:
+        raise ValueError(f"fork git {args[0]} failed: {result.stderr.strip()[-300:]}")
+    return result.stdout.strip()
+
+
+def _fork_message_fingerprint(message: dict[str, Any]) -> dict[str, Any]:
+    """Apply the runner journal's user-image redaction, without weakening other fields.
+
+    Image bytes remain only in Pi JSONL. Timestamps, text, MIME type, content order,
+    and all other metadata still participate; multiple matches fail closed.
+    """
+    fingerprint = json.loads(json.dumps(message))
+    if fingerprint.get("role") == "user" and isinstance(fingerprint.get("content"), list):
+        for part in fingerprint["content"]:
+            if isinstance(part, dict) and part.get("type") == "image":
+                part.pop("data", None)
+    return fingerprint
+
+
+def _fork_transcript(
+    directory: Path, events: list[dict[str, Any]], *, new_session_id: str, cwd: Path
+) -> tuple[str, list[dict[str, Any]], str | None]:
+    """Copy an inclusive persisted entry-ID prefix, NOT seq JSONL lines or wall-clock time.
+
+    A live Pi writer may already be ahead of the console, or halfway through its last line.
+    Complete entries through the last entry_appended ID or uniquely matched message_end/
+    compaction_end at the pinned cutoff are copied. Missing/ambiguous mappings, broken ancestry and
+    outstanding tool calls fail closed.
+    """
+    files = list(directory.glob("*.jsonl"))
+    identities = [event["body"].get("pi", {}) for event in events if event["kind"] == "runner_ready"]
+    identity = next((item.get("sessionId") for item in reversed(identities) if item.get("sessionId")), None)
+    if identity:
+        files = [path for path in files if path.name.endswith(f"_{identity}.jsonl")]
+    if len(files) != 1:
+        raise ValueError("the parent Pi transcript is unavailable or ambiguous")
+    source = _fork_path(directory.resolve(), files[0].name)
+    # O_NOFOLLOW also closes the final-component symlink race after path validation.
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("the parent Pi transcript must be a regular file")
+        data = stream.read()
+    lines = data.splitlines(keepends=True)
+    if not lines:
+        raise ValueError("the parent Pi transcript is empty")
+    try:
+        header = json.loads(lines[0])
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("invalid Pi transcript header") from exc
+    if not isinstance(header, dict) or header.get("type") != "session":
+        raise ValueError("invalid Pi transcript header")
+    markers = [
+        event for event in events
+        if event["kind"] in {"entry_appended", "message_end"}
+        or (event["kind"] == "compaction_end"
+            and not event["body"].get("aborted") and not event["body"].get("errorMessage"))
+    ]
+    marker = markers[-1] if markers else None
+    marked_entry = marker["body"].get("entry") if marker and marker["kind"] == "entry_appended" else None
+    cutoff = marked_entry.get("id") if isinstance(marked_entry, dict) else None
+    message_cutoff = (
+        marker["body"].get("fork_message", marker["body"].get("message"))
+        if marker and marker["kind"] == "message_end"
+        else None
+    )
+    compaction = marker["body"].get("result") if marker and marker["kind"] == "compaction_end" else None
+    if marker and marker["kind"] == "compaction_end":
+        if (not isinstance(compaction, dict) or not isinstance(compaction.get("summary"), str)
+                or not isinstance(compaction.get("firstKeptEntryId"), str)
+                or type(compaction.get("tokensBefore")) is not int):
+            raise ValueError("the compaction cutoff has no complete persisted-entry mapping")
+    elif marker and cutoff is None and not isinstance(message_cutoff, dict):
+        raise ValueError("the transcript cutoff has no entry ID or complete message")
+    if message_cutoff is not None or compaction is not None:
+        matches = []
+        for line in lines[1:]:
+            if not line.endswith(b"\n"):
+                break
+            try:
+                candidate = json.loads(line)
+            except (ValueError, UnicodeError):
+                break  # A live writer's incomplete tail is not part of this snapshot.
+            if not isinstance(candidate, dict):
+                continue
+            if compaction is not None:
+                matched = candidate.get("type") == "compaction" and all(
+                    candidate.get(field) == compaction[field] for field in ("summary", "firstKeptEntryId", "tokensBefore")
+                )
+            else:
+                message = candidate.get("message")
+                matched = isinstance(message, dict) and (
+                    _fork_message_fingerprint(message) == _fork_message_fingerprint(message_cutoff)
+                )
+            if matched:
+                matches.append(candidate.get("id"))
+        if len(matches) != 1 or not isinstance(matches[0], str):
+            raise ValueError("the persisted transcript cutoff is unavailable or ambiguous in the Pi JSONL")
+        cutoff = matches[0]
+    copied, seen, pending = [], set(), set()
+    found = marker is None
+    if marker is not None:
+        for line in lines[1:]:
+            if not line.endswith(b"\n"):
+                break
+            try:
+                entry = json.loads(line)
+            except (ValueError, UnicodeError) as exc:
+                raise ValueError("invalid Pi transcript entry") from exc
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+                raise ValueError("invalid Pi transcript entry ID")  # noqa: TRY004 -- API validation
+            if entry["id"] in seen or (entry.get("parentId") is not None and entry["parentId"] not in seen):
+                raise ValueError("broken Pi transcript ancestry")
+            seen.add(entry["id"])
+            message = entry.get("message", {})
+            if not isinstance(message, dict):
+                raise ValueError("invalid Pi transcript message")  # noqa: TRY004 -- API validation
+            if message.get("role") == "assistant":
+                for item in message.get("content", []):
+                    if isinstance(item, dict) and item.get("type") == "toolCall":
+                        if not isinstance(item.get("id"), str):
+                            raise ValueError("invalid Pi tool call ID")
+                        pending.add(item["id"])
+            elif message.get("role") == "toolResult":
+                pending.discard(message.get("toolCallId"))
+            copied.append(entry)
+            if entry["id"] == cutoff:
+                found = True
+                break
+    if not found:
+        raise ValueError("the persisted transcript cutoff is unavailable in the Pi JSONL")
+    if pending:
+        raise ValueError("cannot fork a transcript with outstanding tool calls; choose a settled cutoff")
+    # Retain the original cwd as provenance, never as the new session's cwd.
+    source_cwd = header.get("cwd")
+    header = {**header, "id": new_session_id, "cwd": str(cwd)}
+    header.pop("parentSession", None)
+    text = "\n".join(json.dumps(item, ensure_ascii=False) for item in [header, *copied]) + "\n"
+    return text, copied, source_cwd if isinstance(source_cwd, str) else None
+
+
+def _fork_ledgers(source: Path, target: Path) -> None:
+    if not source.exists():
+        return
+
+    def copy_directory(fd: int, destination: Path, *, create: bool = True) -> None:
+        if create:
+            destination.mkdir(mode=0o700)
+        for name in os.listdir(fd):
+            mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    copy_directory(child, destination / name)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(mode):
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(child, "rb") as reader:
+                    if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                        raise ValueError("ledger snapshot file changed type")
+                    with (destination / name).open("xb") as writer:
+                        shutil.copyfileobj(reader, writer)
+            else:
+                raise ValueError("ledger snapshots must contain only regular files and directories")
+
+    # Open each component relative to its directory fd; even a concurrent symlink replacement
+    # cannot make a live ledger writer redirect the snapshot outside the instance.
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        copy_directory(fd, target, create=False)
+    finally:
+        os.close(fd)
+
+
+def _fork_source_git(
+    root: Path, job_id: str, *, session_id: str, session_root: str,
+    events: list[dict[str, Any]], transcript_cwd: str | None,
+) -> tuple[Path, Path]:
+    """Bind Git to the recorded head, not the owner's current promotion state."""
+    starts = [
+        event for event in events
+        if event["session_id"] == session_id and event["kind"] == "runner_started"
+    ]
+    if starts:
+        cwd = starts[-1]["body"].get("cwd")
+    elif session_id == session_root:
+        # Legacy first activations can use their own Pi header. A resumed session's
+        # header describes its original cwd, which may predate a promotion/demotion.
+        cwd = transcript_cwd
+    else:
+        raise ValueError("the source head's workspace provenance is unavailable")
+    owner = _fork_path(root, "watch", job_id)
+    if isinstance(cwd, str) and Path(cwd) == owner / "head":
+        parts = ("watch", job_id)
+    elif isinstance(cwd, str) and Path(cwd) == owner / "storm" / "head":
+        parts = ("watch", job_id, "storm")
+    else:
+        raise ValueError("the source head's recorded workspace is unavailable or unrecognized")
+    head = _fork_path(root, *parts, "head")
+    mirror = _fork_path(root, *parts, "repo.git")
+    if not mirror.is_dir():
+        raise ValueError("the source head's Git object store is unavailable")
+    return head, mirror
+
+
+def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_root: Path | None) -> dict[str, Any]:
+    """Stage independent artifacts, then publish a chat owner last.
+
+    at_seq is an inclusive GLOBAL console event seq belonging to the parent. Transcript
+    entries are mapped using entry_appended IDs (including inherited context). Ledger files
+    are a current snapshot, not historical replay. Git uses the latest explicit git_checkpoint
+    {commit: <full SHA>} through the cutoff when supplied, otherwise committed parent HEAD;
+    branch_source exposes that legacy-history limitation. Dirty parent edits are never copied.
+    """
+    from firestorm.driver.scheduler import DispatchStore  # noqa: PLC0415
+    from firestorm.watch.supervise import Records  # noqa: PLC0415
+
+    if store.fork_metadata(job_id):
+        # This checkout and object store are agent-writable. Even rev-parse
+        # can invoke a promisor fetch through their Git configuration.
+        raise ValueError("nested forks are unavailable until Git snapshot operations are isolated")
+    if instance_root is None:
+        raise ValueError("forking requires an instance root")
+    root = instance_root.resolve()
+    # The ordinary settings path also supports saved workflow graphs, without
+    # installing a bundle, importing the parent, or resolving credentials.
+    parent_config = job_settings(store, job_id)
+    if parent_config.text_only:
+        # Forks resume the copied transcript in a tool-enabled chat.
+        raise ValueError("cannot fork a text-only conversation")
+    snapshot = store.fork_snapshot(job_id, at_seq)
+    dispatch_path = _fork_path(root, "dispatch.sqlite3")
+    if not dispatch_path.is_file():
+        raise ValueError("the parent dispatch history is unavailable")
+    dispatch = DispatchStore(dispatch_path, migrate=False)
+    fork_root = ledger_target = activation_root = None
+    try:
+        records = Records(dispatch.watches)
+        previous = records.head(snapshot["session_id"])
+        if previous is None or previous.watch_id != job_id:
+            raise ValueError("the recorded session is not the parent's head")
+        session_root = previous.session_root
+        transcript_dir = _fork_path(root, "activations", session_root, "pi-session")
+        events = snapshot["events"]
+        # A rotated session has a different root; do not splice its history into this one.
+        heads = {row.activation_id: row.session_root for row in records.heads(job_id)}
+        transcript_events = [event for event in events if heads.get(event["session_id"]) == session_root]
+        slug = uuid.uuid4().hex[:12]
+        fork_id = f"conv-fork-{slug}"
+        staged_root = _fork_path(root, "watch", fork_id)
+        staged_ledger = _fork_path(root, "ledgers", fork_id)
+        bootstrap = f"fork-{slug}"
+        staged_activation = _fork_path(root, "activations", bootstrap)
+        if store.job(fork_id) or any(path.exists() for path in (staged_root, staged_ledger, staged_activation)):
+            raise ValueError("fork identity collision; try again")
+        # Only artifacts successfully created by this call are eligible for rollback cleanup.
+        staged_root.mkdir(parents=True, mode=0o700)
+        fork_root = staged_root
+        new_head = fork_root / "head"
+        text, _, transcript_cwd = _fork_transcript(
+            transcript_dir, transcript_events, new_session_id=str(uuid.uuid4()), cwd=new_head,
+        )
+        parent_prefix = parent_config.policy.branch_prefix
+        # Keep the project's namespace, not an ever-growing chain of ancestor job prefixes.
+        namespace, slash, _ = parent_prefix.rpartition("/")
+        prefix = namespace + slash if slash else parent_prefix
+        branch_prefix = f"{prefix}fork-{slug}-"
+        branch = f"{branch_prefix}work"
+        # Start from ordinary chat defaults, not the parent's graph, actor defaults, template,
+        # secret mounts, subgoals, parent relationship or standing minion authority.
+        options = _supervisor_options(
+            job_id=fork_id,
+            title=f"Fork of {store.job(job_id)['title']}"[:MAX_SUPERVISOR_TITLE],
+            goal="Respond to the director's messages. This fork is interactive; do not continue autonomous work.",
+            project={
+                "name": parent_config.repo,
+                "forge": _fork_remote_url(parent_config.forgejo_url),
+                "clone": _fork_remote_url(parent_config.clone_url),
+                "trusted_ref": parent_config.trusted_ref,
+            },
+            interactive=True,
+            apex=False,
+            minions=[],
+            tokens=1,
+            chat_model=parent_config.chat_model,
+        )
+        options["slots"] = 1
+        options["agent_credential"] = False
+        options["repair"]["branch_prefix"] = branch_prefix
+        validate_source(fork_id, SUPERVISE, options)
+        branch_source = "parent_head"
+        checkpoints = [event for event in transcript_events if event["kind"] == "git_checkpoint"] if at_seq is not None else []
+        # A checkpoint belongs to the head that recorded it, even if a later
+        # activation resumed the same transcript in a different clone.
+        source_session = checkpoints[-1]["session_id"] if checkpoints else snapshot["session_id"]
+        parent_head, mirror = _fork_source_git(
+            root, job_id, session_id=source_session, session_root=session_root,
+            events=transcript_events, transcript_cwd=transcript_cwd,
+        )
+        if checkpoints:
+            checkpoint = checkpoints[-1]["body"].get("commit")
+            if not isinstance(checkpoint, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", checkpoint):
+                raise ValueError("invalid recorded Git checkpoint")
+            commit = _fork_git(mirror, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
+            branch_source = "checkpoint"
+        elif (parent_head / ".git").exists():
+            commit = _fork_git(parent_head, "rev-parse", "--verify", "HEAD^{commit}")
+        else:
+            # Normal cleanup retains this exact committed HEAD in the bare store.
+            # Never substitute trunk or the mirror's default HEAD for missing history.
+            commit = _fork_git(mirror, "rev-parse", "--verify", "refs/firestorm/saved-head^{commit}")
+        # A separate object database, refs and worktree. No checkout/reset/push runs in the parent.
+        _fork_git(
+            fork_root, "clone", "--bare", "--no-hardlinks", "--dissociate", str(mirror), str(fork_root / "repo.git")
+        )
+        _fork_git(fork_root / "repo.git", "remote", "set-url", "origin", options["clone"])
+        _fork_git(fork_root / "repo.git", "config", "user.name", options["repair"]["author_name"])
+        _fork_git(fork_root / "repo.git", "config", "user.email", options["repair"]["author_email"])
+        # A storm may have a detached HEAD not advertised by the bare mirror's branch refs.
+        # Fetch that exact object explicitly, including when the parent borrows an object store.
+        _fork_git(fork_root / "repo.git", "fetch", "--no-tags", str(mirror), commit)
+        _fork_git(fork_root / "repo.git", "worktree", "add", "-b", branch, str(new_head), commit)
+        staged_ledger.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        staged_ledger.mkdir(mode=0o700)
+        ledger_target = staged_ledger
+        _fork_ledgers(_fork_path(root, "ledgers", job_id), ledger_target)
+        staged_activation.mkdir(parents=True, mode=0o700)
+        activation_root = staged_activation
+        destination = activation_root / "pi-session"
+        destination.mkdir(mode=0o700)
+        header = json.loads(text.splitlines()[0])
+        (destination / f"fork_{header['id']}.jsonl").write_text(text)
+        provenance = {
+            "parent_job_id": job_id,
+            "forked_from_seq": snapshot["seq"],
+            "branch": branch,
+            "branch_source": branch_source,
+            "commit_sha": commit,
+        }
+        now = datetime.now(UTC).isoformat()
+        # Stage scheduler records without claiming any live runner or resource. On a web-store
+        # rejection this transaction rolls back, and no partial conversation can be admitted.
+        with dispatch.watches.q.transaction(mode="IMMEDIATE") as tx:
+            tx.insert_supervisor_branch(
+                watch_id=fork_id, branch=branch, base=options["trusted_ref"], sha=commit, created_at=now
+            )
+            tx.insert_supervisor_head(
+                activation_id=bootstrap,
+                watch_id=fork_id,
+                session_root=bootstrap,
+                started_at=now,
+                goal_digest=hashlib.sha256(options["goal"].encode()).hexdigest(),
+            )
+            tx.finish_supervisor_head(
+                activation_id=bootstrap, state="lost", detail="Independent fork snapshot", finished_at=now
+            )
+            store.register_fork(
+                fork_id,
+                options["title"],
+                options=options,
+                defaults=_default_supervisor_defaults(),
+                provenance=provenance,
+                activation_id=bootstrap,
+                events=transcript_events,
+            )
+        # Cross-database staging is deliberately fail-closed. Only now is admission enabled;
+        # a process crash before this point leaves a paused, inspectable conversation.
+        with store.q.transaction(mode="IMMEDIATE") as tx:
+            tx.set_job_state(job_id=fork_id, state="running")
+        fork_root = ledger_target = activation_root = None
+        wake_dispatcher(root)
+        return {
+            "kind": "conversation",
+            "conversation_id": fork_id,
+            "job_id": fork_id,
+            "url": f"/conversations/{fork_id}",
+            **provenance,
+        }
+    except OSError as exc:
+        raise ValueError("fork artifacts are unavailable or changed while being copied") from exc
+    finally:
+        dispatch.db.close()
+        if fork_root is not None:
+            # If rollback itself fails, retain the artifacts of the paused owner for recovery.
+            # Never leave a visible owner referring to artifacts we just deleted.
+            store.discard_unpublished_fork(fork_root.name)
+        for path in (fork_root, ledger_target, activation_root):
+            if path is not None and path.exists():
+                shutil.rmtree(path)
+
+
 def close_implementer(store: Any, job_id: str, session_id: str) -> None:
     session = store.session(session_id)
     if not session or session["job_id"] != job_id or session["persona"] != INTERACTIVE_IMPLEMENTER:
@@ -823,13 +1620,6 @@ def close_implementer(store: Any, job_id: str, session_id: str) -> None:
     if storm["state"] != storms.STOPPED:
         storms.finish(store, job_id)
     store.submit_watch_trigger(job_id, source="console", reason="close interactive conversation")
-
-
-def supervisor_repo() -> str:
-    """The repository a supervisor started from the console works in: its packaged workflow's."""
-    from firestorm.workflow import packaged_chart  # noqa: PLC0415 -- workflow imports this package
-
-    return _repo(packaged_chart("supervise"))
 
 
 def _repo(source: str) -> str:

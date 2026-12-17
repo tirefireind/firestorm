@@ -123,6 +123,15 @@ class TattleTracker:
         return result
 
 
+def ensure_plan_default(home: Path) -> None:
+    """Give a Firestorm plan a default name without replacing a user's Tattle configuration."""
+    try:
+        with (home / "tattle.json").open("x") as stream:
+            stream.write('{"default": "plan"}\n')
+    except FileExistsError:
+        pass
+
+
 def packaged_tracker(ledger: Path, *, writes: bool = False) -> TattleTracker:
     """A reader for `ledger` through the tattle that ships beside Firestorm, in the source tree and in
     a release's runfiles alike."""

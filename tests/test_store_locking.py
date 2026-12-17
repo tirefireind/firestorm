@@ -4,6 +4,7 @@ front, never upgrading a stale read snapshot (which SQLite refuses at once, what
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -40,11 +41,24 @@ def test_registering_an_activation_takes_the_write_lock_instead_of_upgrading_a_s
     assert store.session("mn-1")["status"] == "archived"
 
 
+def test_busy_snapshot_is_reported_without_changing_the_error_or_transaction(store, tmp_path, caplog):
+    _stale_snapshot(store, tmp_path / "state.sqlite3", "sv-other")
+    with pytest.raises(sqlite3.OperationalError) as got:
+        store.q.upsert_job(id="sv-private", title="test", tracker="goal:o/r", dispatch_managed=0)
+    assert got.value.sqlite_errorcode == sqlite3.SQLITE_BUSY_SNAPSHOT
+    assert store.db.in_transaction
+    store.db.rollback()
+    assert store.job("sv-private") is None
+    records = [json.loads(r.getMessage()) for r in caplog.records if r.name == "firestorm.sqlite"]
+    assert any(r["query"] == "upsert_job" and r["outcome"] == "busy" and r["phase"] == "execute" for r in records)
+    assert "sv-private" not in caplog.text
+
+
 def test_every_store_opens_with_the_house_pragmas(tmp_path: Path) -> None:
 
     web = Store(tmp_path / "web.sqlite3")
     dispatch = DispatchStore(tmp_path / "dispatch.sqlite3")
-    reader = read_only(tmp_path / "web.sqlite3")
+    reader = read_only(tmp_path / "web.sqlite3", database="web")
     try:
         for db in (web.db, dispatch.db):
             assert [

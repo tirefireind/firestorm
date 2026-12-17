@@ -124,6 +124,10 @@ def _publish_revision(
     return revised
 
 
+def _param_fields(flow: dict[str, Any]) -> set[str]:
+    return {binding["path"][0] for binding in flow.get("param_bindings", ())}
+
+
 def revise_capacity(
     instance: Path,
     *,
@@ -161,11 +165,20 @@ def revise_capacity(
     if capability in ("review", "mend"):
         if allocation is not None or (capability == "review" and max_open is not None):
             raise BundleError([f"{flow['rule']} {target} does not take those capacity settings"])
+        if _param_fields(flow) & capacity.keys():
+            raise BundleError(["use the job's Dynamic parameters to change declared capacity fields"])
         flow["attr"].update(capacity)
     elif capability == "prime" or (
         flow is None and re.fullmatch(r"sv-[a-z0-9][a-z0-9-]{1,60}", target)
         and any(is_template(item) and adapter(item) == "prime" for item in flows.values())
     ):
+        templates = [flow] if flow else [item for item in flows.values() if is_template(item)]
+        for template in templates:
+            task = (template["attr"].get("minion_ref") or {}).get("ref")
+            if _param_fields(flows.get(task, {})) & capacity.keys() or (
+                allocation is not None and "allocation" in _param_fields(template)
+            ):
+                raise BundleError(["use the job's Dynamic parameters to change declared capacity fields"])
         if allocation is not None:
             if not isinstance(allocation, dict) or set(allocation) - {"tokens", "implementer", "finisher", "prime"}:
                 raise BundleError(["allocation takes tokens, implementer, finisher and prime"])
@@ -228,7 +241,12 @@ def revise_actor(
             raise BundleError([f"timeout must be a non-negative duration, got {value!r}"])
         return {"kind": "duration", "seconds": int(seconds)}
 
-    def change(_flow: dict[str, Any], actor: dict[str, Any], layer: Any) -> None:
+    def change(flow: dict[str, Any], actor: dict[str, Any], layer: Any) -> None:
+        if (model is not None or thinking is not None) and any(
+            len(binding["path"]) == 2 and binding["path"][1] == "model" and flow["attr"][binding["path"][0]] is actor
+            for binding in flow.get("param_bindings", ())
+        ):
+            raise BundleError(["use the job's Dynamic parameters to change a declared model or effort"])
         if template_source is not None:
             actor["template"] = {**actor["template"], "digest": layer(template_source)}
         if model is not None:
