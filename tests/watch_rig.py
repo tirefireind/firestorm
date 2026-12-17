@@ -55,6 +55,8 @@ class FakeForgejo:
         #: Reviews by anyone else, by pull request.
         self.others: dict[int, list[Review]] = {}
         self.labelled: list[tuple[str, int, str]] = []
+        self._label_ids: dict[str, int] = {}
+        self._label_events: list[tuple[int, int, str, bool]] = []
         #: Branches by name and where they point; and what was merged, at which head.
         self.branches: dict[str, str] = {"trunk": TRUNK}
         self.protected_branches: set[str] = set()
@@ -117,14 +119,32 @@ class FakeForgejo:
         index = next(i for i, review in enumerate(reviews) if review.id == review_id)
         reviews[index] = replace(reviews[index], dismissed=True)
 
-    def add_label(self, number: int, name: str) -> None:
+    def label_id(self, name: str) -> int:
+        return self._label_ids.setdefault(name, len(self._label_ids) + 1)
+
+    def label_events(self, number: int, label_id: int) -> list[tuple[int, str, bool]]:
+        return [
+            (event_id, login, added)
+            for event_id, (pr, label, login, added) in enumerate(self._label_events, 1)
+            if (pr, label) == (number, label_id)
+        ]
+
+    def add_label(self, number: int, name: str | int) -> None:
+        if isinstance(name, int):
+            name = next(label for label, label_id in self._label_ids.items() if label_id == name)
         self.labelled.append(("add", number, name))
         pr = self.pulls[number]
+        if name not in pr.labels:
+            self._label_events.append((number, self.label_id(name), self.login, True))
         self.pulls[number] = replace(pr, labels=tuple(sorted({*pr.labels, name})))
 
-    def remove_label(self, number: int, name: str) -> None:
+    def remove_label(self, number: int, name: str | int) -> None:
+        if isinstance(name, int):
+            name = next(label for label, label_id in self._label_ids.items() if label_id == name)
         self.labelled.append(("remove", number, name))
         pr = self.pulls[number]
+        if name in pr.labels:
+            self._label_events.append((number, self.label_id(name), self.login, False))
         self.pulls[number] = replace(pr, labels=tuple(label for label in pr.labels if label != name))
 
     def branch_head(self, name: str) -> str | None:

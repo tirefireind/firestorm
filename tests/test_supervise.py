@@ -89,7 +89,14 @@ def register_test_project(store: Store, checkout: Path, project: dict[str, str] 
 
 
 class Rig:
-    def __init__(self, tmp_path: Path, *, apex: bool = False, web_state: Path | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        apex: bool = False,
+        web_state: Path | None = None,
+        visible_hold: bool = False,
+    ) -> None:
         self.web = Store(web_state if web_state is not None else tmp_path / "web.sqlite3")
         register_test_project(self.web, tmp_path / "test_project_checkout")
         self.dispatch_path = tmp_path / "dispatch.sqlite3"
@@ -98,9 +105,13 @@ class Rig:
         self.forgejo.login = "claude"
         self.checkout = FakeCheckout(self.forgejo, tmp_path)
         self.runners = Runners(tmp_path)
+        if visible_hold:
+            _apply_bundle(tmp_path, tmp_path, "netauth", visible_hold=True)
         made = commands.create_supervisor(
             self.web,
             name="netauth",
+            instance_root=tmp_path if visible_hold else None,
+            template="cl-prime" if visible_hold else None,
             title="No simulation in Godot",
             goal=GOAL,
             readable=["/docs/book"],
@@ -2308,8 +2319,10 @@ def _opened(rig: Rig, head: str) -> None:
     """Task 1's implementer opened #1401 into the working branch, and the head has heard."""
     rig.ask(head, "create_branch", branch=WORKING)
     rig.ask(head, "spawn_task", title="Task", brief="b", base=WORKING)
-    rig.tick(60)
-    [implementer] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
+    tick = rig.tick(60)
+    implementers = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
+    assert len(implementers) == 1, [row["reason"] for row in tick.get("admission_failed", [])]
+    [implementer] = implementers
     repo = rig.service.config.repo
     rig.forgejo.pulls[1401] = pull(
         1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude", head_repo=repo, base_repo=repo
@@ -3093,7 +3106,7 @@ def test_a_plan_item_blocked_on_the_head_or_the_director_is_not_left_unattended(
     assert rig.told(head).count("beltmount-consumers has been blocked on you") == 2  # Still blocked hours later.
 
 
-def _apply_bundle(instance: Path, tmp_path: Path, prime: str) -> None:
+def _apply_bundle(instance: Path, tmp_path: Path, prime: str, *, visible_hold: bool = False) -> None:
     """The Contact Light bundle applied to an instance: the job under test is a storm invoked from its prime."""
 
     project = tmp_path / f"stormfile-{prime}"
@@ -3101,6 +3114,11 @@ def _apply_bundle(instance: Path, tmp_path: Path, prime: str) -> None:
         Path(__file__).parent / "fixtures" / "stormfile" / "contact_light", project, copy_function=shutil.copyfile
     )
     stormfile = project / "Stormfile"
+    if visible_hold:
+        source = "\n".join(line for line in stormfile.read_text().splitlines() if '"EMB_TOKEN"' not in line)
+        stormfile.write_text(
+            source.replace('name = "cl-tasks",', 'name = "cl-tasks",\n    visible_follow_up_hold = True,') + "\n"
+        )
     install(
         build_stormfile(stormfile),
         instance,
@@ -3133,6 +3151,31 @@ def test_a_head_asks_for_a_review_and_the_review_watch_takes_it_up_now(tmp_path:
         event.ambient and "review of #77 is queued with cl-review" in event.text
         for event in rig.service.work.records.events(rig.service.config.id)
     )
+
+
+def test_forgejo_label_operations_use_the_numeric_timeline_label(monkeypatch):
+    forge = Forgejo("https://forge.example", "o/r", "fixture-token")
+    calls = []
+
+    def call(method, path, *, query=None, body=None):
+        calls.append((method, path, body))
+        if path.endswith("/timeline"):
+            return [
+                {"id": 6, "type": "comment", "body": "1"},
+                {"id": 7, "type": "label", "label": {"id": 9}, "user": {"login": "author"}, "body": "1"},
+                {"id": 8, "type": "label", "label": {"id": 9}, "user": {"login": "human"}, "body": ""},
+            ]
+        return None
+
+    monkeypatch.setattr(forge, "_call", call)
+    assert forge.label_events(3, 9) == [(7, "author", True), (8, "human", False)]
+    forge.add_label(3, 9)
+    forge.remove_label(3, 9)
+    assert calls == [
+        ("GET", "/repos/o/r/issues/3/timeline", None),
+        ("POST", "/repos/o/r/issues/3/labels", {"labels": [9]}),
+        ("DELETE", "/repos/o/r/issues/3/labels/9", None),
+    ]
 
 
 def test_forge_run_routes_take_the_run_number_from_status_links(monkeypatch):
@@ -3210,6 +3253,175 @@ def test_rerun_ci_is_bound_to_failed_forge_runs_and_one_attempt_per_head(tmp_pat
     assert "must be open into one of your working branches" in first.text and not first.ambient
     assert bool(allowed.ambient) is not uncertain
     assert "CI was already rerun once at" in repeat.text and not repeat.ambient
+
+
+def _needs_follow_up(rig: Rig) -> None:
+    _opened(rig, rig.start())
+    assert rig.service.config.policy.visible_follow_up_hold
+    assert not rig.forgejo.labelled  # No visible hold on the first turn.
+    rig.forgejo.review(1401, "claude-reviewer", "REQUEST_CHANGES", sha(1401))
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_visible_follow_up_hold_releases_only_its_own_addition(tmp_path: Path, replacement: bool):
+    rig = Rig(tmp_path, visible_hold=True)
+    _needs_follow_up(rig)
+    launch = rig.runners.launch
+
+    def check_hold(**kwargs):
+        if kwargs["role"] == "mender":
+            assert rig.forgejo.pulls[1401].labels == ("wip",)
+            assert rig.service.store.pull_held(rig.service.config.repo_key, 1401)
+        return launch(**kwargs)
+
+    rig.runners.launch = check_hold
+    [follow_up] = rig.tick(120)["sweep"]["dispatched"]
+    assert rig.forgejo.labelled == [("add", 1401, "wip")]
+    assert "acquired the Forgejo `wip` label" in rig.runners.prompts[follow_up]
+    assert "pull request body describes the current patch" in rig.runners.prompts[follow_up]
+    rig.runners.refuse_until_settled = True
+    rig.forgejo.pulls[1401] = replace(rig.forgejo.pulls[1401], head_sha=sha(1402))
+    rig.web.record_repair(
+        command_id="f1",
+        activation_id=follow_up,
+        span=1,
+        outcome="pull_request",
+        pr=1401,
+        summary="Addressed the review.",
+        root_cause="c",
+        evidence=[],
+    )
+    rig.tick(130, sweep=False)
+    assert follow_up in rig.service.stopping
+    assert rig.forgejo.pulls[1401].labels == ("wip",)
+    if replacement:
+        # Even another addition by the same shared identity is not the one this activation owns.
+        rig.forgejo.remove_label(1401, "wip")
+        rig.forgejo.add_label(1401, "wip")
+    writes = len(rig.forgejo.labelled)
+    rig.settle(follow_up)
+    rig.tick(140)
+    assert rig.forgejo.pulls[1401].labels == (("wip",) if replacement else ())
+    assert rig.forgejo.labelled[writes:] == ([] if replacement else [("remove", 1401, "wip")])
+    assert not rig.service.store.pull_held(rig.service.config.repo_key, 1401)
+
+
+def test_visible_follow_up_refuses_an_existing_hold_even_on_shutdown(tmp_path: Path):
+    rig = Rig(tmp_path, visible_hold=True)
+    _needs_follow_up(rig)
+    rig.forgejo.add_label(1401, "wip")
+    # A stale external hold is still someone else's; neither admission nor lease expiry takes it.
+    rig.tick(24 * 3600)
+    assert len([launch for launch in rig.runners.launched if launch["role"] == "mender"]) == 1
+    rig.web.set_job_state(rig.service.job_id, "stopped")
+    rig.tick(24 * 3600 + 1)
+    assert rig.forgejo.labelled == [("add", 1401, "wip")]
+    assert rig.forgejo.pulls[1401].labels == ("wip",)
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_visible_follow_up_releases_the_hold_when_launch_fails(tmp_path: Path, lost_reply: bool, monkeypatch):
+    rig = Rig(tmp_path, visible_hold=True)
+    _needs_follow_up(rig)
+    if lost_reply:
+        add_label = rig.forgejo.add_label
+
+        def fail_after_add(number, label):
+            add_label(number, label)
+            raise ForgejoError("lost the reply after adding the label")
+
+        monkeypatch.setattr(rig.forgejo, "add_label", fail_after_add)
+    else:
+        launch = rig.runners.launch
+
+        def fail_at_launch(**kwargs):
+            if kwargs["role"] == "mender":
+                assert rig.forgejo.pulls[1401].labels == ("wip",)
+                raise ValueError("runner failed to launch")
+            return launch(**kwargs)
+
+        monkeypatch.setattr(rig.runners, "launch", fail_at_launch)
+    assert rig.tick(120)["sweep"]["dispatched"] == []
+    assert rig.forgejo.labelled == [("add", 1401, "wip"), ("remove", 1401, "wip")]
+    assert not rig.service.store.pull_held(rig.service.config.repo_key, 1401)
+
+
+def test_visible_hold_error_does_not_consume_a_handed_in_pr_brief(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path, visible_hold=True)
+    head = rig.start()
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(10)
+    repo = rig.service.config.repo
+    rig.forgejo.pulls[1401] = pull(
+        1401, head_ref="arrdem/existing-patch", base_ref=WORKING, head_repo=repo, base_repo=repo
+    )
+    rig.forgejo.ci_states[sha(1401)] = "success"
+    rig.ask(head, "spawn_task", title="Finish", brief="Update the examples.", base=WORKING, pr=1401)
+    events = rig.forgejo.label_events
+    reads = []
+
+    def fail_once(number, label_id):
+        reads.append(number)
+        if len(reads) == 1:
+            raise ForgejoError("temporary timeline error")
+        return events(number, label_id)
+
+    monkeypatch.setattr(rig.forgejo, "label_events", fail_once)
+    first = rig.tick(20)
+    assert first["sweep"]["dispatched"] == []
+    [failure] = first["admission_failed"]
+    assert "temporary timeline error" in failure["reason"]
+    assert reads == [1401] and rig.forgejo.labelled == []
+    assert not rig.service.store.pull_held(rig.service.config.repo_key, 1401)
+    [follow_up] = rig.tick(30)["sweep"]["dispatched"]
+    assert rig.forgejo.labelled == [("add", 1401, "wip")]
+    assert "Update the examples." in rig.runners.prompts[follow_up]
+    assert "Your prime handed you this pull request to finish" in rig.runners.prompts[follow_up]
+    rejected, started = rig.service.work.tasks.cases.for_span(rig.service.job_id, 1)
+    assert (rejected.state, started.state, started.needs) == ("admission_failed", "running", "brief")
+
+
+def test_visible_follow_up_does_not_claim_a_concurrent_external_addition(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path, visible_hold=True)
+    _needs_follow_up(rig)
+    add = rig.forgejo.add_label
+
+    def external_addition(number, label):
+        # Someone puts the label on just before Forgejo processes the mender's idempotent POST.
+        rig.forgejo.login = "human"
+        try:
+            add(number, label)
+        finally:
+            rig.forgejo.login = "claude"
+        add(number, label)
+
+    monkeypatch.setattr(rig.forgejo, "add_label", external_addition)
+    assert rig.tick(120)["sweep"]["dispatched"] == []
+    assert rig.forgejo.pulls[1401].labels == ("wip",)
+    assert all(write[0] == "add" for write in rig.forgejo.labelled)
+    assert not rig.service.store.pull_held(rig.service.config.repo_key, 1401)
+
+
+def test_visible_follow_up_retries_release_after_retirement_and_restart(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path, visible_hold=True)
+    _needs_follow_up(rig)
+    [follow_up] = rig.tick(120)["sweep"]["dispatched"]
+    remove = rig.forgejo.remove_label
+
+    def unavailable(*args):
+        raise ForgejoError("Forgejo is unavailable")
+
+    monkeypatch.setattr(rig.forgejo, "remove_label", unavailable)
+    rig.web.set_job_state(rig.service.job_id, "stopped")
+    rig.tick(130)
+    assert follow_up in rig.runners.stopped
+    assert follow_up in rig.service.unreleased
+    assert rig.forgejo.pulls[1401].labels == ("wip",)
+    monkeypatch.setattr(rig.forgejo, "remove_label", remove)
+    rig.service = rig.make(rig.service.job_id)
+    rig.tick(140)
+    assert rig.forgejo.labelled == [("add", 1401, "wip"), ("remove", 1401, "wip")]
+    assert not rig.service.store.pull_held(rig.service.config.repo_key, 1401)
 
 
 def test_a_follow_up_that_pushes_nothing_closes_its_task_and_frees_its_finisher_token(tmp_path: Path):

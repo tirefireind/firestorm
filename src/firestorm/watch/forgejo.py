@@ -421,17 +421,27 @@ class Forgejo:
         tail = b"\n".join(lines[-80:]).decode(errors="replace")
         return ("[Earlier log output omitted]\n" if clipped else "") + tail
 
-    def _label_id(self, name: str) -> int:
+    def label_id(self, name: str) -> int:
         for label in self._pages(f"{self._repo}/labels"):
             if label.get("name") == name:
                 return int(label["id"])
         raise ForgejoError(f"the repository has no label {name!r}")
 
-    def add_label(self, number: int, name: str) -> None:
-        self._call("POST", f"{self._repo}/issues/{number}/labels", body={"labels": [self._label_id(name)]})
+    def label_events(self, number: int, label_id: int) -> list[tuple[int, str, bool]]:
+        """Forgejo records a label addition with body "1", a removal with an empty body."""
+        return sorted(
+            (row["id"], (row.get("user") or {}).get("login", ""), row.get("body") == "1")
+            for row in self._pages(f"{self._repo}/issues/{number}/timeline")
+            if row.get("type") == "label" and (row.get("label") or {}).get("id") == label_id
+        )
 
-    def remove_label(self, number: int, name: str) -> None:
-        self._call("DELETE", f"{self._repo}/issues/{number}/labels/{self._label_id(name)}")
+    def add_label(self, number: int, name: str | int) -> None:
+        label_id = self.label_id(name) if isinstance(name, str) else name
+        self._call("POST", f"{self._repo}/issues/{number}/labels", body={"labels": [label_id]})
+
+    def remove_label(self, number: int, name: str | int) -> None:
+        label_id = self.label_id(name) if isinstance(name, str) else name
+        self._call("DELETE", f"{self._repo}/issues/{number}/labels/{label_id}")
 
     def _branch(self, name: str) -> dict[str, Any]:
         try:

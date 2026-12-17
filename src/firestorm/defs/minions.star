@@ -135,6 +135,7 @@ mend_minion = storm.rule(
         "max_follow_ups": attr.int(default = 3, min = 0, tunable = True),
         "verdict_wait": attr.duration(default = duration.hours(4)),
         "hold_label": attr.string(default = "wip"),
+        "visible_follow_up_hold": attr.bool(default = False),
         "hold_lease": attr.duration(default = duration.hours(12)),
         "burnin": attr.duration(default = duration.days(3)),
         # Omit to inherit the supervisor's merge mode.

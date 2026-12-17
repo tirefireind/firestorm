@@ -247,6 +247,29 @@ Load these constructors from `//projects/firestorm/defs:minions.star`.
 - **`watchdog_minion`** samples storm scorecards and starts an `auditor` with the configured thresholds and authority.
 - **`prime`** supplies the coordinator actor, allocation pool, branch prefix, and attached minion references for a storm. The Mirror renders the applied targets and decision topology.
 
+#### Visible Forgejo holds for mender follow-ups
+
+The default follow-up lease is local to Firestorm. To require a Forgejo `wip` label
+during Contact Light task follow-ups, add `visible_follow_up_hold = True` to
+the `mend_minion(name = "cl-tasks", ...)` declaration in Contact Light’s
+`Stormfile`. It uses `hold_label` (default `"wip"`), which must already be a
+repository label writable by the minion’s existing identity. No reviewer
+configuration or merge gate changes are needed.
+
+The host acquires the label on the assigned pull request before starting the
+follow-up. If that label is already present, even past the usual hold expiry,
+the host leaves it alone and does not start the turn. The mender keeps the pull
+request description current before submitting its outcome; it does not manage
+the label. The host releases its own hold only after the runner stops, including
+failed launches and recovery after a dispatcher restart. On an opted-in prime,
+the older unowned-label sweep is disabled. Initial repairs and rebase effects
+do not use this option.
+
+Release uses Forgejo’s label timeline to check that the activation’s addition
+has not been replaced. Forgejo does not offer a conditional label delete, so do
+not manage the same hold concurrently with a running activation or use the
+minion’s identity to add an out-of-band hold during acquisition.
+
 #### Auto-merge into integration branches
 
 A review minion can set `auto_merge_bases = ["arrdem/integration"]` to opt in

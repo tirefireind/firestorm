@@ -24,7 +24,7 @@ def test_a_prime_sees_itself_and_every_minion_it_reaches() -> None:
     assert "  head: prime (openai/gpt-6.1-sol); allocation: 16 tokens (implementer 8, finisher 8, prime 1)" in lines
     assert "  ├─ minion_ref → cl-tasks (mend_minion): 6 slots, at most 12 open, merges itself" in lines
     assert (
-        "  │    mender: implementer (openai/gpt-6.1-sol); branches arrdem/<storm>-<item>-<slug>; holds with wip"
+        "  │    mender: implementer (openai/gpt-6.1-sol); branches arrdem/<storm>-<item>-<slug>; local hold during follow-ups"
         in lines
     )
     assert "  ├─ review_ref → cl-review (review_minion): 3 slots" in lines

@@ -50,6 +50,7 @@ class MendPolicy:
     max_follow_ups: int = 3
     max_open_pull_requests: int | None = 6
     hold_label: str = "wip"
+    visible_follow_up_hold: bool = False
     hold_seconds: int = 12 * 3600
     verdict_wait_seconds: int = 4 * 3600
 
@@ -129,6 +130,7 @@ def holds_pull(pr: PullRequest, *, now: datetime, policy: MendPolicy) -> bool:
             policy.hold_label,
             (now - pr.updated_at).total_seconds(),
             policy.hold_seconds,
+            policy.visible_follow_up_hold,
         )
     )
 
@@ -166,6 +168,8 @@ def _policy(policy: MendPolicy) -> dict:
         "only_spans": list(policy.only_spans),
         "require_label": bool(policy.labels),
         "hold_label": policy.hold_label,
+        # Old pinned turn charts reject unknown fields. Only a new minion rule can opt in.
+        **({"visible_follow_up_hold": True} if policy.visible_follow_up_hold else {}),
         "hold_seconds": policy.hold_seconds,
         "verdict_wait_seconds": policy.verdict_wait_seconds,
         "min_age_seconds": policy.min_age_seconds,

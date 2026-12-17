@@ -18,6 +18,7 @@ from typing import Any
 #: The kinds of resource an activation holds.
 WORKSPACE, CREDENTIAL, LEDGER_HOME, ASSIGNMENT, SLOT = "workspace", "credential", "ledger_home", "assignment", "slot"
 PULL_HOLD = "pull_hold"
+VISIBLE_PULL_HOLD = "visible_pull_hold"
 
 
 def pull_resource(repo_key: str, number: int) -> str:

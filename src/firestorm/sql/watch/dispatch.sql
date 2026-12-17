@@ -857,7 +857,8 @@ VALUES (:at, :watch_id, :agent_id, :activation_id, :kind, :resource, :action, :d
 -- What an activation acquired and has not released, oldest first.
 SELECT
     e.kind,
-    e.resource
+    e.resource,
+    e.detail
 FROM resource_event AS e
 WHERE
     e.activation_id = :activation_id AND e.action = 'acquire'

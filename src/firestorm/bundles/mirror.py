@@ -39,6 +39,12 @@ def _ref(target: dict[str, Any], name: str) -> str | None:
 def _contract(target: dict[str, Any], prime: dict[str, Any], triggers: list[dict[str, Any]]) -> str:
     name, rule, attr = target["name"], target["rule"], target["attr"]
     if adapter(target) == "mend":
+        hold = (
+            f"It leases the pull request locally and with a Forgejo {attr['hold_label']} label during follow-ups, "
+            "and releases only its own visible hold. "
+            if attr.get("visible_follow_up_hold")
+            else f"It leases the pull request during follow-ups and releases orphaned {attr['hold_label']} labels on owned pulls. "
+        )
         review, rebase = _ref(target, "review_ref"), _ref(target, "rebase_ref")
         branch = prime["attr"].get("working_branch")
         mode = attr.get("merge") or DEFAULT_MERGE_MODE
@@ -53,8 +59,7 @@ def _contract(target: dict[str, Any], prime: dict[str, Any], triggers: list[dict
             merge = "hands an approved pull request to the director to merge"
         return (
             f"{name} ({rule}) is started by your spawn_task. It owns the branches "
-            f"{attr['branch_prefix'] or '<configured prefix>'}<item>-<slug>. It leases the pull request "
-            f"during follow-ups and releases orphaned {attr['hold_label']} labels on owned pulls. "
+            f"{attr['branch_prefix'] or '<configured prefix>'}<item>-<slug>. {hold}"
             + (f"It calls {rebase} on a conflict, " if rebase else "It answers a conflict itself, ")
             + (f"asks {review} for a review on each push, " if review else "")
             + f"and {merge}."

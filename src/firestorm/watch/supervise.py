@@ -451,7 +451,11 @@ class Supervising:
             if row.state != "open":
                 continue
             self.tasks.rebases.cancel(row.task, now)
-            if row.pr:
+            if (
+                row.pr
+                and not self.config.policy.visible_follow_up_hold
+                and not self.service.store.pull_held(self.config.repo_key, row.pr)
+            ):
                 try:
                     if label in self.forgejo.pull(row.pr).labels:
                         self.forgejo.remove_label(row.pr, label)
@@ -1714,6 +1718,8 @@ class Supervising:
         on it, and releases it when that session ends. A hold with no such session under it, whoever
         set it, stops the reviewers and the follow-ups for good: release it. Only on this head's own
         pull requests into its own branches; anyone else's hold is theirs."""
+        if self.config.policy.visible_follow_up_hold:
+            return  # The activation owns only its own label event, never an orphan or a human hold.
         label = self.config.policy.hold_label
         owns_label = "mend" in self.config.minions and label in pr.labels
         owns_pull = pr.base_repo == self.config.repo and pr.author == self.config.login and pr.base_ref in own
@@ -2297,7 +2303,11 @@ class Supervising:
             if pr.state != "open":
                 raise ValueError(f"#{pr.number} is not open")
             self.forgejo.comment(pr.number, f"Closed by supervisor {config.id}: {payload['reason']}")
-            if config.policy.hold_label in pr.labels:
+            if (
+                not config.policy.visible_follow_up_hold
+                and not self.service.store.pull_held(config.repo_key, pr.number)
+                and config.policy.hold_label in pr.labels
+            ):
                 self.forgejo.remove_label(pr.number, config.policy.hold_label)
             self.forgejo.close_pull(pr.number)
             # The task on it, by its record, its minion's cases or its branch: stopped, so its token and
