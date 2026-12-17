@@ -1,11 +1,12 @@
 """The midden a mending watch reads: the flake spans still in effect on a branch.
 
-Read only. Opening and closing spans belongs to the suite's own judgement and to
-trunk's burn-in; a watch that wrote one would be attributing failures by hand.
+Watches only read. The dispatcher-owned verified probe reporter is separate from
+watch policy and uses a narrowly scoped span request on the same bound client.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -19,6 +20,12 @@ FLAKE, SIGNAL = "ci/flake", "ci/flake-signal"
 
 class MiddenError(RuntimeError):
     pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward the operator's bearer token or change a write into a GET.
+        return None
 
 
 def _stamp(value: Any) -> datetime | None:
@@ -100,6 +107,28 @@ class Midden:
             raise MiddenError(f"GET {path} -> {exc.code}") from exc
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             raise MiddenError(f"GET {path} failed: {exc}") from exc
+
+    def _probe_spans(self, rev: str, *, label: str | None = None, value: dict | None = None) -> Any:
+        """Read at an exact probe revision, or submit one ci/flake open there."""
+        method = "GET" if label is None else "POST"
+        url = f"{self.base}/spans"
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
+        body = None
+        if label is None:
+            url += "?" + urllib.parse.urlencode({"kind": FLAKE, "state": "open", "rev": rev})
+        else:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps({"kind": FLAKE, "key": label, "value": value, "open": rev}).encode()
+        try:
+            request = urllib.request.Request(url, data=body, headers=headers, method=method)
+            with urllib.request.build_opener(_NoRedirect()).open(request, timeout=self.timeout) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise MiddenError(f"{method} /spans returned HTTP {exc.code}") from None
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            # URLs, response bodies, and transport exceptions need not be safe to log.
+            raise MiddenError(f"{method} /spans failed") from None
 
     def open_spans(self, rev: str) -> tuple[str, list[Span]]:
         """The commit `rev` names, and every flake span in effect there (or unknown)."""
