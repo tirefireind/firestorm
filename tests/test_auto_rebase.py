@@ -25,7 +25,7 @@ from firestorm.watch.config import RebasePolicy, WatchConfig
 from firestorm.watch.forgejo import Forgejo, ForgejoMergeNeedsUpdate, parse_review
 from firestorm.watch.mend_policy import MendPolicy
 from firestorm.watch.policy import Policy
-from firestorm.watch.rebase import GitRebase, Rebasing
+from firestorm.watch.rebase import GitRebase, Rebasing, TaskCatchUp
 from firestorm.watch.review import READY_CONTEXT, REVIEW_CONTEXT, Reviewing
 from firestorm.watch.sources import ForgejoPulls
 from firestorm.watch.supervise import Records
@@ -302,6 +302,68 @@ def test_approved_conflict_reports_an_action_required_once(tmp_path: Path, stack
             event["detail"]["base_sha"]) == ("o/r", rig.head, BASE, rig.base)
     assert not rig.forge.merged
     assert rig.remote_head(HEAD) == rig.head
+
+
+@pytest.mark.parametrize("race", [None, "hold", "protected", "during_add"])
+def test_author_topic_catch_up_cannot_push_trunk_or_transfer_approval(tmp_path: Path, race: str | None) -> None:
+    rig = Rig(tmp_path, observe_base=False, method="squash")
+    git(rig.writer, "push", str(rig.remote), f"{BASE}:trunk")
+    rig.pr = replace(rig.pr, base_ref="trunk", merge_base=rig.fork, author="author")
+    rig.forge.pulls[rig.pr.number] = rig.pr
+    rig.register_owner("sv-topic")
+    config = replace(
+        rig.service.config, id="sv-topic", policy=MendPolicy(author_login="author", branch_prefix=HEAD),
+        auto_rebase_bases=(), auto_merge_bases=(), rebase=RebasePolicy(True, ()), minions=("mend", "rebase"),
+    )
+    tasks = SimpleNamespace(
+        service=rig.service, config=config, checkout=rig.checkout, forgejo=rig.forge, token="author-token",
+        running=lambda: [], rebases=SimpleNamespace(pending=lambda _: False),
+    )
+    rig.service.bound.target = {"attr": {"catch_up_jobs": [config.id]}}
+    replay = TaskCatchUp(tasks, lambda _: True)
+    assert not replay.attempt(rig.pr, {HEAD}, NOW)
+    assert not replay.attempt(replace(rig.pr, labels=("do-not-merge",)), set(), NOW)
+    assert not replay.attempt(replace(rig.pr, author="someone-else"), set(), NOW)
+    assert not replay.attempt(replace(rig.pr, head_ref="trunk"), set(), NOW)
+    assert not rig.forge.labelled
+    if race == "hold":
+        rig.forge.add_label(rig.pr.number, "wip")
+        assert not replay.attempt(rig.pr, set(), NOW)
+        assert rig.forge.labelled == [("add", rig.pr.number, "wip")]
+        assert rig.remote_head(HEAD) == rig.head
+        return
+    if race == "during_add":
+        add = rig.forge.add_label
+
+        def race_add(number: int, name: str) -> None:
+            add(number, "wip")  # An operator intervenes after the last author/CI read.
+            add(number, name)
+
+        rig.forge.add_label = race_add
+        assert not replay.attempt(rig.pr, set(), NOW)
+        assert rig.forge.pull(rig.pr.number).labels == ("wip",)
+        assert rig.remote_head(HEAD) == rig.head
+        return
+    if race == "protected":
+        rig.forge.writable_branch_head = lambda ref: None if rig.forge.labelled else rig.remote_head(ref)
+        assert not replay.attempt(rig.pr, set(), NOW)
+        assert rig.forge.labelled == [
+            ("add", rig.pr.number, "firestorm:catch-up"), ("remove", rig.pr.number, "firestorm:catch-up")
+        ]
+        assert rig.remote_head(HEAD) == rig.head
+        return
+    assert replay.attempt(rig.pr, set(), NOW)
+    assert rig.forge.labelled == [
+        ("add", rig.pr.number, "firestorm:catch-up"), ("remove", rig.pr.number, "firestorm:catch-up")
+    ]
+    new = rig.remote_head(HEAD)
+    assert git(rig.remote, "rev-parse", f"{new}^") == rig.remote_head("trunk") == rig.base
+    assert git(rig.remote, "show", f"{new}:head") == "feature"
+    assert not replay.attempt(rig.pr, set(), NOW)
+    assert not rig.forge.merged and not rig.forge.posted
+    assert not rig.service.store.q.auto_rebase_review_handoffs(
+        repo=config.repo_key, watch_id=config.id, pr=rig.pr.number, head_sha=new, base_sha=rig.base,
+    ).fetchall()
 
 
 @pytest.mark.parametrize("observe_base", [True, False])

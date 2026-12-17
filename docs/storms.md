@@ -266,6 +266,29 @@ Merge records are available under `merges` in watch status. After an automatic
 merge or an observed merge of a tracked PR, Firestorm closes the owning detached
 conversation if it has no other open PR in the repository.
 
+#### Catching up approved task branches after a trusted-base fix
+
+A prime can opt specific invocations into `catch_up_jobs = ["sv-ktf"]` alongside
+`rebase_ref`. New jobs on that list attach both mend and rebase. For an existing
+job, verify the actual attachments and use `attach_minion rebase` if missing:
+a template reference alone does not change an existing job's minion set.
+
+The replayable `catch_up` decision in `defs/catch_up.star` requests a clean topic
+replay for approved PRs with failing CI on an older base. It preserves green and
+pending heads. This also covers a PR whose task finished `no_change` after
+attributing the failure to the old base. The author must still own that exact
+PR and unprotected task branch. Labelled, shared, held and busy topics are
+ineligible. The host compares the replay with the clean merge tree and leases
+only the topic head. Before opting in, provision the reserved repository label
+`firestorm:catch-up` and include it alongside `wip` in the reviewer's
+`hold_labels`. Only this effect may write the reserved label. Forgejo cannot
+distinguish a duplicate label add from an acquisition, so catch-up must not
+borrow a human's `wip`. Missing labels fail closed. The host verifies the
+marker around publication and releases it immediately, including on refusal.
+Review and CI must run on the new head. This grants no
+permission to merge, update the trusted ref or relax the review watch's
+integration-base restrictions. Remove the job from the list to stop catch-up.
+
 #### Host auto-rebase into integration branches
 
 Set `auto_rebase_bases = ["arrdem/integration"]` on a review minion to opt in

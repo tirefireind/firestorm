@@ -32,6 +32,7 @@ def applied(tmp_path_factory):
         ("review", "turn"),
         ("review", "verdicts_at_head"),
         ("mend", "turn"),
+        ("prime", "catch_up"),
         ("prime", "merge_phase"),
         ("prime", "release_orphan_hold"),
         ("rebase", "conflict_phase"),
@@ -142,6 +143,17 @@ def test_native_decision_functions_receive_records_and_return_policy_choices(
 ) -> None:
     bundle, hooks = applied
     assert FlowHost(bundle).call(hooks[adapter, hook], record(**facts)) == expected
+
+
+def test_prime_catch_up_preserves_green_and_in_flight_heads(applied) -> None:
+    bundle, hooks = applied
+    chart = applied_chart(bundle, hooks["prime", "catch_up"])
+    for status in ("none", "pending", "running", "warning", "success"):
+        assert chart.decide({"approved": True, "ci": status}).get("action") != "rebase"
+    assert chart.decide({"approved": False, "ci": "failure"})["turn"] == "reviewer"
+    replay = chart.decide({"approved": True, "ci": "failure"})
+    assert replay["action"] == "rebase" and not replay["dispatch"]
+    assert chart.trace(replay).path == ("assess",)
 
 
 def test_watchdog_scores_observed_activity_and_suppresses_a_recent_alarm(applied) -> None:

@@ -70,6 +70,7 @@ class PullRequest:
     #: False when the forge cannot merge it into its base without a conflict.
     mergeable: bool = True
     merge_commit_sha: str | None = None
+    merge_base: str | None = None
 
     @property
     def wip(self) -> bool:
@@ -118,6 +119,7 @@ def parse_pull(data: dict[str, Any]) -> PullRequest:
         ),
         mergeable=data.get("mergeable") is True,
         merge_commit_sha=data.get("merge_commit_sha") or None,
+        merge_base=data.get("merge_base") if isinstance(data.get("merge_base"), str) else None,
     )
 
 
