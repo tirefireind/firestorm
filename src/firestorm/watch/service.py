@@ -120,6 +120,7 @@ class Bound:
     target: dict[str, Any] | None = None
     bundle: Any = None
     turn_chart: StateChart | None = None
+    landing_chart: StateChart | None = None
     review_verdicts: Callable[..., Any] | None = None
     on_review_verdict: Callable[..., Any] | None = None
     max_repairs: int | None = None
@@ -409,6 +410,8 @@ class WatchService:
             policy_target = found["target"] if found else {}
         turn = policy_target.get("decisions", {}).get("turn")
         turn_chart = applied_chart(found["bundle"], turn) if turn else None
+        landing = policy_target.get("decisions", {}).get("landing") if config.kind == REVIEW and config.trigger_bound else None
+        landing_chart = applied_chart(found["bundle"], landing) if landing else None
         review_verdicts = rebase_conflict_phase = on_review_verdict = None
         max_repairs = None
         if found:
@@ -452,6 +455,7 @@ class WatchService:
             target=found["target"] if found else None,
             bundle=found["bundle"] if found else None,
             turn_chart=turn_chart,
+            landing_chart=landing_chart,
             review_verdicts=review_verdicts,
             on_review_verdict=on_review_verdict,
             max_repairs=max_repairs,

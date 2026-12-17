@@ -30,6 +30,7 @@ def applied(tmp_path_factory):
             assert hooks.setdefault(key, reference) == reference
     assert hooks.keys() == {
         ("review", "turn"),
+        ("review", "landing"),
         ("review", "verdicts_at_head"),
         ("mend", "turn"),
         ("prime", "catch_up"),
@@ -53,6 +54,16 @@ def test_review_turn_machine_uses_the_policy_and_returns_runtime_paths(applied) 
     ready = chart.decide({"head_age_seconds": 120}, policy)
     assert (ready["turn"], ready["dispatch"]) == ("reviewer", True)
     assert chart.trace(ready).path == ("scope", "wait_hold", "wait_quiet", "review")
+
+
+def test_default_review_landing_returns_director_even_with_live_evidence(applied) -> None:
+    bundle, hooks = applied
+    chart = applied_chart(bundle, hooks["review", "landing"])
+    result = chart.decide({"detailed": True, "delivery": "review-watch", "ci": "success", "direct_approval": True})
+    assert (result["turn"], result["action"], result["dispatch"]) == ("director", "director", False)
+    assert result["reason"] == "No automatic landing policy is bound"
+    assert "landing" not in result
+    assert chart.trace(result).path == ("director",)
 
 
 def test_mend_turn_machine_uses_the_burnin_limit_and_returns_runtime_paths(applied) -> None:

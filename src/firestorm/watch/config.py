@@ -33,6 +33,7 @@ from firestorm.watch.policy import Policy
 REVIEW, MEND, LEDGER, CHIT = "forgejo_pull_requests", "midden_flake_spans", "sinbin_ledger", "chit_frontier"
 SUPERVISE = "supervisor"
 DEFAULT_MERGE_MODE = "auto"
+LANDING_TOKEN_ENV = "FIRESTORM_LANDING_TOKEN"
 AUTO_MERGE_METHODS = ("squash", "merge", "rebase", "rebase-merge", "fast-forward-only")
 
 
@@ -634,6 +635,8 @@ def resolve_credential(reference: str, environ: Mapping[str, str]) -> str:
     """The token a declared credential points at. The workflow says where it is; only
     the dispatcher's environment or the password manager ever holds it."""
     if reference.startswith("env:"):
+        if reference[4:] == LANDING_TOKEN_ENV:
+            raise ValueError("the landing credential is only available to the protected landing effect")
         token = environ.get(reference[4:], "")
         if not token:
             raise ValueError(f"environment variable {reference[4:]} is empty")

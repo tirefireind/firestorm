@@ -491,9 +491,12 @@ class Forgejo:
     def merge(
         self, number: int, *, head_sha: str, message: str, style: str, delete_branch_after_merge: bool = False
     ) -> None:
-        body: dict[str, Any] = {"Do": style, "head_commit_id": head_sha, "merge_message_field": message}
-        if delete_branch_after_merge:
-            body["delete_branch_after_merge"] = True
+        body = {
+            "Do": style,
+            "head_commit_id": head_sha,
+            "merge_message_field": message,
+            "delete_branch_after_merge": delete_branch_after_merge,
+        }
         try:
             self._call("POST", f"{self._repo}/pulls/{number}/merge", body=body)
         except ForgejoError as exc:

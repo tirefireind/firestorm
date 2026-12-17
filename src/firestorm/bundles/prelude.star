@@ -346,7 +346,12 @@ def flow_rule(
         if field not in attrs or attrs[field]["type"] != "ref":
             fail("%s: attachment %s must be a target reference attr" % (rule, field))
 
-    def instantiate(name, actions = [], **kwargs):
+    decision_defaults = decisions
+
+    def instantiate(name, actions = [], decisions = {}, **kwargs):
+        for slot, ref in decisions.items():
+            if slot not in decision_defaults or _kind_of(ref) != _kind_of(decision_defaults[slot]):
+                fail("%s (%s): invalid decision override for %s" % (name, rule, slot))
         unknown = sorted([field for field in kwargs if field not in attrs])
         if unknown:
             fail("%s (%s) takes no %s" % (name, rule, ", ".join(unknown)))
@@ -372,7 +377,7 @@ def flow_rule(
             "key": key,
             "supersedes": supersedes,
             "resources": resources,
-            "decisions": decisions,
+            "decisions": dict(decision_defaults, **decisions),
             "roles": roles,
             "attachments": attachments,
             "template": template,
