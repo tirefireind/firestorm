@@ -13,7 +13,7 @@ _BINDINGS = {
     "tasks": ["spawn", "stop"],
     "pulls": ["open", "register", "edit", "close", "rebase", "review", "dismiss_review", "rerun_ci"],
     "branches": ["create", "adopt", "refresh"],
-    "incidents": ["record"],
+    "incidents": ["record", "investigate"],
     "topics": ["negative_finding"],
     "ledgers": ["track", "untrack"],
     "goal": ["grade", "steer", "queue_item", "finish"],

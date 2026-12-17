@@ -62,6 +62,7 @@ from firestorm.watch.config import SUPERVISOR_BUCKETS, SupervisorAllocation, Wat
 from firestorm.watch.duty_records import observe_decision
 from firestorm.watch.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.watch.incidents import ExternalIncidents
+from firestorm.watch.investigator import Investigators
 from firestorm.watch.ledger_tracking import LedgerTracking
 from firestorm.watch.mend import Mending
 from firestorm.watch.mend_policy import FAILING
@@ -408,6 +409,7 @@ class Supervising:
         self.refreshes = TrustedRefreshes(self)
         self.searches = SpareSearches(self)
         self.incidents = ExternalIncidents(self)
+        self.investigators = Investigators(self)
         self.ledgers = LedgerTracking(service.store, self.checkout, self.forgejo)
         # On a later demotion, keep collecting the storm's task slots in their
         # existing clone, while the writable head uses the original chat clone.
@@ -1235,6 +1237,7 @@ class Supervising:
         self._offered = []
         await self._follow_pulls(now)
         self.incidents.route(now)
+        self.investigators.advance(now)
         await self.tasks.sweep(now, summary)
         try:
             for text in self.ledgers.sample(config.id, now, trusted_ref=config.trusted_ref):
@@ -2025,6 +2028,8 @@ class Supervising:
         config, own = self.config, self._own_branches()
         if action == "refresh_trusted_ref":
             return self.refreshes.request(payload["branch"])
+        if action == "investigate_failure":
+            return self.investigators.request(payload, now)
         if action == "record_external_incident":
             return self.incidents.record(payload, now)
         if action == "record_negative_finding":
