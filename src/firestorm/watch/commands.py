@@ -886,6 +886,7 @@ def create_supervisor(
     if project is None:
         raise ValueError("starting a storm requires a registered project")
     shape = AGENT_MODES[mode]
+    minions = shape["minions"]
     repo_spec = _project_repo_spec(project)
     if instance_root is not None:
         found = resolve(
@@ -902,6 +903,10 @@ def create_supervisor(
             raise ValueError(
                 f"no storm template is applied for {repo_spec['repo']}; add a Stormfile or name a global storm template"
             )
+        if mode == "prime" and job_id in found.target["attr"].get("catch_up_jobs", []):
+            if not found.target["attr"].get("rebase_ref"):
+                raise ValueError("topic catch-up needs a rebase minion on the prime template")
+            minions = ["mend", "rebase"]
     elif template is not None:
         raise ValueError("the named prime template is not applied to this repository")
     options = _supervisor_options(
@@ -911,7 +916,7 @@ def create_supervisor(
         project=project,
         parent=parent,
         readable=readable,
-        minions=shape["minions"],
+        minions=minions,
         subgoals=subgoals if subgoals is not None else shape["subgoals"],
         tokens=shape.get("tokens"),
         apex=apex or bool(shape.get("apex")),

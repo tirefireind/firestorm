@@ -27,6 +27,7 @@ from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.watch import commands
 from firestorm.watch.forgejo import ForgejoError
+from firestorm.watch.rebase import TaskCatchUp
 from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records
@@ -154,6 +155,46 @@ def _merge_watch(
     watch = rig.make("cl-review")
     watch.environ.update(SECRETS)
     return rig, watch
+
+
+@pytest.mark.parametrize("status,expected", [("failure", True), ("pending", False), ("success", False)])
+def test_prime_replays_only_approved_failed_topics_even_after_no_change(
+    tmp_path: Path, monkeypatch, status: str, expected: bool,
+) -> None:
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    path = tmp_path / "stormfile" / "Stormfile"
+    path.write_text(path.read_text().replace(
+        "cl_prime = prime(", 'cl_prime = prime(catch_up_jobs = ["sv-netauth", "sv-new"],',
+    ))
+    install(build_stormfile(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    _register_applied_jobs(rig.web, tmp_path)
+    made = commands.create_supervisor(
+        rig.web, name="new", title="New", goal="Catch up", project=rig.web.projects()[0], instance_root=tmp_path,
+    )
+    assert commands.job_settings(rig.web, made["job_id"], instance_root=tmp_path).rebase is not None
+    job = rig.service.job_id
+    assert commands.job_settings(rig.web, job, instance_root=tmp_path).rebase is None
+    commands.attach_minion(rig.web, job, "rebase", note="Enable task catch-up", instance_root=tmp_path)
+    rig.start()
+    pr = _merge_pull(
+        31, author="claude", head_ref="arrdem/sv-netauth-1-task", base_ref="trunk",
+        base_sha="b" * 40, merge_base="a" * 40,
+    )
+    records = rig.service.work.records
+    records.add_task(job, title="Task", brief="Test", base="trunk", now=NOW, pr=pr.number)
+    records.close_task(job, 1, "no_change", "CI failed on the old base", NOW)
+    rig.web.register_pr_ownership(rig.service.config.repo_key, pr, job)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = status
+    attempts = []
+    monkeypatch.setattr(TaskCatchUp, "attempt", lambda self, p, *_: attempts.append(p) or True)
+    assert not rig.tick(1).get("fault")
+    assert not attempts  # no approval
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", pr.head_sha)
+    assert not rig.tick(2).get("fault")
+    assert attempts == ([pr] if expected else [])
+    assert not rig.forgejo.merged
 
 
 def test_review_watch_binds_auto_rebase_opt_in(tmp_path: Path) -> None:

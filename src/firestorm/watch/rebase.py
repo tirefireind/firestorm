@@ -10,6 +10,8 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from importlib.resources import files
@@ -548,7 +550,7 @@ class HostAutoRebase:
         """Return true only when this sweep has replaced the head it observed."""
         if not self.eligible(pr, protected, now) or self._active_repair(pr.head_ref):
             return False
-        store, config = self.review.cases, self.review.config
+        store, config = self.review.service.store, self.review.config
         # Claims are repo-wide, so two opted-in watches cannot both try the same snapshot.
         with store.db:
             claims = store.q.claim_auto_rebase(
@@ -686,10 +688,23 @@ class HostAutoRebase:
             return None
         return f"Approval #{approval.id} at {row.head_sha[:10]} preserved by host rebase #{row.id} (exact tree deltas)"
 
+    def _validate_replay(
+        self, pr: PullRequest, protected: set[str], now: datetime, git: GitRebase, merge_base: str, candidate: str,
+    ) -> dict[str, Any] | None:
+        try:
+            return self._prove_handoff(pr, protected, now, git, merge_base, candidate)
+        except (CheckoutError, ForgejoError, ValueError) as exc:
+            log.debug("optional review handoff proof unavailable for #%s: %s", pr.number, type(exc).__name__)
+            return None
+
     def _active_repair(self, branch: str) -> bool:
         return bool(
             self.review.service.web_store.q.active_repair_on_branch(repo=self.review.config.repo_key, branch=branch)
         )
+
+    @contextmanager
+    def _publication(self, pr: PullRequest) -> Iterator[PullRequest]:
+        yield self.review.forgejo.pull(pr.number)
 
     def _run(self, pr: PullRequest, protected: set[str], now: datetime) -> AutoRebaseResult:
         config, checkout, forge = self.review.config, self.review.checkout, self.review.forgejo
@@ -737,8 +752,7 @@ class HostAutoRebase:
                 return AutoRebaseResult("noop", "head already contains base")
             if len(common) != 1:
                 raise CheckoutError("pull request has no unique merge base")
-            # Opted-in bases are fast-forward integration branches. The fork is
-            # the common ancestor even if the base advanced before the PR opened.
+            # The base may already have advanced before the PR opened.
             [merge_base] = common
             if repo.run("rev-list", "--merges", "-1", f"{merge_base}..{pr.head_sha}").strip():
                 raise CheckoutError("head has merge commits; a linear replay could drop changes")
@@ -764,37 +778,96 @@ class HostAutoRebase:
             git.run("merge-base", "--is-ancestor", pr.base_sha, candidate)
             if candidate == pr.head_sha or not git.paths(pr.base_sha, candidate):
                 return AutoRebaseResult("noop", "rebase did not produce a new head with pull request changes")
-            try:
-                handoff = self._prove_handoff(pr, protected, now, git, merge_base, candidate)
-            except (CheckoutError, ForgejoError, ValueError) as exc:
-                log.debug("optional review handoff proof unavailable for #%s: %s", pr.number, type(exc).__name__)
-                handoff = None
-            live = forge.pull(pr.number)
-            if (
-                not self.eligible(live, protected, now)
-                or _pins(live) != _pins(pr)
-                or shares_open_branch(live, forge.open_pulls())
-                or forge.branch_head(pr.base_ref) != pr.base_sha
-                or forge.writable_branch_head(pr.head_ref) != pr.head_sha
-            ):
-                raise CheckoutError("head, base or rewrite eligibility changed before publication")
-            # Repair activation and this synchronous publication run in the dispatcher.
-            if self._active_repair(pr.head_ref):
-                raise CheckoutError("an active repair took ownership of the branch before publication")
-            pushed = git.run(
-                "push",
-                "--porcelain",
-                "--no-verify",
-                f"--force-with-lease={branch}:{pr.head_sha}",
-                url,
-                f"{candidate}:{branch}",
-                credentials=account,
-            )
+            handoff = self._validate_replay(pr, protected, now, git, merge_base, candidate)
+            with self._publication(pr) as live:
+                if (
+                    not self.eligible(live, protected, now)
+                    or _pins(live) != _pins(pr)
+                    or shares_open_branch(live, forge.open_pulls())
+                    or forge.branch_head(pr.base_ref) != pr.base_sha
+                    or forge.writable_branch_head(pr.head_ref) != pr.head_sha
+                ):
+                    raise CheckoutError("head, base or rewrite eligibility changed before publication")
+                # Repair activation and this synchronous publication run in the dispatcher.
+                if self._active_repair(pr.head_ref):
+                    raise CheckoutError("an active repair took ownership of the branch before publication")
+                pushed = git.run(
+                    "push",
+                    "--porcelain",
+                    "--no-verify",
+                    f"--force-with-lease={branch}:{pr.head_sha}",
+                    url,
+                    f"{candidate}:{branch}",
+                    credentials=account,
+                )
             # Git can exit zero without checking the lease if another pusher has
             # already written the exact deterministic output. That is not our push.
             if not any(line.startswith(f"+\t{candidate}:{branch}\t") for line in pushed.splitlines()):
                 return AutoRebaseResult("rebased", "Git did not report a forced ref update; no review handoff", candidate)
         return AutoRebaseResult("rebased", "Git replayed the head onto the pinned base", candidate, handoff)
+
+
+class TaskCatchUp(HostAutoRebase):
+    """Reuse the isolated Git replay and repo-wide claim with the task author's credential."""
+
+    def __init__(self, tasks: Any, still_current: Callable[[PullRequest], bool]) -> None:
+        super().__init__(tasks)
+        self.still_current = still_current
+
+    def eligible(self, pr: PullRequest, protected: set[str], now: datetime) -> bool:
+        tasks = self.review
+        config, service = tasks.config, tasks.service
+        web = service.web_store
+        owner = web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
+        return bool(
+            config.enabled and not config.dry_run and config.rebase and config.rebase.automatic
+            and "mend" in config.minions and "rebase" in config.minions
+            and owner and owner.state == "open"
+            and (owner.owner_job_id, owner.head_ref, owner.base_ref) == (config.id, pr.head_ref, pr.base_ref)
+            and supervisor_rebase_allowed(config, pr)
+            and pr.base_ref == config.trusted_ref and not human_gated_ref(pr.head_ref, config.trusted_ref)
+            and pr.head_ref.startswith(config.policy.branch_prefix) and pr.head_ref not in protected
+            and pr.mergeable and not pr.labels
+            and SHA.fullmatch(pr.head_sha) and SHA.fullmatch(pr.base_sha) and SHA.fullmatch(pr.merge_base or "")
+            and pr.merge_base not in (pr.head_sha, pr.base_sha)
+            and not service.store.pull_held(config.repo_key, pr.number)
+            and not tasks.rebases.pending(pr.number)
+            and not any(case.pr == pr.number or case.branch == pr.head_ref for case in tasks.running())
+            and config.id in (service.bound.target or {}).get("attr", {}).get("catch_up_jobs", [])
+        )
+
+    def _validate_replay(
+        self, pr: PullRequest, protected: set[str], now: datetime, git: GitRebase, merge_base: str, candidate: str,
+    ) -> None:
+        # A topic refresh must reproduce the exact clean merge tree. No approval or CI transfer.
+        if merge_base != pr.merge_base or git.run("merge-tree", "--write-tree", pr.base_sha, pr.head_sha).strip() != (
+            git.run("rev-parse", f"{candidate}^{{tree}}").strip()
+        ):
+            raise CheckoutError("topic replay differs from the clean merge tree")
+
+    @contextmanager
+    def _publication(self, pr: PullRequest) -> Iterator[PullRequest]:
+        # The local dispatcher lease is invisible to external reviewers. Acquire
+        # the visible hold only for the push, never for candidate preparation or CI.
+        forge = self.review.forgejo
+        # Forgejo's add-label is idempotent and cannot prove acquisition of
+        # a shared label. Only this host effect writes its reserved marker.
+        label = "firestorm:catch-up"
+        live = forge.pull(pr.number)
+        if live.labels or _pins(live) != _pins(pr) or live.wip or not self.still_current(live):
+            raise CheckoutError("hold, approval, CI or pins changed during topic replay")
+        forge.add_label(pr.number, label)
+        try:
+            held = forge.pull(pr.number)
+            if label not in held.labels:
+                raise CheckoutError("could not verify the topic hold before publication")
+            yield replace(held, labels=tuple(name for name in held.labels if name != label))
+        finally:
+            try:
+                forge.remove_label(pr.number, label)
+            except ForgejoError:
+                # A confirmed push is still a push. Never retry it as a cleanup action.
+                log.error("%s could not release %s on #%s after catch-up", self.review.config.id, label, pr.number)
 
 
 def supervisor_rebase_allowed(config: WatchConfig, pr: PullRequest) -> bool:

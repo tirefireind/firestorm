@@ -40,6 +40,7 @@ import jinja2
 
 from firestorm import storms
 from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
+from firestorm.bundles.binding import applied_chart, target_scope
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
@@ -67,6 +68,7 @@ from firestorm.watch.mend_policy import FAILING
 from firestorm.watch.midden import Span
 from firestorm.watch.policy import verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
+from firestorm.watch.rebase import TaskCatchUp, shares_open_branch
 from firestorm.watch.review_snapshot import review_base_matches
 from firestorm.watch.scheduler import Request
 from firestorm.watch.spare_search import SpareSearches
@@ -1392,6 +1394,40 @@ class Supervising:
             self.records.set_task_pr(self.config.id, task, pr.number)
             self.tasks.clear_wip(task)
 
+    def _catch_up(
+        self, pr: PullRequest, protected: set[str], approved: bool, ci: str, now: datetime,
+    ) -> bool:
+        bound, config = self.service.bound, self.config
+        target = bound.target or {}
+        ref = target.get("decisions", {}).get("catch_up")
+        jobs = target.get("attr", {}).get("catch_up_jobs", [])
+        if not ref or config.id not in jobs:
+            return False
+
+        def still_current(topic: PullRequest) -> bool:
+            return (
+                approved_at_head(topic, self.forgejo.reviews(topic.number)) == approved
+                and self.forgejo.ci(topic.head_sha)[0] == ci
+            )
+
+        replay = TaskCatchUp(self.tasks, still_current)
+        if not replay.eligible(pr, protected, now):
+            return False
+        if getattr(self, "_catch_up_bundle", None) is not bound.bundle:
+            self._catch_up_chart = applied_chart(bound.bundle, ref)
+            self._catch_up_bundle = bound.bundle
+        chart = self._catch_up_chart
+        result = chart.decide(dict(
+            job=config.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha,
+            merge_base=pr.merge_base, head_ref=pr.head_ref, base_ref=pr.base_ref,
+            approved=approved, ci=ci,
+        ))
+        self.service.store.record_decision(
+            config.id, f"pr:{pr.number}", pr.head_sha, chart.trace(result), now, decision_slot="catch_up",
+            invoked_from=target.get("invoked_from"), target_scope=target_scope(target),
+        )
+        return result.get("action") == "rebase" and replay.attempt(pr, protected, now)
+
     async def _follow_pulls(self, now: datetime) -> None:
         """Tell the head what changed on every pull request it has a stake in, and merge
         into its own branches what is approved and green."""
@@ -1401,9 +1437,10 @@ class Supervising:
         assigned = {row.pr: row for row in tasks.values() if row.pr is not None}
         no_change_pulls = {row.pr: row.task for row in history if row.state == "no_change" and row.pr is not None}
         no_change_branches = {row.task for row in history if row.state == "no_change" and row.pr is None}
+        all_pulls = self.forgejo.open_pulls()
         opened = {
             pr.number: pr
-            for pr in self.forgejo.open_pulls()
+            for pr in all_pulls
             if (pr.base_ref in own or pr.head_ref in own or self._is_task_branch(pr.head_ref) or pr.number in assigned)
         }
         known = self.records.followed(config.id)
@@ -1469,6 +1506,14 @@ class Supervising:
             needs_restack = managed and (
                 self.tasks.rebases.tracked_state(pr) == "contained" or self.tasks.rebases.automatic(pr, now)
             )
+            # no_change frees the worker, not the storm's ownership of its open PR.
+            if (
+                (managed or pr.number in no_change_pulls)
+                and state == "open" and not needs_restack and pr.base_ref == config.trusted_ref
+                and not shares_open_branch(pr, all_pulls)
+                and self._catch_up(pr, own, approved_at_head(pr, reviews), ci_state, now)
+            ):
+                continue  # Discard old verdicts and CI; the push must earn both again.
             unassigned = (
                 state == "open"
                 and task is None

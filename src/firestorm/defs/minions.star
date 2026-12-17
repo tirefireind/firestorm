@@ -188,6 +188,7 @@ prime = storm.rule(
         "mounts": attr.mount_list(default = []),
         "allocation": attr.allocation(mandatory = True),
         "branch_prefix": attr.string(default = "arrdem/{job}-"),
+        "catch_up_jobs": attr.string_list(default = []),
     },
     inputs = {"head": [
         "job",
@@ -215,6 +216,7 @@ prime = storm.rule(
     attachments = {"minion_ref": "mend", "rebase_ref": "rebase"},
     template = True,
     decisions = {
+        "catch_up": storm.machine_ref("//projects/firestorm/defs:catch_up.star", "catch_up"),
         "merge_phase": storm.function("//projects/firestorm/defs:supervision.star", "merge_phase"),
         "release_orphan_hold": storm.function("//projects/firestorm/defs:supervision.star", "release_orphan_hold"),
     },
