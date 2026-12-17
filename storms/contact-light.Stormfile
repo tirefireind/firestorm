@@ -1,0 +1,82 @@
+load("@firestorm//defs:minions.star", "mend_minion", "prime", "rebase_minion", "review_minion", "watchdog_minion")
+
+REPO = storm.repo(
+    name = "contact-light",
+    forge = "https://git.tirefireind.us",
+    repo = "contact-light/source",
+    clone = "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+    trusted_ref = "trunk",
+)
+BOOK = storm.mount("/home/user/Documents/hobby/contact-light/docs", read_only = True)
+CHIT = storm.mount("/home/user/Documents/hobby/contact-light/chit", read_only = True)
+AUTHOR = storm.identity(
+    login = "claude",
+    token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"),
+    name = "claude",
+    email = "claude@claude.ai",
+)
+REVIEWER = storm.identity(
+    login = "claude-reviewer",
+    token = storm.env_secret("FIRESTORM_REVIEWER_TOKEN"),
+)
+workhorse = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse")
+critic = storm.actor(
+    name = "critic", role = "critic", model = workhorse,
+    template = storm.prompt("prompts/critic.md.j2"),
+    skill = storm.skill(REPO, ".claude/skills/pr-review/SKILL.md"),
+    budget = storm.budget(elapsed = duration.hours(1)),
+    timeouts = {"default": duration.minutes(20), "bash": duration.minutes(15)},
+)
+implementer = storm.actor(
+    name = "implementer", role = "mender", model = workhorse,
+    template = storm.prompt("prompts/implementer.md.j2"),
+    budget = storm.budget(elapsed = duration.hours(4)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+director = storm.actor(
+    name = "prime", role = "prime",
+    model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "apex"),
+    template = storm.prompt("prompts/prime.md.j2"),
+    timeouts = {"default": duration.minutes(3)},
+)
+audit = storm.actor(
+    name = "watchdog", role = "watchdog", model = workhorse,
+    template = storm.prompt("prompts/watchdog.md.j2"),
+    budget = storm.budget(elapsed = duration.minutes(15)),
+)
+review = review_minion(
+    name = "cl-review", repo = REPO, critic = critic, identity = REVIEWER,
+    mounts = [BOOK], slots = 2, quiet = duration.minutes(1),
+    max_change_requests = 3, auto_merge_method = "squash",
+)
+rebase = rebase_minion(
+    name = "cl-rebase", repo = REPO, identity = AUTHOR,
+    sinbin_ledgers = ["tools/ci/quarantine/known-to-fail.sinbin"],
+)
+tasks = mend_minion(
+    name = "cl-tasks", repo = REPO, mender = implementer,
+    identity = AUTHOR, review_ref = review, rebase_ref = rebase,
+    mounts = [BOOK, CHIT], slots = 2, max_open = 4, max_follow_ups = 4,
+    merge = "director",
+)
+watchdog = watchdog_minion(
+    name = "cl-watchdog", auditor = audit,
+    every = duration.minutes(20), authority = "redrive",
+)
+ktf = prime(
+    name = "cl-prime", repo = REPO, head = director,
+    minion_ref = tasks, review_ref = review, rebase_ref = rebase,
+    watchdog_ref = watchdog, mounts = [BOOK, CHIT],
+    allocation = storm.allocation(tokens = 4, implementer = 2, finisher = 2, prime = 1),
+)
+contact_light = storm.flowset(
+    name = "contact-light", flows = [review, rebase, tasks, watchdog, ktf],
+    triggers = [storm.trigger(
+        target = review,
+        source = source.forgejo_pulls(REPO, REVIEWER, active_within = duration.days(1),
+            exclude_labels = ["stale: needs rework", "do not merge", "do-not-merge", "playtest"]),
+        on = [storm.timer(every = duration.minutes(2)),
+              storm.webhook(REPO, events = ["pull_request", "pull_request_review"])],
+    )],
+)
+storm.apply([contact_light])
