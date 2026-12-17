@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -34,6 +35,24 @@ def project_scratch_path(project_root: Path) -> Path | None:
     if scratch.is_absolute() and not scratch.is_symlink() and scratch.is_dir() and scratch.resolve() == scratch:
         return scratch
     return None
+
+
+def _compaction_reserves(settings: Path) -> dict:
+    """Import only Pi's per-model numeric reserves, never packages or executable settings."""
+    try:
+        document = json.loads(settings.read_text())
+    except (OSError, ValueError):
+        return {}
+    compaction = document.get("compaction") if isinstance(document, dict) else None
+    overrides = compaction.get("modelOverrides") if isinstance(compaction, dict) else None
+    if not isinstance(overrides, dict):
+        return {}
+    reserves = {}
+    for model, options in overrides.items():
+        value = options.get("reserveTokens") if isinstance(options, dict) else None
+        if "/" in model and type(value) is int and 0 <= value < 2**53:
+            reserves[model] = {"reserveTokens": value}
+    return {"compaction": {"modelOverrides": reserves}} if reserves else {}
 
 
 def prepare_control_sandbox(
@@ -108,6 +127,19 @@ def prepare_control_sandbox(
                 config_masks.append((entry, entry.is_dir()))
     mounts: list[tuple[Path, Path, str]] = [(session_dir, session_dir, "--bind")]
     tank_config = Path("/tmp/firestorm-fish-config")
+    settings = config / "settings.json"
+    if settings.is_symlink():
+        raise RuntimeError("Pi settings must not be a symlink")
+    if settings.is_file() and (reserves := _compaction_reserves(settings)):
+        snapshot = session_dir.parent / "compaction-settings.json"
+        if snapshot.is_symlink():
+            raise RuntimeError("compaction settings must not be a symlink")
+        snapshot.write_text(json.dumps(reserves))
+        snapshot.chmod(0o600)
+        config_masks = [(entry, directory) for entry, directory in config_masks if entry != settings]
+        destination = (tank_config if isolated_worktree else config) / "settings.json"
+    else:
+        snapshot = None
     if isolated_worktree:
         mounts.append((extension_entry, extension_entry, "--ro-bind"))
         # Pi locks the auth file even to read a valid credential. Keep the parent
@@ -128,6 +160,8 @@ def prepare_control_sandbox(
                     mounts.append((path, path, "--ro-bind"))
         if writable_worktree is None:
             mounts.insert(0, (private_cwd, private_cwd, "--bind"))
+    if snapshot is not None:
+        mounts.append((snapshot, destination, "--ro-bind"))
     if readable_worktree is not None:
         if isolated_worktree and readable_worktree.is_symlink():
             raise RuntimeError("isolated worktree must not be a symlink")
