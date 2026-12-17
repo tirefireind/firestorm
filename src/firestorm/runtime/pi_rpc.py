@@ -22,6 +22,7 @@ def pi_subprocess_environment(base_env: dict[str, str] | None = None) -> dict[st
     # Bazel's launcher configures its own interpreter. Pi may use a separate Python wrapper.
     for name in ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE", "PYTHONUSERBASE"):
         child_env.pop(name, None)
+    child_env.pop("FIRESTORM_LANDING_TOKEN", None)
     return child_env
 
 

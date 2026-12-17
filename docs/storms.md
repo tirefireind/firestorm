@@ -252,7 +252,8 @@ Load these constructors from `//projects/firestorm/defs:minions.star`.
 A review minion can set `auto_merge_bases = ["arrdem/integration"]` to opt in
 specific branches. The default is no auto-merge, and `auto_merge_method` defaults
 to `"squash"`. Firestorm refuses `trunk` and the repository's `trusted_ref` even
-if listed explicitly.
+if listed explicitly. A separate [protected landing decision](watches.md#operator-only-trunk-squash-handoff)
+can request a squash, but a Stormfile cannot grant the capability to execute it.
 
 The watch can merge an unheld, mergeable PR when it posts or observes an approval
 in scope. It requires its identity's current, non-dismissed approval at the exact
@@ -543,6 +544,8 @@ its bundle revision. Rebinding to a corrected revision makes the same snapshot e
 
 For a mend minion attached to a prime, `merge` defaults to `"auto"`, the same default as a prime
 with saved settings. Set `merge = "director"` to require the director to land the pull request.
+`merge = "review-watch"` leaves supervisor auto-merge off and delegates protected delivery to
+its `review_ref` in the same applied repo bundle. It does not itself request or authorize a merge.
 The supervisor's `merge_phase` and `release_orphan_hold` decisions can defer an effect within host
 limits. The host requires an owned working base, independent approval, green CI, and the absence of
 a hold or a pending restack before merging. It releases a hold only on an owned pull with no active
@@ -602,6 +605,16 @@ def ready(pr, policy):
 
 quiet_turn = storm.machine(name = "quiet_turn", entry = quiet, args = [PullObservation, ReviewPolicy], decision = True)
 ```
+
+A rule instance may override a declared decision slot using `decisions = {"slot": ref}`;
+the override must use the same reference kind as the rule's default. The review adapter's
+`landing` machine uses the typed `Landing` observation in `defs/landing.star`. On its
+scope pass it may return `step.classical(..., action = "observe")` to ask for verdict history,
+CI and graph evidence. On detailed facts it may settle to `director`, `wait`, or return
+`step.classical(..., action = "squash", landing = squash_request(pr))`. That last settlement
+is a request pinned to the repository, PR, and head and base refs and commits. The host
+validates it against a separate grant and refreshed live observations; no chart receives
+credentials or runs an effect during replay. See the [landing example and runbook](watches.md#operator-only-trunk-squash-handoff).
 
 The analyzer derives graph edges from the functions and checks that each path can settle. A
 turn decision starts from its entry state with fresh observations each sweep. Firestorm records

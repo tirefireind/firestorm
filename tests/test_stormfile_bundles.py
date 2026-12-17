@@ -321,7 +321,15 @@ def test_actor_cannot_forward_host_password_manager_credentials(tmp_path: Path, 
         'template = PromptRef("prompts/critic.md.j2")',
         f'template = PromptRef("prompts/critic.md.j2"), env = {{"{key}": env_secret("{secret}")}}',
     )
-    assert "forward host-only 1Password credentials" in check(_project(tmp_path, source))[0]
+    assert "forward host-only credentials" in check(_project(tmp_path, source))[0]
+
+
+def test_stormfile_cannot_name_the_landing_credential(tmp_path: Path) -> None:
+    source = REVIEW_ONLY.format(extra="").replace(
+        'template = PromptRef("prompts/critic.md.j2")',
+        'template = PromptRef("prompts/critic.md.j2"), env = {"RENAMED": env_secret("FIRESTORM_LANDING_TOKEN")}',
+    )
+    assert "landing credential cannot be referenced" in check(_project(tmp_path, source))[0]
 
 
 def test_a_prompt_using_what_its_rule_does_not_pass_fails_the_check(tmp_path: Path) -> None:

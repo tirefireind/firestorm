@@ -69,6 +69,8 @@ def apply(
     skills: str | None = None,
     review_settings: str = "",
     panel: bool = False,
+    task_merge: str | None = None,
+    landing_source: str | None = None,
 ) -> None:
     """The Contact Light bundle applied to `instance`; with `implementer`, its tasks' prompt is the project's own;
     with `actions`, a library whose OWN actions its prime template declares."""
@@ -81,6 +83,12 @@ def apply(
             'storm.env_secret("FIRESTORM_TEST_ACTOR_SECRET")',
         )
     )
+    if landing_source is not None:
+        (project / "_landing.star").write_text(landing_source)
+        review_settings += '\n    decisions = {"landing": storm.machine_ref(":_landing.star", "ktf_landing")},'
+    if task_merge is not None:
+        text = stormfile.read_text().replace('merge = "auto",', f'merge = "{task_merge}",')
+        stormfile.write_text(text)
     if review_settings:
         text = stormfile.read_text().replace('    name = "cl-review",', '    name = "cl-review",\n' + review_settings)
         stormfile.write_text(text)
@@ -139,6 +147,7 @@ PROJECT = "contact-light/source"
 
 def _merge_watch(
     tmp_path: Path, *, dry_run: bool = False, auto_rebase: bool = False, panel: bool = False,
+    task_merge: str | None = None, landing_source: str | None = None,
 ) -> tuple[Rig, WatchService]:
     rig = Rig(tmp_path)
     rebase = f'\n    auto_rebase_bases = ["{INTEGRATION}"],' if auto_rebase else ""
@@ -147,6 +156,8 @@ def _merge_watch(
         tmp_path,
         review_settings=f'    auto_merge_bases = ["{INTEGRATION}"],\n    dry_run = {dry_run},' + rebase,
         panel=panel,
+        task_merge=task_merge,
+        landing_source=landing_source,
     )
     if panel:
         rig.checkout.patch = lambda old, new: {"from_sha": old, "to_sha": new, "files": [], "text": ""}
@@ -1277,7 +1288,8 @@ policy = storm.machine(name = "policy", entry = observe, args = [dict, dict], de
     assert watch.refresh(NOW) is None
     watch.bound = replace(watch.bound,
         target={**watch.bound.target, "invoked_from": "watch", "declared_scope": None},
-        turn_chart=StateChart.from_source(source.replace("GATE", opened if initially_open else closed), "policy"))
+        turn_chart=StateChart.from_source(source.replace("GATE", opened if initially_open else closed), "policy"),
+        landing_chart=None)
     result = rig.tick(0, watch)
     assert result["sweep"]["error"] is None, result
     rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()

@@ -1,0 +1,636 @@
+"""The normal reviewer remains distinct from the operator's squash identity."""
+
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+from test_bundle_binding import PROJECT, _merge_pull, _merge_watch
+from watch_rig import NOW, FakeForgejo, sha
+
+from firestorm.bundles.replay import replay_stormfile
+from firestorm.statechart import StateChart
+from firestorm.watch import commands
+from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
+from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
+from firestorm.watch.landing import GRANT_ENV, LandingGrant, _stack_parents
+from firestorm.watch.supervise import Records
+
+RULE = {
+    "repo": f"https://git.tirefireind.us/{PROJECT}",
+    "job": "cl-review",
+    "owner": "sv-ktf",
+    "reviewer": "claude-reviewer",
+    "author": "claude",
+    "landing_login": "firestorm-lander",
+    "head_prefixes": ["arrdem/sv-ktf-", "arrdem/ktf-"],
+    "base": "trunk",
+}
+
+
+EXAMPLE = Path(__file__).parents[1] / "docs/examples/contact_light_landing.star"
+CHECK = "Bazel Test / Test (pull_request)"
+# Exact first line of contact-light/source#1960 and its trunk PR template.
+KTF_PARENT = "Stack parent: [trunk](https://git.tirefireind.us/contact-light/source/src/branch/trunk)."
+AFFIRMATIVE = """
+load("@firestorm//defs:landing.star", "Landing", "squash_request")
+
+def decide(pr):
+    if not pr.detailed:
+        return step.classical(turn = "landing", action = "observe", reason = "Read live facts")
+    return step.classical(turn = "landing", action = "squash", landing = squash_request(pr), reason = "Chart asks anyway")
+
+ktf_landing = storm.machine(name = "ktf_landing", entry = decide, args = [Landing], decision = True)
+"""
+
+
+def setup(tmp_path, *, rule=RULE, dry_run=False, owned=True, policy="example", mode="review-watch", pr=None):
+    sources = {"example": EXAMPLE.read_text(), "affirmative": AFFIRMATIVE, "default": None}
+    rig, watch = _merge_watch(
+        tmp_path,
+        dry_run=dry_run,
+        auto_rebase=True,
+        task_merge=mode,
+        landing_source=sources[policy],
+    )
+    commands.create_supervisor(
+        rig.web,
+        name="ktf",
+        title="KTF",
+        goal="Clear the remaining rows",
+        project=rig.web.projects()[0],
+        instance_root=tmp_path,
+    )
+    reviewer = rig.forgejo
+    read_ci = reviewer.ci
+
+    def ci(head):
+        state, rows = read_ci(head)
+        return state, [dict(row, context=CHECK) if row["context"] == "test" else row for row in rows]
+
+    reviewer.ci = ci
+    merger = FakeForgejo([])
+    merger.login = RULE["landing_login"]
+    merger.pulls = reviewer.pulls
+    if rule is not None:
+        watch.environ[GRANT_ENV] = json.dumps(rule)
+    watch.environ[LANDING_TOKEN_ENV] = "landing-only"
+    clients = {watch.environ["FIRESTORM_REVIEWER_TOKEN"]: reviewer, watch.environ[LANDING_TOKEN_ENV]: merger}
+    watch.forge = lambda _config, token: clients[token]
+    pr = pr or _merge_pull(37, base_ref="trunk", head_ref="arrdem/sv-ktf-fix")
+    reviewer.branches[pr.head_ref] = pr.head_sha
+    reviewer.branches[pr.base_ref] = pr.base_sha
+    if owned:
+        rig.web.register_pr_ownership(RULE["repo"], pr, RULE["owner"])
+    return rig, watch, pr, merger
+
+
+def sweep(rig, watch, *, after=0):
+    tick = rig.tick(after, service=watch)
+    assert not tick.get("fault"), tick
+
+
+def traces(watch, pr, *, phase="scope"):
+    row = watch.store.q.latest_decision_trace(
+        watch_id="cl-review",
+        chart=watch.bound.landing_chart.name,
+        entity_key=f"pr:{pr.number}",
+        phase=phase,
+    )
+    return json.loads(row.observation_json)
+
+
+def approve(forge, pr):
+    forge.post_review(pr.number, event="APPROVED", commit_id=pr.head_sha, body="Independent review passed")
+
+
+@pytest.mark.parametrize("listed_mergeable", [True, False])
+def test_actual_ktf_snapshot_waits_on_real_check_then_squashes_with_warning_annotation(
+    tmp_path,
+    monkeypatch,
+    listed_mergeable,
+):
+    # Relevant wire fields from #1960. The second sweep changes only the mock CI result.
+    pr = parse_pull(
+        {
+            "number": 1960,
+            "state": "open",
+            "draft": False,
+            "mergeable": True,
+            "title": "test(player): retire two duplicate millimetre support fixtures",
+            "created_at": "2026-12-17T16:29:34Z",
+            "updated_at": "2026-12-17T16:40:29Z",
+            "html_url": "https://git.tirefireind.us/contact-light/source/pulls/1960",
+            "body": f"{KTF_PARENT}\n\n## Changes\nPublish the row.",
+            "user": {"login": "claude"},
+            "labels": [],
+            "base": {"ref": "trunk", "sha": "ac70896bb165e2028d8e835a06d188db17415e5e", "repo": {"full_name": PROJECT}},
+            "head": {
+                "ref": "arrdem/sv-ktf-22-publish-task-11-s-exact-millimetre-suppo",
+                "sha": "04d30856c1448d0c07f3c2deee2b281c6b009cff",
+                "repo": {"full_name": PROJECT},
+            },
+        }
+    )
+    review = parse_review(
+        {
+            "id": 5295,
+            "user": {"login": "claude-reviewer"},
+            "state": "APPROVED",
+            "commit_id": pr.head_sha,
+            "stale": False,
+            "dismissed": False,
+            "official": True,
+            "submitted_at": "2026-12-17T16:32:47Z",
+        }
+    )
+    rig, watch, _, merger = setup(tmp_path, pr=pr)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    forge.others[pr.number] = [review]
+    forge.set_commit_status(
+        pr.head_sha, context="firestorm/review", state="success", description="Technical review approved"
+    )
+    forge.set_commit_status(pr.head_sha, context="firestorm/ready", state="failure", description="Repository CI failed")
+    # The list provides graph pins; only the live detail may attest mergeability.
+    list_pulls = forge.open_pulls
+    monkeypatch.setattr(forge, "open_pulls", lambda: [replace(row, mergeable=listed_mergeable) for row in list_pulls()])
+    statuses = {"status": "failure"}
+    wire = Forgejo("https://git.tirefireind.us", PROJECT, "fake-reviewer-token")
+
+    def status_page(path, *, key):
+        assert path.endswith(f"/commits/{pr.head_sha}/status") and key == "statuses"
+        return [
+            {"context": "ci/forgiven", "status": "warning"},
+            {"context": CHECK, **statuses},
+            *forge.statuses.values(),
+        ]
+
+    # Decode real status shapes, retaining the warning even when the required check turns green.
+    monkeypatch.setattr(wire, "_pages", status_page)
+    monkeypatch.setattr(forge, "ci", wire.ci)
+    observed_at = (datetime.fromisoformat("2026-12-17T17:04:00+00:00") - NOW).total_seconds()
+    sweep(rig, watch, after=observed_at)
+    waiting = traces(watch, pr, phase="settled")
+    assert waiting["facts"]["stack_parents"] == ["trunk"]
+    assert waiting["facts"]["direct_approval"] is True
+    assert waiting["facts"]["mergeable"] is True
+    assert waiting["outcome"]["reason"] == "Waiting for green repository CI and all campaign checks"
+    assert not merger.merged
+
+    statuses["status"] = "success"
+    sweep(rig, watch, after=observed_at + 1)
+    requested = traces(watch, pr, phase="settled")
+    assert requested["facts"]["ci"] == "success"
+    assert {row["context"]: row["status"] for row in requested["facts"]["contexts"]}["ci/forgiven"] == "warning"
+    assert requested["outcome"]["action"] == "squash", (requested["outcome"], requested["facts"]["contexts"])
+    assert merger.merged == [(pr.number, pr.head_sha)]
+    assert merger.merge_styles == ["squash"]
+    assert not forge.merged and not merger.deleted_merge_branches
+
+
+def test_independent_approval_allows_author_credential_to_squash(tmp_path):
+    rig, watch, pr, merger = setup(tmp_path)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    forge.branches[pr.head_ref] = pr.head_sha
+    forge.review(pr.number, pr.author, "APPROVED", pr.head_sha)
+    sweep(rig, watch)
+    assert not merger.merge_styles  # The fork's self-approval capability does not count.
+
+    approve(forge, pr)
+    sweep(rig, watch, after=1)
+    assert [entry.user for entry in forge.reviews(pr.number)] == [pr.author, forge.login]
+    assert not forge.merge_styles
+    assert not merger.posted
+    assert merger.merged == [(pr.number, pr.head_sha)]
+    assert merger.merge_styles == ["squash"]
+    assert not merger.deleted_merge_branches
+    assert forge.branches[pr.head_ref] == pr.head_sha
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        None,
+        RULE | {"repo": "https://other.example/contact-light/source"},
+        RULE | {"repo": "https://git.tirefireind.us/other/source"},
+        RULE | {"job": "other-review"},
+        RULE | {"owner": "other-supervisor"},
+        RULE | {"reviewer": "other-reviewer"},
+        RULE | {"author": "someone-else"},
+        RULE | {"base": "other-trusted"},
+        RULE | {"head_prefixes": ["arrdem/another-"]},
+    ],
+)
+def test_default_deny_and_exact_operator_scope(tmp_path, rule):
+    rig, watch, pr, merger = setup(tmp_path, rule=rule, policy="affirmative")
+    rig.forgejo.pulls[pr.number] = pr
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    trace = traces(watch, pr, phase="settled")
+    assert trace["outcome"]["action"] == "squash"
+    assert not merger.merge_styles
+    assert not rig.forgejo.merge_styles
+
+
+@pytest.mark.parametrize(
+    "policy,mode", [("default", "review-watch"), ("example", "director"), ("affirmative", "director")]
+)
+def test_grant_does_not_override_director_delivery(tmp_path, policy, mode):
+    rig, watch, pr, merger = setup(tmp_path, policy=policy, mode=mode)
+    rig.forgejo.pulls[pr.number] = pr
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    action = traces(watch, pr)["outcome"]["action"]
+    assert action == ("observe" if policy == "affirmative" else "director")
+    assert not merger.merged
+
+
+def test_no_change_task_keeps_durable_delivery_ownership_but_cannot_land_red_ci(tmp_path):
+    rig, watch, pr, merger = setup(tmp_path)
+    owner = RULE["owner"]
+    records = Records(watch.store)
+    task = records.add_task(
+        owner, title="Fix a remaining row", brief="Carry the row", base=pr.base_ref, now=NOW, pr=pr.number
+    )
+    records.close_task(owner, task, "no_change", "Finisher released its token", NOW)
+    pr = replace(pr, head_ref=f"arrdem/sv-ktf-{task}-row")
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    forge.branches[pr.head_ref] = pr.head_sha
+    approve(forge, pr)
+    forge.ci_states[pr.head_sha] = "failure"
+    sweep(rig, watch)
+    assert traces(watch, pr, phase="settled")["facts"]["owner"] == owner
+    assert traces(watch, pr, phase="settled")["outcome"]["action"] == "wait"
+    assert not merger.merged
+    forge.ci_states[pr.head_sha] = "success"
+    sweep(rig, watch, after=1)
+    assert merger.merged == [(pr.number, pr.head_sha)]
+    assert records.task(owner, task).state == "no_change"
+
+
+def test_topic_can_publish_without_native_trunk_merge_permission(tmp_path, monkeypatch):
+    rig, watch, pr, merger = setup(tmp_path, rule=None)
+    reviewer = rig.forgejo
+    topic = FakeForgejo([])
+    topic.login = RULE["author"]
+    topic.pulls, topic.branches = reviewer.pulls, reviewer.branches
+    opened = topic.open_pull(head=pr.head_ref, base=pr.base_ref, title=pr.title, body=KTF_PARENT)
+    # FakeForgejo's generic open_pull uses its default repository fields.
+    pr = replace(opened, head_repo=PROJECT, base_repo=PROJECT)
+    topic.pulls[pr.number] = pr
+    rig.web.register_pr_ownership(RULE["repo"], pr, RULE["owner"])
+    approve(reviewer, pr)
+    sweep(rig, watch)
+    assert traces(watch, pr, phase="settled")["outcome"]["action"] == "squash"
+    assert reviewer.statuses[pr.head_sha, "firestorm/ready"]["status"] == "success"
+
+    allowed = {RULE["landing_login"]}
+    attempts = []
+
+    def native_merge(client, merge):
+        def attempt(number, **options):
+            attempts.append(client.login)
+            if client.pulls[number].base_ref == "trunk" and client.login not in allowed:
+                raise ForgejoError("Protected branch refuses merge by this user", status=403)
+            return merge(number, **options)
+
+        return attempt
+
+    for client in (topic, reviewer, merger):
+        monkeypatch.setattr(client, "merge", native_merge(client, client.merge))
+    with pytest.raises(ForgejoError, match="Protected branch"):
+        topic.merge(pr.number, head_sha=pr.head_sha, message="", style="squash")
+    assert reviewer.pull(pr.number).state == "open"
+
+    watch.environ[GRANT_ENV] = json.dumps(RULE)
+    sweep(rig, watch, after=1)
+    assert attempts == [RULE["author"], RULE["landing_login"]]
+    assert merger.merged == [(pr.number, pr.head_sha)]
+    assert not reviewer.merge_styles and not topic.merge_styles
+
+
+def test_pinned_landing_replays_on_identical_recorded_facts(tmp_path):
+    rig, watch, pr, merger = setup(tmp_path, rule=None)
+    rig.forgejo.pulls[pr.number] = pr
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    recorded = traces(watch, pr, phase="settled")
+    chart = watch.bound.landing_chart
+    pinned = StateChart.from_definition(chart.definition, chart.name)
+    assert pinned.decide(recorded["facts"]) == recorded["outcome"]
+    assert recorded["outcome"]["path"] == ["campaign", "readiness"]
+    assert recorded["outcome"]["reason"] == "KTF delivery is ready"
+    assert recorded["outcome"]["action"] == "squash"
+
+    stormfile = tmp_path / "stormfile/Stormfile"
+    before = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    assert before["counts"]["outcome_changed"] == 0
+    (stormfile.parent / "_landing.star").write_text(EXAMPLE.read_text().replace(CHECK, "another-required-check"))
+    stricter = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    [changed] = stricter["samples"]["outcome_changed"]
+    assert changed["after"]["action"] == "wait"
+    assert changed["after_reason"] == "Waiting for green repository CI and all campaign checks"
+    stormfile.write_text(
+        stormfile.read_text().replace(
+            '    decisions = {"landing": storm.machine_ref(":_landing.star", "ktf_landing")},\n',
+            "",
+        )
+    )
+    after = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    [landed] = [row for row in after["samples"]["outcome_changed"] if row["phase"] == "settled"]
+    assert before["manifest_id"] != after["manifest_id"]
+    assert landed["decision_slot"] == "landing"
+    assert landed["before"]["action"] == "squash"
+    assert landed["after"]["action"] == "director"
+    assert landed["after_reason"] == "No automatic landing policy is bound"
+    assert not merger.merged
+
+
+def test_host_credential_cannot_be_resolved_as_a_worker_secret():
+    with pytest.raises(ValueError, match="protected landing effect"):
+        resolve_credential(f"env:{LANDING_TOKEN_ENV}", {LANDING_TOKEN_ENV: "not-a-worker-token"})
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "bad json",
+        json.dumps(RULE | {"author": "Claude-Reviewer"}),
+        json.dumps(RULE | {"landing_login": "Claude"}),
+        json.dumps(RULE | {"landing_login": "Claude-Reviewer"}),
+        json.dumps({key: value for key, value in RULE.items() if key != "landing_login"}),
+        json.dumps(RULE | {"head_prefixes": ["arrdem/"]}),
+        json.dumps(RULE | {"head_prefixes": ["*/ktf-"]}),
+        json.dumps(RULE | {"ci_contexts": [CHECK]}),
+        json.dumps(RULE | {"base": ""}),
+    ],
+)
+def test_invalid_policy_disables_exception(value):
+    assert LandingGrant.from_env({GRANT_ENV: value}) is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"head_ref": "arrdem/sv-other-fix"},
+        {"head_repo": "someone/source"},
+        {"base_repo": "someone/source"},
+        {"base_ref": "other-trusted"},
+        {"author": "someone-else"},
+        {"draft": True},
+        {"title": "WIP: not ready"},
+        {"mergeable": False},
+        {"labels": ("do-not-merge",)},
+        {"labels": ("Playtest",)},
+        {"labels": ("wip",), "updated_at": NOW - timedelta(hours=36)},
+        {"body": "Stack parent: `arrdem/unrelated`.\n"},
+    ],
+)
+def test_ineligible_pr_does_not_merge(tmp_path, changes):
+    rig, watch, pr, merger = setup(tmp_path)
+    pr = replace(pr, **changes)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.branches[pr.head_ref] = pr.head_sha
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    assert not merger.merge_styles
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "dry-run",
+        "missing-token",
+        "same-token",
+        "wrong-login",
+        "topic-login",
+        "ci-missing",
+        "ci-warning",
+        "ci-failed",
+        "wrong-check",
+        "dismissed",
+        "stale",
+        "old-head",
+        "changes-requested",
+        "held",
+        "acceptance-missing",
+        "acceptance-failed",
+        "unowned",
+    ],
+)
+def test_squash_requires_all_live_evidence(tmp_path, monkeypatch, failure):
+    # An affirmative policy is not sufficient. Only campaign-specific checks depend on the example chart.
+    policy = "example" if failure == "wrong-check" else "affirmative"
+    rig, watch, pr, merger = setup(tmp_path, dry_run=failure == "dry-run", owned=failure != "unowned", policy=policy)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    forge.review(pr.number, forge.login, "APPROVED", sha(999) if failure == "old-head" else pr.head_sha)
+    if failure == "missing-token":
+        del watch.environ[LANDING_TOKEN_ENV]
+    elif failure == "same-token":
+        watch.environ[LANDING_TOKEN_ENV] = watch.environ["FIRESTORM_AUTHOR_TOKEN"]
+    elif failure == "wrong-login":
+        merger.login = forge.login
+    elif failure == "topic-login":
+        merger.login = pr.author
+    elif failure.startswith("ci-"):
+        forge.ci_states[pr.head_sha] = {"ci-missing": "none", "ci-warning": "warning", "ci-failed": "failure"}[failure]
+    elif failure == "wrong-check":
+        ci = forge.ci
+        forge.ci = lambda head: (
+            ci(head)[0],
+            [dict(row, context="other-green") if row["context"] == CHECK else row for row in ci(head)[1]],
+        )
+    elif failure in {"dismissed", "stale"}:
+        forge.others[pr.number][0] = replace(forge.others[pr.number][0], **{failure: True})
+    elif failure == "changes-requested":
+        forge.review(pr.number, "independent-human", "REQUEST_CHANGES", pr.head_sha)
+    elif failure == "held":
+        monkeypatch.setattr(watch.store, "pull_held", lambda *_: True)
+    elif failure == "acceptance-missing":
+        monkeypatch.setattr("firestorm.watch.review_workflow.ReviewWorkflow.requires_acceptance", lambda self: True)
+    elif failure == "acceptance-failed":
+        forge.set_commit_status(pr.head_sha, context="firestorm/acceptance", state="failure", description="Rejected")
+    sweep(rig, watch)
+    assert not merger.merge_styles
+    assert not forge.merge_styles
+
+
+@pytest.mark.parametrize("resolution", ["dismissed", "superseded"])
+@pytest.mark.parametrize("policy", ["example", "affirmative"])
+def test_change_request_survives_head_update(tmp_path, resolution, policy):
+    rig, watch, pr, merger = setup(tmp_path, policy=policy)
+    forge = rig.forgejo
+    human = "independent-human"
+    forge.pulls[pr.number] = pr
+    forge.review(pr.number, human, "REQUEST_CHANGES", pr.head_sha)
+    request = forge.others[pr.number][0]
+
+    # Forgejo marks the old request stale after the push, but does not dismiss it.
+    updated = replace(pr, head_sha=sha(999))
+    forge.pulls[pr.number] = updated
+    forge.branches[pr.head_ref] = updated.head_sha
+    forge.others[pr.number][0] = replace(request, stale=True)
+    approve(forge, updated)
+    forge.review(pr.number, human, "COMMENT", updated.head_sha)
+    sweep(rig, watch)
+    assert forge.statuses[updated.head_sha, "firestorm/ready"]["status"] == "success"
+    assert not merger.merged
+
+    if resolution == "dismissed":
+        forge.dismiss_review(pr.number, request.id, reason="Objection resolved")
+    else:
+        forge.review(pr.number, human, "APPROVED", updated.head_sha)
+    sweep(rig, watch, after=1)
+    assert merger.merged == [(pr.number, updated.head_sha)]
+    assert merger.merge_styles == ["squash"]
+    assert not forge.merged
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        KTF_PARENT.replace("https:", "http:"),
+        KTF_PARENT.replace("git.tirefireind.us/", "git.tirefireind.us.other.example/"),
+        KTF_PARENT.replace("git.tirefireind.us/", "git.tirefireind.us@other.example/"),
+        KTF_PARENT.replace("contact-light/source/", "other/source/"),
+        KTF_PARENT.replace("[trunk]", "[work-branch]"),
+        KTF_PARENT.replace("/branch/trunk", "/branch/trunk-other"),
+        KTF_PARENT.replace("/src/branch/trunk", "/pulls/1959"),
+        KTF_PARENT.replace("trunk).", "trunk#other)."),
+        KTF_PARENT.replace("trunk).", "trunk?other)."),
+        KTF_PARENT + " [another](https://other.example)",
+        "Stack parent:",
+    ],
+)
+def test_only_exact_link_caption_and_target_normalize_to_trusted_ref(body):
+    assert _stack_parents(body, RULE["repo"], RULE["base"]) == [None]
+
+
+@pytest.mark.parametrize("body", [KTF_PARENT, "Stack parent: trunk.", "Stack parent: `trunk`."])
+def test_bare_and_linked_stack_declarations_have_identical_observations(body):
+    assert _stack_parents(body, RULE["repo"], RULE["base"]) == ["trunk"]
+
+
+@pytest.mark.parametrize("policy", ["example", "affirmative"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        KTF_PARENT.replace("contact-light/source/", "other/source/"),
+        KTF_PARENT.replace("[trunk]", "[work-branch]"),
+        "Stack parent: [#1959](https://git.tirefireind.us/contact-light/source/pulls/1959).",
+        KTF_PARENT + "\nStack parent: trunk.",
+    ],
+)
+def test_noncanonical_or_ambiguous_stack_declaration_blocks_squash(tmp_path, policy, body):
+    rig, watch, pr, merger = setup(tmp_path, policy=policy)
+    pr = replace(pr, body=body)
+    rig.forgejo.pulls[pr.number] = pr
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    outcome = traces(watch, pr, phase="settled")["outcome"]
+    if policy == "example":
+        assert outcome["action"] == "wait" and "stacked" in outcome["reason"]
+    else:
+        assert outcome["action"] == "squash"  # The host rejects this even when the chart asks.
+    assert not merger.merged
+
+
+@pytest.mark.parametrize("stack", ["parent", "shared-head", "common-commits", "unrelated"])
+def test_stack_guard(tmp_path, monkeypatch, stack):
+    rig, watch, pr, merger = setup(tmp_path)
+    other = _merge_pull(38, base_ref="trunk", author="someone-else")
+    if stack == "parent":
+        other = replace(other, base_ref=pr.head_ref)
+    elif stack == "shared-head":
+        other = replace(other, head_ref=pr.head_ref)
+    else:
+        # Two independent commits can share a history already on trunk, but any
+        # merge base outside of trunk (even with multiple merge bases) is a stack.
+        shared = (pr.base_sha,) if stack == "unrelated" else (pr.base_sha, sha(12345))
+        monkeypatch.setattr(rig.checkout, "merge_bases", lambda *_: shared, raising=False)
+    rig.forgejo.pulls.update({pr.number: pr, other.number: other})
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    assert merger.merged == ([(pr.number, pr.head_sha)] if stack == "unrelated" else [])
+
+
+@pytest.mark.parametrize(
+    "race", ["retarget", "head-moved", "base-moved", "late-hold", "late-stack", "withdrawn", "ci-rerun", "not-ready"]
+)
+def test_rechecks_after_ready_observation(tmp_path, monkeypatch, race):
+    rig, watch, pr, merger = setup(tmp_path)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    approve(forge, pr)
+
+    # Race after the persisted affirmative chart decision, before the host's final observation.
+    def authorize():
+        if race in {"retarget", "head-moved", "late-hold"}:
+            forge.pulls[pr.number] = replace(
+                pr,
+                **{
+                    "retarget": {"base_ref": "unrelated"},
+                    "head-moved": {"head_sha": sha(999)},
+                    "late-hold": {"labels": ("playtest",)},
+                }[race],
+            )
+        elif race == "base-moved":
+            forge.branches[pr.base_ref] = sha(999)
+        elif race == "late-stack":
+            forge.pulls[42] = _merge_pull(42, base_ref=pr.head_ref)
+        elif race == "withdrawn":
+            forge.posted.clear()
+        elif race == "ci-rerun":
+            forge.ci_states[pr.head_sha] = "pending"
+        elif race == "not-ready":
+            forge.statuses[pr.head_sha, "firestorm/ready"]["status"] = "pending"
+        return merger.login
+
+    monkeypatch.setattr(merger, "whoami", authorize)
+    sweep(rig, watch)
+    assert traces(watch, pr, phase="settled")["outcome"]["action"] == "squash"
+    assert not merger.merge_styles
+
+
+def test_forge_rejection_never_enables_rebase(tmp_path, monkeypatch):
+    rig, watch, pr, merger = setup(tmp_path)
+    rig.forgejo.pulls[pr.number] = pr
+    approve(rig.forgejo, pr)
+    calls = []
+
+    def refuse(number, **options):
+        calls.append((number, options))
+        raise ForgejoMergeNeedsUpdate("The head branch is behind the base branch", status=405)
+
+    monkeypatch.setattr(merger, "merge", refuse)
+    sweep(rig, watch)
+    assert calls == [
+        (pr.number, {"head_sha": pr.head_sha, "message": "", "style": "squash", "delete_branch_after_merge": False})
+    ]
+    assert rig.forgejo.pulls[pr.number] == pr
+    assert not rig.forgejo.merge_styles
+
+
+def test_squash_wire_request_pins_head_and_leaves_branch(monkeypatch):
+    forge = Forgejo("https://forge.example", "test/repo", "fake-author-token")
+    calls = []
+    monkeypatch.setattr(forge, "_call", lambda *args, **options: calls.append((args, options)))
+    forge.merge(37, head_sha=sha(37), message="", style="squash")
+    assert calls == [
+        (
+            ("POST", "/repos/test/repo/pulls/37/merge"),
+            {
+                "body": {
+                    "Do": "squash",
+                    "head_commit_id": sha(37),
+                    "merge_message_field": "",
+                    "delete_branch_after_merge": False,
+                }
+            },
+        )
+    ]

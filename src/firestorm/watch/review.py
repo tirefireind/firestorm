@@ -45,6 +45,7 @@ from firestorm.watch.forgejo import (
     ci_verdict,
     failed_action_runs,
 )
+from firestorm.watch.landing import ProtectedLanding
 from firestorm.watch.merge_rejection import route_verified_merge_conflict
 from firestorm.watch.policy import Decision, decide, hold, scope, verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
@@ -94,6 +95,7 @@ class Reviewing:
         self.repairs = ReviewRepairs(self)
         self.finding_embeddings = FindingEmbeddings.from_env(service.environ)
         self.auto_rebase = HostAutoRebase(self)
+        self.landing = ProtectedLanding(self)
         self._restack_cache: dict[int, tuple[tuple[str, str, str, frozenset[str]], bool]] = {}
         self._host_merges: dict[int, PullRequest] = {}
         self._observed_pulls: dict[int, PullRequest] = {}
@@ -492,7 +494,15 @@ class Reviewing:
                 elif (prior := self._projected(pr, READY_CONTEXT)) and prior.state == "success":
                     self._project(pr, now, READY_CONTEXT, "pending", "Pull request is not ready for review")
             merged = False
-            if ready_state == "success":
+            landing = self.service.bound.landing_chart if self.config.trigger_bound else None
+            if pr.base_ref in ("trunk", self.config.trusted_ref) and landing is not None:
+                landed = self.landing.consider(
+                    pr, landing, now, handoff=handoff is not None or bool(recovering),
+                )
+                if landed is not None:
+                    self._record_auto_merge(landed, now, method="squash")
+                    merged = True
+            elif ready_state == "success":
                 try:
                     merged = self._maybe_auto_merge(pr, now, ready=ready_state, handoff=handoff)
                 except ForgejoMergeNeedsUpdate:
@@ -1147,14 +1157,16 @@ class Reviewing:
         except (CheckoutError, ForgejoError) as exc:
             log.warning("%s could not auto-merge #%s into %s: %s", config.id, pr.number, pr.base_ref, exc)
             return False
-        record_host_merge(
-            self.service.web_store.topics, config, self.forgejo, live, now, method=config.auto_merge_method
-        )
-        self.cases.record_review_merge(config.id, live, now, method=config.auto_merge_method)
-        self._host_merges[live.number] = live
-        self.service.notify_review_merge(live)
-        self.repairs.observe_owner(replace(live, state="closed", merged=True))
+        self._record_auto_merge(live, now, method=config.auto_merge_method)
         return True
+
+    def _record_auto_merge(self, pr: PullRequest, now: datetime, *, method: str) -> None:
+        config = self.config
+        record_host_merge(self.service.web_store.topics, config, self.forgejo, pr, now, method=method)
+        self.cases.record_review_merge(config.id, pr, now, method=method)
+        self._host_merges[pr.number] = pr
+        self.service.notify_review_merge(pr)
+        self.repairs.observe_owner(replace(pr, state="closed", merged=True))
 
     def _apply_host_merges(self, opened: dict[int, PullRequest]) -> set[int]:
         """Overlay confirmed local landings only; don't use them to admit actors."""
@@ -1250,6 +1262,10 @@ class Reviewing:
         return [
             review for review in current if review.user != self.config.login or review.id not in stale
         ], frozenset(stale.values())
+
+    def direct_merge_approval(self, pr: PullRequest, approval: Review, reviews: list[Review]) -> bool:
+        current, _ = self._current_reviews(pr, reviews, for_merge=True)
+        return approval in current and self._observed_review_state(pr, [approval], self.workflows.run(pr)) == "success"
 
     def legacy_base_matches(self, pr: PullRequest, case: Any) -> bool:
         return legacy_base_matches(pr, case, self.checkout, self.config.trusted_ref)

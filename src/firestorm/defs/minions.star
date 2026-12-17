@@ -113,6 +113,7 @@ review_minion = storm.rule(
     decisions = {
         "turn": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
         "verdicts_at_head": storm.function("//projects/firestorm/defs:review_turn.star", "verdicts_at_head"),
+        "landing": storm.machine_ref("//projects/firestorm/defs:landing_turn.star", "director_landing"),
     },
 )
 
@@ -137,7 +138,7 @@ mend_minion = storm.rule(
         "hold_lease": attr.duration(default = duration.hours(12)),
         "burnin": attr.duration(default = duration.days(3)),
         # Omit to inherit the supervisor's merge mode.
-        "merge": attr.string(values = ["auto", "director"], default = None),
+        "merge": attr.string(values = ["auto", "director", "review-watch"], default = None),
     },
     # One rule, three menders: a flake's, a ledger entry's and a prime's implementer.
     inputs = {"mender": [

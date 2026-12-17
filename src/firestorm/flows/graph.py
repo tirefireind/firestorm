@@ -113,10 +113,11 @@ def _refs(target: dict[str, Any]) -> list[tuple[str, str]]:
 def _summary(target: dict[str, Any]) -> str:
     attr = target["attr"]
     if adapter(target) == "mend":
+        merge = {"auto": "merges itself", "review-watch": "delegates protected landing to the review watch"}
         return ", ".join(
             [f"{attr['slots']} slots"]
             + ([f"at most {attr['max_open']} open"] if attr["max_open"] else [])
-            + ["merges itself" if (attr.get("merge") or DEFAULT_MERGE_MODE) == "auto" else "the director merges"]
+            + [merge.get(attr.get("merge") or DEFAULT_MERGE_MODE, "the director merges")]
         )
     if adapter(target) == "review":
         return f"{attr['slots']} slots"

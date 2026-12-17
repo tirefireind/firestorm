@@ -39,7 +39,7 @@ STARLARK_DIALECT = sl.Dialect.extended()
 STARLARK_GLOBALS = sl.Globals.extended_by([sl.LibraryExtension.StructType, sl.LibraryExtension.Json])
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 _SYMBOL = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
-HOST_ONLY_ENV = frozenset({"OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN"})
+HOST_ONLY_ENV = frozenset({"OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "FIRESTORM_LANDING_TOKEN"})
 WEBHOOK_SOURCE_KIND = "ingress_webhook"
 
 
@@ -60,6 +60,8 @@ def _secret(source: str):
     def secret(ref: str) -> dict[str, Any]:
         if not isinstance(ref, str) or not ref.strip():
             raise ValueError(f"a {source} secret names what to read")
+        if source == "env" and ref == "FIRESTORM_LANDING_TOKEN":
+            raise ValueError("the landing credential cannot be referenced by a Stormfile")
         return {"kind": "secret", "source": source, "ref": ref}
 
     return secret
@@ -170,7 +172,7 @@ def actor_bundle(
     environment = {key: _require(value, "secret", f"env {key}") for key, value in (env or {}).items()}
     for key, secret in environment.items():
         if key in HOST_ONLY_ENV or (secret["source"] == "env" and secret["ref"] in HOST_ONLY_ENV):
-            raise ValueError(f"actor_bundle {name}: {key} would forward host-only 1Password credentials")
+            raise ValueError(f"actor_bundle {name}: {key} would forward host-only credentials")
     return {
         "kind": "actor_bundle",
         "name": name,

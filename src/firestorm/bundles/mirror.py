@@ -41,12 +41,16 @@ def _contract(target: dict[str, Any], prime: dict[str, Any], triggers: list[dict
     if adapter(target) == "mend":
         review, rebase = _ref(target, "review_ref"), _ref(target, "rebase_ref")
         branch = prime["attr"].get("working_branch")
-        merge = (
-            f"merges into your working branch{f' {branch}' if branch else ''} when a reviewer approves its "
-            "head and CI there is green, forgiven failures included"
-            if (attr.get("merge") or DEFAULT_MERGE_MODE) == "auto"
-            else "hands an approved pull request to the director to merge"
-        )
+        mode = attr.get("merge") or DEFAULT_MERGE_MODE
+        if mode == "auto":
+            merge = (
+                f"merges into your working branch{f' {branch}' if branch else ''} when a reviewer approves its "
+                "head and CI there is green, forgiven failures included"
+            )
+        elif mode == "review-watch":
+            merge = f"delegates protected delivery to {review}'s landing decision, subject to the host grant"
+        else:
+            merge = "hands an approved pull request to the director to merge"
         return (
             f"{name} ({rule}) is started by your spawn_task. It owns the branches "
             f"{attr['branch_prefix'] or '<configured prefix>'}<item>-<slug>. It leases the pull request "

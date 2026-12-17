@@ -87,6 +87,108 @@ The watch publishes `firestorm/review` on the exact head it reviews: pending on 
 
 `firestorm/ready` is green only for an open, non-draft PR with a successful technical review, successful `firestorm/acceptance` if that status is present, and explicit repository CI success. Repository CI ignores all `firestorm/*` contexts, so readiness never waits on itself. On branches configured with `auto_merge_bases`, the watch requires a successfully published green `firestorm/ready` as well as the existing exact-head and mergeability checks. Missing, pending, or warning CI never qualifies. Marge does not treat `firestorm/*` lifecycle statuses as repository CI; its native review gate remains independent.
 
+### Operator-only trunk squash handoff
+
+Protected PRs go to the director by default. To delegate delivery, bind a Starlark
+`landing` decision on the **standing review target**. It can settle to `director`, `wait`,
+or request a classical `squash`. The traced `landing` decision is separate from the
+technical review's `turn`: an approval is not a merge request. The rule's default
+landing chart always returns `director`. The existing `auto_merge_bases` and
+`auto_rebase_bases` settings still reject `trunk` and the trusted ref.
+
+#### Contact Light example
+
+1. Copy [`contact_light_landing.star`](examples/contact_light_landing.star) to `.firestorm/_landing.star`
+   on the Contact Light policy change. In `cl-review = review_minion(...)` (or `review_panel(...)`), add:
+
+   ```starlark
+   decisions = {"landing": storm.machine_ref(":_landing.star", "ktf_landing")},
+   ```
+
+   The example selects `contact-light/source`, `cl-review`, `sv-ktf`, `arrdem/sv-ktf-`,
+   `claude` / `claude-reviewer`, and `trunk`. It requires the exact Forgejo context
+   `Bazel Test / Test (pull_request)`. Additional campaign checks belong in this reviewed
+   file, not in dispatcher JSON. Keep any prime catch-up policy on the prime, not here.
+2. Set `merge = "review-watch"` instead of `merge = "director"` on the `cl-tasks`
+   mend target used by `sv-ktf`. Keep `review_ref = cl_review`, and keep that task minion
+   attached to the prime. If other primes must retain their explicit director workflow,
+   use a separate task target and prime template for them or for KTF. `review-watch`
+   delegates only to the linked standing reviewer in the same applied repo bundle; it
+   does not enable the supervisor's `merge = "auto"` integration-branch path. The chart
+   and grant still select `sv-ktf` specifically. Ownership is a recorded PR registration,
+   not inferred from a name prefix or shared login. `open_pull`/`register_pr`, or a
+   recognized mender publication, record it; a task ending `no_change` does not erase it.
+3. Check and replay the candidate before letting it deliver:
+
+   ```sh
+   bazel run //projects/firestorm:firestorm-bundle -- check /path/to/contact-light/.firestorm
+   bazel run //projects/firestorm:firestorm-bundle -- replay /path/to/contact-light/.firestorm \
+       --instance /path/to/private/instance --since 24h --project contact-light/source
+   ```
+
+   Review and merge the policy through the normal GitOps path; the dispatcher reconciles
+   from the registered trusted ref. With no grant, even an affirmative chart cannot
+   land a PR. For new scope gates, replay can report that detailed inputs were not previously
+   collected; running the trusted binding without a grant collects them safely. Inspect
+   `landing` observations (scope and settled), plus the `landing_effect` outcome. Replay
+   does not execute effects.
+4. Only after verifying the intended decisions, the dispatcher operator can install a
+   capability ceiling in a private, dispatcher-only `~/.config/firestorm/<instance>.landing.env`:
+
+   ```ini
+   FIRESTORM_LANDING_GRANT='{"repo":"https://git.tirefireind.us/contact-light/source","job":"cl-review","owner":"sv-ktf","reviewer":"claude-reviewer","author":"claude","landing_login":"firestorm-lander","base":"trunk","head_prefixes":["arrdem/sv-ktf-"]}'
+   ```
+
+   Provision `FIRESTORM_LANDING_TOKEN` for a dedicated Forgejo user (here
+   `firestorm-lander`) in that file. `landing_login` must differ from both
+   `author` (`claude`, the topic worker) and `reviewer` (`claude-reviewer`). A second
+   token for either user does not qualify: Forgejo's merge permission is per user, and
+   its repository-write scope covers both PR publication and merging. In protected-trunk
+   rules, allow the landing account to merge but not bypass checks or push directly.
+   Keep `claude` able to publish topics and PRs, but deny trunk merge and push to it and
+   to the reviewer. Require native independent approval and green required CI. Do not
+   expose the landing token in an actor environment, Stormfile, or project checkout.
+
+   On a staged systemd installation, protect `<instance>.landing.env` with mode `0600`
+   and add the following to the instance-specific user-unit drop-in
+   `~/.config/systemd/user/firestorm-dispatch@<instance>.service.d/landing.conf`:
+
+   ```ini
+   [Service]
+   EnvironmentFile=-%h/.config/firestorm/%i.landing.env
+   ```
+
+   Do not put either value in the shared `<instance>.env` read by the web and tmux
+   services or in the service manager's environment. Reload user units with
+   `systemctl --user daemon-reload`, then restart only
+   `firestorm-dispatch@<instance>.service` (see the [online restart contract](online-restart.md#user-services)).
+   An absent or invalid grant denies the effect. The grant allows one exact
+   repository/watch/owner/base and set of users, with literal topic prefixes; it cannot
+   request a merge or choose which checks a campaign requires.
+
+To roll back, remove the grant and landing token from `<instance>.landing.env` and restart
+**only** the dispatcher using the same activation procedure. Revoke the dedicated credential
+if needed, then restore `cl-tasks` to `merge = "director"` and remove the review target's
+`landing` override on the trusted ref. The review watch can continue normal reviews without
+the landing grant.
+
+The host enforces a same-repository PR, a distinct reviewer with a live exact-head
+approval, green repository CI, `firestorm/ready`, and applicable acceptance. A push, an
+unrelated approval, or a comment cannot clear an undismissed change request. Drafts,
+WIP, active or expired hold labels (including `do not merge` and `playtest`), repair and
+rebase blockers, and shared or stacked PRs are ineligible. If a PR declares a `Stack parent:`,
+use one declaration: the bare trusted branch (optionally in backticks), or a Markdown link
+whose caption is the exact branch and whose URL is the exact branch page in the same forge
+and repository. A link to another PR, another URL, or multiple declarations blocks landing;
+the live Git stack check still applies. A warning in `ci/forgiven` is an annotation, not a
+substitute for a green required check. On an affirmative decision,
+the host refreshes the decision's evidence, checks both branch tips, and sends a head-pinned
+squash only if the evidence and bound policy are unchanged. It never queues, deletes a
+branch, rebases or force-pushes on rejection. Keep native Forgejo protections and required
+reviews/checks in force and verify none of the actor-accessible topic or reviewer credentials
+can independently merge to trunk. Forgejo pins the head, but not the base and all observed
+facts in the same transaction as the merge; the rereads narrow but do not eliminate that race.
+
 ### Routing a posted review back to its owner
 
 Firestorm records ownership by forge, repository and PR number. One job may own any number of PRs. `open_pull` registers the PR it creates. The watch also registers PRs it observes on an assigned branch, including PRs created or updated by shell commands. A writable chat starts with an assigned working branch and can reserve additional branches with `create_branch`; it can use `register_pr` to explicitly register a PR it authored from one of them. Branch naming, a shared Forgejo login, and local Git push reflogs do not establish ownership. For an existing unassigned branch, a trusted caller can explicitly register the PR owner in the store.
