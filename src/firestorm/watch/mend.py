@@ -586,6 +586,7 @@ class Mending:
             resumed=bool(saved),
             follow_up={
                 "pr": pr.number,
+                "visible_hold": config.policy.visible_follow_up_hold,
                 "url": pr.html_url,
                 "title": pr.title,
                 "head_sha": pr.head_sha,
@@ -626,6 +627,7 @@ class Mending:
             now=now,
             resume=(root, saved) if saved else None,
             hold_pull=pr.number,
+            visible_hold=pr if config.policy.visible_follow_up_hold else None,
             record=lambda **packet: self.cases.start_case(
                 activation_id=activation_id,
                 watch_id=config.id,

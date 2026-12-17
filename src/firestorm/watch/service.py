@@ -47,11 +47,12 @@ from firestorm.watch.audit import (
     LEDGER_HOME,
     PULL_HOLD,
     SLOT,
+    VISIBLE_PULL_HOLD,
     WORKSPACE,
     ResourceAudit,
     pull_resource,
 )
-from firestorm.watch.cases import WatchStore
+from firestorm.watch.cases import ADMISSION_FAILED, WatchStore
 from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.chit import ChitCli, ChitError, Frontier
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
@@ -71,6 +72,7 @@ from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
 from firestorm.watch.lifecycle import seconds
 from firestorm.watch.mend import Mending
 from firestorm.watch.midden import Midden, MiddenError
+from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import Reviewing
 from firestorm.watch.review_repair import DEFAULT_REPAIR_POLICY
 from firestorm.watch.scheduler import Request, Scheduler
@@ -933,6 +935,7 @@ class WatchService:
         checks_json: str | None = None,
         guard_json: str | None = None,
         hold_pull: int | None = None,
+        visible_hold: PullRequest | None = None,
         root_id: str | None = None,
         causes: tuple[str, ...] = (),
     ) -> str | None:
@@ -983,6 +986,7 @@ class WatchService:
         # Mutable actor options must not restore a fork's ambient remote authority.
         if local_only or text_only:
             forge = None
+        failure_state = ADMISSION_FAILED if visible_hold is not None else "failed"
         try:
             self.web_store.register_activation(
                 activation_id=activation_id,
@@ -1025,6 +1029,21 @@ class WatchService:
             if hold_pull is not None:
                 self.audit.record(
                     activation_id, PULL_HOLD, pull_resource(self.config.repo_key, hold_pull), "acquire", now
+                )
+            if visible_hold is not None:
+                if forge is None or hold_pull != visible_hold.number:
+                    raise ValueError("a visible hold needs an authorized mender with a local pull hold")
+                repo_key = self.config.repo_key
+                if self.store.pull_held(repo_key, hold_pull, except_activation=activation_id):
+                    raise ForgejoError("pull request held by another activation")
+                VisiblePullHold.acquire(
+                    self.work.forgejo,
+                    visible_hold,
+                    self.config.policy.hold_label,
+                    self.config.login,
+                    lambda detail: self.audit.record(
+                        activation_id, VISIBLE_PULL_HOLD, pull_resource(repo_key, hold_pull), "acquire", now, detail
+                    ),
                 )
             use_ship = (
                 ship_when_green
@@ -1103,6 +1122,8 @@ class WatchService:
                     await asyncio.sleep(0.2)
             started = start_idle
             if not start_idle:
+                # Once we send the prompt, a lost reply no longer proves the turn did not start.
+                failure_state = "failed"
                 initial = await client.start_activation(
                     activation_id=activation_id, role=role, task_ref=task_ref, task_revision=None, message=prompt
                 )
@@ -1114,7 +1135,7 @@ class WatchService:
         except Exception as exc:
             detail = f"launch failed: {exc}"
             try:
-                await self.close(activation_id, "failed", now, detail=detail)
+                await self.close(activation_id, failure_state, now, detail=detail)
             except (sqlite3.Error, OSError, RuntimeError) as cleanup_error:
                 # Keep the workspace lease until the case can be finished, but stop its process now.
                 await self.stop(activation_id)
@@ -1537,15 +1558,24 @@ class WatchService:
         and so does its Pi session's `tool-logs/` scratch. The session log stays: it holds what
         the agent consumed, and is the record. Neither goes while another activation uses it."""
         free = getattr(self.work, "free", None)
+        now = datetime.now(timezone.utc)
         try:
+            for row in self.store.q.held_resources(activation_id=activation_id).fetchall():
+                if row.kind == VISIBLE_PULL_HOLD:
+                    hold = VisiblePullHold(**json.loads(row.detail))
+                    repo_key, _, number = row.resource.rpartition("/pulls/")
+                    if self.config.repo_key != repo_key or self.config.login != hold.login:
+                        raise ForgejoError("the visible hold's repository or identity is no longer bound")
+                    hold.release(self.work.forgejo, int(number))
+                    self.audit.record(activation_id, row.kind, row.resource, "release", now, "runner stopped")
             if free is not None:
                 free(activation_id)
-        except (CheckoutError, OSError) as exc:
-            # Keep the lease and retry before another activation can overwrite the slot.
+        except (CheckoutError, ForgejoError, OSError) as exc:
+            # Keep the local leases and retry after a transient forge or workspace failure.
             self.unreleased.add(activation_id)
-            log.warning("could not release workspace for %s: %s", activation_id, exc)
+            log.warning("could not release resources for %s: %s", activation_id, exc)
             return
-        self.audit.release_all(activation_id, datetime.now(timezone.utc), detail="runner stopped")
+        self.audit.release_all(activation_id, now, detail="runner stopped")
         self.unreleased.discard(activation_id)
         if self.conversation:
             return  # Retain conversation tool receipts alongside its saved transcript.

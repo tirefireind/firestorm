@@ -543,6 +543,7 @@ def _mend_settings(config: WatchConfig, attributes: dict[str, Any]) -> WatchConf
             max_follow_ups=attributes["max_follow_ups"],
             max_open_pull_requests=attributes["max_open"] or None,
             hold_label=attributes["hold_label"],
+            visible_follow_up_hold=attributes.get("visible_follow_up_hold", False),
             hold_seconds=(attributes.get("hold_lease") or {"seconds": config.policy.hold_seconds})["seconds"],
             verdict_wait_seconds=attributes["verdict_wait"]["seconds"],
         ),

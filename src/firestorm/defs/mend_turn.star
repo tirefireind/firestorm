@@ -18,6 +18,7 @@ MendPolicy = storm.record(
     only_spans = [],
     require_label = False,
     hold_label = "wip",
+    visible_follow_up_hold = False,
     hold_seconds = 12 * 3600,
     verdict_wait_seconds = 4 * 3600,
     min_age_seconds = 0,
@@ -99,13 +100,13 @@ def _latest(cases):
 def _failures(cases):
     return len([case for case in cases if case.state == "failed"])
 
-def _hold_status(labels, label, activity_seconds, lease):
-    return label in labels and activity_seconds <= lease
+def _hold_status(labels, label, activity_seconds, lease, strict = False):
+    return label in labels and (strict or activity_seconds <= lease)
 
 hold_status = _hold_status
 
 def _held(pr, policy):
-    return _hold_status(pr.labels, policy.hold_label, pr.changed_seconds_ago, policy.hold_seconds)
+    return _hold_status(pr.labels, policy.hold_label, pr.changed_seconds_ago, policy.hold_seconds, policy.visible_follow_up_hold)
 
 def _pending_rebase(item, policy):
     pending = item.pending_rebase

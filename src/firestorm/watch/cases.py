@@ -765,6 +765,11 @@ class WatchStore:
         }
 
 
+# A dispatch case is durable before admission effects run, but a rejected admission
+# is not a mender turn and must not consume a handed-in brief or a retry.
+ADMISSION_FAILED = "admission_failed"
+
+
 class MendCases:
     """A mending watch's repair activations and its reading of each span, beside the
     sweeps, errors and launch records every watch keeps in `WatchStore`."""
@@ -794,7 +799,7 @@ class MendCases:
                 needs=tuple(need for need in (case.needs or "").split(",") if need),
             )
             for case in self.for_span(watch_id, span)
-            if case.state != "retired" and (case.kind != "rebase" or case.state == "running")
+            if case.state not in {"retired", ADMISSION_FAILED} and (case.kind != "rebase" or case.state == "running")
         ]
 
     def retire(self, watch_id: str, span: int) -> int:
@@ -872,7 +877,7 @@ class MendCases:
         pr_url: str | None = None,
         detail: str = "",
     ) -> bool:
-        if state not in {"opened", "no_fix", "failed", "updated", "no_change"}:
+        if state not in {"opened", "no_fix", "failed", "updated", "no_change", ADMISSION_FAILED}:
             raise ValueError("invalid terminal repair state")
         stamp = _stamp(now)
         with self.db:

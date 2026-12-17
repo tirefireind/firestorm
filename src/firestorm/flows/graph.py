@@ -137,9 +137,10 @@ def _details(target: dict[str, Any], triggers: list[dict[str, Any]]) -> list[str
     attr, lines = target["attr"], []
     if adapter(target) == "mend":
         # An empty prefix is a template's: each storm invoked from it branches under its own name.
+        hold = f"Forgejo {attr['hold_label']} hold" if attr.get("visible_follow_up_hold") else "local hold"
         lines.append(
             f"mender: {_model(attr['mender'])}; branches {attr['branch_prefix'] or 'arrdem/<storm>-'}<item>-<slug>; "
-            f"holds with {attr['hold_label']}"
+            f"{hold} during follow-ups"
         )
     elif adapter(target) == "review":
         critic = attr.get("critic")

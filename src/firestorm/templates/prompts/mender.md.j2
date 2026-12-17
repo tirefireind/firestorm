@@ -25,12 +25,14 @@ How to work, beside the repository's rules (`git show {{ trusted_sha }}:CLAUDE.m
 
 - Your working directory is a dedicated checkout at {{ follow_up['head_sha'] }}. Put the branch back on it with `git switch -C {{ branch }}`. Do not create another worktree and do not look for a root checkout.
 - Git commits as {{ author_name }} <{{ author_email }}>, and `fj` is authenticated as {{ login }}. The remote named `origin` cannot be reached from here.
-- Firestorm has labelled the pull request `{{ hold_label }}` so the reviewers wait for you, and removes the label when you finish. Do not touch the label.
+{% if follow_up['visible_hold'] | default(false) %}- Firestorm acquired the Forgejo `{{ hold_label }}` label for this turn and releases its own hold after your runner stops. Do not add or remove the label. Check that the label is still present before pushing; if it is gone, do not push and report `no_fix` with what you observed.
+{% else %}- Firestorm has only a local hold for this turn; it did not set a Forgejo `{{ hold_label }}` label. Follow the repository’s rules for any required Forgejo handoff.
+{% endif -%}
 - Answer every blocking finding at the head: change what it asks, or, where you are sure it is wrong, do not change it and say why with evidence. A finding you disagree with is not a reason to stop answering the others.
 - For CI: a failure your change caused is yours to fix. A failure you find nothing tying to your change is not; do not retry it, skip it or quarantine it, and name it in your outcome.
 - The repair rules are unchanged: no retries, `flaky = True`, quarantine or exclusion tags, longer timeouts or relaxed waits, and no weakening of what a test asserts. Prove what you change the way the skill says.
 - Push to the same branch. Add commits and push with `git push {{ push_url }} HEAD:refs/heads/{{ branch }}`. If you rebased, push with `git push --force-with-lease=refs/heads/{{ branch }}:{{ follow_up['head_sha'] }} {{ push_url }} HEAD:refs/heads/{{ branch }}`. Do not open another pull request, close this one, merge it, queue it, or ask for a reviewer.
-- Then reply once on the pull request with `fj pr comment {{ follow_up['pr'] }} --body-file <file>`: for each finding, what you changed, or why you did not. Update the pull request body if what it says is no longer true.
+- Then reply once on the pull request with `fj pr comment {{ follow_up['pr'] }} --body-file <file>`: for each finding, what you changed, or why you did not. Make sure the pull request body describes the current patch and its verification before reporting your outcome.
 
 Finish by calling `firestorm_submit_repair` exactly once with span {{ span }}:
 
