@@ -67,7 +67,7 @@ def _break_parent_cycles(parents: dict[str, str], attached: set[str]) -> None:
         visited.update(path)
 
 
-def _summarize_tree(roots: list[dict[str, Any]]) -> None:
+def _summarize_tree(roots: list[dict[str, Any]]) -> int:
     """Sort and summarize children before parents, without recursing through stored links."""
     order = list(roots)
     for item in order:
@@ -90,6 +90,7 @@ def _summarize_tree(roots: list[dict[str, Any]]) -> None:
         )
         item["active"] |= any(child["active"] for child in children)
     _sort_sidebar_entries(roots)
+    return sum(not item["active"] for item in order)
 
 
 def _session_badges(store: Any, sessions: list[dict[str, Any]], state: str) -> dict[str, dict[str, str]]:
@@ -302,13 +303,13 @@ def navigation(
     # catalogs and the selected job's composer scoped to the repo where the work happens.
     for name, section in projects.items():
         roots = section["entries"]
-        _summarize_tree(roots)
+        inactive = _summarize_tree(roots)
         section.update(
             url=project_home_url(name) if name in mounted else None,
             home_selected=name in mounted and name == project_home,
             selected=name in (project, project_home) or any(item["tree_selected"] for item in roots),
             live=sum(item["tree_live"] for item in roots),
-            inactive=sum(not item["active"] for item in roots),
+            inactive=inactive,
         )
     for section in projects.values():
         _sort_sidebar_entries(section["flows"])
