@@ -16,6 +16,7 @@ from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.control_sandbox import (
     forge_environment,
+    prepare_control_sandbox,
     prepare_critic_sandbox,
     prepare_mender_sandbox,
     prepare_supervisor_sandbox,
@@ -50,6 +51,46 @@ def test_repo_bazel_resolves_source_from_the_launcher_when_unset(tmp_path: Path,
         [str(wrapper), "test", "//foo"], cwd=tmp_path, env=env, text=True, capture_output=True, check=True
     )
     assert result.stdout.splitlines() == [f"--bazelshim_exclude={actual_source}/bin", "test", "//foo"]
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_sandbox_inherits_only_compaction_reserves(tmp_path, monkeypatch, isolated):
+    home = tmp_path / "home"
+    config = home / ".pi/agent"
+    config.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/true")
+    (tmp_path / "tattle/pi/src").mkdir(parents=True)
+    (tmp_path / "tattle/pi/src/extension.ts").touch()
+    extension = tmp_path / "firestorm/pi/src" / ("tank-files.ts" if isolated else "index.ts")
+    extension.parent.mkdir(parents=True)
+    extension.touch()
+    model = "openai/gpt-6.3-astra"
+    settings = config / "settings.json"
+    settings.write_text(json.dumps({
+        "packages": ["npm:unwanted"], "defaultModel": "other", "extensions": ["local.ts"],
+        "compaction": {"enabled": False, "modelOverrides": {
+            model: {"reserveTokens": 500_000, "secret": "private"},
+            "bad/string": {"reserveTokens": "private"}, "bad/negative": {"reserveTokens": -1},
+            "bad/bool": {"reserveTokens": True}, "bad/list": [],
+        }},
+    }))
+    (config / "other.json").write_text("private")
+    session = tmp_path / "activation/session"
+    (tmp_path / "work").mkdir()
+    sandbox = prepare_control_sandbox(
+        session, "true", extension_path=extension, isolated_worktree=isolated,
+        writable_worktree=tmp_path / "work" if isolated else None,
+    )
+    dest = Path(sandbox.env.get("PI_CODING_AGENT_DIR", config)) / "settings.json"
+    bindings = {target: Path(src) for kind, src, target in zip(
+        sandbox.prefix, sandbox.prefix[1:], sandbox.prefix[2:]
+    ) if kind == "--ro-bind"}
+    filtered = bindings[str(dest)]
+    assert filtered != settings
+    assert json.loads(filtered.read_text()) == {"compaction": {"modelOverrides": {model: {"reserveTokens": 500_000}}}}
+    if not isolated:
+        assert json.loads(bindings[str(config / "other.json")].read_text()) == {}
 
 
 def git(cwd: Path, *args: str) -> str:
