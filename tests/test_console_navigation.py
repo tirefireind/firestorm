@@ -1159,10 +1159,14 @@ def test_sidebar_keeps_inactive_ancestors_visible_for_live_selected_or_awaiting_
     assert all(ancestor["tree_badge"]["label"] == "2 live & idle" for ancestor in branches())
     store.close_conversation(sibling)
     store.set_session_status("sibling-runner", "archived")
+    assert _project_tree(store)["inactive"] == 1
+    assert "Show 1 inactive" in _sidebar(app)
 
     store.close_conversation(leaf)
     store.set_session_status("leaf-runner", "archived")
     assert all(not item["expanded"] and not item["active"] for item in branches())
+    assert _project_tree(store)["inactive"] == 4
+    assert _project_tree(store, conversation_id=leaf)["inactive"] == 1
     assert all(item["active"] and item["expanded"] for item in branches(conversation_id=leaf))
     selected = _sidebar(app, conversation=leaf)
     assert f'href="/conversations/{leaf}" aria-current="page"' in selected

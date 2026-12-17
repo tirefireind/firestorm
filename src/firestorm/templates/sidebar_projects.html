@@ -24,8 +24,10 @@
 {% set storm = item['kind'] == 'flow' %}
 {% set label = item['family'] if storm else item['role'] %}
 {% set href = ('/jobs/' if storm else '/conversations/') ~ item['id']|urlencode %}
-{% set expandable = item['children'] or (storm and (item['selected'] or item['agents'])) %}
+{% set sessions = storm and (item['selected'] or item['agents']) %}
+{% set expandable = item['children'] or sessions %}
 <li class="sidebar-entry sidebar-{{ item['kind'] }}{% if item['selected'] %} selected{% endif %}{% if not item['active'] %} inactive{% endif %}"
+    {% if item['children'] and not sessions and not (item['children']|selectattr('active')|first) %}data-history-only{% endif %}
     data-flow-id="{{ item['job_id'] }}" data-search="{{ (item['title'] ~ ' ' ~ item['id'] ~ ' ' ~ label)|lower }}">
   {{ entry(item, label, href) }}
   {% if expandable %}

@@ -1230,7 +1230,7 @@ select.composer-chip {
   color: var(--tfi-dark-grey);
 }
 /* Searching also looks through inactive entries. */
-.sidebar-projects:not(.searching) .sidebar-project:not(.show-inactive)>ul>.sidebar-entry.inactive{display:none}
+.sidebar-projects:not(.searching) .sidebar-project:not(.show-inactive) :is(.sidebar-entry.inactive, [data-history-only] > .sidebar-expander, [data-history-only] > .sidebar-children){display:none}
 .sidebar-inactive-toggle{margin:.2rem 0 .4rem .6rem;padding:.1rem .45rem;font-size:.72rem;background:transparent;color:var(--tfi-dark-grey);border:1px solid var(--tfi-light-grey);cursor:pointer}
 .activity-live{color:var(--tfi-green, #3a7d44);font-weight:600}.activity-needs-you{color:var(--tfi-orange-dark);font-weight:600}
 .sidebar-archive{margin:.2rem 0 .3rem .6rem;padding:.1rem .45rem;font-size:.72rem;background:transparent;color:var(--tfi-dark-grey);border:1px solid var(--tfi-light-grey);cursor:pointer}
