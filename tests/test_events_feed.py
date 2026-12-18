@@ -103,6 +103,80 @@ def instance(tmp_path, monkeypatch):
         dispatch.db.close()
 
 
+def web_events(web, **overrides):
+    params = {"project": None, "job_id": None, "jobs": None, "kind": None, "node": None, "since": None, "limit": 80}
+    return web.q.feed_web_events(**(params | overrides)).fetchall()
+
+
+@pytest.mark.parametrize("kind", [None, "notification"])
+def test_web_feed_reads_a_bounded_indexed_page(instance, kind):
+    web, _watch = instance
+    web.register_activation(activation_id="feed-runner", job_id=JOB, role="critic", tasking="Review", task_ref="pr:12")
+    with web.db:
+        for source, body in (
+            ("agent_start", "{}"),
+            ("message_end", "{}"),
+            ("agent_notification", '{"title":"Notice"}'),
+        ):
+            for _ in range(2_000):
+                web.q.insert_event(job_id=JOB, session_id="feed-runner", kind=source, body=body)
+
+    statements = []
+    steps = []
+    web.db.set_trace_callback(statements.append)
+    web.db.set_progress_handler(lambda: steps.append(1) or 0, 100)
+    try:
+        rows = web_events(web, kind=kind)
+    finally:
+        web.db.set_progress_handler(None, 0)
+        web.db.set_trace_callback(None)
+    assert len(rows) == 80
+    if kind:
+        assert {row.kind for row in rows} == {kind}
+
+    [query] = statements
+    plan = [row[3] for row in web.db.execute("EXPLAIN QUERY PLAN " + query)]
+    assert any("USING INDEX" in step and "event_feed_" in step for step in plan), plan
+    scans = [step for step in plan if step.split()[:2] in (["SCAN", "e"], ["SCAN", "event"]) and "USING" not in step]
+    assert not scans, plan
+    # VM steps, not wall time: a page should not walk the full history of even an indexed branch.
+    assert len(steps) < 200, (len(steps), plan)
+
+
+def test_web_feed_filters_before_limit_and_sorts_normalized_ties(instance):
+    web, _watch = instance
+    for session, job, role in (("review", JOB, "critic"), ("fix", JOB, "mender"), ("other-review", OTHER, "critic")):
+        web.register_activation(activation_id=session, job_id=job, role=role, tasking=session, task_ref="pr:12")
+
+    def runner(at, *, job=JOB, session="review"):
+        return web.append(session, job, "agent_start", {"recorded_at": at})["seq"]
+
+    since = "2026-01-01T12:00:00.000Z"
+    older = runner("2026-01-01T13:59:59+02:00")  # Lexically later but actually before `since`.
+    first = runner("2026-01-01T07:00:00-05:00")  # Same millisecond as `since`.
+    for _ in range(9):
+        runner("2026-01-01T12:01:00Z", session="fix")  # Wrong node, despite being newer.
+    second = runner("2026-01-01T12:00:00Z")
+    runner("2026-01-01T12:02:00Z", job=OTHER, session="other-review")
+    runner("2026-01-01T12:03:00Z", session="other-review")  # Event job matches, session job doesn't.
+    web.append("review", JOB, "conversation_legacy_retired", {})  # No timestamp in this legacy event.
+
+    scope = {"project": PROJECT, "jobs": json.dumps([JOB]), "kind": "lifecycle", "node": "actor:review", "since": since}
+    expected = sorted([f"runner:{first}", f"runner:{second}"], reverse=True)
+    assert [row.id for row in web_events(web, job_id=JOB, limit=1, **scope)] == expected[:1]
+    rows = web_events(web, job_id=JOB, limit=2, **scope)
+    assert [row.id for row in rows] == expected
+    assert {row.at for row in rows} == {since}
+    assert f"runner:{older}" not in {row.id for row in web_events(web, **scope)}
+    assert web_events(web, job_id=OTHER, limit=1, **scope) == []
+    assert web_events(web, **(scope | {"project": "owner/two"})) == []
+
+    web.set_session_status("review", "archived", ended_at=since)
+    rows = web_events(web, job_id=JOB, limit=2, **scope)
+    assert [row.id for row in rows] == ["session-end:review", expected[0]]
+    assert web_events(web, kind="lifecycle", job_id=JOB)[-1].at is None
+
+
 @pytest.fixture
 def populated(instance):
     web, watch = instance
