@@ -198,7 +198,7 @@ class Scheduler:
             compute = policy.cost(request.role)
             free = service.free_slots() if request.worker else [0]  # The head has a dedicated checkout.
             hold = held(request, load_without_search())
-            if (not free or hold) and not request.background:
+            if (not free or hold) and not request.background and request.role != SEARCH:
                 for owner, case, phase in running.copy():
                     if getattr(case, "kind", "") != SEARCH or (not free and owner is not service):
                         continue

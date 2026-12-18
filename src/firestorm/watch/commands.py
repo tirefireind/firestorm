@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -48,6 +48,31 @@ BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}")
 #: The longest brief a task is handed. A brief names the task's part of the goal; the goal and the
 #: repository's rules reach the implementer whole, so a long brief only adds the head's own demands.
 MAX_BRIEF = 400
+MAX_SCOUT_QUESTION, MAX_SCOUT_PATHS = 500, 8
+
+
+def scout_input(payload: dict[str, Any]) -> tuple[str, list[str], str | None]:
+    """Also validate harness effects: custom actions can call search.scout directly."""
+    question, paths, item = payload.get("question"), payload.get("paths", []), payload.get("item")
+    if (
+        not isinstance(question, str)
+        or not question.strip()
+        or len(question) > MAX_SCOUT_QUESTION
+        or any(ord(c) < 32 or ord(c) == 127 for c in question)
+    ):
+        raise ValueError("scout needs a one-line question of 1–500 characters")
+    if not isinstance(paths, list) or len(paths) > MAX_SCOUT_PATHS or not all(_scout_path(p) for p in paths):
+        raise ValueError("scout paths must be up to eight clean repository-relative paths")
+    if item is not None and (not isinstance(item, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,80}", item)):
+        raise ValueError("scout item must be a plan item slug")
+    return question.strip(), paths, item
+
+
+def _scout_path(value: Any) -> bool:
+    if not isinstance(value, str) or not 1 <= len(value) <= 300 or any(ord(c) < 32 or c in "\x7f\\" for c in value):
+        return False
+    path = PurePosixPath(value)
+    return bool(path.parts) and not path.is_absolute() and ".." not in path.parts and path.as_posix() == value
 
 
 def wake_dispatcher(instance_root: Path | None) -> None:
@@ -418,6 +443,8 @@ def submit(
         # as a confused deputy. Promotion is not a grant of scoped forge authority.
         raise ValueError(f"{action} is unavailable to a local-only fork")
     payload = _checked(action, payload, actions)
+    if action == "scout":
+        scout_input(payload)
     if action == "dismiss_review" and job_settings(store, job_id).apex:
         raise ValueError("dismiss_review is for the prime that owns the pull request's target branch")
     if action in APEX_ONLY and not job_settings(store, job_id).apex:

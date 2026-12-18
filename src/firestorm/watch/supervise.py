@@ -1253,7 +1253,7 @@ class Supervising:
         await self._wake(now)
         head = self._head_request(now)
         await self.searches.yield_if_reserved(now)
-        search = self.searches.request()
+        search = self.searches.request(now)
         self.service.offer(([head] if head else []) + self._offered + ([search] if search else []), now)
 
     async def _carry_queued_commands(self, now: datetime) -> None:
@@ -2021,6 +2021,10 @@ class Supervising:
 
     async def _bound(self, action: str, payload: dict[str, Any], now: datetime, *, root_id: str | None = None) -> str:
         """One harness binding, by the action that has always carried it out."""
+        if action == "scout":
+            if self.service.conversation or self.config.interactive:
+                raise ValueError("scout is available only to storm supervisors")
+            return self.searches.queue_scout(payload, now, root_id)
         if action == "set_title":
             if self.service.web_store.set_job_title(self.config.id, payload["title"]):
                 return f"set the title to {payload['title']}"

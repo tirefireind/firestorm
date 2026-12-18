@@ -11,6 +11,7 @@ _LIMITS = _host_limits()
 # The host's bindings, by group. A binding the host does not offer is not on ctx.
 _BINDINGS = {
     "tasks": ["spawn", "stop"],
+    "search": ["scout"],
     "pulls": ["open", "register", "edit", "close", "rebase", "review", "dismiss_review", "rerun_ci"],
     "branches": ["create", "adopt", "refresh"],
     "incidents": ["record", "investigate"],
@@ -70,6 +71,9 @@ def _minion(doc):
     return attr.string(mandatory = True, doc = doc, pattern = "[a-z0-9][a-z0-9_-]{0,63}", kind = "minion")
 
 # -- the actions -----------------------------------------------------------------------------------
+
+def _scout_impl(ctx, **args):
+    ctx.search.scout(**args)
 
 def _spawn_task_impl(ctx, **args):
     ctx.tasks.spawn(**args)
@@ -191,6 +195,17 @@ def _answer_consultation_impl(ctx, **args):
 PRIME_ACTIONS = [
     _runtime_action("set_title", _set_title_impl, doc = "give your own conversation or storm a short display title unless the director pinned it; does not change the task or goal", args = {
         "title": attr.string(mandatory = True, pattern = _NONBLANK, max_len = _LIMITS["MAX_JOB_TITLE"], doc = "short, descriptive title"),
+    }),
+    _runtime_action("scout", _scout_impl, doc = "ask a bounded read-only scout a focused codebase question; the answer wakes this prime. One search at a time, no implementer assignment", args = {
+        "question": attr.string(
+            mandatory = True,
+            pattern = _NONBLANK,
+            max_len = _LIMITS["MAX_SCOUT_QUESTION"],
+            strip = True,
+            doc = "one line, at most %d characters" % _LIMITS["MAX_SCOUT_QUESTION"],
+        ),
+        "paths": attr.string_list(doc = "up to %d repository-relative file or directory hints" % _LIMITS["MAX_SCOUT_PATHS"], max_len = _LIMITS["MAX_SCOUT_PATHS"], pattern = ".{1,300}"),
+        "item": attr.string(doc = "optional related plan item slug", pattern = _ITEM, kind = "item"),
     }),
     _runtime_action("spawn_task", _spawn_task_impl, doc = "an implementer cuts a branch from base, does its part of your goal and opens one pull request into base, or with pr, finishes that open pull request into base instead; it is given your goal and the repository's rules, so brief names only the plan item, the files or classes and the ledger rows it moves", args = {
         "title": _line("one line"),

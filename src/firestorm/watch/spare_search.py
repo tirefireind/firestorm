@@ -1,4 +1,4 @@
-"""Turn sustained spare capacity into bounded, read-only residual search for a prime."""
+"""Bounded read-only searches: requested scouts and opportunistic residual work."""
 
 from __future__ import annotations
 
@@ -16,12 +16,14 @@ from firestorm import storms
 from firestorm.bundles.personas import SEARCH
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.trackers.tattle import TattleError
+from firestorm.watch.commands import scout_input
 from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.scheduler import Request
 from firestorm.watch.worklist import WorklistItem, row_covered, uncovered_rows
 
 IDLE_FOR, RETRY_AFTER, STALE_FOR, BUDGET_SECONDS = timedelta(minutes=10), timedelta(hours=1), timedelta(hours=4), 240
+SCOUT_WAIT, SCOUT_WAKE_LIMIT = timedelta(minutes=10), 4000
 _TOKEN, _PULL, _RECEIPT = (
     re.compile(r"[a-z0-9][a-z0-9_-]*"),
     re.compile(r"(?:#|/pulls/|\bPR\s+)(\d+)", re.I),
@@ -54,10 +56,16 @@ def _valid_path(value: Any) -> bool:
     return bool(p.parts) and not p.is_absolute() and ".." not in p.parts and p.as_posix() == value
 
 
+def _text_answer(message: dict[str, Any] | None) -> str:
+    if not message or message.get("stopReason") != "stop":
+        return ""
+    return "\n".join(
+        b["text"] for b in (message.get("content") or []) if b.get("type") == "text" and isinstance(b.get("text"), str)
+    ).strip()
+
+
 def _answer(message: dict[str, Any]) -> dict[str, Any] | None:
-    if message.get("stopReason") != "stop":
-        return None
-    raw = "\n".join(b.get("text", "") for b in (message.get("content") or []) if b.get("type") == "text").strip()
+    raw = _text_answer(message)
     if len(raw) > 2400:
         return None
     raw = raw[8:-4] if raw.startswith("```json\n") and raw.endswith("\n```") else raw
@@ -100,20 +108,23 @@ class SpareSearches:
         self._since = self._last = None
 
     def case(self, activation_id: str) -> Any:
-        return self.q.spare_search(activation_id=activation_id)
+        return self.q.spare_search(activation_id=activation_id) or self.q.scout_activation(activation_id=activation_id)
 
     def history(self) -> list[Any]:
         return self.q.spare_searches(watch_id=self.job).fetchall()
 
     def running(self) -> list[Case]:
-        r = self.q.running_spare_search(watch_id=self.job)
-        return [Case(r.activation_id, r.started_at, r.slot)] if r else []
+        return [
+            Case(r.activation_id, r.started_at, r.slot)
+            for r in (self.q.running_spare_search(watch_id=self.job), self.q.outstanding_scout(watch_id=self.job))
+            if r and r.outcome == "running"
+        ]
 
     def stopping(self) -> list[Case]:
         return [
             Case(r.activation_id, r.started_at, r.slot)
             for a in self.service.stopping | self.service.unreleased
-            if a.startswith("sr") and (r := self.case(a))
+            if a.startswith(("sr", "sc")) and (r := self.case(a))
         ]
 
     def on_pull_merged(self, ref: str) -> None:
@@ -129,11 +140,48 @@ class SpareSearches:
             return False
 
     async def yield_if_reserved(self, now: datetime) -> None:
-        for case in self.running():
-            if not self._can_borrow():
-                await self.yield_slot(case, now, "assignment capacity was claimed")
+        if (row := self.q.running_spare_search(watch_id=self.job)) and not self._can_borrow():
+            await self.yield_slot(
+                Case(row.activation_id, row.started_at, row.slot), now, "assignment capacity was claimed"
+            )
 
-    def request(self) -> Request | None:
+    def queue_scout(self, payload: dict[str, Any], now: datetime, root_id: str | None) -> str:
+        question, paths, item = scout_input(payload)
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if pending := tx.outstanding_scout(watch_id=self.job):
+                if question == pending.question:
+                    return f"Scout {pending.id} is already {pending.outcome} for that question"
+                raise ValueError(f"Scout {pending.id} is {pending.outcome}; only one scout can be outstanding")
+            working = {ref for ref in self.work._own_branches() if self.work._task_of(ref) is None}
+            ref = next(iter(working)) if len(working) == 1 else self.work.config.trusted_ref
+            scout_id = tx.insert_scout_request(
+                watch_id=self.job,
+                question=question,
+                paths=json.dumps(paths),
+                item=item,
+                ref=ref,
+                plan_root_id=root_id,
+                queued_at=now.isoformat(),
+            )
+        return f"queued Scout {scout_id} on {ref}; its answer will wake you"
+
+    def request(self, now: datetime) -> Request | None:
+        if scout := self.q.outstanding_scout(watch_id=self.job):
+            self.reset()
+            if scout.outcome != "queued":
+                return None
+            if self._scout_wait_expired(scout, now):
+                return None
+            if self.running() or self.stopping() or not self.work._heads_running():
+                return None
+            return Request(
+                self.job,
+                f"scout:{scout.id}",
+                "new",
+                SEARCH,
+                "answer the prime's codebase question",
+                lambda slot, at: self._start_scout(scout.id, slot, at),
+            )
         try:
             if (
                 "mend" not in self.work.config.minions
@@ -159,6 +207,83 @@ class SpareSearches:
             self.reset()
             _LOG.info("Could not read spare-search worklist for %s: %s", self.job, exc)
             return None
+
+    def _scout_wait_expired(self, scout: Any, now: datetime) -> bool:
+        if now - datetime.fromisoformat(scout.queued_at) < SCOUT_WAIT:
+            return False
+        self._finish_scout(scout, "expired", "no search slot opened before the queue deadline", now)
+        return True
+
+    async def _start_scout(self, scout_id: int, slot: int, now: datetime) -> dict[str, Any]:
+        scout = self.q.outstanding_scout(watch_id=self.job)
+        if not scout or scout.id != scout_id or scout.outcome != "queued" or self.running() or self.stopping():
+            return {"reason": "the scout is no longer eligible"}
+        if self._scout_wait_expired(scout, now):
+            return {"reason": "the scout queue deadline expired"}
+        job = self.service.web_store.job(self.job)
+        if not job or job["state"] in (*storms.HELD, storms.DONE):
+            return {"reason": "storm is held"}
+        try:
+            if scout.ref != self.work.config.trusted_ref and scout.ref not in self.work._own_branches():
+                raise CheckoutError("scout ref is no longer owned")
+            head = self.work.checkout.fetch_tracked(scout.ref)
+            path = self.work.checkout.prepare_slot(slot, head)
+        except (CheckoutError, OSError, ValueError) as exc:
+            _LOG.warning("Scout %s could not prepare a checkout: %s", scout.id, exc)
+            why = "could not prepare the pinned checkout"
+            self._finish_scout(scout, "failed", why, now)
+            return {"reason": why}
+
+        activation = self.service.activation_id("sc", 0, head, scout.id)
+        dossier = (
+            "Read-only codebase scout. Answer the question from the pinned tree. Give a concise plain-text answer "
+            "with file and line references where useful; distinguish evidence from inference and say what you "
+            "could not verify. Keep it under 3500 characters. Do not return raw tool dumps.\n\n"
+            + json.dumps(
+                {
+                    "question": scout.question,
+                    "paths": json.loads(scout.paths),
+                    "item": scout.item,
+                    "ref": scout.ref,
+                    "head": head,
+                },
+                indent=2,
+            )
+        )
+
+        def record(**packet: Any) -> None:
+            with self.store.db:
+                self.q.start_scout(
+                    id=scout.id, activation_id=activation, head_sha=head, slot=slot, started_at=now.isoformat()
+                )
+                self._record_packet(activation, packet)
+
+        reason = await self.service.launch(
+            activation_id=activation,
+            task_ref=f"scout:{scout.id}@{head}",
+            tasking=f"Scout {scout.id}: {scout.question}",
+            worktree=path,
+            context={},
+            forge=None,
+            now=now,
+            role=SEARCH,
+            actor_override=self._actor(),
+            prompt_override=dossier,
+            record=record,
+            root_id=scout.plan_root_id,
+        )
+        return {"activation_id": activation if not reason else None, "reason": reason or "scout started"}
+
+    def _actor(self) -> dict[str, Any]:
+        actor = self.service.bound.actors["supervisor"]
+        budget = actor.get("budget", {})
+        return {
+            **actor,
+            "budget": {
+                **budget,
+                "max_elapsed_seconds": min(budget.get("max_elapsed_seconds", BUDGET_SECONDS), BUDGET_SECONDS),
+            },
+        }
 
     def _reserved(self, lead: Lead, paths: set[str] | None = None) -> bool:
         for row in self.service.web_store.wq.supervisor_assignment_reservations(job_id=self.job).fetchall():
@@ -273,7 +398,7 @@ class SpareSearches:
         if self._rescan_at is not None and now < self._rescan_at:
             return {"defer": True, "reason": "waiting to recheck covered leads"}
         previous = self.history()
-        if any(r.outcome == "running" for r in previous):
+        if self.running() or self.q.outstanding_scout(watch_id=self.job):
             return {"reason": "a search is already in flight"}
         lead = next(
             (
@@ -304,13 +429,6 @@ class SpareSearches:
             self.reset()
             return {"reason": "the storm or its assignments changed while preparing"}
         self.reset()
-        actor = self.service.bound.actors["supervisor"]
-        budget = {
-            **actor.get("budget", {}),
-            "max_elapsed_seconds": min(
-                actor.get("budget", {}).get("max_elapsed_seconds", BUDGET_SECONDS), BUDGET_SECONDS
-            ),
-        }
         dossier = (
             'Read-only residual search. Inspect the pinned tree for one independent uncovered slice, closeout, or blocker. If nothing actionable remains, return {"kind":"none"}. Answer with one JSON object {kind, evidence, action, paths}.\n\n'
             + json.dumps(
@@ -338,7 +456,7 @@ class SpareSearches:
             forge=None,
             now=now,
             role=SEARCH,
-            actor_override={**actor, "budget": budget},
+            actor_override=self._actor(),
             prompt_override=dossier,
             record=lambda **pkt: self._record(activation, lead, head, slot, now, pkt),
         )
@@ -356,18 +474,23 @@ class SpareSearches:
                 slot=slot,
                 started_at=now.isoformat(),
             )
-            self.q.insert_packet(
-                activation_id=activation,
-                graph_revision=packet["graph_revision"],
-                persona_revision=packet["persona_revision"],
-                actor=json.dumps(packet["actor"], sort_keys=True),
-                prompt=packet["prompt"],
-            )
+            self._record_packet(activation, packet)
+
+    def _record_packet(self, activation: str, packet: dict[str, Any]) -> None:
+        self.q.insert_packet(
+            activation_id=activation,
+            graph_revision=packet["graph_revision"],
+            persona_revision=packet["persona_revision"],
+            actor=json.dumps(packet["actor"], sort_keys=True),
+            prompt=packet["prompt"],
+        )
 
     async def yield_slot(self, case: Case, now: datetime, why: str, *, outcome: str = "yielded") -> bool:
         row = self.case(case.activation_id)
         if row is None or row.outcome != "running":
             return False
+        scout = self.q.scout_activation(activation_id=case.activation_id)
+        task = f"scout:{scout.id}" if scout else f"spare-search:{row.item}"
         driver = self.service.driver(self.service.instance_root / "driver" / case.activation_id / "driver.sock")
         try:
             await asyncio.wait_for(
@@ -376,7 +499,7 @@ class SpareSearches:
                     outcome="cancelled",
                     role=SEARCH,
                     task_revision=None,
-                    task_ref=f"spare-search:{row.item}@{row.head_sha}",
+                    task_ref=f"{task}@{row.head_sha}",
                 ),
                 timeout=5,
             )
@@ -385,7 +508,29 @@ class SpareSearches:
         await self.service.close(case.activation_id, outcome, now, detail=why)
         return case.activation_id not in self.service.stopping | self.service.unreleased
 
+    def _finish_scout(self, scout: Any, state: str, detail: str, now: datetime) -> None:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            active = tx.outstanding_scout(watch_id=self.job)
+            if not active or active.id != scout.id:
+                return
+            tx.finish_scout(id=scout.id, outcome=state, finished_at=now.isoformat())
+            at = f" at {scout.ref}@{scout.head_sha[:10]}" if scout.head_sha else ""
+            item = f" ({scout.item})" if scout.item else ""
+            text = f"Scout {scout.id}{item} {state}{at}. Question: {scout.question}\n{detail}"
+            if len(text) > SCOUT_WAKE_LIMIT:
+                marker = "\n[Scout answer truncated]"
+                text = text[: SCOUT_WAKE_LIMIT - len(marker)].rstrip() + marker
+            tx.insert_supervisor_event(
+                watch_id=self.job, at=now.isoformat(), text=text, ambient=0, plan_root_id=scout.plan_root_id
+            )
+        self.service.web_store.submit_watch_trigger(self.job, source="scout", reason=f"scout {scout.id} {state}")
+
     def finish(self, activation: str, state: str, detail: str, now: datetime) -> None:
+        if scout := self.q.scout_activation(activation_id=activation):
+            if detail.startswith("launch failed:"):
+                detail = "could not launch the search runner"
+            self._finish_scout(scout, state, detail or "the search ended without an answer", now)
+            return
         with self.store.db:
             self.q.finish_spare_search(
                 activation_id=activation, outcome=state, finding=detail[:1600], finished_at=now.isoformat()
@@ -404,8 +549,19 @@ class SpareSearches:
         session, through = self.service.web_store.session(case.activation_id), summary.get("last_sequence", 0)
         if not session or session["runner_cursor"] < through:
             return None
+        message = self._final_message(case.activation_id, through)
+        if self.q.scout_activation(activation_id=case.activation_id):
+            if summary.get("activation_started") is False:
+                return None  # Let the service replay a start interrupted by a dispatcher restart.
+            answer = _text_answer(message)
+            return await self.service.close(
+                case.activation_id,
+                "answered" if answer else "failed",
+                now,
+                detail=answer or "the scout did not return a complete text answer",
+            )
         result, row, outcome, detail = (
-            self._result(case.activation_id, through),
+            _answer(message) if message else None,
             self.case(case.activation_id),
             "inspected_none",
             "",
@@ -436,14 +592,14 @@ class SpareSearches:
                 )
         return await self.service.close(case.activation_id, outcome, now, detail=detail)
 
-    def _result(self, activation: str, through: int) -> dict[str, Any] | None:
+    def _final_message(self, activation: str, through: int) -> dict[str, Any] | None:
         for ev in reversed(self.service.web_store.events(activation)):
             if ev.get("sequence", 0) > through:
                 continue
             if ev["type"] == "agent_settled" and ev.get("aborted"):
                 return None
             if ev["type"] == "message_end" and (msg := ev.get("message") or {}).get("role") == "assistant":
-                return _answer(msg)
+                return msg
         return None
 
     def _still_available(self, row: Any, result: dict[str, Any], now: datetime) -> bool:
