@@ -6,7 +6,7 @@ _RESOLVER = storm.actor(
     name = "resolver",
     role = "resolver",
     model = storm.model(
-        "openai/gpt-6.1-terra",
+        "openai/gpt-6.2-sol",
         thinking = "medium",
         tier = "fast",
         parameters = {"max_output_tokens": 10000, "max_prompt_chars": 24000},

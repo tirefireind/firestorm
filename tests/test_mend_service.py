@@ -464,7 +464,7 @@ def test_automatic_rebase_hands_off_once_and_rechecks_base_before_publication(
     rig.tick()
     [launch] = rig.runners.launched
     aid = launch["activation_id"]
-    assert launch["model_config"]["model"] == "gpt-6.1-terra"
+    assert launch["model_config"]["model"] == "gpt-6.2-sol"
     assert "worker_pi_session_id" not in launch
     assert launch["forge_file"] is None and "code.py" in rig.runners.prompts[aid]
     assert rig.dispatch.watches.status("cl-mend")["rebases"][0]["state"] == "running"
