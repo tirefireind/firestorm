@@ -16,6 +16,7 @@ import json
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 from importlib.resources import files
 from typing import Any
@@ -64,6 +65,10 @@ def firestorm_trampoline_advance(machine_name, state_name, event):
     if type(out) == "function":
         return {"ok": True, "next": _firestorm_fn_name(out)}
     return {"ok": False, "out": out}
+
+def firestorm_observation_fields(machine_name):
+    args = _FIRESTORM_MACHINES[machine_name].args
+    return dir(args[0]({})) if args else None
 
 def firestorm_trampoline_run(machine_name, raw_args, start_state = None):
     spec = _FIRESTORM_MACHINES[machine_name]
@@ -492,6 +497,12 @@ class StateChart:
 
     def can_transition(self, current: str, target: str) -> bool:
         return (current, target) in self.edges
+
+    @cached_property
+    def observation_fields(self) -> frozenset[str] | None:
+        """Fields accepted by the pinned facts record, or None for an untyped chart."""
+        fields = self.call("firestorm_observation_fields", self.name)
+        return frozenset(fields) if fields is not None else None
 
     def decide(
         self,

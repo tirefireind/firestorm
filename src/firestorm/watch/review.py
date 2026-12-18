@@ -324,6 +324,11 @@ class Reviewing:
         policy, watch_id = self.config.policy, self.config.id
         self.workflows.begin_sweep(now)
         authors, branches, restacks = self._managed_scope()
+        integration_branches = branches.union(self.config.auto_merge_bases)
+        children_by_base: dict[str, set[int]] = {}
+        for pr in pulls:
+            if pr.head_repo == pr.base_repo == self.config.repo:
+                children_by_base.setdefault(pr.base_ref, set()).add(pr.number)
         opened = {pr.number: pr for pr in pulls}
         self._restack_cache = {number: cached for number, cached in self._restack_cache.items() if number in opened}
         requests = {request.pr: request for request in self.cases.open_review_requests(watch_id)}
@@ -439,6 +444,8 @@ class Reviewing:
                 if owner and self.service.web_store.is_pr_repair_owner(owner):
                     turn_policy = replace(policy, max_change_requests=max(policy.max_change_requests, len(reviews) + 1))
                 equivalents = self.cases.equivalent_heads(self.config.repo_key, pr.number, pr.head_sha)
+                same_repo = pr.head_repo == pr.base_repo == self.config.repo
+                children = children_by_base.get(pr.head_ref, ()) if same_repo else ()
                 decision = (
                     Decision("reviewer", "custom pull flow", dispatch=True)
                     if custom_flow and not awaiting
@@ -453,6 +460,9 @@ class Reviewing:
                         approval_applies=partial(self._carried_approval_applies, pr, equivalents),
                         managed=managed,
                         awaiting_rebase=awaiting,
+                        integration_branch=same_repo and pr.head_ref in integration_branches,
+                        open_children=len(children) - (pr.number in children),
+                        requested=pr.number in requests,
                         chart=self.service.bound.turn_chart,
                     )
                 )

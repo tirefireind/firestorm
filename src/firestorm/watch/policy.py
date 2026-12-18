@@ -192,6 +192,9 @@ def decide(
     approval_applies: Callable[[Review], bool] | None = None,
     managed: bool = False,
     awaiting_rebase: bool = False,
+    integration_branch: bool = False,
+    open_children: int = 0,
+    requested: bool = False,
     chart: StateChart | None = None,
 ) -> Decision:
     chart = chart or _review_chart()
@@ -202,9 +205,13 @@ def decide(
         verdict = verdicts_at_head(eligible, pr.head_sha, equivalent_heads).get(policy.reviewer_login)
         if verdict is not None and verdict.commit_id != pr.head_sha and not approval_applies(verdict):
             equivalent_heads = frozenset()
+    # Older pinned records reject unknown keys. Only send new facts the pin accepts.
+    fields = chart.observation_fields
+    child_facts = {"integration_branch": integration_branch, "open_children": open_children, "requested": requested}
     result = chart.decide(
         {
             **_pull(pr, now),
+            **{key: value for key, value in child_facts.items() if fields is None or key in fields},
             "head_age_seconds": (now - first_seen).total_seconds(),
             "equivalent_heads": sorted(equivalent_heads),
             "reviews": _reviews(reviews),

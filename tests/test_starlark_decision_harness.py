@@ -10,9 +10,10 @@ import pytest
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import build_stormfile, read, write
 from firestorm.bundles.runtime import FlowHost, record
+from firestorm.statechart import StateChart
 from firestorm.watch.efficacy import Activity, Thresholds, scorecard
-from firestorm.watch.forgejo import Review
-from firestorm.watch.policy import verdicts_at_head
+from firestorm.watch.forgejo import Review, parse_pull
+from firestorm.watch.policy import Policy, decide, verdicts_at_head
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light" / "Stormfile"
 NOW = datetime(2026, 12, 4, 12, tzinfo=UTC)
@@ -56,6 +57,16 @@ def test_review_turn_machine_uses_the_policy_and_returns_runtime_paths(applied) 
     ready = chart.decide({"head_age_seconds": 120}, policy)
     assert (ready["turn"], ready["dispatch"]) == ("reviewer", True)
     assert chart.trace(ready).path == ("scope", "wait_hold", "wait_quiet", "review")
+
+
+def test_old_strict_review_pin_keeps_reviewing_with_new_host_observations() -> None:
+    old_turn = FIXTURE.parent.parent / "review_upgrade" / "review_turn.star"
+    chart = StateChart.from_source(old_turn.read_text())
+    decision = decide(
+        parse_pull({"number": 10}), (), first_seen=NOW - timedelta(hours=1), cases=(), now=NOW,
+        policy=Policy("claude-reviewer"), chart=chart, integration_branch=True, open_children=2, requested=True,
+    )
+    assert (decision.turn, decision.reason, decision.dispatch) == ("reviewer", "ready for review", True)
 
 
 def test_default_review_landing_returns_director_even_with_live_evidence(applied) -> None:

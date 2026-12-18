@@ -701,6 +701,58 @@ storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [
     install(build_stormfile(stormfile), instance, environ={"REVIEWER": "secret"})
 
 
+@pytest.mark.parametrize("branch_source", ["auto-merge", "registered"])
+@pytest.mark.parametrize("unblock", ["drain", "request"])
+def test_integration_review_waits_for_open_children(tmp_path: Path, branch_source: str, unblock: str) -> None:
+    integration = pull(10, head_ref="arrdem/working")
+    child = pull(11, base_ref=integration.head_ref, base_sha=integration.head_sha)
+    draft_child = pull(12, base_ref=integration.head_ref, base_sha=integration.head_sha, draft=True)
+    fork_child = pull(13, base_ref=integration.head_ref, head_repo="fork/r", draft=True)
+    other_repo = pull(14, base_ref=integration.head_ref, base_repo="other/r", draft=True)
+    rig = Rig(tmp_path, [integration, child, draft_child, fork_child, other_repo])
+    apply_standing_review(tmp_path, integration_base=integration.head_ref if branch_source == "auto-merge" else None)
+    if branch_source == "registered":
+        commands.create_supervisor(
+            rig.web, name="owner", title="Owner", goal="Own the integration branch",
+            project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+        )
+        Records(rig.dispatch.watches).add_branch("sv-owner", integration.head_ref, "trunk", TRUNK, NOW)
+
+    rig.tick()
+    assert rig.turns()[10] == ("author", "waiting on 2 open child PR(s)")
+    assert [row["task_ref"] for row in rig.runners.launched] == [f"pr:11@{child.head_sha}"]
+
+    if unblock == "drain":
+        rig.forgejo.merge(11, head_sha=child.head_sha, message="Land first child", style="squash")
+        integration = replace(integration, head_sha=sha(101))
+        rig.forgejo.pulls[10] = integration
+        rig.web.submit_watch_trigger("cl-review", source="api")
+        rig.tick(10)
+        assert rig.turns()[10] == ("author", "waiting on 1 open child PR(s)")
+        rig.forgejo.close_pull(12)
+    else:
+        rig.dispatch.watches.request_review(
+            "cl-review", 10, requester="sv-owner", agent_id="head:sv-owner", note="", now=NOW,
+        )
+
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    rig.tick(20)
+    assert rig.turns()[10][0] == "reviewer"
+    assert [row["task_ref"] for row in rig.runners.launched] == [
+        f"pr:11@{child.head_sha}", f"pr:10@{integration.head_sha}",
+    ]
+
+
+def test_a_linear_stack_still_reviews_its_parent_first(tmp_path: Path) -> None:
+    parent = pull(10)
+    child = pull(11, base_ref=parent.head_ref, base_sha=parent.head_sha)
+    rig = Rig(tmp_path, [parent, child], slots=1)
+
+    rig.tick()
+    assert rig.turns()[10][0] == "reviewer"
+    assert [row["task_ref"] for row in rig.runners.launched] == [f"pr:10@{parent.head_sha}"]
+
+
 @pytest.mark.parametrize(("control", "applied"), [
     ("disable", False), ("disable", True), ("stop", False), ("stop", True), ("remove-target", True),
 ])

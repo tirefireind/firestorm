@@ -17,6 +17,9 @@ PullObservation = storm.record(
     managed = False,
     active_hold = False,
     awaiting_rebase = False,
+    integration_branch = False,
+    open_children = 0,
+    requested = False,
     scope_only = False,
 )
 
@@ -34,6 +37,7 @@ ReviewPolicy = storm.record(
     max_attempts = 4,
     after_seconds = 1800,
     cap_seconds = 21600,
+    defer_with_open_children = True,
 )
 
 def _hold(labels, hold_labels, activity_seconds, lease):
@@ -93,6 +97,8 @@ def wait_hold(pr, policy):
         return step.wait(turn = "author", reason = "held: active Firestorm activation")
     if pr.awaiting_rebase:
         return step.wait(turn = "author", reason = "awaiting rebase")
+    if policy.defer_with_open_children and pr.integration_branch and pr.open_children > 0 and not pr.requested:
+        return step.wait(turn = "author", reason = "waiting on %d open child PR(s)" % pr.open_children)
     if pr.scope_only:
         return step.classical(action = "observe")
     return wait_quiet
