@@ -1,6 +1,6 @@
 # Firestorm deployment snapshots
 
-These are the inputs to two installed bundles, not test fixtures. Keep the
+These are inputs to installed bundles, not test fixtures. Keep the
 filenames: the module name is part of the manifest digest. The matching
 Firestorm evaluator and packaged definitions matter too.
 
@@ -18,6 +18,14 @@ Firestorm evaluator and packaged definitions matter too.
   effective settings, not just its template. This baseline uses director
   landing. It is not evidence of autonomous trunk delivery.
 
-Check each file individually with `firestorm-bundle check <file>`. Both use
+- [source-working.Stormfile](source-working.Stormfile) — `arrdem/source`,
+  built with r212 (`5867c774f`), manifest
+  `sha256:b854fb1d30e6e1a3815f682ae138716c2092c02dcc95f26fb05b568d98ad355e`.
+  The audit prime delegates delivery to the same standing watch that publishes
+  review and readiness. Only `arrdem/sv-andromalius-97a5-review-logic` is a
+  squash destination. Do not use the repository-default merge style or grant
+  trunk access when adapting this to a different working branch.
+
+Check each file individually with `firestorm-bundle check <file>`. All use
 host credential references, not credential values. The Contact Light mounts
-are specific to this installation. Neither snapshot auto-activates on checkout.
+are specific to this installation. No snapshot auto-activates on checkout.

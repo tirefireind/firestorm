@@ -1,0 +1,80 @@
+load("@firestorm//defs:minions.star", "review_minion", "mend_minion", "prime")
+
+REPO = storm.repo(
+    name = "source",
+    forge = "https://git.tirefireind.us",
+    repo = "arrdem/source",
+    clone = "ssh://forgejo@git.tirefireind.us/arrdem/source.git",
+    trusted_ref = "trunk",
+)
+
+REVIEWER = storm.identity(
+    login = "claude-reviewer",
+    token = storm.env_secret("FIRESTORM_REVIEWER_TOKEN"),
+)
+
+critic = storm.actor(
+    name = "critic",
+    role = "critic",
+    model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/critic.md.j2"),
+    budget = storm.budget(elapsed = duration.hours(1)),
+    timeouts = {"default": duration.minutes(20), "bash": duration.minutes(15)},
+)
+
+source_review = review_minion(
+    name = "source-review",
+    repo = REPO,
+    critic = critic,
+    identity = REVIEWER,
+    slots = 3,
+    quiet = duration.minutes(1),
+    max_change_requests = 3,
+    auto_merge_bases = ["arrdem/sv-andromalius-97a5-review-logic"],
+    auto_merge_method = "squash",
+    auto_rebase_bases = ["arrdem/sv-andromalius-97a5-review-logic"],
+)
+
+AUTHOR = storm.identity(
+    login = "claude",
+    token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"),
+    name = "claude",
+    email = "claude@claude.ai",
+)
+implementer = storm.actor(
+    name = "implementer", role = "mender", model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/implementer.md.j2"),
+    budget = storm.budget(elapsed = duration.hours(4)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+director = storm.actor(
+    name = "prime", role = "prime",
+    model = storm.model("openai/gpt-6.3-astra", thinking = "high", tier = "apex"),
+    template = storm.prompt("prompts/prime.md.j2"),
+    timeouts = {"default": duration.minutes(3)},
+)
+
+tasks = mend_minion(
+    name = "logic-audit-tasks", repo = REPO, identity = AUTHOR,
+    mender = implementer, review_ref = source_review, slots = 2, max_open = 3, merge = "review-watch",
+)
+audit = prime(
+    name = "logic-audit-prime", repo = REPO, head = director, minion_ref = tasks,
+    review_ref = source_review, allocation = storm.allocation(tokens = 3, implementer = 2, finisher = 1, prime = 1),
+)
+arrdem_source = storm.flowset(
+    name = "arrdem-source",
+    flows = [source_review, tasks, audit],
+    triggers = [
+        storm.trigger(
+            target = source_review,
+            source = source.forgejo_pulls(REPO, REVIEWER, active_within = duration.days(1)),
+            on = [
+                storm.timer(every = duration.minutes(2)),
+                storm.webhook(REPO, events = ["pull_request", "pull_request_review"]),
+            ],
+        ),
+    ],
+)
+
+storm.apply([arrdem_source])
