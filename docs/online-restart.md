@@ -33,6 +33,30 @@ Run `bazel run //projects/firestorm:online_restart -- --instance pilot --config 
 
 For unattended startup after reboot, enable these user units and ensure the user manager is permitted to linger. On this host `loginctl show-user arrdem -p Linger` reports `yes`; the disabled-campaign `firestorm-prototype` units are enabled and serve port 8765. The current tmux server predates those units and remains in its login session scope. A server created by the tmux unit after a reboot has not yet been observed on this host.
 
+## Auto-deploy from trunk
+
+`firestorm-autodeploy@<instance>.service` follows `trunk` and switches the instance to each landed commit that changes Firestorm, usually within two or three minutes of the merge. Every minute it fetches `trunk` into a checkout it owns, builds the six release targets in its own Bazel output base, and hashes the built launchers and runfiles by logical path and content. If the hash equals the active release's, it records the commit and does nothing else. Most trunk commits don't touch Firestorm and are skipped this way, so they cause no restart. Otherwise it stages `<instance-root>/releases/auto-<UTC time>-<commit>`, writing the hash and source commit to `RELEASE.json`, and runs that release's `activate_release` in a transient `firestorm-activate-*` user unit. That is the same switch described above: runners survive, and the previous release is restored if web or dispatch fails to start. The hash does not depend on the output base, so a release staged by hand from the same commit counts as unchanged.
+
+- A failed build is retried on the next two polls, then the deployer waits for a new commit. A failed activation marks the commit handled; it will not be retried just because time passes. On a new commit, the deployer skips the same failed release hash for one hour after the failure (configurable with `--retry-failed-after`). A different hash is eligible immediately, and `--force` bypasses the cooldown.
+- If another activation holds `release.lock`, the deployer retries next poll, reusing the release it already staged.
+- After each activation it deletes `auto-*` releases beyond the newest three, except for the active release, the last deployed or failed release, and any release a live process runs from, works in or names on its command line (resident runners and their `bwrap` binds). It never deletes hand-staged releases.
+- `touch <instance-root>/autodeploy/paused` holds deploys; delete the file to resume. `<instance-root>/autodeploy/state.json` records the last handled commit and outcome. Each decision is logged to the unit's journal.
+- `firestorm-autodeploy <instance> --url <url> --once --force`, run while the unit is stopped, stages and activates a fresh release of the current `trunk` even if its content matches the active release.
+
+The deployer runs from an installed copy in `<instance-root>/autodeploy/bin`, not from the checkout it moves. Once `trunk` has a different version of `firestorm-autodeploy` or `firestorm-stage-release`, it copies both in and restarts itself before building. To install:
+
+```sh
+root=~/.cache/firestorm-review   # FIRESTORM_INSTANCE_ROOT
+git clone forgejo@git.tirefireind.us:arrdem/source.git "$root/autodeploy/source"
+install -D -m 0755 -t "$root/autodeploy/bin" \
+  projects/firestorm/bin/firestorm-autodeploy projects/firestorm/bin/firestorm-stage-release
+cp projects/firestorm/systemd/firestorm-autodeploy@.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now firestorm-autodeploy@firestorm-review.service
+```
+
+The unit reads the instance's environment file. It uses `FIRESTORM_INSTANCE_ROOT`, `FIRESTORM_BRIDGE_URL` for the health check, and `PATH`, which must find `git`, `bazel` and `python3`. `git fetch` must work without an SSH agent.
+
 ## Recovery behavior
 
 1. The web app reopens its SQLite state and discovers sockets for running **and unknown** sessions. Its tail resumes from each stored runner cursor. If a runner has stopped and removed its socket, the web app replays remaining records from its durable journal, including for archived sessions. Each journal event and its cursor commit in one SQLite transaction, so a crash cannot leave an advanced cursor without the event or replay the event twice. Browser job/session WebSockets reconnect automatically; session views request events after the last rendered sequence and ignore duplicates. Unknown sessions remain read-only while their event feed can continue. A stopped worker awaiting candidate disposition is unknown in the web console rather than accepting chat against a dead Pi process.

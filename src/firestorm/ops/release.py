@@ -25,6 +25,10 @@ LAUNCHERS = {
 SELECTION = re.compile(r"(?m)^FIRESTORM_(" + "|".join(LAUNCHERS) + r")_BIN=(.*)$")
 
 
+class ReleaseLockBusy(RuntimeError):
+    """Another activator holds the instance release lock."""
+
+
 def environment_values(content: str, keys: set[str]) -> dict[str, str]:
     values = {}
     for line in content.splitlines():
@@ -155,7 +159,10 @@ def activate(instance: str, env: Path, release: Path, url: str, timeout: float) 
         starts(instance, "dispatch", current, url, timeout)
 
     with (root / "release.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ReleaseLockBusy(f"another activator holds {lock.name}") from exc
         content = env.read_text()
         if environment_values(content, keys) != values:
             raise ValueError("instance paths changed while acquiring the release lock")
@@ -223,6 +230,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, interrupted)
     try:
         activate(args.instance, env.expanduser().resolve(), args.release.expanduser().resolve(), args.url, args.timeout)
+    except ReleaseLockBusy as exc:
+        parser.exit(os.EX_TEMPFAIL, f"{exc}\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

@@ -1,0 +1,21 @@
+[Unit]
+Description=Firestorm trunk auto-deployer (%i)
+After=network-online.target firestorm-web@%i.service
+Wants=network-online.target
+
+# Deliberately no Requires/BindsTo on web or dispatch: each deploy stops and restarts them,
+# and the activation itself runs in its own transient unit so restarting this one cannot
+# interrupt a release switch.
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/firestorm/%i.env
+ExecStart=/usr/bin/env python3 ${FIRESTORM_INSTANCE_ROOT}/autodeploy/bin/firestorm-autodeploy %i --url ${FIRESTORM_BRIDGE_URL}/
+Restart=always
+RestartSec=30s
+TimeoutStopSec=60s
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=default.target

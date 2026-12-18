@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Follow trunk and activate a new Firestorm release whenever a landed commit changes it.
+
+Each poll fetches the trusted branch into a checkout this deployer owns, builds the release
+targets in a persistent private output base, and digests what Bazel produced. A commit
+which leaves that digest equal to the active release's changes nothing and is skipped; any
+other is staged with firestorm-stage-release and switched in with the release's own
+activate_release, which restarts web and dispatch, keeps resident tmux runners alive and
+restores the previous release if either service fails to come up.
+
+    firestorm-autodeploy INSTANCE --url http://127.0.0.1:8766/
+
+Touch <instance-root>/autodeploy/paused to hold deploys; remove it to resume. State and
+the last outcome are in <instance-root>/autodeploy/state.json.
+
+The deployer runs from an installed copy (by default <instance-root>/autodeploy/bin), not
+from the checkout it moves. When trunk carries a different version of this script or of
+firestorm-stage-release, it copies both in and restarts itself before building.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PREFIX = "auto-"
+SCRIPTS = ("firestorm-autodeploy", "firestorm-stage-release")
+BUILD_ATTEMPTS = 3
+# Bazel prints a progress line a second to a non-terminal; the journal needs far fewer.
+BUILD_FLAGS = ("--show_progress_rate_limit=60",)
+
+
+def _load_stager():
+    path = HERE / "firestorm-stage-release"
+    loader = importlib.machinery.SourceFileLoader("firestorm_stage_release", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+stager = _load_stager()
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def env_values(path: Path) -> dict[str, str]:
+    values = {}
+    for line in path.read_text().splitlines():
+        key, separator, value = line.partition("=")
+        if separator and re.fullmatch(r"[A-Z_][A-Z0-9_]*", key):
+            parsed = shlex.split(value)
+            values[key] = parsed[0] if parsed else ""
+    return values
+
+
+def active_release(env: Path) -> Path:
+    """The release directory the instance's services are configured to run."""
+    return Path(env_values(env)["FIRESTORM_DISPATCH_BIN"]).resolve().parent
+
+
+def write_json(path: Path, value: dict) -> None:
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}-", delete=False) as file:
+        json.dump(value, file, indent=2, sort_keys=True)
+        file.write("\n")
+    os.replace(file.name, path)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def release_digest(release: Path, known: dict[str, str]) -> str | None:
+    """A staged release's digest, from its metadata or by hashing it once."""
+    if str(release) not in known:
+        recorded = read_json(release / stager.METADATA).get("digest")
+        try:
+            known[str(release)] = recorded or stager.release_digest(release)
+        except OSError:
+            return None
+    return known[str(release)]
+
+
+def releases_in_use(releases: Path, proc: Path = Path("/proc")) -> set[Path]:
+    """Release directories a live process runs from, works in, or names on its command line.
+
+    A resident runner keeps the release it launched from, and its sandbox binds it: neither
+    may be deleted from under them.
+    """
+    root = str(releases.resolve()) + os.sep
+    found: set[Path] = set()
+
+    def note(text: str) -> None:
+        start = 0
+        while (index := text.find(root, start)) >= 0:
+            name = re.match(r"[^/\0\s]+", text[index + len(root) :])
+            if name:
+                found.add(releases / name.group(0))
+            start = index + len(root)
+
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        for link in ("exe", "cwd"):
+            try:
+                note(os.readlink(entry / link) + "\0")
+            except OSError:
+                pass
+        try:
+            note((entry / "cmdline").read_bytes().decode(errors="replace"))
+        except OSError:
+            pass
+    return found
+
+
+def prune_candidates(releases: Path, keep: int, protected: set[Path]) -> list[Path]:
+    """Auto-staged releases beyond the newest `keep`, except protected ones. Manual releases stay."""
+    staged = sorted(
+        (path for path in releases.iterdir() if path.is_dir() and path.name.startswith(PREFIX)),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    protected = {path.resolve() for path in protected}
+    return [path for path in staged[keep:] if path.resolve() not in protected]
+
+
+def remove_tree(path: Path) -> None:
+    def writable(function, name, _exc):
+        os.chmod(Path(name).parent, 0o700)
+        function(name)
+
+    shutil.rmtree(path, onexc=writable)
+
+
+class Deployer:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.instance = args.instance
+        self.url = args.url
+        self.env = args.env_file
+        values = env_values(self.env)
+        self.root = Path(values["FIRESTORM_INSTANCE_ROOT"])
+        self.releases = args.releases or self.root / "releases"
+        self.home = self.root / "autodeploy"
+        self.checkout = args.checkout or self.home / "source"
+        self.build = args.build_dir or self.home / "build"
+        self.branch = args.branch
+        self.remote = args.remote
+        self.interval = args.interval
+        self.keep = args.keep
+        self.retry_failed_after = args.retry_failed_after
+        self.activation_timeout = args.activation_timeout
+        self.state_path = self.home / "state.json"
+        self.state = read_json(self.state_path)
+        self.digests: dict[str, str] = {}
+        self.script_hashes = self._script_hashes()
+        self.paused_noted = False
+        self.build_failures: dict[str, int] = {}
+        self.force = getattr(args, "force", False)
+
+    # -- persistence ---------------------------------------------------------------------
+
+    def save(self, **changes) -> None:
+        self.state.update(changes, checked_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        write_json(self.state_path, self.state)
+
+    def _script_hashes(self) -> dict[str, str]:
+        return {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in SCRIPTS}
+
+    def self_update(self) -> None:
+        """Adopt trunk's deployer, once trunk has one, and restart into it."""
+        source = self.checkout / "projects/firestorm/bin"
+        if not all((source / name).is_file() for name in SCRIPTS):
+            return
+        for name in SCRIPTS:
+            content = (source / name).read_bytes()
+            if (HERE / name).read_bytes() != content:
+                with tempfile.NamedTemporaryFile("wb", dir=HERE, prefix=f".{name}-", delete=False) as file:
+                    file.write(content)
+                os.chmod(file.name, 0o755)
+                os.replace(file.name, HERE / name)
+        if self._script_hashes() != self.script_hashes:
+            log("trunk changed the deployer; restarting into the new version")
+            os.execv(sys.executable, [sys.executable, str(HERE / "firestorm-autodeploy"), *sys.argv[1:]])
+
+    # -- git -----------------------------------------------------------------------------
+
+    def git(self, *args: str, timeout: float = 300) -> str:
+        return subprocess.run(
+            ["git", "-C", str(self.checkout), *args], check=True, capture_output=True, text=True, timeout=timeout
+        ).stdout.strip()
+
+    def fetch(self) -> str:
+        self.git(
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            self.remote,
+            f"+refs/heads/{self.branch}:refs/remotes/{self.remote}/{self.branch}",
+        )
+        return self.git("rev-parse", f"refs/remotes/{self.remote}/{self.branch}^{{commit}}")
+
+    def checkout_commit(self, commit: str) -> None:
+        self.git("checkout", "--quiet", "--force", "--detach", commit)
+        self.git("clean", "--quiet", "-ffdx", "--exclude=/.tmp/")
+
+    # -- one poll ------------------------------------------------------------------------
+
+    def tick(self) -> None:
+        if (self.home / "paused").exists():
+            if not self.paused_noted:
+                log(f"paused: remove {self.home / 'paused'} to resume deploys")
+                self.paused_noted = True
+            return
+        self.paused_noted = False
+        commit = self.fetch()
+        if commit == self.state.get("seen") and not self.force:
+            return
+        log(f"{self.branch} is at {commit[:12]} (last handled {str(self.state.get('seen'))[:12]})")
+        self.checkout_commit(commit)
+        self.self_update()
+
+        try:
+            built = stager.build(self.build, self.checkout, BUILD_FLAGS)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            attempts = self.build_failures.get(commit, 0) + 1
+            self.build_failures = {commit: attempts}
+            if attempts < BUILD_ATTEMPTS:
+                log(f"build of {commit[:12]} failed ({exc}); attempt {attempts} of {BUILD_ATTEMPTS}")
+                return
+            log(f"build of {commit[:12]} failed {attempts} times; waiting for the next commit")
+            self.save(seen=commit, last={"commit": commit, "outcome": "build_failed"})
+            return
+        digest = stager.release_digest(built)
+        active = active_release(self.env)
+        if digest == release_digest(active, self.digests) and not self.force:
+            log(f"{commit[:12]} leaves Firestorm unchanged; {active.name} stays active")
+            self.save(seen=commit, last={"commit": commit, "outcome": "unchanged", "release": active.name})
+            return
+        failed = self.state.get("failed") or {}
+        if (
+            not self.force
+            and failed.get("digest") == digest
+            and time.time() - failed.get("at", 0) < self.retry_failed_after
+        ):
+            log(
+                f"{commit[:12]} builds the release that failed to activate as {failed.get('release')}; not retrying yet"
+            )
+            self.save(seen=commit, last={"commit": commit, "outcome": "known_bad", "release": failed.get("release")})
+            return
+
+        if not self._release_lock_free():
+            log("another release activation holds the instance release lock; retrying next poll")
+            return
+        # A forced cutover must use a different directory even when the selected
+        # release is already auto-staged with this exact content.
+        release = None if self.force else self.staged(digest)
+        if release:
+            log(f"reusing {release.name}, already staged with this content")
+        else:
+            name = f"{PREFIX}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{commit[:10]}"
+            if self.force:
+                name += f"-{uuid.uuid4().hex[:12]}"
+            release = self.releases / name
+            log(f"staging {release.name}")
+            try:
+                stager.locked_stage(release, self.build, self.checkout, {"deployer": "firestorm-autodeploy"})
+            except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+                log(f"staging {release.name} failed ({exc}); waiting for the next commit")
+                self.save(seen=commit, last={"commit": commit, "outcome": "stage_failed", "release": release.name})
+                return
+        name = release.name
+
+        outcome = self.activate(release)
+        if outcome == "busy":
+            log("another release activation started first; retrying next poll")
+            return
+        if outcome == "activated":
+            log(f"activated {name} ({commit[:12]}) replacing {active.name}")
+            self.save(
+                seen=commit,
+                failed=None,
+                deployed={"commit": commit, "release": name, "digest": digest, "replaced": active.name},
+                last={"commit": commit, "outcome": "activated", "release": name},
+            )
+        else:
+            log(f"activating {name} failed; marking this content as failed")
+            self.save(
+                seen=commit,
+                failed={"commit": commit, "release": name, "digest": digest, "at": time.time()},
+                last={"commit": commit, "outcome": "activation_failed", "release": name},
+            )
+        self.prune()
+
+    def staged(self, digest: str) -> Path | None:
+        """An auto-staged release, e.g. from a poll that lost the release lock, with this content."""
+        for path in sorted(self.releases.glob(f"{PREFIX}*"), reverse=True):
+            if read_json(path / stager.METADATA).get("digest") == digest:
+                return path
+        return None
+
+    def _release_lock_free(self) -> bool:
+        with (self.root / "release.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        return True
+
+    def activate(self, release: Path) -> str:
+        """Run the release's activator as its own user unit, so restarting this deployer cannot interrupt it."""
+        unit = f"firestorm-activate-{self.instance}-{release.name}"
+        command = [
+            "systemd-run",
+            "--user",
+            "--quiet",
+            "--wait",
+            "--collect",
+            f"--unit={unit}",
+            str(release / "activate_release"),
+            self.instance,
+            str(release),
+            f"--url={self.url}",
+            f"--env-file={self.env}",
+        ]
+        log(f"activating {release.name} in {unit}.service")
+        result = subprocess.run(command, check=False, timeout=self.activation_timeout)
+        try:
+            journal = subprocess.run(
+                ["journalctl", "--user", f"--unit={unit}.service", "--no-pager", "-o", "cat"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout
+            for line in journal.splitlines()[-20:]:
+                log(f"  {line}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"could not read the activation journal: {exc}")
+
+        # --wait propagates the activator's status for this invocation. The
+        # unit journal is diagnostic only and may contain earlier attempts.
+        if result.returncode == os.EX_TEMPFAIL:
+            return "busy"
+        return "activated" if result.returncode == 0 else "failed"
+
+    def prune(self) -> None:
+        protected = {active_release(self.env)} | releases_in_use(self.releases)
+        for key in ("deployed", "failed"):
+            if name := (self.state.get(key) or {}).get("release"):
+                protected.add(self.releases / name)
+        for path in prune_candidates(self.releases, self.keep, protected):
+            log(f"removing unused release {path.name}")
+            try:
+                remove_tree(path)
+            except OSError as exc:
+                log(f"  could not remove {path}: {exc}")
+            self.digests.pop(str(path), None)
+
+    def run(self) -> None:
+        self.home.mkdir(parents=True, exist_ok=True)
+        with (self.home / "deployer.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(f"another firestorm-autodeploy already runs for {self.root}") from None
+            log(
+                f"following {self.remote}/{self.branch} in {self.checkout} every {self.interval:g}s for {self.instance}"
+            )
+            while True:
+                try:
+                    self.tick()
+                except subprocess.TimeoutExpired as exc:
+                    log(f"timed out: {exc}")
+                except subprocess.CalledProcessError as exc:
+                    detail = (exc.stderr or "").strip().splitlines()[-1:] if isinstance(exc.stderr, str) else []
+                    log(f"command failed: {shlex.join(map(str, exc.cmd))}: {' '.join(detail)}")
+                time.sleep(self.interval)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("instance")
+    parser.add_argument("--url", required=True, help="the instance's web health-check URL")
+    parser.add_argument("--env-file", type=Path, help="defaults to ~/.config/firestorm/INSTANCE.env")
+    parser.add_argument(
+        "--checkout", type=Path, help="git checkout owned by the deployer (default: <root>/autodeploy/source)"
+    )
+    parser.add_argument("--build-dir", type=Path, help="private Bazel output base (default: <root>/autodeploy/build)")
+    parser.add_argument("--releases", type=Path, help="release directory (default: <root>/releases)")
+    parser.add_argument("--remote", default="origin")
+    parser.add_argument("--branch", default="trunk")
+    parser.add_argument("--interval", type=float, default=60, help="seconds between polls")
+    parser.add_argument("--keep", type=int, default=3, help="auto-staged releases to keep besides those in use")
+    parser.add_argument(
+        "--retry-failed-after",
+        type=float,
+        default=3600,
+        help="seconds to suppress a previously failed digest when a new commit arrives",
+    )
+    parser.add_argument("--activation-timeout", type=float, default=900)
+    parser.add_argument("--once", action="store_true", help="poll once and exit")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="with --once: stage a fresh release and activate trunk even if its content is unchanged",
+    )
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.instance) or args.instance.startswith("-"):
+        parser.error("invalid instance name")
+    if args.force and not args.once:
+        parser.error("--force needs --once")
+    args.env_file = (args.env_file or Path.home() / ".config/firestorm" / f"{args.instance}.env").expanduser().resolve()
+    deployer = Deployer(args)
+    if not (deployer.checkout / ".git").exists():
+        parser.error(f"no git checkout at {deployer.checkout}; clone the repository there first")
+
+    def stop(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    if args.once:
+        deployer.home.mkdir(parents=True, exist_ok=True)
+        with (deployer.home / "deployer.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                parser.error("the deployer service is running; stop it first")
+            deployer.tick()
+    else:
+        deployer.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
