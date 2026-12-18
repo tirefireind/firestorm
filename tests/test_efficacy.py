@@ -37,6 +37,19 @@ def alarms(result) -> list[str]:
     return [alarm["name"] for alarm in result.alarms]
 
 
+@pytest.mark.parametrize(
+    ("names", "has_auditor", "expected"),
+    [
+        (["priority_stall"], False, "warning"),
+        (["dry_spin"], False, "needs_director"),
+        (["priority_stall", "dry_spin"], False, "needs_director"),
+        (["priority_stall", "dry_spin"], True, "warning"),
+    ],
+)
+def test_packaged_initial_severity(names, has_auditor, expected) -> None:
+    assert packaged_decision("initial_severity", [{"name": name} for name in names], has_auditor) == expected
+
+
 def test_a_run_landing_work_trips_nothing() -> None:
     landing = card(
         activities=[Activity(1, "opened", hours(0.9), hours(0.5), pr=1601)],

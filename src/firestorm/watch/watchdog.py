@@ -342,6 +342,9 @@ class Watchdog:
             )
         return Sample(card=card, wake=wake, key=key, fresh=fresh)
 
+    def initial_severity(self, alarms: list[dict[str, str]], has_auditor: bool) -> str:
+        return self._decide("initial_severity", alarms, has_auditor)
+
     # -- the dossier ---------------------------------------------------------------------------
 
     def dossier(self, card: Scorecard) -> str:

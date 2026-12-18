@@ -169,5 +169,12 @@ def wake(card, recent):
     }
 
 
+def initial_severity(alarms, has_auditor):
+    # A configured auditor decides whether the director needs to act.
+    if has_auditor or all([alarm["name"] == "priority_stall" for alarm in alarms]):
+        return "warning"
+    return "needs_director"
+
+
 def cooldown_seconds():
     return 7200
