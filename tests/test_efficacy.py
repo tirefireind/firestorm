@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from firestorm.watch.efficacy import Activity, Held, PlanEvent, Thresholds, scorecard
+import pytest
+
+from firestorm.watch.efficacy import Activity, Held, PlanEvent, Thresholds, packaged_decision, scorecard
 
 NOW = datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc)
 BASE = "b" * 40
@@ -209,6 +211,32 @@ def test_zero_delta_drift_is_three_merges_in_a_row_that_retired_no_burndown_row(
     assert alarms(card(zero_delta_merges=2)) == []
     result = card(zero_delta_merges=3)
     assert alarms(result) == ["zero_delta_drift"] and result.zero_delta_merges == 3
+
+
+@pytest.mark.parametrize(
+    ("activities", "dry_target", "dry_prefix"),
+    [
+        (
+            [Activity(n, "no_fix", hours(1), hours(0.5)) for n in range(1, 6)],
+            "1, 2, 3, 4, 5",
+            "Review the outcomes of tasks 1, 2, 3, 4, 5 and dispatch",
+        ),
+        ([Activity(1, "running", hours(3.5))], "no-landing", "Dispatch"),
+    ],
+)
+def test_watchdog_wake_recommends_substantive_batches(activities, dry_target, dry_prefix) -> None:
+    result = card(last_merge=hours(4), activities=activities, zero_delta_merges=3)
+    wake = packaged_decision("wake", result.as_dict(), [])
+    assert wake["keys"] == [f"dry_spin:{dry_target}", "zero_delta_drift:zero-delta-drift"]
+    dry_spin, drift = wake["fresh"]
+    assert dry_spin["recommendation"] == (
+        f"{dry_prefix} a substantive logical batch (or a substantial enabling refactor) "
+        "tied to the current debt ledger."
+    )
+    assert drift["recommendation"] == (
+        "Avoid PR dust: bundle prerequisites with actual ledger row or tag retirement in a substantive logical batch. "
+        "Split out refactor or setup PRs only when they are substantial and enable a concrete logical change."
+    )
 
 
 def test_discarding_an_item_retracts_its_mistaken_closure() -> None:
