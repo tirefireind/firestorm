@@ -30,7 +30,7 @@ from firestorm.runtime.activation import ActivationManager, prime_harness_digest
 from firestorm.runtime.journal import EventJournal
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
-from firestorm.watch.checkout import ReviewCheckout
+from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.config import TEXT_ONLY_MODE
 from firestorm.watch.forgejo import Forgejo, ForgejoError, parse_pull
 from firestorm.watch.lifecycle import collect_worktrees
@@ -3046,7 +3046,157 @@ _SEARCH_SLICE = {
 }
 
 
-def _search_result(rig: Rig, launch: dict, result: dict) -> None:
+def test_requested_scout_and_spare_search_share_the_same_slot_limit(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    work = rig.service.work
+    rig.forgejo.branches[WORKING] = TRUNK
+    work.records.add_branch(work.config.id, WORKING, "trunk", TRUNK, NOW)
+    items = [{"id": "offsets", "status": "ready", "done": "Normalize parser offsets."}]
+    monkeypatch.setattr(type(work), "_plan_items", lambda _: items)
+    for elapsed in range(10, 611, 60):
+        rig.tick(elapsed)
+    [spare] = [launch for launch in rig.runners.launched if launch["role"] == "search"]
+    assert spare["task_ref"].startswith("spare-search:offsets@")
+
+    rig.ask(head, "scout", question="Where are offsets chosen?")
+    rig.tick(620)
+    assert [launch for launch in rig.runners.launched if launch["role"] == "search"] == [spare]
+    _search_result(rig, spare, {"kind": "none"})
+    rig.tick(630)
+    [search] = [launch for launch in rig.runners.launched if launch["task_ref"].startswith("scout:")]
+    assert spare["activation_id"] in rig.runners.stopped
+    assert search["cwd"] == spare["cwd"]
+
+
+def test_scout_answers_on_wake_from_a_pinned_read_only_checkout(tmp_path: Path):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    work = rig.service.work
+    commit = sha(42)
+    rig.forgejo.branches[WORKING] = commit
+    work.records.add_branch(work.config.id, WORKING, "trunk", commit, NOW)
+    question = "Where does the parser choose its token offsets?"
+    rig.ask(head, "scout", question=question, paths=["src/parser.py", "tests"], item="offsets")
+    rig.tick(10)
+
+    [scout] = [launch for launch in rig.runners.launched if launch["role"] == "search"]
+    sid = scout["activation_id"]
+    assert scout["task_ref"] == f"scout:1@{commit}"
+    assert rig.checkout.prepared == [(0, commit)]
+    assert scout["forge_file"] is None and scout["readable_paths"] == ()
+    assert not any(key in scout for key in ("ledger_home", "actions_manifest"))
+    assert scout["model_config"]["budget"]["max_elapsed_seconds"] <= 240
+    assert not rig.dispatch.watches.supervisor_usage(work.config.id)["implementer"]
+    assert question in rig.runners.prompts[sid] and "src/parser.py" in rig.runners.prompts[sid]
+    assert not rig.web.continuation_commands(sid)
+
+    # A dispatcher restart must neither lose the question nor start another runner.
+    rig.service = rig.make(work.config.id)
+    rig.ask(head, "scout", question=question)
+    rig.ask(head, "scout", question="Where are parse errors normalized?")
+    rig.settle(head)
+    rig.tick(20)
+    assert [launch for launch in rig.runners.launched if launch["role"] == "search"] == [scout]
+    assert "Scout 1 is already running" in rig.told(head)
+    assert "only one scout can be outstanding" in rig.told(head)
+
+    answer = "src/parser.py:40 converts byte offsets to token offsets."
+    _search_result(rig, scout, answer)
+    rig.settle(head)
+    rig.tick(30, sweep=False)
+    assert "Scout 1 (offsets) answered" in rig.told(head)
+    assert rig.told(head).count(answer) == 1
+    assert sid in rig.runners.stopped
+    rig.tick(40)
+    assert rig.told(head).count(answer) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"question": "   "},
+        {"question": "x" * 501},
+        {"question": "two\nlines"},
+        {"question": "where?", "paths": ["src"] * 9},
+        {"question": "where?", "paths": ["x" * 301]},
+        {"question": "where?", "paths": ["../private"]},
+        {"question": "where?", "paths": ["/etc"]},
+        {"question": "where?", "paths": ["src//parser.py"]},
+        {"question": "where?", "item": "../item"},
+    ],
+)
+def test_scout_refuses_unbounded_or_invalid_input(tmp_path: Path, payload: dict):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    with pytest.raises(ValueError, match="scout"):
+        rig.ask(head, "scout", **payload)
+    assert not rig.web.wq.pending_supervisor_commands(job_id="sv-netauth").fetchall()
+
+
+def test_scout_expires_while_worker_capacity_is_unavailable(tmp_path: Path):
+    rig = Rig(tmp_path)
+    policy = 'capacity(slots = 1)\ndef admit(request, usage):\n    return "workers held"\n'
+    rig.service.scheduler = Scheduler(policy_source=lambda: (1, policy))
+    head = rig.start()
+    rig.ask(head, "scout", question="Where are offsets chosen?")
+    rig.ask(head, "scout", question="Where are offsets chosen?")
+    rig.ask(head, "scout", question="Where are tokens stored?")
+    rig.settle(head)
+    rig.tick(20)
+    assert "Scout 1 is already queued" in rig.told(head)
+    assert "only one scout can be outstanding" in rig.told(head)
+    assert not any(launch["role"] == "search" for launch in rig.runners.launched)
+
+    rig.settle(head)
+    rig.tick(620)
+    rig.tick(621, sweep=False)
+    assert "Scout 1 expired" in rig.told(head)
+    assert "no search slot opened" in rig.told(head)
+    assert not any(launch["role"] == "search" for launch in rig.runners.launched)
+
+
+@pytest.mark.parametrize("mode", ["checkout", "launch", "runner_lost", "timeout", "aborted", "oversized"])
+def test_scout_reports_a_bounded_outcome_and_releases_its_slot(tmp_path: Path, monkeypatch, mode: str):
+    rig = Rig(tmp_path)
+    head = rig.start()
+
+    def fail(*_args, **_kwargs):
+        raise CheckoutError("private diagnostics")
+
+    if mode == "checkout":
+        monkeypatch.setattr(rig.checkout, "fetch_tracked", fail)
+    elif mode == "launch":
+        monkeypatch.setattr(rig.runners, "launch", fail)
+    rig.ask(head, "scout", question="Where are offsets chosen?")
+    rig.tick(10)
+    if mode not in {"checkout", "launch"}:
+        [search] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "search"]
+        if mode == "runner_lost":
+            del rig.runners.summaries[search]
+        elif mode == "timeout":
+            rig.runners.summaries[search]["budget"]["state"] = "exceeded"
+        elif mode == "aborted":
+            _search_result(rig, {"activation_id": search}, "Incomplete answer.", aborted=True)
+        else:
+            _search_result(rig, {"activation_id": search}, "answer " * 5000 + "too far")
+
+    rig.settle(head)
+    rig.tick(110, sweep=False)
+    message = rig.told(head)
+    if mode == "oversized":
+        [event] = [row.text for row in rig.service.work.records.events("sv-netauth") if row.text.startswith("Scout 1 ")]
+        assert len(event) <= 4000 and event.endswith("[Scout answer truncated]")
+        assert "Scout 1 answered" in message and "too far" not in message
+    else:
+        assert f"Scout 1 {'expired' if mode == 'timeout' else 'failed'}" in message
+        assert "private diagnostics" not in message and "Incomplete answer." not in message
+    assert 0 in rig.service.free_slots()
+    assert rig.service.work.searches.running() == []
+
+
+def _search_result(rig: Rig, launch: dict, result: dict | str, *, aborted: bool = False) -> None:
     activation = launch["activation_id"]
     sequence = rig.web.session(activation)["runner_cursor"] + 1
     rig.web.append_runner_event(
@@ -3058,12 +3208,13 @@ def _search_result(rig: Rig, launch: dict, result: dict) -> None:
             "message": {
                 "role": "assistant",
                 "stopReason": "stop",
-                "content": [{"type": "text", "text": json.dumps(result)}],
+                "content": [{"type": "text", "text": result if isinstance(result, str) else json.dumps(result)}],
             },
         },
     )
     rig.web.append_runner_event(
-        activation, {"activation_id": activation, "sequence": sequence + 1, "type": "agent_settled"}
+        activation,
+        {"activation_id": activation, "sequence": sequence + 1, "type": "agent_settled", "aborted": aborted},
     )
     rig.runners.summaries[activation].update(agent_phase="settled", is_streaming=False, last_sequence=sequence + 1)
 

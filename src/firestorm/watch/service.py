@@ -988,7 +988,7 @@ class WatchService:
         agent = agent_id(self.config.id, self.config.kind, role, task_ref, activation_id)
         self.audit.bind(agent, role, activation_id, now)
         # Mutable actor options must not restore a fork's ambient remote authority.
-        if local_only or text_only:
+        if local_only or text_only or role == SEARCH:
             forge = None
         failure_state = ADMISSION_FAILED if visible_hold is not None else "failed"
         try:
@@ -1004,14 +1004,16 @@ class WatchService:
             )
             secrets = (
                 {}
-                if local_only or text_only
+                if local_only or text_only or role == SEARCH
                 else self._runner_secrets("mender")
                 if role == INTERACTIVE_IMPLEMENTER
                 else self._runner_secrets(role)
                 if actor_override is None
                 else {}
             )
-            for variable, marker in ({} if local_only or text_only else actor.get("secret_env", {})).items():
+            for variable, marker in (
+                {} if local_only or text_only or role == SEARCH else actor.get("secret_env", {})
+            ).items():
                 reference = credential_reference(marker)
                 privileged = {"OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "OP_CONNECT_HOST"}
                 if variable in privileged or reference.removeprefix("env:") in privileged:

@@ -1165,6 +1165,46 @@
    },
    "doc": "the starting Apex only: dry-run one legacy helper, or retire it with independently verified completion evidence and the reviewed head and event; retain its workspace"
   },
+  "scout": {
+   "aliases": [],
+   "args": {
+    "item": {
+     "default": "",
+     "doc": "optional related plan item slug",
+     "kind": "item",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[a-z0-9][a-z0-9-]{0,80}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
+    "paths": {
+     "default": [],
+     "doc": "up to 8 repository-relative file or directory hints",
+     "kind": null,
+     "mandatory": false,
+     "max_len": 8,
+     "min_len": null,
+     "pattern": ".{1,300}",
+     "type": "string_list"
+    },
+    "question": {
+     "default": "",
+     "doc": "one line, at most 500 characters",
+     "kind": null,
+     "mandatory": true,
+     "max_len": 500,
+     "min_len": null,
+     "pattern": "(?s).*\\S.*",
+     "strip": true,
+     "type": "string",
+     "values": []
+    }
+   },
+   "doc": "ask a bounded read-only scout a focused codebase question; the answer wakes this prime. One search at a time, no implementer assignment"
+  },
   "send_storm_message": {
    "aliases": [],
    "args": {

@@ -28,6 +28,7 @@ from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, func
 #: Each harness binding on `ctx`, and the dispatcher's action that carries it out.
 BINDINGS = {
     "tasks.spawn": "spawn_task",
+    "search.scout": "scout",
     "tasks.stop": "stop_task",
     "pulls.open": "open_pull",
     "pulls.register": "register_pr",
@@ -75,13 +76,15 @@ MANIFEST = Path(__file__).resolve().parents[3] / "pi" / "actions.json"
 def _limits() -> dict[str, Any]:
     """The limits the host enforces elsewhere too, so the declaration does not restate them."""
     from firestorm.goal_loop import GRADES, MAX_FOCUS_ITEMS, MAX_FOCUS_LEDGERS  # noqa: PLC0415
-    from firestorm.watch.commands import BRANCH, MAX_BRIEF  # noqa: PLC0415 -- commands reads this module
+    from firestorm.watch.commands import BRANCH, MAX_BRIEF, MAX_SCOUT_PATHS, MAX_SCOUT_QUESTION  # noqa: PLC0415
     from firestorm.titles import MAX_JOB_TITLE  # noqa: PLC0415
     from firestorm.watch.config import MAX_GOAL  # noqa: PLC0415
 
     return {
         "BRANCH": r"(?!.*\.\.)" + BRANCH.pattern,
         "MAX_BRIEF": MAX_BRIEF,
+        "MAX_SCOUT_PATHS": MAX_SCOUT_PATHS,
+        "MAX_SCOUT_QUESTION": MAX_SCOUT_QUESTION,
         "MAX_GOAL": MAX_GOAL,
         "MAX_JOB_TITLE": MAX_JOB_TITLE,
         "GRADES": list(GRADES),

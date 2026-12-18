@@ -2054,3 +2054,45 @@ WHERE id = :id AND outcome = 'rebased';
 SELECT * FROM auto_rebase
 WHERE repo = :repo AND watch_id = :watch_id AND pr = :pr AND new_head_sha = :head_sha
   AND base_sha = :base_sha AND outcome = 'rebased' AND approval_handoff_json IS NOT NULL;
+
+
+-- name: migration_0051_scout_requests#
+CREATE TABLE scout_request (
+    id INTEGER PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    paths TEXT NOT NULL,
+    item TEXT,
+    ref TEXT NOT NULL,
+    plan_root_id TEXT,
+    queued_at TEXT NOT NULL,
+    activation_id TEXT UNIQUE,
+    head_sha TEXT,
+    slot INTEGER,
+    started_at TEXT,
+    finished_at TEXT,
+    outcome TEXT NOT NULL DEFAULT 'queued'
+);
+CREATE UNIQUE INDEX scout_outstanding ON scout_request (watch_id)
+WHERE outcome IN ('queued', 'running');
+
+-- name: insert-scout-request<!
+INSERT INTO scout_request (watch_id, question, paths, item, ref, plan_root_id, queued_at)
+VALUES (:watch_id, :question, :paths, :item, :ref, :plan_root_id, :queued_at);
+
+-- name: outstanding-scout?
+SELECT * FROM scout_request
+WHERE watch_id = :watch_id AND outcome IN ('queued', 'running');
+
+-- name: scout-activation?
+SELECT * FROM scout_request
+WHERE activation_id = :activation_id;
+
+-- name: start-scout!
+UPDATE scout_request
+SET outcome = 'running', activation_id = :activation_id, head_sha = :head_sha, slot = :slot, started_at = :started_at
+WHERE id = :id AND outcome = 'queued';
+
+-- name: finish-scout!
+UPDATE scout_request SET outcome = :outcome, finished_at = :finished_at
+WHERE id = :id AND outcome IN ('queued', 'running');
