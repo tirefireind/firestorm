@@ -15,6 +15,7 @@ import pytest
 from firestorm.bundles import manifest
 from firestorm.bundles.cli import main
 from firestorm.bundles.replay import CATEGORIES, SAMPLE_LIMIT, parse_since, replay_stormfile
+from firestorm.bundles.stormfile import DEFS
 from firestorm.connections import read_only
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.statechart import StateChart
@@ -394,6 +395,63 @@ apply([flowset(name = "shadow", flows = [rule(name = "watch"), other(name = "oth
         assert report["samples"]["unchanged"][0]["watch_id"] == "other-watch"
         assert report["unmatched"] == 1
         assert report["unmatched_samples"][0]["watch_id"] == "missing-watch"
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize("candidate_name", ["catch_up_v2", "catch_up"])
+def test_replay_accounts_for_mixed_catch_up_protocols(tmp_path, candidate_name):
+    legacy_source = """
+Topic = storm.record(
+    job = "", pr = 0, head_sha = "", base_sha = "", merge_base = "",
+    head_ref = "", base_ref = "", approved = False, ci = "",
+)
+def assess(topic):
+    return step.classical(turn = "author", action = "rebase", reason = "Retry failing checks on the newer base")
+catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], decision = True)
+"""
+    store = DispatchStore(tmp_path / "dispatch.sqlite3")
+    try:
+        legacy = StateChart.from_source(legacy_source)
+        phased_label = "//projects/firestorm/defs:catch_up.star"
+        phased = StateChart.from_source(
+            (DEFS / "catch_up.star").read_text(), "catch_up_v2", filename=phased_label,
+            modules={"//projects/firestorm/defs:review_turn.star": (DEFS / "review_turn.star").read_text()},
+        )
+        topic = {
+            "job": "sv-ktf", "pr": 31, "head_sha": "h", "base_sha": "b", "merge_base": "f",
+            "head_ref": "arrdem/sv-ktf-1-task", "base_ref": "trunk",
+        }
+        store.watches.record_decision(
+            "sv-ktf", "pr:31", "h", legacy.trace(legacy.decide(topic | {"approved": True, "ci": "failure"})), NOW,
+            invoked_from="watch", decision_slot="catch_up",
+        )
+        store.watches.record_decision(
+            "sv-ktf", "pr:32", "h", phased.trace(phased.decide(topic | {"pr": 32, "phase": "scope"})), NOW,
+            invoked_from="watch", decision_slot="catch_up", phase="scope",
+        )
+        _record(store)
+        history = [(row.id, row.observation_json) for row in _rows(store)]
+
+        candidate = _candidate(tmp_path / "candidate", SOURCE)
+        (candidate.parent / "legacy.star").write_text(legacy_source)
+        label = phased_label if candidate_name == "catch_up_v2" else ":legacy.star"
+        rules = candidate.parent / "rules.star"
+        rules.write_text(rules.read_text().replace(
+            'decisions = {"turn":', f'decisions = {{"catch_up": storm.machine_ref("{label}", "{candidate_name}"), "turn":',
+        ))
+        report = replay_stormfile(candidate, tmp_path, since=SINCE)
+        assert (report["total"], report["replayed"], report["unavailable"], report["unmatched"]) == (3, 2, 1, 0)
+        [unavailable] = report["unavailable_samples"]
+        assert unavailable["entity_key"] == ("pr:31" if candidate_name == "catch_up_v2" else "pr:32")
+        assert unavailable["decision_slot"] == "catch_up"
+        assert "input protocol" in unavailable["reason"]
+        assert report["counts"]["unchanged"] == 2
+        assert {(sample["chart"], sample["entity_key"]) for sample in report["samples"]["unchanged"]} == {
+            (candidate_name, "pr:32" if candidate_name == "catch_up_v2" else "pr:31"),
+            ("policy", "item:same"),
+        }
+        assert [(row.id, row.observation_json) for row in _rows(store)] == history
     finally:
         store.db.close()
 

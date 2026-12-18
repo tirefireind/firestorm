@@ -319,9 +319,39 @@ only the topic head. Before opting in, provision the reserved repository label
 distinguish a duplicate label add from an acquisition, so catch-up must not
 borrow a human's `wip`. Missing labels fail closed. The host verifies the
 marker around publication and releases it immediately, including on refusal.
-Review and CI must run on the new head. This grants no
-permission to merge, update the trusted ref or relax the review watch's
-integration-base restrictions. Remove the job from the list to stop catch-up.
+Review and CI must run on the new head. This grants no permission to merge,
+update the trusted ref or relax the review watch's integration-base restrictions.
+Remove the job from the list to revoke its catch-up write grant, even if its
+rebase minion remains attached for other work.
+
+A prime can override `decisions["catch_up"]` with a pinned machine named and
+exported as `catch_up_v2`. The export name declares the host protocol; the
+host traces four phases under the same `catch_up` decision slot:
+
+| Phase | Facts and effect contract |
+| --- | --- |
+| `scope` | The observed pull, matching task records in any state, the branch task span, job config, and template attributes. `observe` requests the detailed evidence. This phase cannot start a rewrite. |
+| `settled` | Exact PR ownership, holds, restack/ancestry observations, open branch edges, running workers, raw reviews, any exact-head verdicts selected by the bound reviewer, and individual CI contexts. `rebase` requests a replay of this head/base pair. |
+| `publication` | Fresh observations before the publication hold. `publish` authorizes attempting the prepared update, still subject to the host's independent write fences. |
+| `result` | The original observations and `effect` (`outcome`, `detail`, optional `head_sha`). The pin can `follow` or wait for `next_sweep`, including after a refusal, conflict, no-op or already-claimed snapshot. |
+
+A pin cannot widen the job's actual rewrite authority or reuse evidence from a
+superseded snapshot. The host checks the bound job's `catch_up_jobs` grant and
+automatic rebase capability independently of the chart, as well as same-repository
+ownership, protected and shared refs, holds, worker exclusion, the exact clean
+merge tree, and the head lease. It never hands an old approval or CI result to
+the new topic head. In the `catch_up` slot, only `catch_up_v2` selects the phased
+contract. Any already-applied legacy pin, including a custom export, still
+receives its original typed topic record. Its `approved` field uses independent
+reviews at the exact head, without the bound verdict selector, including at
+publication rechecks. After the pin authorizes publication, the host rereads its
+review and CI evidence under the hold, then checks the refs,
+branch sharing, and other holds again before Git pushes. Changed evidence or a
+transient pre-push read failure can defer publication for the same head and base.
+An unacknowledged hold write or push does not open that pair for retry. The legacy
+adapter does not expand grants or substitute the phased policy. Adopting the
+phased contract requires building and applying a new trusted bundle that
+references `catch_up_v2` explicitly.
 
 #### Host auto-rebase into integration branches
 

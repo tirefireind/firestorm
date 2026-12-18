@@ -21,7 +21,8 @@ from typing import Any
 
 from firestorm._queries import Queries as ConsoleQueries
 from firestorm._watch_queries import Queries
-from firestorm.bundles.binding import adapter, applied_chart, target_scope
+
+from firestorm.bundles.binding import CATCH_UP_V2, adapter, applied_chart, target_scope
 from firestorm.bundles.manifest import Bundle, build_stormfile
 from firestorm.connections import read_only
 from firestorm.projects import describe
@@ -85,14 +86,14 @@ def _charts(bundle: Bundle) -> dict[tuple[tuple[str, str] | None, str, str], Sta
     return by_target
 
 
-class _LegacyObservation(ValueError):
-    """History without exact input semantics or binding provenance is unrecoverable."""
+class _UnavailableObservation(ValueError):
+    """Recorded history cannot be evaluated faithfully by the candidate."""
 
 
 def _inputs(encoded: str) -> tuple[list[Any], str | None, dict[str, Any]]:
     observation = json.loads(encoded)
     if isinstance(observation, dict) and observation.get("version") == 1:
-        raise _LegacyObservation("legacy snapshot did not preserve Starlark mapping order")
+        raise _UnavailableObservation("legacy snapshot did not preserve Starlark mapping order")
     if not isinstance(observation, dict) or observation.get("version") != 2:
         raise ValueError("unsupported decision observation version")
     arity = observation["arity"]
@@ -133,7 +134,7 @@ def replay_stormfile(
 
     `counts` partitions replayed observations into four exclusive categories. `samples` holds
     at most ten ordered examples per category (entity keys and before/after reasons/outcomes).
-    `unavailable` counts pruned/legacy history and opened gates lacking downstream inputs;
+    `unavailable` counts pruned/legacy history, incompatible input protocols, and opened gates lacking downstream inputs;
     `unmatched` counts missing target/slot bindings, which are not silently treated as
     unchanged or as dispatch suppression.
     """
@@ -184,7 +185,7 @@ def replay_stormfile(
                     if not isinstance(target, str) or not target:
                         raise ValueError("invalid recorded originating template")
                     if "target_scope" not in observation:
-                        raise _LegacyObservation("legacy snapshot did not record declared repository scope")
+                        raise _UnavailableObservation("legacy snapshot did not record declared repository scope")
                     scope = observation["target_scope"]
                     if scope is not None:
                         if (not isinstance(scope, list) or len(scope) != 2
@@ -201,10 +202,19 @@ def replay_stormfile(
                                 **key, "reason": "candidate has no matching declared scope/target/decision slot",
                             })
                         continue
+                    # The catch_up slot spans two input protocols. The trace
+                    # records the machine name, which distinguishes them without
+                    # inferring or translating inputs.
+                    if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (chart.name == CATCH_UP_V2):
+                        recorded = CATCH_UP_V2 if row.chart == CATCH_UP_V2 else "legacy"
+                        candidate = CATCH_UP_V2 if chart.name == CATCH_UP_V2 else "legacy"
+                        raise _UnavailableObservation(
+                            f"recorded catch_up input protocol {recorded} is incompatible with candidate {candidate}"
+                        )
                     after = chart.decide(*args, start=start)
                     if slot == "turn" and (row.phase != "scope" or after.get("action") != "observe"):
                         validate_turn_result(after)
-                except _LegacyObservation as exc:
+                except _UnavailableObservation as exc:
                     report["unavailable"] += 1
                     if len(report["unavailable_samples"]) < SAMPLE_LIMIT:
                         report["unavailable_samples"].append({**key, "reason": str(exc)})

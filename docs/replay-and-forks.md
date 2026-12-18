@@ -54,6 +54,10 @@ recovered safely from current bindings. With known scope but missing template
 provenance, a job ID absent from the candidate remains `unmatched`, not guessed.
 Replay selects the candidate slot even if its machine symbol was renamed;
 prime turn slots resolve through the same task-minion reference as the live adapter.
+In the `catch_up` slot, `catch_up_v2` declares a different input protocol from
+legacy machines. An observation whose protocol differs from the candidate's is
+`unavailable`, not a policy outcome. Replay leaves that history intact and keeps
+evaluating compatible observations in the same window.
 It never borrows a same-named machine from a different target. If a binding cannot
 be established, the observation is `unmatched`, not `unchanged`. Candidate turn
 results must satisfy the shared live-adapter contract: string `turn` and `reason`,

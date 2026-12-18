@@ -312,7 +312,9 @@ def test_approved_conflict_reports_an_action_required_once(tmp_path: Path, stack
     assert rig.remote_head(HEAD) == rig.head
 
 
-@pytest.mark.parametrize("race", [None, "hold", "protected", "during_add"])
+@pytest.mark.parametrize(
+    "race", [None, "no_grant", "hold", "protected", "during_add", "policy", "moved_base", "wrong_fork"]
+)
 def test_author_topic_catch_up_cannot_push_trunk_or_transfer_approval(tmp_path: Path, race: str | None) -> None:
     rig = Rig(tmp_path, observe_base=False, method="squash")
     git(rig.writer, "push", str(rig.remote), f"{BASE}:trunk")
@@ -320,57 +322,104 @@ def test_author_topic_catch_up_cannot_push_trunk_or_transfer_approval(tmp_path: 
     rig.forge.pulls[rig.pr.number] = rig.pr
     rig.register_owner("sv-topic")
     config = replace(
-        rig.service.config, id="sv-topic", policy=MendPolicy(author_login="author", branch_prefix=HEAD),
-        auto_rebase_bases=(), auto_merge_bases=(), rebase=RebasePolicy(True, ()), minions=("mend", "rebase"),
+        rig.service.config,
+        id="sv-topic",
+        policy=MendPolicy(author_login="author", branch_prefix=HEAD),
+        auto_rebase_bases=(),
+        auto_merge_bases=(),
+        rebase=RebasePolicy(True, ()),
+        minions=("mend", "rebase"),
     )
     tasks = SimpleNamespace(
-        service=rig.service, config=config, checkout=rig.checkout, forgejo=rig.forge, token="author-token",
-        running=lambda: [], rebases=SimpleNamespace(pending=lambda _: False),
+        service=rig.service,
+        config=config,
+        checkout=rig.checkout,
+        forgejo=rig.forge,
+        token="author-token",
+        running=list,
+        rebases=SimpleNamespace(pending=lambda _: False),
     )
-    rig.service.bound.target = {"attr": {"catch_up_jobs": [config.id]}}
-    replay = TaskCatchUp(tasks, lambda _: True)
-    assert not replay.attempt(rig.pr, {HEAD}, NOW)
-    assert not replay.attempt(replace(rig.pr, labels=("do-not-merge",)), set(), NOW)
-    assert not replay.attempt(replace(rig.pr, author="someone-else"), set(), NOW)
-    assert not replay.attempt(replace(rig.pr, head_ref="trunk"), set(), NOW)
+    grants = [] if race == "no_grant" else [config.id]
+    rig.service.bound.target = {"attr": {"catch_up_jobs": grants}}
+    replay = TaskCatchUp(tasks, lambda _: race != "policy")
+
+    def execute(pr=rig.pr, protected=frozenset(), pulls=None):
+        return replay.replay_topic(pr, protected, pulls or [pr], NOW)
+
+    if race == "no_grant":
+        result = execute()
+        assert (result.outcome, result.detail) == ("refused", "the job has no supervised catch-up grant")
+        assert not rig.forge.labelled
+        assert rig.remote_head(HEAD) == rig.head
+        return
+    assert execute(protected={HEAD}).outcome == "refused"
+    assert execute(replace(rig.pr, labels=("do-not-merge",))).outcome == "refused"
+    assert execute(replace(rig.pr, author="someone-else")).outcome == "refused"
+    assert execute(replace(rig.pr, head_ref="trunk")).outcome == "refused"
+    assert execute(pulls=[rig.pr, replace(rig.pr, number=99, base_ref=HEAD)]).outcome == "refused"
+    tasks.config = replace(config, rebase=RebasePolicy(False, ()))
+    assert execute().detail == "the job has no active topic rewrite capability"
+    tasks.config = config
     assert not rig.forge.labelled
     if race == "hold":
         rig.forge.add_label(rig.pr.number, "wip")
-        assert not replay.attempt(rig.pr, set(), NOW)
+        assert execute().outcome == "deferred"
         assert rig.forge.labelled == [("add", rig.pr.number, "wip")]
         assert rig.remote_head(HEAD) == rig.head
         return
     if race == "during_add":
         add = rig.forge.add_label
 
-        def race_add(number: int, name: str) -> None:
+        def race_add(number: int, name: str | int) -> None:
             add(number, "wip")  # An operator intervenes after the last author/CI read.
             add(number, name)
 
         rig.forge.add_label = race_add
-        assert not replay.attempt(rig.pr, set(), NOW)
+        assert execute().outcome == "deferred"
         assert rig.forge.pull(rig.pr.number).labels == ("wip",)
         assert rig.remote_head(HEAD) == rig.head
         return
     if race == "protected":
         rig.forge.writable_branch_head = lambda ref: None if rig.forge.labelled else rig.remote_head(ref)
-        assert not replay.attempt(rig.pr, set(), NOW)
+        assert execute().outcome == "refused"
         assert rig.forge.labelled == [
-            ("add", rig.pr.number, "firestorm:catch-up"), ("remove", rig.pr.number, "firestorm:catch-up")
+            ("add", rig.pr.number, "firestorm:catch-up"),
+            ("remove", rig.pr.number, "firestorm:catch-up"),
         ]
         assert rig.remote_head(HEAD) == rig.head
         return
-    assert replay.attempt(rig.pr, set(), NOW)
+    if race == "policy":
+        assert execute().detail == "the pinned replay policy declined publication"
+        assert not rig.forge.labelled
+        assert rig.remote_head(HEAD) == rig.head
+        return
+    if race == "moved_base":
+        branch_head = rig.forge.branch_head
+        rig.forge.branch_head = lambda ref: rig.fork if ref == "trunk" and rig.forge.labelled else branch_head(ref)
+        assert execute().detail == "head or base moved before publication"
+        assert rig.remote_head(HEAD) == rig.head
+        return
+    if race == "wrong_fork":
+        assert execute(replace(rig.pr, merge_base=rig.base)).detail == "topic replay differs from the clean merge tree"
+        assert not rig.forge.labelled
+        assert rig.remote_head(HEAD) == rig.head
+        return
+    assert execute().outcome == "rebased"
     assert rig.forge.labelled == [
-        ("add", rig.pr.number, "firestorm:catch-up"), ("remove", rig.pr.number, "firestorm:catch-up")
+        ("add", rig.pr.number, "firestorm:catch-up"),
+        ("remove", rig.pr.number, "firestorm:catch-up"),
     ]
     new = rig.remote_head(HEAD)
     assert git(rig.remote, "rev-parse", f"{new}^") == rig.remote_head("trunk") == rig.base
     assert git(rig.remote, "show", f"{new}:head") == "feature"
-    assert not replay.attempt(rig.pr, set(), NOW)
+    assert execute().outcome == "already_claimed"
     assert not rig.forge.merged and not rig.forge.posted
     assert not rig.service.store.q.auto_rebase_review_handoffs(
-        repo=config.repo_key, watch_id=config.id, pr=rig.pr.number, head_sha=new, base_sha=rig.base,
+        repo=config.repo_key,
+        watch_id=config.id,
+        pr=rig.pr.number,
+        head_sha=new,
+        base_sha=rig.base,
     ).fetchall()
 
 

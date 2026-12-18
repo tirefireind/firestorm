@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import subprocess
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -26,8 +27,9 @@ from firestorm.bundles.mirror import mirror, mirror_text, self_graph
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.watch import commands
-from firestorm.watch.forgejo import ForgejoError
-from firestorm.watch.rebase import TaskCatchUp
+from firestorm.watch.checkout import CheckoutError
+from firestorm.watch.forgejo import Forgejo, ForgejoError
+from firestorm.watch.rebase import AutoRebaseResult, GitRebase, TaskCatchUp
 from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records
@@ -199,12 +201,509 @@ def test_prime_replays_only_approved_failed_topics_even_after_no_change(
     rig.forgejo.pulls[pr.number] = pr
     rig.forgejo.ci_states[pr.head_sha] = status
     attempts = []
-    monkeypatch.setattr(TaskCatchUp, "attempt", lambda self, p, *_: attempts.append(p) or True)
+    monkeypatch.setattr(TaskCatchUp, "_run", lambda self, p, *_: attempts.append(p) or AutoRebaseResult("noop", "test"))
     assert not rig.tick(1).get("fault")
     assert not attempts  # no approval
     rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", pr.head_sha)
     assert not rig.tick(2).get("fault")
     assert attempts == ([pr] if expected else [])
+    assert not rig.forgejo.merged
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "granted",
+        "ungranted",
+        "custom_export",
+        "pin_veto",
+        "ci_changed",
+        "late_ci",
+        "late_review",
+        "late_hold",
+        "protected",
+        "lease_lost",
+        "phased_late_ci",
+        "phased_late_hold",
+        "phased_late_draft",
+        "phased_selector_veto",
+        "final_pull_unavailable",
+        "phased_final_pull_unavailable",
+        "final_pull_forbidden",
+        "phased_review_unavailable",
+        "review_forbidden",
+        "ci_unavailable",
+        "base_ref_unavailable",
+        "hold_lookup_unavailable",
+        "phased_hold_lookup_unavailable",
+        "hold_write_unavailable",
+        "phased_hold_write_unavailable",
+        "ambiguous_push",
+        "phased_ambiguous_push",
+        "cleanup_unavailable",
+        "phased_cleanup_unavailable",
+        "phased_deferred_cleanup_unavailable",
+    ],
+)
+def test_supervisor_replays_topics_with_applied_catch_up_pin(tmp_path: Path, monkeypatch, case: str) -> None:
+    phased = case.startswith("phased_")
+    case = case.removeprefix("phased_")
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    path = tmp_path / "stormfile" / "Stormfile"
+    grants = "[]" if case == "ungranted" else '["sv-netauth"]'
+    export = "catch_up_v2" if phased else "retry_red_topic" if case == "custom_export" else "catch_up"
+    path.write_text(
+        path.read_text().replace(
+            "cl_prime = prime(",
+            f"cl_prime = prime(catch_up_jobs = {grants}, "
+            f'decisions = {{"catch_up": storm.machine_ref(":_pinned_catch_up.star", "{export}")}},',
+        )
+    )
+    # Preserve the applied policy across supervisor startup rather than resolving it from the host.
+    pin = path.parent / "_pinned_catch_up.star"
+    source = '''\
+"""Refresh a reviewed topic when newer trusted code may fix its failing checks."""
+
+Topic = storm.record(
+    job = "", pr = 0, head_sha = "", base_sha = "", merge_base = "",
+    head_ref = "", base_ref = "", approved = False, ci = "",
+)
+
+def assess(topic):
+    if not topic.approved:
+        return step.wait(turn = "reviewer", reason = "Waiting for approval at the topic head")
+    if topic.ci not in ["failure", "error"]:
+        return step.done(turn = "director", reason = "Keep green or pending heads unchanged")
+    return step.classical(turn = "author", action = "rebase", reason = "Retry failing checks on the newer base")
+
+catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], decision = True)
+'''
+    if phased:
+        source = (stormfile.DEFS / "catch_up.star").read_text()
+    elif case == "custom_export":
+        source = source.replace("catch_up", export)
+    if case == "pin_veto":
+        source = source.replace('action = "rebase"', 'action = "follow"')
+    pin.write_text(source)
+    install(build_stormfile(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    pin.unlink()
+    _register_applied_jobs(rig.web, tmp_path)
+    job = rig.service.job_id
+    commands.attach_minion(rig.web, job, "rebase", note="Enable safe topic rewrites", instance_root=tmp_path)
+    # A fresh supervisor uses the existing instance and applied bytes; no bundle is rebuilt on startup.
+    rig.service = rig.make(job)
+    rig.start()
+    if case in {"custom_export", "late_review", "selector_veto"}:
+        # Both protocols see the same exact-head approval. Only v2 uses the selector.
+        rig.service.bound = replace(rig.service.bound, review_verdicts=lambda *_: {})
+
+    repo = tmp_path / "remote"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Writer", "-c", "user.email=writer@example.test", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    topic = "arrdem/sv-netauth-1-task"
+    git("init", "--initial-branch=trunk")
+    git("commit", "--allow-empty", "-m", "Common ancestor")
+    fork = git("rev-parse", "HEAD")
+    git("switch", "-c", topic)
+    (repo / "topic").write_text("feature\n")
+    git("add", "topic")
+    git("commit", "-m", "Topic change")
+    head = git("rev-parse", "HEAD")
+    git("switch", "trunk")
+    git("commit", "--allow-empty", "-m", "Trusted base advance")
+    base = git("rev-parse", "HEAD")
+    pr = _merge_pull(31, author="claude", head_ref=topic, head_sha=head, base_ref="trunk", base_sha=base, merge_base=fork)
+    records = rig.service.work.records
+    records.add_task(job, title="Task", brief="Test", base="trunk", now=NOW, pr=pr.number)
+    records.close_task(job, 1, "no_change", "CI failed on the old base", NOW)
+    rig.web.register_pr_ownership(rig.service.config.repo_key, pr, job)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = "failure"
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", pr.head_sha)
+    rig.checkout.repo = repo / ".git"
+    rig.forgejo.branch_head = lambda name: git("rev-parse", f"refs/heads/{name}")
+    run = GitRebase.run
+    pushed = []
+    first_sweep = True
+    human_hold = "do not merge"
+    catch_up_hold = "firestorm:catch-up"
+    ci = rig.forgejo.ci
+    read_pull = rig.forgejo.pull
+    reviews = rig.forgejo.reviews
+    branch_head = rig.forgejo.branch_head
+    add_label = rig.forgejo.add_label
+    injected = False
+    held_reads = 0
+    fetches = 0
+    retryable_reads = {
+        "final_pull_unavailable", "review_unavailable", "ci_unavailable", "base_ref_unavailable", "hold_lookup_unavailable",
+    }
+    label_calls = []
+    no_second_attempt = {
+        "ambiguous_push", "final_pull_forbidden", "review_forbidden", "hold_write_unavailable",
+        "deferred_cleanup_unavailable",
+    }
+    terminal = no_second_attempt | {"protected", "lease_lost"}
+
+    publication_step = ("publication", "publish" if phased else "rebase")
+
+    def under_hold():
+        return catch_up_hold in rig.forgejo.pulls[pr.number].labels
+
+    def read_ci(revision):
+        nonlocal injected
+        if not injected and revision == head and under_hold():
+            injected = True
+            assert decisions[-1] == publication_step
+            if case == "late_hold":
+                add_label(pr.number, human_hold)
+            elif case == "late_draft":
+                rig.forgejo.pulls[pr.number] = replace(read_pull(pr.number), draft=True)
+            elif case == "late_ci":
+                rig.forgejo.ci_states[head] = "pending"
+            else:
+                raise ForgejoError("Cannot read CI", status=503)
+        return ci(revision)
+
+    def pull_at_fence(number):
+        nonlocal injected, held_reads
+        live = read_pull(number)
+        if number == pr.number and under_hold():
+            held_reads += 1
+            if held_reads == 2 and first_sweep:
+                assert decisions[-1] == publication_step and not pushed
+                injected = True
+                status = 403 if case == "final_pull_forbidden" else 503
+                raise ForgejoError("Cannot read the pull at the final fence", status=status)
+        return live
+
+    def read_reviews(number):
+        nonlocal injected
+        if number == pr.number and under_hold() and first_sweep and not injected:
+            injected = True
+            assert decisions[-1] == publication_step and not pushed
+            if case == "late_review":
+                rig.forgejo.review(number, "claude-reviewer", "REQUEST_CHANGES", head)
+            else:
+                raise ForgejoError("Cannot read reviews", status=403 if case == "review_forbidden" else 503)
+        return reviews(number)
+
+    def read_branch(name):
+        nonlocal injected
+        if name == "trunk" and under_hold() and first_sweep:
+            injected = True
+            raise ForgejoError("Cannot read the base ref", status=503)
+        return branch_head(name)
+
+    uncertain_release = case in {"cleanup_unavailable", "deferred_cleanup_unavailable"}
+    if case in {"hold_lookup_unavailable", "hold_write_unavailable"} or uncertain_release:
+        # Exercise the production label adapter while the rest of the rig uses the local Git repository.
+        label_id = rig.forgejo.label_id(catch_up_hold)
+        label_api = Forgejo("https://forge.invalid", "test/repo", "test")
+        issue_labels = f"/repos/test/repo/issues/{pr.number}/labels"
+
+        def label_request(method, path, *, query=None, body=None):
+            nonlocal injected
+            label_calls.append(method)
+            if method == "GET":
+                assert path == "/repos/test/repo/labels"
+                assert query == {"limit": 50, "page": 1}
+                if case == "hold_lookup_unavailable" and first_sweep:
+                    assert decisions[-1] == publication_step and not under_hold() and not pushed
+                    injected = True
+                    raise ForgejoError("Cannot resolve the catch-up label", status=503)
+                return [{"name": catch_up_hold, "id": label_id}]
+            if method == "POST":
+                assert path == issue_labels and body == {"labels": [label_id]}
+                live = read_pull(pr.number)
+                rig.forgejo.pulls[pr.number] = replace(live, labels=(catch_up_hold,))
+                if case == "hold_write_unavailable":
+                    injected = True
+                    raise ForgejoError("Hold acquisition was not acknowledged", status=503)
+                return None
+            assert method == "DELETE" and path == f"{issue_labels}/{label_id}"
+            if uncertain_release:
+                assert bool(pushed) == (case == "cleanup_unavailable")
+                injected = True
+                raise ForgejoError("Hold release was not acknowledged", status=503)
+            live = read_pull(pr.number)
+            rig.forgejo.pulls[pr.number] = replace(live, labels=())
+            return None
+
+        monkeypatch.setattr(label_api, "_call", label_request)
+        monkeypatch.setattr(rig.forgejo, "label_id", label_api.label_id)
+        monkeypatch.setattr(rig.forgejo, "add_label", label_api.add_label)
+        monkeypatch.setattr(rig.forgejo, "remove_label", label_api.remove_label)
+
+    if case in ("late_hold", "late_draft", "late_ci", "ci_unavailable", "deferred_cleanup_unavailable"):
+        monkeypatch.setattr(rig.forgejo, "ci", read_ci)
+    if case in ("final_pull_unavailable", "final_pull_forbidden"):
+        monkeypatch.setattr(rig.forgejo, "pull", pull_at_fence)
+    if case in ("review_unavailable", "review_forbidden", "late_review"):
+        monkeypatch.setattr(rig.forgejo, "reviews", read_reviews)
+    if case == "base_ref_unavailable":
+        monkeypatch.setattr(rig.forgejo, "branch_head", read_branch)
+
+    def writable_branch_head(name):
+        if case == "protected" and under_hold():
+            return None
+        return rig.forgejo.branch_head(name)
+
+    rig.forgejo.writable_branch_head = writable_branch_head
+
+    def local_transport(self, *args, **kwargs):
+        nonlocal fetches
+        if args[0] == "fetch":
+            fetches += 1
+        if args[0] == "push":
+            pushed.append(args)
+            if case == "ambiguous_push":
+                raise CheckoutError("Git push acknowledgement was lost")
+            if case == "lease_lost":
+                git("update-ref", f"refs/heads/{topic}", fork, head)
+        if args[0] == "merge-tree" and case == "ci_changed" and first_sweep:
+            rig.forgejo.ci_states[head] = "pending"
+        if args[0] in ("fetch", "push"):
+            args = tuple(repo.as_uri() if arg.startswith("https://") else arg for arg in args)
+            kwargs["credentials"] = None
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitRebase, "run", local_transport)
+    store = rig.service.store
+    record = store.record_decision
+    decisions = []
+
+    def record_decision(watch, entity, revision, trace, now, **kwargs):
+        if kwargs.get("decision_slot") == "catch_up":
+            assert (entity, revision, trace.chart) == ("pr:31", head, export)
+            assert json.loads(trace.definition)["source"] == source
+            if not phased:
+                assert json.loads(trace.observation_json)["facts"] == {
+                    "job": job, "pr": 31, "head_sha": head, "base_sha": base, "merge_base": fork,
+                    "head_ref": topic, "base_ref": "trunk", "approved": True, "ci": "failure",
+                }
+            decisions.append((kwargs["phase"], trace.action))
+        record(watch, entity, revision, trace, now, **kwargs)
+
+    monkeypatch.setattr(store, "record_decision", record_decision)
+    assert rig.service.bound.target["decisions"]["catch_up"]["name"] == export
+    sweep = rig.tick(1)
+    assert not sweep.get("fault"), sweep
+    expected = [] if case == "ungranted" else [("settled", "follow" if case == "pin_veto" else "rebase")]
+    if case == "selector_veto":
+        expected = [("scope", "observe"), ("settled", "follow")]
+    elif phased:
+        expected = [
+            ("scope", "observe"),
+            ("settled", "rebase"),
+            publication_step,
+            ("result", "next_sweep" if case == "cleanup_unavailable" else "follow"),
+        ]
+    elif case not in ("ungranted", "pin_veto", "ci_changed"):
+        expected.append(("publication", "rebase"))
+    assert decisions == expected
+    if case in retryable_reads | {
+        "late_ci", "late_hold", "late_draft", "final_pull_forbidden", "review_forbidden", "hold_write_unavailable",
+        "cleanup_unavailable", "deferred_cleanup_unavailable", "late_review",
+    }:
+        assert injected
+    succeeded = case in ("granted", "custom_export", "cleanup_unavailable")
+    assert len(pushed) == int(succeeded or case in ("lease_lost", "ambiguous_push"))
+    if case == "hold_write_unavailable" or uncertain_release:
+        assert rig.forgejo.pull(pr.number).labels == (catch_up_hold,)
+    else:
+        assert rig.forgejo.pull(pr.number).labels == ((human_hold,) if case == "late_hold" else ())
+    if case == "hold_lookup_unavailable":
+        assert label_calls == ["GET"]
+    if case == "hold_write_unavailable":
+        assert label_calls == ["GET", "POST"]
+
+    def attempt():
+        return store.q.exact_auto_rebase_attempt(
+            repo=rig.service.config.repo_key, pr=pr.number, head_sha=head, base_sha=base,
+        )
+
+    if case == "late_review":
+        assert attempt().outcome == "noop"  # The under-hold recheck saw a newer blocking review.
+    if case in retryable_reads | {"ci_changed", "late_ci", "late_hold", "late_draft"}:
+        assert rig.forgejo.ci_states[head] == ("pending" if case in ("ci_changed", "late_ci") else "failure")
+        assert rig.forgejo.branch_head(topic) == head
+        assert rig.forgejo.branch_head("trunk") == base
+        assert attempt().outcome == "noop"
+        assert pr.number in records.followed(job)
+        first_sweep = False
+        if case == "late_hold":
+            rig.forgejo.remove_label(pr.number, human_hold)
+        elif case == "late_draft":
+            rig.forgejo.pulls[pr.number] = pr
+        else:
+            rig.forgejo.ci_states[head] = "failure"
+        sweep = rig.tick(2)
+        assert not sweep.get("fault"), sweep
+        if phased:
+            assert decisions == expected + [
+                ("scope", "observe"),
+                ("settled", "rebase"),
+                ("publication", "publish"),
+                ("result", "next_sweep"),
+            ]
+        else:
+            assert decisions == expected + [("settled", "rebase"), ("publication", "rebase")]
+        assert len(pushed) == 1
+        assert attempt().outcome == "rebased"
+        if case == "hold_lookup_unavailable":
+            assert label_calls == ["GET", "GET", "POST", "DELETE"]
+        succeeded = True
+
+    if pushed:
+        assert f"--force-with-lease=refs/heads/{topic}:{head}" in pushed[0]
+    new_head = rig.forgejo.branch_head(topic)
+    if succeeded:
+        assert new_head != head
+        assert git("rev-parse", f"{new_head}^") == base
+        assert git("show", f"{new_head}:topic") == "feature"
+        if first_sweep:
+            assert pr.number not in records.followed(job)  # The old review and CI cannot drive follow-up.
+    else:
+        assert new_head == (fork if case == "lease_lost" else head)
+        assert pr.number in records.followed(job)
+        if case in terminal:
+            assert attempt().outcome == "failed"  # These are not retryable evidence vetoes.
+    if case in no_second_attempt | {"cleanup_unavailable"}:
+        if case == "hold_write_unavailable" or uncertain_release:
+            # Simulate external removal of the marker while the pull API still reports the old pins.
+            rig.forgejo.pulls[pr.number] = replace(read_pull(pr.number), labels=())
+        first_attempt = attempt()
+        assert first_attempt.outcome == ("rebased" if succeeded else "failed")
+        assert not rig.tick(2).get("fault")
+        assert fetches == 1  # The old snapshot must not start a second Git replay.
+        assert len(pushed) == int(case in {"ambiguous_push", "cleanup_unavailable"})
+        assert attempt() == first_attempt
+        assert rig.forgejo.branch_head(topic) == new_head
+        if case == "hold_write_unavailable":
+            assert label_calls == ["GET", "POST"]
+        if uncertain_release:
+            assert label_calls == ["GET", "POST", "DELETE"]
+    assert rig.forgejo.branch_head("trunk") == base
+    assert not rig.forgejo.pull(pr.number).labels
+    assert not rig.forgejo.merged
+
+
+@pytest.mark.parametrize(
+    ("selection", "route", "scenario", "grant", "phases", "followed"),
+    [
+        ("follow", "follow", "conflict", True, ["scope", "settled"], True),
+        ("rebase", "follow", "conflict", True, ["scope", "settled", "prepare", "result"], True),
+        ("rebase", "follow", "conflict", False, ["scope", "settled", "result"], True),
+        ("rebase", "next_sweep", "conflict", True, ["scope", "settled", "prepare", "result"], False),
+        ("rebase", "next_sweep", "shared", True, ["scope", "settled", "result"], False),
+        ("rebase", "follow", "late_ci", True, ["scope", "settled", "prepare", "publication", "result"], True),
+        ("rebase", "follow", "rebased", True, ["scope", "settled", "prepare", "publication", "result"], False),
+    ],
+)
+def test_prime_catch_up_pin_owns_selection_and_outcome_routing(
+    tmp_path: Path,
+    monkeypatch,
+    selection,
+    route,
+    scenario,
+    grant,
+    phases,
+    followed,
+) -> None:
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    path = tmp_path / "stormfile" / "Stormfile"
+    grants = '["sv-netauth"]' if grant else "[]"
+    path.write_text(
+        path.read_text().replace(
+            "cl_prime = prime(",
+            f"cl_prime = prime(catch_up_jobs = {grants}, "
+            'decisions = {"catch_up": storm.machine_ref(":_catch_up.star", "catch_up_v2")},',
+        )
+    )
+    (path.parent / "_catch_up.star").write_text(f"""
+def assess(topic):
+    if topic.pr != 31:
+        return step.done(action = "follow")
+    if topic.phase == "scope":
+        return step.classical(action = "observe")
+    if topic.phase == "publication":
+        return step.classical(action = "publish" if topic.checks[0].status == "success" else "follow")
+    if topic.phase == "result":
+        return step.done(action = "{route}", reason = topic.effect.outcome + ": " + topic.effect.detail)
+    if topic.reviews or topic.checks[0].status != "success" or topic.tasks[0].state != "stopped":
+        fail("missing the raw topic observations")
+    return step.classical(action = "{selection}")
+
+catch_up_v2 = storm.machine(name = "catch_up_v2", entry = assess, decision = True)
+""")
+    install(build_stormfile(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    _register_applied_jobs(rig.web, tmp_path)
+    job = rig.service.job_id
+    commands.attach_minion(rig.web, job, "rebase", note="Allow safe topic rewrites", instance_root=tmp_path)
+    rig.start()
+    pr = _merge_pull(
+        31,
+        author="claude",
+        head_ref="arrdem/sv-netauth-1-task",
+        base_ref="trunk",
+        base_sha="b" * 40,
+        merge_base="a" * 40,
+    )
+    work = rig.service.work
+    work.records.add_task(job, title="Task", brief="Test", base="trunk", now=NOW, pr=pr.number)
+    work.records.close_task(job, 1, "stopped", "Stopped by the operator", NOW)
+    rig.web.register_pr_ownership(rig.service.config.repo_key, pr, job)
+    rig.forgejo.pulls[pr.number] = pr
+    if scenario == "shared":
+        rig.forgejo.pulls[32] = _merge_pull(32, head_ref="other-task", base_ref=pr.head_ref)
+    rig.forgejo.pulls[40] = _merge_pull(40, head_ref="unrelated-topic")
+    events, unrelated, effects = [], [], []
+    record = rig.service.store.record_decision
+
+    def record_phase(watch, entity, head, trace, now, **kwargs):
+        if kwargs.get("decision_slot") == "catch_up":
+            if entity == "pr:31":
+                events.append(kwargs["phase"])
+                if kwargs["phase"] == "result":
+                    effects.append(json.loads(trace.observation_json)["facts"]["effect"])
+            elif entity == "pr:40":
+                unrelated.append(kwargs["phase"])
+        record(watch, entity, head, trace, now, **kwargs)
+
+    def prepare(self, topic, protected, _now):
+        events.append("prepare")
+        if scenario == "conflict":
+            return AutoRebaseResult("conflict", "Git reported a conflict")
+        if scenario == "late_ci":
+            rig.forgejo.ci_states[pr.head_sha] = "pending"
+            with self._publication(topic, protected):
+                pytest.fail("the chart must veto the prepared replay using newly observed CI")
+        assert self.authorize_publication(topic)
+        return AutoRebaseResult("rebased", "Git updated the topic head", "c" * 40)
+
+    monkeypatch.setattr(rig.service.store, "record_decision", record_phase)
+    monkeypatch.setattr(TaskCatchUp, "_run", prepare)
+    asyncio.run(work._follow_pulls(NOW))
+    assert events == phases
+    if not grant:
+        assert effects == [
+            {"outcome": "refused", "detail": "the job has no supervised catch-up grant", "head_sha": None}
+        ]
+    elif selection == "rebase":
+        [effect] = effects
+        assert effect["outcome"] == {"shared": "refused", "late_ci": "deferred"}.get(scenario, scenario)
+    assert unrelated == ["scope"]  # This pull is not in the legacy follow set.
+    assert not rig.forgejo.labelled
+    assert (31 in work.records.followed(job)) == followed
     assert not rig.forgejo.merged
 
 

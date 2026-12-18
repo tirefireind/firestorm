@@ -45,6 +45,9 @@ _LEGACY_ROLES: dict[str, dict[str, tuple[str, ...]]] = {
 #: A prime's Ref attrs, and the minion a storm must have attached for each to stand.
 _LEGACY_ATTACHMENTS = {"minion_ref": "mend", "rebase_ref": "rebase"}
 
+# This reserved machine name opts the catch_up slot into the phased host protocol.
+CATCH_UP_V2 = "catch_up_v2"
+
 
 def adapter(target: dict[str, Any]) -> str | None:
     """The host capability selected by a rule. Read manifests written before capability declarations."""
