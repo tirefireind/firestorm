@@ -15,6 +15,7 @@ Landing = storm.record(
     base_ref = "",
     base_sha = "",
     owner = "",
+    owner_is_conversation = False,
     delivery = "director",
     owner_policy = "",
     open = False,
