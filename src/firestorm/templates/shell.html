@@ -10,7 +10,6 @@
 <nav class="sidebar-projects" data-refresh="/api/sidebar?{{ sidebar_context|default({})|urlencode }}">
 {% include "sidebar_projects.html" -%}
 </nav>
-{% if live_job %}<div class="sidebar-session-parking" hidden></div>{% endif %}
 <footer class="sidebar-foot">
   <nav class="sidebar-foot-nav" aria-label="Console pages">
     {% for label, url in [('Scoreboard', '/scoreboard'), ('Projects', '/projects'), ('Storms', '/jobs'), ('Events', '/events'), ('Fish tanks', '/tanks'), ('Instance', '/instance')] %}

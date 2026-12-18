@@ -24,3 +24,33 @@ def decode_text(data: bytes) -> str:
     if any((ord(char) < 32 and char not in "\t\n\r\f") or 127 <= ord(char) <= 159 for char in text):
         raise ValueError("text attachments must contain valid UTF-8 text, not binary data")
     return text
+
+
+def attachment_refs(refs: object) -> list[dict[str, object]]:
+    """Saved attachments a launch hands its first prompt: each a content-addressed artifact, by reference."""
+    if not isinstance(refs, list) or len(refs) > MAX_ATTACHMENTS:
+        raise ValueError(f"attach up to {MAX_ATTACHMENTS} files")
+    checked = []
+    for ref in refs:
+        if not isinstance(ref, dict) or set(ref) != {"id", "name", "mime_type", "size", "sha256"}:
+            raise ValueError("an attachment is an id, name, mime_type, size and sha256")
+        mime, digest, name, size = ref["mime_type"], ref["sha256"], ref["name"], ref["size"]
+        suffix = IMAGE_SUFFIXES.get(mime) if isinstance(mime, str) else None
+        if suffix is None and isinstance(mime, str):
+            suffix = next(
+                (key for key, value in TEXT_SUFFIXES.items() if value == mime and ref["id"].endswith(key)), None
+            )
+        if (
+            suffix is None
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+            or ref["id"] != digest + suffix
+            or not isinstance(name, str)
+            or not 0 < len(name) <= 180
+            or type(size) is not int
+            or not 0 <= size <= MAX_IMAGE_BYTES
+        ):
+            raise ValueError("an attachment names a saved artifact by its content hash")
+        checked.append(dict(ref))
+    return checked

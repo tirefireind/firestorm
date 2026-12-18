@@ -56,7 +56,7 @@ from firestorm.instance import load_policy
 from firestorm.labels import FINDING_QUALITY_NAMESPACE, LABEL_FILTERS, QUALITY_LABELS
 from firestorm.lookout import Lookout
 from firestorm.mailbox_view import snapshot as mailbox_snapshot
-from firestorm.navigation import CONVERSATION_END_STATES, navigation, project_home_url
+from firestorm.navigation import CONVERSATION_END_STATES, COORDINATORS, ROLE_NAMES, navigation, project_home_url
 from firestorm.overview import render_task_graph, sparkline
 from firestorm.overview import task_queue as build_task_queue
 from firestorm.runtime.attachments import (
@@ -423,11 +423,13 @@ class Runtime:
                 status = "uncertain"
             updated = self.store.finish_session_message_delivery(key, status, session_id=session_id)
             if updated and status != item.status:
+                # The send's own key, so the page's ghost of a queued message shows what became of it.
                 await self.emit(
                     session_id,
                     "delivery",
                     status=status,
                     detail="Pi RPC command result recorded by the activation runner",
+                    command_id=key,
                 )
 
     async def _deliver_pending_continuations(self, session_id: str, client: RunnerClient) -> None:
@@ -1021,11 +1023,15 @@ class Runtime:
             except RunnerRejected as exc:
                 status = "rejected"
                 error = str(exc)
-                await self.emit(session_id, "delivery", status=status, detail=error)
+                await self.emit(session_id, "delivery", status=status, detail=error, command_id=key)
             except (OSError, ConnectionError, RuntimeError) as exc:
                 status = "uncertain"
                 await self.emit(
-                    session_id, "delivery", status=status, detail=f"runner outcome could not be confirmed: {exc}"
+                    session_id,
+                    "delivery",
+                    status=status,
+                    detail=f"runner outcome could not be confirmed: {exc}",
+                    command_id=key,
                 )
             self.store.q.set_session_message_status(status=status, idempotency_key=key)
             self.store.db.commit()
@@ -1046,7 +1052,8 @@ class Runtime:
         await self.emit(session_id, "delivery", status="observed", detail="runner journal observed the owner message")
         return {"status": "observed", "duplicate": False}
 
-    def _save_uploads(self, session_id: str, uploads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _save_uploads(self, session_id: str | None, uploads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Check and keep uploads as content-addressed artifacts; with no session yet, keep only the files."""
         if not isinstance(uploads, list) or len(uploads) > MAX_ATTACHMENTS:
             raise ValueError("attach up to four files per message")
         result = []
@@ -1094,15 +1101,16 @@ class Runtime:
                 temp.write_bytes(data)
                 os.chmod(temp, 0o600)
                 os.replace(temp, path)
-            self.store.q.record_artifact(
-                id=artifact_id,
-                session_id=session_id,
-                name=name,
-                mime_type=mime_type,
-                size=len(data),
-                sha256=digest,
-                path=str(path),
-            )
+            if session_id is not None:
+                self.store.q.record_artifact(
+                    id=artifact_id,
+                    session_id=session_id,
+                    name=name,
+                    mime_type=mime_type,
+                    size=len(data),
+                    sha256=digest,
+                    path=str(path),
+                )
             result.append(
                 {
                     "id": artifact_id,
@@ -1159,7 +1167,7 @@ async def sidebar_fragment(request: Request) -> HTMLResponse:
         conversation_id=query.get("conversation"),
         project_home=query.get("project_home"),
     )
-    response = render("sidebar_projects.html", nav=nav, live_job=bool(job_id) and query.get("live") == "1")
+    response = render("sidebar_projects.html", nav=nav)
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1817,13 +1825,26 @@ def _standalone_url(job_id: str) -> str | None:
     return f"/conversations/{quote(conversation['id'], safe='')}" if conversation else None
 
 
-def _storm_sidebar(job_id: str, *, live_job: bool = False) -> dict[str, Any]:
-    # Only the overview runs the live session feed. Subpages keep their static
-    # session links when the sidebar fragment refreshes.
-    context = {"job": job_id}
-    if live_job:
-        context["live"] = "1"
-    return {"nav": navigation(runtime.store, job_id=job_id), "sidebar_context": context, "live_job": live_job}
+def _storm_prime(job_id: str) -> dict[str, str] | None:
+    """The storm's coordinator, for its own tab: the sidebar's storm entry stands for it, so it gets
+    no row there. Linked by its agent, which follows it through restarts, else by its session."""
+    coordinators = [s for s in runtime.store.sessions(job_id) if s["persona"] in COORDINATORS]
+    if not coordinators:
+        return None
+    newest = max(coordinators, key=lambda s: str(s["started_at"] or ""))
+    return {
+        "ref": newest["agent_id"] or newest["agent_name"] or newest["id"],
+        "label": ROLE_NAMES.get(newest["persona"], newest["persona"]).capitalize(),
+    }
+
+
+def _storm_sidebar(job_id: str) -> dict[str, Any]:
+    # Every storm's agents are the sidebar's own rows, refreshed when their badges change.
+    return {
+        "nav": navigation(runtime.store, job_id=job_id),
+        "sidebar_context": {"job": job_id},
+        "prime": _storm_prime(job_id),
+    }
 
 
 def _sidebar_job_sessions(job_id: str, job_state: str | None) -> list[dict[str, Any]]:
@@ -1888,7 +1909,7 @@ async def job_view(request: Request) -> HTMLResponse:
         ledgers=ledgers,
         task_queue=queue,
         consultation=runtime.store.consultation(job_id),
-        **_storm_sidebar(job_id, live_job=True),
+        **_storm_sidebar(job_id),
     )
 
 
@@ -2410,6 +2431,12 @@ async def _session_pane(
     tool_cancel_available = False
     tool_timeouts = {}
     chat_model = runtime.store.latest_chat_model(session_id)
+    configured = (
+        runtime.store.conversation_configuration(job["id"]) or runtime.store.storm_configuration(job["id"])
+        if session["task_ref"] == f"goal:{job['id']}"
+        else None
+    )
+    compact_at_tokens = (configured or {}).get("options", {}).get("compact_at_tokens")
     if session["status"] == "running" and (runner := runtime.runner_client(session_id)):
         try:
             # Optional metadata must not hold up the stored transcript or console controls.
@@ -2417,6 +2444,7 @@ async def _session_pane(
             tool_cancel_available = "cancel_tool_call" in snapshot.get("capabilities", [])
             tool_timeouts = snapshot.get("tool_timeouts", {})
             chat_model = snapshot.get("chat_model") or chat_model
+            compact_at_tokens = snapshot.get("compact_at_tokens")
         except (OSError, RuntimeError):
             pass
     label_subjects = [{"kind": "session", "ref": session_id, "title": "Session"}]
@@ -2440,12 +2468,19 @@ async def _session_pane(
         "tool_cancel_available": tool_cancel_available,
         "tool_timeouts": tool_timeouts,
         "chat_model": chat_model,
+        "compact_at_tokens": compact_at_tokens,
+        "chat_settings_live": session["status"] == "running",
         "activity": activity,
         "live": session["status"] == "running",
         "parked": session["status"] in {"hibernating", "hibernated"},
         "messageable": session["status"] == "running"
         or (session["status"] in {"hibernating", "hibernated"} and not runtime.store.conversation_closed(job["id"])),
         "focus_event": focus_event,
+        "queued_sends": [
+            {"key": m.idempotency_key, "text": m.message}
+            for m in runtime.store.pending_session_messages(session_id)
+            if m.status == "queued"
+        ],
         "focused_consultation": focused,
         "consultation": pending_question,
     }
@@ -2819,6 +2854,41 @@ async def send_message(request: Request) -> JSONResponse:
     return JSONResponse(result, status_code=409 if result.get("status") == "rejected" else 200)
 
 
+async def session_chat_settings(request: Request) -> JSONResponse:
+    """The director changes a live session's model, effort or compaction threshold. Pi and Firestorm's Pi
+    extension apply them, and a head's settings keep them, so the session resumes with them too."""
+    session_id = request.path_params["session_id"]
+    session = runtime.store.session(session_id)
+    if not session or session["status"] != "running":
+        return JSONResponse({"error": "Send a message to wake the session first."}, status_code=409)
+    runner = runtime.runner_client(session_id)
+    if not runner:
+        return JSONResponse({"error": "runner is unavailable"}, status_code=409)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or not body or set(body) - {"model", "thinking", "compact_at_tokens"}:
+            raise ValueError("change the model, the effort or the compaction threshold")
+        if "model" in body:
+            model = body["model"]
+            selected = {key: model.get(key) for key in ("provider", "model")} if isinstance(model, dict) else None
+            if selected not in await runtime.pi_models.available():
+                raise ValueError("The selected model is unavailable in Pi")
+            body["model"] = selected
+        result = await runner.chat_settings(body)
+    except (ValueError, TypeError, RunnerRejected, OSError, ConnectionError, RuntimeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    applied = {"chat_model": result.get("chat_model"), "compact_at_tokens": result.get("compact_at_tokens")}
+    # A model change is kept by the store from its chat_model_changed event (as for /model); the
+    # threshold, Firestorm's own, is kept here for a head that resumes.
+    job_id = session["job_id"]
+    if "compact_at_tokens" in body and session["task_ref"] == f"goal:{job_id}":
+        try:
+            runtime.store.keep_chat_settings(job_id, {"compact_at_tokens": applied["compact_at_tokens"]})
+        except (ValueError, sqlite3.Error) as exc:
+            return JSONResponse({**applied, "warning": f"applied, but not kept for a resume: {exc}"})
+    return JSONResponse(applied)
+
+
 async def cancel_tool_call(request: Request) -> JSONResponse:
     session_id = request.path_params["session_id"]
     session = runtime.store.session(session_id)
@@ -3044,7 +3114,8 @@ async def notifications_websocket(ws: WebSocket) -> None:
             previous = fingerprint
             frames.append({"type": "notifications", "items": items})
         if sidebar:
-            attention = Counter(item["job_id"] for item in items)
+            # By agent, not only by storm: each agent's row carries its own count.
+            attention = Counter((item["job_id"], item["session_id"]) for item in items)
             entries = runtime.store.sidebar_entries(), attention
             if entries != previous_sidebar:
                 previous_sidebar = entries
@@ -3270,6 +3341,7 @@ app = Starlette(
         Route("/api/notifications/{notification_id}/read", notification_read, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", send_message, methods=["POST"]),
         Route("/api/sessions/{session_id}/tools/cancel", cancel_tool_call, methods=["POST"]),
+        Route("/api/sessions/{session_id}/chat-settings", session_chat_settings, methods=["POST"]),
         Route("/api/artifacts/{artifact_id}", artifact),
         WebSocketRoute("/ws/sessions/{session_id}", websocket),
         WebSocketRoute("/ws/jobs/{job_id}/sessions", job_sessions_websocket),

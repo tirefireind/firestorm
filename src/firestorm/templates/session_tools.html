@@ -1,1 +1,3 @@
-<label class="chat-tools-toggle" for="tools-mode">Tools <select id="tools-mode" aria-label="Tool display mode"><option value="hidden">Hidden</option><option value="count" selected>Count</option><option value="shown">Shown</option></select></label>
+{#- How the log shows tool calls: a row of buttons, the pressed one current. session_pane.html reads and
+    sets it like a select (its value, its change event) and keeps the choice per browser. -#}
+<div id="tools-mode" class="tools-mode" role="group" aria-label="Tool calls" data-mode="count">{% for mode, label in [('hidden', 'Hidden'), ('count', 'Count'), ('shown', 'Shown')] %}<button type="button" data-mode="{{ mode }}" aria-pressed="{{ 'true' if mode == 'count' else 'false' }}">{{ label }}</button>{% endfor %}</div>

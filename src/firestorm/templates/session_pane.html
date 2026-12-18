@@ -1,10 +1,15 @@
 <section id="session-pane" class="session-pane" aria-label="Session transcript" data-session-id="{{ session_pane.session['id'] }}">
-{% include "session_labels.html" %}
+{#- Grading a review's findings (labels.py): only a critic's session has findings to grade. -#}
+{% if session_pane.session['persona'] == 'critic' %}{% include "session_labels.html" %}{% endif %}
 <div class="log-shell">
   <div id="events" class="chat-log" aria-label="Conversation" aria-live="polite">
     <button id="load-earlier" type="button" {% if not session_pane.has_earlier %}hidden{% endif %}>↑ Load earlier events</button>
     <p id="tool-count" class="delivery" hidden></p>
     <div id="pending-tools" aria-label="Pending tool calls" hidden></div>
+    {# Your messages Pi has not logged yet, ghosted; then the composer's other notices. Both stay in the log, never in the box, where they would move its buttons. #}
+    <div id="pending-sends" aria-label="Messages not yet logged"></div>
+    <p id="composer-status" class="send-status" role="status" aria-live="polite"></p>
+    {#- What the conversation waits on comes after its newest entry, the last thing in the log. -#}
     {% if conversation_waits is defined %}{{ conversation_waits }}{% endif %}
   </div>
   <button id="jump-bottom" class="jump-bottom" type="button" aria-label="Jump to bottom" title="Jump to bottom" hidden>
@@ -23,8 +28,6 @@
 <div id="session-runtime">
 {% if session_pane.messageable %}
 {% if session_pane.parked %}<p class="muted">Pi is hibernated. Send a message to resume the conversation.</p>{% endif %}
-{% set model = session_pane.chat_model %}
-{% set effort_word = {'xhigh': 'x-high'}.get(model.thinking, model.thinking) if model else none %}
 <form id="composer" class="chat-input composer-box drop-zone">
   <div id="attachment-tray" class="attachment-tray" aria-live="polite" hidden></div>
   <div class="slash-composer">
@@ -35,7 +38,7 @@
     <button id="choose-files" class="composer-attach" type="button" aria-label="Attach files" title="Attach images, Markdown, or other UTF-8 text · up to 4 files · 512 KiB per text file (or paste or drop files on the box)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></button>
     <input id="attachment-files" type="file" accept="{{ (upload_images + upload_text_suffixes)|join(',') }}" multiple hidden>
     <p id="live-state" class="live-indicator">Connecting event feed…</p>
-    <span id="chat-model" class="chat-model" title="{% if model %}{{ model.provider }}/{{ model.model }}{% if model.thinking %} · {{ 'extra high' if model.thinking == 'xhigh' else model.thinking }} effort{% endif %}{% endif %}" aria-live="polite"{% if not model %} hidden{% endif %}>{% if model %}{{ model.model }}{% if effort_word %} · {{ effort_word }}{% endif %}{% endif %}</span>
+    {% with cs_model=session_pane.chat_model, cs_compact=session_pane.compact_at_tokens, cs_live=session_pane.chat_settings_live %}{% include "chat_settings.html" %}{% endwith %}
     <svg id="context-ring" class="context-ring" viewBox="0 0 20 20" role="img" aria-label="Context usage loading">
       <title id="context-ring-title">Context usage loading</title>
       <circle class="context-ring-track" cx="10" cy="10" r="8"/>
@@ -43,7 +46,6 @@
     </svg>
     <button id="send" type="submit" class="composer-send" aria-label="Send message" title="Send message"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M4.5 9.5 10 4l5.5 5.5"/></svg></button>
   </div>
-  <p id="composer-status" class="muted" role="status" aria-live="polite"></p>
 </form>
 {% elif not session_pane.parked %}
 <p id="live-state" class="muted">Runtime state is unknown. Live observations will appear if the runner reconnects; messaging waits for dispatcher reconciliation.</p>
@@ -55,7 +57,7 @@
   <button id="session-catch-up-retry" type="button" hidden>Retry transcript catch-up</button>
 </p>
 </section>
-{% if session_pane.messageable %}<script type="module" src="/app/slash_complete.js"></script>{% endif %}
+{% if session_pane.messageable %}<script type="module" src="/app/slash_complete.js"></script><script src="/app/composer_files.js?v={{ app_asset_version }}"></script><script src="/app/sheets.js?v={{ app_asset_version }}"></script><script src="/app/chat_settings.js?v={{ app_asset_version }}"></script>{% endif %}
 <script id="session-pane-script">
 const sessionPane = (() => {
 const pane = document.querySelector('#session-pane');
@@ -65,20 +67,23 @@ let liveBubble=null,liveText='',initializing=true,feedConnected=false;
 let archived={{ archived|tojson }};
 let displayedActivity={{ session_pane.activity|tojson }};
 const liveState=pane.querySelector('#live-state');
+// iOS pans the whole page up to put the keyboard under a text box, and can leave it panned once the
+// keyboard goes: the bar off the top, a keyboard-sized gap under the composer. A page with a chat in
+// it is screen-sized and only its log scrolls, so a page scroll with no text box focused is that pan.
+const typing=()=>document.activeElement?.matches('input,textarea,select,[contenteditable]');
+function unpan(){if(!typing()&&getComputedStyle(document.body).overflowY==='hidden'&&(window.scrollY||window.scrollX))window.scrollTo(0,0)}
+window.visualViewport?.addEventListener('resize',unpan);
+window.addEventListener('scroll',unpan,{passive:true});
+document.addEventListener('focusout',()=>setTimeout(unpan,100));
+document.addEventListener('visibilitychange',unpan);
 function workingFor(){const since=Date.parse(displayedActivity?.since||'');return Number.isFinite(since)?` · ${formatToolDuration((Date.now()-since)/1000)}`:''}
 function renderLiveState(){if(archived||!liveState)return;liveState.dataset.connected=String(feedConnected);liveState.dataset.phase=displayedActivity.phase;liveState.textContent=`${displayedActivity.label}${workingFor()}`;liveState.title=(feedConnected?'Event feed connected':'Event feed reconnecting')+(displayedActivity?.since?` · working since ${displayedActivity.since}`:'')}
 renderLiveState();setInterval(()=>{if(displayedActivity?.since)renderLiveState()},1000);
 const contextRing=pane.querySelector('#context-ring'),contextFill=pane.querySelector('#context-ring-fill');
 let contextRefreshPending=false,contextRevision=0;
-const modelStatus=pane.querySelector('#chat-model');
-function showChatModel(model){
- if(!model?.provider||!model?.model)return;
- const effort=model.thinking==='xhigh'?'extra high':model.thinking;
- const label=model.model+(model.thinking?' · '+(model.thinking==='xhigh'?'x-high':model.thinking):'');
- if(modelStatus.textContent!==label)modelStatus.textContent=label;
- modelStatus.title=model.provider+'/'+model.model+(effort?' · '+effort+' effort':'');
- modelStatus.hidden=false;
-}
+// The composer's model chip; it exists only where the chat takes messages.
+let chatSettings=null;
+function showChatModel(model,compactAt){chatSettings?.show(model,compactAt)}
 function showContextUsage(usage){
  if(!contextRing)return;
  const tokens=usage?.tokens,windowSize=usage?.context_window,percent=usage?.percent;
@@ -92,7 +97,7 @@ async function refreshContextUsage(){
  if(archived||!contextRing||contextRefreshPending||document.hidden)return;
  contextRefreshPending=true;
  const revision=contextRevision;
- try{const response=await fetch('/api/sessions/{{ session_pane.session['id']|urlencode }}/context-usage',{cache:'no-store'});const data=await response.json();if(revision===contextRevision){showContextUsage(response.ok?data.context_usage:null);showChatModel(data.chat_model)}}
+ try{const response=await fetch('/api/sessions/{{ session_pane.session['id']|urlencode }}/context-usage',{cache:'no-store'});const data=await response.json();if(revision===contextRevision){showContextUsage(response.ok?data.context_usage:null);showChatModel(data.chat_model,'compact_at_tokens' in data?data.compact_at_tokens:undefined)}}
  catch{if(revision===contextRevision)showContextUsage(null)}finally{contextRefreshPending=false;if(revision!==contextRevision)void refreshContextUsage()}
 }
 if(contextRing){void refreshContextUsage();setInterval(refreshContextUsage,15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshContextUsage()})}
@@ -278,6 +283,17 @@ function scrollBottom(){box.scrollTop=box.scrollHeight;updateJump()}
 jump?.addEventListener('click',()=>{holdFocus=false;scrollBottom()});
 const toolsMode=document.querySelector('#tools-mode'),toolCount=pane.querySelector('#tool-count'),pendingTools=pane.querySelector('#pending-tools');
 const toolsPreference='firestorm.toolsMode';
+// The modes are a row of buttons (session_tools.html), read and set like a select: its value is the
+// pressed button's mode, and pressing another one changes it.
+if(!('value' in toolsMode))Object.defineProperty(toolsMode,'value',{
+ get(){return this.dataset.mode},
+ set(mode){this.dataset.mode=mode;for(const button of this.querySelectorAll('[data-mode]'))button.setAttribute('aria-pressed',String(button.dataset.mode===mode))},
+});
+toolsMode.addEventListener('click',event=>{
+ const button=event.target.closest?.('[data-mode]');
+ if(!button||button.dataset.mode===toolsMode.value)return;
+ toolsMode.value=button.dataset.mode;toolsMode.dispatchEvent(new Event('change'));
+});
 try {
  const saved=localStorage.getItem(toolsPreference);
  if (['hidden','count','shown'].includes(saved)) toolsMode.value=saved;
@@ -296,17 +312,37 @@ function renderToolCount(){
  const label=trailingToolCalls?`${trailingToolCalls} tool call${trailingToolCalls===1?'':'s'}`:'';
  if(toolCount.textContent!==label)toolCount.textContent=label
 }
-// The same technical entries are hidden in both Count and Hidden. Keep counting in every mode
-// so switching back to Count restores the trailing total without replaying the log.
+// Each run of tool calls between two entries keeps its count where it ran ("4 tool calls"), shown in
+// Count mode; the run still going is #tool-count, at the foot. The same technical entries are hidden
+// in both Count and Hidden. Keep counting in every mode so switching back to Count needs no replay.
+function toolRunMarker(calls){
+ const marker=document.createElement('p');marker.className='delivery tool-run';
+ marker.textContent=`${calls} tool call${calls===1?'':'s'}`;return marker
+}
 function insertLogEntry(node,before=null,toolStart=false){
  // Keep counts and pending calls after all transcript entries, including the streaming reply.
  box.insertBefore(node,before??toolCount);
  if(toolStart)node.dataset.toolStart='';
  if(before!==null||initializing)return;
  if(toolStart)trailingToolCalls++;
- else if(!node.classList.contains('event-status'))trailingToolCalls=0;
+ else if(!node.classList.contains('event-status')){
+   // This entry ends the run: its count stays behind, between the run and the entry.
+   if(trailingToolCalls)box.insertBefore(toolRunMarker(trailingToolCalls),node);
+   trailingToolCalls=0
+ }
  else return;
  renderToolCount()
+}
+// Draw every finished run's marker from the log itself: after the first load, and after a history
+// page, which can join a run already on screen.
+function markToolRuns(){
+ for(const old of box.querySelectorAll('.tool-run'))old.remove();
+ let calls=0;
+ for(let node=box.firstElementChild;node&&node!==toolCount;node=node.nextElementSibling){
+   if(node.classList.contains('event-status')){if(node.dataset.toolStart!==undefined)calls++;continue}
+   if(calls){box.insertBefore(toolRunMarker(calls),node);calls=0}
+ }
+ recountToolCalls()
 }
 function recountToolCalls(){
  trailingToolCalls=0;
@@ -373,6 +409,7 @@ function observeToolEvent(event){
 }
 function renderToolsMode(){
  box.classList.toggle('show-technical',toolsMode.value==='shown');
+ box.classList.toggle('count-tools',toolsMode.value==='count');
  renderToolCount();renderToolActivity()
 }
 toolsMode.addEventListener('change',()=>{
@@ -437,14 +474,51 @@ function renderAttachments(parent,attachments){
     caption.textContent=item.name||'Attachment';link.append(caption);parent.append(link);
   }
 }
+// A message on its way to Pi is drawn as itself, ghosted at the foot of the log with how far it got,
+// until Pi logs it and the real message takes its place; its delivery steps are not rows of their own.
+// Failed and uncertain deliveries stay rows. Keep the statuses in sync with DELIVERY_PROGRESS in store.py.
+const deliveryProgress=new Set(['queued','sending','saved','accepted','observed']);
+const pendingSends=pane.querySelector('#pending-sends');
+const sendLabels={queued:'Queued until the storm resumes',sending:'Sending…',saved:'Sent',accepted:'Sent',observed:'Sent',uncertain:'Delivery uncertain · check before retrying'};
+function labelGhost(node,status,detail=''){node.querySelector('.pending-label').textContent=detail||sendLabels[status]||status;node.classList.toggle('msg-error',status==='failed')}
+// A send's ghost is keyed by the send's own idempotency key. The runner logs every prompt it hands Pi
+// (owner_message for a send, from any tab; activation_prompt for the first) with its command_id, and
+// Pi logs their user messages in that order. So each user message settles the oldest prompt seen,
+// and its ghost if it has one, whatever its text: an attachment-only send has none to match. With no
+// prompt seen (a feed that reconnected late), a ghost falls back to matching its text.
+function ghostSend(label,status,key,text=label){
+ const node=chatMessage('user',label);node.classList.add('msg-pending');node.dataset.key=key||'';node.dataset.text=(text||'').trim();
+ const tag=document.createElement('span');tag.className='pending-label';node.querySelector('.msg-head').append(tag);
+ labelGhost(node,status);withLogScroll(()=>pendingSends.append(node));return node
+}
+const promptedKeys=[];
+function settleGhost(text){
+ const ghosts=[...pendingSends.children].filter(item=>!item.classList.contains('msg-error'));
+ if(promptedKeys.length){const key=promptedKeys.shift();ghosts.find(item=>item.dataset.key===key)?.remove();return}
+ // Pi's copy can carry attachment placeholders after the text, so match on the text it starts with.
+ const logged=text.trim();ghosts.find(item=>item.dataset.text&&logged.startsWith(item.dataset.text))?.remove()
+}
 // Keep historical no-entry cases in sync with _history_event_is_displayable in store.py.
 function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message==='object'?e.message:null;const role=e.role||m?.role;
+ if((e.type==='owner_message'||e.type==='activation_prompt')&&before===null&&!initializing&&e.command_id)promptedKeys.push(e.command_id);
+ // A delivery update that names its send shows on that send's ghost: a queued message refused later says so.
+ if(e.type==='delivery'&&e.command_id&&before===null&&!initializing){
+   const ghost=[...pendingSends.children].find(item=>item.dataset.key===e.command_id);
+   if(ghost&&e.status==='rejected')labelGhost(ghost,'failed','Not sent · refused at delivery');
+   else if(ghost&&sendLabels[e.status])labelGhost(ghost,e.status);
+ }
+ // A prompt Pi refused, or a slash command Pi handled itself, logs no user message: it must not hold
+ // a later message's place. A handled command is done, so its ghost goes too.
+ if(e.type==='command_result'&&before===null&&!initializing&&(e.status==='rejected'||e.result?.disposition==='handled')){
+   const at=promptedKeys.indexOf(e.command_id);if(at>=0)promptedKeys.splice(at,1);
+   if(e.status!=='rejected')[...pendingSends.children].find(item=>item.dataset.key===e.command_id)?.remove();
+ }
  if(e.type==='message_start'&&role==='assistant')return;
  if(e.type==='firestorm_notice_echo'||(role==='custom'&&m?.customType==='firestorm_notice'))return;
  if(e.type==='message_update'){const delta=e.assistantMessageEvent?.delta;if(!archived&&before===null&&e.assistantMessageEvent?.type==='text_delta'&&delta){startLiveBubble();if(liveText.length<65536)liveText+=delta.slice(0,65536-liveText.length);liveBubble.querySelector('.content').textContent=liveText}return}
  if(before===null&&(e.type==='message_end'&&role==='assistant'||e.type==='agent_settled'||e.type==='pi_process_exited'))clearLiveBubble();
  if(e.type==='message_end'){
-   if(role==='user')node=chatMessage('user',messageText(e.message),false,e.attachments,e);
+   if(role==='user'){node=chatMessage('user',messageText(e.message),false,e.attachments,e);if(before===null&&!initializing)settleGhost(messageText(e.message))}
    else if(role==='assistant'){
      const failed=m?.stopReason==='error',body=failed?(m.errorMessage||messageText(e.message)||'Pi reported a model error.'):messageText(e.message);
      if(body)node=chatMessage('assistant',body,failed,e.attachments,e);
@@ -456,14 +530,18 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
  else if(e.type==='firestorm_notice'){node=collapsedEvent('Firestorm update',e.message.replace(/^Firestorm, since you last heard:\n/,''));node.className='notice firestorm-update'}
  else if(e.type==='consultation'){if(e.question){if(before===null&&!initializing)currentQuestion={...e,id:e.consultation_id,attention_unread:true};const active=currentQuestion?.id===e.consultation_id&&Number(currentQuestion?.revision)===Number(e.revision);node=questionCard(active?currentQuestion:e,active)}else{node=document.createElement('p');node.className='delivery';node.textContent=`Question ${(e.state||'updated').replaceAll('_',' ')}`;if(before===null&&!initializing&&currentQuestion?.id===e.consultation_id){currentQuestion.state=e.state||currentQuestion.state;const old=[...box.querySelectorAll('.consultation-card')].reverse().find(card=>card.dataset.consultationId===e.consultation_id&&Number(card.dataset.revision)===Number(currentQuestion.revision));if(old)old.replaceWith(questionCard({...currentQuestion,current_state:e.state},['awaiting_lead','awaiting_orchestrator','awaiting_owner'].includes(e.state)));if(!['awaiting_lead','awaiting_orchestrator','awaiting_owner','response_queued','delivering'].includes(e.state))currentQuestion=null}}}
  else if(e.type==='lead_disposition'){node=document.createElement('article');node.className='notice';const heading=document.createElement('strong');heading.textContent=`Lead ${String(e.disposition||'decision').replaceAll('_',' ')}: `;node.append(heading,document.createTextNode(e.summary||''));if(e.answer)questionLine(node,'Direction:',e.answer);if(e.authority)questionLine(node,'Authority:',e.authority)}
+ else if(e.type==='delivery'&&deliveryProgress.has(e.status)){}
  else if(e.type==='delivery'){node=document.createElement('p');node.className='delivery';node.textContent=`Reply ${e.status||''}: ${e.detail||''}`}
  else if(e.type==='budget_limit_reached'){node=document.createElement('p');node.className='delivery budget-notice';node.textContent=`Firestorm stopped this activation: ${(e.reasons||[]).join(', ').replaceAll('_',' ')} limit reached.`}
+ else if(e.type==='chat_settings_changed'){const m=e.chat_model;node=document.createElement('p');node.className='delivery';node.textContent=['Now',m?`${m.provider}/${m.model}${m.thinking?` · ${m.thinking==='xhigh'?'extra high':m.thinking} effort`:''}`:'',!('compact_at_tokens' in e)?'':e.compact_at_tokens?`· compacting past ${Math.round(e.compact_at_tokens/1000)}K tokens`:'· compacting at Pi\'s own threshold'].filter(Boolean).join(' ');if(before===null&&!initializing)showChatModel(m,'compact_at_tokens' in e?e.compact_at_tokens:undefined)}
  else if(e.type==='budget_policy_replaced'){node=document.createElement('p');node.className='delivery';node.textContent='Activation limits updated; this session can continue.'}
  else if(e.type==='large_event'){node=collapsedEvent(`${e.original_type||'event'} · ${(e.body_bytes/1024).toFixed(1)} KiB`,e.preview+'…');const link=document.createElement('a');link.href=e.url;link.textContent='Open full event →';link.target='_blank';link.rel='noreferrer';node.append(link)}
  else {node=document.createElement('details');node.className='event-status';const summary=document.createElement('summary');summary.textContent=`${e.type||'event'}${e.toolName?' · '+e.toolName:''}`;const detail=document.createElement('pre');detail.textContent=JSON.stringify(e,null,2);node.append(summary,detail)}
  if(node){if(e.seq)node.id=`event-${e.seq}`;insertLogEntry(node,before,(e.original_type||e.type)==='tool_execution_start')}}
 const initialEvents=JSON.parse(pane.querySelector('#initial-events').textContent);
-initialEvents.forEach(e=>appendEvent(e));initializing=false;recountToolCalls();if(focusEvent){markFocused(focusEvent);holdFocus=true;keepFocus();for(const kind of ['wheel','touchstart','keydown'])box.addEventListener(kind,()=>{holdFocus=false},{passive:true,once:true})}
+initialEvents.forEach(e=>appendEvent(e));initializing=false;
+for(const queued of {{ session_pane.queued_sends|tojson }})ghostSend(queued.text||'Attached files','queued',queued.key,queued.text);
+markToolRuns();if(focusEvent){markFocused(focusEvent);holdFocus=true;keepFocus();for(const kind of ['wheel','touchstart','keydown'])box.addEventListener(kind,()=>{holdFocus=false},{passive:true,once:true})}
 let oldest={{ session_pane.next_before|tojson }},lastTop=box.scrollTop;
 async function loadHistory(openAtBottom=false){
  if(oldest===null||loadEarlier.disabled)return;
@@ -481,7 +559,7 @@ async function loadHistory(openAtBottom=false){
      if(!page.items.length&&oldest!==null)continue;
      const top=box.scrollTop,height=box.scrollHeight,anchor=loadEarlier.nextElementSibling||null;
      for(const event of page.items)appendEvent(event,anchor);
-     recountToolCalls();
+     markToolRuns();
      loadEarlier.hidden=oldest===null;
      loadEarlier.textContent='↑ Load earlier events';
      if(openAtBottom)scrollBottom();
@@ -550,9 +628,10 @@ retryCatchUp.addEventListener('click',catchUpArchivedTranscript);
 const form=pane.querySelector('#composer');
 const textarea=pane.querySelector('#reply');
 const send=pane.querySelector('#send');
-const feedback=pane.querySelector('#composer-status');
+// The status sits at the foot of the log, so showing it keeps a log that was at the bottom there.
+const statusBubble=pane.querySelector('#composer-status');
+const feedback={get textContent(){return statusBubble.textContent},set textContent(text){if(statusBubble.textContent!==text)withLogScroll(()=>{statusBubble.textContent=text})}};
 const sessionId={{ session_pane.session['id']|tojson }};
-let selectedFiles=[];
 function labelSend(label){send.setAttribute('aria-label',label);send.title=label}
 textarea.addEventListener('input',()=>labelSend(textarea.value.trim().startsWith('/')?'Run command':'Send message'));
 textarea.addEventListener('keydown',event=>{
@@ -560,81 +639,38 @@ textarea.addEventListener('keydown',event=>{
     event.preventDefault();form.requestSubmit();
   }
 });
-const fileInput=pane.querySelector('#attachment-files'),tray=pane.querySelector('#attachment-tray'),dropZone=form;
-const imageTypes=new Set({{ upload_images|tojson }}),textSuffixes=new Set({{ upload_text_suffixes|tojson }});
-const fileSuffix=file=>file.name.toLowerCase().match(/\.[^.]+$/)?.[0];
-const previewUrls=[];
-function showFiles(){
-  for(const url of previewUrls.splice(0))URL.revokeObjectURL(url);
-  tray.replaceChildren();
-  tray.hidden=!selectedFiles.length;
-  selectedFiles.forEach(({file,isText},index)=>{
-    const card=document.createElement('div');card.className=isText?'file-chip':'selected-image';
-    if(!isText){
-      const img=document.createElement('img');img.src=URL.createObjectURL(file);img.alt='';
-      previewUrls.push(img.src);card.append(img);
-    }
-    const remove=document.createElement('button');remove.type='button';remove.textContent='×';
-    remove.setAttribute('aria-label',`Remove ${file.name}`);
-    remove.onclick=()=>{
-      selectedFiles.splice(index,1);showFiles();
-      (tray.children[Math.min(index,selectedFiles.length-1)]?.querySelector('button')||textarea).focus();
-    };
-    const caption=document.createElement('span');caption.textContent=file.name;caption.title=file.name;
-    card.append(caption,remove);tray.append(card);
-  });
-}
-function addFiles(files){
-  feedback.textContent='';
-  const previousCount=selectedFiles.length;
-  for(const file of files){
-    const isText=textSuffixes.has(fileSuffix(file));
-    if(!isText&&!imageTypes.has(file.type)){feedback.textContent=`${file.name} is not a supported image or text file`;continue}
-    if(selectedFiles.length>=4){feedback.textContent='Up to four files can be attached to one message';break}
-    if(file.size>(isText?512*1024:8*1024*1024)){feedback.textContent=`${file.name} is over the ${isText?'512 KiB':'8 MiB'} limit`;continue}
-    selectedFiles.push({file,isText});
-  }
-  showFiles();
-  return selectedFiles.length>previousCount;
-}
-pane.querySelector('#choose-files').addEventListener('click',()=>fileInput.click());
-fileInput.addEventListener('change',()=>{addFiles(fileInput.files);fileInput.value=''});
-for(const name of ['dragenter','dragover'])dropZone.addEventListener(name,event=>{
-  if(!event.dataTransfer.types.includes('Files'))return;
-  event.preventDefault();dropZone.classList.add('dragging');
-});
-dropZone.addEventListener('dragleave',event=>{if(!dropZone.contains(event.relatedTarget))dropZone.classList.remove('dragging')});
-dropZone.addEventListener('drop',event=>{
-  dropZone.classList.remove('dragging');
-  if(event.dataTransfer.files.length){event.preventDefault();addFiles(event.dataTransfer.files)}
-});
-form.addEventListener('paste',event=>{
-  const files=[...(event.clipboardData?.files||[])];
-  if(!files.length)for(const item of event.clipboardData?.items||[]){
-    if(item.kind==='file'){const file=item.getAsFile();if(file)files.push(file)}
-  }
-  if(files.length&&addFiles(files))event.preventDefault();
-});
+const files=FirestormFiles.attach(form,{say:text=>{feedback.textContent=text}});
+// The model chip is a nicety: if it cannot start, the box still sends.
+try{
+  chatSettings=FirestormChatSettings.attach(form,{apply:async change=>{
+    const response=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/chat-settings`,{
+      method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(change)});
+    const body=await response.json();
+    if(!response.ok)throw new Error(body.error||'not changed');
+    return body;
+  }});
+}catch(error){console.error('Firestorm: the model chip could not start',error)}
 form.addEventListener('submit',async event=>{
   event.preventDefault();
   const message=textarea.value.trim();
-  if(send.disabled||(!message&&!selectedFiles.length))return;
+  if(send.disabled||(!message&&!files.count))return;
   feedback.textContent='';
+  for(const failed of pendingSends.querySelectorAll('.msg-error'))failed.remove();
+  const key=crypto.getRandomValues(new Uint32Array(4)).join('-');
+  // A slash command is the host's to run (#1211): it logs no message of its own, so no ghost;
+  // its answer is the notice.
+  const sent=message.startsWith('/')?null:ghostSend(message||files.names().join(', '),'sending',key,message);
   send.disabled=true;labelSend('Sending…');
   try{
-    const attachments=await Promise.all(selectedFiles.map(({file})=>new Promise((resolve,reject)=>{
-      const reader=new FileReader();
-      reader.onload=()=>resolve({name:file.name,mime_type:file.type,data:String(reader.result).split(',')[1]});
-      reader.onerror=()=>reject(reader.error);
-      reader.readAsDataURL(file);
-    })));
+    const attachments=await files.encoded();
     const {sendSessionMessage}=await import('/app/slash_complete.js');
-    const {ok,body}=await sendSessionMessage(sessionId,message,attachments,crypto.getRandomValues(new Uint32Array(4)).join('-'));
+    const {ok,body}=await sendSessionMessage(sessionId,message,attachments,key);
     if(body.chat_model){++contextRevision;showChatModel(body.chat_model);showContextUsage(null);void refreshContextUsage()}
-    if(!ok){feedback.textContent=body.error||'Request failed.';return}
-    textarea.value='';selectedFiles=[];showFiles();textarea.focus();
-    feedback.textContent=body.feedback||(body.status==='accepted'?'Message accepted by Pi; waiting for the conversation event.':body.status==='uncertain'?'Delivery is uncertain. Check the conversation before retrying.':`Message ${body.status||'sent'}.`);
-  }catch(error){feedback.textContent=`Request outcome could not be confirmed: ${error.message}`}
+    if(!ok)throw new Error(body.error||'Request failed.');
+    textarea.value='';files.clear();textarea.focus();
+    if(sent)labelGhost(sent,body.status);
+    if(body.feedback)feedback.textContent=body.feedback;
+  }catch(error){if(sent)labelGhost(sent,'failed',`Not sent · ${error.message}`);else feedback.textContent=error.message}
   finally{send.disabled=false;labelSend('Send message')}
 });
 {% endif %}

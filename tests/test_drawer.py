@@ -282,15 +282,19 @@ def test_the_drawer_ranks_open_work_and_leaves_landed_work_out(console, tmp_path
 
 
 def test_the_drawer_is_called_details_and_closes_like_the_conversation(console) -> None:
-    """The drawer's head lies over the conversation's controls: it is called Details, and its close button
-    is the conversation's own, an X styled the same, in a head as tall as the controls it covers."""
+    """The drawer is called Details. Opening it, and closing the chat, are the chat's controls in the gear,
+    not a bar over the chat; the drawer's head is as tall as the chat's title it lies over."""
     app, runtime, _client = console
     page = _job_with_open_session(app, runtime)
     assert "Resources &amp; ledgers" not in page and "Resources & ledgers" not in page
     assert (
         '<button id="drawer-toggle" type="button" aria-expanded="false" aria-controls="drawer">Details</button>' in page
     )
-    assert '<button id="close-chat" class="pane-close" type="button" aria-label="Close conversation">X</button>' in page
+    controls = page.split('<div class="chat-controls" data-page-control="first" role="group" aria-label="This chat">', 1)
+    controls = controls[1].split("</div>", 1)[0]
+    assert 'id="drawer-toggle"' in controls
+    assert '<button id="close-chat" class="chat-close" type="button">Close chat</button>' in controls
+    assert 'class="chat-actions"' not in page
     assert '<h3 id="drawer-title" tabindex="-1">Details</h3>' in page
     assert '<button id="drawer-close" class="pane-close" type="button" aria-label="Close details">X</button>' in page
     # One rule styles both; the drawer's head takes the height of the controls it lies over.

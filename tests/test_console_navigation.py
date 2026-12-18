@@ -153,7 +153,7 @@ def test_home_lists_pending_questions_across_projects_under_the_prompt(console, 
         store.mark_notification_read(notice["id"])
     assert store.needs_attention() == []
     page = _get(app.index, "/", {"project": "arrdem/source"}).body.decode()
-    start = page.index('<form class="composer" id="composer">')
+    start = page.index('<form class="composer-box new-composer drop-zone" id="composer">')
     section = page.index('<section class="pending-questions"')
     questions = page[section : page.index("</section>", section)]
     assert page.index("</form>", start) < section
@@ -395,17 +395,27 @@ def test_archived_session_events_page_forward_from_cursor(console):
     ("route", "tab", "body_marker"),
     [
         ("/jobs/{job_id}", "Overview", 'id="overview"'),
+        ("/jobs/{job_id}", "Prime", 'id="chat-title"'),
         ("/events", "Events", "Event stream"),
         ("/jobs/{job_id}/effectiveness", "Effectiveness", "Spend by role"),
-        ("/jobs/{job_id}/settings", "Settings", "Execution state graph"),
+        ("/jobs/{job_id}/settings", "Settings", 'class="settings-links"'),
         ("/jobs/{job_id}/workflow", None, 'aria-label="Storm graph"'),
     ],
 )
 def test_storm_pages_share_the_shell_and_tabs(console, route, tab, body_marker) -> None:
-    app, _runtime, _question = console
+    app, runtime, _question = console
     routes = {entry.path: entry.endpoint for entry in app.app.routes if hasattr(entry, "endpoint")}
     job_id = "demo-job"
-    query = {"job_id": job_id} if tab == "Events" else {}
+    runtime.store.register_activation(
+        activation_id="worker-001", job_id=job_id, role="mender", task_ref="span:1", tasking="Fix the adapter"
+    )
+    asyncio.run(
+        runtime.question(
+            job_id, "Adapter tests", "Which fixture?", details=DETAILS, session_id="worker-001",
+            idempotency_key="worker-question",
+        )
+    )
+    query = {"job_id": job_id} if tab == "Events" else {"session": "buer-001"} if tab == "Prime" else {}
     response = _get(routes[route], route.format(job_id=job_id), query, job_id=job_id)
     assert response.status_code == 200
     page = response.body.decode()
@@ -416,8 +426,11 @@ def test_storm_pages_share_the_shell_and_tabs(console, route, tab, body_marker) 
     assert body_marker in page
 
     tabs = page.split('<nav class="masthead-nav storm-tabs"', 1)[1].split("</nav>", 1)[0]
+    # The prime (buer-001) is a tab, linked by its agent where it has one (`head:<job>`, which
+    # outlives a restart), else by its session as here.
     assert re.findall(r'<a href="([^"]+)"[^>]*>([^<]+)</a>', tabs) == [
         ("/jobs/demo-job", "Overview"),
+        ("/jobs/demo-job?session=buer-001", "Prime"),
         ("/events?job_id=demo-job", "Events"),
         ("/jobs/demo-job/effectiveness", "Effectiveness"),
         ("/jobs/demo-job/settings", "Settings"),
@@ -425,13 +438,15 @@ def test_storm_pages_share_the_shell_and_tabs(console, route, tab, body_marker) 
     assert "·" not in tabs
     assert re.findall(r'aria-current="page">([^<]+)', tabs) == ([tab] if tab else [])
     sidebar = page.split('<aside class="sidebar"', 1)[1].split("</aside>", 1)[0]
-    live = tab == "Overview"
-    refresh = f"/api/sidebar?job={job_id}" + ("&amp;live=1" if live else "")
-    assert f'data-refresh="{refresh}"' in sidebar
+    assert f'data-refresh="/api/sidebar?job={job_id}"' in sidebar
     assert f'href="/jobs/{job_id}" aria-current="page"' in sidebar
-    assert ('id="active-list"' in sidebar) == live
-    if not live:
-        assert f'href="/jobs/{job_id}?session=buer-001"' in sidebar
+    # Every tab, the open storm included, draws its agents as the sidebar's own one-line rows. The
+    # storm's entry stands for its prime: no second row for it under the storm.
+    assert 'id="active-list"' not in sidebar
+    assert "?session=buer-001" not in sidebar
+    # A worker that asked carries its own needs-you count, as the storm row carries the storm's.
+    row = sidebar.split(f'href="/jobs/{job_id}?session=worker-001"', 1)[1].split("</a>", 1)[0]
+    assert '<span class="agent-summary">Fix the adapter</span><span class="flow-attention" title="Needs you">1</span>' in row
 
 
 @pytest.mark.parametrize(
@@ -466,12 +481,19 @@ def test_global_pages_share_the_sidebar_footer(console, path, current, body_mark
     assert re.findall(r'aria-current="page">([^<]+)', footer) == [current]
 
 
-def test_storm_renders_the_session_inline_with_tools_and_details_in_the_chat_header(console) -> None:
+def test_storm_renders_the_session_inline_with_its_controls_for_the_gear(console) -> None:
     app, _runtime, _question = console
     page = _get(app.job_view, "/jobs/demo-job", {"session": "buer-001"}, job_id="demo-job").body.decode()
     header = page.split('<div class="chat-head">', 1)[1].split('<p id="close-chat-status"', 1)[0]
-    assert 'aria-controls="drawer">Details</button>' in header
-    assert 'Tools <select id="tools-mode"' in header
+    # The chat's title alone over the log; its controls are gear sections, Details and Close first.
+    first = header.split('<div class="chat-controls" data-page-control="first"', 1)[1].split("</div>", 1)[0]
+    assert 'aria-controls="drawer">Details</button>' in first
+    assert '<button id="close-chat" class="chat-close" type="button">Close chat</button>' in first
+    tools = header.split('<div class="chat-tools" data-page-control="first" data-gear-title="Tool calls">', 1)[1]
+    assert re.findall(r'data-mode="(\w+)" aria-pressed="(\w+)">', tools.split("</div>", 1)[0]) == [
+        ("hidden", "false"), ("count", "true"), ("shown", "false"),
+    ]
+    assert "<select" not in tools.split("</div>", 1)[0]
     assert "assignment-link" not in page and ">Assignment</a>" not in header
     _assert_inline_session(page, "buer-001")
     overview = _get(app.job_view, "/jobs/demo-job", {}, job_id="demo-job").body
@@ -607,6 +629,27 @@ def test_transcript_history_crosses_streamed_deltas_in_one_request(console) -> N
     page = _get(app.session_view, "/sessions/buer-001", {"embed": "1"}, session_id="buer-001")
     assert _initial_events(page) == initial["items"]
     assert b"let oldest=null" in page.body
+
+
+def test_delivery_progress_is_a_ghosted_message_not_a_log_row(console) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.register_activation(
+        activation_id="noted", job_id="demo-job", role="implementer", task_ref="goal:demo-job", tasking="Notes"
+    )
+    for status in ("queued", "sending", "saved", "accepted", "observed", "rejected", "uncertain"):
+        store.append("noted", "demo-job", "delivery", {"status": status, "detail": status})
+    shown = [event["status"] for event in store.console_events_page("noted")["items"]]
+    assert shown == ["rejected", "uncertain"]
+
+    store.q.insert_session_message(
+        idempotency_key="held", session_id="noted", message="later", status="queued", attachments="[]"
+    )
+    store.db.commit()
+    page = _get(app.session_view, "/sessions/noted", {"embed": "1"}, session_id="noted").body.decode()
+    # Re-ghosted by its own key, so Pi's copy settles it even if it has no text to match.
+    assert """for(const queued of [{"key": "held", "text": "later"}])""" in page
+    assert "ghostSend(queued.text||'Attached files','queued',queued.key,queued.text)" in page
 
 
 def test_transcript_history_cursors_preserve_every_displayable_event(console) -> None:
@@ -760,7 +803,8 @@ def test_working_refs_and_navigation_activity_summary() -> None:
     }
     assert project["inactive"] == 1
     assert flows["sv-live"]["badge"]["label"] == "1 working · 1 live & idle"
-    assert [(row["id"], row["badge"]["phase"]) for row in flows["sv-live"]["agents"]] == [("a", "idle"), ("b", "tool")]
+    # The storm's entry stands for its prime (a); the rows under it are its workers.
+    assert [(row["id"], row["badge"]["phase"]) for row in flows["sv-live"]["agents"]] == [("b", "tool")]
     assert flows["sv-idle"]["badge"] is None  # An idle job without any live agent is not "Live & idle".
 
 
@@ -895,6 +939,163 @@ def test_composer_modes_apex_prompt_and_model_selection(
         assert runtime.store.storm_configuration(owner) is None and runtime.store.graph_bundle(owner) is None
     with pytest.raises(ValueError, match="mode is one of implementer, summit, investigate, prime"):
         create_agent(runtime.store, task="x", mode="wizard")
+
+
+def test_a_new_session_box_is_a_chat_box_and_takes_files_and_a_compaction_threshold(
+    console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, runtime, _question = console
+    runtime.store.add_project(path=str(_checkout(tmp_path / "box_repo", default="trunk")))
+    page = _get(app.index, "/", {"project": "arrdem/source"}).body.decode()
+    box = page[page.index('<form class="composer-box new-composer') : page.index("</form>")]
+    # The same parts as a running chat's box: files, the model chip, send. Nothing about where or how.
+    for part in (
+        'class="attachment-tray"',
+        'class="composer-attach"',
+        'class="chat-settings-open"',
+        'name="compact_at_tokens"',
+        'class="composer-send"',
+    ):
+        assert part in box
+    assert "project-pick-open" not in box and "role-pick-open" not in box and 'name="readable"' not in box
+    options = page[page.index('<section class="new-session-options" data-page-control') :]
+    assert "project-pick-open" in options and "role-pick-open" in options
+    assert '<textarea name="readable" form="composer"' in options
+
+    monkeypatch.setattr(
+        runtime.pi_models,
+        "available",
+        _async_value([{"provider": "openai", "model": "gpt-6.2-sol"}]),
+    )
+    routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
+    png = b"\x89PNG\r\n\x1a\n" + b"pixels"
+    made = _post(
+        routes["/api/agents"],
+        "/api/agents",
+        {
+            "task": "What is wrong here?",
+            "project": "arrdem/source",
+            "compact_at_tokens": 250_000,
+            "attachments": [
+                {
+                    "name": "screen.png",
+                    "mime_type": "image/png",
+                    "data": base64.b64encode(png).decode(),
+                }
+            ],
+        },
+    )
+    assert made.status_code == 200, made.body
+    owner = json.loads(made.body)["job_id"]
+    settings = job_settings(runtime.store, owner)
+    [shot] = settings.attachments
+    assert settings.compact_at_tokens == 250_000 and shot["name"] == "screen.png"
+    assert runtime.store.artifact(shot["id"])["session_id"] == owner
+    assert (runtime.store.artifact_root / shot["id"]).read_bytes() == png
+    refused = _post(
+        routes["/api/agents"],
+        "/api/agents",
+        {
+            "task": "x",
+            "project": "arrdem/source",
+            "attachments": [
+                {
+                    "name": "x.png",
+                    "mime_type": "image/png",
+                    "data": base64.b64encode(b"not a png").decode(),
+                }
+            ],
+        },
+    )
+    assert refused.status_code == 409
+
+
+def _async_value(value):
+    async def give(*_args, **_kwargs):
+        return value
+
+    return give
+
+
+def test_a_running_chat_changes_its_model_effort_and_compaction_and_keeps_them(
+    console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "live_repo", default="trunk")))
+    owner = create_agent(store, task="Keep going", mode="implementer")["job_id"]
+    store.register_activation(
+        activation_id="live-head",
+        job_id=owner,
+        role="implementer",
+        task_ref=f"goal:{owner}",
+        tasking="Keep going",
+    )
+    sent: list[dict] = []
+
+    class Runner:
+        async def chat_settings(self, change):
+            sent.append(change)
+            return {
+                "ok": True,
+                "chat_model": {
+                    "provider": "openrouter",
+                    "model": "google/gemini-4-carbon",
+                    "thinking": change.get("thinking", "high"),
+                },
+                "compact_at_tokens": change.get("compact_at_tokens"),
+            }
+
+        async def snapshot(self):
+            return {"chat_model": None, "compact_at_tokens": 400_000}
+
+    monkeypatch.setattr(runtime, "runner_client", lambda _sid: Runner())
+    monkeypatch.setattr(
+        runtime.pi_models,
+        "available",
+        _async_value([{"provider": "openrouter", "model": "google/gemini-4-carbon"}]),
+    )
+    routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
+    change = routes["/api/sessions/{session_id}/chat-settings"]
+    path = "/api/sessions/live-head/chat-settings"
+    response = _post(
+        change,
+        path,
+        {
+            "model": {"provider": "openrouter", "model": "google/gemini-4-carbon"},
+            "thinking": "low",
+            "compact_at_tokens": 400_000,
+        },
+        session_id="live-head",
+    )
+    assert response.status_code == 200, response.body
+    assert sent == [
+        {
+            "model": {"provider": "openrouter", "model": "google/gemini-4-carbon"},
+            "thinking": "low",
+            "compact_at_tokens": 400_000,
+        }
+    ]
+    # The head keeps its threshold, and resumes with it. Its model is kept from the runner's
+    # chat_model_changed event, as for /model, not by this endpoint.
+    settings = job_settings(store, owner)
+    assert settings.compact_at_tokens == 400_000
+    assert settings.chat_model is None
+    assert _post(change, path, {"compact_at_tokens": None}, session_id="live-head").status_code == 200
+    assert job_settings(store, owner).compact_at_tokens is None
+    for bad in (
+        {},
+        {"wizard": True},
+        {"model": {"provider": "openai", "model": "missing"}},
+    ):
+        assert _post(change, path, bad, session_id="live-head").status_code == 409
+    store.set_session_status("live-head", "hibernated")
+    assert _post(change, path, {"thinking": "low"}, session_id="live-head").status_code == 409
+
+    store.set_session_status("live-head", "running")
+    page = _get(app.session_view, "/sessions/live-head", {"embed": "1"}, session_id="live-head").body.decode()
+    assert 'class="chat-settings-open"' in page and '<option value="400000" selected>400K tokens</option>' in page
+    assert "else if(e.type==='chat_settings_changed')" in page
 
 
 def test_project_sidebar_opens_storms_and_conversations_directly(console, tmp_path: Path, monkeypatch) -> None:
@@ -1332,7 +1533,7 @@ def test_conversation_masthead_groups_secondary_actions(console, tmp_path: Path,
     focused = masthead({"session": "current-runner"})
     primary, actions = focused.split('<details class="conversation-actions">', 1)
     assert "End chat" in primary and "conversation-promote" not in primary
-    assert 'Tools <select id="tools-mode"' in primary
+    assert '<div id="tools-mode" class="tools-mode" role="group" aria-label="Tool calls"' in primary
     assert "<summary>Actions</summary>" in actions
     assert 'id="conversation-promote"' in actions and "Promote to storm" in actions
     assert "<h2>Sessions</h2>" in actions and "Latest session" in actions
@@ -1440,12 +1641,8 @@ def test_sidebar_fragment_tracks_agent_and_storm_lifecycle(console, tmp_path: Pa
     static_storm = fragment({"job": job})
     assert storm_link + current in static_storm
     assert f'href="/jobs/{job}?session=fresh-runner"'.encode() in static_storm
-    assert b'id="active-list"' not in static_storm
-    active_storm = fragment({"job": job, "live": "1"})
-    assert storm_link + current in active_storm
-    assert b'id="past-list"' not in active_storm
-    assert b'<details class="history">' not in active_storm
-    assert active_storm.count(b'id="active-list"') == 1
+    assert b'<span class="agent-summary">Review</span>' in static_storm
+    assert b'id="active-list"' not in static_storm and b'id="past-list"' not in static_storm
 
     demote = "/api/jobs/{job_id}/demote"
     reply = _post(routes[demote], demote, {}, job_id=job)
@@ -1555,11 +1752,37 @@ def test_session_counts_and_folds_pending_tools_during_replay_and_live_feed(cons
     assert result.returncode == 0, result.stderr.decode()
 
 
+def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_feed(console) -> None:
+    """A storm opened as it starts has no prime yet; its Prime tab, the only way to the prime's chat, must
+    arrive with the prime on the live sessions feed, not on a reload."""
+    app, runtime, _question = console
+    runtime.store.register_job("sv-new", "Just started", "goal:arrdem/source")
+    page = _get(app.job_view, "/jobs/sv-new", {}, job_id="sv-new").body.decode()
+    tabs = page.split('<nav class="masthead-nav storm-tabs"', 1)[1].split("</nav>", 1)[0]
+    assert "data-prime-tab" not in tabs and ">Prime<" not in tabs
+    # The live feed adding it is test_session_browser's; here, the tab logic itself (storm_tabs.mjs).
+    # The demo storm's prime is registered: the server draws its tab, marked so the feed adds no second.
+    drawn = _get(app.job_view, "/jobs/demo-job", {}, job_id="demo-job").body.decode()
+    assert re.search(r'<a href="/jobs/demo-job\?session=[^"]+" data-prime-tab>Prime</a>', drawn)
+    script = Path(app.__file__).with_name("static") / "storm_tabs.js"
+    result = subprocess.run(
+        [os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("storm_tabs.mjs")), str(script)],
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_session_composer_uses_an_accessible_name_without_a_visible_reply_label(console) -> None:
     app, _runtime, _question = console
     page = _get(app.session_view, "/sessions/buer-001", {"embed": "1"}, session_id="buer-001")
     assert b'<label for="reply">' not in page.body
     assert b'<textarea id="reply" rows="3" aria-label="Message to agent" placeholder=' in page.body
+    # The standalone host has no shell: the pane brings the sheet its model chip opens, before the chip.
+    body = page.body.decode()
+    sheets, chip = body.find('src="/app/sheets.js'), body.find('src="/app/chat_settings.js')
+    assert 0 <= sheets < chip < body.index('<script id="session-pane-script">')
 
 
 def test_consultation_reply_and_ignore_endpoints(console) -> None:

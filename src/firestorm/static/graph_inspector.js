@@ -13,6 +13,17 @@
     return a;
   };
 
+  // The same marks as the event stream's (templates/events.html): a kind is a symbol, its name the title.
+  const MARKS = {trigger: '↯', decision: '◇', dispatch: '→', verdict: '✓', lifecycle: '●', reconcile: '⟳', notification: '⚑', error: '✕'};
+  function kindMark(event) {
+    const name = event.noop ? 'no-op' : event.kind;
+    const mark = element('span', event.noop ? '·' : MARKS[event.kind] || '•', `event-kind event-kind-${event.noop ? 'noop' : event.kind}`);
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', name);
+    mark.title = name;
+    return mark;
+  }
+
   function eventRow(event, open) {
     const row = element('details', null, 'event-row');
     row.dataset.event = event.id;
@@ -22,7 +33,7 @@
     const summary = element('summary');
     const label = element('span', event.summary, 'event-summary');
     label.title = event.summary;
-    summary.append(time, element('span', event.noop ? 'no-op' : event.kind, `event-kind event-kind-${event.kind}`), label);
+    summary.append(time, kindMark(event), label);
     const detail = element('div', null, 'event-detail');
     const cause = element('ol', null, 'event-cause');
     for (const trigger of event.triggers) {

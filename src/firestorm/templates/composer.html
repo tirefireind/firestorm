@@ -1,40 +1,36 @@
+{#- A new session's message box: the same box as a running chat's (session_pane.html) — files, the model,
+    effort and compaction chip, send — so starting one looks and works like replying in one. Where it
+    starts (project), how it works (role), its storm template and extra readable paths are the page's
+    settings, in the gear (data-page-control), tied to this form by form="composer". -#}
 {% set initial_mode = default_mode|default('implementer') %}
-<form class="composer" id="composer">
+<form class="composer-box new-composer drop-zone" id="composer">
 <input type="hidden" name="project" value="{{ project }}">
 <input type="hidden" name="mode" value="{{ initial_mode }}">
-<textarea name="task" required rows="{{ 3 if project_bound else 4 }}" placeholder="What should the agent do?" aria-label="Task"></textarea>
-{% if not project_bound %}
-<div class="composer-template-row" id="template-row" hidden>
-{% if templates %}
-<label>Storm template
-<select name="template" class="composer-chip" aria-label="Storm template">
-  {% for tpl in templates %}<option value="{{ tpl['name'] }}">{{ tpl['name'] }} ({{ tpl['scope'] }})</option>{% endfor %}
-</select>
-</label>
-{% else %}
-<p class="muted">No storm templates are applied for {{ project }} yet.{% if selected_project and selected_project['stormfile_path'] %} Add <code>{{ selected_project['stormfile_path'] }}</code> on trunk{% else %} Configure a Stormfile path in <a href="/projects">Projects</a>{% endif %} or apply a global storm template first.</p>
-{% endif %}
+<div class="attachment-tray" aria-live="polite" hidden></div>
+<textarea name="task" required rows="{{ 2 if project_bound else 3 }}" placeholder="What should the agent do?" aria-label="Task"></textarea>
+<div class="composer-toolbar">
+  <button class="composer-attach" type="button" aria-label="Attach files" title="Attach images, Markdown, or other UTF-8 text · up to 4 files · 512 KiB per text file (or paste or drop files on the box)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></button>
+  <input type="file" accept="{{ (upload_images + upload_text_suffixes)|join(',') }}" multiple hidden>
+  {% with cs_model=default_chat_model, cs_compact=none, cs_live=none %}{% include "chat_settings.html" %}{% endwith %}
+  <button type="submit" class="composer-send" aria-label="{{ 'Start chat' if project_bound else 'Start' }}" title="{{ 'Start chat' if project_bound else 'Start' }} (⌘↩)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M4.5 9.5 10 4l5.5 5.5"/></svg></button>
 </div>
-{% endif %}
-<details class="composer-more"><summary>+ Readable paths</summary><textarea name="readable" rows="2" placeholder="One path per line the agent may read outside its checkout"></textarea></details>
-<div class="composer-bar">
-<div class="composer-settings">
-{% if not project_bound %}
-<div class="composer-options">
-<button type="button" class="composer-chip project-pick-open" title="The repository the agent works in"><span>{{ project }}</span><span aria-hidden="true">▾</span></button>
-<button type="button" class="composer-chip role-pick-open" title="How the agent works"><span>{{ modes[initial_mode]['label'] }}</span><span aria-hidden="true">▾</span></button>
-</div>
-{% endif %}
-<div class="composer-options composer-model-options">
-<select name="model" class="composer-chip" aria-label="Model and provider" title="{{ default_chat_model.provider }}/{{ default_chat_model.model }}">
-  <option value="{{ default_chat_model.provider }}/{{ default_chat_model.model }}">{{ default_chat_model.provider }}/{{ default_chat_model.model }}</option>
-</select>
-<select name="thinking" class="composer-chip" aria-label="Effort" title="Reasoning effort for this conversation">
-  {% for effort in effort_levels %}<option value="{{ effort }}"{% if effort == default_chat_model.thinking %} selected{% endif %}>{{ 'Extra high' if effort == 'xhigh' else effort|capitalize }} effort</option>{% endfor %}
-</select>
-</div>
-</div>
-<button type="submit">{{ 'Start chat' if project_bound else 'Start' }}</button>
-</div>
-<p class="composer-status muted" role="status"></p>
 </form>
+<p class="composer-status send-status" role="status" aria-live="polite"></p>
+<section class="new-session-options" data-page-control aria-label="New session settings">
+  <h2>New session</h2>
+  {% if not project_bound %}
+  <div class="new-session-option"><span>Project</span><button type="button" class="composer-chip project-pick-open" title="The repository the agent works in"><span>{{ project }}</span><span aria-hidden="true">▾</span></button></div>
+  <div class="new-session-option"><span>Works as</span><button type="button" class="composer-chip role-pick-open" title="How the agent works"><span>{{ modes[initial_mode]['label'] }}</span><span aria-hidden="true">▾</span></button></div>
+  <div class="new-session-option" id="template-row" hidden>
+  {% if templates %}
+  <label for="composer-template">Storm template</label>
+  <select id="composer-template" name="template" form="composer" class="composer-chip">
+    {% for tpl in templates %}<option value="{{ tpl['name'] }}">{{ tpl['name'] }} ({{ tpl['scope'] }})</option>{% endfor %}
+  </select>
+  {% else %}
+  <p class="muted">No storm templates are applied for {{ project }} yet.{% if selected_project and selected_project['stormfile_path'] %} Add <code>{{ selected_project['stormfile_path'] }}</code> on trunk{% else %} Configure a Stormfile path in <a href="/projects">Projects</a>{% endif %} or apply a global storm template first.</p>
+  {% endif %}
+  </div>
+  {% endif %}
+  <label class="new-session-readable">Readable paths<textarea name="readable" form="composer" rows="2" placeholder="One path per line the agent may read outside its checkout"></textarea></label>
+</section>

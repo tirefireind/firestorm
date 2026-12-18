@@ -72,8 +72,9 @@ class DriverClient:
         task_ref: str | None,
         task_revision: int | None = None,
         message: str,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Submit the one bounded initial prompt to an activation-bound runner."""
+        """Submit the one bounded initial prompt, and anything attached to it, to an activation-bound runner."""
         result = await self._request(
             self.driver_socket,
             {
@@ -83,6 +84,7 @@ class DriverClient:
                 "task_ref": task_ref,
                 "task_revision": task_revision,
                 "message": message,
+                **({"attachments": attachments} if attachments else {}),
             },
         )
         if not result.get("ok"):
@@ -242,6 +244,13 @@ class RunnerClient(DriverClient):
                 # Existing runners stay up across a dispatcher release.
                 return await self.send_message(command_id, message)
             raise RuntimeError(result.get("error", "runner rejected Firestorm update"))
+        return result
+
+    async def chat_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """Change a running session's model, effort or compaction threshold; returns what it now has."""
+        result = await self._request(self.control_socket, {"operation": "chat_settings", **settings})
+        if not result.get("ok"):
+            raise RunnerRejected(result.get("error", "runner refused the chat settings"))
         return result
 
     async def cancel_tool_call(self, command_id: str, tool_call_id: str) -> dict[str, Any]:

@@ -43,6 +43,9 @@ def _parser() -> argparse.ArgumentParser:
         default=os.environ.get("FIRESTORM_MIN_COMPACTION_TOKENS", MIN_COMPACTION_TOKENS),
         help="minimum current Pi context tokens for Firestorm compaction",
     )
+    parser.add_argument(
+        "--compact-at-tokens", type=int, help="Firestorm's Pi extension compacts once context passes this many tokens"
+    )
     parser.add_argument("--resume-runner", action="store_true", help="resume a stopped runner and its saved Pi session")
     parser.add_argument("--start-idle", action="store_true", help="continue a conversation without an initial prompt")
     parser.add_argument(
@@ -106,6 +109,7 @@ async def _run(args: argparse.Namespace) -> None:
         tool_timeouts_json=args.tool_timeouts_json,
         idle_compaction_seconds=args.idle_compaction_seconds,
         min_compaction_tokens=args.min_compaction_tokens,
+        compact_at_tokens=args.compact_at_tokens,
         allow_restart=args.resume_runner,
         start_idle=args.start_idle,
         role=args.role,

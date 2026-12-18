@@ -392,6 +392,8 @@ class Runners:
         self.refused: list[str] = []
         #: Messages sent into a live session, by activation: (command id, text).
         self.messages: dict[str, list[tuple[str, str]]] = {}
+        #: What the director attached to an activation's first prompt.
+        self.attachments: dict[str, list[dict]] = {}
 
     def launch(self, **kwargs) -> SimpleNamespace:
         root = kwargs.get("worker_session_root")
@@ -439,12 +441,16 @@ class Runners:
         async def snapshot(self) -> dict:
             return await self.summary()
 
-        async def start_activation(self, *, activation_id, role, task_ref, task_revision, message) -> dict:
+        async def start_activation(
+            self, *, activation_id, role, task_ref, task_revision, message, attachments=None
+        ) -> dict:
             assert (
                 role in ("critic", "mender", "supervisor", "watchdog", "implementer", "search")
                 and task_revision is None
             )
             self.runners.prompts[activation_id] = message
+            if attachments:
+                self.runners.attachments[activation_id] = attachments
             return {"status": "accepted"}
 
         async def send_message(self, command_id: str, message: str, attachments=None) -> dict:

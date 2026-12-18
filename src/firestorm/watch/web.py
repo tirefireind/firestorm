@@ -583,7 +583,10 @@ def watch_routes(
     async def start_agent(request: Request) -> JSONResponse:
         """Start the mode the director selected in the landing page."""
         try:
-            body = await request.json()
+            raw = await request.body()
+            if len(raw) > 24 * 1024 * 1024:
+                return JSONResponse({"error": "the opening message is too large"}, status_code=413)
+            body = json.loads(raw)
             app = runtime()
             task = body["task"]
             if isinstance(task, str) and slash_command(task):
@@ -594,6 +597,11 @@ def watch_routes(
                 selected = {key: chat_model[key] for key in ("provider", "model")}
                 if selected not in await app.pi_models.available():
                     raise ValueError("The selected model is unavailable in Pi")
+            uploads = body.get("attachments") or []
+            attachments = [
+                {key: value for key, value in ref.items() if key != "url"}
+                for ref in (app._save_uploads(None, uploads) if uploads else [])
+            ]
             made = commands.create_agent(
                 app.store,
                 task=task,
@@ -603,7 +611,17 @@ def watch_routes(
                 template=body.get("template") or None,
                 instance_root=app.driver_path.parent if app.driver_path else None,
                 chat_model=chat_model,
+                compact_at_tokens=body.get("compact_at_tokens"),
+                attachments=attachments,
             )
+            # The console serves a chat's attachments by artifact rows; the session that sends them is not
+            # running yet, so they are the chat's own.
+            if attachments:
+                with app.store.db:
+                    for ref in attachments:
+                        app.store.q.record_artifact(
+                            session_id=made["job_id"], path=str(app.store.artifact_root / ref["id"]), **ref
+                        )
         except (KeyError, TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
         return JSONResponse({"ok": True, **made})

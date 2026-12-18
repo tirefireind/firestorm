@@ -12,15 +12,16 @@
 {%- endmacro %}
 {% macro agent_rows(flow) -%}
 {% if flow['agents'] %}<ul class="sidebar-agents">
-  {% for agent in flow['agents'] %}<li class="{% if agent['selected'] %}selected{% endif %}{% if agent['under'] %} under{% endif %}"
-      data-search="{{ (agent['name'] ~ ' ' ~ agent['persona'] ~ ' ' ~ agent['role'])|lower }}">
-    <a href="/jobs/{{ flow['id']|urlencode }}?session={{ agent['id']|urlencode }}"{% if agent['selected'] %} aria-current="page"{% endif %}>
-      {{ agent['role'] }} <small>{{ agent['name'] }} · {{ presence(agent['badge']) }}</small>
+  {% for agent in flow['agents'] %}<li class="{% if agent['selected'] %}selected{% endif %}"
+      data-search="{{ (agent['name'] ~ ' ' ~ agent['persona'] ~ ' ' ~ agent['role'] ~ ' ' ~ (agent['summary'] or ''))|lower }}">
+    {#- What it is doing, on one line that clips; who and which role are its tooltip and its search. -#}
+    <a class="agent-line" href="/jobs/{{ flow['id']|urlencode }}?session={{ agent['id']|urlencode }}"{% if agent['selected'] %} aria-current="page"{% endif %} title="{{ agent['name'] }} · {{ agent['role'] }}{% if agent['summary'] %} · {{ agent['summary'] }}{% endif %}">
+      <span class="agent-summary">{{ agent['summary'] or agent['name'] }}</span>{% if agent['attention'] %}<span class="flow-attention" title="Needs you">{{ agent['attention'] }}</span>{% endif %}{{ presence(agent['badge']) }}
     </a>
   </li>{% endfor %}
 </ul>{% endif %}
 {%- endmacro %}
-{% macro row(item, live_job) -%}
+{% macro row(item) -%}
 {% set storm = item['kind'] == 'flow' %}
 {% set label = item['family'] if storm else item['role'] %}
 {% set href = ('/jobs/' if storm else '/conversations/') ~ item['id']|urlencode %}
@@ -43,12 +44,9 @@
   {% endif %}
   {% if expandable %}
   <div class="sidebar-children" id="agents-{{ item['job_id'] }}"{% if not item['expanded'] %} hidden{% endif %}>
-    {% if storm %}
-      {% if item['selected'] and live_job %}{% include "sidebar_sessions.html" %}
-      {% else %}{{ agent_rows(item) }}{% endif %}
-    {% endif %}
+    {% if storm %}{{ agent_rows(item) }}{% endif %}
     {% if item['children'] %}
-    <ul class="sidebar-agents sidebar-attached">{% for child in item['children'] %}{{ row(child, live_job) }}{% endfor %}</ul>
+    <ul class="sidebar-agents sidebar-attached">{% for child in item['children'] %}{{ row(child) }}{% endfor %}</ul>
     {% endif %}
   </div>
   {% endif %}
@@ -58,7 +56,7 @@
 <section class="sidebar-project{% if project['selected'] %} open{% endif %}" data-project="{{ project['name'] }}">
   <h2>{% if project['url'] %}<a href="{{ project['url'] }}"{% if project['home_selected'] %} aria-current="page"{% endif %}>{{ project['name'] }}</a>{% else %}<span>{{ project['name'] }}</span>{% endif %}{% if project['live'] %}<span class="live-dot" title="{{ project['live'] }} live agents"></span>{% endif %}</h2>
   <ul>
-    {% for item in project['entries'] %}{{ row(item, live_job) }}{% endfor %}
+    {% for item in project['entries'] %}{{ row(item) }}{% endfor %}
   </ul>
   {% if project['inactive'] %}<button type="button" class="sidebar-inactive-toggle" data-count="{{ project['inactive'] }}">Show {{ project['inactive'] }} inactive</button>{% endif %}
 </section>

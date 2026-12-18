@@ -7,7 +7,8 @@
 {% block main %}
 <section class="events-page" aria-label="Firestorm event stream">
   <h1>Event stream</h1>
-  <p class="muted">Newest first. Expand a row for the recorded trigger, Starlark path, and related work.</p>
+  {#- Each kind is a mark, not a word that the summary beside it already starts with; the chips are its key. -#}
+  {% set marks = {'trigger': '↯', 'decision': '◇', 'dispatch': '→', 'verdict': '✓', 'lifecycle': '●', 'reconcile': '⟳', 'notification': '⚑', 'error': '✕'} %}
   {% set filters_on = [filters.project, filters.job_id, filters.node, filters.include_noop]|select|list|length %}
   {#- On a phone the form folds behind this; a desktop never shows it. -#}
   <button type="button" class="events-filter-toggle" aria-expanded="false" aria-controls="events-filters">Filters{% if filters_on %} · {{ filters_on }} on{% endif %}</button>
@@ -22,7 +23,7 @@
   </form>
   <script>(()=>{const toggle=document.querySelector('.events-filter-toggle'),form=document.querySelector('#events-filters');toggle.addEventListener('click',()=>{const open=!form.classList.contains('is-open');form.classList.toggle('is-open',open);toggle.setAttribute('aria-expanded',String(open))})})()</script>
   <nav class="events-chips" aria-label="Event kinds">
-    {% for chip in chips %}<a href="{{ chip.href }}"{% if chip.kind == filters.kind %} aria-current="true"{% endif %}>{{ chip.kind or 'all' }}</a>{% endfor %}
+    {% for chip in chips %}<a href="{{ chip.href }}"{% if chip.kind == filters.kind %} aria-current="true"{% endif %}>{% if chip.kind %}<span class="event-kind event-kind-{{ chip.kind }}" aria-hidden="true">{{ marks.get(chip.kind, '•') }}</span> {% endif %}{{ chip.kind or 'all' }}</a>{% endfor %}
   </nav>
   {% if error %}<p class="needs-you" role="alert">{{ error }}</p>{% endif %}
   <div class="event-rows">
@@ -30,7 +31,8 @@
     <details class="event-row" id="{{ event.id }}">
       <summary>
         <time datetime="{{ event.at }}" title="{{ event.at }} (UTC)">{{ event.at[:19]|replace('T', ' ') }}</time>
-        <span class="event-kind event-kind-{{ event.kind }}">{{ 'no-op' if event.noop else event.kind }}</span>
+        {% set kind = 'no-op' if event.noop else event.kind %}
+        <span class="event-kind event-kind-{{ 'noop' if event.noop else event.kind }}" role="img" aria-label="{{ kind }}" title="{{ kind }}">{{ '·' if event.noop else marks.get(event.kind, '•') }}</span>
         <span class="event-summary" title="{{ event.summary }}">{{ event.summary }}</span>
         <small class="event-scope muted">{{ event.job_id or event.project or '' }}</small>
       </summary>

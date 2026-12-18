@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from firestorm.chat_models import validate_chat_model
+from firestorm.runtime.attachments import attachment_refs
 from firestorm.titles import MAX_JOB_TITLE
 from firestorm.watch.efficacy import Thresholds
 from firestorm.watch.mend_policy import MendPolicy
@@ -140,6 +141,8 @@ _SUPERVISE_OPTIONAL = {
     "interactive",
     "template",
     "chat_model",
+    "compact_at_tokens",
+    "attachments",
     "initial_prompt",
     "text_only",
 }
@@ -229,6 +232,10 @@ class WatchConfig:
     text_only: bool = False
     template: str | None = None
     chat_model: dict[str, str] | None = None
+    #: Firestorm's Pi extension compacts the head past this many tokens; None leaves it to Pi.
+    compact_at_tokens: int | None = None
+    #: What the director attached to the opening message, handed to a fresh head with its first prompt.
+    attachments: tuple[dict[str, Any], ...] = ()
     title: str = ""
     other_roles: tuple[str, ...] = ()
     allocation: SupervisorAllocation | None = None
@@ -546,6 +553,12 @@ def _mend(
     )
 
 
+def _compact_at(tokens: object, where: str) -> int | None:
+    if tokens is not None and (type(tokens) is not int or not 10_000 <= tokens <= 10_000_000):
+        raise ValueError(f"{where}compact_at_tokens is 10,000 to 10,000,000 tokens")
+    return tokens
+
+
 def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, int], slots: int) -> dict[str, Any]:
     goal = options["goal"]
     if len(goal) > MAX_GOAL:
@@ -589,6 +602,8 @@ def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, 
         text_only=text_only,
         template=template,
         chat_model=validate_chat_model(options["chat_model"]) if "chat_model" in options else None,
+        compact_at_tokens=_compact_at(options.get("compact_at_tokens"), where),
+        attachments=tuple(attachment_refs(options.get("attachments", []))),
         other_roles=OTHER_ROLES_BY_KIND[SUPERVISE],
         allocation=supervisor_allocation(allocation, slots, where=f"{where}allocation."),
     )

@@ -37,6 +37,7 @@ from firestorm.bundles.binding import (
 )
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.chat_models import validate_chat_model
+from firestorm.runtime.attachments import attachment_refs
 from firestorm.envelopes import command_cause
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import DriverClient
@@ -764,6 +765,8 @@ def _supervisor_options(
     initial_prompt: str | None = None,
     template: str | None = None,
     chat_model: dict[str, str] | None = None,
+    compact_at_tokens: int | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     repo_spec = _project_repo_spec(project)
     author_login = os.environ.get("FIRESTORM_AUTHOR_LOGIN", "claude")
@@ -810,6 +813,10 @@ def _supervisor_options(
         options["template"] = template
     if chat_model is not None:
         options["chat_model"] = validate_chat_model(chat_model)
+    if compact_at_tokens is not None:
+        options["compact_at_tokens"] = compact_at_tokens
+    if attachments:
+        options["attachments"] = attachment_refs(attachments)
     return options
 
 
@@ -896,6 +903,8 @@ def create_supervisor(
     instance_root: Path | None = None,
     template: str | None = None,
     chat_model: dict[str, str] | None = None,
+    compact_at_tokens: int | None = None,
+    attachments: list[dict[str, Any]] | None = None,
     initial_prompt: str | None = None,
     subgoals: list[str] | None = None,
     parent_job_id: str | None = None,
@@ -951,6 +960,8 @@ def create_supervisor(
         initial_prompt=initial_prompt,
         template=template,
         chat_model=chat_model,
+        compact_at_tokens=compact_at_tokens,
+        attachments=attachments,
     )
     tracker = "goal:" + repo_spec["repo"]
     store.register_storm_config(
@@ -976,6 +987,8 @@ def create_agent(
     template: str | None = None,
     instance_root: Path | None = None,
     chat_model: dict[str, str] | None = None,
+    compact_at_tokens: int | None = None,
+    attachments: list[dict[str, Any]] | None = None,
     started_by: str | None = None,
     bounded: bool = False,
     parent_job_id: str | None = None,
@@ -1029,6 +1042,8 @@ def create_agent(
             template=template,
             instance_root=instance_root,
             chat_model=chat_model,
+            compact_at_tokens=compact_at_tokens,
+            attachments=attachments,
             parent_job_id=parent_job_id,
             root_id=root_id,
         )
@@ -1050,6 +1065,8 @@ def create_agent(
         interactive=bool(shape.get("interactive")),
         initial_prompt=task if summit else None,
         chat_model=chat_model,
+        compact_at_tokens=compact_at_tokens,
+        attachments=attachments,
     )
     if text_only:
         # Persist the launch restriction so reopens and other dispatch processes enforce it too.

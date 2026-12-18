@@ -2,10 +2,8 @@
   {%- if kind == 'model' and value is mapping and 'ref' in value -%}{{ value.ref }} · {{ value.thinking }}
   {%- else -%}{{ value|tojson }}{%- endif -%}
 {%- endmacro %}
-<section class="tfi-box dynamic-params" aria-labelledby="dynamic-params-title" data-endpoint="/api/jobs/{{ job.id|urlencode }}/params">
+<section class="settings-section dynamic-params" aria-labelledby="dynamic-params-title" data-endpoint="/api/jobs/{{ job.id|urlencode }}/params">
   <h2 id="dynamic-params-title">Dynamic parameters</h2>
-  <p>Overrides apply to this job. Trunk defines what can be changed and within which bounds.</p>
-  {% if not dynamic_params %}<p class="muted">This job has no dynamic parameters declared on trunk.</p>{% endif %}
   {% if model_catalog %}<datalist id="dynamic-model-catalog">{% for model in model_catalog %}<option value="{{ model.provider }}/{{ model.model }}">{% endfor %}</datalist>{% endif %}
   {% for name, param in dynamic_params.items() %}
   {% set schema = param.schema %}{% set id = 'dynamic-param-' ~ name %}

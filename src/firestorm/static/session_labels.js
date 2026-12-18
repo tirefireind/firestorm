@@ -46,7 +46,7 @@
     try {
       await operation();
     } catch (error) {
-      status.textContent = `Quality labels: ${error.message}`;
+      status.textContent = `Grading: ${error.message}`;
     } finally {
       working = false;
       strip.querySelectorAll('button, select, input').forEach(control => { control.disabled = false; });

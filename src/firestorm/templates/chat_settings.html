@@ -1,0 +1,29 @@
+{#- A chat's model, effort and compaction threshold: a chip in the message box's toolbar, and the sheet it
+    opens (static/chat_settings.js). The same in a new session's box and a running chat's; a running chat
+    applies a change at once. Takes cs_model ({provider, model, thinking} or none), cs_compact (tokens or
+    none) and cs_live (true for a running chat, false for a parked one, none for a new session). -#}
+{% set cs_effort = cs_model.thinking if cs_model and cs_model.thinking else none %}
+{% set cs_word = {'xhigh': 'x-high'}.get(cs_effort, cs_effort) if cs_effort else none %}
+{% set cs_presets = [100000, 150000, 200000, 300000, 400000, 500000, 750000] %}
+<button type="button" class="chat-settings-open" title="{% if cs_model %}{{ cs_model.provider }}/{{ cs_model.model }}{% if cs_effort %} · {{ 'extra high' if cs_effort == 'xhigh' else cs_effort }} effort{% endif %} · {% endif %}{{ 'compacts past %dK tokens'|format(cs_compact // 1000) if cs_compact else 'Pi decides when to compact' }}"><span id="chat-model" class="chat-model" aria-live="polite">{% if cs_model %}{{ cs_model.model }}{% if cs_word %} · {{ cs_word }}{% endif %}{% else %}Model{% endif %}</span><span class="chat-settings-caret" aria-hidden="true">▾</span></button>
+<div class="chat-settings" role="group" aria-label="Model, effort and compaction" data-live="{{ 'none' if cs_live is none else cs_live|lower }}" hidden>
+  <label>Model
+    <select name="model" aria-label="Model and provider"{% if cs_live == false %} disabled{% endif %}>
+      {% if cs_model %}<option value="{{ cs_model.provider }}/{{ cs_model.model }}" selected>{{ cs_model.provider }}/{{ cs_model.model }}</option>{% else %}<option value="" selected disabled>Not reported yet</option>{% endif %}
+    </select>
+  </label>
+  <label>Effort
+    <select name="thinking" aria-label="Effort"{% if cs_live == false %} disabled{% endif %}>
+      {% if not cs_effort %}<option value="" selected disabled>Not reported yet</option>{% endif %}
+      {% for effort in effort_levels %}<option value="{{ effort }}"{% if effort == cs_effort %} selected{% endif %}>{{ 'Extra high' if effort == 'xhigh' else effort|capitalize }}</option>{% endfor %}
+    </select>
+  </label>
+  <label>Compact past
+    <select name="compact_at_tokens" aria-label="Compaction threshold"{% if cs_live == false %} disabled{% endif %}>
+      <option value=""{% if not cs_compact %} selected{% endif %}>Pi's own threshold</option>
+      {% if cs_compact and cs_compact not in cs_presets %}<option value="{{ cs_compact }}" selected>{{ '{:,}'.format(cs_compact) }} tokens</option>{% endif %}
+      {% for tokens in cs_presets %}<option value="{{ tokens }}"{% if tokens == cs_compact %} selected{% endif %}>{{ tokens // 1000 }}K tokens</option>{% endfor %}
+    </select>
+  </label>
+  <p class="chat-settings-note muted" role="status">{% if cs_live == false %}Send a message to wake the session, then change these.{% elif cs_live %}Changes apply now, from the agent's next step.{% else %}Compaction past a threshold runs between turns; Pi's own still applies.{% endif %}</p>
+</div>

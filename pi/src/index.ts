@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import bothash from "./bothash-pi.ts";
 import astGrep from "./ast-grep.ts";
 import checkpointRewind from "./checkpoint-rewind.ts";
+import compactAt from "./compact-at.ts";
 import hashline from "./hashline.ts";
 import lspDiagnostics from "./lsp-diagnostics.ts";
 import ttsr from "./ttsr.ts";
@@ -139,6 +140,8 @@ const QUOTA_HEADERS = ["x-codex-", "x-ratelimit-", "anthropic-ratelimit-"];
 export default function (pi: ExtensionAPI) {
 	ttsr(pi, true);
 	bothash(pi);
+	// Off unless the director set a compaction threshold for this session.
+	compactAt(pi);
 	// The provider's quota headers ride each response; keep them in the session, where Firestorm's
 	// runner journals them, so cost and remaining quota are recorded rather than dropped. Only
 	// rate-limit headers: never credentials, cookies or anything else a response carries.

@@ -1940,3 +1940,103 @@ def test_a_job_held_for_acknowledgements_nobody_sends_goes_back_to_running(
         assert runtime.store.job("demo-job")["state"] == "running"
     finally:
         runtime.store.db.close()
+
+
+def test_chat_settings_are_handed_to_pi_and_its_extension_never_decided_by_the_runner(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[str, dict]] = []
+    state = {
+        "model": {"provider": "openai", "id": "gpt-6.2-sol"},
+        "thinkingLevel": "high",
+        "isStreaming": False,
+    }
+    extension = {"name": "firestorm-compact-at", "source": "extension"}
+    switching: list[bool] = []
+
+    class Pi:
+        commands = [extension]
+
+        async def command(self, kind: str, **fields):
+            calls.append((kind, fields))
+            if kind == "get_commands":
+                return {"success": True, "data": {"commands": self.commands}}
+            if kind == "set_model":
+                switching.append(host._model_switching)
+                state["model"] = {
+                    "provider": fields["provider"],
+                    "id": fields["modelId"],
+                }
+                return {"success": True, "data": dict(state["model"])}
+            if kind == "set_thinking_level":
+                state["thinkingLevel"] = fields["level"]
+            if kind == "get_state":
+                return {"success": True, "data": dict(state)}
+            return {"success": True}
+
+    host = RunnerHost(
+        activation_id="chat-head",
+        cwd=tmp_path,
+        session_dir=tmp_path / "session",
+        journal_path=tmp_path / "events.jsonl",
+        control_socket=tmp_path / "c.sock",
+        events_socket=tmp_path / "e.sock",
+        compact_at_tokens=300_000,
+    )
+    assert host.pi_environment()["FIRESTORM_COMPACT_AT_TOKENS"] == "300000"
+    with pytest.raises(RuntimeError, match="not running"):
+        asyncio.run(host.apply_chat_settings({"thinking": "low"}))
+    host.rpc, host._phase = Pi(), "running"
+    result = asyncio.run(
+        host.apply_chat_settings(
+            {
+                "model": {"provider": "openrouter", "model": "google/gemini-4-carbon"},
+                "thinking": "xhigh",
+                "compact_at_tokens": 200_000,
+            }
+        )
+    )
+    assert result == {
+        "chat_model": {
+            "provider": "openrouter",
+            "model": "google/gemini-4-carbon",
+            "thinking": "xhigh",
+        },
+        "compact_at_tokens": 200_000,
+    }
+    # Model and effort take /model's verified path; the threshold is Firestorm's extension's.
+    assert [(kind, fields) for kind, fields in calls if kind not in {"get_commands", "get_state"}] == [
+        ("set_model", {"provider": "openrouter", "modelId": "google/gemini-4-carbon", "timeout": 5}),
+        ("set_thinking_level", {"level": "xhigh", "timeout": 5}),
+        ("prompt", {"message": "/firestorm-compact-at 200000"}),
+    ]
+    # The same guarded switch as /model: prompts, compaction and hibernation wait while it runs.
+    assert switching == [True] and host._model_switching is False
+    [switched] = [event for event in host.journal.read_after(0) if event["type"] == "chat_model_changed"]
+    assert switched["chat_model"]["model"] == "google/gemini-4-carbon"
+    assert host.snapshot()["compact_at_tokens"] == 200_000
+    [changed] = [event for event in host.journal.read_after(0) if event["type"] == "chat_settings_changed"]
+    assert changed["compact_at_tokens"] == 200_000 and "chat_model" not in changed
+    # Like /model, a switch waits for Pi to be idle.
+    state["isStreaming"] = True
+    with pytest.raises(RuntimeError, match="idle"):
+        asyncio.run(host.apply_chat_settings({"thinking": "low"}))
+    state["isStreaming"] = False
+
+    calls.clear()
+    asyncio.run(host.apply_chat_settings({"compact_at_tokens": None}))
+    assert (
+        "prompt",
+        {"message": "/firestorm-compact-at off"},
+    ) in calls and host.compact_at_tokens is None
+    for bad in (
+        {},
+        {"thinking": "ludicrous"},
+        {"compact_at_tokens": 5},
+        {"model": {"provider": "openai"}},
+    ):
+        with pytest.raises(ValueError):
+            asyncio.run(host.apply_chat_settings(bad))
+    Pi.commands = []
+    with pytest.raises(RuntimeError, match="predates"):
+        asyncio.run(host.apply_chat_settings({"compact_at_tokens": 200_000}))

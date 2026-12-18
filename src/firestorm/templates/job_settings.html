@@ -4,12 +4,13 @@
 {% block title %}Settings · {{ job['title'] }}{% endblock %}
 {% block head_title %}{% include "storm_nav.html" %}{% endblock %}
 {% block main %}
-<h2>Settings</h2><p>Workflow and agent instructions.</p>
-{% include "job_params.html" %}
-<section class="tfi-box graph-panel"><h2>Execution state graph</h2>{% if sources %}<p>Objective: {{ objective }}. Work comes from {% for name, entry in sources|dictsort %}<code>{{ name }}</code> ({{ entry['kind'] }}, {{ entry['settings'].repo }}, every {{ entry['settings'].interval_seconds }} s, {% if entry['settings'].role %}{{ entry['settings'].slots }} slots{% else %}starts no agent{% endif %}){% if not loop.last %}, {% endif %}{% endfor %}. What a source polls, with which credential and under what policy is its <code>source(...)</code> declaration in the graph Starlark, and nowhere else.</p>{% endif %}
-{% if workflow_svg %}{{ drawing.graph(workflow_svg, workflow_svg_tall) }}{% else %}<div class="graph-wrap"><p class="muted">No execution graph is available for this storm.</p></div>{% endif %}
-</section>
-<p><a href="/jobs/{{ job['id']|urlencode }}/workflow">{{ 'Applied workflow' if self_graph else 'Storm graph' }} →</a>{% if sources %} · <a href="/watches/{{ job['id']|urlencode }}">whose turn →</a>{% endif %}</p>
+{#- Only what this storm has: its tunable parameters, its execution graph. Nothing to set says so once. -#}
+{% if dynamic_params %}{% include "job_params.html" %}{% endif %}
+{% if workflow_svg or sources %}<section class="settings-section graph-panel"><h2>Execution graph</h2>{% if sources %}<p>Objective: {{ objective }}. Work comes from {% for name, entry in sources|dictsort %}<code>{{ name }}</code> ({{ entry['kind'] }}, {{ entry['settings'].repo }}, every {{ entry['settings'].interval_seconds }} s, {% if entry['settings'].role %}{{ entry['settings'].slots }} slots{% else %}starts no agent{% endif %}){% if not loop.last %}, {% endif %}{% endfor %}. What a source polls, with which credential and under what policy is its <code>source(...)</code> declaration in the graph Starlark, and nowhere else.</p>{% endif %}
+{% if workflow_svg %}{{ drawing.graph(workflow_svg, workflow_svg_tall) }}{% endif %}
+</section>{% endif %}
+{% if not dynamic_params and not workflow_svg and not sources %}<p class="muted">Nothing to set for this storm.</p>{% endif %}
+<p class="settings-links"><a href="/jobs/{{ job['id']|urlencode }}/workflow">{{ 'Applied workflow' if self_graph else 'Storm graph' }} →</a>{% if sources %} · <a href="/watches/{{ job['id']|urlencode }}">whose turn →</a>{% endif %}</p>
 {% if consultation %}
 <section class="plain-section needs-you">
   <h2>Needs you · {{ consultation['state'] }}</h2>

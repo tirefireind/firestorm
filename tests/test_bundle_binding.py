@@ -1227,6 +1227,53 @@ def test_a_conversation_model_reaches_the_project_bound_interactive_runner(tmp_p
     assert launch["forge_file"]
 
 
+def test_a_new_chat_launches_with_its_compaction_threshold_and_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path)
+    instance = rig.runners.root
+    apply(instance, tmp_path)
+    monkeypatch.setattr(
+        rig.web,
+        "projects",
+        lambda: [
+            {
+                "name": "contact-light/source",
+                "forge": "https://git.tirefireind.us",
+                "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+                "trusted_ref": "trunk",
+            }
+        ],
+    )
+    digest = "ab" * 32
+    shot = {
+        "id": f"{digest}.png",
+        "name": "screen.png",
+        "mime_type": "image/png",
+        "size": 9,
+        "sha256": digest,
+    }
+    created = commands.create_agent(
+        rig.web,
+        task="What is wrong with this screen?",
+        mode="implementer",
+        instance_root=instance,
+        compact_at_tokens=200_000,
+        attachments=[shot],
+    )
+    rig.tick(0, service=rig.make(created["job_id"]))
+    [launch] = rig.runners.launched
+    assert launch["compact_at_tokens"] == 200_000
+    assert rig.runners.attachments[launch["activation_id"]] == [shot]
+    # Neither is anything but what Firestorm accepts.
+    for bad in (
+        {"compact_at_tokens": 99},
+        {"attachments": [{**shot, "id": "elsewhere.png"}]},
+    ):
+        with pytest.raises(ValueError):
+            commands.create_agent(rig.web, task="x", mode="implementer", instance_root=instance, **bad)
+
+
 def test_a_live_storm_binds_its_agents_from_the_applied_bundle_and_its_revisions(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     head = rig.start()

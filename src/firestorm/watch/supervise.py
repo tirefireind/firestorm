@@ -2873,6 +2873,9 @@ class Supervising:
             root_id=root_id,
             actor_override=actor,
             model_override=config.chat_model,
+            compact_at_tokens=config.compact_at_tokens,
+            # A fresh session is shown what the director attached; a continued one already has it.
+            attachments=list(config.attachments) if config.attachments and not saved and not start_idle else None,
             prompt_override=prompt,
             system_prompt=system_prompt,
             resume=(root, saved) if saved else None,

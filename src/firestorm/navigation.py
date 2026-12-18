@@ -158,8 +158,11 @@ def navigation(
 ) -> dict[str, Any]:
     """Every project with its sidebar roots and repo-local work catalogs for the main pane."""
     attention: dict[str, int] = {}
+    asking: dict[str, int] = {}  # The same, by the agent that asked.
     for item in store.needs_attention():
         attention[item["job_id"]] = attention.get(item["job_id"], 0) + 1
+        if item.get("session_id"):
+            asking[item["session_id"]] = asking.get(item["session_id"], 0) + 1
     entries: dict[str, dict[str, Any]] = {}
     projects: dict[str, dict[str, Any]] = {}
     current_project = project
@@ -208,9 +211,9 @@ def navigation(
             else str(state).replace("_", " ")
         )
         flow["active"] = bool(flow["live"] or flow["attention"] or flow["selected"])
-        # The coordinator first; the agents under it after, by role.
-        heads = [s for s in live if s["persona"] in COORDINATORS]
-        ordered = heads + sorted(
+        # The storm's entry stands for its coordinator (whose chat is the storm's Prime tab); the
+        # rows under it are the workers, by role.
+        ordered = sorted(
             (s for s in live if s["persona"] not in COORDINATORS),
             key=lambda s: (s["persona"], str(s["started_at"])),
         )
@@ -220,8 +223,9 @@ def navigation(
                 "name": session["display_name"],
                 "persona": session["persona"],
                 "role": ROLE_NAMES.get(session["persona"], session["persona"]),
+                "summary": session.get("tasking"),
+                "attention": asking.get(session["id"], 0),
                 "badge": badges[session["id"]],
-                "under": bool(heads) and session["persona"] not in COORDINATORS,
                 "selected": session["id"] == session_id,
             }
             for session in ordered

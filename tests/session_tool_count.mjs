@@ -37,6 +37,7 @@ class Element {
       },
     };
   }
+  get firstElementChild() { return this.children[0]; }
   get previousElementSibling() {
     return this.parent.children[this.parent.children.indexOf(this) - 1];
   }
@@ -87,16 +88,16 @@ const mode = get('tools-mode');
 get('session-pane').querySelector = selector => get(selector.slice(1));
 assert.match(
   html,
-  /<div id="events"[^>]*>(?:(?!<\/div>).)*<p id="tool-count"[^>]*>[^<]*<\/p>\s*<div id="pending-tools"[^>]* hidden><\/div>\s*<\/div>/s,
-  'the count and hidden pending calls belong at the end of the chat log',
+  /<div id="events"[^>]*>(?:(?!<\/div>).)*<p id="tool-count"[^>]*>[^<]*<\/p>\s*<div id="pending-tools"[^>]* hidden><\/div>\s*<div id="pending-sends"[^>]*><\/div>\s*<p id="composer-status"[^>]*><\/p>\s*<\/div>/s,
+  'the count, hidden pending calls, ghosted sends and notices belong at the end of the chat log',
 );
-log.append(get('load-earlier'), count, pending);
+log.append(get('load-earlier'), count, pending, get('pending-sends'), get('composer-status'));
 assert.match(html, /<form id="composer" class="chat-input composer-box drop-zone">\s*<div id="attachment-tray"[^>]* hidden><\/div>\s*<div class="slash-composer">\s*<textarea id="reply"/);
 assert.doesNotMatch(html, /id="drop-zone"/);
 const composer = get('composer');
 const tray = get('attachment-tray');
 composer.append(tray, get('reply'));
-mode.value = html.match(/<option value="([^"]+)" selected>/)[1];
+mode.value = html.match(/data-mode="([^"]+)" aria-pressed="true"/)[1];
 let receive;
 const liveFeed = (url, callbacks) => { if (typeof url === 'function') receive = callbacks.message; };
 const document = {
@@ -130,7 +131,13 @@ const script = html.match(/<script id="session-pane-script">([\s\S]*?)<\/script>
 let historyResponse;
 const cursors = [];
 const requests = [], intervals = [];
-const fetch = async url => {
+const posted = [];
+let nextSendStatus = 'accepted';
+const fetch = async (url, options = {}) => {
+  if (url === '/api/sessions/tool-count-session/messages') {
+    posted.push(JSON.parse(options.body));
+    return {ok: true, json: async () => ({status: nextSendStatus})};
+  }
   requests.push(url);
   const expected = `/api/sessions/tool-count-session/events/${tool_start.seq}`;
   if (url === expected) return {ok: true, json: async () => tool_start};
@@ -142,18 +149,46 @@ const fetch = async url => {
   cursors.push(before);
   return {ok: true, json: async () => historyResponse(before)};
 };
+// The composer's files are the shared composer_files.js, run for real on the pane's parts; its model
+// chip (chat_settings.js) needs sheets.js and the model catalog, so it is not under test here.
+const input = get('attachment-files');
+input.accept = html.match(/<input id="attachment-files"[^>]*accept="([^"]*)"/)[1];
+const composerParts = {'.attachment-tray': tray, 'input[type=file]': input, textarea: get('reply'), '.composer-attach': get('choose-files')};
+composer.querySelector = selector => composerParts[selector];
+const staticDir = new URL('../', `file://${process.argv[2]}`);
+// Node has no FileReader; this one reads what a Blob holds, and nothing for a bare file record.
+class FileReader {
+  readAsDataURL(file) {
+    Promise.resolve(file.arrayBuffer ? file.arrayBuffer() : new ArrayBuffer(0)).then(bytes => {
+      this.result = `data:${file.type};base64,${Buffer.from(bytes).toString('base64')}`;
+      this.onload();
+    });
+  }
+}
+new Function('window', 'document', 'FileReader', readFileSync(new URL('composer_files.js', staticDir), 'utf8'))(
+  window, document, FileReader);
+const {FirestormFiles} = window;
+const FirestormChatSettings = {attach: () => ({show() {}, choice: () => ({}), close() {}})};
+// The pane sends through slash_complete.js's sendSessionMessage, which it imports by URL. Hand it the
+// real module's helper, bound to this harness's fetch.
+const slashComplete = await import(new URL('slash_complete.js', staticDir));
+const sendThroughHost = {sendSessionMessage: (...args) => slashComplete.sendSessionMessage(...args, fetch)};
+const paneScript = script.replace("await import('/app/slash_complete.js')", 'sendThroughHost');
+assert.notEqual(paneScript, script, 'the pane sends through slash_complete.js');
 new Function(
-  'document', 'window', 'location', 'liveFeed', 'requestAnimationFrame', 'setTimeout', 'setInterval', 'fetch', 'localStorage', script,
-)(document, window, location, liveFeed, idle, idle, callback => intervals.push(callback), fetch, localStorage);
+  'document', 'window', 'location', 'liveFeed', 'requestAnimationFrame', 'setTimeout', 'setInterval', 'fetch', 'localStorage',
+  'FirestormFiles', 'FirestormChatSettings', 'sendThroughHost', paneScript,
+)(document, window, location, liveFeed, idle, idle, callback => intervals.push(callback), fetch, localStorage,
+  FirestormFiles, FirestormChatSettings, sendThroughHost);
 
 function expectCount(expected) {
   assert.equal(count.hidden, expected === null);
   if (expected !== null) assert.equal(count.textContent, expected);
-  assert.equal(log.children.at(-2), count);
+  assert.equal(log.children.at(-4), count);
   assert.equal(log.children.filter(el => el === count || el.id === 'tool-count').length, 1);
 }
 function expectPending(...ids) {
-  assert.equal(log.children.at(-1), pending, 'pending calls remain after new log entries');
+  assert.equal(log.children.at(-3), pending, 'pending calls remain after new log entries');
   assert.equal(pending.hidden, ids.length === 0);
   assert.deepEqual(pending.children.map(line => line.dataset.toolCallId), ids);
 }
@@ -170,6 +205,12 @@ assert.equal(assistantLink.href, 'https://firestorm.test/conversations/other');
 assert.equal(assistantLink.target, undefined, 'internal links navigate in the same document');
 assert.equal(assistantLink.listeners.click, undefined);
 expectCount('2 tool calls'); // Replay counts both normal and compacted starts, but not the one before the reply.
+// That one keeps its own count where it ran, between its call and the reply that ended the run.
+const runs = () => log.children.filter(el => el.classList.contains('tool-run'));
+const runLabels = () => runs().map(el => el.textContent);
+assert.deepEqual(runLabels(), ['1 tool call']);
+assert.ok(runs()[0].nextElementSibling.classList.contains('msg-assistant'));
+assert.ok(log.classList.contains('count-tools'), 'only Count mode shows the runs');
 expectPending('large');
 const [fold, cancel] = pending.children[0].children;
 assert.equal(fold.tagName, 'details');
@@ -213,16 +254,23 @@ changeMode('count');
 expectCount('4 tool calls');
 expectPending('shown');
 send({type: 'tool_execution_end', toolCallId: 'shown'});
-send({type: 'delivery', status: 'accepted'});
+send({type: 'delivery', status: 'accepted'}); // Delivery progress draws nothing, so it ends no run.
+expectCount('4 tool calls');
+send({type: 'delivery', status: 'rejected', detail: 'runner refused'});
 expectCount(null);
+assert.deepEqual(runLabels(), ['1 tool call', '4 tool calls']);
+assert.equal(runs()[1].nextElementSibling.textContent, 'Reply rejected: runner refused');
 send({type: 'tool_execution_start', toolCallId: 'new-group'});
 expectCount('1 tool call');
 send({type: 'message_update', assistantMessageEvent: {type: 'text_delta', delta: 'Live reply'}});
 assert.ok(count.previousElementSibling.classList.contains('msg-streaming'));
 expectCount(null);
+assert.equal(runs().at(-1).textContent, '1 tool call');
+assert.ok(runs().at(-1).nextElementSibling.classList.contains('msg-streaming'));
 expectPending('new-group');
 send({type: 'message_end', message: {role: 'assistant', content: 'Live reply'}});
 expectCount(null);
+assert.ok(runs().at(-1).nextElementSibling.classList.contains('msg-assistant'), 'the reply takes the stream\'s place');
 expectPending('new-group');
 send({type: 'agent_settled'});
 expectPending();
@@ -241,6 +289,7 @@ assert.deepEqual(links.map(a => [a.href, a.target, a.rel]), [
 assert.ok(links.every(link => link.listeners.click === undefined));
 changeMode('count');
 expectCount(null);
+assert.deepEqual(runLabels(), ['1 tool call', '4 tool calls', '1 tool call', '1 tool call'], 'every mode counts runs');
 
 const earlier = get('load-earlier');
 assert.equal(earlier.hidden, false);
@@ -263,6 +312,7 @@ assert.deepEqual(cursors, [first, first, first - 2], 'a click crosses an empty w
 assert.equal(earlier.nextElementSibling.id, `event-${item.seq}`);
 assert.equal(earlier.nextElementSibling.nextElementSibling, anchor);
 assert.equal(log.scrollTop, 70, 'prepending preserves the visible scroll position');
+assert.deepEqual(runLabels(), ['1 tool call', '4 tool calls', '1 tool call', '1 tool call'], 'a history page redraws the same runs');
 
 historyResponse = () => ({items: [], next_before: null, has_earlier: false});
 await earlier.listeners.click();
@@ -360,7 +410,6 @@ assert.ok(tray.hidden);
 
 // The shared picker, paste, and drop affordances also accept text without a browser MIME type.
 const notes = {name: 'notes.md', size: 12, type: ''};
-const input = get('attachment-files');
 assert.match(html, /<input id="attachment-files"[^>]*accept="[^"]*\.md/);
 let pickerOpened = false;
 input.click = () => { pickerOpened = true; };
@@ -380,3 +429,50 @@ composer.listeners.paste({clipboardData: {files: [notes]}, preventDefault() { pa
 assert.ok(pasteHandled);
 composer.listeners.drop({dataTransfer: {files: [png]}, preventDefault() {}});
 assert.deepEqual(tray.children.map(el => el.className), ['file-chip', 'selected-image']);
+
+// An attachment-only send: its ghost is keyed by the send's idempotency key, and Pi's copy of that
+// prompt settles it though it has no text to match. A prompt Pi refused holds no message's place.
+const pendingSends = get('pending-sends');
+get('reply').value = '';
+await composer.listeners.submit({preventDefault() {}});
+assert.equal(posted.length, 1);
+const {idempotency_key: sendKey, message: sentText, attachments: sentFiles} = posted[0];
+assert.equal(sentText, '');
+assert.deepEqual(sentFiles.map(file => file.name), ['notes.md', 'example.png']);
+const [ghost] = pendingSends.children;
+assert.ok(ghost.classList.contains('msg-pending'));
+assert.equal(ghost.dataset.key, sendKey);
+send({type: 'owner_message', command_id: 'refused', role: 'user', message: 'never logged'});
+send({type: 'command_result', command_id: 'refused', status: 'rejected'});
+send({type: 'owner_message', command_id: sendKey, role: 'user', message: '', attachments: []});
+assert.equal(pendingSends.children.length, 1, 'a ghost waits for Pi to log its message');
+send({type: 'message_end', message: {role: 'user', content: []}});
+assert.equal(pendingSends.children.length, 0, 'Pi\'s copy of the prompt replaces its ghost');
+
+// A slash command Pi handles itself logs no user message: its result retires it, ghost and place, so
+// the next message's copy settles that message's own ghost.
+get('reply').value = '/compact';
+await composer.listeners.submit({preventDefault() {}});
+const commandKey = posted.at(-1).idempotency_key;
+assert.equal(posted.at(-1).message, '/compact');
+send({type: 'owner_message', command_id: commandKey, role: 'user', message: '/compact'});
+send({type: 'command_result', command_id: commandKey, status: 'accepted', result: {disposition: 'handled'}});
+assert.equal(pendingSends.children.length, 0, 'a handled command leaves no ghost');
+get('reply').value = 'carry on';
+await composer.listeners.submit({preventDefault() {}});
+const nextKey = posted.at(-1).idempotency_key;
+send({type: 'owner_message', command_id: nextKey, role: 'user', message: 'carry on'});
+send({type: 'message_end', message: {role: 'user', content: 'carry on'}});
+assert.equal(pendingSends.children.length, 0, 'the next message settles its own ghost, not a duplicate');
+
+// A send queued while the storm is paused, then refused when it is delivered: the delivery update
+// names the send, and its ghost says it was not sent instead of waiting on as queued.
+nextSendStatus = 'queued';
+get('reply').value = 'when you resume';
+await composer.listeners.submit({preventDefault() {}});
+const queuedKey = posted.at(-1).idempotency_key;
+const [queuedGhost] = pendingSends.children;
+assert.equal(queuedGhost.querySelector('.pending-label').textContent, 'Queued until the storm resumes');
+send({type: 'delivery', status: 'rejected', detail: 'Pi RPC command result recorded by the activation runner', command_id: queuedKey});
+assert.equal(queuedGhost.querySelector('.pending-label').textContent, 'Not sent · refused at delivery');
+assert.ok(queuedGhost.classList.contains('msg-error'));

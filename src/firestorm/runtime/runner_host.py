@@ -19,7 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
-from firestorm.chat_models import MODEL_USAGE, parse_model_switch, pi_chat_model
+from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
 from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
 from firestorm.runtime.attachments import (
     IMAGE_SIZE_ERROR,
@@ -128,6 +128,15 @@ def _bothash_event(message: dict[str, Any]) -> dict[str, Any] | None:
     return event
 
 
+def _compact_at(tokens: object) -> int | None:
+    """A compaction threshold in tokens, as Firestorm's Pi extension takes it, or None for Pi's own."""
+    if tokens is None:
+        return None
+    if type(tokens) is not int or not 10_000 <= tokens <= 10_000_000:
+        raise ValueError("a compaction threshold is 10,000 to 10,000,000 tokens")
+    return tokens
+
+
 def firestorm_extension(pi_args: list[str]) -> Path | None:
     """The one Firestorm extension file among Pi's arguments, which the sandbox mounts. Pi's own
     built-in extensions (`builtin:codemode`) are not files and are passed through as they are."""
@@ -195,6 +204,7 @@ class RunnerHost:
         test_target: str | None = None,
         idle_compaction_seconds: float = IDLE_COMPACTION_SECONDS,
         min_compaction_tokens: int = MIN_COMPACTION_TOKENS,
+        compact_at_tokens: int | None = None,
     ) -> None:
         self.activation_id = activation_id
         self.cwd = cwd
@@ -347,6 +357,8 @@ class RunnerHost:
             raise ValueError("invalid auto-compaction policy")
         self.idle_compaction_seconds = idle_compaction_seconds
         self.min_compaction_tokens = min_compaction_tokens
+        # Firestorm's Pi extension compacts past this, when set; the runner only hands it on.
+        self.compact_at_tokens = _compact_at(compact_at_tokens)
         self._context_sequence = 0  # Last message that could have changed Pi's context.
         self._compaction_checked = 0
         self._detach_compaction = False
@@ -556,6 +568,7 @@ class RunnerHost:
             "FIRESTORM_BRIDGE_URL": os.environ.get("FIRESTORM_BRIDGE_URL", "http://127.0.0.1:8765"),
             "FIRESTORM_MODEL_PARAMETERS": self.request_parameters_json,
             "FIRESTORM_TOOL_TIMEOUTS": json.dumps(self.tool_timeouts, sort_keys=True),
+            **({"FIRESTORM_COMPACT_AT_TOKENS": str(self.compact_at_tokens)} if self.compact_at_tokens else {}),
             # The agent's id, for anything that claims work in its name: chit's `take` reads it.
             "FIRESTORM_AGENT_ID": self.assigned_name,
             "CHIT_AGENT": self.assigned_name,
@@ -732,6 +745,7 @@ class RunnerHost:
             "capabilities": ["cancel_tool_call"],
             "tool_timeouts": self.tool_timeouts,
             "chat_model": pi_chat_model(self._state),
+            "compact_at_tokens": self.compact_at_tokens,
         }
 
     def driver_summary(self) -> dict[str, Any]:
@@ -1312,6 +1326,16 @@ class RunnerHost:
             return {"error": f"{error}. {active}", **details}
         return {"feedback": active, **details}
 
+    async def _guarded_model_switch(self, arguments: str) -> dict[str, Any]:
+        """Switch Pi's model the one way, for /model and the chat settings sheet alike: held under
+        _slash_lock by the caller, and flagged so prompts, idle compaction and hibernation wait for it."""
+        self._model_switching = True
+        try:
+            return await self._slash_model(arguments)
+        finally:
+            self._model_switching = False
+            self._arm_idle_compaction()
+
     async def run_slash(self, request: dict[str, Any]) -> dict[str, Any]:
         message = request["message"]
         command = slash_command(message)
@@ -1322,12 +1346,7 @@ class RunnerHost:
             if suspension_clock(self.journal.path.parent)[0] and not (name == "/model" and not arguments):
                 raise RuntimeError("Play the storm before running this command")
             if name == "/model":
-                self._model_switching = True
-                try:
-                    return await self._slash_model(arguments)
-                finally:
-                    self._model_switching = False
-                    self._arm_idle_compaction()
+                return await self._guarded_model_switch(arguments)
             if name == "/compact":
                 if arguments:
                     raise ValueError("Usage: /compact")
@@ -1389,7 +1408,17 @@ class RunnerHost:
                             chat_model = pi_chat_model(state.get("data")) or chat_model
                     except (OSError, RuntimeError, TimeoutError):
                         pass
-                await self._line(writer, {"ok": True, "context_usage": self._context_usage, "chat_model": chat_model})
+                await self._line(
+                    writer,
+                    {
+                        "ok": True,
+                        "context_usage": self._context_usage,
+                        "chat_model": chat_model,
+                        "compact_at_tokens": self.compact_at_tokens,
+                    },
+                )
+            elif operation == "chat_settings":
+                await self._line(writer, {"ok": True, **await self.apply_chat_settings(request)})
             elif operation in {"send_message", "send_mailbox_message", "send_causal_mailbox_message"}:
                 if operation != "send_message" and request.get("expires_at") is None:
                     raise ValueError("mailbox messages require an admission deadline")
@@ -1416,6 +1445,54 @@ class RunnerHost:
                 await writer.wait_closed()
             except ConnectionError:
                 pass
+
+    async def apply_chat_settings(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Hand the director's model, effort or compaction threshold to the running Pi. Pi switches model
+        and effort itself, as for /model; Firestorm's Pi extension owns the threshold and keeps it in the
+        session."""
+        if not self.rpc or self._phase != "running":
+            raise RuntimeError("activation runner is not running")
+        if self.role in TANK_ROLES:
+            raise ValueError("a tank's model is fixed")
+        model, thinking = request.get("model"), request.get("thinking")
+        if model is not None and (
+            not isinstance(model, dict)
+            or not all(isinstance(model.get(key), str) and 0 < len(model[key]) <= 200 for key in ("provider", "model"))
+        ):
+            raise ValueError("model needs a provider and a model")
+        if thinking is not None and thinking not in EFFORT_LEVELS:
+            raise ValueError(f"effort is one of {', '.join(EFFORT_LEVELS)}")
+        compact = "compact_at_tokens" in request
+        tokens = _compact_at(request.get("compact_at_tokens")) if compact else None
+        if model is None and thinking is None and not compact:
+            raise ValueError("change the model, the effort or the compaction threshold")
+        if compact:
+            available = await self.rpc.command("get_commands")
+            if not any(
+                entry.get("name") == "firestorm-compact-at" and entry.get("source") == "extension"
+                for entry in (available.get("data") or {}).get("commands", [])
+            ):
+                raise RuntimeError("this session's Pi predates the compaction threshold")
+        if model is not None or thinking is not None:
+            # The sheet's model and effort go the way /model does: only while Pi is idle, verified, and
+            # journaled as chat_model_changed, which the store keeps as a head's launch model.
+            target = model or pi_chat_model(await self._pi_state())
+            if not target:
+                raise RuntimeError("Pi did not report an active model")
+            async with self._slash_lock:
+                switched = await self._guarded_model_switch(
+                    f"{target['provider']}/{target['model']}" + (f" {thinking}" if thinking else "")
+                )
+            if "error" in switched:
+                raise RuntimeError(switched["error"])
+        if compact:
+            # An extension command runs at once, even mid-run, and starts no turn.
+            response = await self.rpc.command("prompt", message=f"/firestorm-compact-at {tokens or 'off'}")
+            if not response.get("success"):
+                raise RuntimeError(str(response.get("error") or "Pi refused the compaction threshold")[:300])
+            self.compact_at_tokens = tokens
+            self.journal.append({"type": "chat_settings_changed", "compact_at_tokens": tokens}, durable=True)
+        return {"chat_model": pi_chat_model(self._state), "compact_at_tokens": self.compact_at_tokens}
 
     async def send_message(
         self, request: dict[str, Any], *, source: str = "owner", pi_slash: bool = False
@@ -1791,7 +1868,12 @@ class RunnerHost:
                 if not isinstance(message, str) or not message.strip():
                     raise ValueError("activation prompt must be non-empty text")
                 result = await self.send_message(
-                    {"command_id": request["command_id"], "message": message}, source="driver"
+                    {
+                        "command_id": request["command_id"],
+                        "message": message,
+                        **({"attachments": request["attachments"]} if request.get("attachments") else {}),
+                    },
+                    source="driver",
                 )
                 await self._line(writer, {"ok": True, **result})
             elif request.get("operation") == "compact_detached":
