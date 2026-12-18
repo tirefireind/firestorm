@@ -186,7 +186,7 @@ class ReviewCheckout:
         """Run a read-only snapshot check against the pinned pair in the mirror."""
         if not _COMMIT_ID.fullmatch(old) or not _COMMIT_ID.fullmatch(new):
             raise CheckoutError("a review diff needs two commit IDs")
-        options = {"stat": ("--stat", "--stat-count=118"), "check": ("--check",)}
+        options = {"stat": ("--stat", "--stat-count=118"), "check": ("--check",), "patch": ()}
         return self._git_process(
             "--no-pager", "diff", "--no-ext-diff", "--no-textconv", *options[option], old, new, "--", timeout=3
         )

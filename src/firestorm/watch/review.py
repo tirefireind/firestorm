@@ -829,8 +829,10 @@ class Reviewing:
         # merge base and trusted SHA even if the mutable refs have advanced since then.
         old, new = context["merge_base"], context["head_sha"]
         diff_stat = ""
+        diff_patch = ""
+        diff_patch_omitted = ""
         diff_check = {"status": "unavailable", "output": ""}
-        for option in ("stat", "check"):
+        for option in ("stat", "check", "patch"):
             try:
                 result = self.checkout.review_diff(old, new, option)
             except (CheckoutError, UnicodeError):
@@ -842,6 +844,13 @@ class Reviewing:
                     "status": "pass" if result.returncode == 0 else "fail",
                     "output": _excerpt(result.stdout, max_bytes=8 * 1024, max_lines=40),
                 }
+            if option == "patch" and result.returncode == 0:
+                raw_patch = result.stdout.rstrip()
+                patch_lines = raw_patch.count("\n") + 1 if raw_patch else 0
+                if raw_patch and patch_lines <= 300 and len(raw_patch.encode("utf-8")) <= 24 * 1024:
+                    diff_patch = raw_patch
+                elif raw_patch:
+                    diff_patch_omitted = f"{patch_lines} lines"
 
         trusted_docs = []
         paths = dict.fromkeys([context["skill"], *context["instruction_files"]])
@@ -853,10 +862,34 @@ class Reviewing:
             trusted_docs.append({"path": path, "text": _excerpt(text, max_bytes=24 * 1024)})
         return {
             "diff_stat": diff_stat,
+            "diff_patch": diff_patch,
+            "diff_patch_omitted": diff_patch_omitted,
             "diff_check": diff_check,
             "trusted_docs": trusted_docs,
+            "trusted_docs_in_system": False,
             "ci_failure_tails": await self._ci_failure_tails(context),
         }
+
+    @staticmethod
+    def _trusted_docs_system_prompt(context: dict[str, Any]) -> str | None:
+        docs = context.get("trusted_docs") or []
+        if not docs:
+            return None
+        trusted_sha = context.get("trusted_sha", "")
+        skill = context.get("skill")
+        parts = [f"Trusted repository instructions pinned at {trusted_sha} (not the reviewed worktree):"]
+        for doc in docs:
+            note = (
+                " — follow this review skill as if invoked as `/pr-review <pr> --dry-run`, "
+                "using the pre-computed snapshot for its mechanical preflight"
+                if doc["path"] == skill
+                else ""
+            )
+            parts.append(f"## {doc['path']}{note}\n\n{doc['text']}")
+        parts.append(
+            f"Read any linked instructions or truncated passages via `git show {trusted_sha}:<path from the repository root>`."
+        )
+        return "\n\n".join(parts)
 
     async def _dispatch(
         self,
@@ -901,6 +934,12 @@ class Reviewing:
         if "instruction_files" not in context:  # A flow may have been pinned by an older dispatcher.
             context = {**context, **self._instruction_hints(context["trusted_sha"])}
         context = {**context, **await self._review_snapshot(context)}
+        # Older bound templates render trusted docs inline and cannot opt out of that copy.
+        system_prompt = None
+        if template is None and "trusted_docs_in_system" in self.service.bound.inputs.get(config.role, ()):
+            system_prompt = self._trusted_docs_system_prompt(context)
+        if system_prompt:
+            context = {**context, "trusted_docs_in_system": True}
         prompt = render_actor(template, context, inputs or {}, report_protocol) if template is not None else None
         self.service.workspace(slot, pr.head_sha)
         worktree = self.checkout.prepare_slot(slot, pr.head_sha)
@@ -919,6 +958,7 @@ class Reviewing:
             now=now,
             prompt_prefix=self._storm_instructions(pr) if future is None else pinned_directions,
             prompt_override=prompt,
+            system_prompt=system_prompt,
             actor_override=actor,
             record=lambda **packet: self.cases.start_case(
                 activation_id=activation_id,

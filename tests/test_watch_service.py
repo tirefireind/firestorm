@@ -23,6 +23,7 @@ from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.personas import default_persona
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
+from firestorm.runtime.activation import ActivationManager
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.audit import PULL_HOLD, pull_resource
@@ -213,10 +214,12 @@ def test_the_critic_is_launched_sandboxed_with_a_packet_naming_the_pinned_commit
     actor = {**default_persona("critic")[0], "tool_timeouts": {"default": 1800, "bash": 900}}
     assert launch["model_config"] == actor
     prompt = rig.runners.prompts[activation_id]
+    system_prompt = launch["system_prompt"] or ""
     assert "## Pre-computed review snapshot" in prompt
-    assert f"Trusted instructions from {TRUNK}" in prompt
-    assert "- .claude/skills/pr-review/SKILL.md" in prompt
-    assert "    Review this change." in prompt
+    assert f"Trusted repository and review instructions from {TRUNK} are loaded in your system prompt." in prompt
+    assert f"Trusted repository instructions pinned at {TRUNK}" in system_prompt
+    assert "## .claude/skills/pr-review/SKILL.md" in system_prompt
+    assert "Review this change." in system_prompt
     assert f"git show {TRUNK}:.claude/skills/pr-review/SKILL.md" not in prompt
     assert "Diff check: pass." in prompt
     assert f"git diff {'e' * 40} {sha(10)}" in prompt
@@ -254,10 +257,12 @@ def test_critic_only_names_existing_trusted_instructions(tmp_path: Path, rules: 
     rig.checkout.review_doc = review_doc
     activation_id = rig.tick()["sweep"]["dispatched"][0]
     prompt = rig.runners.prompts[activation_id]
+    system_prompt = rig.runners.launched[-1].get("system_prompt") or ""
     assert seen and set(seen) == {TRUNK}
     assert "pr-review" not in prompt
+    assert "pr-review" not in system_prompt
     for path in ("CLAUDE.md", ".claude/CLAUDE.md"):
-        assert (f"    Trusted rules from {path}\n" in prompt) == (path in rules)
+        assert (f"Trusted rules from {path}" in system_prompt) == (path in rules)
 
 
 def test_snapshot_reads_the_pinned_diff_and_trusted_docs_from_git(tmp_path: Path) -> None:
@@ -291,14 +296,109 @@ def test_snapshot_reads_the_pinned_diff_and_trusted_docs_from_git(tmp_path: Path
 
     activation_id = rig.tick()["sweep"]["dispatched"][0]
     prompt = rig.runners.prompts[activation_id]
+    system_prompt = rig.runners.launched[-1]["system_prompt"] or ""
     assert "2 files changed" in prompt
     assert "Diff check: fail." in prompt
     assert "    changed.txt:1: trailing whitespace." in prompt
-    assert "    Trusted rules\n" in prompt
+    assert "loaded in your system prompt." in prompt
+    assert "Trusted rules\n" in system_prompt
     assert "    changed.txt:41: trailing whitespace." not in prompt
-    assert prompt.count("    [Output truncated]") == 2
-    assert "not in excerpt" not in prompt
+    assert prompt.count("    [Output truncated]") == 1
+    assert system_prompt.count("[Output truncated]") == 1
+    assert "not in excerpt" not in system_prompt
     assert "PR rewrote the rules" not in prompt
+    assert "PR rewrote the rules" not in system_prompt
+    assert "Inline diff omitted" in prompt
+
+
+@pytest.mark.parametrize("legacy_inputs", [False, True])
+def test_snapshot_launches_critic_with_trusted_docs_and_bounded_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_inputs: bool
+) -> None:
+    repo = tmp_path / "repo.git"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args], cwd=repo, text=True
+        ).strip()
+
+    git("init", "--quiet")
+    (repo / "CLAUDE.md").write_text("Trusted rules\n")
+    (repo / "app.py").write_text("x = 1\n")
+    git("add", "--all")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (repo / "app.py").write_text("x = 2\n")
+    git("add", "app.py")
+    git("commit", "-qm", "small patch")
+    head = git("rev-parse", "HEAD")
+    checkout = ReviewCheckout(tmp_path, "unused")
+    rig_root = tmp_path / "rig"
+    rig_root.mkdir()
+    rig = Rig(rig_root, [pull(42, head_sha=head)])
+    rig.checkout.fetch = lambda *_args: Fetched(head, base, base, base)
+    rig.checkout.has_blob = checkout.has_blob
+    rig.checkout.review_doc = checkout.review_doc
+    rig.checkout.review_diff = checkout.review_diff
+    if legacy_inputs:
+        current = rig.web.graph_bundle("cl-review")
+        source = current["source"]
+        for name in ("diff_patch", "diff_patch_omitted", "trusted_docs_in_system"):
+            source = source.replace(f'"{name}", ', "")
+        persona = rig.web.persona_bundle("cl-review", "critic")
+        legacy_template = "{% for doc in trusted_docs %}{{ doc.text }}{% endfor %}"
+        legacy = rig.web.add_persona_bundle(
+            "cl-review",
+            "critic",
+            expected_revision=persona["revision"],
+            config=persona["config"],
+            template_source=legacy_template,
+            note="inline-only critic template",
+            select_in_graph=False,
+        )
+        # Save the old graph against its contemporaneous default; dispatch uses the persisted persona.
+        with monkeypatch.context() as patch:
+            patch.setattr("firestorm.workflow.default_persona", lambda *_: (persona["config"], legacy_template))
+            rig.web.add_graph_bundle(
+                "cl-review",
+                expected_revision=current["revision"],
+                source=source,
+                persona_refs={"critic": legacy["persona_revision"]},
+                note="critic inputs from before inline snapshots",
+            )
+
+    # Use a short, relative instance root for the production socket path length check.
+    monkeypatch.chdir(tmp_path)
+    manager = ActivationManager(instance_root=Path("rig"), runner_command=["runner"])
+    launched = {}
+    fake_launch = rig.runners.launch
+
+    def launch_tmux(*, activation_id, command, **_kwargs):
+        launched[activation_id] = command
+        fake_launch(activation_id=activation_id)
+
+    monkeypatch.setattr(manager.tmux, "launch", launch_tmux)
+    monkeypatch.setattr(rig.runners, "launch", manager.launch)
+
+    sweep = rig.tick()["sweep"]
+    assert sweep is not None, rig.last_error()
+    assert len(sweep["dispatched"]) == 1, [case["detail"] for case in rig.cases().values()]
+    (activation_id,) = sweep["dispatched"]
+    prompt = rig.runners.prompts[activation_id]
+    command = launched[activation_id]
+    flag = "--system-prompt-file"
+    if legacy_inputs:
+        assert flag not in command
+        assert "Trusted rules" in prompt
+        assert "+x = 2" not in prompt
+    else:
+        system_prompt = Path(command[command.index(flag) + 1]).read_text(encoding="utf-8")
+        assert "-x = 1" in prompt and "+x = 2" in prompt
+        assert "Trusted rules" not in prompt
+        assert "Trusted rules" in system_prompt
+        assert "/pr-review 42" not in system_prompt
+        assert "#42" not in system_prompt
 
 
 @pytest.mark.parametrize("available", [True, False])

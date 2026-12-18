@@ -1599,6 +1599,48 @@ def test_libtmux_reuses_an_existing_activation_instead_of_relaunching(
         subprocess.run(["tmux", "-S", str(manager.tmux.socket_path), "kill-server"], check=False, capture_output=True)
 
 
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux integration requires a local tmux binary")
+def test_critic_launch_transports_large_system_prompt_through_tmux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Capture the real pane's argv, then feed it to the runner without starting Pi.
+    fake_runner = tmp_path / "fake-runner"
+    fake_runner.write_text(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > runner-args.tmp\nmv runner-args.tmp runner-args\nexec sleep 60\n"
+    )
+    fake_runner.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    manager = ActivationManager(instance_root=Path("i"), runner_command=[str(fake_runner)])
+    system_prompt = "# Trusted instructions\n" + "Review only the pinned patch’s changes.\n" * 500
+    assert len(system_prompt.encode("utf-8")) > 16_380  # tmux 3.8's packed argument limit
+    try:
+        activation = manager.launch(
+            activation_id="critic-test",
+            cwd=tmp_path,
+            role="critic",
+            bazel_cache_dir=tmp_path / "cache",
+            system_prompt=system_prompt,
+        )
+        assert activation.tmux.created
+        packet = tmp_path / "runner-args"
+        deadline = time.monotonic() + 5
+        while not packet.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert packet.exists(), "tmux pane never received the runner arguments"
+        argv = packet.read_bytes().decode("utf-8").removesuffix("\0").split("\0")
+        args = runner_main._parser().parse_args(argv)
+        assert args.system_prompt_file.parent == activation.runner_root.resolve()
+        assert args.system_prompt_file.stat().st_mode & 0o777 == 0o600
+        assert "--append-system-prompt" not in args.pi_arg
+
+        async def verify_pi_args(host: RunnerHost) -> None:
+            assert host.extra_args[-2:] == ("--append-system-prompt", system_prompt)
+
+        monkeypatch.setattr(runner_main, "run_host", verify_pi_args)
+        asyncio.run(runner_main._run(args))
+    finally:
+        subprocess.run(["tmux", "-S", str(manager.tmux.socket_path), "kill-server"], check=False, capture_output=True)
+
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="control namespace requires bubblewrap")
 def test_control_pi_namespace_exposes_own_session_and_tattle_but_not_host_trees(tmp_path: Path) -> None:
     own_session = tmp_path / "activation/pi-session"
