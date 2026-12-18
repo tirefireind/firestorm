@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,20 +93,32 @@ class Midden:
     def __repr__(self) -> str:
         return f"Midden({self.base!r})"
 
-    def _get(self, path: str, query: dict[str, Any], *, missing: Any = None) -> Any:
+    def _get(
+        self,
+        path: str,
+        query: dict[str, Any],
+        *,
+        missing: Any = None,
+        pinned: bool = False,
+    ) -> Any:
         url = f"{self.base}{path}?{urllib.parse.urlencode(query)}"
         request = urllib.request.Request(
             url, headers={"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            open_url = urllib.request.build_opener(_NoRedirect()).open if pinned else urllib.request.urlopen
+            with open_url(request, timeout=min(self.timeout, 5) if pinned else self.timeout) as response:
+                if pinned:
+                    cap = 16 * 1024 * 1024
+                    body = response.read(cap + 1)
+                    return json.loads(body) if body and len(body) <= cap else missing
                 return json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as exc:
             if exc.code == 404 and missing is not None:
                 return missing
             # The auth proxy answers a rejected token with a redirect to sign in or a 401.
             raise MiddenError(f"GET {path} -> {exc.code}") from exc
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             raise MiddenError(f"GET {path} failed: {exc}") from exc
 
     def _probe_spans(self, rev: str, *, label: str | None = None, value: dict | None = None) -> Any:
@@ -151,6 +164,39 @@ class Midden:
             "distance": data.get("distance"),
             "value": value if isinstance(value, dict) else {},
         }
+
+    def ci_samples(self, sha: str, labels: tuple[str, ...]) -> set[tuple[str, str, str, str, str, str]]:
+        """Clean samples with Bazel impact and per-invocation repository-source evidence."""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            return set()
+        data = self._get(f"/commits/{sha}/samples", {}, missing={}, pinned=True)
+        if not isinstance(data, dict) or data.get("sha") != sha:
+            return set()
+        runs = data.get("runs")
+        if not isinstance(runs, list):
+            return set()
+        found = set()
+        for run in runs:
+            if not isinstance(run, dict) or run.get("sha") != sha or run.get("dirty") is not False:
+                continue
+            uuid, receipts = run.get("key"), run.get("invocation_inputs_v1")
+            if not isinstance(uuid, str) or not isinstance(receipts, dict):
+                continue
+            for label in labels:
+                receipt = receipts.get(label)
+                if not isinstance(receipt, dict):
+                    continue
+                impact, source = receipt.get("impact"), receipt.get("source")
+                if not all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in (impact, source)):
+                    continue
+                # Do not join with the mutable commit-wide sample fingerprint or
+                # borrow outcomes appended by a later upload of the same UUID.
+                failures = receipt.get("failures")
+                if isinstance(failures, list):
+                    for pair in failures:
+                        if isinstance(pair, list) and len(pair) == 2 and all(isinstance(s, str) and s for s in pair):
+                            found.add((label, pair[0], pair[1], impact, uuid, source))
+        return found
 
     def commit_url(self, sha: str) -> str:
         """Where a person reads this commit's recorded runs."""

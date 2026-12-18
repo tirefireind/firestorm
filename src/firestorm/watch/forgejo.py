@@ -283,13 +283,15 @@ class Forgejo:
             if row.get(field)
         }
 
-    def _run_id(self, run: int) -> int:
+    def _run_id(self, run: int, *, head_sha: str | None = None) -> int:
         """The global id of this repository's run number `run`. Commit statuses link a run by
         its repo-local number, but Forgejo's run routes take the global id."""
         data = self._call("GET", f"{self._repo}/actions/runs", query={"run_number": run, "limit": 1})
         rows = data.get("workflow_runs") if isinstance(data, dict) else None
         if not rows or not isinstance(rows[0], dict) or not isinstance(rows[0].get("id"), int):
             raise ForgejoError(f"{self.repo} has no Actions run #{run}")
+        if head_sha is not None and (rows[0].get("commit_sha"), rows[0].get("index_in_repo")) != (head_sha, run):
+            raise ForgejoError(f"{self.repo} Actions run #{run} is not at the observed head")
         return rows[0]["id"]
 
     def actions_jobs(self, run: int) -> list[dict[str, Any]]:
@@ -344,30 +346,44 @@ class Forgejo:
         """Rerun every job of this repository's finished run number `run`."""
         self._call("POST", f"{self._repo}/actions/runs/{self._run_id(run)}/rerun")
 
-    def _call_text(self, path: str, *, max_bytes: int = 262_144) -> str:
+    def _call_text(self, path: str, *, max_bytes: int = 8 * 1024 * 1024) -> str:
         try:
             with urllib.request.urlopen(
                 self._request("GET", path, accept="text/plain, */*"), timeout=self._timeout
             ) as response:
-                return response.read(max_bytes).decode(errors="replace")
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+                data = response.read(max_bytes + 1)
+        except (OSError, http.client.HTTPException):
             return ""
+        return data.decode(errors="replace") if len(data) <= max_bytes else ""
 
-    def failed_job_logs(self, run_ids: list[int], *, max_jobs: int = 4) -> str:
-        chunks: list[str] = []
-        for run in run_ids:
+    def failed_job_logs(self, head_sha: str, run_numbers: list[int], *, max_jobs: int = 4) -> tuple[str, ...]:
+        """One log per failed job. An empty entry means a gap, not a clean job."""
+        chunks = []
+        remaining = max_jobs
+        for run in run_numbers:
+            if not remaining:
+                return (*chunks, "")
             try:
-                jobs = self.actions_jobs(run)
+                jobs = self._actions_jobs(self._run_id(run, head_sha=head_sha))
             except ForgejoError:
+                chunks.append("")
                 continue
-            for job in jobs:
-                if str(job.get("conclusion") or job.get("status") or "").lower() not in {"failure", "failed", "error"}:
-                    continue
-                if job.get("id") and (text := self._call_text(f"{self._repo}/actions/jobs/{job['id']}/logs")):
-                    chunks.append(text)
-                    if len(chunks) >= max_jobs:
-                        return "\n".join(chunks)
-        return "\n".join(chunks)
+            failed = [
+                job for job in jobs
+                if str(job.get("conclusion") or job.get("status") or "").lower() in {"failure", "failed", "error"}
+            ]
+            if not failed:
+                chunks.append("")
+            for job in failed:
+                if not remaining:
+                    return (*chunks, "")
+                remaining -= 1
+                job_id = job.get("id")
+                chunks.append(
+                    self._call_text(f"{self._repo}/actions/jobs/{job_id}/logs")
+                    if type(job_id) is int and job_id > 0 else ""
+                )
+        return tuple(chunks)
 
     def failed_job_log_tails(self, head_sha: str, run_numbers: tuple[int, ...]) -> list[dict[str, Any]]:
         """Resolve web run numbers to API IDs at this exact head, then read a few failed jobs."""

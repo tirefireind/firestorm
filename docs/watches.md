@@ -445,12 +445,16 @@ Until a repair pull request merges, each sweep reads it in full: every reviewer'
 | --- | --- | --- |
 | A follow-up is running on it | mender | waits |
 | It carries `follow_up.hold_label`, and has had activity within `follow_up.hold_hours` | author | waits: someone is changing it |
-| A change request at its head from anyone but `login`; or a conflict with its base; or CI failing at its head, once a reviewer has given a verdict there or the head has waited `follow_up.verdict_wait_hours` | mender | starts a follow-up |
+| Retryable transient CI failure at the head, with no rerun used there yet | settling | reruns Actions classically, once per head |
+| CI is the only follow-up need and every failed target is outside the patch's package scope and has independent negative evidence | director | names the failed targets without starting a mender |
+| A change request at its head from anyone but `login`; or a conflict with its base; or other CI failing at its head, once a reviewer has given a verdict there or the head has waited `follow_up.verdict_wait_hours` | mender | starts a follow-up |
 | The follow-up at this head pushed nothing | director | stops until the head moves |
 | Follow-ups at this head keep failing | mender | retries with the backoff, and gives up at `retry.attempts` |
 | `follow_up.max_rounds` follow-ups at earlier heads | director | stops: it is not converging |
 | Approved at its head, CI `success` or `warning` | director | is done: it is ready for the merge queue |
 | Otherwise | review | waits for CI or a reviewer |
+
+The unrelated-CI decision uses failed job logs at the observed head and packages from the pinned merge-base-to-head diff. Package distance alone never rules out transitive dependencies. Each outside-scope target also needs a matching fresh failure on the merge base: the same outcome, configuration, Bazel impact fingerprint and repository-source fingerprint. The head sample must come from the invocation that failed CI, not another run on the same head. Midden keeps the failure, impact hash and source fingerprint together from that invocation's upload; Firestorm does not use the mutable commit-wide impact projection. The source fingerprint comes from the Git blobs of declared inputs in Bazel's dependency graph, including data leaves that need not appear in BEP outputs. Old `toss` producers and older Midden deployments do not supply that evidence and keep the normal mender path. A measured input change rebuts the match. Exact-head `ci_unrelated` notes are shown as corroboration only: a critic finding no link is not evidence of unchanged inputs. Missing evidence, compiler errors, unclassified logs, shared build changes, and targets in the changed package scope still take the normal follow-up path. A supervisor reads samples only through its existing operator-authorized Midden resource; the decision never writes to Midden or turns CI green. Existing bundles keep their pinned decision until they take the updated chart.
 
 A follow-up continues the Pi session of the repair that opened the pull request, so the mender comes back with everything it learned; when that session is gone it starts afresh with the pull request and the records. It runs in a slot put at the pull request's head, told what is outstanding: the reviews, the failing CI checks, the conflict. It answers each blocking finding by changing it or by saying with evidence why not, pushes to the same branch (with `--force-with-lease` after a rebase), replies once on the pull request, and reports `pull_request` or `no_fix`.
 

@@ -1,0 +1,2 @@
+{"type":"RULE","rule":{"name":"//other:settings_test","ruleInput":["//repair:setting.txt"]}}
+{"type":"SOURCE_FILE","sourceFile":{"name":"//repair:setting.txt"}}

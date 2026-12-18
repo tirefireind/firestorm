@@ -302,6 +302,10 @@ class FakeCheckout:
                 return older
         return None
 
+    def merge_bases(self, left: str, right: str) -> tuple[str, ...] | None:
+        base = self.merge_base(left, right)
+        return (base,) if base else None
+
     def review_patches_match(self, original: tuple[str, str], current: tuple[str, str]) -> bool:
         raise CheckoutError("synthetic commits have no patch objects")
 

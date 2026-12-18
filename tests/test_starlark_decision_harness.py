@@ -79,6 +79,94 @@ def test_mend_turn_machine_uses_the_burnin_limit_and_returns_runtime_paths(appli
     assert chart.trace(escalated).path == ("scope", "open", "burnin")
 
 
+@pytest.mark.parametrize(
+    ("scenario", "turn", "dispatch", "action"),
+    [
+        ("unrelated", "director", False, ""),
+        ("reproduced_at_base", "director", False, ""),
+        ("critic_report_without_base_samples", "mender", True, ""),
+        ("package_distance_only", "mender", True, ""),
+        ("sibling_dependency_changed", "mender", True, ""),
+        ("changes_requested", "mender", True, ""),
+        ("conflict", "mender", True, ""),
+        ("brief", "mender", True, ""),
+        ("partly_related", "mender", True, ""),
+        ("missing_scope", "mender", True, ""),
+        ("compiler_error", "mender", True, ""),
+        ("unknown", "mender", True, ""),
+        ("legacy_facts", "mender", True, ""),
+        ("credential_service", "settling", False, "rerun_ci"),
+        ("already_reran", "mender", True, ""),
+    ],
+)
+def test_pinned_mend_ci_decision(applied, scenario, turn, dispatch, action) -> None:
+    bundle, hooks = applied
+    chart = applied_chart(bundle, hooks["mend", "turn"])
+    label = "//app/other:camera_test"
+    ci = dict(
+        kind="real_bazel_test_failure",
+        retryable=False,
+        rerun=False,
+        failed_targets=[label],
+        target_failures_only=True,
+        touched_packages=["app/repair"],
+        outside_touched_packages=[label],
+        ci_unrelated=[label],
+        matching_base_failures=[label],
+    )
+    pull = dict(
+        number=41,
+        state="open",
+        head_sha="head",
+        changed_seconds_ago=42,
+        mergeable=True,
+        labels=[],
+        active_hold=False,
+        restack="",
+        claimed=True,
+        ci_state="failure",
+        ci_logs=True,
+        ci=ci,
+        head_age_seconds=42,
+        verdicts=[dict(user="critic", state="APPROVED", commit_id="head")],
+    )
+    facts = {"pulls": [pull]}
+    if scenario == "reproduced_at_base":
+        ci["ci_unrelated"] = []
+        ci["matching_base_failures"] = [label]
+    elif scenario in ("package_distance_only", "critic_report_without_base_samples"):
+        ci["matching_base_failures"] = []
+        if scenario == "package_distance_only":
+            ci["ci_unrelated"] = []
+    elif scenario == "sibling_dependency_changed":
+        ci["changed_inputs"] = [label]
+    elif scenario == "changes_requested":
+        pull["verdicts"][0]["state"] = "REQUEST_CHANGES"
+    elif scenario == "conflict":
+        pull["mergeable"] = False
+    elif scenario == "brief":
+        pull["claimed"] = False
+        facts["assigned_pr"] = 41
+    elif scenario == "partly_related":
+        ci["failed_targets"].append("//app/repair:related_test")
+    elif scenario == "missing_scope":
+        ci["touched_packages"] = None
+    elif scenario == "compiler_error":
+        ci["compiler_errors"] = ["error[E0308]: mismatched types"]
+    elif scenario == "unknown":
+        ci["kind"] = "unknown"
+    elif scenario == "legacy_facts":
+        pull["ci"] = {key: ci[key] for key in ("kind", "retryable", "rerun", "failed_targets")}
+    elif scenario in ("credential_service", "already_reran"):
+        pull["ci"] = dict(kind="infra_transient", retryable=True, rerun=scenario == "already_reran", failed_targets=[])
+    result = chart.decide(facts)
+    assert (result["turn"], result["dispatch"]) == (turn, dispatch)
+    assert chart.trace(result).action == action
+    if turn == "director":
+        assert chart.trace(result).exit == "escalated"
+        assert label in result["reason"]
+
+
 def test_review_verdict_hook_maps_observed_evidence_back_to_forge_reviews(applied) -> None:
     bundle, hooks = applied
     host = FlowHost(bundle)

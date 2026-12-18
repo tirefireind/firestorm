@@ -202,6 +202,17 @@ def _pull(pr: RepairPull, span: Span, now: datetime, policy: MendPolicy) -> dict
             "retryable": pr.ci.retryable,
             "rerun": pr.ci_rerun,
             "failed_targets": list(pr.ci.failed_targets),
+            "compiler_errors": list(pr.ci.compiler_errors),
+            "infra_signatures": list(pr.ci.infra_signatures),
+            "target_failures_only": pr.ci.target_failures_only,
+            "touched_files": list(pr.ci.touched_files) if pr.ci.touched_files is not None else None,
+            "touched_packages": list(pr.ci.touched_packages) if pr.ci.touched_packages is not None else None,
+            "outside_touched_packages": list(pr.ci.outside_touched_packages),
+            "ci_unrelated": list(pr.ci.ci_unrelated),
+            "diff_merge_base": pr.ci.diff_merge_base,
+            "failed_invocations": [list(failure) for failure in pr.ci.failed_invocations],
+            "changed_inputs": list(pr.ci.changed_inputs),
+            "matching_base_failures": list(pr.ci.matching_base_failures),
         }
         if pr.ci is not None
         else None,
