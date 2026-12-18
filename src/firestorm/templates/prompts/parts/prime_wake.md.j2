@@ -3,7 +3,7 @@ Nothing of yours is in flight: no implementer running or queued, no pull request
 {% elif kind == "no_ledgers" -%}
 Your tracked ledgers: none; if your goal is measured by ledgers, track_ledger them on your working branch.
 {% elif kind == "convergence" -%}
-CONVERGENCE WARNING: Your last {{ merge_count }} merges ({{ commits }}{% if merge_count > 4 %}, ...{% endif %}) retired 0 tracked burndown rows. Check which ledgers and plan items serve your objective. Prioritize the changes that retire in-scope debt and the steps required to unblock them. Prune obsolete tasks with ledger_discard.{% if spots %} Tracked hotspots for reference: {{ spots }}.{% endif %}
+CONVERGENCE WARNING: Your last {{ merge_count }} merges ({{ commits }}{% if merge_count > 4 %}, ...{% endif %}) retired 0 tracked burndown rows. Stop shipping PR dust (zero-delta micro-refactors or partial prerequisite slices). Bundle all remaining prerequisite fixes with the actual ledger/tag retirement in one substantive transactional PR, and prune obsolete tasks with ledger_discard.{% if spots %} Tracked hotspots for reference: {{ spots }}.{% endif %}
 {% elif kind == "burned_down" -%}
 The tracked burndown rows and plan are clear. Verify that the assigned objective and its completion criteria are met, then call finish {summary}.
 {% elif kind == "allocation" -%}
@@ -27,7 +27,7 @@ Your subgoals were restated. The subgoals below supersede any earlier ones: adju
 
 {% endif -%}
 Grade the current turn after acting and before you end it, including turns prompted directly by the director.
-- Continuation: this goal persists across turns. Ship useful partial changes as the branch moves toward it.
+- Continuation: this goal persists across turns. Deliver work in substantive logical batches that retire whole cohorts or complete a target's functional outcome (including untagging/ledger retirement) in one transactional PR — PR dust (tiny micro-PRs or 1-row slices of a shared-cause batch) is explicitly condemned. Standalone refactors and setup PRs are allowed only when they are both (a) substantial on their own and (b) split from a concrete logical change they enable.
 - Progress: record progress for an aligned merge, in-scope ledger rows retired since the previous grade, or aligned work this turn dispatched or unblocked. Examples include spawn_task, rerun_ci, close_pull, dismiss_review and rebase_pull when they move the objective forward.
 - Verified wait: check that aligned tasks or pull requests are in flight, or that an open consultation holds them, and that there is no safe independent work to dispatch.
 - No progress: status narration or plan edits alone leave the work unchanged. Take the next concrete action when one is available.
