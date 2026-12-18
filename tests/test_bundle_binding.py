@@ -714,7 +714,7 @@ def test_dry_run_does_not_merge_an_already_approved_pull(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("second_merged", [False, True])
-def test_observed_merges_close_only_the_owner_of_the_last_open_pull(tmp_path: Path, second_merged: bool) -> None:
+def test_observed_terminal_pulls_close_each_owner_independently(tmp_path: Path, second_merged: bool) -> None:
     rig, watch = _merge_watch(tmp_path)
     owner, _ = _detached_owner(rig)
     other, _ = _detached_owner(rig)
@@ -731,13 +731,15 @@ def test_observed_merges_close_only_the_owner_of_the_last_open_pull(tmp_path: Pa
     rig.forgejo.close_pull(unmerged.number)
     rig.tick(1, service=watch)
     assert rig.web.conversation(owner)["state"] == "running"
-    assert rig.web.conversation(other)["state"] == "running"
+    assert rig.web.conversation(other)["state"] == "done"
 
     rig.forgejo.pulls[second.number] = replace(second, state="closed", merged=second_merged)
     Records(rig.dispatch.watches).event(owner, "Routine review update.", NOW, ambient=True)
     rig.tick(2, service=watch)
     assert rig.web.conversation(owner)["state"] == "done"
-    assert rig.web.conversation(other)["state"] == "running"
+    assert rig.web.conversation(other)["state"] == "done"
+    [other_event] = _auto_close_events(rig, other)
+    assert other_event["detail"]["closed_prs"] == [unmerged.number]
     [event] = _auto_close_events(rig, owner)
     expected = [first.number, second.number] if second_merged else [first.number]
     assert event["detail"]["merged_prs"] == expected
@@ -792,11 +794,164 @@ def test_last_owned_merge_closes_a_hibernated_implementer_without_waking_it(
     assert [row for row in rig.runners.launched if row["campaign_id"] == owner] == [launch]
 
 
-def test_reopened_conversation_stays_open_until_a_new_owned_merge(tmp_path: Path) -> None:
+@pytest.mark.parametrize("branch", ["arrdem/custom-feature", "HEAD", "trunk"])
+def test_hibernation_records_implementer_checkout_metadata_without_granting_ownership(tmp_path: Path, branch: str) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    initial = rig.checkout.checked_out_branch
+    assert initial == f"arrdem/{owner}-work"
+    assert rig.web.q.collected_worktree_branch(job_id=owner).workspace_branch == initial
+    rig.checkout.checked_out_branch = branch
+    _saved_chat(tmp_path, sid)
+    rig.runners.summaries[sid]["phase"] = "running"
+    worker = rig.make(owner)
+    worker.idle_hibernate_seconds = 1
+    for at in (2, 3, 4):
+        _tick_detached_owner(rig, worker, at, sweep=False)
+
+    pr = _merge_pull(31, head_ref=branch)
+    rig.forgejo.pulls[pr.number] = pr
+    assert not rig.tick(5, service=watch).get("fault")
+    repo = watch.config.repo_key
+    assert rig.web.session(sid)["status"] == "hibernated"
+    expected = initial if branch in {"HEAD", "trunk"} else branch
+    assert rig.web.q.collected_worktree_branch(job_id=owner).workspace_branch == expected
+    assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number) is None
+    assert rig.dispatch.watches.branch_owner(rig.web, repo, PROJECT, initial) == owner
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_registered_pr_finishing_before_the_custom_branch_parks_still_closes_its_owner(tmp_path: Path, merged: bool) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    _saved_chat(tmp_path, sid)
+    summary = rig.runners.summaries[sid]
+    summary.update(phase="running", is_streaming=True)
+    rig.checkout.checked_out_branch = branch = "arrdem/custom-feature"
+    pr = _merge_pull(31, head_ref=branch)
+    unrelated = _merge_pull(30, head_ref=branch, state="closed")
+    assert not rig.tick(0, service=watch).get("fault")
+    repo = watch.config.repo_key
+    rig.web.register_pr_ownership(repo, pr, owner)
+    rig.forgejo.pulls.update({pr.number: pr, unrelated.number: unrelated})
+    assert not rig.tick(1, service=watch).get("fault")
+    assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number).owner_job_id == owner
+    assert rig.web.q.pr_owner(repo=repo, pr_number=unrelated.number) is None
+
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=merged)
+    assert not rig.tick(2, service=watch).get("fault")
+    assert rig.web.conversation(owner)["state"] == "running"
+    assert not _auto_close_events(rig, owner)
+
+    summary["is_streaming"] = False
+    worker = rig.make(owner)
+    worker.idle_hibernate_seconds = 1
+    for at in (3, 4, 5):
+        _tick_detached_owner(rig, worker, at, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernated"
+    assert not rig.tick(6, service=watch).get("fault")
+    assert rig.web.conversation(owner)["state"] == "done"
+    [event] = _auto_close_events(rig, owner)
+    assert event["session_id"] == sid
+    assert event["detail"]["merged_prs" if merged else "closed_prs"] == [pr.number]
+
+
+@pytest.mark.parametrize("stay_on_branch", [False, True])
+def test_inspecting_an_unassigned_pull_does_not_claim_it_or_close_the_conversation(
+    tmp_path: Path, stay_on_branch: bool,
+) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31, author="human", head_ref="arrdem/another-feature")
+    rig.forgejo.pulls[pr.number] = pr
+    assert not rig.tick(0, service=watch).get("fault")
+    owner, sid = _detached_owner(rig)
+    initial = rig.checkout.checked_out_branch
+    rig.checkout.checked_out_branch = pr.head_ref
+    _saved_chat(tmp_path, sid)
+    rig.runners.summaries[sid].update(phase="running", is_streaming=True)
+    assert not rig.tick(1, service=watch).get("fault")
+
+    if not stay_on_branch:
+        rig.checkout.checked_out_branch = initial
+    rig.runners.summaries[sid]["is_streaming"] = False
+    worker = rig.make(owner)
+    worker.idle_hibernate_seconds = 1
+    for at in (2, 3, 4):
+        _tick_detached_owner(rig, worker, at, sweep=False)
+
+    assert rig.web.session(sid)["status"] == "hibernated"
+    expected = pr.head_ref if stay_on_branch else initial
+    assert rig.web.q.collected_worktree_branch(job_id=owner).workspace_branch == expected
+    assert not rig.tick(5, service=watch).get("fault")
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=True)
+    assert not rig.tick(6, service=watch).get("fault")
+    assert rig.web.q.pr_owner(repo=watch.config.repo_key, pr_number=pr.number) is None
+    assert rig.web.conversation(owner)["state"] == "running"
+    assert not _auto_close_events(rig, owner)
+
+
+@pytest.mark.parametrize("conflict", ["conversation", "storm", "open-pr"])
+def test_hibernation_does_not_take_another_jobs_branch(tmp_path: Path, conflict: str) -> None:
+    rig, _ = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    branch = "arrdem/other-work"
+    forge = "https://git.tirefireind.us"
+    repo = f"{forge}/{PROJECT}"
+    other = "other-job"
+    if conflict == "conversation":
+        other = commands.create_agent(rig.web, mode="implementer", project=PROJECT, task="Other work.")["conversation_id"]
+        Records(rig.dispatch.watches).add_branch(other, branch, "trunk", sha(1), NOW)
+    else:
+        rig.web.register_bundle_job(other, "Other work", f"goal:{PROJECT}", project=PROJECT, forge=forge)
+        if conflict == "storm":
+            Records(rig.dispatch.watches).add_branch(other, branch, "trunk", sha(1), NOW)
+        else:
+            rig.web.register_pr_ownership(repo, _merge_pull(31, head_ref=branch), other)
+
+    rig.checkout.checked_out_branch = branch
+    _saved_chat(tmp_path, sid)
+    rig.runners.summaries[sid]["phase"] = "running"
+    worker = rig.make(owner)
+    worker.idle_hibernate_seconds = 1
+    for at in (2, 3, 4):
+        _tick_detached_owner(rig, worker, at, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.q.collected_worktree_branch(job_id=owner).workspace_branch == f"arrdem/{owner}-work"
+    if conflict != "open-pr":
+        assert rig.dispatch.watches.branch_owner(rig.web, repo, PROJECT, branch) == other
+
+
+@pytest.mark.parametrize("second_pr", [False, True])
+def test_closed_owned_pull_allows_auto_close_only_when_every_pull_is_terminal(tmp_path: Path, second_pr: bool) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    other = _merge_pull(32, head_ref=f"arrdem/{owner}-work")
+    rig.forgejo.pulls[pr.number] = pr
+    if second_pr:
+        rig.forgejo.pulls[other.number] = other
+    assert not rig.tick(1, service=watch).get("fault")
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed")
+    assert not rig.tick(2, service=watch).get("fault")
+    if second_pr:
+        assert rig.web.conversation(owner)["state"] == "running"
+        assert not _auto_close_events(rig, owner)
+        rig.forgejo.pulls[other.number] = replace(other, state="closed", merged=True)
+        assert not rig.tick(3, service=watch).get("fault")
+    assert rig.web.conversation(owner)["state"] == "done"
+    [event] = _auto_close_events(rig, owner)
+    assert event["session_id"] == sid
+    assert event["detail"]["reason"] == "owned_prs_terminal"
+    assert event["detail"]["closed_prs"] == [pr.number]
+    assert event["detail"]["merged_prs"] == ([other.number] if second_pr else [])
+
+
+@pytest.mark.parametrize("first_merged", [False, True])
+def test_reopened_conversation_stays_open_until_a_new_owned_outcome(tmp_path: Path, first_merged: bool) -> None:
     rig, watch = _merge_watch(tmp_path)
     owner, previous = _detached_owner(rig)
     repo = f"https://git.tirefireind.us/{PROJECT}"
-    first = _merge_pull(31, head_ref=f"arrdem/{owner}-work", state="closed", merged=True)
+    first = _merge_pull(31, head_ref=f"arrdem/{owner}-work", state="closed", merged=first_merged)
     rig.web.register_pr_ownership(repo, first, owner)
     rig.forgejo.pulls[first.number] = first
     rig.tick(1, service=watch)

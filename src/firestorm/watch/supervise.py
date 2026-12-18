@@ -2784,6 +2784,8 @@ class Supervising:
                 worktree = checkout.checkout_at(worktree, trunk_sha)
             if config.interactive and not existing_branches:
                 self.records.add_branch(config.id, branch, config.trusted_ref, trunk_sha, now)
+                if conversation and conversation["mode"] == "implementer":
+                    self.service.refresh_conversation_branch(branch)
         root = previous.session_root if previous else ""
         saved = self.service.saved_session(root) if root else None
         attempt = len(heads) + 1
