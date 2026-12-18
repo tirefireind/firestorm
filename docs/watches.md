@@ -30,6 +30,7 @@ Each sweep sorts every open pull request, in this order:
 | Outside `scope`: below `min_pr`, off a non-empty `only_pulls` list, carries an `exclude_labels` label, opened more than `max_age_hours` ago, or untouched for `active_within_hours` | out of scope | ignores it without a further forge call |
 | `WIP:` title or draft | author | waits |
 | Carries a `hold.labels` label, and has had activity within `hold.expires_hours` | author | waits: someone is changing the branch |
+| Head is a registered storm branch or a configured `auto_merge_bases` branch with open same-repo child PRs, and no explicit review request | author | waits for the children to merge or close |
 | Verdict from `login` at the current head | author (changes requested) or director (approved) | is done until a push |
 | `verdict.max_change_requests` change requests at distinct heads, none at this one | director | stops: the loop diverged |
 | A review activation running for this head | reviewer | waits; one review per head at a time |
@@ -45,6 +46,8 @@ A watch reviews any head it can as soon as it can, which is the point of it. Som
 - **It gates starting a review, not landing one.** A review already running when the label appears is still posted if the head has not moved. It is bound to the commit it read, and it is what the author is about to want.
 - **It is a lease.** The label holds while the forge has seen activity on the pull request within `hold.expires_hours` (12 by default). Working renews it: a push or a comment. A label left by a session that died lapses, and the pull request is reviewed again with the lapse named in the reason. Set `hold.expires_hours` to `None` for a hold that never lapses.
 - **It is not `WIP:`.** A `WIP:` title makes the forge treat the pull request as a draft, and is for work that has never been ready. A hold label leaves the title, the reviews and the merge queue's view alone.
+
+Umbrella review deferral does not apply to ordinary stacked feature branches: a parent in a linear stack can still be reviewed before its child. An explicit `request_review` bypasses only the open-child hold. A pinned review chart can disable deferral with `defer_with_open_children = False` in `ReviewPolicy`.
 
 A verdict counts only at the commit it names. An approval of a superseded head authorizes nothing, so a push puts the pull request back in the reviewer's turn.
 

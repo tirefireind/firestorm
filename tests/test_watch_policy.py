@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from firestorm.statechart import StateChart
 from firestorm.watch.forgejo import Forgejo, PullRequest, Review, parse_pull, parse_review
 from firestorm.watch.policy import (
     AUTHOR,
@@ -65,6 +67,37 @@ def turn(pr: PullRequest = PR, reviews=(), *, first_seen: datetime = QUIET, case
 def test_quiet_unreviewed_pull_request_is_dispatched() -> None:
     decision = turn()
     assert (decision.turn, decision.dispatch, decision.last_reviewed_sha) == (REVIEWER, True, None)
+
+
+@pytest.mark.parametrize(
+    ("integration_branch", "open_children", "requested", "expected"),
+    [
+        (True, 2, False, (AUTHOR, "waiting on 2 open child PR(s)", False)),
+        (True, 0, False, (REVIEWER, "ready for review", True)),
+        (True, 2, True, (REVIEWER, "ready for review", True)),
+        (False, 1, False, (REVIEWER, "ready for review", True)),
+    ],
+)
+def test_open_children_only_defer_unrequested_integration_reviews(
+    integration_branch: bool, open_children: int, requested: bool, expected: tuple[str, str, bool],
+) -> None:
+    decision = decide(
+        PR, (), first_seen=QUIET, cases=(), now=NOW, policy=POLICY,
+        integration_branch=integration_branch, open_children=open_children, requested=requested,
+    )
+    assert (decision.turn, decision.reason, decision.dispatch) == expected
+
+
+def test_pinned_starlark_policy_can_disable_umbrella_deferral() -> None:
+    enabled = StateChart.from_defs("review_turn.star")
+    source = json.loads(enabled.definition)["source"]
+    disabled = StateChart.from_source(
+        source.replace("defer_with_open_children = True", "defer_with_open_children = False")
+    )
+    kwargs = dict(first_seen=QUIET, cases=(), now=NOW, policy=POLICY, integration_branch=True, open_children=2)
+    assert decide(PR, (), chart=enabled, **kwargs).reason == "waiting on 2 open child PR(s)"
+    decision = decide(PR, (), chart=disabled, **kwargs)
+    assert (decision.turn, decision.reason, decision.dispatch) == (REVIEWER, "ready for review", True)
 
 
 @pytest.mark.parametrize(
