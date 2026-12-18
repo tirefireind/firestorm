@@ -928,6 +928,8 @@ class WatchService:
         role: str | None = None,
         actor_override: dict[str, Any] | None = None,
         model_override: dict[str, str] | None = None,
+        compact_at_tokens: int | None = None,
+        attachments: list[dict[str, Any]] | None = None,
         prompt_override: str | None = None,
         system_prompt: str | None = None,
         prompt_prefix: str = "",
@@ -1096,6 +1098,7 @@ class WatchService:
                 **({"system_prompt": system_prompt} if system_prompt is not None else {}),
                 **({"worker_session_root": resume[0], "worker_pi_session_id": resume[1]} if resume else {}),
                 **({"start_idle": True} if start_idle else {}),
+                **({"compact_at_tokens": compact_at_tokens} if compact_at_tokens is not None else {}),
             )
             self.audit.record(
                 activation_id,
@@ -1131,7 +1134,12 @@ class WatchService:
                 # Once we send the prompt, a lost reply no longer proves the turn did not start.
                 failure_state = "failed"
                 initial = await client.start_activation(
-                    activation_id=activation_id, role=role, task_ref=task_ref, task_revision=None, message=prompt
+                    activation_id=activation_id,
+                    role=role,
+                    task_ref=task_ref,
+                    task_revision=None,
+                    message=prompt,
+                    **({"attachments": attachments} if attachments else {}),
                 )
                 if initial["status"] == "rejected":
                     raise RuntimeError("runner rejected the initial prompt")

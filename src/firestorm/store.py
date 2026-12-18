@@ -77,9 +77,15 @@ HISTORY_SCAN_CAP = 20_000
 HISTORY_MIN_DISPLAYABLE = 25
 
 
+# A message's progress to Pi is a passing note by the composer, not a row in the log; failures stay rows.
+DELIVERY_PROGRESS = frozenset({"queued", "sending", "saved", "accepted", "observed"})
+
+
 def _history_event_is_displayable(event: dict[str, Any]) -> bool:
     """Match the no-entry cases in session.html's appendEvent for historical events."""
     kind = event["type"]
+    if kind == "delivery" and event.get("status") in DELIVERY_PROGRESS:
+        return False
     message = event.get("message")
     payload = message if isinstance(message, dict) else {}
     role = event.get("role") or payload.get("role")
@@ -3807,6 +3813,35 @@ class Store:
         if row is None:
             return None
         return {**asdict(row), "options": json.loads(row.options), "defaults": json.loads(row.defaults)}
+
+    def keep_chat_settings(self, job_id: str, settings: dict[str, Any]) -> bool:
+        """Keep a head's compaction threshold (or other launch option) in its chat or storm settings, as a new
+        revision with the same goal: the head keeps its session, and resumes with it. A model change is
+        kept from its chat_model_changed event (_persist_head_chat_model). False if it has no settings."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if launch := self.conversation_configuration(job_id):
+                current = launch["options"]
+            elif storm := self.storm_configuration(job_id):
+                current = storm["options"]
+            else:
+                return False
+            options = {**current, **{key: value for key, value in settings.items() if value is not None}}
+            for key, value in settings.items():
+                if value is None:
+                    options.pop(key, None)
+            if options == current:
+                return True
+            if launch:
+                validate_source(job_id, launch["kind"], options)
+                tx.update_conversation_launch(
+                    id=self.conversation_for_job(job_id)["id"],
+                    launch=json.dumps({**launch, "revision": launch["revision"] + 1, "options": options}),
+                )
+                return True
+        self.revise_storm_configuration(
+            job_id, expected_revision=storm["revision"], options=options, note="Director changed the chat settings"
+        )
+        return True
 
     def conversation_configuration(self, job_id: str) -> dict[str, Any] | None:
         row = self.q.conversation_launch(job_id=job_id)

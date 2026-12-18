@@ -264,6 +264,7 @@ class ActivationManager:
         skill_paths: Sequence[Path] = (),
         system_prompt: str | None = None,
         text_only: bool = False,
+        compact_at_tokens: int | None = None,
     ) -> ManagedActivation:
         self.tmux.session_name(activation_id)  # validate before deriving any filesystem path
         if role not in RUNNER_ROLES:
@@ -510,6 +511,10 @@ class ActivationManager:
                     json.dumps(model_config.get("tool_timeouts", {}), sort_keys=True),
                 ]
             )
+        if compact_at_tokens is not None:
+            if type(compact_at_tokens) is not int:
+                raise ValueError("a compaction threshold is a whole number of tokens")
+            command.extend(["--compact-at-tokens", str(compact_at_tokens)])
         if worker_pi_session_id:
             command.extend(["--pi-arg=--session-id", f"--pi-arg={worker_pi_session_id}"])
         if system_prompt is not None:

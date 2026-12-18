@@ -1,8 +1,6 @@
 (() => {
   const sidebar = document.querySelector('.sidebar-projects');
   const search = document.querySelector('.sidebar-search');
-  const parking = document.querySelector('.sidebar-session-parking');
-  const liveSessions = sidebar.querySelector('.sidebar-live');
   const markup = root => Array.from(root.children, node => node.outerHTML).join('');
   let rendered = markup(sidebar);
   let folds = new Map();
@@ -90,13 +88,6 @@
     const next = markup(template.content);
     if (next === rendered) return;
     const focus = document.activeElement;
-    if (liveSessions) {
-      // Keep the job feed's nodes, listeners, and open Past sessions details. A demotion can
-      // remove the current storm row while that main pane (and its feed) is still open.
-      const slot = template.content.querySelector('.sidebar-live');
-      if (slot) slot.replaceWith(liveSessions);
-      else parking.append(liveSessions);
-    }
     sidebar.replaceChildren(template.content);
     rendered = next;
     configure();

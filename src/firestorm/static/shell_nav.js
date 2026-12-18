@@ -5,7 +5,8 @@
 //
 // Phones get one top bar instead of the sidebar: [☰ + Firestorm mark] [this page's title] [⚙] [🔔].
 // The menu (☰, and the mark) is navigation only — new, search, projects and their storms and chats,
-// the console's pages — and on a phone a storm's page tabs go in the gear too, for want of room.
+// the console's pages. A storm's page tabs are navigation, never controls: they stay on the page, a
+// strip under the bar on a phone.
 // Wider windows keep the sidebar, and the page header reads [title] [storm tabs] [⚙] [🔔].
 (() => {
   const toggle = document.querySelector('.sidebar-toggle');
@@ -94,11 +95,12 @@
     if (bell && phone.matches) move(bell, sidebar, sidebar.querySelector('.sidebar-new'));
     else if (bell && head) move(bell, head);
     // The header's controls, and anything else a page marks for the gear (a storm's Pause/Stop).
+    // An open chat's own groups come first (data-page-control="first"), in page order, then the page's.
     const controls = [
       ...[...document.querySelectorAll('.pane-head .masthead-nav')]
-        .filter(nav => nav.children.length && (phone.matches || !nav.matches('.storm-tabs'))),
+        .filter(nav => nav.children.length && !nav.matches('.storm-tabs')),
       ...document.querySelectorAll('.pane [data-page-control]'),
-    ];
+    ].sort((a, b) => (b.dataset.pageControl === 'first') - (a.dataset.pageControl === 'first'));
     for (const node of controls) move(node, sheet);
     gear.hidden = !controls.length;
     if (controls.length && head && !phone.matches) move(gear, head, bell?.parentNode === head ? bell : null);

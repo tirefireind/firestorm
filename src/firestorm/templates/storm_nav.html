@@ -1,12 +1,13 @@
 <h1 class="masthead-title">{{ job['title'] }}</h1>
 {% set overview = '/jobs/' ~ job['id']|urlencode %}
 <nav class="masthead-nav storm-tabs" aria-label="Storm pages">
-  {% for label, url in [
-    ('Overview', overview),
+  {% for label, url in [('Overview', overview)]
+    + ([(prime['label'], overview ~ '?' ~ {'session': prime['ref']}|urlencode)] if prime else [])
+    + [
     ('Events', '/events?' ~ {'job_id': job['id']}|urlencode),
     ('Effectiveness', overview ~ '/effectiveness'),
     ('Settings', overview ~ '/settings')
   ] %}
-  <a href="{{ url }}"{% if storm_tab == label %} aria-current="page"{% endif %}>{{ label }}</a>
+  <a href="{{ url }}"{% if prime and label == prime['label'] and loop.index == 2 %} data-prime-tab{% endif %}{% if storm_tab == label %} aria-current="page"{% endif %}>{{ label }}</a>
   {% endfor %}
 </nav>

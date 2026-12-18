@@ -237,14 +237,18 @@ def test_inline_transcript_styles_and_worker_archive(browser_runtime, socket_ava
         page.keyboard.press("Escape")
         expect(controls).to_be_hidden()
         page.set_viewport_size({"width": 390, "height": 844})
-        expect(page.locator(".sidebar").get_by_role("button", name="Page controls")).to_be_visible()
+        phone_gear = page.locator(".sidebar").get_by_role("button", name="Page controls")
+        expect(phone_gear).to_be_visible()
 
+        # Details is the open chat's own control, first in the gear; opening the drawer puts the gear away.
         drawer = page.locator("#drawer")
-        page.get_by_role("button", name="Details").click()
+        phone_gear.click()
+        controls.get_by_role("button", name="Details").click()
         expect(drawer).to_be_visible()
+        expect(controls).to_be_hidden()
         draft = drawer.get_by_label("Done when")
         draft.fill("Still editing this ledger item")
-        expect(page.locator("#feed-status")).to_have_text("● Live")
+        expect(page.locator("body")).to_have_attribute("data-storm-feed", "live")
         socket = sockets["/ws/sessions/worker"]
         if not socket_available:
             # Deny any transcript delivery before the separate job feed sees the archive.
@@ -289,4 +293,131 @@ def test_inline_transcript_styles_and_worker_archive(browser_runtime, socket_ava
         expect(page.get_by_text("Final transcript entry", exact=True)).to_have_count(1)
         expect(drawer).to_be_visible()
         expect(draft).to_have_value("Still editing this ledger item")
+        browser.close()
+
+
+@pytest.mark.timeout(25)
+def test_a_storm_opened_before_its_prime_gains_a_working_prime_tab_from_the_feed(browser_runtime):
+    """A storm opened as it starts is drawn before its prime registers. The prime's first sessions update
+    adds its Prime tab, after Overview, without a reload, and the tab opens the prime's chat."""
+    runtime = browser_runtime
+    runtime.store.register_job("fresh-storm", "Fresh storm", "goal:contact-light/source")
+    response = _get(app.job_view, "/jobs/fresh-storm", "", job_id="fresh-storm")
+    assert response.status_code == 200
+    html = response.body.decode()
+    assert "data-prime-tab" not in html
+    static = Path(app.__file__).with_name("static")
+    opened = []
+
+    def assets(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/jobs/fresh-storm":
+            opened.append(url.query)
+            route.fulfill(content_type="text/html", body=html)
+        elif url.path.startswith("/app/") and (asset := static / url.path.removeprefix("/app/")).is_file():
+            route.fulfill(path=asset)
+        elif url.path.startswith("/api/"):
+            route.fulfill(json={})
+        else:
+            route.fulfill(status=404)
+
+    chromium = shutil.which("chromium")
+    assert chromium, "Install Chromium to run this local browser test"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=chromium)
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.route("**/*", assets)
+        sockets = {}
+        page.route_web_socket("**/ws/**", lambda socket: sockets.update({urlsplit(socket.url).path: socket}))
+        page.goto("http://firestorm.test/jobs/fresh-storm")
+        tabs = page.locator(".pane-head .storm-tabs")
+        expect(tabs.get_by_role("link", name="Overview")).to_be_visible()
+        expect(tabs.get_by_role("link", name="Prime")).to_have_count(0)
+        expect(page.locator("body")).to_have_attribute("data-storm-feed", "live")
+        prime = {
+            "id": "prime-1",
+            "status": "running",
+            "persona": "supervisor",
+            "agent_id": "head:fresh-storm",
+            "agent_name": "malphas-1",
+            "display_name": "malphas-1",
+            "tasking": "Fresh storm",
+            "started_at": "2026-12-18T05:00:00",
+        }
+        sockets["/ws/jobs/fresh-storm/sessions"].send(
+            json.dumps({"type": "sessions", "sessions": [prime], "server_epoch": 1, "task_queue": None})
+        )
+        tab = tabs.get_by_role("link", name="Prime")
+        expect(tab).to_be_visible()
+        expect(tab).to_have_attribute("href", "/jobs/fresh-storm?session=head%3Afresh-storm")
+        assert tabs.locator("a").all_inner_texts()[:2] == ["Overview", "Prime"]
+        # Later updates add no second tab.
+        sockets["/ws/jobs/fresh-storm/sessions"].send(
+            json.dumps({"type": "sessions", "sessions": [prime], "server_epoch": 2, "task_queue": None})
+        )
+        expect(tabs.get_by_role("link", name="Prime")).to_have_count(1)
+        tab.click()
+        expect(page).to_have_url("http://firestorm.test/jobs/fresh-storm?session=head%3Afresh-storm")
+        assert opened[-1] == "session=head%3Afresh-storm"
+        browser.close()
+
+
+@pytest.mark.timeout(25)
+def test_the_graph_node_list_shows_only_when_there_is_no_drawing():
+    """A storm graph is Graphviz's SVG when there is one and its node list when there is not. With the
+    SVG the list stays hidden: no stylesheet rule may show the same nodes twice."""
+    from importlib.resources import files  # noqa: PLC0415 -- only this test serves the livery
+
+    def graph(svg):
+        return app._TEMPLATES.get_template("self_graph.html").render(
+            job={"id": "graph-storm"},
+            self_graph={
+                "rule": "review_minion",
+                "manifest_id": "sha256:3345cc50a6a0",
+                "actors": ["critic"],
+                "nodes": {"review": {"label": "review"}, "posted": {"label": "posted"}},
+                "edges": [],
+                "svg": svg,
+                "contracts": ["source-review reviews eligible pull requests."],
+                "ascii": "source-review (review_minion): 3 slots",
+            },
+        )
+
+    drawing = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><g class="node" id="node1">'
+        '<title>review</title><rect width="100" height="30"/><text x="8" y="20">review</text></g></svg>'
+    )
+    page = (
+        '<!doctype html><html data-tfi-theme="dark"><head><link rel="stylesheet" href="/static/tfi.css">'
+        '<link rel="stylesheet" href="/app/layout.css"><link rel="stylesheet" href="/app/shell.css"></head>'
+        f'<body class="shell"><main class="pane"><div id="drawn">{graph(drawing)}</div>'
+        f'<div id="listed">{graph(None)}</div></main></body></html>'
+    )
+    static, livery = Path(app.__file__).with_name("static"), files("tfi_livery").joinpath("static/tfi.css")
+
+    def assets(route):
+        path = urlsplit(route.request.url).path
+        if path == "/graph":
+            route.fulfill(content_type="text/html", body=page)
+        elif path == "/static/tfi.css":
+            route.fulfill(content_type="text/css", body=livery.read_text())
+        elif path.startswith("/app/") and (asset := static / path.removeprefix("/app/")).is_file():
+            route.fulfill(path=asset)
+        else:
+            route.fulfill(status=404)
+
+    chromium = shutil.which("chromium")
+    assert chromium, "Install Chromium to run this local browser test"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=chromium)
+        page_ = browser.new_page(viewport={"width": 390, "height": 844})
+        page_.route("**/*", assets)
+        page_.goto("http://firestorm.test/graph")
+        drawn, listed = page_.locator("#drawn"), page_.locator("#listed")
+        expect(drawn.locator(".graph-wrap svg")).to_be_visible()
+        expect(drawn.locator(".graph-node-list")).to_be_hidden()
+        expect(drawn.get_by_role("button", name="review")).to_be_hidden()
+        expect(listed.locator(".graph-wrap")).to_have_count(0)
+        expect(listed.locator(".graph-node-list")).to_be_visible()
+        expect(listed.get_by_role("button", name="review")).to_be_visible()
         browser.close()

@@ -14,7 +14,7 @@
 {% else %}
 {% set before, after = ask.split('{}') %}
 {% set initial_mode = default_mode|default('implementer') %}
-<h1 class="composer-ask">{{ before }}<span class="composer-project">{{ project }}</span>{{ after }}</h1>
+<h1 class="composer-ask">{{ before }}<button type="button" class="composer-project project-pick-open" title="Pick another project">{{ project }}</button>{{ after }}</h1>
 {% include "composer.html" %}
 {% endif %}
 {% if pending_questions %}
@@ -61,7 +61,7 @@
 {% endif %}
 {% endblock %}
 {% block scripts %}
-<script src="/app/composer.js"></script><script>
+<script src="/app/composer_files.js?v={{ app_asset_version }}"></script><script src="/app/chat_settings.js?v={{ app_asset_version }}"></script><script src="/app/composer.js?v={{ app_asset_version }}"></script><script>
 (() => {
   const coldForm = document.querySelector('#cold-boot-project-form');
   if (coldForm) {
@@ -80,7 +80,7 @@
     return;
   }
   const form = document.querySelector('#composer');
-  const chip = document.querySelector('.project-pick-open');
+  const chips = document.querySelectorAll('.project-pick-open');
   const picker = document.querySelector('.project-pick'), adder = document.querySelector('.project-add');
   const adding = adder.querySelector('form'), input = adding.elements;
   const items = [...picker.querySelectorAll('[data-project]')];
@@ -95,8 +95,8 @@
     modal.addEventListener('click', event => { if (event.target === modal) modal.close(); });
     for (const button of modal.querySelectorAll('.modal-close')) button.addEventListener('click', () => modal.close());
   }
-  chip.addEventListener('click', () => picker.showModal());
-  roleChip.addEventListener('click', () => roles.showModal());
+  for (const chip of chips) chip.addEventListener('click', () => { window.FirestormSheet.close(); picker.showModal(); });
+  roleChip.addEventListener('click', () => { window.FirestormSheet.close(); roles.showModal(); });
   for (const item of modes) item.addEventListener('click', event => {
     event.preventDefault();
     form.elements.mode.value = item.dataset.mode;

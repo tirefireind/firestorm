@@ -234,7 +234,9 @@ def test_events_html_filters_expandable_cause_and_escaping(populated):
         'name="job_id"',
         'name="node"',
         "Show $0 no-op sweeps",
-        'aria-current="true">dispatch',
+        'aria-current="true"><span class="event-kind event-kind-dispatch" aria-hidden="true">→</span> dispatch',
+        # A row's kind is its mark, named for screen readers and in the title, not a repeated word.
+        '<span class="event-kind event-kind-dispatch" role="img" aria-label="dispatch" title="dispatch">→</span>',
         '<details class="event-row"',
         "$0 Starlark decision",
         "check → ready",
@@ -247,7 +249,7 @@ def test_events_html_filters_expandable_cause_and_escaping(populated):
     status, body = get("/events", include_noop=1, job_id=JOB, kind="trigger")
     assert status == 200
     assert b'name="include_noop" value="1" checked' in body
-    assert b">no-op</span>" in body
+    assert 'aria-label="no-op" title="no-op">·</span>'.encode() in body
     assert b"No events match these filters." in get("/events", node="missing")[1]
 
 

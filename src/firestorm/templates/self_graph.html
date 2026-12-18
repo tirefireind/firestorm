@@ -2,8 +2,7 @@
 {% import "graph_svg.html" as drawing %}
 {% if self_graph %}
 <section class="self-graph" aria-label="Storm graph" data-storm-graph data-job-id="{{ job['id'] }}" data-events-url="/api/events">
-  <p class="muted">{{ self_graph['rule'] }} · from the applied bundle {{ self_graph['manifest_id'][:19] }}{% if self_graph['actors'] %} · runs {{ self_graph['actors']|join(', ') }}{% endif %}</p>
-  <p class="muted">Select a node to inspect its live activity. <a href="/events?{{ {'job_id': job['id']}|urlencode }}">All storm events →</a></p>
+  <p class="muted">{{ self_graph['rule'] }} · bundle {{ self_graph['manifest_id'][:19] }}{% if self_graph['actors'] %} · runs {{ self_graph['actors']|join(', ') }}{% endif %} · <a href="/events?{{ {'job_id': job['id']}|urlencode }}">events →</a></p>
   <script type="application/json" data-graph-metadata>{{ {'nodes': self_graph['nodes'], 'edges': self_graph['edges']}|tojson }}</script>
   {% if self_graph['svg'] %}{{ drawing.graph(self_graph['svg'], self_graph.get('svg_tall')) }}{% endif %}
   <ul class="graph-node-list"{% if self_graph['svg'] %} hidden{% endif %} aria-label="Graph nodes">

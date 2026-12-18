@@ -240,15 +240,25 @@ body.shell {
   display: none;
 }
 
+/* A needs-you count, on a storm's row and on the agent that asked: as tall as an agent's status mark
+   (--status-mark), beside which it sits. Its number is the livery's dark ink in either theme: the
+   theme's own ink is light in the dark one, about 1.2:1 on yellow. */
+.sidebar { --status-mark: .8rem; }
 .flow-attention {
   grid-column: 2;
   grid-row: 1 / span 2;
-  min-width: 1.2rem;
-  padding: 0 .3rem;
+  align-self: center;
+  justify-self: center;
+  box-sizing: border-box;
+  min-width: var(--status-mark);
+  height: var(--status-mark);
+  padding: 0 .2rem;
   border-radius: 999px;
   background: var(--tfi-yellow);
-  font-size: .7rem;
+  color: #171426;
+  font-size: .6rem;
   font-weight: bold;
+  line-height: var(--status-mark);
   text-align: center;
 }
 
@@ -269,9 +279,23 @@ body.shell {
   color: var(--tfi-dark-grey);
 }
 
-.sidebar-agents > .under > a {
-  padding-left: 1.2rem;
+/* One line per agent, the same under every storm: what it is doing, clipped, then its status dot. The
+   status's words stay in its title and for screen readers; the agent's name and role are the row's title. */
+.sidebar-agents:not(.sidebar-attached) > li > a.agent-line {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  min-width: 0;
+  overflow-wrap: normal;
+  white-space: nowrap;
 }
+.agent-line .agent-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.agent-line .live-indicator { flex: none; font-size: 0; gap: 0; }
+.agent-line .live-indicator::before { width: var(--status-mark); height: var(--status-mark); }
+/* The model's diamond is a turned square: shrink it by 1/√2 so its corners span the mark, as a circle does. */
+.agent-line .live-indicator:is([data-phase="model"], [data-phase="waiting"], [data-phase="thinking"], [data-phase="responding"])::before { scale: .71; }
+/* The storm row's needs-you counter, drawn the same, for the agent that asked: just before its status. */
+.agent-line .flow-attention { flex: none; }
 
 .sidebar-agents > .selected > a {
   background: var(--tfi-white);
@@ -477,16 +501,8 @@ body.shell {
   border-bottom: 1px solid var(--tfi-light-grey);
 }
 
-.chat-head button { font-size: .8rem; }
-.chat-actions { display: flex; align-items: center; gap: .8rem; }
-.chat-tools-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: .35rem;
-  white-space: nowrap;
-}
-.chat-head .chat-tools-toggle { font-size: .8rem; color: var(--tfi-dark-grey); }
-.chat-tools-toggle select { font: inherit; padding: .15rem .3rem; }
+.chat-head { flex-wrap: nowrap; }
+#chat-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* The new-session composer: a question, and the box to answer it in. */
 .composer-stage {
@@ -506,8 +522,14 @@ body.shell {
   text-align: center;
 }
 
-.composer-ask span {
+.composer-project {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
   text-decoration: underline dotted;
+  cursor: pointer;
 }
 
 .composer-lead {
@@ -684,6 +706,193 @@ body.shell {
   margin-left: auto;
 }
 
+/* The message box, the same for a running chat (session_pane.html) and a new session (composer.html):
+   files above the text, then [attach] … [model · effort ▾] [send]. */
+.composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  padding: .45rem .5rem .4rem;
+  margin-bottom: .5rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 14px;
+  background: var(--tfi-white);
+}
+.composer-box:focus-within,
+.composer-box.dragging { border-color: var(--tfi-orange); }
+.composer-box.dragging { background: var(--tfi-cream); }
+.composer-box textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  padding: .35rem .3rem;
+  resize: none;
+  max-height: 30dvh;
+  outline: none;
+}
+.composer-toolbar { display: flex; align-items: center; gap: .45rem; min-height: 36px; }
+
+:is(.composer-attach, .composer-send) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.composer-attach { border: 0; background: transparent; color: var(--tfi-dark-grey); -webkit-tap-highlight-color: transparent; }
+.composer-attach:hover { color: var(--tfi-black); background: var(--tfi-cream); }
+.composer-send:disabled { opacity: .5; }
+:is(.composer-attach, .composer-send) svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.attachment-tray:not([hidden]) { display: flex; flex-wrap: wrap; gap: .35rem; }
+:is(.selected-image, .file-chip) {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: .15rem .3rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 5px;
+  background: var(--tfi-white);
+  font-size: .8rem;
+}
+.selected-image img { width: 1.4rem; height: 1.4rem; object-fit: cover; border-radius: 2px; }
+:is(.selected-image, .file-chip) span { max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.selected-image, .file-chip) button { flex: none; font: inherit; padding: .05rem .35rem; }
+
+.chat-model {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: .78rem;
+  color: var(--tfi-dark-grey);
+}
+
+@media (max-width: 760px) {
+  .composer-box {
+    margin-bottom: calc(.4rem + env(safe-area-inset-bottom));
+  }
+  .composer-box textarea {
+    field-sizing: content;
+    font-size: max(16px, 1em);
+    min-height: 2.8rem;
+    max-height: 28dvh;
+  }
+}
+.composer-box { position: relative; }
+.composer-toolbar > .chat-model, .chat-settings-open { min-width: 0; }
+.chat-settings-open {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  max-width: 60%;
+  height: 30px;
+  padding: 0 .55rem;
+  border: 0;
+  border-radius: 15px;
+  background: transparent;
+  color: var(--tfi-dark-grey);
+  font: inherit;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-settings-open:hover, .chat-settings-open[aria-expanded=true] { background: var(--tfi-cream); }
+.chat-settings-caret { flex: none; font-size: .6rem; color: var(--tfi-dark-grey); }
+/* Its sheet (sheets.js) rises from the box, which sits at the foot of a chat. */
+.chat-settings-sheet:not([hidden]) {
+  position: absolute;
+  z-index: 6;
+  right: 0;
+  bottom: calc(100% + .4rem);
+  display: grid;
+  gap: .65rem;
+  box-sizing: border-box;
+  width: min(20rem, 100%);
+  padding: .85rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 12px;
+  background: var(--tfi-white);
+  box-shadow: 0 .4rem 1.4rem rgb(0 0 0 / 20%);
+}
+/* A new session's box sits high on its page, with room below it rather than above. */
+@media (min-width: 761px) {
+  .new-composer .chat-settings-sheet:not([hidden]) { top: calc(100% + .4rem); bottom: auto; }
+}
+.chat-settings label { display: grid; gap: .25rem; font-size: .78rem; color: var(--tfi-dark-grey); }
+.chat-settings select {
+  min-width: 0;
+  padding: .4rem .45rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 6px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+  font: inherit;
+  font-size: .9rem;
+}
+.chat-settings-note { margin: 0; font-size: .75rem; line-height: 1.35; }
+.chat-settings-note:empty { display: none; }
+@media (max-width: 760px) {
+  /* On a phone it is a bottom sheet over the keyboard's place, not a sheet from the top bar. */
+  .chat-settings-sheet:not([hidden]) {
+    position: fixed;
+    z-index: 29;
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    max-height: 75dvh;
+    padding: 1rem calc(1rem + env(safe-area-inset-right)) calc(1.1rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left));
+    border: 0;
+    border-top: 1px solid var(--tfi-light-grey);
+    border-radius: 14px 14px 0 0;
+    background: var(--tfi-cream);
+  }
+  .chat-settings select { font-size: 16px; }
+}
+
+/* A new session's box is a chat's box, as wide as the stage allows; its notes sit under it. */
+.new-composer { box-sizing: border-box; width: min(100%, 52rem); margin-bottom: 0; }
+.project-compose .new-composer { width: 100%; }
+.new-composer .chat-settings-open { margin-left: auto; }
+.composer-stage .composer-status { width: min(100%, 52rem); margin: -1.4rem 0 0; font-size: .85rem; color: var(--tfi-dark-grey); }
+.composer-status:empty { display: none; }
+/* What a new session starts with besides its message, in the gear. */
+.new-session-options { display: grid; gap: .6rem; min-width: min(18rem, 100%); }
+.new-session-options h2 { margin: 0; font-size: .75rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--tfi-dark-grey); }
+.new-session-option { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); align-items: center; gap: .5rem; font-size: .85rem; }
+.new-session-option[hidden] { display: none; }
+.new-session-option p { grid-column: 1 / -1; margin: 0; font-size: .8rem; }
+.new-session-readable { display: grid; gap: .3rem; font-size: .85rem; }
+.new-session-readable textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: .4rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 6px;
+  background: var(--tfi-white);
+  color: inherit;
+  font: inherit;
+  font-size: .85rem;
+}
+
 .sidebar-toggle {
   display: none;
 }
@@ -764,11 +973,6 @@ body.shell .page-sheet:not([hidden]) {
   margin: 0;
 }
 
-.page-sheet .storm-tabs > a {
-  display: inline-flex;
-  align-items: center;
-}
-
 .page-sheet .storm-controls {
   margin: 0;
   gap: .5rem;
@@ -783,6 +987,53 @@ body.shell .page-sheet:not([hidden]) {
 
 .page-sheet .storm-controls .storm-state {
   flex-basis: 100%;
+}
+
+/* The gear is one kind of thing throughout: sections under a hairline, each titled the same small way,
+   every control the same outlined button. One fill: an open chat's Close, pinned right of its Details. */
+.page-sheet > :is(.chat-controls, .chat-tools, .session-labels):not(:first-child) {
+  padding-top: .7rem;
+  border-top: 1px solid var(--tfi-light-grey);
+}
+.page-sheet [data-gear-title]::before,
+.page-sheet .session-labels > summary {
+  flex-basis: 100%;
+  font-size: .72rem;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--tfi-dark-grey);
+}
+.page-sheet [data-gear-title]::before { content: attr(data-gear-title); display: block; }
+.page-sheet :is(.chat-controls, .chat-tools) { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.page-sheet .chat-controls > .chat-close { margin-left: auto; }
+.chat-controls > .chat-close {
+  border-color: var(--tfi-orange-dark);
+  background: var(--tfi-orange-dark);
+  color: var(--tfi-white);
+}
+.chat-controls > .chat-close:hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--tfi-orange-dark), var(--tfi-black) 20%);
+}
+/* In the gear, Pause is one storm control among others, not a second fill beside the chat's Close. */
+.page-sheet .storm-controls > .storm-control-primary {
+  border-color: var(--tfi-light-grey);
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+}
+.page-sheet .session-labels { max-height: none; padding-inline: 0; }
+/* The tool-call modes: one segmented row of the same buttons, the current one marked. */
+.tools-mode { display: inline-flex; }
+.tools-mode > button { border-radius: 0; }
+.tools-mode > button + button { margin-left: -1px; }
+.tools-mode > button:first-child { border-radius: 4px 0 0 4px; }
+.tools-mode > button:last-child { border-radius: 0 4px 4px 0; }
+.tools-mode > button[aria-pressed="true"] {
+  position: relative;
+  border-color: var(--tfi-orange);
+  background: var(--tfi-cream);
+  box-shadow: inset 0 -2px var(--tfi-orange);
 }
 
 .page-sheet .conversation-actions,
@@ -923,6 +1174,27 @@ body.shell .page-sheet:not([hidden]) {
     visibility: hidden;
   }
 
+  /* A storm's header keeps its tabs, Prime among them: one row across the screen that fits them all,
+     each plain text, the current one underlined. Its title is already the bar's. */
+  body.shell .pane-head:has(> .storm-tabs) > .masthead-title { display: none; }
+  body.shell .pane-head > .storm-tabs {
+    flex: 1 1 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    gap: .25rem;
+    margin: 0;
+    overflow-x: auto;  /* only if a storm ever has more tabs than fit */
+    scrollbar-width: none;
+  }
+  body.shell .pane-head > .storm-tabs > a {
+    flex: none;
+    padding: .45rem .2rem;
+    border-radius: 0;
+    font-size: .72rem;
+    white-space: nowrap;
+  }
+  body.shell .pane-head > .storm-tabs > a[aria-current="page"] { background: transparent; }
+
   /* The page's header row is now in the bar: its title is mirrored there, its controls are in the
      menu. Pages whose header holds anything else keep it. */
   body.shell .pane-head:not(:has(> :not(.masthead-title, .pane-title, .masthead-nav:empty))) {
@@ -970,7 +1242,7 @@ body.shell .page-sheet:not([hidden]) {
   }
 
   .page-sheet .masthead-nav :is(a, button, select, summary, label),
-  .page-sheet .storm-controls > button {
+  .page-sheet :is(.storm-controls, .chat-controls, .tools-mode, .session-label-grades) > button {
     min-height: 44px;
     box-sizing: border-box;
   }
@@ -1242,7 +1514,7 @@ select.composer-chip {
   margin: 1rem 0;
 }
 
-.storm-controls > button {
+:is(.storm-controls, .chat-controls, .tools-mode, .session-label-grades) > button {
   min-height: 2rem;
   padding: .3rem .7rem;
   border: 1px solid var(--tfi-light-grey);
@@ -1252,7 +1524,7 @@ select.composer-chip {
   font: 600 .85rem/1.25 var(--mono);
 }
 
-.storm-controls > button:hover:not(:disabled) {
+:is(.storm-controls, .chat-controls, .tools-mode, .session-label-grades) > button:hover:not(:disabled) {
   border-color: var(--tfi-dark-grey);
   background: var(--tfi-cream);
 }
@@ -1278,12 +1550,12 @@ select.composer-chip {
   background: color-mix(in srgb, var(--tfi-red) 8%, var(--tfi-white));
 }
 
-.storm-controls > button:focus-visible {
+:is(.storm-controls, .chat-controls, .tools-mode, .session-label-grades) > button:focus-visible {
   outline: 2px solid var(--tfi-blue);
   outline-offset: 2px;
 }
 
-.storm-controls > button:disabled {
+:is(.storm-controls, .chat-controls, .tools-mode, .session-label-grades) > button:disabled {
   opacity: 1;
   border-color: var(--tfi-light-grey);
   background: transparent;
@@ -1334,7 +1606,15 @@ select.composer-chip {
 .events-filters input:not([type=checkbox]) { font: inherit; min-width: 0; width: 11.5rem; max-width: 100%; padding: .35rem; }
 .events-filters > a { align-self: center; }
 .events-filters .events-noop { display: flex; align-items: center; align-self: center; }
-.events-chips a, .event-kind { border: 1px solid var(--tfi-light-grey); border-radius: 1rem; padding: .1rem .5rem; font-size: .75rem; color: var(--tfi-black); text-align: center; }
+.events-chips a { border: 1px solid var(--tfi-light-grey); border-radius: 1rem; padding: .1rem .5rem; font-size: .75rem; color: var(--tfi-black); text-align: center; }
+/* An event's kind is a coloured mark, its name in the title; the chips repeat the marks as their key. */
+.event-kind { display: inline-block; width: 1.1rem; font-weight: 700; text-align: center; color: var(--tfi-dark-grey); }
+.event-kind-trigger { color: var(--tfi-caution); }
+.event-kind-decision { color: light-dark(#6d28a8, #c79dff); }
+.event-kind-dispatch, .event-kind-reconcile { color: var(--tfi-blue); }
+.event-kind-verdict { color: var(--tfi-good); }
+.event-kind-notification { color: var(--tfi-orange-dark); }
+.event-kind-error { color: var(--tfi-red); }
 .events-chips a[aria-current=true] { border-color: var(--tfi-orange); background: var(--tfi-cream); font-weight: 600; }
 .events-filter-toggle { display: none; }
 /* Phones: three fields and a checkbox filled the first screen before a single event. They fold
@@ -1362,14 +1642,20 @@ select.composer-chip {
 .event-rows { border-top: 1px solid var(--tfi-light-grey); }
 .event-rows:empty { border: 0; }
 .event-row { border-bottom: 1px solid var(--tfi-light-grey); }
-.event-row summary { display: grid; grid-template-columns: .65rem max-content 5rem minmax(0, 1fr) minmax(0, 10rem); gap: .5rem; align-items: center; cursor: pointer; padding: .45rem .15rem; font-size: .86rem; }
+/* One line per event: its kind and what happened, then where. Its time waits until the row is opened,
+   rather than taking half a phone's width on every row. */
+.event-row summary { display: flex; align-items: center; gap: .5rem; min-width: 0; cursor: pointer; padding: .45rem .15rem; font-size: .86rem; }
+.event-row summary::before, .event-row .event-kind { flex: none; }
+.event-row .event-summary { flex: 1 1 0; min-width: 0; }
+.event-row .event-scope { flex: 0 1 10rem; min-width: 0; text-align: right; }
+.event-row:not([open]) > summary > time { display: none; }
+.event-row[open] > summary { flex-wrap: wrap; row-gap: .15rem; }
+.event-row[open] > summary > time { order: 1; flex-basis: 100%; padding-left: 1.1rem; }
 .event-row summary::before { content: '▸'; color: var(--tfi-dark-grey); }
 .event-row[open] summary::before { content: '▾'; }
 .event-row summary::-webkit-details-marker { display: none; }
 .event-row summary:hover { background: var(--tfi-cream); }
 .event-row time { color: var(--tfi-dark-grey); font-size: .72rem; font-variant-numeric: tabular-nums; }
-.event-kind-error { color: var(--tfi-red); border-color: currentColor; }
-.event-kind-decision { background: var(--tfi-cream); }
 .event-summary, .event-scope { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .event-detail { margin: 0 0 .55rem 1rem; padding: .45rem .7rem; background: var(--tfi-cream); font-size: .82rem; overflow-wrap: anywhere; }
 .event-cause { margin: .15rem 0 .45rem; padding-left: 1.2rem; }
@@ -1396,9 +1682,54 @@ select.composer-chip {
 .graph-count { pointer-events: none; text-anchor: end; font: 700 11px sans-serif; fill: var(--tfi-dark-grey); paint-order: stroke; stroke: var(--tfi-white); stroke-width: 3; }
 [data-node-state=error] .graph-count { fill: var(--tfi-red); }
 [data-node-state=active] .graph-count { fill: var(--tfi-green, #3a7d44); }
-.graph-node-list { list-style: none; padding: 0; }
-.graph-node-list li { display: flex; align-items: center; gap: .5rem; margin: .25rem 0; }
-.graph-node-list [data-node-badge] { font-size: .72rem; }
+/* A storm graph drawn as a list (no Graphviz): one quiet row per node, its live count at the row's
+   right edge (graph_inspector.js finds it as the button's next sibling). Not the livery's dashed
+   bullets and filled buttons, which read as a column of alarms. */
+/* Only when it is the drawing: with Graphviz's SVG the list stays hidden, and a grid would undo that. */
+.graph-node-list:not([hidden]) { display: grid; gap: .35rem; margin: .6rem 0; padding: 0; list-style: none; }
+.graph-node-list li { position: relative; margin: 0; }
+:is(.graph-node-list, .self-graph .contracts) > li::before { content: none; }
+.graph-node-list button {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: .5rem 4.5rem .5rem .7rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 6px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+  font: 600 .85rem/1.3 var(--mono);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.graph-node-list button:hover, .graph-node-list button[aria-expanded="true"] { border-color: var(--tfi-orange); }
+.graph-node-list [data-node-badge] {
+  position: absolute;
+  top: 50%;
+  right: .7rem;
+  translate: 0 -50%;
+  font-size: .72rem;
+  color: var(--tfi-dark-grey);
+  pointer-events: none;
+}
+/* A storm's settings: plain sections under a hairline, titled small, as the gear's are. No boxes. */
+.settings-section { margin: 1rem 0; padding-top: .8rem; border-top: 1px solid var(--tfi-light-grey); }
+.settings-section > h2 {
+  margin: 0 0 .6rem;
+  font-size: .75rem;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--tfi-dark-grey);
+}
+/* What the storm promises, as plain lines under its nodes. */
+.self-graph .contracts { display: grid; gap: .4rem; margin: .6rem 0; padding: 0; list-style: none; font-size: .85rem; line-height: 1.45; color: var(--tfi-dark-grey); }
+@media (max-width: 760px) {
+  /* Its agent's reading wraps on a phone, instead of running off the screen's edge. */
+  .self-graph details > pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .75rem; }
+}
 [data-drawer-view=node] > p { margin: .2rem 0; }
 .node-health { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; }
 .node-health div { padding: .35rem .5rem; border: 1px solid var(--tfi-light-grey); border-radius: .25rem; }
@@ -1410,9 +1741,8 @@ select.composer-chip {
 .node-edge-link { border: 0; background: transparent; color: var(--tfi-orange-dark); padding: 0; font: inherit; text-decoration: underline; cursor: pointer; text-align: left; }
 .node-events-head { display: flex; justify-content: space-between; align-items: baseline; margin: .8rem 0 .3rem; }
 .drawer .node-events-head h4 { margin: 0; }
-[data-drawer-view=node] .event-row summary { grid-template-columns: .45rem max-content 4.15rem minmax(0, 1fr); gap: .3rem; font-size: .78rem; }
+[data-drawer-view=node] .event-row summary { gap: .3rem; font-size: .78rem; }
 @media (max-width: 950px) {
-  .events-page .event-row summary { grid-template-columns: .55rem max-content 4.4rem minmax(0, 1fr); }
   .event-scope { display: none; }
 }
 
