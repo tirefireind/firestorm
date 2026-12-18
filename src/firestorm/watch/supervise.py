@@ -281,9 +281,22 @@ class Records:
     ) -> None:
         """Something for the head to hear. An ambient one, a minion's own step, never wakes it alone."""
         with self.db:
-            self.q.insert_supervisor_event(
-                watch_id=watch_id, at=_stamp(now), text=text[:4000], ambient=int(ambient), plan_root_id=root_id
-            )
+            self._insert_event(watch_id, text, now, ambient=ambient, root_id=root_id)
+
+    def _insert_event(
+        self, watch_id: str, text: str, now: datetime, *, ambient: bool, root_id: str | None = None
+    ) -> None:
+        self.q.insert_supervisor_event(
+            watch_id=watch_id, at=_stamp(now), text=text[:4000], ambient=int(ambient), plan_root_id=root_id
+        )
+
+    def pr_status_event(
+        self, watch_id: str, pr: int, signature: str, text: str, now: datetime, *, ambient: bool
+    ) -> None:
+        """Commit the update and its deduplication key together."""
+        with self.db:
+            self._insert_event(watch_id, text, now, ambient=ambient)
+            self.q.put_supervisor_pull(watch_id=watch_id, pr=pr, signature=signature)
 
     def events(self, watch_id: str) -> list[Any]:
         return self.q.supervisor_events(watch_id=watch_id).fetchall()
@@ -1310,7 +1323,10 @@ class Supervising:
             except ValueError as exc:
                 log.warning("could not tell the auditor of %s: %s", config.id, exc)
             if not said.startswith("refused"):
-                self.records.event(config.id, f"The efficacy watchdog asked {audited}: {said}", now)
+                ambient = self._decision(
+                    "prime_event_ambient", kind="watchdog_action", action=audited, **self._prime_activity()
+                )
+                self.records.event(config.id, f"The efficacy watchdog asked {audited}: {said}", now, ambient=ambient)
 
     @staticmethod
     def _reminder(item: dict[str, Any], asked: datetime | None = None) -> str:
@@ -1356,21 +1372,41 @@ class Supervising:
             ]
             if not blocked:
                 return
-            texts = [
-                self._reminder(
+            reminders = [
+                (
+                    self._reminder(
+                        item,
+                        self.service.web_store.last_asked_owner(self.config.id, item["id"])
+                        if item["block"]["awaits"] == "owner"
+                        else None,
+                    ),
                     item,
-                    self.service.web_store.last_asked_owner(self.config.id, item["id"])
-                    if item["block"]["awaits"] == "owner"
-                    else None,
                 )
                 for item in blocked
             ]
         except (OSError, RuntimeError, TattleError, ValueError, KeyError) as exc:
-            texts = [f"Firestorm could not read your plan: {exc}"[:600]]
+            reminders = [(f"Firestorm could not read your plan: {exc}"[:600], None)]
         last = {row.text: row.at for row in self.records.events(self.config.id)}
-        for text in texts:
-            if text not in last or now - datetime.fromisoformat(last[text]) >= PLAN_REMINDER:
+        # The header identifies the block revision even when the consultation changes the wording.
+        reminded = {text.partition(": ")[0] for text in last}
+        activity = None
+        for text, item in reminders:
+            if text in last and now - datetime.fromisoformat(last[text]) < PLAN_REMINDER:
+                continue
+            if item is None:
                 self.records.event(self.config.id, text, now)
+                continue
+            if activity is None:
+                activity = self._prime_activity()
+            ambient = self._decision(
+                "prime_event_ambient",
+                kind="plan_reminder",
+                awaits=item["block"]["awaits"],
+                item_id=item["id"],
+                already_reminded=text.partition(": ")[0] in reminded,
+                **activity,
+            )
+            self.records.event(self.config.id, text, now, ambient=ambient)
 
     def _own_branches(self) -> set[str]:
         return {row.branch for row in self.records.branches(self.config.id)}
@@ -1604,7 +1640,6 @@ class Supervising:
                 continue
             if state == "merged":
                 await self._close_tasks_of(pr, now)
-            self.records.put_signature(config.id, pr.number, signature)
             said = f"#{pr.number} {pr.title} ({pr.head_ref} into {pr.base_ref}) is {state} at {pr.head_sha[:10]}" + (
                 f"; CI {ci_state}; "
                 + {True: "mergeable", False: "conflicts with its base", None: "mergeability is still being checked"}[
@@ -1629,22 +1664,33 @@ class Supervising:
                     f"#{pr.number} {pr.title} ({pr.head_ref} into {pr.base_ref}) is merged at "
                     f"{(landed or pr.head_sha)[:10]} (head {pr.head_sha[:10]})"
                 )
-            ambient = managed
-            if follow_unassigned:
-                old_verdicts = {tuple(item) for item in previous[3]} if same_head else set()
-                terminal_ci = ci_state in GREEN + FAILING and (not same_head or ci_state != previous[4])
-                changes_requested = any(
-                    verdict == "REQUEST_CHANGES" and (user, verdict) not in old_verdicts for user, verdict in verdicts
+            old_verdicts = {tuple(item) for item in previous[3]} if same_head else set()
+            terminal_ci = ci_state in GREEN + FAILING and (not same_head or ci_state != previous[4])
+            changes_requested = any(
+                verdict == "REQUEST_CHANGES" and (user, verdict) not in old_verdicts for user, verdict in verdicts
+            )
+            if alert:
+                if mergeable is True:
+                    said += ". Its base history changed and it needs a restack"
+                said += (
+                    f". Assign a restack with spawn_task {{pr: {pr.number}, base: {pr.base_ref}, …}} "
+                    f"or close it with close_pull {{pr: {pr.number}, reason}} if it is obsolete."
                 )
-                ambient = not (terminal_ci or changes_requested or alert)
-                if alert:
-                    if mergeable is True:
-                        said += ". Its base history changed and it needs a restack"
-                    said += (
-                        f". Assign a restack with spawn_task {{pr: {pr.number}, base: {pr.base_ref}, …}} "
-                        f"or close it with close_pull {{pr: {pr.number}, reason}} if it is obsolete."
-                    )
-            self.records.event(config.id, said, now, ambient=ambient)
+            ambient = self._decision(
+                "prime_event_ambient",
+                kind="pr_status",
+                state=state,
+                managed=managed,
+                follow_unassigned=follow_unassigned,
+                ci_state=ci_state,
+                has_verdicts=bool(verdicts),
+                changes_requested=changes_requested,
+                terminal_ci=terminal_ci,
+                mergeable=mergeable,
+                alert=alert,
+                **self._prime_activity(),
+            )
+            self.records.pr_status_event(config.id, pr.number, signature, said, now, ambient=ambient)
 
     def _retarget_children(
         self,
@@ -1705,6 +1751,13 @@ class Supervising:
                 now,
                 ambient=True,
             )
+
+    def _prime_activity(self) -> dict[str, bool]:
+        heads = self._heads_running()
+        return {
+            "has_free_slot": self._has_free_implementer_capacity(),
+            "idle": bool(heads and self._idle(heads[0])),
+        }
 
     def _decision(self, name: str, **facts: Any) -> Any:
         bound = self.service.bound

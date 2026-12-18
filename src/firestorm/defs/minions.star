@@ -226,6 +226,7 @@ prime = storm.rule(
     decisions = {
         "catch_up": storm.machine_ref("//projects/firestorm/defs:catch_up.star", "catch_up"),
         "merge_phase": storm.function("//projects/firestorm/defs:supervision.star", "merge_phase"),
+        "prime_event_ambient": storm.function("//projects/firestorm/defs:supervision.star", "prime_event_ambient"),
         "release_orphan_hold": storm.function("//projects/firestorm/defs:supervision.star", "release_orphan_hold"),
     },
 )

@@ -23,7 +23,7 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 
 from firestorm import app as app_module, storms
 from firestorm.app import Runtime
-from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.bundles.manifest import build_stormfile, digest, install
 from firestorm.driver.main import _config
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
@@ -2950,14 +2950,18 @@ def test_assignment_tokens_reserve_room_for_finishing_and_bound_child_supervisor
     work = rig.service.work
     assert [row.title for row in work.records.tasks("sv-netauth")] == ["First", "Second", "Take over"]
     assert len(rig.web.wq.pending_supervisor_commands(job_id="sv-netauth").fetchall()) == 0
-    assert "4/4 assignment tokens in use" in rig.told(head)
-    assert "Finish existing work first" in rig.told(head)
     # The shared queue uses its first worker slot on the open PR despite earlier fresh requests.
     workers = [launch["task_ref"] for launch in rig.runners.launched if launch["role"] == "mender"]
     assert workers[0].startswith("span:3@") and len(workers) == 3
     resources = rig.service.resource_usage()
     assert resources["slots_used"] == 3
     assert resources["allocation"]["used"] == {"implementer": 2, "finisher": 1, "supervisor": 1}
+    # Availability guidance rides along on an actionable wake, not routine PR status.
+    work.records.event(work.config.id, "The director updated your subgoals.", NOW + timedelta(seconds=30))
+    rig.settle(head)
+    rig.tick(30)
+    assert "4/4 assignment tokens in use" in rig.told(head)
+    assert "Finish existing work first" in rig.told(head)
 
 
 def test_workflow_provisions_only_the_secrets_declared_for_a_role(tmp_path: Path):
@@ -3294,6 +3298,140 @@ def test_a_plan_item_blocked_on_the_head_or_the_director_is_not_left_unattended(
     rig.settle(head)
     rig.tick(60 + 4 * 3600)
     assert rig.told(head).count("beltmount-consumers has been blocked on you") == 2  # Still blocked hours later.
+
+
+@pytest.mark.parametrize("awaits", ["orchestrator", "owner"])
+def test_plan_reminders_account_for_capacity_and_the_block_revision(tmp_path: Path, monkeypatch, awaits):
+    rig = Rig(tmp_path)
+    rig.start()
+    work = rig.service.work
+    # This legacy prime has no pinned decision: exercise the packaged fallback.
+    assert "prime_event_ambient" not in (rig.service.bound.target or {}).get("decisions", {})
+    active, capacity = True, False
+    monkeypatch.setattr(work, "_idle", lambda _head: not active)
+    monkeypatch.setattr(work, "_has_free_implementer_capacity", lambda: capacity)
+    queued = {"event": "queued", "item": "blocked-api", "depends": [], "done": "Settle the API."}
+    blocked = {"event": "blocked", "item": "blocked-api", "blocker": "Need a decision.", "awaits": awaits}
+    _plan(tmp_path, queued, blocked)
+
+    def reminders(after):
+        work._remind_plan(NOW + timedelta(hours=after))
+        return [row.ambient for row in work.records.events(work.config.id) if "Your plan's blocked-api" in row.text]
+
+    assert reminders(1) == [True]  # The first reminder is recorded without waking a full prime.
+    capacity = True
+    assert reminders(2) == [True]  # Ambient reminders still count toward the cadence.
+    assert reminders(5) == [True, True]  # There is capacity now, but this revision was already raised.
+    _plan(tmp_path, queued, blocked, blocked)
+    assert reminders(6) == [True, True, False]  # A new revision with a free slot is actionable.
+    active, capacity = False, False
+    _plan(tmp_path, queued, blocked, blocked, blocked)
+    assert reminders(7) == [True, True, False, False]  # Even without a slot, a genuinely idle prime hears it.
+
+
+def test_a_second_starlark_pin_changes_the_same_plan_reminder_decision(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path, visible_hold=True)
+    rig.start()
+    work = rig.service.work
+    bound = rig.service.bound
+    decision = bound.target["decisions"]["prime_event_ambient"]
+    label = decision["label"]
+    monkeypatch.setattr(work, "_idle", lambda _head: False)
+    monkeypatch.setattr(work, "_has_free_implementer_capacity", lambda: True)
+    _plan(
+        tmp_path,
+        {"event": "queued", "item": "blocked-api", "depends": [], "done": "Settle the API."},
+        {"event": "blocked", "item": "blocked-api", "blocker": "Need a decision.", "awaits": "owner"},
+    )
+    work._remind_plan(NOW + timedelta(hours=1))  # Establish the revision's reminder history.
+    work._remind_plan(NOW + timedelta(hours=5))
+    default = work.records.events(work.config.id)[-1]
+    assert default.ambient
+
+    override = """\
+def prime_event_ambient(facts):
+    return not (facts.kind == "plan_reminder" and facts.item_id == "blocked-api" and
+                facts.awaits == "owner" and facts.already_reminded and facts.has_free_slot and not facts.idle)
+"""
+    key = digest(override)
+    bundle = replace(
+        bound.bundle,
+        manifest={**bound.bundle.manifest, "modules": {**bound.bundle.manifest["modules"], label: key}},
+        layers={**bound.bundle.layers, key: override},
+    )
+    rig.service.bound = replace(bound, bundle=bundle)
+    work._remind_plan(NOW + timedelta(hours=9))
+    custom = work.records.events(work.config.id)[-1]
+    assert custom.seq > default.seq and custom.text == default.text and not custom.ambient
+
+
+@pytest.mark.parametrize("merged", [True, False])
+def test_unmanaged_integration_pr_only_wakes_on_actionable_status(tmp_path: Path, merged):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    work = rig.service.work
+    rig.settle(head)
+    rig.tick(10)  # Let the independent idle wake run before exercising PR status wakes.
+    before = rig.told(head)
+    pr = pull(1202, head_ref=WORKING, head_repo=DEFAULT_PROJECT["name"], base_repo=DEFAULT_PROJECT["name"])
+    work.records.add_branch(work.config.id, WORKING, "trunk", pr.head_sha, NOW)
+    rig.forgejo.pulls[pr.number] = replace(pr, mergeable=None)
+
+    def report(after, status, *, ambient):
+        rig.settle(head)
+        rig.tick(after)
+        event = [row for row in work.records.events(work.config.id) if row.text.startswith("#1202 ")][-1]
+        assert status in event.text and bool(event.ambient) is ambient
+
+    rig.forgejo.ci_states[pr.head_sha] = "pending"
+    report(20, "CI pending; mergeability is still being checked", ambient=True)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = "success"
+    report(30, "CI success", ambient=True)
+    assert rig.told(head) == before
+
+    rig.forgejo.ci_states[pr.head_sha] = "failure"
+    report(40, "CI failure", ambient=False)
+    told = rig.told(head)[len(before):]
+    assert "CI pending" in told and "CI success" in told and "CI failure" in told
+    rig.forgejo.ci_states[pr.head_sha] = "error"
+    report(50, "CI error", ambient=False)
+    rig.forgejo.ci_states[pr.head_sha] = "success"
+    rig.forgejo.pulls[pr.number] = replace(pr, mergeable=False)
+    report(60, "conflicts with its base", ambient=False)
+    rig.forgejo.pulls[pr.number] = replace(pr, mergeable=True)
+    rig.forgejo.review(pr.number, "reviewer", "APPROVED", pr.head_sha)
+    report(70, "reviewer APPROVED", ambient=False)
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=merged)
+    report(80, "is merged" if merged else "is closed", ambient=False)
+
+
+def test_a_failed_pr_status_decision_leaves_the_update_available_for_retry(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path)
+    rig.start()
+    work = rig.service.work
+    pr = pull(1202, head_ref=WORKING, head_repo=DEFAULT_PROJECT["name"], base_repo=DEFAULT_PROJECT["name"])
+    work.records.add_branch(work.config.id, WORKING, "trunk", pr.head_sha, NOW)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = "failure"
+
+    decision = work._decision
+
+    def broken_policy(name, **facts):
+        if name == "prime_event_ambient":
+            raise RuntimeError("invalid pinned wake decision")
+        return decision(name, **facts)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work, "_decision", broken_policy)
+        with pytest.raises(RuntimeError, match="invalid pinned wake decision"):
+            asyncio.run(work._follow_pulls(NOW))
+
+    assert work.records.signature(work.config.id, pr.number) is None
+    asyncio.run(work._follow_pulls(NOW))
+    asyncio.run(work._follow_pulls(NOW))
+    [event] = [row for row in work.records.events(work.config.id) if row.text.startswith("#1202 ")]
+    assert "CI failure" in event.text and not event.ambient
 
 
 def _apply_bundle(instance: Path, tmp_path: Path, prime: str, *, visible_hold: bool = False) -> None:

@@ -306,6 +306,44 @@ def test_a_new_alarm_wakes_the_model_auditor_once_with_its_dossier(tmp_path: Pat
     assert auditor_of(plain) == []
 
 
+@pytest.mark.parametrize(("busy", "severity"), [(False, "info"), (True, "warning"), (False, "needs_director")])
+def test_a_watchdog_finding_is_recorded_without_waking_the_prime(tmp_path: Path, busy, severity) -> None:
+    rig, head = dry_run(tmp_path, authority="advise")
+    rig.tick(20 * 60)
+    [auditor] = auditor_of(rig)
+    if busy:
+        rig.ask(head, "spawn_task", title="Still working", brief="b", base=WORKING)
+        rig.tick(20 * 60 + 10)
+    rig.settle(head)
+    rig.tick(21 * 60)  # Deliver task/efficacy updates before the independent idle check.
+    rig.settle(head)
+    rig.tick(21 * 60 + 1)  # Deliver any first idle wake, which must still work.
+    before = rig.told(head)
+    work = rig.service.work
+    [case] = work._heads_running()
+    assert work._idle(case) is not busy
+
+    commands.submit_watchdog(
+        rig.web,
+        command_id="finding",
+        activation_id=auditor["activation_id"],
+        action="report_finding",
+        payload={"severity": severity, "summary": "An observation, not an action"},
+    )
+    rig.settle(head)
+    rig.tick(22 * 60)
+    [echo] = [row for row in work.records.events(work.config.id) if "watchdog asked report_finding" in row.text]
+    assert echo.ambient and "recorded finding" in echo.text
+    assert rig.told(head) == before
+    assert any(
+        finding["summary"] == "An observation, not an action"
+        for finding in read_efficacy(rig.dispatch_path, work.config.id)["findings"]
+    )
+    work.records.event(work.config.id, "New actionable evidence", NOW + timedelta(minutes=23))
+    rig.tick(23 * 60)
+    assert echo.text in rig.told(head)[len(before):]
+
+
 def test_the_auditor_acts_through_its_tool_only_as_far_as_its_authority_goes(tmp_path: Path) -> None:
 
     rig, head = dry_run(tmp_path, authority="steer")
@@ -335,15 +373,17 @@ def test_the_auditor_acts_through_its_tool_only_as_far_as_its_authority_goes(tmp
         action="redrive_prime",
         payload={"amendment": "x", "reason": "y"},
     )
+    rig.settle(head)
     rig.tick(21 * 60)
     assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=6).state == "stopped"
     told = "\n".join(text for _key, text in rig.runners.messages.get(auditor, []))
     assert "prune_deadlock (w1): task 6 is stopped" in told
     assert "redrive_prime (w2): refused: redrive_prime needs more than the steer authority" in told
-    # The prime hears what was done to its run.
-    assert "The efficacy watchdog asked prune_deadlock: task 6 is stopped" in "\n".join(
-        row.text for row in rig.dispatch.watches.q.supervisor_events(watch_id="sv-netauth").fetchall()
-    )
+    # Unlike a finding, a state-changing action qualifies to wake the prime.
+    work = rig.service.work
+    [echo] = [row for row in work.records.events(work.config.id) if "watchdog asked prune_deadlock" in row.text]
+    assert not echo.ambient and "task 6 is stopped" in echo.text
+    assert echo.text in rig.told(head)
 
 
 def test_the_auditor_ends_when_it_settles(tmp_path: Path) -> None:
