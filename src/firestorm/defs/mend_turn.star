@@ -28,6 +28,7 @@ MendPolicy = storm.record(
     max_follow_ups = 3,
     after_seconds = 1800,
     cap_seconds = 21600,
+    escalate_unrelated_ci = True,
 )
 
 def _class(pattern, start):
@@ -262,6 +263,24 @@ def follow_up(item, policy):
         return step.wait(turn = "mender", reason = "follow-up on #%d in flight" % pr.number)
     cases = _follow_ups(item, pr)
     needs = _needs(item, pr, policy, _at_head(pr, policy), cases)
+    ci = pr.ci
+    if (policy.escalate_unrelated_ci and needs == ["ci_failing"] and ci != None and
+        ci.kind == "real_bazel_test_failure" and getattr(ci, "target_failures_only", False) and
+        not getattr(ci, "compiler_errors", []) and getattr(ci, "touched_packages", None)):
+        outside = getattr(ci, "outside_touched_packages", [])
+        reported = getattr(ci, "ci_unrelated", [])
+        matched = getattr(ci, "matching_base_failures", [])
+        changed = getattr(ci, "changed_inputs", [])
+        # Package distance and a critic finding no link are not proof of unchanged inputs.
+        if ci.failed_targets and all([
+            label in outside and label not in changed and label in matched
+            for label in ci.failed_targets
+        ]):
+            labels = ", ".join(ci.failed_targets[:4])
+            if len(ci.failed_targets) > 4:
+                labels += " (+%d more)" % (len(ci.failed_targets) - 4)
+            corroboration = " (also noted by a critic at this head)" if all([label in reported for label in ci.failed_targets]) else ""
+            return step.escalate(("#%d has CI failures outside the PR's touched packages reproduced at the merge base: %s%s" % (pr.number, labels, corroboration))[:300])
     said = ", ".join([need.replace("_", " ") for need in needs])
     here = [case for case in cases if case.head_sha == pr.head_sha and case.state != "retired"]
     latest = _latest(here)

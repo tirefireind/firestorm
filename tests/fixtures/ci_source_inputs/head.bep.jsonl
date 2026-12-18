@@ -1,0 +1,2 @@
+{"id":{"namedSet":{"id":"0"}},"namedSetOfFiles":{"files":[{"digest":"0ccd724facb05ab1c147b7cb3111287536774668a7acba34acc32dafc21a7dd3"}],"fileSets":[]}}
+{"id":{"targetCompleted":{"label":"//other:settings_test","configuration":{"id":"55817e2200e2f24b506d68c96928ed7b9fa185d1fb462c4f511796269d8d06d4"}}},"completed":{"outputGroup":[{"name":"default","fileSets":[{"id":"0"}]}]}}

@@ -165,6 +165,11 @@ WHERE command_id = :command_id;
 SELECT * FROM pr_review_submission
 WHERE activation_id = :activation_id;
 
+-- name: pr-ci-unrelated-at-head
+SELECT DISTINCT job_id, ci_unrelated
+FROM pr_review_submission
+WHERE pr = :pr AND head_sha = :head_sha AND ci_unrelated != '[]';
+
 -- name: historical-blocking-reviews
 SELECT command_id, activation_id, job_id, pr, head_sha, summary, created_at
 FROM pr_review_submission
@@ -310,3 +315,6 @@ WHERE id IN (SELECT value FROM json_each(:ids));
 
 -- name: migration_0010_pr_review_report#
 ALTER TABLE pr_review_submission ADD COLUMN report TEXT;
+
+-- name: migration_0011_pr_ci_unrelated_lookup#
+CREATE INDEX pr_ci_unrelated_lookup ON pr_review_submission (pr, head_sha) WHERE ci_unrelated != '[]';

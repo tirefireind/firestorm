@@ -151,6 +151,34 @@ class ReviewCheckout:
         common = self.merge_base(base_sha, head_sha)
         return Fetched(head_sha, base_sha, "", common) if common else None
 
+    def changed_paths(self, old: str, new: str) -> tuple[str, ...]:
+        """Read the exact paths in a pinned diff; a rename contributes both paths."""
+        if not all(_COMMIT_ID.fullmatch(sha) for sha in (old, new)):
+            raise CheckoutError("a path diff needs two commit IDs")
+        result = self._git_process(
+            "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+            "--ignore-submodules=none", old, new, "--", timeout=5,
+        )
+        if result.returncode:
+            raise CheckoutError("could not read changed paths from pinned commits")
+        return tuple(result.stdout.rstrip("\0").split("\0")) if result.stdout else ()
+
+    def existing_tree_paths(self, sha: str, paths: tuple[str, ...]) -> set[str]:
+        """Probe tree entries without a checkout, ignoring any non-blob candidates."""
+        if not _COMMIT_ID.fullmatch(sha):
+            raise CheckoutError("tree paths need a commit ID")
+        found = set()
+        # Bound argv even for large PRs. ls-tree does not recurse into unrelated directories.
+        for i in range(0, len(paths), 256):
+            result = self._git_process("ls-tree", "--full-tree", "-z", sha, "--", *paths[i:i + 256], timeout=5)
+            if result.returncode:
+                raise CheckoutError("could not read paths from a pinned commit")
+            for entry in result.stdout.split("\0"):
+                meta, _, path = entry.partition("\t")
+                if " blob " in meta:
+                    found.add(path)
+        return found.intersection(paths)
+
     def patch(self, old: str, new: str) -> dict[str, Any]:
         """Read a Git patch between pinned commits, with paths kept separately from the text."""
         if not _COMMIT_ID.fullmatch(old) or not _COMMIT_ID.fullmatch(new):

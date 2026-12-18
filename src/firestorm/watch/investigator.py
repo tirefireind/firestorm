@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from firestorm.bundles.runtime import FlowHost, record
 from firestorm.watch.investigator_resource import ReportingResource
+from firestorm.watch.midden import Midden
 from firestorm.watch.midden_report import report_failure
 from firestorm.watch.trunk_probe import run_probe as _probe
 
@@ -66,6 +67,11 @@ class Investigators:
         return ReportingResource.load(
             service.instance_root, attrs["midden_resource"], repo=c.repo_key, job=c.id, trusted_ref=c.trusted_ref,
         ), spec
+
+    def ci_midden(self) -> Midden:
+        """Reuse the job's authorized, repo-scoped Midden resource for reading CI samples."""
+        resource, _ = self._resource()
+        return resource.client(self.work.service.environ)
 
     def _pins(self, number: int) -> dict:
         w = self.work

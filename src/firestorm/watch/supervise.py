@@ -403,13 +403,16 @@ class Supervising:
             )
             else self.root
         )
-        self.tasks = Mending(service, config, items=TaskItems(self), role=IMPLEMENTER, checkout_root=self.storm_root)
+        self.investigators = Investigators(self)
+        self.tasks = Mending(
+            service, config, items=TaskItems(self), role=IMPLEMENTER, checkout_root=self.storm_root,
+            ci_midden=self.investigators.ci_midden,
+        )
         self.tasks.rebases.report = lambda text, now: self.records.event(self.config.id, text, now, ambient=True)
         self.forgejo, self.checkout = self.tasks.forgejo, self.tasks.checkout
         self.refreshes = TrustedRefreshes(self)
         self.searches = SpareSearches(self)
         self.incidents = ExternalIncidents(self)
-        self.investigators = Investigators(self)
         self.ledgers = LedgerTracking(service.store, self.checkout, self.forgejo)
         # On a later demotion, keep collecting the storm's task slots in their
         # existing clone, while the writable head uses the original chat clone.

@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.binding import target_scope
 from firestorm.bundles.prompt_fragments import director_context, fragment
 from firestorm.envelopes import branch_cause, pull_cause
 from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.ci_triage import TriageResult, classify_ci_failure
+from firestorm.watch.ci_triage import (
+    TriageResult,
+    attribute_targets,
+    build_file_candidates,
+    classify_ci_failure,
+    compare_ci_samples,
+)
 from firestorm.watch.config import MEND, SUPERVISE, WatchConfig, resolve_credential
-from firestorm.watch.forgejo import ForgejoError, PullRequest, Review, failed_action_runs
+from firestorm.watch.forgejo import ANNOTATIONS, ForgejoError, PullRequest, Review, failed_action_runs
 from firestorm.watch.ledger import LedgerItems
 from firestorm.watch.mend_policy import (
     CONFLICT,
@@ -31,7 +39,7 @@ from firestorm.watch.mend_policy import (
     holds_pull,
     scope,
 )
-from firestorm.watch.midden import MiddenError, Span
+from firestorm.watch.midden import Midden, MiddenError, Span
 from firestorm.watch.policy import verdicts_at_head
 from firestorm.watch.rebase import Rebasing
 from firestorm.watch.review_snapshot import review_base_matches
@@ -64,6 +72,7 @@ class Mending:
         items: Any = None,
         role: str | None = None,
         checkout_root: Path | None = None,
+        ci_midden: Callable[[], Midden] | None = None,
     ) -> None:
         self.service = service
         #: The role repairs are activations of: the source's first unless it starts several.
@@ -87,9 +96,10 @@ class Mending:
             if config.kind == MEND
             else LedgerItems(self.checkout, config.ledger_path, config.forgejo_url, config.repo)
         )
+        self.ci_midden = ci_midden
         self.cases = service.store.mends
         self.rebases = Rebasing(self)
-        self._failed_ci: dict[tuple[int, str], tuple[list[dict[str, str]], list[int]]] = {}
+        self._failed_ci: dict[tuple[int, str], tuple[PullRequest, list[dict[str, str]], list[int]]] = {}
         self._ci_triage: dict[tuple[int, str], TriageResult] = {}
 
     @property
@@ -201,9 +211,13 @@ class Mending:
                 verdicts = self._verdicts(pr, self.forgejo.reviews(pr.number))
                 ci_state, contexts = self.forgejo.ci(pr.head_sha)
                 if ci_state in FAILING and callable(getattr(self.forgejo, "failed_job_logs", None)):
-                    run_ids = failed_action_runs(self.config.forgejo_url, self.config.repo, contexts)
+                    checks = [
+                        ctx for ctx in contexts
+                        if ctx.get("context") not in ANNOTATIONS and not ctx.get("context", "").startswith("firestorm/")
+                    ]
+                    run_ids = failed_action_runs(self.config.forgejo_url, self.config.repo, checks, states=FAILING)
                     if run_ids:
-                        self._failed_ci[(pr.number, pr.head_sha)] = (contexts, run_ids)
+                        self._failed_ci[(pr.number, pr.head_sha)] = (pr, checks, run_ids)
                 seen = dict(
                     head_sha=pr.head_sha,
                     mergeable=not self.rebases.has_conflict(pr),
@@ -232,6 +246,49 @@ class Mending:
             )
         return pulls
 
+    def _attribute_ci(self, pr: PullRequest, triage: TriageResult) -> TriageResult:
+        if not triage.failed_targets:
+            return triage
+        reported = self.service.web_store.pr_ci_unrelated_at_head(
+            self.config.forgejo_url, self.config.repo, pr.number, pr.head_sha,
+        )
+        triage = replace(triage, ci_unrelated=tuple(sorted(set(reported) & set(triage.failed_targets))))
+        if not triage.target_failures_only:
+            return triage
+        try:
+            try:
+                bases = self.checkout.merge_bases(pr.base_sha, pr.head_sha)
+            except CheckoutError:
+                bases = None
+            if bases is None:
+                self.checkout.fetch(pr.number, pr.base_ref, self.config.trusted_ref)
+                bases = self.checkout.merge_bases(pr.base_sha, pr.head_sha)
+            if not bases or len(bases) != 1 or (pr.merge_base and pr.merge_base != bases[0]):
+                return triage
+            base = bases[0]
+            paths = self.checkout.changed_paths(base, pr.head_sha)
+            candidates = build_file_candidates(paths, triage.failed_targets)
+            triage = replace(triage, diff_merge_base=base, touched_files=paths)
+            triage = attribute_targets(
+                triage, paths,
+                self.checkout.existing_tree_paths(base, candidates),
+                self.checkout.existing_tree_paths(pr.head_sha, candidates),
+            )
+        except (CheckoutError, UnicodeError):
+            return triage  # Partial or unavailable Git evidence cannot exclude a regression.
+        labels = triage.outside_touched_packages
+        if not labels or not any(run for _, _, run in triage.failed_invocations):
+            return triage
+        try:
+            client = self.ci_midden() if self.ci_midden else self.items
+            samples = getattr(client, "ci_samples", None)
+            if samples is None:
+                return triage
+            head_samples = samples(pr.head_sha, labels)
+            return compare_ci_samples(triage, samples(base, labels), head_samples) if head_samples else triage
+        except (MiddenError, ValueError):
+            return triage  # An absent resource or missing measurement supplies no evidence.
+
     def _turn(self, span: Span, pulls: list[RepairPull], cases: list[MendView], now: datetime) -> MendDecision:
         config = self.config
         chart = self.service.bound.turn_chart
@@ -254,8 +311,16 @@ class Mending:
             target_scope=target_scope(getattr(self.service.bound, "target", None)),
         )
 
-        contexts, run_ids = self._failed_ci[(pr.number, pr.head_sha)]
-        triage = classify_ci_failure(contexts, self.forgejo.failed_job_logs(run_ids))
+        snapshot, contexts, run_ids = self._failed_ci[(pr.number, pr.head_sha)]
+        triage = classify_ci_failure(contexts, self.forgejo.failed_job_logs(pr.head_sha, run_ids))
+        # A failing check without its own repo-local Actions link is not explained by the other logs.
+        if any(
+            ctx.get("status") in FAILING
+            and not failed_action_runs(config.forgejo_url, config.repo, [ctx], states=FAILING)
+            for ctx in contexts
+        ):
+            triage = replace(triage, target_failures_only=False)
+        triage = self._attribute_ci(snapshot, triage)
         self._ci_triage[(pr.number, pr.head_sha)] = triage
         q = self.service.store.q
         reran = q.supervisor_ci_rerun(watch_id=config.id, pr=pr.number, head_sha=pr.head_sha) is not None

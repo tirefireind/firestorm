@@ -642,6 +642,15 @@ class Store:
     def pr_review_by_command(self, command_id: str) -> dict[str, Any] | None:
         return self._pr_review_record(self.wq.pr_review_by_command(command_id=command_id))
 
+    def pr_ci_unrelated_at_head(self, forge: str, project: str, pr: int, head_sha: str) -> tuple[str, ...]:
+        """Critic-reported labels, never inherited from an equivalent or superseded head."""
+        labels = set()
+        for row in self.wq.pr_ci_unrelated_at_head(pr=pr, head_sha=head_sha):
+            job = self.q.job(id=row.job_id)
+            if job and (job.project_forge, job.project) == (forge.rstrip("/"), project):
+                labels.update(json.loads(row.ci_unrelated))
+        return tuple(sorted(labels))
+
     @staticmethod
     def _pr_review_record(row: Any) -> dict[str, Any] | None:
         return (
