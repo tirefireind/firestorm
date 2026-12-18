@@ -62,7 +62,9 @@ def validate_auto_rebase_bases(bases: list[str] | tuple[str, ...], merge_bases: 
 
 
 # Old saved source options may omit the prefix while repair branches already exist.
-_LEGACY_BRANCH_PREFIXES = json.loads(files("firestorm").joinpath("charts", "legacy_branch_prefixes.json").read_text())
+_LEGACY_BRANCH_PREFIXES = json.loads(
+    files("firestorm_starlark").joinpath("charts", "legacy_branch_prefixes.json").read_text()
+)
 
 #: The persona each kind of source starts first, if any, and the tracker prefix of a job it drives.
 ROLE_BY_KIND = {REVIEW: "critic", MEND: "mender", LEDGER: "mender", CHIT: None, SUPERVISE: "supervisor"}

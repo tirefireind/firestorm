@@ -33,9 +33,9 @@ from firestorm.watch.timer import TimerSource
 
 #: Firestorm's own rule library, as Stormfiles load it, and where it ships.
 DEFS_LABEL = "//projects/firestorm/defs"
-DEFS = files("firestorm").joinpath("defs")
-PRELUDE = files("firestorm").joinpath("bundles", "prelude.star").read_text()
-LEGACY_PRELUDE = files("firestorm").joinpath("bundles", "legacy_prelude.star").read_text()
+DEFS = files("firestorm_starlark").joinpath("defs")
+PRELUDE = files("firestorm_starlark").joinpath("bundles", "prelude.star").read_text()
+LEGACY_PRELUDE = files("firestorm_starlark").joinpath("bundles", "legacy_prelude.star").read_text()
 STARLARK_DIALECT = sl.Dialect.extended()
 STARLARK_GLOBALS = sl.Globals.extended_by([sl.LibraryExtension.StructType, sl.LibraryExtension.Json])
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -428,7 +428,7 @@ _NAMESPACES = (
 
 
 def machine_prelude() -> str:
-    return files("firestorm").joinpath("bundles", "machine_prelude.star").read_text()
+    return files("firestorm_starlark").joinpath("bundles", "machine_prelude.star").read_text()
 
 
 def new_module(

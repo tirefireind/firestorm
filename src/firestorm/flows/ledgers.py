@@ -29,7 +29,7 @@ def library(label: str) -> str:
     if not label.startswith("@firestorm//") or ":" not in label:
         raise LedgerError(f"no flow library {label}")
     pkg, name = label.removeprefix("@firestorm//").split(":", 1)
-    path = files("firestorm").joinpath("flows", "star", *filter(None, pkg.split("/")), name)
+    path = files("firestorm_starlark").joinpath("flows", "star", *filter(None, pkg.split("/")), name)
     if not path.is_file():
         raise LedgerError(f"no flow library {label}")
     return path.read_text()

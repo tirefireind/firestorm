@@ -68,7 +68,7 @@ BINDINGS = {
     "storms.answer_consultation": "answer_consultation",
     "plans.discard": "discard_plan_items",
 }
-SOURCE = files("firestorm").joinpath("bundles", "prime_actions.star").read_text()
+SOURCE = files("firestorm_starlark").joinpath("bundles", "prime_actions.star").read_text()
 #: Where the pi tool reads the manifest from when its runner is given none.
 MANIFEST = Path(__file__).resolve().parents[3] / "pi" / "actions.json"
 

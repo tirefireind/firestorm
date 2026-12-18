@@ -48,6 +48,16 @@ entrypoint, reconciliation reports an error and keeps the active bundle.
 A single-file path such as `Stormfile` or `.firestorm/review.star` still evaluates just that file.
 An empty path never discovers either layout, even if both exist.
 
+### Firestorm's shipped Starlark
+
+The [`//projects/firestorm/starlark` Bazel package](../starlark/BUILD.bazel) owns the shipped rules,
+charts, preludes, and flows. Its `firestorm_starlark/` directory is a Python resource namespace
+shared by Bazel runfiles and the Firestorm wheel. The physical path is not a Stormfile load label:
+continue to use `@firestorm//defs:<file>` or the existing `//projects/firestorm/defs:<file>` alias.
+Installed bundles replay the sources captured in their manifests. The historical deployment
+snapshots in [`storms/`](../storms/) are not inputs to the shipped resource package.
+See [Testing Firestorm Starlark](../starlark/testing/README.md) for Bazel imports and ordered scenario replay.
+
 ### Evaluation & Content-Addressed Bundles
 
 Evaluating a `Stormfile` executes zero side effects, opens zero network connections, and resolves zero secrets:
@@ -601,7 +611,7 @@ can return `observe` to request detailed evidence, after which the chart selects
 Each recorded decision includes its interpreter path and the pinned definition that ran.
 The oplog validator labels statistics inferred from older activation logs separately.
 
-Turn policies (`defs/review_turn.star`, `defs/mend_turn.star`) and consultation lifecycles (`src/firestorm/charts/consultation.star`) are written as **ordinary Starlark functions**, never as explicit `transition(src, event, dst)` edge tables:
+Turn policies (`defs/review_turn.star`, `defs/mend_turn.star`) and consultation lifecycles (`charts/consultation.star`), all under `starlark/firestorm_starlark/`, are written as **ordinary Starlark functions**, never as explicit `transition(src, event, dst)` edge tables:
 
 - **States are functions:** Each phase is `def <state>(...):`.
 - **Transitions are function returns:** Returning another state function (`return wait_quiet`, `return follow_up`, `return resolved`) jumps to that state on a bounded 64-step in-Starlark trampoline with zero call-stack growth.

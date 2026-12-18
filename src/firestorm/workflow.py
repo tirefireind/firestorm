@@ -29,7 +29,7 @@ def packaged_chart(name: str) -> str:
     """A packaged workflow's Starlark: the seed for a job's first graph revision."""
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise ValueError("invalid chart name")
-    return files("firestorm").joinpath(f"charts/{name}.star").read_text()
+    return files("firestorm_starlark").joinpath(f"charts/{name}.star").read_text()
 
 
 #: Packaged workflows that are templates for jobs made another way, not jobs of their own:
@@ -42,7 +42,7 @@ def source_charts() -> dict[str, "OrchestrationWorkflow"]:
     """Every packaged workflow that declares a source and is a job of its own, by chart name.
     The charts directory also holds state charts, which are not workflows and are passed over."""
     found = {}
-    for entry in sorted(files("firestorm").joinpath("charts").iterdir(), key=lambda item: item.name):
+    for entry in sorted(files("firestorm_starlark").joinpath("charts").iterdir(), key=lambda item: item.name):
         name = entry.name.removesuffix(".star")
         if not entry.name.endswith(".star") or name in TEMPLATE_CHARTS | _OTHER_CHARTS:
             continue
