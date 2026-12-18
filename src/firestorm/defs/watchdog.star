@@ -139,11 +139,17 @@ def _cause(card, alarm):
             "Reopen %s and attach the landed commit." % items if items else
             "Consolidate repeated plan items around the work that can land."
         )
+    if name == "zero_delta_drift":
+        return (
+            "zero-delta-drift",
+            "Avoid PR dust: bundle prerequisites with actual ledger row or tag retirement in a substantive logical batch. " +
+            "Split out refactor or setup PRs only when they are substantial and enable a concrete logical change.",
+        )
     if name == "dry_spin":
         tasks = ", ".join([str(task) for task in sorted(card["dry_tasks"])])
+        dispatch = "Review the outcomes of tasks %s and dispatch" % tasks if tasks else "Dispatch"
         return tasks or "no-landing", (
-            "Review the outcomes of tasks %s and dispatch one bounded change tied to the current debt ledger." % tasks
-            if tasks else "Dispatch one bounded change tied to the current debt ledger."
+            "%s a substantive logical batch (or a substantial enabling refactor) tied to the current debt ledger." % dispatch
         )
     return "", "Choose work that retires rows on the smallest tracked ledger."
 
