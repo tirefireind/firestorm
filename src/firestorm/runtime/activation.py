@@ -9,6 +9,7 @@ import secrets
 import signal
 import socket
 import struct
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -282,8 +283,8 @@ class ActivationManager:
             raise ValueError("a ledger home is for a supervisor, mender, or interactive chat")
         if actions_manifest is not None and role not in {"supervisor", INTERACTIVE_IMPLEMENTER}:
             raise ValueError("an actions manifest is for a supervisor or interactive chat")
-        if system_prompt is not None and role not in {"supervisor", INTERACTIVE_IMPLEMENTER, *TANK_ROLES}:
-            raise ValueError("an appended system prompt is for a supervisor or interactive room")
+        if system_prompt is not None and role not in {"critic", "supervisor", INTERACTIVE_IMPLEMENTER, *TANK_ROLES}:
+            raise ValueError("an appended system prompt is for a critic, supervisor, or interactive room")
         if worker_session_root is not None:
             # A mender resumes the repair it opened a pull request for;
             # a supervisor's head, lost with its runner, resumes itself.
@@ -512,7 +513,17 @@ class ActivationManager:
         if worker_pi_session_id:
             command.extend(["--pi-arg=--session-id", f"--pi-arg={worker_pi_session_id}"])
         if system_prompt is not None:
-            command.extend(["--pi-arg=--append-system-prompt", f"--pi-arg={system_prompt}"])
+            # Repository instructions can exceed tmux's packed command size limit.
+            prompt_file = runner_root / "system-prompt.txt"
+            with tempfile.NamedTemporaryFile(dir=runner_root, delete=False) as temporary:
+                staging = Path(temporary.name)
+                try:
+                    temporary.write(system_prompt.encode("utf-8"))
+                    temporary.flush()
+                    staging.replace(prompt_file)
+                finally:
+                    staging.unlink(missing_ok=True)
+            command.extend(["--system-prompt-file", str(prompt_file.absolute())])
         # The tmux server outlives broker and runner releases. Pass the current
         # service paths; the py_venv_binary runner resolves its own imports.
         runner_environment = {

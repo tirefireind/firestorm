@@ -27,6 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--activation-token-file", required=True, type=Path)
     parser.add_argument("--pi", default="pi", dest="executable")
     parser.add_argument("--pi-arg", action="append", default=[])
+    parser.add_argument("--system-prompt-file", type=Path, help="activation-private UTF-8 system prompt addendum")
     parser.add_argument("--request-parameters-json", default="{}")
     parser.add_argument("--budget-json", default="{}")
     parser.add_argument("--tool-timeouts-json", default="{}")
@@ -85,6 +86,9 @@ def _parser() -> argparse.ArgumentParser:
 
 
 async def _run(args: argparse.Namespace) -> None:
+    extra_args = tuple(args.pi_arg)
+    if args.system_prompt_file is not None:
+        extra_args += ("--append-system-prompt", args.system_prompt_file.read_bytes().decode("utf-8"))
     host = RunnerHost(
         activation_id=args.activation_id,
         cwd=args.cwd,
@@ -96,7 +100,7 @@ async def _run(args: argparse.Namespace) -> None:
         artifact_root=args.artifact_root,
         activation_token_file=args.activation_token_file,
         executable=args.executable,
-        extra_args=tuple(args.pi_arg),
+        extra_args=extra_args,
         request_parameters_json=args.request_parameters_json,
         budget_json=args.budget_json,
         tool_timeouts_json=args.tool_timeouts_json,

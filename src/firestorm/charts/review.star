@@ -54,7 +54,7 @@ source(
 # Inputs are the only values passed to each role's external Jinja template.
 def input_manifest():
     return {
-        "critic": ["repo", "pr", "title", "author", "head_ref", "head_sha", "base_ref", "base_sha", "merge_base", "trusted_ref", "trusted_sha", "labels", "ci_state", "ci_contexts", "last_reviewed_sha", "skill", "instruction_files", "diff_stat", "diff_check", "trusted_docs", "ci_failure_tails", "forge_access", "body", "reviews", "requested_by", "request_note"],
+        "critic": ["repo", "pr", "title", "author", "head_ref", "head_sha", "base_ref", "base_sha", "merge_base", "trusted_ref", "trusted_sha", "labels", "ci_state", "ci_contexts", "last_reviewed_sha", "skill", "instruction_files", "diff_stat", "diff_patch", "diff_patch_omitted", "diff_check", "trusted_docs", "trusted_docs_in_system", "ci_failure_tails", "forge_access", "body", "reviews", "requested_by", "request_note"],
     }
 
 # One of the source's fixed checkouts, put at the commit under review. A slot's
