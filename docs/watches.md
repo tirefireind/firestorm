@@ -136,18 +136,16 @@ landing chart always returns `director`. The existing `auto_merge_bases` and
    capability ceiling in a private, dispatcher-only `~/.config/firestorm/<instance>.landing.env`:
 
    ```ini
-   FIRESTORM_LANDING_GRANT='{"repo":"https://git.tirefireind.us/contact-light/source","job":"cl-review","owner":"sv-ktf","reviewer":"claude-reviewer","author":"claude","landing_login":"firestorm-lander","base":"trunk","head_prefixes":["arrdem/sv-ktf-"]}'
+   FIRESTORM_LANDING_GRANT='{"repo":"https://git.tirefireind.us/contact-light/source","job":"cl-review","owner":"sv-ktf","reviewer":"claude-reviewer","author":"claude","landing_login":"claude","base":"trunk","head_prefixes":["arrdem/sv-ktf-"]}'
    ```
 
-   Provision `FIRESTORM_LANDING_TOKEN` for a dedicated Forgejo user (here
-   `firestorm-lander`) in that file. `landing_login` must differ from both
-   `author` (`claude`, the topic worker) and `reviewer` (`claude-reviewer`). A second
-   token for either user does not qualify: Forgejo's merge permission is per user, and
-   its repository-write scope covers both PR publication and merging. In protected-trunk
-   rules, allow the landing account to merge but not bypass checks or push directly.
-   Keep `claude` able to publish topics and PRs, but deny trunk merge and push to it and
-   to the reviewer. Require native independent approval and green required CI. Do not
-   expose the landing token in an actor environment, Stormfile, or project checkout.
+   Setting `landing_login` exactly equal to `author` explicitly selects the dispatcher's
+   existing `FIRESTORM_AUTHOR_TOKEN`. No additional credential is needed. Forgejo grants
+   merge permission per user: in this mode the topic author also has native merge rights.
+   The dispatcher's evidence checks govern Firestorm, not other uses of that token.
+   For isolation, deny the author native merge rights, name a separate landing account
+   and provision its `FIRESTORM_LANDING_TOKEN` only in this file. Neither mode falls back
+   to another credential. The reviewer must always be independent of both roles.
 
    On a staged systemd installation, protect `<instance>.landing.env` with mode `0600`
    and add the following to the instance-specific user-unit drop-in
@@ -185,8 +183,7 @@ substitute for a green required check. On an affirmative decision,
 the host refreshes the decision's evidence, checks both branch tips, and sends a head-pinned
 squash only if the evidence and bound policy are unchanged. It never queues, deletes a
 branch, rebases or force-pushes on rejection. Keep native Forgejo protections and required
-reviews/checks in force and verify none of the actor-accessible topic or reviewer credentials
-can independently merge to trunk. Forgejo pins the head, but not the base and all observed
+reviews/checks in force. The reviewer should not have trunk merge rights. Forgejo pins the head, but not the base and all observed
 facts in the same transaction as the merge; the rereads narrow but do not eliminate that race.
 
 ### Routing a posted review back to its owner

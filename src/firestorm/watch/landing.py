@@ -66,7 +66,7 @@ class LandingGrant:
     job: str
     owner: str
     reviewer: str
-    author: str  # Topic PR author, never the privileged merge principal.
+    author: str
     landing_login: str
     base: str
     head_prefixes: tuple[str, ...]
@@ -82,8 +82,10 @@ class LandingGrant:
                 raise ValueError
             if any(not isinstance(row[key], str) or not row[key] or row[key].strip() != row[key] for key in scalars):
                 raise ValueError
-            # Forgejo's protected-branch merge authorization is per user, not per PAT.
-            if len({row[key].casefold() for key in ("reviewer", "author", "landing_login")}) != 3:
+            # Only an exact login match opts into using the existing author credential.
+            if row["reviewer"].casefold() in (row["author"].casefold(), row["landing_login"].casefold()):
+                raise ValueError
+            if row["author"].casefold() == row["landing_login"].casefold() and row["author"] != row["landing_login"]:
                 raise ValueError
             prefixes = row["head_prefixes"]
             if (
@@ -231,12 +233,12 @@ class ProtectedLanding:
             if not SHA.fullmatch(other.head_sha):
                 return "unknown"
             common = checkout.merge_bases(pr.head_sha, other.head_sha)
-            if not common:
+            if common is None:
                 fetched = checkout.fetch(other.number, other.base_ref, self.watch.config.trusted_ref)
                 if fetched.head_sha != other.head_sha:
                     return "unknown"
                 common = checkout.merge_bases(pr.head_sha, other.head_sha)
-            if not common:
+            if common is None:
                 return "unknown"
             if any(checkout.merge_base(sha, pr.base_sha) != sha for sha in common):
                 return "shared"
@@ -356,9 +358,10 @@ class ProtectedLanding:
             return None, "No operator grant for the requested landing"
         if not self._safe(pr, observed, now):
             return None, "Protected landing safety fence denied the request"
-        token = service.environ.get(LANDING_TOKEN_ENV)
-        if not token or token in (watch.token, service.environ.get("FIRESTORM_AUTHOR_TOKEN")):
-            return None, "A distinct host-only landing credential is required"
+        use_author = grant.landing_login == grant.author
+        token = service.environ.get("FIRESTORM_AUTHOR_TOKEN" if use_author else LANDING_TOKEN_ENV)
+        if not token or token == watch.token or (not use_author and token == service.environ.get("FIRESTORM_AUTHOR_TOKEN")):
+            return None, "Missing or conflicting credential for the granted landing principal"
         merger = service.forge(watch.config, token)
         if merger.whoami() != grant.landing_login:
             return None, "Landing credential does not match the granted landing principal"

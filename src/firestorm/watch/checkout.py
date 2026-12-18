@@ -309,14 +309,17 @@ class ReviewCheckout:
         except CheckoutError:
             return None
 
-    def merge_bases(self, left: str, right: str) -> tuple[str, ...]:
-        """All best common ancestors; a crisscross merge can have more than one."""
+    def merge_bases(self, left: str, right: str) -> tuple[str, ...] | None:
+        """All best ancestors, () for disjoint histories, None for incomplete evidence."""
         if not _COMMIT_ID.fullmatch(left) or not _COMMIT_ID.fullmatch(right):
-            return ()
-        try:
-            return tuple(self._git("merge-base", "--all", left, right).splitlines())
-        except CheckoutError:
-            return ()
+            return None
+        result = self._git_process("merge-base", "--all", left, right)
+        if result.returncode == 1 and not result.stdout and not result.stderr:
+            # An orphan book/docs history cannot share unpublished commits with a topic.
+            return () if self._git("rev-parse", "--is-shallow-repository") == "false" else None
+        if result.returncode or result.stderr:
+            return None
+        return tuple(result.stdout.splitlines()) or None
 
     def show(self, sha: str, path: str) -> str:
         """One file as it stands at a commit. Raises CheckoutError where it does not exist."""

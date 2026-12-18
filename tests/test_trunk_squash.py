@@ -12,6 +12,7 @@ from watch_rig import NOW, FakeForgejo, sha
 from firestorm.bundles.replay import replay_stormfile
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
+from firestorm.watch.checkout import ReviewCheckout
 from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
 from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
 from firestorm.watch.landing import GRANT_ENV, LandingGrant, _stack_parents
@@ -190,8 +191,17 @@ def test_actual_ktf_snapshot_waits_on_real_check_then_squashes_with_warning_anno
     assert not forge.merged and not merger.deleted_merge_branches
 
 
-def test_independent_approval_allows_author_credential_to_squash(tmp_path):
+@pytest.mark.parametrize("credential", ["author", "dedicated"])
+def test_independent_approval_allows_author_credential_to_squash(tmp_path, credential):
     rig, watch, pr, merger = setup(tmp_path)
+    if credential == "author":
+        watch.environ[GRANT_ENV] = json.dumps(RULE | {"landing_login": pr.author})
+        del watch.environ[LANDING_TOKEN_ENV]
+        merger.login = pr.author
+        original = watch.forge
+        watch.forge = lambda config, token: (
+            merger if token == watch.environ["FIRESTORM_AUTHOR_TOKEN"] else original(config, token)
+        )
     forge = rig.forgejo
     forge.pulls[pr.number] = pr
     forge.branches[pr.head_ref] = pr.head_sha
@@ -360,7 +370,7 @@ def test_host_credential_cannot_be_resolved_as_a_worker_secret():
     [
         "bad json",
         json.dumps(RULE | {"author": "Claude-Reviewer"}),
-        json.dumps(RULE | {"landing_login": "Claude"}),
+        json.dumps(RULE | {"landing_login": "Claude"}),  # Ambiguous casing is not explicit reuse.
         json.dumps(RULE | {"landing_login": "Claude-Reviewer"}),
         json.dumps({key: value for key, value in RULE.items() if key != "landing_login"}),
         json.dumps(RULE | {"head_prefixes": ["arrdem/"]}),
@@ -542,7 +552,24 @@ def test_noncanonical_or_ambiguous_stack_declaration_blocks_squash(tmp_path, pol
     assert not merger.merged
 
 
-@pytest.mark.parametrize("stack", ["parent", "shared-head", "common-commits", "unrelated"])
+def test_git_distinguishes_orphan_histories_from_missing_or_shallow_evidence(tmp_path):
+    checkout = ReviewCheckout(tmp_path, "unused")
+    checkout._git("init", "--bare", str(checkout.repo), cwd=tmp_path)
+    tree = checkout._git_process("mktree", stdin="").stdout.strip()
+
+    def root(name):
+        return checkout._git(
+            "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", tree, "-m", name
+        )
+
+    topic, book = root("campaign"), root("orphan docs")
+    assert checkout.merge_bases(topic, book) == ()
+    assert checkout.merge_bases(topic, sha(999)) is None
+    (checkout.repo / "shallow").write_text(book + "\\n")
+    assert checkout.merge_bases(topic, book) is None
+
+
+@pytest.mark.parametrize("stack", ["parent", "shared-head", "common-commits", "unrelated", "orphan", "missing"])
 def test_stack_guard(tmp_path, monkeypatch, stack):
     rig, watch, pr, merger = setup(tmp_path)
     other = _merge_pull(38, base_ref="trunk", author="someone-else")
@@ -550,6 +577,9 @@ def test_stack_guard(tmp_path, monkeypatch, stack):
         other = replace(other, base_ref=pr.head_ref)
     elif stack == "shared-head":
         other = replace(other, head_ref=pr.head_ref)
+    elif stack in ("orphan", "missing"):
+        other = replace(other, base_ref="docs")
+        monkeypatch.setattr(rig.checkout, "merge_bases", lambda *_: () if stack == "orphan" else None, raising=False)
     else:
         # Two independent commits can share a history already on trunk, but any
         # merge base outside of trunk (even with multiple merge bases) is a stack.
@@ -558,7 +588,7 @@ def test_stack_guard(tmp_path, monkeypatch, stack):
     rig.forgejo.pulls.update({pr.number: pr, other.number: other})
     approve(rig.forgejo, pr)
     sweep(rig, watch)
-    assert merger.merged == ([(pr.number, pr.head_sha)] if stack == "unrelated" else [])
+    assert merger.merged == ([(pr.number, pr.head_sha)] if stack in ("unrelated", "orphan") else [])
 
 
 @pytest.mark.parametrize(
