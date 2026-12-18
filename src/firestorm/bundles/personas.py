@@ -51,6 +51,7 @@ _LEGACY_PERSONAS: dict[str, dict[str, Any]] = {
     },
 }
 _LEGACY_PERSONAS[INTERACTIVE_IMPLEMENTER] = _LEGACY_PERSONAS["mender"]
+# The keys match the worker Pi extension's provider request allowlist.
 PARAMETER_BOUNDS = {
     "temperature": (0, 2),
     "top_p": (0, 1),

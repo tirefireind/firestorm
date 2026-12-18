@@ -14,9 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from firestorm.bundles.binding import standing_targets
+from firestorm.bundles.binding import actor_settings, standing_targets
 from firestorm.bundles.cli import main
-from firestorm.bundles.manifest import BundleError, build_stormfile, check, install, read, write
+from firestorm.bundles.manifest import BundleError, actor_contracts, build_stormfile, check, install, read, write
+from firestorm.bundles.personas import PARAMETER_BOUNDS
 from firestorm.bundles.prompt_fragments import fragment
 from firestorm.bundles.runtime import FlowHost, record
 from firestorm.bundles.stormfile import StormfileError, evaluate
@@ -51,6 +52,14 @@ critic = actor_bundle(name = "critic", role = "critic", model = ModelRef("openai
                       template = PromptRef("prompts/critic.md.j2"))
 review = review_minion(name = "review", repo = REPO, critic = critic, identity = REVIEWER{extra})
 apply([flowset(name = "small", flows = [review])])
+"""
+
+PANEL_ONLY = """
+load("@firestorm//defs:review_panel.star", "DEFAULT_LENSES", "acceptance_lens", "review_panel")
+repo = storm.repo(name = "r", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
+reviewer = storm.identity(login = "reviewer", token = env_secret("REVIEWER_TOKEN"))
+review = review_panel(name = "panel", repo = repo, identity = reviewer, lenses = DEFAULT_LENSES + [acceptance_lens()])
+apply([flowset(name = "panel", flows = [review])])
 """
 
 
@@ -118,6 +127,37 @@ def test_the_contact_light_stormfile_builds_to_its_flows_as_data() -> None:
     [flowset] = bundle.manifest["flowsets"]
     assert [trigger["target"] for trigger in flowset["triggers"]] == ["cl-review", "cl-mend", "cl-isolated"]
     assert [view["name"] for view in flowset["views"]] == ["cl-deliver"]
+
+
+def test_pi_accepts_packaged_actor_request_parameters(tmp_path: Path) -> None:
+    contact_light = build_stormfile(STORMFILE)
+    panel = build_stormfile(_project(tmp_path, PANEL_ONLY))
+    profiles = [
+        (f"{flow['name']}/{actor['name']}", actor_settings(actor, bundle.layers)["persona"]["parameters"])
+        for bundle in (contact_light, panel)
+        for flow in _flows(bundle).values()
+        for _, actor in actor_contracts(flow["attr"])
+    ]
+    profiles.append(("Python allowlist", {key: low for key, (low, _) in PARAMETER_BOUNDS.items()}))
+
+    script = Path(__file__).parents[1] / "pi/tests/check_model_parameters.ts"
+    subprocess.run(
+        [os.environ["FIRESTORM_TEST_NODE"], str(script)],
+        input=json.dumps(profiles),
+        check=True,
+        text=True,
+        timeout=10,
+    )
+    assert dict(profiles)["cl-rebase/resolver"] == {"max_output_tokens": 10000}
+
+
+def test_stormfile_rejects_an_unknown_model_parameter(tmp_path: Path) -> None:
+    source = REVIEW_ONLY.format(extra="").replace(
+        'ModelRef("openai/gpt-6.1-sol")',
+        'storm.model("openai/gpt-6.1-sol", parameters = {"max_output_tokens": 10000, "max_prompt_chars": 24000})',
+    )
+    with pytest.raises(BundleError, match="unsupported provider request parameter.*max_prompt_chars"):
+        build_stormfile(_project(tmp_path, source))
 
 
 def test_a_bundle_is_content_addressed_and_holds_no_secret(tmp_path: Path) -> None:

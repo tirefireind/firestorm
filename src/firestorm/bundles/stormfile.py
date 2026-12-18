@@ -28,6 +28,7 @@ from typing import Any
 import starlark as sl
 
 from firestorm.bundles import params
+from firestorm.bundles.personas import PARAMETER_BOUNDS
 from firestorm.watch.timer import TimerSource
 
 #: Firestorm's own rule library, as Stormfiles load it, and where it ships.
@@ -119,6 +120,13 @@ def model_ref(
         raise ValueError(f"ModelRef {ref}: name the provider and the model, provider/model")
     if tier is not None and tier not in MODEL_TIERS:
         raise ValueError(f"ModelRef {ref}: tier must be one of {MODEL_TIERS}")
+    if parameters is not None:
+        if not isinstance(parameters, dict):
+            raise ValueError(f"ModelRef {ref}: provider request parameters must be a dictionary")
+        unsupported = parameters.keys() - PARAMETER_BOUNDS.keys()
+        if unsupported:
+            names = ", ".join(sorted(map(repr, unsupported)))
+            raise ValueError(f"ModelRef {ref}: unsupported provider request parameter(s): {names}")
     provider, model = ref.split("/", 1)
     return {
         "kind": "model",

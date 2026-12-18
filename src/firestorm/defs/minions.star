@@ -9,7 +9,7 @@ _RESOLVER = storm.actor(
         "openai/gpt-6.2-sol",
         thinking = "medium",
         tier = "fast",
-        parameters = {"max_output_tokens": 10000, "max_prompt_chars": 24000},
+        parameters = {"max_output_tokens": 10000},
     ),
     template = storm.prompt("prompts/rebase.md.j2"),
     budget = storm.budget(elapsed = duration.minutes(30)),
