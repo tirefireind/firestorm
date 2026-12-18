@@ -1,7 +1,7 @@
-// Shared by the new-session and live-session composers.
+// Complete commands only at the start of a live session message.
 export function slashToken(value, start, end) {
   if (start !== end) return null;
-  const match = value.slice(0, start).match(/(?:^|\s)\/([a-z0-9_.:-]*)$/i);
+  const match = value.slice(0, start).match(/^\s*\/([a-z0-9_.:-]*)$/i);
   if (!match) return null;
   const tail = value.slice(start).match(/^[a-z0-9_.:-]*/i)[0];
   return {start: start - match[1].length - 1, end: start + tail.length, query: match[1].toLowerCase()};
@@ -98,11 +98,20 @@ export function attachSlashComplete(field, menu) {
   };
 }
 
+// Keep dispatch on the host. In particular, don't rewrite commands, split out a client-only
+// route, or fall back to a plain prompt when the host cannot run one.
+export async function sendSessionMessage(sessionId, message, attachments, idempotencyKey, request = fetch) {
+  const response = await request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({message, idempotency_key: idempotencyKey, attachments}),
+  });
+  return {ok: response.ok, body: await response.json()};
+}
+
 if (typeof document !== 'undefined') {
   for (const field of document.querySelectorAll('textarea[data-slash-url]')) {
     const menu = document.getElementById(field.getAttribute('aria-controls'));
     const completion = attachSlashComplete(field, menu);
-    // The home project selector navigates to a fresh page, with its own scoped catalog URL.
     fetch(field.dataset.slashUrl, {cache: 'no-store'})
       .then(response => response.ok ? response.json() : [])
       .then(commands => { if (Array.isArray(commands)) completion.setCatalog(commands); })

@@ -19,8 +19,8 @@ from typing import Any
 from uuid import uuid4
 
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
-from firestorm.chat_models import pi_chat_model
-from firestorm.commands_catalog import runner_commands
+from firestorm.chat_models import MODEL_USAGE, parse_model_switch, pi_chat_model
+from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
 from firestorm.runtime.attachments import (
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
@@ -71,6 +71,7 @@ _DURABLE_EVENTS = {
     "command_uncertain",
     "runner_started",
     "runner_ready",
+    "chat_model_changed",
     "runner_stopped",
     "consultation",
     "budget_limit_reached",
@@ -350,7 +351,9 @@ class RunnerHost:
         self._compaction_checked = 0
         self._detach_compaction = False
         self._idle_timer: asyncio.TimerHandle | None = None
-        self._compaction_task: asyncio.Task[None] | None = None
+        self._compaction_task: asyncio.Task[dict[str, Any]] | None = None
+        self._model_switching = False
+        self._slash_lock = asyncio.Lock()
         self._compaction_shutdown = False
         self._recovered_unsettled_turn = False
         self._pending_causal_command: str | None = None
@@ -805,16 +808,18 @@ class RunnerHost:
             for command in self._commands.values()
         )
 
-    def _can_compact(self) -> bool:
+    def _can_compact(self, *, manual: bool = False) -> bool:
         return (
-            self.idle_compaction_seconds > 0
-            and self._context_sequence > self._compaction_checked
+            (manual or (self.idle_compaction_seconds > 0 and self._context_sequence > self._compaction_checked))
             and self._phase == "running"
             and self.rpc is not None
             and self.rpc.process.returncode is None
-            and self._summary["agent_phase"] == "settled"
+            and (self._summary["agent_phase"] == "settled" or (manual and self._summary["agent_phase"] == "idle"))
             and not self._state.get("isStreaming")
             and not self._active_tools
+            and not self._pending_causal_command
+            and not self._model_switching
+            and not self._stop_command_id
             and not self._interrupt
             and self._summary["budget"]["state"] == "within"
             and not suspension_clock(self.journal.path.parent)[0]
@@ -846,7 +851,7 @@ class RunnerHost:
         )
         return True
 
-    async def _compact(self, reason: str, sequence: int, settled_sequence: int) -> None:
+    async def _compact(self, reason: str, sequence: int, settled_sequence: int) -> dict[str, Any]:
         rpc = self.rpc
         assert rpc is not None  # _start_compaction only schedules a live runner.
         fields = {"reason": reason, "context_sequence": sequence}
@@ -854,10 +859,13 @@ class RunnerHost:
         result: dict[str, Any] = {"status": "skipped"}
         try:
             async with asyncio.timeout(COMPACTION_TIMEOUT_SECONDS):
-                stats = await rpc.command("get_session_stats")
-                tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
-                if not stats.get("success") or type(tokens) is not int or tokens < self.min_compaction_tokens:
-                    return
+                manual = reason == "owner"
+                tokens = None
+                if not manual:
+                    stats = await rpc.command("get_session_stats")
+                    tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
+                    if not stats.get("success") or type(tokens) is not int or tokens < self.min_compaction_tokens:
+                        return result
                 state = await rpc.command("get_state")
                 data = state.get("data") or {}
                 # Pi's compact command aborts pending work. Check both Pi and the host just
@@ -869,9 +877,9 @@ class RunnerHost:
                     or data.get("pendingMessageCount")
                     or sequence != self._context_sequence
                     or settled_sequence != self._last_settled_sequence
-                    or not self._can_compact()
+                    or not self._can_compact(manual=manual)
                 ):
-                    return
+                    return result
                 await self._on_pi_event({"type": "auto_compaction_started", **fields, "context_tokens": tokens})
                 # Keep the RPC pending across our deadline so abort can wait for its terminal response.
                 compact_rpc = asyncio.create_task(rpc.command("compact", timeout=None))
@@ -926,6 +934,7 @@ class RunnerHost:
                     self._stop_event.set()
                 else:
                     self._arm_idle_compaction()
+        return result
 
     async def _watch_pi_process(self) -> None:
         if not self.rpc:
@@ -1223,6 +1232,129 @@ class RunnerHost:
                 "affected_tools": len(affected),
             }
 
+    async def _pi_state(self) -> dict[str, Any]:
+        if not self.rpc:
+            raise RuntimeError("Pi is not available")
+        try:
+            response = await self.rpc.command("get_state", timeout=3)
+        except TimeoutError as exc:
+            raise RuntimeError("Pi timed out reporting session state") from exc
+        data = response.get("data")
+        if not response.get("success") or not isinstance(data, dict):
+            raise RuntimeError(response.get("error") or "Pi did not report session state")
+        self._state = data
+        return data
+
+    async def _slash_model(self, arguments: str) -> dict[str, Any]:
+        assert self.rpc is not None
+        before = pi_chat_model(await self._pi_state())
+        if not before:
+            raise RuntimeError("Pi did not report an active model")
+        current = f"Active model: {before['provider']}/{before['model']} ({before['thinking'] or 'unknown'} effort)."
+        if not arguments:
+            return {"feedback": f"{current} {MODEL_USAGE}", "chat_model": before}
+        try:
+            provider, model, effort = parse_model_switch(arguments)
+        except ValueError:
+            return {"error": f"Invalid model selection. {current} {MODEL_USAGE}", "chat_model": before}
+        if (
+            self._phase != "running"
+            or self._stop_command_id
+            or self._interrupt
+            or self._compaction_task
+            or self._state.get("isStreaming") is not False
+            or self._state.get("isCompacting")
+            or self._active_tools
+            or self._pending_causal_command
+            or self._has_unsettled_input()
+            or suspension_clock(self.journal.path.parent)[0]
+        ):
+            return {"error": f"Wait for Pi to be idle before switching models. {current}", "chat_model": before}
+
+        error = None
+        try:
+            response = await self.rpc.command("set_model", provider=provider, modelId=model, timeout=5)
+            selected = response.get("data") or {}
+            if not response.get("success"):
+                error = response.get("error") or "Pi rejected the model switch"
+            elif (selected.get("provider"), selected.get("id")) != (provider, model):
+                error = "Pi did not confirm the requested model"
+            elif level := effort or before["thinking"]:
+                # Pi's set_model may apply a per-model default instead of keeping the old effort.
+                response = await self.rpc.command("set_thinking_level", level=level, timeout=5)
+                if not response.get("success"):
+                    error = response.get("error") or "Pi rejected the requested effort"
+        except TimeoutError:
+            error = "Pi model RPC timed out"
+        except (OSError, RuntimeError) as exc:
+            error = f"Pi model RPC failed: {exc}"
+
+        after = pi_chat_model(await self._pi_state())
+        if not after or not after["thinking"]:
+            raise RuntimeError("Pi did not confirm the active model and effort after the switch attempt")
+        details: dict[str, Any] = {"chat_model": after}
+        if after != before or (not error and (after["provider"], after["model"]) == (provider, model)):
+            self._context_usage = None
+            details["model_sequence"] = self.journal.sequence + 1
+            await self._on_pi_event(
+                {
+                    "type": "chat_model_changed",
+                    "chat_model": after,
+                    "context_window": self._state["model"].get("contextWindow"),
+                }
+            )
+        active = f"Active model: {after['provider']}/{after['model']} ({after['thinking']} effort)."
+        if not error and (after["provider"], after["model"]) != (provider, model):
+            error = "Pi did not confirm the requested model"
+        if not error and effort is not None and after["thinking"] != effort:
+            error = f"Pi did not apply {effort} effort to this model"
+        if error:
+            return {"error": f"{error}. {active}", **details}
+        return {"feedback": active, **details}
+
+    async def run_slash(self, request: dict[str, Any]) -> dict[str, Any]:
+        message = request["message"]
+        command = slash_command(message)
+        if command is None or not self.rpc or self._phase != "running":
+            raise ValueError("Slash commands need a live Pi session")
+        name, arguments = command
+        async with self._slash_lock:
+            if suspension_clock(self.journal.path.parent)[0] and not (name == "/model" and not arguments):
+                raise RuntimeError("Play the storm before running this command")
+            if name == "/model":
+                self._model_switching = True
+                try:
+                    return await self._slash_model(arguments)
+                finally:
+                    self._model_switching = False
+                    self._arm_idle_compaction()
+            if name == "/compact":
+                if arguments:
+                    raise ValueError("Usage: /compact")
+                if self._compaction_task or not self._can_compact(manual=True):
+                    raise RuntimeError("Wait for Pi to be idle before compacting")
+                self._compaction_task = asyncio.create_task(
+                    self._compact("owner", self._context_sequence, self._last_settled_sequence)
+                )
+                result = await asyncio.shield(self._compaction_task)
+                if result["status"] != "succeeded":
+                    raise RuntimeError(result.get("error") or f"Pi did not complete compaction ({result['status']})")
+                return {"feedback": "Pi compacted the session context."}
+            if name in RESERVED:
+                raise ValueError(f"{name} is not available in Pi")
+            if name not in {
+                command["name"] for command in runner_commands(await self.rpc.command("get_commands", timeout=3))
+            }:
+                raise ValueError(f"{name} is not loaded in this session. Use /help to list available commands.")
+            message = f"{name} {arguments}" if arguments else name
+            result = await self.send_message({"command_id": request["command_id"], "message": message}, pi_slash=True)
+            outcome = result.get("result") or {}
+            if result["status"] != "accepted":
+                raise RuntimeError(outcome.get("error") or f"Pi did not confirm handling {name}")
+            if outcome.get("disposition") == "handled":
+                return {"feedback": f"Pi handled {name}."}
+            return {"feedback": f"Pi accepted {name}; waiting for the conversation event."}
+
     async def _line(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
         writer.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
         await writer.drain()
@@ -1238,8 +1370,15 @@ class RunnerHost:
             if operation == "snapshot":
                 await self._line(writer, {"ok": True, "snapshot": self.snapshot()})
             elif operation == "commands":
-                response = await asyncio.wait_for(self.rpc.command("get_commands"), timeout=1) if self.rpc else {}
-                await self._line(writer, {"ok": True, "commands": runner_commands(response)})
+                catalog = []
+                if self.rpc and self._phase == "running":
+                    try:
+                        catalog = runner_commands(await self.rpc.command("get_commands", timeout=1))
+                    except (OSError, RuntimeError):
+                        pass
+                await self._line(writer, {"ok": True, "slash_dispatch": self._phase == "running", "commands": catalog})
+            elif operation == "run_slash":
+                await self._line(writer, {"ok": True, **await self.run_slash(request)})
             elif operation == "context_usage":
                 await self._refresh_session_stats()
                 chat_model = pi_chat_model(self._state)
@@ -1278,7 +1417,9 @@ class RunnerHost:
             except ConnectionError:
                 pass
 
-    async def send_message(self, request: dict[str, Any], *, source: str = "owner") -> dict[str, Any]:
+    async def send_message(
+        self, request: dict[str, Any], *, source: str = "owner", pi_slash: bool = False
+    ) -> dict[str, Any]:
         if not self._prompt_shutdown and (not self.rpc or self._phase != "running"):
             raise RuntimeError("activation runner is not running")
         if suspension_clock(self.journal.path.parent)[0]:
@@ -1295,6 +1436,8 @@ class RunnerHost:
             raise ValueError("attach up to four files per message")
         if not isinstance(message, str) or (not message.strip() and not attachments):
             raise ValueError("message or attachment is required")
+        if source == "owner" and (command := slash_command(message)) and (not pi_slash or command[0] in RESERVED):
+            raise ValueError("Use the console's slash-command dispatch; no prompt was sent")
         if source == "notice" and attachments:
             raise ValueError("Firestorm updates contain text")
         images = []
@@ -1386,6 +1529,10 @@ class RunnerHost:
         if self._summary["budget"]["state"] != "within":
             raise RuntimeError("activation budget reached; no new Pi command accepted")
         streaming = self.snapshot()["is_streaming"]
+        if self._model_switching:
+            raise RuntimeError("Pi is switching models; retry causal input when settled")
+        if pi_slash and (streaming or self._active_tools or self._has_unsettled_input()):
+            raise RuntimeError("Wait for Pi to be idle before invoking a loaded command")
         separate_turn = expires_at is not None or source == "notice" or command_id.startswith("review-repair:")
         if self._pending_causal_command is not None or (separate_turn and streaming):
             # These inputs have their own causal roots, not the in-flight turn's root.
@@ -1540,6 +1687,8 @@ class RunnerHost:
             return {"command_id": command_id, "status": "accepted"}
         if self._compaction_shutdown:
             return {"command_id": command_id, "status": "compacting"}
+        if self._model_switching:
+            raise RuntimeError("Pi is switching models; retry after it settles")
         initial = self._commands.get(f"initial:{self.activation_id}")
         if not self.start_idle and (not initial or initial["status"] != "accepted"):
             raise RuntimeError("initial activation command is not accepted")

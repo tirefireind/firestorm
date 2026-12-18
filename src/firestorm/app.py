@@ -44,7 +44,7 @@ from firestorm.bundles.mirror import mirror
 from firestorm.bundles.personas import ALL_ROLES, SOURCE_ROLES
 from firestorm.bundles.reconcile import reconcile_projects, reconcile_status
 from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
-from firestorm.commands_catalog import Command, discover_commands
+from firestorm.commands_catalog import Command, console_commands, slash_command
 from firestorm.events_view import KINDS as EVENT_KINDS
 from firestorm.events_view import EventFilters, read_events
 from firestorm.flow_page import flow_summary, working_refs
@@ -881,6 +881,83 @@ class Runtime:
         status = self.store.q.reply(idempotency_key=key).status
         return {"status": status, "duplicate": False}
 
+    def _prime_commands_available(self, session: dict[str, Any]) -> bool:
+        return session["persona"] == "supervisor" and job_goal(self.store, session["job_id"]) is not None
+
+    async def commands(self, session: dict[str, Any]) -> list[Command]:
+        live = session["status"] == "running"
+        reported = None
+        if live and (runner := self.runner_client(session["id"])):
+            try:
+                reported = await asyncio.wait_for(runner.commands(), timeout=1.5)
+            except (OSError, RuntimeError, ValueError):
+                pass  # Don't advertise a command this runner can't confirm it supports.
+        commands = console_commands(runner=reported is not None, prime=live and self._prime_commands_available(session))
+        return sorted(commands + (reported or []), key=lambda command: (command["kind"], command["name"].casefold()))
+
+    async def _run_slash(
+        self, session: dict[str, Any], name: str, arguments: str, message: str, key: str
+    ) -> dict[str, Any]:
+        sid, job = session["id"], session["job_id"]
+        if name == "/help":
+            if arguments:
+                raise ValueError("Usage: /help")
+            commands = await self.commands(session)
+            return {
+                "feedback": "Available commands: " + ", ".join(command["name"] for command in commands) + ".",
+                "commands": commands,
+            }
+        if name == "/status":
+            if arguments:
+                raise ValueError("Usage: /status")
+            activity = self.store.session_activity(sid, session["status"])
+            label = "Paused" if self.session_paused(sid) else activity["label"]
+            return {"feedback": f"Session {sid}: {label}."}
+        if name == "/clear":
+            raise ValueError(
+                "/clear is not supported in a Firestorm session. Start a separate conversation for a clean context."
+            )
+        if session["status"] != "running":
+            raise ValueError("This command needs a live session. Send a message to wake the conversation first.")
+        if name in {"/goal", "/subgoal"}:
+            if not self._prime_commands_available(session):
+                raise ValueError(f"{name} is only available on a prime with a goal")
+            if name == "/goal":
+                _change_job_goal(self.store, job, arguments)
+                return {"feedback": "Goal restated; the prime will start a fresh session with it."}
+            words = arguments.split()
+            if not words or words == ["list"]:
+                body = {"list": True}
+            elif words == ["clear"]:
+                body = {"clear": True}
+            elif words[0] == "remove" and len(words) == 2 and words[1].isdecimal():
+                body = {"remove": int(words[1])}
+            elif words[0] in {"list", "clear", "remove"}:
+                raise ValueError("Usage: /subgoal [list | clear | remove <n> | <new subgoal>]")
+            else:
+                body = {"add": arguments}
+            subgoals = _change_job_subgoals(self.store, job, body)
+            listing = " ".join(f"{index}. {subgoal}" for index, subgoal in enumerate(subgoals, 1))
+            return {"feedback": f"Subgoals: {listing or 'none'}", "subgoals": subgoals}
+        if self.session_paused(sid) and (name != "/model" or arguments):
+            raise ValueError("Play the storm before running this command")
+        runner = self.runner_client(sid)
+        if not runner:
+            raise ValueError("The session's Pi runner is unavailable")
+        try:
+            result = await runner.run_slash(key, message)
+            if (sequence := result.pop("model_sequence", None)) and self.store.session(sid)["runner_cursor"] < sequence:
+                # A successful change is already durable in the runner journal. Project it before replying
+                # so an immediate restart uses the new launch configuration, even if the tail is behind.
+                self._replay_runner_journal(sid)
+                if self.store.session(sid)["runner_cursor"] < sequence:
+                    result["error"] = (
+                        result.get("error") or result.pop("feedback")
+                    ) + " Firestorm could not confirm persistence."
+            return result
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(str(exc) or "The runner did not confirm the command outcome") from exc
+
     async def message(self, session_id: str, message: str, key: str, uploads: list[dict[str, Any]]) -> dict[str, Any]:
         session = self.store.session(session_id)
         if not session or session["status"] not in {"running", "hibernating", "hibernated"}:
@@ -888,6 +965,11 @@ class Runtime:
         conversation = self.store.conversation_for_job(session["job_id"])
         if conversation and conversation["state"] in CONVERSATION_END_STATES:
             raise ValueError("this conversation is closed")
+        if command := slash_command(message):
+            if uploads:
+                raise ValueError("Remove attachments before running a session command")
+            result = await self._run_slash(session, *command, message, key)
+            return {"status": "rejected" if "error" in result else "handled", **result}
         if not conversation and session["status"] != "running":
             raise ValueError("this parked session no longer belongs to a conversation; send to a live session")
         if not message.strip() and not uploads:
@@ -1215,40 +1297,14 @@ async def commands_api(request: Request) -> JSONResponse:
     if session_id is not None and project_name is not None:
         return JSONResponse({"error": "specify project or session_id, not both"}, status_code=400)
 
-    session = None
-    job = None
-    if session_id is not None:
-        session = runtime.store.session(session_id)
-        if not session:
-            return JSONResponse({"error": "session not found"}, status_code=404)
-        job = runtime.store.job(session["job_id"])
-        project_name = job["project"] if job else None
-
-    project = runtime.store.project(project_name) if project_name else None
-    if session_id is None and project_name is not None and (not project or project.get("error")):
-        return JSONResponse({"error": "project not found"}, status_code=404)
-    checkout = None
-    if project and not project.get("error"):
-        forge = job.get("project_forge") if job else None
-        if not forge or forge.rstrip("/") == project["forge"].rstrip("/"):
-            checkout = Path(project["path"])
-    commands = await asyncio.to_thread(
-        discover_commands, checkout, supervisor=bool(session and session["persona"] == "supervisor")
-    )
-    reported: list[Command] = []
-    if session_id and session and session["status"] == "running" and (runner := runtime.runner_client(session_id)):
-        try:
-            reported = await asyncio.wait_for(runner.commands(), timeout=1.5)
-        except (OSError, RuntimeError, ValueError):
-            # Disconnected or older runners can still use the static catalog.
-            pass
-
-    # Reserve console commands; for skills, prefer what actually loaded in Pi over the checkout scan.
-    unique = {command["name"]: command for command in commands if command["kind"] == "command"}
-    for command in reported + commands:
-        unique.setdefault(command["name"], command)
-    catalog = sorted(unique.values(), key=lambda command: (command["kind"], command["name"].casefold()))
-    return JSONResponse(catalog, headers={"Cache-Control": "no-store"})
+    if session_id is None:
+        if project_name is not None and (not (project := runtime.store.project(project_name)) or project.get("error")):
+            return JSONResponse({"error": "project not found"}, status_code=404)
+        return JSONResponse([], headers={"Cache-Control": "no-store"})
+    session = runtime.store.session(session_id)
+    if not session:
+        return JSONResponse({"error": "session not found"}, status_code=404)
+    return JSONResponse(await runtime.commands(session), headers={"Cache-Control": "no-store"})
 
 
 def _storm_cards(nav: dict[str, Any], project: str) -> list[dict[str, Any]]:
@@ -1437,14 +1493,40 @@ async def restate_job_goal(request: Request) -> JSONResponse:
         goal = str((await request.json()).get("goal") or "").strip()
     except (TypeError, ValueError, AttributeError):
         goal = ""
-    if not goal:
-        return JSONResponse({"error": "a goal says what to achieve"}, status_code=409)
     try:
-        if not set_job_goal(runtime.store, job_id, goal, note="the director restated the goal"):
-            return JSONResponse({"error": f"{job_id} is not a prime with a goal"}, status_code=409)
+        _change_job_goal(runtime.store, job_id, goal)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
     return JSONResponse({"ok": True, "goal": goal})
+
+
+def _change_job_goal(store: Store, job_id: str, goal: str) -> None:
+    if not goal:
+        raise ValueError("A goal says what to achieve. Usage: /goal <new goal>")
+    if not set_job_goal(store, job_id, goal, note="the director restated the goal"):
+        raise ValueError(f"{job_id} is not a prime with a goal")
+
+
+def _change_job_subgoals(store: Store, job_id: str, body: dict[str, Any]) -> list[str]:
+    subgoals = job_subgoals(store, job_id)
+    if "subgoals" in body:
+        subgoals = list(body["subgoals"])
+    elif "add" in body:
+        subgoals.append(str(body["add"]))
+    elif "remove" in body:
+        index = int(body["remove"])
+        if not 1 <= index <= len(subgoals):
+            raise ValueError(f"there is no subgoal {index}; there are {len(subgoals)}")
+        subgoals.pop(index - 1)
+    elif body.get("clear"):
+        subgoals = []
+    elif body.get("list"):
+        return subgoals
+    else:
+        raise ValueError("give subgoals, add, remove, clear or list")
+    if not set_job_subgoals(store, job_id, subgoals, note="the director restated the subgoals"):
+        raise ValueError(f"{job_id} is not a prime with a goal")
+    return subgoals
 
 
 async def restate_job_subgoals(request: Request) -> JSONResponse:
@@ -1452,25 +1534,7 @@ async def restate_job_subgoals(request: Request) -> JSONResponse:
     session and hears the new list on its next wake."""
     job_id = request.path_params["job_id"]
     try:
-        body = await request.json()
-        subgoals = job_subgoals(runtime.store, job_id)
-        if "subgoals" in body:
-            subgoals = list(body["subgoals"])
-        elif "add" in body:
-            subgoals.append(str(body["add"]))
-        elif "remove" in body:
-            index = int(body["remove"])
-            if not 1 <= index <= len(subgoals):
-                raise ValueError(f"there is no subgoal {index}; there are {len(subgoals)}")
-            subgoals.pop(index - 1)
-        elif body.get("clear"):
-            subgoals = []
-        elif body.get("list"):
-            return JSONResponse({"ok": True, "subgoals": subgoals})
-        else:
-            raise ValueError("give subgoals, add, remove, clear or list")
-        if not set_job_subgoals(runtime.store, job_id, subgoals, note="the director restated the subgoals"):
-            raise ValueError(f"{job_id} is not a prime with a goal")
+        subgoals = _change_job_subgoals(runtime.store, job_id, await request.json())
     except (TypeError, ValueError, KeyError, AttributeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
     return JSONResponse({"ok": True, "subgoals": subgoals})

@@ -69,7 +69,7 @@ function workingFor(){const since=Date.parse(displayedActivity?.since||'');retur
 function renderLiveState(){if(archived||!liveState)return;liveState.dataset.connected=String(feedConnected);liveState.dataset.phase=displayedActivity.phase;liveState.textContent=`${displayedActivity.label}${workingFor()}`;liveState.title=(feedConnected?'Event feed connected':'Event feed reconnecting')+(displayedActivity?.since?` · working since ${displayedActivity.since}`:'')}
 renderLiveState();setInterval(()=>{if(displayedActivity?.since)renderLiveState()},1000);
 const contextRing=pane.querySelector('#context-ring'),contextFill=pane.querySelector('#context-ring-fill');
-let contextRefreshPending=false;
+let contextRefreshPending=false,contextRevision=0;
 const modelStatus=pane.querySelector('#chat-model');
 function showChatModel(model){
  if(!model?.provider||!model?.model)return;
@@ -91,8 +91,9 @@ function showContextUsage(usage){
 async function refreshContextUsage(){
  if(archived||!contextRing||contextRefreshPending||document.hidden)return;
  contextRefreshPending=true;
- try{const response=await fetch('/api/sessions/{{ session_pane.session['id']|urlencode }}/context-usage',{cache:'no-store'});const data=await response.json();showContextUsage(response.ok?data.context_usage:null);showChatModel(data.chat_model)}
- catch{showContextUsage(null)}finally{contextRefreshPending=false}
+ const revision=contextRevision;
+ try{const response=await fetch('/api/sessions/{{ session_pane.session['id']|urlencode }}/context-usage',{cache:'no-store'});const data=await response.json();if(revision===contextRevision){showContextUsage(response.ok?data.context_usage:null);showChatModel(data.chat_model)}}
+ catch{if(revision===contextRevision)showContextUsage(null)}finally{contextRefreshPending=false;if(revision!==contextRevision)void refreshContextUsage()}
 }
 if(contextRing){void refreshContextUsage();setInterval(refreshContextUsage,15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshContextUsage()})}
 let currentQuestion=JSON.parse(pane.querySelector('#current-consultation').textContent);
@@ -519,7 +520,7 @@ const sessionFeed=liveFeed(()=>`/ws/sessions/{{ session_pane.session['id']|urlen
  message:event=>{
   if(Number(event.seq)<=last)return;
   withLogScroll(()=>{observeToolEvent(event);appendNewEvent(event)});
-  if(!archived&&(event.type==='agent_settled'||event.type==='compaction_end'||event.type==='message_end'&&event.message?.role==='assistant'))setTimeout(refreshContextUsage,500);
+  if(!archived&&(event.type==='agent_settled'||event.type==='chat_model_changed'||event.type==='compaction_end'||event.type==='message_end'&&event.message?.role==='assistant'))setTimeout(refreshContextUsage,500);
  },
 });
 {% endif %}
@@ -550,7 +551,6 @@ const form=pane.querySelector('#composer');
 const textarea=pane.querySelector('#reply');
 const send=pane.querySelector('#send');
 const feedback=pane.querySelector('#composer-status');
-const jobId={{ session_pane.job_id|tojson }};
 const sessionId={{ session_pane.session['id']|tojson }};
 let selectedFiles=[];
 function labelSend(label){send.setAttribute('aria-label',label);send.title=label}
@@ -560,21 +560,6 @@ textarea.addEventListener('keydown',event=>{
     event.preventDefault();form.requestSubmit();
   }
 });
-async function restateGoal(kind,text){
-  // A prime's goal and subgoals are its workflow revision's: the console restates them, never the prime.
-  const words=text.split(/\s+/);
-  const body=kind==='goal'?{goal:text}:
-    !text||words[0]==='list'?{list:true}:words[0]==='clear'?{clear:true}:
-    words[0]==='remove'?{remove:Number(words[1])}:{add:text};
-  if(kind==='goal'&&!text){feedback.textContent='Write the new goal after /goal.';return}
-  const url=`/api/jobs/${encodeURIComponent(jobId)}/${kind==='goal'?'goal':'subgoals'}`;
-  const response=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-  const result=await response.json();
-  if(!response.ok){feedback.textContent=result.error||'not changed';return}
-  textarea.value='';labelSend('Send message');
-  feedback.textContent=kind==='goal'?'Goal restated; the prime starts again on a fresh session with it.':
-    `Subgoals now: ${result.subgoals.map((s,i)=>`${i+1}. ${s}`).join(' ')||'none'}`;
-}
 const fileInput=pane.querySelector('#attachment-files'),tray=pane.querySelector('#attachment-tray'),dropZone=form;
 const imageTypes=new Set({{ upload_images|tojson }}),textSuffixes=new Set({{ upload_text_suffixes|tojson }});
 const fileSuffix=file=>file.name.toLowerCase().match(/\.[^.]+$/)?.[0];
@@ -632,17 +617,9 @@ form.addEventListener('paste',event=>{
 });
 form.addEventListener('submit',async event=>{
   event.preventDefault();
-  const raw=textarea.value.trim();
-  if(!raw&&!selectedFiles.length)return;
+  const message=textarea.value.trim();
+  if(send.disabled||(!message&&!selectedFiles.length))return;
   feedback.textContent='';
-  {% if session_pane.session['persona']=='supervisor' %}
-  const match=raw.match(/^\/(goal|subgoal)(?:\s+([\s\S]*))?$/);
-  if(match){
-    if(selectedFiles.length){feedback.textContent='Remove attachments before running a session command.';return}
-    await restateGoal(match[1],(match[2]||'').trim());return;
-  }
-  {% endif %}
-  const message=raw.startsWith('//')?raw.slice(1):raw;
   send.disabled=true;labelSend('Sending…');
   try{
     const attachments=await Promise.all(selectedFiles.map(({file})=>new Promise((resolve,reject)=>{
@@ -651,15 +628,13 @@ form.addEventListener('submit',async event=>{
       reader.onerror=()=>reject(reader.error);
       reader.readAsDataURL(file);
     })));
-    const response=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`,{
-      method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({message,idempotency_key:crypto.getRandomValues(new Uint32Array(4)).join('-'),attachments})
-    });
-    const body=await response.json();
-    if(!response.ok)throw new Error(body.error||'send failed');
+    const {sendSessionMessage}=await import('/app/slash_complete.js');
+    const {ok,body}=await sendSessionMessage(sessionId,message,attachments,crypto.getRandomValues(new Uint32Array(4)).join('-'));
+    if(body.chat_model){++contextRevision;showChatModel(body.chat_model);showContextUsage(null);void refreshContextUsage()}
+    if(!ok){feedback.textContent=body.error||'Request failed.';return}
     textarea.value='';selectedFiles=[];showFiles();textarea.focus();
-    feedback.textContent=body.status==='accepted'?'Message accepted by Pi; waiting for the conversation event.':body.status==='uncertain'?'Delivery is uncertain. Check the conversation before retrying.':`Message ${body.status||'sent'}.`;
-  }catch(error){feedback.textContent=`Message was not sent: ${error.message}`}
+    feedback.textContent=body.feedback||(body.status==='accepted'?'Message accepted by Pi; waiting for the conversation event.':body.status==='uncertain'?'Delivery is uncertain. Check the conversation before retrying.':`Message ${body.status||'sent'}.`);
+  }catch(error){feedback.textContent=`Request outcome could not be confirmed: ${error.message}`}
   finally{send.disabled=false;labelSend('Send message')}
 });
 {% endif %}

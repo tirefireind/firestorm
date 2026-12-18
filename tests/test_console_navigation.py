@@ -157,8 +157,8 @@ def test_home_lists_pending_questions_across_projects_under_the_prompt(console, 
     section = page.index('<section class="pending-questions"')
     questions = page[section : page.index("</section>", section)]
     assert page.index("</form>", start) < section
-    assert 'data-slash-url="/api/commands?project=arrdem/source"' in page
-    assert 'src="/app/slash_complete.js"' in page
+    assert "data-slash-url=" not in page
+    assert 'src="/app/slash_complete.js"' not in page
     assert f'href="{made["url"]}?session={session}&amp;question={question}"' in questions
     assert f'href="/jobs/demo-job?session=buer-001&amp;question={storm_question}"' in questions
     assert "Choose the &lt;adapter&gt;" in questions and "Adapter contract" in questions
