@@ -31,6 +31,7 @@ def applied(tmp_path_factory):
     assert hooks.keys() == {
         ("review", "turn"),
         ("review", "landing"),
+        ("review", "review_status"),
         ("review", "verdicts_at_head"),
         ("mend", "turn"),
         ("prime", "catch_up"),

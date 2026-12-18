@@ -478,7 +478,9 @@ def test_change_request_survives_head_update(tmp_path, resolution, policy):
     approve(forge, updated)
     forge.review(pr.number, human, "COMMENT", updated.head_sha)
     sweep(rig, watch)
-    assert forge.statuses[updated.head_sha, "firestorm/ready"]["status"] == "success"
+    for context in ("firestorm/review", "firestorm/ready"):
+        assert forge.statuses[updated.head_sha, context]["status"] == "failure"
+        assert human in forge.statuses[updated.head_sha, context]["description"]
     assert not merger.merged
 
     if resolution == "dismissed":

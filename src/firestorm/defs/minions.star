@@ -112,6 +112,7 @@ review_minion = storm.rule(
     supersedes = storm.function("//projects/firestorm/defs:flow_keys.star", "review_supersedes"),
     decisions = {
         "turn": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+        "review_status": storm.function("//projects/firestorm/defs:review_turn.star", "review_status"),
         "verdicts_at_head": storm.function("//projects/firestorm/defs:review_turn.star", "verdicts_at_head"),
         "landing": storm.machine_ref("//projects/firestorm/defs:landing_turn.star", "director_landing"),
     },
