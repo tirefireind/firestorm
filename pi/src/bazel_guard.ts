@@ -22,14 +22,25 @@ const END = /&&|\|\||;|\||\n|(?<![>&<0-9])&(?![&>])/g;
 const START = /&&|\|\||;|\||\n/g;
 const ENVIRONMENT = /(?:^|\s)(?:export\s+)?(?:HOME|BAZEL_[A-Z0-9_]*)=/;
 const FORBIDDEN_VERBS = new Set(["clean", "shutdown"]);
-const FORBIDDEN_FLAG = /^--(?:no)?(?:config|strategy|spawn_strategy|jobs|nocache_test_results|cache_test_results|local_[a-z_]+|remote_[a-z_]+)(?:=|$)|^-j\d*$/;
+// Named flags, not prefixes: each moves where actions run, how many run at once, or what the shared cache
+// holds. Their neighbours (--remote_download_*, --remote_timeout, --local_termination_grace_seconds, ...)
+// only choose what lands on disk, how long to wait or what to print, and a repository's own scripts pass them.
+const FORBIDDEN_FLAG = new RegExp("^--(?:no)?(?:" + [
+	"config",
+	"strategy", "strategy_regexp", "spawn_strategy", "genrule_strategy", "dynamic_local_strategy", "dynamic_remote_strategy",
+	"jobs", "local_test_jobs", "local_resources", "local_cpu_resources", "local_ram_resources", "local_extra_resources",
+	"cache_test_results",
+	"remote_executor", "remote_cache", "remote_instance_name", "remote_local_fallback", "remote_accept_cached",
+	"remote_upload_local_results", "remote_default_exec_properties",
+].join("|") + ")(?:=|$)|^-j\\d*$");
 
 export const STARTUP_REFUSED = "A Bazel startup option (anything between `bazel` and its verb) moves or restarts the server " +
 	"other agents share; run bazel with none.";
 export const ENVIRONMENT_REFUSED = "Setting HOME or BAZEL_* around bazel moves its server and cache root; leave them as they are.";
 export const VERB_REFUSED = "Bazel's clean and shutdown throw away the server and cache every agent shares; build and test instead.";
-export const FLAG_REFUSED = "Execution or caching flags (--config, --strategy, --spawn_strategy, --jobs, --nocache_test_results, " +
-	"--local_*, --remote_*) are the repository's to set, not an agent's; choose targets and test selection only.";
+export const FLAG_REFUSED = "Execution or caching flags (--config, strategies, --jobs and local resource limits, " +
+	"--nocache_test_results, and the remote executor, cache and what it accepts or uploads) are the repository's to set, " +
+	"not an agent's; choose targets and test selection only.";
 export const BACKGROUND_REFUSED = "Bazel run in the background (nohup, setsid or a trailing &) outlives your turn and " +
 	"competes with every other agent's build; run it in the foreground.";
 

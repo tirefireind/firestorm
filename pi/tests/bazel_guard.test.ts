@@ -85,8 +85,21 @@ test("no agent moves Bazel's server, its cache or its execution, or wipes them",
 	}
 	for (const command of ["bazel test --config=ci //a", "bazel build --strategy=Rustc=local //a",
 		"bazel build --spawn_strategy=local //a", "bazel build --jobs=200 //a", "bazel test --nocache_test_results //a",
-		"bazel build --local_cpu_resources=64 //a", "bazel test --remote_executor= //a"]) {
+		"bazel build --local_cpu_resources=64 //a", "bazel test --remote_executor= //a",
+		"bazel build --remote_cache= //a", "bazel build --noremote_accept_cached //a",
+		"bazel build --remote_upload_local_results //a", "bazel build --remote_instance_name=x //a",
+		"bazel build --remote_local_fallback //a", "bazel build --strategy_regexp=.*=local //a",
+		"bazel build --genrule_strategy=local //a", "bazel build -j8 //a", "bazel test --local_test_jobs=64 //a",
+		"bazel build --local_resources=cpu=64 //a", "bazel build --local_ram_resources=HOST_RAM //a"]) {
 		assert.match(run(command).reason, /execution or caching/i, command);
+	}
+	// Flags that only share a prefix with those choose what comes back to disk, how long to wait, or what
+	// to print; they leave execution, capacity and the shared cache alone. A repository's own scripts pass
+	// them: contact-light's clock-free prerun needs the aspect outputs it just built on disk.
+	for (const flag of ["--remote_download_outputs=toplevel", "--remote_download_minimal",
+		"--remote_download_regex=.*\\.json", "--remote_timeout=600", "--remote_retries=3",
+		"--remote_print_execution_messages=failure", "--local_termination_grace_seconds=30"]) {
+		assert.equal(run(`bazel build ${flag} //a`), `bazel build ${BAKE} ${flag} //a`, flag);
 	}
 	// Test selection and output stay the agent's; a program's own arguments after -- are its own.
 	assert.equal(run("bazel test --test_output=errors --test_filter=walker --test_arg=-k //a:b"),
@@ -141,4 +154,8 @@ test("bazel on a sandbox's PATH is the guard, whatever runs it", t => {
 	assert.equal(refused.status, 2);
 	assert.match(refused.stderr, /startup option/);
 	assert.equal(refused.stdout, "");
+	// A checked-in script's download policy reaches the real bazel; it is not an execution flag.
+	const download = spawnSync(shim, ["build", "--remote_download_outputs=toplevel", "//a"], { env, encoding: "utf8" });
+	assert.equal(download.status, 0, download.stderr);
+	assert.equal(download.stdout.trim(), `real bazel: build ${BAKE} --remote_download_outputs=toplevel //a`);
 });
