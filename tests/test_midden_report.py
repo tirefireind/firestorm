@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from firestorm.watch.midden import Midden, MiddenError
-from firestorm.watch.midden_report import report_failure
+from firestorm.watch.midden_report import ReportLookupError, lookup_report, report_failure
 
 SHA = "a" * 40
 ANCESTOR = "b" * 40
@@ -94,6 +94,38 @@ def test_uses_bound_client_and_sift_schema_then_reads_back_at_same_sha(wire):
 def test_inherited_effective_span_needs_no_write(wire):
     calls, _ = wire(read(span(open=ANCESTOR, value={"reason": "already known"})))
     assert report() == result("existing")
+    assert methods(calls) == ["GET"]
+
+
+def test_reconciliation_distinguishes_absence_existing_and_uncertain_without_post(wire):
+    calls, _ = wire(read(), read(span(open=ANCESTOR)), read(span(active=None)))
+    assert lookup_report(CLIENT, SHA, LABEL) is None
+    assert lookup_report(CLIENT, SHA, LABEL) == result("existing")
+    with pytest.raises(ReportLookupError, match="cannot tell"):
+        lookup_report(CLIENT, SHA, LABEL)
+    assert methods(calls) == ["GET", "GET", "GET"]
+
+
+def test_publication_rechecks_after_lookup_and_uses_the_selected_payload(wire):
+    selected = {**EVIDENCE, "detail": "A different verified receipt for the same probe"}
+    reason = "Selected by the publication policy"
+    value = {"label": LABEL, "reason": reason, "probe": selected}
+    calls, _ = wire(read(), TimeoutError(), read(span(value=value)))
+
+    def authorize():
+        assert methods(calls) == ["GET"]
+        return selected, reason
+
+    assert report_failure(CLIENT, EVIDENCE, reason=REASON, before_post=authorize) == result("reported")
+    assert methods(calls) == ["GET", "POST", "GET"]
+    assert json.loads(calls.call_args_list[1].args[0].data)["value"] == value
+
+
+@pytest.mark.parametrize("change", [{"sha": ANCESTOR}, {"label": "//projects/foo:different"}])
+def test_publication_cannot_change_the_sha_or_label_already_looked_up(wire, change):
+    calls, _ = wire(read())
+    with pytest.raises(MiddenError, match="publication payload"):
+        report_failure(CLIENT, EVIDENCE, reason=REASON, before_post=lambda: ({**EVIDENCE, **change}, REASON))
     assert methods(calls) == ["GET"]
 
 

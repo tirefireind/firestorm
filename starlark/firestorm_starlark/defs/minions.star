@@ -188,6 +188,7 @@ prime = storm.rule(
         "repo": attr.repo(default = None),
         "head": attr.actor_bundle(mandatory = True),
         "investigator": attr.function(default = None),
+        "investigator_abi": attr.string(values = ["v1", "v2"], default = "v1"),
         "midden_resource": attr.string(default = ""),
         "minion_ref": attr.ref(rule = "mend_minion", mandatory = True),
         "review_ref": attr.ref(rule = "review_minion", mandatory = True),
