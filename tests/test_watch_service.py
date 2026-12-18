@@ -2179,15 +2179,19 @@ def test_director_directives_combines_current_storm_chat_and_applied_owner_optio
             rig.web.q.insert_session_message(
                 idempotency_key=session, session_id=session, message=message, status="queued", attachments="[]"
             )
-        for case, state, role in (
-            ("accepted", "applied", "owner"),
-            ("ignored", "ignored", "owner"),
-            ("lead", "applied", "lead"),
+        for case, state, role, blocked_scope, affected, evidence in (
+            ("accepted", "applied", "owner", "", "[]", '["docs/policy.md"]'),
+            ("task-scoped-scope", "applied", "owner", "Pushing task 55 branch.", "[]", "[]"),
+            ("task-scoped-assign", "applied", "owner", "", '["pr:55"]', "[]"),
+            ("task-scoped-plan", "applied", "owner", "", "[]", '["docs/policy.md", "plan:push-pr-55"]'),
+            ("ignored", "ignored", "owner", "", "[]", "[]"),
+            ("lead", "applied", "lead", "", "[]", "[]"),
         ):
             rig.web.db.execute(
-                "INSERT INTO consultation(id,job_id,session_id,title,question,state) "
-                "VALUES (?, 'sv-one', 'one-head', 'Direction', 'Choose', ?)",
-                (case, state),
+                "INSERT INTO consultation "
+                "(id,job_id,session_id,title,question,state,blocked_scope,affected_assignments,evidence_refs) "
+                "VALUES (?, 'sv-one', 'one-head', 'Direction', 'Choose', ?, ?, ?, ?)",
+                (case, state, blocked_scope, affected, evidence),
             )
             rig.web.db.execute(
                 "INSERT INTO consultation_message "
@@ -2197,14 +2201,14 @@ def test_director_directives_combines_current_storm_chat_and_applied_owner_optio
                     case,
                     case,
                     role,
-                    json.dumps({"message": "Keep for #10", "option": {"label": "Use the compatibility shim"}}),
+                    json.dumps({"message": case, "option": {"label": "Use the compatibility shim"}}),
                 ),
             )
     directions = rig.web.director_directives("sv-one")
     assert [item["text"] for item in directions] == [
         "First direction",
         "Second direction",
-        "Use the compatibility shim\nKeep for #10",
+        "Use the compatibility shim\naccepted",
     ]
     assert rig.web.director_directives("sv-one", limit=1) == directions[-1:]
     assert [item["text"] for item in rig.web.director_directives("sv-two")] == ["Different storm"]

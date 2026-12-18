@@ -531,9 +531,18 @@ SELECT
     CASE WHEN json_valid(m.body) THEN json_extract(m.body, '$.option.label') END AS option_label,
     COALESCE(CASE WHEN json_valid(m.body) THEN json_extract(m.body, '$.message') END, r.message, '') AS message
 FROM consultation_message AS m INNER JOIN consultation AS c ON m.consultation_id = c.id
+INNER JOIN agent_session AS s ON c.session_id = s.id AND c.job_id = s.job_id
 LEFT JOIN reply AS r ON m.idempotency_key = r.idempotency_key AND c.id = r.consultation_id
 WHERE
     c.job_id = :job_id AND m.role = 'owner' AND m.revision = c.revision
+    -- A task session cannot issue storm-wide guidance, even when it omits scope tags.
+    AND s.persona = 'supervisor' AND s.task_ref = 'goal:' || c.job_id
+    AND COALESCE(TRIM(c.blocked_scope), '') = ''
+    AND COALESCE(NULLIF(TRIM(c.affected_assignments), ''), '[]') = '[]'
+    AND NOT EXISTS (
+        SELECT 1 FROM json_each(c.evidence_refs) AS evidence
+        WHERE evidence.value GLOB 'plan:*'
+    )
     AND (
         (m.kind = 'option' AND c.state IN ('resolved', 'applied'))
         OR (m.kind = 'reply' AND r.status = 'accepted' AND c.state IN ('discussing', 'resolved', 'applied'))

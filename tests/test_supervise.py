@@ -3659,7 +3659,8 @@ def test_a_runner_left_without_its_task_by_a_dispatcher_restart_is_handed_it_aga
     assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "open"
 
 
-def test_implementer_launch_and_follow_up_receive_latest_director_overrides(tmp_path: Path):
+@pytest.mark.parametrize("allow_new_tests", [False, True])
+def test_implementer_launch_and_follow_up_receive_latest_director_overrides(tmp_path: Path, allow_new_tests: bool):
     rig = Rig(tmp_path)
     head = rig.start()
     assert commands.set_job_subgoals(rig.web, "sv-netauth", ["Keep existing tests only."], note="Director")
@@ -3672,7 +3673,14 @@ def test_implementer_launch_and_follow_up_receive_latest_director_overrides(tmp_
 
     direct("initial-direction", "Keep the explicit adapter exception.")
     rig.ask(head, "create_branch", branch=WORKING)
-    rig.ask(head, "spawn_task", title="Adapter", brief="Keep the adapter exception.", base=WORKING)
+    rig.ask(
+        head,
+        "spawn_task",
+        title="Adapter",
+        brief="Keep the adapter exception.",
+        base=WORKING,
+        allow_new_tests=allow_new_tests,
+    )
     rig.tick(60)
     [first] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
     assert "Keep existing tests only." in rig.runners.prompts[first]
@@ -3699,3 +3707,56 @@ def test_implementer_launch_and_follow_up_receive_latest_director_overrides(tmp_
     prompt = rig.runners.prompts[follow_up]
     assert prompt.index("For #1401, the exception still stands.") < prompt.index("P1: Revert the exception.")
     assert "no_fix" in prompt and "dismiss_review" in prompt
+    assert "check symmetric paths" in prompt
+    assert "Verify the fix under the task’s test policy above." in prompt
+    assert ("permits focused new regression or unit tests" in prompt) == allow_new_tests
+    assert ("This task uses existing test coverage." in prompt) != allow_new_tests
+
+
+def test_untagged_task_consultation_does_not_reach_an_unrelated_implementer(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    job = "sv-netauth"
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.ask(head, "spawn_task", title="Adapter", brief="Update the adapter.", base=WORKING)
+    rig.tick(60)
+    [first] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(tmp_path))
+    runtime = Runtime()
+    task_direction = "Allow a one-time push for PR #1401."
+    standing_direction = "Keep the compatibility shim across this storm."
+    with closing(runtime.store.db):
+        for session, direction in ((first, task_direction), (head, standing_direction)):
+            consultation_id = asyncio.run(
+                runtime.question(
+                    job,
+                    "Permission",
+                    f"Should we do this: {direction}",
+                    session_id=session,
+                    details={
+                        "decision_needed": direction,
+                        "understanding": "The default does not authorize this.",
+                        "unresolved_reason": "The director must choose.",
+                        "options": [
+                            {"id": "allow", "label": direction, "consequence": "Proceed.", "recommended": True},
+                            {"id": "deny", "label": "Leave the default", "consequence": "Do not proceed."},
+                        ],
+                    },
+                )
+            )
+            rig.web.answer_consultation_durable(
+                job_id=job,
+                consultation_id=consultation_id,
+                expected_revision=1,
+                key=f"answer-{session}",
+                option_id="allow",
+            )
+
+    rig.ask(head, "spawn_task", title="Unrelated", brief="Update the docs.", base=WORKING)
+    rig.tick(120)
+    [second] = [launch["activation_id"] for launch in rig.runners.launched if launch["task_ref"].startswith("span:2@")]
+    prompt = rig.runners.prompts[second]
+    assert standing_direction in prompt
+    assert task_direction not in prompt
