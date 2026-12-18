@@ -55,6 +55,7 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
         SimpleNamespace(
             store=store,
             driver_path=None,
+            notification_wakes=set(),
             session_paused=lambda *_a, **_k: False,
             planning_episodes=lambda _: [],
             task_queue=lambda *_a: None,

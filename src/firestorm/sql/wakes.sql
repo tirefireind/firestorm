@@ -152,6 +152,10 @@ FROM agent_notification WHERE read_at IS NULL ORDER BY created_at DESC, id;
 -- name: read-agent-notification!
 UPDATE agent_notification SET read_at = CURRENT_TIMESTAMP WHERE id = :id AND read_at IS NULL;
 
+-- name: retire-job-agent-notifications!
+UPDATE agent_notification SET read_at = CURRENT_TIMESTAMP
+WHERE job_id = :job_id AND read_at IS NULL;
+
 -- name: active-agent-child-jobs
 -- Use the sidebar's parent link. Older chats may only identify their starter.
 SELECT j.id, j.title, j.state, c.id AS conversation_id,

@@ -426,10 +426,20 @@ class Store:
 
     def set_job_state(self, job_id: str, state: str) -> None:
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            tx.set_job_state(job_id=job_id, state=state)
+            if state == DONE:
+                self.finish_job(tx, job_id)
+            else:
+                tx.set_job_state(job_id=job_id, state=state)
             if state in {ARCHIVED, STOPPED}:
                 tx.cancel_job_agent_wakes(job_id=job_id)
                 tx.reject_job_agent_wake_messages(job_id=job_id)
+
+    @staticmethod
+    def finish_job(tx: Queries, job_id: str) -> None:
+        """Mark the job done and clear its unread signals in the caller's transaction."""
+        tx.set_job_state(job_id=job_id, state=DONE)
+        tx.retire_job_agent_notifications(job_id=job_id)
+        tx.retire_job_owner_incidents(job_id=job_id)
 
     def activation_result(self, activation_id: str, role: str) -> dict[str, Any] | None:
         if role == "critic":
@@ -1590,7 +1600,7 @@ class Store:
                 )
             tx.cancel_job_agent_wakes(job_id=job_id)
             tx.reject_job_agent_wake_messages(job_id=job_id)
-            tx.set_job_state(job_id=job_id, state=DONE)
+            self.finish_job(tx, job_id)
             tx.clear_conversation_wake(job_id=job_id)
             tx.set_conversation_reopen_prompt(job_id=job_id, prompt=None)
             tx.requeue_undelivered_conversation_repairs(job_id=job_id)

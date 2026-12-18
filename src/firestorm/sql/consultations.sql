@@ -189,6 +189,10 @@ WHERE session_id = :session_id AND read_at IS NULL AND kind != 'activation_unkno
 UPDATE owner_incident SET read_at = COALESCE(read_at, CURRENT_TIMESTAMP)
 WHERE id = :id;
 
+-- name: retire-job-owner-incidents!
+UPDATE owner_incident SET read_at = CURRENT_TIMESTAMP
+WHERE job_id = :job_id AND read_at IS NULL;
+
 -- name: initial-prompt-incident?
 SELECT 1 AS found FROM owner_incident
 WHERE session_id = :session_id AND kind = 'initial_prompt_not_started' LIMIT 1;  -- noqa: AM09
