@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from firestorm.watch.midden import FLAKE, Midden, MiddenError
 
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # Explicit main-repository label, not a Bazel target pattern. Allow the root package.
-_LABEL = re.compile(r"//([a-zA-Z0-9_./-]*):([a-zA-Z0-9_./+-]+)")
+_LABEL = re.compile(r"//([a-zA-Z0-9_./+-]*):([a-zA-Z0-9_./+-]+)")
 _EVIDENCE = {"status", "sha", "label", "bep_sha256", "log_sha256", "detail"}
+
+
+class ReportLookupError(MiddenError):
+    """The initial span lookup failed before any report POST could be attempted."""
 
 
 def _matches(pattern: re.Pattern[str], value: object) -> bool:
@@ -81,13 +86,8 @@ def _opened_here(posted: object, span: dict, sha: str, value: dict) -> bool:
     return span.get("value") == value
 
 
-def report_failure(client: Midden, evidence: dict, *, reason: str) -> dict:
-    """Open one ci/flake span for a host-verified failing target at its exact SHA.
-
-    The caller owns trusted execution and authority checks; this function checks
-    the packet's shape, not its provenance. An effective span at the SHA, even
-    one opened on an ancestor, is sufficient and needs no write.
-    """
+def validate_failure(evidence: dict) -> None:
+    """Check the shape of a failure packet, not its host-owned provenance."""
     if (
         type(evidence) is not dict
         or evidence.keys() != _EVIDENCE
@@ -95,29 +95,63 @@ def report_failure(client: Midden, evidence: dict, *, reason: str) -> dict:
         or evidence["status"] != "failed"
     ):
         raise MiddenError("Expected a failed trunk-probe evidence packet")
-    sha, label = evidence["sha"], evidence["label"]
-    if not _matches(_SHA, sha) or not _is_label(label):
+    if not _matches(_SHA, evidence["sha"]) or not _is_label(evidence["label"]):
         raise MiddenError("Invalid trunk-probe commit or target label")
     if not all(_matches(_SHA256, evidence[key]) for key in ("bep_sha256", "log_sha256")):
         raise MiddenError("Invalid trunk-probe evidence digests")
-    if not _short_text(evidence["detail"], 300) or not _short_text(reason, 600):
-        raise MiddenError("Invalid trunk-probe detail or reason")
+    if not _short_text(evidence["detail"], 300):
+        raise MiddenError("Invalid trunk-probe detail")
 
-    span = _effective_span(client, sha, label)
-    status = "existing"
-    if span is None:
-        # Sift's flake value carries label and reason. This is not a suite
-        # judge absorption; store the probe's evidence under its own key.
-        value = {"label": label, "reason": reason, "probe": evidence.copy()}
-        try:
-            posted = client._probe_spans(sha, label=label, value=value)
-        except MiddenError:
-            posted = None
-        # Do not trust the write receipt on its own; 200 can mean another
-        # reporter opened the effective span between our read and write.
+
+def lookup_report(client: Midden, sha: str, label: str) -> dict | None:
+    """Read the effective span without publishing, distinguishing absence from uncertainty."""
+    try:
         span = _effective_span(client, sha, label)
-        if span is None:
-            raise MiddenError("Midden did not confirm an effective flake span after the probe report")
-        if _opened_here(posted, span, sha, value):
-            status = "reported"
+    except MiddenError as exc:
+        raise ReportLookupError(str(exc)) from None
+    if span is not None:
+        return {"status": "existing", "span_id": span["id"], "sha": sha, "label": label}
+    return None
+
+
+def report_failure(
+    client: Midden,
+    evidence: dict,
+    *,
+    reason: str,
+    before_post: Callable[[], tuple[dict, str]] | None = None,
+) -> dict:
+    """Ensure an effective ci/flake span for one host-verified failure at its exact SHA.
+
+    The caller chooses the disposition and owns trusted execution and authority
+    checks. Reusing an effective span (including one opened on an ancestor) and
+    confirming uncertain writes are transport idempotency, not policy. The
+    caller can reauthorize and revise the payload after lookup, but the commit
+    and label must still match the lookup.
+    """
+    validate_failure(evidence)
+    if not _short_text(reason, 600):
+        raise MiddenError("Invalid trunk-probe reason")
+    sha, label = evidence["sha"], evidence["label"]
+    existing = lookup_report(client, sha, label)
+    if existing is not None:
+        return existing
+    if before_post is not None:
+        evidence, reason = before_post()
+        validate_failure(evidence)
+        if (evidence["sha"], evidence["label"]) != (sha, label) or not _short_text(reason, 600):
+            raise MiddenError("Invalid trunk-probe publication payload")
+    # Sift's flake value carries label and reason. This is not a suite
+    # judge absorption; store the probe's evidence under its own key.
+    value = {"label": label, "reason": reason, "probe": evidence.copy()}
+    try:
+        posted = client._probe_spans(sha, label=label, value=value)
+    except MiddenError:
+        posted = None
+    # Do not trust the write receipt on its own; 200 can mean another
+    # reporter opened the effective span between our read and write.
+    span = _effective_span(client, sha, label)
+    if span is None:
+        raise MiddenError("Midden did not confirm an effective flake span after the probe report")
+    status = "reported" if _opened_here(posted, span, sha, value) else "existing"
     return {"status": status, "span_id": span["id"], "sha": sha, "label": label}

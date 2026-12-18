@@ -14,6 +14,10 @@ from urllib.parse import urlsplit
 from firestorm.watch.midden import Midden
 
 
+class ResourceProvisionError(ValueError):
+    """The dispatcher could not obtain credentials before constructing a Midden client."""
+
+
 @dataclass(frozen=True)
 class ReportingResource:
     repo: str
@@ -61,6 +65,6 @@ class ReportingResource:
             if result.returncode or not token:
                 raise ValueError
         except (KeyError, ValueError, OSError, subprocess.TimeoutExpired):
-            raise ValueError("dispatcher could not provision the Midden resource from 1Password") from None
+            raise ResourceProvisionError("dispatcher could not provision the Midden resource from 1Password") from None
         repo = urlsplit(self.repo).path.strip("/")
         return Midden(self.url, self.forge, repo, token)

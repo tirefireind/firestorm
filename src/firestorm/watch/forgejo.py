@@ -322,6 +322,7 @@ class Forgejo:
                 {
                     "context": str(status.get("context") or ""),
                     "status": str(status.get("status") or ""),
+                    "id": str(status.get("id") or ""),
                     "description": str(status.get("description") or ""),
                     "target_url": str(status.get("target_url") or ""),
                 },
