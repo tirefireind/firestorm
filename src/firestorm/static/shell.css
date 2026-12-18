@@ -443,7 +443,7 @@ body.shell {
 .conversation-waits {
   flex: 0 0 auto;
   padding: .35rem .65rem;
-  border-bottom: 1px solid currentColor;
+  border-top: 1px solid var(--tfi-light-grey);
   font-size: .85rem;
   overflow-wrap: anywhere;
 }
