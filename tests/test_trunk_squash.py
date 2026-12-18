@@ -377,10 +377,32 @@ def test_host_credential_cannot_be_resolved_as_a_worker_secret():
         json.dumps(RULE | {"head_prefixes": ["*/ktf-"]}),
         json.dumps(RULE | {"ci_contexts": [CHECK]}),
         json.dumps(RULE | {"base": ""}),
+        "[]",
+        json.dumps([RULE, RULE | {"base": ""}]),
     ],
 )
 def test_invalid_policy_disables_exception(value):
     assert LandingGrant.from_env({GRANT_ENV: value}) is None
+    assert LandingGrant.all_from_env({GRANT_ENV: value}) == ()
+
+
+def test_multi_grant_env_admits_each_matching_campaign(tmp_path):
+    other_rule = RULE | {
+        "repo": "https://git.tirefireind.us/arrdem/source",
+        "job": "source-review",
+        "owner": "sv-andromalius-97a5",
+        "head_prefixes": ["arrdem/sv-andromalius-97a5-"],
+    }
+    env = {GRANT_ENV: json.dumps([other_rule, RULE])}
+    grants = LandingGrant.all_from_env(env)
+    assert len(grants) == 2
+    rig, watch, pr, merger = setup(tmp_path)
+    watch.environ[GRANT_ENV] = env[GRANT_ENV]
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.branches[pr.head_ref] = pr.head_sha
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    assert merger.merged == [(pr.number, pr.head_sha)]
 
 
 @pytest.mark.parametrize(

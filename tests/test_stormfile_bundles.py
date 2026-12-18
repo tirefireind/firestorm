@@ -107,7 +107,7 @@ def test_the_contact_light_stormfile_builds_to_its_flows_as_data() -> None:
         "auto",
     )
     assert flows["cl-mend"]["attr"]["rebase_ref"] is None
-    assert flows["cl-rebase"]["attr"]["resolver"]["model"]["model"] == "gpt-6.1-terra"
+    assert flows["cl-rebase"]["attr"]["resolver"]["model"]["model"] == "gpt-6.2-sol"
     assert flows["cl-rebase"]["attr"]["resolver"]["model"]["tier"] == "fast"
     assert flows["cl-prime"]["attr"]["head"]["model"]["tier"] == "apex"
     assert flows["cl-review"]["attr"]["critic"]["model"]["tier"] == "workhorse"

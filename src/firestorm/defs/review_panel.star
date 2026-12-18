@@ -23,7 +23,7 @@ def _critic(name):
     return storm.actor(
         name = name,
         role = "critic",
-        model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
+        model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
         template = storm.prompt("prompts/review_lens.md.j2"),
         budget = storm.budget(elapsed = duration.minutes(30)),
     )
@@ -35,7 +35,7 @@ def acceptance_lens(model = None, deadline = None, retry = None):
         storm.actor(
             name = _ACCEPTANCE_ACTOR,
             role = "critic",
-            model = model or storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
+            model = model or storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
             template = storm.prompt("prompts/acceptance_critic.md.j2"),
             budget = storm.budget(elapsed = duration.minutes(30)),
         ),

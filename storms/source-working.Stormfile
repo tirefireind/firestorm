@@ -1,4 +1,4 @@
-load("@firestorm//defs:minions.star", "review_minion", "mend_minion", "prime")
+load("@firestorm//defs:minions.star", "mend_minion", "prime", "rebase_minion", "review_minion", "watchdog_minion")
 
 REPO = storm.repo(
     name = "source",
@@ -7,26 +7,53 @@ REPO = storm.repo(
     clone = "ssh://forgejo@git.tirefireind.us/arrdem/source.git",
     trusted_ref = "trunk",
 )
-
+AUTHOR = storm.identity(
+    login = "claude",
+    token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"),
+    name = "claude",
+    email = "claude@claude.ai",
+)
 REVIEWER = storm.identity(
     login = "claude-reviewer",
     token = storm.env_secret("FIRESTORM_REVIEWER_TOKEN"),
 )
-
+workhorse = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse")
 critic = storm.actor(
     name = "critic",
     role = "critic",
-    model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
+    model = workhorse,
     template = storm.prompt("prompts/critic.md.j2"),
     budget = storm.budget(elapsed = duration.hours(1)),
     timeouts = {"default": duration.minutes(20), "bash": duration.minutes(15)},
 )
-
+implementer = storm.actor(
+    name = "implementer",
+    role = "mender",
+    model = workhorse,
+    template = storm.prompt("prompts/implementer.md.j2"),
+    budget = storm.budget(elapsed = duration.hours(4)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+director = storm.actor(
+    name = "prime",
+    role = "prime",
+    model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "apex"),
+    template = storm.prompt("prompts/prime.md.j2"),
+    timeouts = {"default": duration.minutes(3)},
+)
+audit = storm.actor(
+    name = "watchdog",
+    role = "watchdog",
+    model = workhorse,
+    template = storm.prompt("prompts/watchdog.md.j2"),
+    budget = storm.budget(elapsed = duration.minutes(15)),
+)
 source_review = review_minion(
     name = "source-review",
     repo = REPO,
     critic = critic,
     identity = REVIEWER,
+    hold_labels = ["wip", "firestorm:catch-up"],
     slots = 3,
     quiet = duration.minutes(1),
     max_change_requests = 3,
@@ -34,37 +61,44 @@ source_review = review_minion(
     auto_merge_method = "squash",
     auto_rebase_bases = ["arrdem/sv-andromalius-97a5-review-logic"],
 )
-
-AUTHOR = storm.identity(
-    login = "claude",
-    token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"),
-    name = "claude",
-    email = "claude@claude.ai",
+source_rebase = rebase_minion(
+    name = "source-rebase",
+    repo = REPO,
+    identity = AUTHOR,
 )
-implementer = storm.actor(
-    name = "implementer", role = "mender", model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
-    template = storm.prompt("prompts/implementer.md.j2"),
-    budget = storm.budget(elapsed = duration.hours(4)),
-    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
-)
-director = storm.actor(
-    name = "prime", role = "prime",
-    model = storm.model("openai/gpt-6.3-astra", thinking = "high", tier = "apex"),
-    template = storm.prompt("prompts/prime.md.j2"),
-    timeouts = {"default": duration.minutes(3)},
-)
-
 tasks = mend_minion(
-    name = "logic-audit-tasks", repo = REPO, identity = AUTHOR,
-    mender = implementer, review_ref = source_review, slots = 2, max_open = 3, merge = "review-watch",
+    name = "logic-audit-tasks",
+    repo = REPO,
+    identity = AUTHOR,
+    mender = implementer,
+    review_ref = source_review,
+    rebase_ref = source_rebase,
+    slots = 2,
+    max_open = 3,
+    max_follow_ups = 4,
+    visible_follow_up_hold = True,
+    merge = "review-watch",
 )
-audit = prime(
-    name = "logic-audit-prime", repo = REPO, head = director, minion_ref = tasks,
-    review_ref = source_review, allocation = storm.allocation(tokens = 3, implementer = 2, finisher = 1, prime = 1),
+watchdog = watchdog_minion(
+    name = "source-watchdog",
+    auditor = audit,
+    every = duration.minutes(20),
+    authority = "redrive",
+)
+logic_audit = prime(
+    catch_up_jobs = ["sv-andromalius-97a5"],
+    name = "logic-audit-prime",
+    repo = REPO,
+    head = director,
+    minion_ref = tasks,
+    review_ref = source_review,
+    rebase_ref = source_rebase,
+    watchdog_ref = watchdog,
+    allocation = storm.allocation(tokens = 3, implementer = 2, finisher = 1, prime = 1),
 )
 arrdem_source = storm.flowset(
     name = "arrdem-source",
-    flows = [source_review, tasks, audit],
+    flows = [source_review, source_rebase, tasks, watchdog, logic_audit],
     triggers = [
         storm.trigger(
             target = source_review,

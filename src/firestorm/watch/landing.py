@@ -72,32 +72,51 @@ class LandingGrant:
     head_prefixes: tuple[str, ...]
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str]) -> LandingGrant | None:
+    def _parse(cls, row: Any) -> LandingGrant:
+        scalars = {"repo", "job", "owner", "reviewer", "author", "landing_login", "base"}
+        if not isinstance(row, dict) or row.keys() != scalars | {"head_prefixes"}:
+            raise ValueError
+        if any(not isinstance(row[key], str) or not row[key] or row[key].strip() != row[key] for key in scalars):
+            raise ValueError
+        # Only an exact login match opts into using the existing author credential.
+        if row["reviewer"].casefold() in (row["author"].casefold(), row["landing_login"].casefold()):
+            raise ValueError
+        if row["author"].casefold() == row["landing_login"].casefold() and row["author"] != row["landing_login"]:
+            raise ValueError
+        prefixes = row["head_prefixes"]
+        if (
+            not isinstance(prefixes, list)
+            or not prefixes
+            or not all(isinstance(p, str) and re.fullmatch(r"[\w-]+/[\w/-]*\w-", p, re.ASCII) for p in prefixes)
+        ):
+            raise ValueError
+        return cls(**(row | {"head_prefixes": tuple(prefixes)}))
+
+    @classmethod
+    def all_from_env(cls, environ: Mapping[str, str]) -> tuple[LandingGrant, ...]:
+        """Parse one grant object or a non-empty JSON list of grant objects."""
         if not (value := environ.get(GRANT_ENV)):
-            return None
+            return ()
         try:
-            row = json.loads(value)
-            scalars = {"repo", "job", "owner", "reviewer", "author", "landing_login", "base"}
-            if not isinstance(row, dict) or row.keys() != scalars | {"head_prefixes"}:
-                raise ValueError
-            if any(not isinstance(row[key], str) or not row[key] or row[key].strip() != row[key] for key in scalars):
-                raise ValueError
-            # Only an exact login match opts into using the existing author credential.
-            if row["reviewer"].casefold() in (row["author"].casefold(), row["landing_login"].casefold()):
-                raise ValueError
-            if row["author"].casefold() == row["landing_login"].casefold() and row["author"] != row["landing_login"]:
-                raise ValueError
-            prefixes = row["head_prefixes"]
-            if (
-                not isinstance(prefixes, list)
-                or not prefixes
-                or not all(isinstance(p, str) and re.fullmatch(r"[\w-]+/[\w/-]*\w-", p, re.ASCII) for p in prefixes)
-            ):
-                raise ValueError
-            return cls(**(row | {"head_prefixes": tuple(prefixes)}))
+            raw = json.loads(value)
+            if isinstance(raw, dict):
+                return (cls._parse(raw),)
+            if isinstance(raw, list) and raw:
+                return tuple(cls._parse(item) for item in raw)
+            raise ValueError
         except (ValueError, RecursionError):
             log.warning("Invalid %s; protected landing disabled", GRANT_ENV)
-            return None
+            return ()
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str]) -> LandingGrant | None:
+        grants = cls.all_from_env(environ)
+        return grants[0] if len(grants) == 1 else None
+
+    @classmethod
+    def matching_from_env(cls, environ: Mapping[str, str], facts: dict[str, Any]) -> LandingGrant | None:
+        matches = [grant for grant in cls.all_from_env(environ) if grant.admits(facts)]
+        return matches[0] if len(matches) == 1 else None
 
     def admits(self, facts: dict[str, Any]) -> bool:
         return (facts["repo"], facts["job"], facts["owner"], facts["reviewer"], facts["author"], facts["base_ref"]) == (
@@ -353,8 +372,8 @@ class ProtectedLanding:
         now: datetime,
     ) -> tuple[PullRequest | None, str]:
         watch, service = self.watch, self.watch.service
-        grant = LandingGrant.from_env(service.environ)
-        if grant is None or not grant.admits(observed):
+        grant = LandingGrant.matching_from_env(service.environ, observed)
+        if grant is None:
             return None, "No operator grant for the requested landing"
         if not self._safe(pr, observed, now):
             return None, "Protected landing safety fence denied the request"
@@ -380,7 +399,7 @@ class ProtectedLanding:
             _pins(final) != _pins(live)
             or any(fresh[key] != value for key, value in self._scope(final, handoff=fresh["handoff"]).items())
             or active_manifest(service.instance_root) != service.bound.bundles
-            or LandingGrant.from_env(service.environ) != grant
+            or LandingGrant.matching_from_env(service.environ, fresh) != grant
         ):
             return None, "PR or bound policy changed; re-evaluate on the next sweep"
         # Forgejo pins the head, not the base. Its native required reviews and checks still apply.
