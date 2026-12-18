@@ -158,11 +158,11 @@ class RunnerClient(DriverClient):
             raise RuntimeError(result.get("error", "runner snapshot failed"))
         return result["snapshot"]
 
-    async def commands(self) -> list[Command]:
+    async def commands(self) -> list[Command] | None:
         result = await self._request(self.control_socket, {"operation": "commands"})
         if not result.get("ok"):
             raise RuntimeError(result.get("error", "runner command catalog unavailable"))
-        return result["commands"]
+        return result["commands"] if result.get("slash_dispatch") else None
 
     async def context_usage(self) -> dict[str, Any] | None:
         return (await self.context_details()).get("context_usage")
@@ -211,6 +211,22 @@ class RunnerClient(DriverClient):
                 raise RunnerSuspended(error)
             raise RuntimeError(error)
         return result
+
+    async def run_slash(self, command_id: str, message: str) -> dict[str, Any]:
+        result = await self._request(
+            self.control_socket,
+            {
+                "operation": "run_slash",
+                "command_id": command_id,
+                "message": message,
+            },
+        )
+        if not result.get("ok"):
+            error = result.get("error", "runner rejected the command")
+            if error == "unsupported operation":
+                error = "This runner predates slash-command dispatch; use a newly started session."
+            raise RunnerRejected(error)
+        return {key: value for key, value in result.items() if key != "ok"}
 
     async def send_notice(self, command_id: str, message: str) -> dict[str, Any]:
         result = await self._request(

@@ -392,17 +392,17 @@ WITH last_call AS (
     ORDER BY event_seq DESC LIMIT 1
 ),
 
-ready AS (
+runner_model AS (
     SELECT
-        json_extract(body, '$.pi.model.provider') AS provider,
-        json_extract(body, '$.pi.model.id') AS model,
-        json_extract(body, '$.pi.thinkingLevel') AS thinking,
+        coalesce(json_extract(body, '$.chat_model.provider'), json_extract(body, '$.pi.model.provider')) AS provider,
+        coalesce(json_extract(body, '$.chat_model.model'), json_extract(body, '$.pi.model.id')) AS model,
+        coalesce(json_extract(body, '$.chat_model.thinking'), json_extract(body, '$.pi.thinkingLevel')) AS thinking,
         seq
     FROM event
-    WHERE
-        session_id = :activation_id AND kind = 'runner_ready'
-        AND json_extract(body, '$.pi.model.provider') IS NOT NULL
-        AND json_extract(body, '$.pi.model.id') IS NOT NULL
+    WHERE session_id = :activation_id AND (
+        (kind = 'runner_ready' AND json_extract(body, '$.pi.model.id') IS NOT NULL)
+        OR (kind = 'chat_model_changed' AND json_extract(body, '$.chat_model.model') IS NOT NULL)
+    )
     ORDER BY seq DESC LIMIT 1
 ),
 
@@ -419,15 +419,15 @@ observed AS (
         model,
         thinking,
         seq
-    FROM ready
+    FROM runner_model
 )
 
 SELECT
     observed.provider,
     observed.model,
-    COALESCE(observed.thinking, ready.thinking) AS thinking
+    coalesce(observed.thinking, runner_model.thinking) AS thinking
 FROM observed
-LEFT JOIN ready ON observed.provider = ready.provider AND observed.model = ready.model
+LEFT JOIN runner_model ON observed.provider = runner_model.provider AND observed.model = runner_model.model
 ORDER BY observed.seq DESC LIMIT 1;
 
 -- name: worker-lineage-candidates
@@ -443,8 +443,9 @@ SELECT
     m.context_tokens AS tokens,
     m.event_seq,
     (
-        SELECT json_extract(e.body, '$.pi.model.contextWindow') FROM event AS e
-        WHERE e.session_id = :activation_id AND e.kind = 'runner_ready'
+        SELECT coalesce(json_extract(e.body, '$.context_window'), json_extract(e.body, '$.pi.model.contextWindow'))
+        FROM event AS e
+        WHERE e.session_id = :activation_id AND e.kind IN ('runner_ready', 'chat_model_changed') AND e.seq <= m.event_seq
         ORDER BY e.seq DESC LIMIT 1
     ) AS context_window,
     (
@@ -452,7 +453,10 @@ SELECT
         WHERE e.session_id = :activation_id AND e.kind = 'compaction_end'
     ) AS compaction_seq
 FROM model_call AS m
-WHERE m.activation_id = :activation_id
+WHERE m.activation_id = :activation_id AND NOT EXISTS (
+    SELECT 1 FROM event AS e
+    WHERE e.session_id = :activation_id AND e.kind = 'chat_model_changed' AND e.seq > m.event_seq
+)
 ORDER BY m.event_seq DESC LIMIT 1;
 
 -- name: migration_0003_usage_detail#

@@ -691,6 +691,45 @@ def test_idle_chat_hibernates_and_resumes_without_an_extra_prompt(tmp_path, monk
         runtime.store.db.close()
 
 
+def test_chat_model_switch_survives_hibernation_with_the_same_dispatcher(tmp_path):
+    rig = Rig(tmp_path)
+    original = {"provider": "openai", "model": "gpt-6.2-sol", "thinking": "high"}
+    switched = {"provider": "anthropic", "model": "claude-sonnet-4-6", "thinking": "low"}
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.", chat_model=original)["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 0
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    first = launch["activation_id"]
+    transcript = _saved_chat(tmp_path, first)
+    assert {key: launch["model_config"][key] for key in original} == original
+
+    # The running web process ingests the verified Pi switch. Keep the existing
+    # WatchService bound through both parking and waking the conversation.
+    rig.web.append_runner_event(
+        first,
+        {
+            "type": "chat_model_changed",
+            "activation_id": first,
+            "sequence": rig.web.session(first)["runner_cursor"] + 1,
+            "chat_model": switched,
+        },
+    )
+    rig.runners.summaries[first]["phase"] = "running"
+    rig.settle(first)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(first)["status"] == "hibernating"
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(first)["status"] == "hibernated"
+
+    rig.web.queue_session_message(job, first, "wake-after-model-switch", "Continue with the adapter.", [])
+    rig.tick(3, service, sweep=False)
+    _, resumed = rig.runners.launched
+    assert resumed["worker_session_root"] == first
+    assert resumed["worker_pi_session_id"] == transcript.stem.split("_")[-1]
+    assert {key: resumed["model_config"][key] for key in switched} == switched
+
+
 @pytest.mark.parametrize(
     "scenario", ["wake", "changed_tip", "failed_launch", "lost_before_input", "lost_after_input", "lost_changed_tip"]
 )

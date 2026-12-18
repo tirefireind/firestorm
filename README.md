@@ -111,6 +111,15 @@ Open **Fish tanks** from the sidebar to try a room with 2–5 named participants
 
 A director message gives the floor to the named `@mentions` (case-insensitive), or to the whole roster if there are none. Unknown names are rejected rather than silently broadcasting. Each selected fish sees the original director prompt and the shared posts it hasn't seen; agent mentions never schedule turns. Long histories are paged, and partial reads leave the cursor unchanged. The floor proceeds in roster order for at most the configured number of rounds (default two), or settles early if nobody contributes. Replying exactly `[PASS]` or `pass` passes. **+1 round** extends a settled prompt with the same participants; **Stop** cancels the current floor and discards pending turns. New director prompts are accepted once the room is idle.
 
+## Live session commands
+
+Use `/help` in a running console to see its commands, including the extensions, prompt templates and skills loaded by that Pi session. These commands are not offered when composing a new session’s opening task. `/status` reports the current session activity. On a prime, `/goal <new goal>` restates the goal and starts a fresh head; `/subgoal` lists, adds, removes or clears numbered subgoals without replacing the head.
+
+- `/model` shows Pi’s active model and effort. `/model provider/model [effort]` switches an idle session and reports what Pi actually accepted. With no effort argument, Firestorm reapplies the old effort; Pi can clamp it to a level the new model supports. The verified selection becomes the launch override for a configured conversation or prime head, including on resume. Switching an individual worker does not change its storm’s head configuration.
+- `/compact` asks idle Pi to compact the active context without starting a chat turn. This can make a model call to summarize the context. Firestorm does not expose Pi’s `new_session` as `/clear`, because changing Pi’s session identity would break Firestorm’s resume tracking. Start a separate conversation for a clean context.
+
+Already-running Pi runners from before slash dispatch must be replaced before they can run runner-side commands. Firestorm rejects those commands on older runners instead of forwarding them as chat.
+
 ## Operations & Local Releases
 
 - **Latency diagnostics:** [SQLite timing logs and Prometheus HTTP metrics](docs/latency.md).

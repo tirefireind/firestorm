@@ -1885,7 +1885,9 @@ def test_firestorm_notice_uses_pi_extension_and_legacy_wake_is_distinct(tmp_path
         await host._on_pi_event({"type": "agent_settled"})
         assert host.driver_summary()["pending_messages"] is False
         # Other slash commands that finish on acknowledgement do not hold the runner open.
-        assert (await host.send_message({"command_id": "other", "message": "/inspect"}))["status"] == "accepted"
+        assert (await host.send_message({"command_id": "other", "message": "/inspect"}, pi_slash=True))[
+            "status"
+        ] == "accepted"
         assert host.driver_summary()["pending_messages"] is False
         assert RunnerHost(**host_args).driver_summary()["pending_messages"] is False
         assert host.request_stop_after_settled("stop:notice-test")["status"] == "accepted"

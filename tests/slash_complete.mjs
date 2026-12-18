@@ -4,7 +4,7 @@ import {test} from 'node:test';
 
 // Browser ES module, loaded without a package.json or npm dependencies in the test runfiles.
 const js = await readFile(new URL('../src/firestorm/static/slash_complete.js', import.meta.url));
-const {attachSlashComplete, filterCommands, slashToken} = await import(`data:text/javascript;base64,${js.toString('base64')}`);
+const {attachSlashComplete, filterCommands, sendSessionMessage, slashToken} = await import(`data:text/javascript;base64,${js.toString('base64')}`);
 const catalog = [
   {name: '/clear', insert: '/clear ', kind: 'command', description: 'Clear the conversation'},
   {name: '/compact', insert: '/compact ', kind: 'command', description: 'Compress context history'},
@@ -74,7 +74,8 @@ test('slash only triggers at a token boundary; prefixes rank ahead of descriptio
   assert.equal(slashToken('foo/bar', 7, 7), null);
   assert.equal(slashToken('//', 2, 2), null);
   assert.equal(slashToken('/com', 2, 4), null);
-  assert.deepEqual(slashToken('look\n/CoMPact later', 10, 10), {start: 5, end: 13, query: 'comp'});
+  assert.equal(slashToken('look\n/CoMPact later', 10, 10), null);
+  assert.deepEqual(slashToken('  /CoMPact later', 7, 7), {start: 2, end: 10, query: 'comp'});
   assert.deepEqual(filterCommands(catalog, 'compress'), [catalog[1]]);
   assert.deepEqual(filterCommands(catalog, 'tri'), [catalog[2]]);
   assert.deepEqual(filterCommands(catalog, 'cont'), [catalog[1]]);
@@ -83,7 +84,7 @@ test('slash only triggers at a token boundary; prefixes rank ahead of descriptio
 
 test('arrows wrap and Tab inserts the active option without losing surrounding text', () => {
   const c = composer();
-  c.type('See / leftover', 5);
+  c.type('  / leftover', 3);
   assert.equal(c.menu.hidden, false);
   assert.equal(c.selected().children[0].textContent, '/clear');
   assert.equal(c.key('ArrowUp'), true);
@@ -94,8 +95,8 @@ test('arrows wrap and Tab inserts the active option without losing surrounding t
   assert.equal(c.key('ArrowDown'), true);
   assert.equal(c.selected().children[0].textContent, '/compact');
   assert.equal(c.key('Tab'), true);
-  assert.equal(c.field.value, 'See /compact leftover');
-  assert.equal(c.field.selectionStart, 'See /compact '.length);
+  assert.equal(c.field.value, '  /compact leftover');
+  assert.equal(c.field.selectionStart, '  /compact '.length);
   assert.equal(c.menu.hidden, true);
   assert.equal(c.field.attrs.has('aria-activedescendant'), false);
 });
@@ -131,4 +132,22 @@ test('click accepts, and a refreshed catalog displays the newly scoped skills', 
   option.dispatchEvent(new Event('click'));
   assert.equal(c.field.value, '/cleanup after');
   assert.equal(c.menu.hidden, true);
+});
+
+test('the composer sends every command unchanged to one host endpoint and preserves its feedback', async () => {
+  const attempts = [];
+  const request = async (url, init) => {
+    attempts.push([url, init]);
+    return {ok: false, json: async () => ({error: 'Pi is busy', chat_model: {model: 'old'}})};
+  };
+  for (const message of ['/compact', '/clear', '/model openai/new', '/status', '/help', '/goal new',
+    '/subgoal list', '/inspect', '/skill:triage', '//model literal', 'ordinary chat']) {
+    const result = await sendSessionMessage('sess/id', message, [], 'key', request);
+    const [url, init] = attempts.pop();
+    assert.equal(url, '/api/sessions/sess%2Fid/messages');
+    assert.equal(init.method, 'POST');
+    assert.deepEqual(JSON.parse(init.body), {message, idempotency_key: 'key', attachments: []});
+    assert.deepEqual(result, {ok: false, body: {error: 'Pi is busy', chat_model: {model: 'old'}}});
+    assert.equal(attempts.length, 0); // No fallback after rejection.
+  }
 });

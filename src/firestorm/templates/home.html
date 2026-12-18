@@ -60,7 +60,7 @@
 </form></dialog>
 {% endif %}
 {% endblock %}
-{% block scripts %}{% if project is not none %}<script type="module" src="/app/slash_complete.js"></script>{% endif %}
+{% block scripts %}
 <script src="/app/composer.js"></script><script>
 (() => {
   const coldForm = document.querySelector('#cold-boot-project-form');

@@ -39,7 +39,8 @@ from firestorm.instance import load_policy, packaged_policy
 from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field, label_filters, label_record
 from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
-from firestorm.pr_events import location, reason as event_reason
+from firestorm.pr_events import location
+from firestorm.pr_events import reason as event_reason
 from firestorm.projects import describe
 from firestorm.runtime.journal import retired_command_outcomes
 from firestorm.schema import prepare
@@ -825,6 +826,38 @@ class Store:
             return None
         return {"tokens": tokens, "context_window": window, "percent": tokens * 100 / window, "source": "last_response"}
 
+    def _persist_head_chat_model(self, session: dict[str, Any], choice: Any) -> None:
+        """Apply a verified model change in journal order, in the same transaction as its replay cursor."""
+        if session["persona"] not in ("supervisor", INTERACTIVE_IMPLEMENTER):
+            return  # A worker's model must not become the head's launch override.
+        try:
+            choice = validate_chat_model(choice)
+        except ValueError:
+            return
+        job_id = session["job_id"]
+        if any(
+            row["persona"] == session["persona"]
+            and row["task_ref"] == session["task_ref"]
+            and (row["started_at"], row["id"]) > (session["started_at"], session["id"])
+            for row in self.sessions(job_id)
+        ):
+            return  # A late replay from a replaced head is historical evidence only.
+        if launch := self.conversation_configuration(job_id):
+            if launch["options"].get("chat_model") != choice:
+                conversation = self.conversation_for_job(job_id)
+                launch["options"]["chat_model"] = choice
+                # The live dispatcher rebinds launch settings by revision, including on hibernation wake.
+                launch["revision"] += 1
+                self.q.update_conversation_launch(id=conversation["id"], launch=json.dumps(launch))
+        elif session["persona"] == "supervisor" and (config := self.storm_configuration(job_id)):
+            if config["options"].get("chat_model") != choice:
+                self.wq.revise_storm_configuration(
+                    job_id=job_id,
+                    expected_revision=config["revision"],
+                    options=json.dumps({**config["options"], "chat_model": choice}),
+                    note=f"Director switched the live head model via /model ({session['id']})",
+                )
+
     def latest_chat_model(self, activation_id: str) -> dict[str, str | None] | None:
         row = self.uq.latest_chat_model(activation_id=activation_id)
         return asdict(row) if row else None
@@ -906,6 +939,8 @@ class Store:
             self.envelopes.observe(
                 session_id, event, resident=session["persona"] in {"supervisor", INTERACTIVE_IMPLEMENTER}
             )
+            if event["type"] == "chat_model_changed":
+                self._persist_head_chat_model(session, event.get("chat_model"))
             if event["type"] == "agent_start" and session["ended_at"]:
                 # Late journal replay must not re-open a dead actor's envelope.
                 self.uq.finish_plan_activation(activation_id=session_id, ended_at=timestamp(session["ended_at"]))

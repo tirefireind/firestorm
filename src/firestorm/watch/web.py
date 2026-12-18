@@ -24,6 +24,7 @@ from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SOURCE_ROLES
 from firestorm.bundles.reconcile import project_direction_source
 from firestorm.chat_models import validate_chat_model
+from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
 from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
@@ -584,6 +585,9 @@ def watch_routes(
         try:
             body = await request.json()
             app = runtime()
+            task = body["task"]
+            if isinstance(task, str) and slash_command(task):
+                raise ValueError("Start a session with a task, then run slash commands in its console.")
             chat_model = body.get("chat_model")
             if chat_model is not None:
                 chat_model = validate_chat_model(chat_model)
@@ -592,7 +596,7 @@ def watch_routes(
                     raise ValueError("The selected model is unavailable in Pi")
             made = commands.create_agent(
                 app.store,
-                task=body["task"],
+                task=task,
                 readable=body.get("readable") or [],
                 project=body.get("project"),
                 mode=body.get("mode") or "implementer",

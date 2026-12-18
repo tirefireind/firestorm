@@ -30,6 +30,19 @@ def validate_chat_model(choice: Any) -> dict[str, str]:
     return dict(choice)
 
 
+MODEL_USAGE = "Usage: /model provider/model [effort] (" + ", ".join(EFFORT_LEVELS) + ")."
+
+
+def parse_model_switch(arguments: str) -> tuple[str, str, str | None]:
+    words = arguments.split()
+    if len(words) not in (1, 2):
+        raise ValueError(MODEL_USAGE)
+    provider, _, model = words[0].partition("/")
+    effort = words[1] if len(words) == 2 else None
+    validate_chat_model({"provider": provider, "model": model, "thinking": effort or "off"})
+    return provider, model, effort
+
+
 def pi_chat_model(state: Any) -> dict[str, str | None] | None:
     model = state.get("model") if isinstance(state, dict) else None
     if not isinstance(model, dict):
