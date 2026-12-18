@@ -5,6 +5,7 @@
     <button id="load-earlier" type="button" {% if not session_pane.has_earlier %}hidden{% endif %}>↑ Load earlier events</button>
     <p id="tool-count" class="delivery" hidden></p>
     <div id="pending-tools" aria-label="Pending tool calls" hidden></div>
+    {% if conversation_waits is defined %}{{ conversation_waits }}{% endif %}
   </div>
   <button id="jump-bottom" class="jump-bottom" type="button" aria-label="Jump to bottom" title="Jump to bottom" hidden>
     <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"
@@ -663,6 +664,7 @@ form.addEventListener('submit',async event=>{
 });
 {% endif %}
 return {
+ withLogScroll,
  archive() {
   if (archived) return;
   archived = true;

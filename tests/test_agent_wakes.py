@@ -446,8 +446,13 @@ def test_waits_api_and_conversation_page_show_only_current_waits(rig):
     assert [row["id"] for row in waits["pending_timers"]] == [timer["wake_id"]]
     assert [row["id"] for row in waits["pending_consultations"]] == [cid]
     rendered = client.get(page).text
-    assert 'id="conversation-waits">' in rendered and "Waiting on…" in rendered
-    assert 'href="/conversations/child"' in rendered and "Recheck deployment" in rendered
+    log, _ = rendered.split('<button id="jump-bottom"', 1)
+    log = log.split('<div id="events" class="chat-log"', 1)[1]
+    tools, panel = log.split('id="conversation-waits">', 1)
+    assert 'id="pending-tools"' in tools
+    assert panel.rsplit("</details>", 1)[1].strip() == "</div>"
+    assert "Waiting on…" in panel
+    assert 'href="/conversations/child"' in panel and "Recheck deployment" in panel
     store.close_conversation("child")
     store.close_conversation("legacy-child")
     store.set_job_state(storm, "done")

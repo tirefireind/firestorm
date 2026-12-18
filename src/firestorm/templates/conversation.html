@@ -44,6 +44,7 @@
   <p class="muted">Promotion is unavailable for local-only forks until autonomous Git is isolated.</p>
   {% endif %}
 <p id="conversation-status" class="muted" role="status" hidden></p>
+{% set conversation_waits %}
 <details class="conversation-waits" id="conversation-waits"{% if not (waits.values()|select|list) %} hidden{% endif %}>
   <summary><strong>Waiting on…</strong> <span id="wait-summary"></span></summary>
   <ul id="wait-details">
@@ -53,10 +54,12 @@
     {% for item in waits.auto_wakes %}<li>{% if item.url %}<a href="{{ item.url }}">{{ item.title }}</a>{% else %}{{ item.title }}{% endif %} · {{ item.phase }}</li>{% endfor %}
   </ul>
 </details>
+{% endset %}
 {% if session_pane %}
 {% include "session_pane.html" %}
-{% elif not closed %}
-<p class="muted">Waiting for an agent.</p>
+{% else %}
+{% if not closed %}<p class="muted">Waiting for an agent.</p>{% endif %}
+{{ conversation_waits }}
 {% endif %}
 {% endblock %}
 {% block scripts %}
@@ -200,8 +203,11 @@ function updateWaits(next) {
   for (const timer of waits.pending_timers) add({title: timer.reason}, new Date(timer.wake_at).toLocaleString());
   for (const question of waits.pending_consultations) add(question, 'awaiting owner');
   for (const watch of waits.auto_wakes) add(watch, watch.phase);
-  waitDetails.replaceChildren(...rows);
-  updateWaitSummary();
+  const render = () => {
+    waitDetails.replaceChildren(...rows);
+    updateWaitSummary();
+  };
+  {% if session_pane %}sessionPane.withLogScroll(render);{% else %}render();{% endif %}
 }
 updateWaitSummary();
 setInterval(() => { if (waits.pending_timers.length) updateWaitSummary(); }, 5000);
