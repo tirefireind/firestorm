@@ -5,21 +5,75 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
+import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 TARGETS = ("migrate", "firestorm", "dispatch", "runner", "firestorm-mcp", "activate_release")
 ROOT = Path(__file__).resolve().parents[3]
+# Written into every staged release: the source it was built from and the content digest
+# that lets an auto-deployer tell whether a new trunk commit changed Firestorm at all.
+METADATA = "RELEASE.json"
+
+# A long-running deployer digests the same unchanged files on every trunk commit.
+_HASHES: dict[tuple[int, int, int, int], bytes] = {}
 
 
-def stage(destination: Path, build: Path) -> None:
+def file_hash(path: Path) -> bytes:
+    """Content hash of a file, or of a directory's files by relative path (symlinks followed).
+
+    A release is staged with symlinks resolved, so following them here keeps Bazel's tree
+    and its staged copy at one digest.
+    """
+    if path.is_dir():
+        digest = hashlib.sha256()
+        for parent, directories, files in os.walk(path, followlinks=True):
+            directories.sort()
+            for name in sorted(files):
+                child = Path(parent, name)
+                digest.update(f"{child.relative_to(path)}\0".encode())
+                digest.update(file_hash(child))
+        return digest.digest()
+    stat = path.stat()
+    key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if key not in _HASHES:
+        digest = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1 << 20), b""):
+                digest.update(chunk)
+        _HASHES[key] = digest.digest()
+    return _HASHES[key]
+
+
+def release_digest(directory: Path, targets: tuple[str, ...] = TARGETS) -> str:
+    """Hash every launcher and runfile by logical path and content.
+
+    The same value comes out of Bazel's output tree and of a release staged from it: it
+    ignores where the files live, so two builds of different commits that produce the same
+    Firestorm are recognisably the same release.
+    """
+    digest = hashlib.sha256()
+    for target in targets:
+        digest.update(f"launcher\0{target}\0".encode())
+        digest.update(file_hash(directory / target))
+        lines = (directory / f"{target}.runfiles_manifest").read_text().splitlines()
+        for line in sorted(lines):
+            logical, _, path = line.partition(" ")
+            digest.update(f"runfile\0{target}\0{logical}\0".encode())
+            # An empty target stands for an empty file Bazel created in the runfiles tree.
+            digest.update(file_hash(Path(path)) if path else hashlib.sha256(b"").digest())
+    return digest.hexdigest()
+
+
+def build(build: Path, root: Path = ROOT, flags: tuple[str, ...] = ()) -> Path:
+    """Build the release targets in the private output base; return the launcher directory."""
     links = build / "links"
-    links.mkdir(exist_ok=True)
-    source = links / "bin/projects/firestorm"
-    staging = destination.with_name(f".{destination.name}.staging-{os.getpid()}")
+    links.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
             "bazel",
@@ -27,11 +81,28 @@ def stage(destination: Path, build: Path) -> None:
             "build",
             "--remote_download_all",
             f"--symlink_prefix={links}/",
+            *flags,
             *(f"//projects/firestorm:{target}" for target in TARGETS),
         ],
-        cwd=ROOT,
+        cwd=root,
         check=True,
     )
+    return links / "bin/projects/firestorm"
+
+
+def source_revision(root: Path = ROOT) -> dict[str, object]:
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+    try:
+        return {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
+    except (OSError, subprocess.CalledProcessError):
+        return {"commit": None, "dirty": None}
+
+
+def stage(destination: Path, build_dir: Path, root: Path = ROOT, metadata: dict | None = None) -> None:
+    source = build(build_dir, root)
+    staging = destination.with_name(f".{destination.name}.staging-{os.getpid()}")
     staging.mkdir(mode=0o700)
     try:
         copied_files: dict[Path, Path] = {}
@@ -77,29 +148,48 @@ def stage(destination: Path, build: Path) -> None:
         }
         for target in TARGETS:
             subprocess.run([str(staging / target), "--help"], check=True, stdout=subprocess.DEVNULL, env=launcher_env)
+        record = {
+            "source": source_revision(root),
+            "digest": release_digest(staging),
+            "staged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            **(metadata or {}),
+        }
+        (staging / METADATA).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         for target in TARGETS:
             manifest_path = staging / f"{target}.runfiles_manifest"
             manifest_path.write_text(manifest_path.read_text().replace(str(staging), str(destination)))
         staging.rename(destination)
-    except Exception:
+    except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+
+def locked_stage(destination: Path, build_dir: Path, root: Path = ROOT, metadata: dict | None = None) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    # Unrelated Bazel builds must not replace launcher or runfiles inputs while we copy them.
+    with (build_dir / "stage.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if destination.exists():
+            raise FileExistsError(f"release already exists: {destination}")
+        stage(destination, build_dir, root, metadata)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="new release directory; must not exist")
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=ROOT / ".tmp/firestorm-release-build",
+        help="private Bazel output base and symlink root (default: %(default)s)",
+    )
     args = parser.parse_args()
     destination = args.destination.expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # Unrelated Bazel builds must not replace launcher or runfiles inputs while we copy them.
-    build = ROOT / ".tmp/firestorm-release-build"
-    build.mkdir(parents=True, exist_ok=True)
-    with (build / "stage.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if destination.exists():
-            parser.error(f"release already exists: {destination}")
-        stage(destination, build)
+    try:
+        locked_stage(destination, args.build_dir.expanduser().resolve())
+    except FileExistsError as exc:
+        parser.error(str(exc))
     print(destination)
     return 0
 

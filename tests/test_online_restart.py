@@ -1,6 +1,8 @@
 """The online-restart check must detect session loss even if a PID is reused."""
 
+import fcntl
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,6 +63,32 @@ def test_release_switches_all_launcher_paths_and_rolls_back_a_failed_web_start(t
         release.activate("storm", env, candidate, probe, 1)
         assert actions == [("preflight", candidate), ("stop", previous), ("web", candidate), ("dispatch", candidate)]
     assert not rollback.exists()
+
+
+@pytest.mark.parametrize(("lock_held", "status"), [(True, 75), (False, 1)])
+def test_release_cli_reserves_tempfail_for_lock_contention(tmp_path, monkeypatch, capsys, lock_held, status):
+    env = tmp_path / "storm.env"
+    env.write_text(
+        f"FIRESTORM_INSTANCE_ROOT={tmp_path}\nFIRESTORM_CONFIG={tmp_path / 'dispatch.json'}\n"
+        f"FIRESTORM_TMUX_SOCKET={tmp_path / 'tmux.sock'}\n"
+        + "".join(f"FIRESTORM_{key}_BIN={tmp_path / 'r1' / name}\n" for key, name in release.LAUNCHERS.items())
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["activate_release", "storm", str(tmp_path / "r2"), "--url=http://localhost/", f"--env-file={env}"]
+    )
+
+    def preflight(_release):
+        assert not lock_held
+        raise BlockingIOError("Resource temporarily unavailable in preflight")
+
+    monkeypatch.setattr(release, "preflight", preflight)
+    with (tmp_path / "release.lock").open("a") as lock:
+        if lock_held:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(SystemExit) as exc:
+            release.main()
+    assert exc.value.code == status
+    assert ("release.lock" if lock_held else "in preflight") in capsys.readouterr().err
 
 
 def test_online_restart_reconnects_durable_websocket_feeds(monkeypatch):
