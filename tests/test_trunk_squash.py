@@ -9,6 +9,7 @@ import pytest
 from test_bundle_binding import PROJECT, _merge_pull, _merge_watch
 from watch_rig import NOW, FakeForgejo, sha
 
+from firestorm.bundles import stormfile
 from firestorm.bundles.replay import replay_stormfile
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
@@ -403,6 +404,79 @@ def test_multi_grant_env_admits_each_matching_campaign(tmp_path):
     approve(rig.forgejo, pr)
     sweep(rig, watch)
     assert merger.merged == [(pr.number, pr.head_sha)]
+
+
+@pytest.mark.parametrize("legacy_pin", [False, True], ids=["current-pin", "legacy-pin"])
+def test_wildcard_owner_grant_admits_standalone_claude_pr_on_namespace_prefix(tmp_path, monkeypatch, legacy_pin):
+    if legacy_pin:
+        # Build and apply a bundle using the Landing schema before chat ownership was exposed.
+        resolve_label = stormfile.resolve_label
+        label = "@firestorm//defs:landing.star"
+        source = resolve_label(label, tmp_path / "Stormfile").read_text()
+        legacy = tmp_path / "legacy_landing.star"
+        legacy.write_text(source.replace("    owner_is_conversation = False,\n", ""))
+
+        def resolve_pinned_label(name, *args, **kwargs):
+            return legacy if name == label else resolve_label(name, *args, **kwargs)
+
+        monkeypatch.setattr(stormfile, "resolve_label", resolve_pinned_label)
+
+    wildcard = RULE | {"owner": "*", "head_prefixes": ["arrdem/"]}
+    grant = LandingGrant.from_env({GRANT_ENV: json.dumps(wildcard)})
+    assert grant is not None
+    facts = {
+        "repo": RULE["repo"],
+        "job": RULE["job"],
+        "owner": "",
+        "reviewer": RULE["reviewer"],
+        "author": RULE["author"],
+        "base_ref": RULE["base"],
+        "head_ref": "arrdem/standalone-feature",
+    }
+    assert grant.admits(facts)
+    assert grant.admits(facts | {"owner": "conv-abc-1234"})
+    assert not grant.admits(facts | {"author": "someone-else"})
+    assert not grant.admits(facts | {"head_ref": "other/standalone-feature"})
+
+    # Watch-level: ownerless PR lands under wildcard grant, while storm-owned delivery=director PR stays held.
+    standalone = _merge_pull(38, base_ref="trunk", head_ref="arrdem/standalone-feature")
+    rig, watch, pr, merger = setup(
+        tmp_path / "standalone",
+        policy="affirmative",
+        mode="director",
+        rule=wildcard,
+        pr=standalone,
+        owned=False,
+    )
+    rig.forgejo.pulls[pr.number] = pr
+    approve(rig.forgejo, pr)
+    sweep(rig, watch)
+    fields = watch.bound.landing_chart.observation_fields
+    assert ("owner_is_conversation" in fields) == (not legacy_pin)
+    assert merger.merged == [(pr.number, pr.head_sha)]
+
+    rig2, watch2, pr2, merger2 = setup(
+        tmp_path / "storm-director", policy="affirmative", mode="director", rule=wildcard
+    )
+    rig2.forgejo.pulls[pr2.number] = pr2
+    approve(rig2.forgejo, pr2)
+    sweep(rig2, watch2)
+    assert merger2.merged == []
+    scope_facts = traces(watch2, pr2, phase="scope")["facts"]
+    if legacy_pin:
+        assert "owner_is_conversation" not in scope_facts
+    else:
+        assert scope_facts["owner_is_conversation"] is False
+
+    # After "Take over in chat" (demote_storm), the same sv-* owner becomes a conversation and squashes.
+    rig2.web.demote_storm(RULE["owner"])
+    sweep(rig2, watch2, after=1)
+    assert merger2.merged == [(pr2.number, pr2.head_sha)]
+    settled_facts = traces(watch2, pr2, phase="settled")["facts"]
+    if legacy_pin:
+        assert "owner_is_conversation" not in settled_facts
+    else:
+        assert settled_facts["owner_is_conversation"] is True
 
 
 @pytest.mark.parametrize(

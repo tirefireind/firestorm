@@ -84,10 +84,11 @@ class LandingGrant:
         if row["author"].casefold() == row["landing_login"].casefold() and row["author"] != row["landing_login"]:
             raise ValueError
         prefixes = row["head_prefixes"]
+        prefix_re = r"[\w-]+/([\w/-]*\w-)?" if row["owner"] == "*" else r"[\w-]+/[\w/-]*\w-"
         if (
             not isinstance(prefixes, list)
             or not prefixes
-            or not all(isinstance(p, str) and re.fullmatch(r"[\w-]+/[\w/-]*\w-", p, re.ASCII) for p in prefixes)
+            or not all(isinstance(p, str) and re.fullmatch(prefix_re, p, re.ASCII) for p in prefixes)
         ):
             raise ValueError
         return cls(**(row | {"head_prefixes": tuple(prefixes)}))
@@ -119,14 +120,13 @@ class LandingGrant:
         return matches[0] if len(matches) == 1 else None
 
     def admits(self, facts: dict[str, Any]) -> bool:
-        return (facts["repo"], facts["job"], facts["owner"], facts["reviewer"], facts["author"], facts["base_ref"]) == (
-            self.repo,
-            self.job,
-            self.owner,
-            self.reviewer,
-            self.author,
-            self.base,
-        ) and facts["head_ref"].startswith(self.head_prefixes)
+        owner_ok = self.owner == "*" or facts["owner"] == self.owner
+        return (
+            owner_ok
+            and (facts["repo"], facts["job"], facts["reviewer"], facts["author"], facts["base_ref"])
+            == (self.repo, self.job, self.reviewer, self.author, self.base)
+            and facts["head_ref"].startswith(self.head_prefixes)
+        )
 
 
 @dataclass(frozen=True)
@@ -200,6 +200,7 @@ class ProtectedLanding:
         web = watch.service.web_store
         row = web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
         owner = row.owner_job_id if row and (row.head_ref, row.base_ref) == (pr.head_ref, pr.base_ref) else ""
+        owner_is_conversation = bool(owner and web.conversation_for_job(owner))
         delivery, owner_policy = self._delivery(owner)
         labels = sorted({_label(label) for label in pr.labels})
         hold_labels = {
@@ -224,6 +225,7 @@ class ProtectedLanding:
             "base_ref": pr.base_ref,
             "base_sha": pr.base_sha,
             "owner": owner,
+            "owner_is_conversation": owner_is_conversation,
             "delivery": delivery,
             "owner_policy": owner_policy,
             "open": pr.state == "open" and not pr.merged,
@@ -321,7 +323,7 @@ class ProtectedLanding:
                 latest[user] = review
         return latest.get(facts["reviewer"].casefold()), any(r["state"] == "REQUEST_CHANGES" for r in latest.values())
 
-    def _safe(self, pr: PullRequest, facts: dict[str, Any], now: datetime) -> bool:
+    def _safe(self, pr: PullRequest, facts: dict[str, Any], now: datetime, *, grant: LandingGrant) -> bool:
         """Mandatory effect fences, independent of what the chart considers ready."""
         watch, config = self.watch, self.watch.config
         approval, objection = self._verdicts(facts, facts["reviews"])
@@ -331,7 +333,10 @@ class ProtectedLanding:
             and config.id == watch.service.job_id
             and not facts["dry_run"]
             and not facts["handoff"]
-            and facts["delivery"] == "review-watch"
+            and (
+                facts["delivery"] == "review-watch"
+                or (grant.owner == "*" and (not facts["owner"] or facts["owner_is_conversation"]))
+            )
             and pr.head_repo == pr.base_repo == config.repo
             and pr.base_ref == config.trusted_ref
             and bool(SHA.fullmatch(pr.head_sha) and SHA.fullmatch(pr.base_sha) and pr.head_sha != pr.base_sha)
@@ -375,17 +380,21 @@ class ProtectedLanding:
         grant = LandingGrant.matching_from_env(service.environ, observed)
         if grant is None:
             return None, "No operator grant for the requested landing"
-        if not self._safe(pr, observed, now):
+        if not self._safe(pr, observed, now, grant=grant):
             return None, "Protected landing safety fence denied the request"
         use_author = grant.landing_login == grant.author
         token = service.environ.get("FIRESTORM_AUTHOR_TOKEN" if use_author else LANDING_TOKEN_ENV)
-        if not token or token == watch.token or (not use_author and token == service.environ.get("FIRESTORM_AUTHOR_TOKEN")):
+        if (
+            not token
+            or token == watch.token
+            or (not use_author and token == service.environ.get("FIRESTORM_AUTHOR_TOKEN"))
+        ):
             return None, "Missing or conflicting credential for the granted landing principal"
         merger = service.forge(watch.config, token)
         if merger.whoami() != grant.landing_login:
             return None, "Landing credential does not match the granted landing principal"
         live, fresh = self._observe(pr, handoff=observed["handoff"])
-        if fresh != observed or not self._safe(live, fresh, now):
+        if fresh != observed or not self._safe(live, fresh, now, grant=grant):
             return None, "Landing evidence changed; re-evaluate on the next sweep"
         forge = watch.forgejo
         if (
@@ -421,7 +430,13 @@ class ProtectedLanding:
         target = service.bound.target or {}
 
         def decide(facts: dict[str, Any], phase: str) -> dict[str, Any]:
-            result = chart.decide(facts)
+            # An already-applied bundle may pin the older, strict Landing record.
+            # Keep the full facts for the host's effect fences.
+            observation = facts
+            fields = chart.observation_fields
+            if fields is not None and "owner_is_conversation" not in fields:
+                observation = {key: value for key, value in facts.items() if key != "owner_is_conversation"}
+            result = chart.decide(observation)
             service.store.record_decision(
                 service.job_id,
                 f"pr:{pr.number}",
