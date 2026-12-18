@@ -220,20 +220,25 @@ class ReviewCheckout:
         )
 
     def merges_cleanly(self, base_sha: str, head_sha: str) -> bool | None:
-        """Check exact commits in the mirror without changing a ref, index, or worktree."""
+        """Check an exact pair without moving refs or touching the index or worktree.
+
+        Return None if Git could not establish whether the pair merges.
+        """
         pair = (base_sha, head_sha)
         if pair in self._merge_checks:
             return self._merge_checks[pair]
         if not all(_COMMIT_ID.fullmatch(sha) for sha in pair):
             return None
-        # The quiet command can return 1 for a missing commit as well as a conflict.
         if self.local_pull(head_sha, base_sha) is None:
             return None
         try:
-            result = self._git_process("merge-tree", "--write-tree", "--quiet", base_sha, head_sha)
+            # Git 2.56.1 can miss conflicts with --quiet. --no-messages still
+            # computes and reports the result tree, even for a conflicted merge.
+            result = self._git_process("merge-tree", "--write-tree", "--no-messages", base_sha, head_sha)
         except CheckoutError:
             return None
-        if result.returncode not in (0, 1):
+        tree, _, _ = result.stdout.partition("\n")
+        if result.returncode not in (0, 1) or result.stderr or not _COMMIT_ID.fullmatch(tree):
             return None
         clean = result.returncode == 0
         if len(self._merge_checks) >= _MERGE_CACHE_SIZE:

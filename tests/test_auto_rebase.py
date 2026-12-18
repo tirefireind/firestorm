@@ -52,7 +52,7 @@ def commit(path: Path, name: str, content: str) -> str:
 class Rig:
     def __init__(
         self, tmp_path: Path, *, conflict: bool = False, observe_base: bool = True, advance: bool = True,
-        method: str = "fast-forward-only", exclude_labels: tuple[str, ...] = (),
+        method: str = "fast-forward-only", exclude_labels: tuple[str, ...] = (), nested_merge: bool = False,
     ) -> None:
         host = tmp_path / "forge"
         self.remote = host / "o" / "r.git"
@@ -61,13 +61,21 @@ class Rig:
         self.writer.mkdir()
         git(self.remote, "init", "--bare", "--initial-branch=trunk")
         git(self.writer, "init", "--initial-branch=trunk")
+        if nested_merge:
+            # Both branches edit this file, but at disjoint lines: it should auto-merge.
+            (self.writer / "unrelated").mkdir()
+            commit(self.writer, "unrelated/independent", "1\n2\n3\n4\n5\n")
         self.fork = commit(self.writer, "shared", "common\n")
         git(self.writer, "switch", "-c", HEAD)
         self.head = commit(self.writer, "shared" if conflict else "head", "feature\n")
+        if nested_merge:
+            self.head = commit(self.writer, "unrelated/independent", "head\n2\n3\n4\n5\n")
         git(self.writer, "switch", "-c", BASE, "trunk")
         self.base = self.fork
         if not observe_base:
             self.base = commit(self.writer, "shared" if conflict else "base", "integration\n")
+            if nested_merge:
+                self.base = commit(self.writer, "unrelated/independent", "1\n2\n3\n4\nbase\n")
         git(self.writer, "push", str(self.remote), "trunk", HEAD, BASE, f"{HEAD}:refs/pull/12/head")
         self.pr = pull(12, base_ref=BASE, base_sha=self.base, head_ref=HEAD, head_sha=self.head)
         self.forge = FakeForgejo([self.pr])
@@ -617,18 +625,63 @@ def test_structured_merge_rebase_rejection(tmp_path: Path, monkeypatch, method, 
         assert not rig.events()
 
 
-@pytest.mark.parametrize("local_mergeability", [True, None])
-def test_unconfirmed_forge_mergeability_does_not_trigger_rewrite_or_merge(tmp_path: Path, local_mergeability) -> None:
-    rig = Rig(tmp_path, method="squash")
+@pytest.mark.parametrize("conflict", [False, True], ids=["behind-clean", "conflict"])
+def test_sweep_routes_only_real_git_conflicts(tmp_path: Path, conflict: bool) -> None:
+    # Git 2.56.1 --quiet can miss the conflict in shared when another path auto-merges.
+    rig = Rig(tmp_path, observe_base=False, method="squash", nested_merge=True, conflict=conflict)
     rig.forge.pulls[rig.pr.number] = replace(rig.pr, mergeable=False)
-    rig.forge.review(rig.pr.number, rig.forge.login, "APPROVED", rig.head)
+    rig.approve()
+    rig.forge.ci_states[rig.head] = "success"
     rig.register_owner("topic-owner")
-    if local_mergeability is None:
-        rig.checkout.pull_merges_cleanly = lambda *_a: None
+    assert git(rig.remote, "merge-base", rig.base, rig.head) == rig.fork != rig.base
+
     rig.sweep()
-    assert rig.remote_head(HEAD) == rig.head
-    assert not rig.events() and not rig.forge.merged
-    assert not rig.service.web_store.q.outstanding_pr_repairs(repo=rig.service.config.repo_key).fetchall()
+
+    repairs = rig.service.web_store.q.outstanding_pr_repairs(repo=rig.service.config.repo_key).fetchall()
+    if conflict:
+        [repair] = repairs
+        assert (repair.owner_job_id, repair.state, repair.base_sha, repair.head_sha) == (
+            "topic-owner", "queued", rig.base, rig.head,
+        )
+        rig.sweep(60)
+        assert rig.service.web_store.q.outstanding_pr_repairs(repo=rig.service.config.repo_key).fetchall() == [repair]
+    else:
+        assert rig.checkout.merges_cleanly(rig.base, rig.head) is True
+        assert not repairs and not rig.events()
+    assert not rig.forge.merged
+    assert (rig.remote_head(BASE), rig.remote_head(HEAD)) == (rig.base, rig.head)
+
+
+@pytest.mark.parametrize("returncode", [None, 0, 1, 128], ids=["timeout", "missing-tree", "ambiguous-one", "fatal"])
+def test_sweep_defers_indeterminate_git_observation_until_same_pair_recovers(
+    tmp_path: Path, monkeypatch, returncode: int | None,
+) -> None:
+    rig = Rig(tmp_path, observe_base=False, conflict=True, method="squash")
+    rig.approve()
+    rig.forge.ci_states[rig.head] = "success"
+    rig.register_owner("topic-owner")
+    process = rig.checkout._git_process
+
+    def unavailable(command, *args, **kwargs):
+        if command != "merge-tree":
+            return process(command, *args, **kwargs)
+        if returncode is None:
+            raise CheckoutError("merge-tree timed out")
+        return subprocess.CompletedProcess([command, *args], returncode, "", "fatal\n" if returncode == 128 else "")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.checkout, "_git_process", unavailable)
+        rig.sweep()
+        assert rig.checkout.merges_cleanly(rig.base, rig.head) is None
+        assert not rig.service.web_store.q.outstanding_pr_repairs(repo=rig.service.config.repo_key).fetchall()
+
+    rig.sweep(60)
+    [repair] = rig.service.web_store.q.outstanding_pr_repairs(repo=rig.service.config.repo_key).fetchall()
+    assert (repair.owner_job_id, repair.state, repair.base_sha, repair.head_sha) == (
+        "topic-owner", "queued", rig.base, rig.head,
+    )
+    assert not rig.forge.merged
+    assert (rig.remote_head(BASE), rig.remote_head(HEAD)) == (rig.base, rig.head)
 
 
 def test_transient_merge_check_fetch_does_not_strand_same_conflict(tmp_path: Path, monkeypatch) -> None:
