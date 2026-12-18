@@ -1934,11 +1934,17 @@ VALUES (:repo, :watch_id, :pr, :head_sha, :base_sha, :at)
 ON CONFLICT (repo, pr, head_sha, base_sha) DO UPDATE SET
     watch_id = excluded.watch_id, attempted_at = excluded.attempted_at,
     finished_at = NULL, outcome = NULL, detail = NULL, new_head_sha = NULL
--- Let already-open PRs retry the retired fork-point veto once after upgrade.
-WHERE auto_rebase.outcome = 'noop' AND auto_rebase.detail IN (
-    'no verified fork point: first observed base is not the merge base',
-    'no verified fork point: integration base dropped a previously seen tip'
-)
+-- Retry the retired fork-point vetoes and explicit pre-push publication deferrals only.
+-- Failed or unfinished attempts may have written the remote; never reopen them here.
+WHERE auto_rebase.finished_at IS NOT NULL
+    AND auto_rebase.outcome = 'noop' AND auto_rebase.detail IN (
+        'the pull is draft or held',
+        'the pinned replay policy declined publication',
+        'CI or review evidence changed during replay',
+        'Forgejo observations were temporarily unavailable before push',
+        'no verified fork point: first observed base is not the merge base',
+        'no verified fork point: integration base dropped a previously seen tip'
+    )
 RETURNING id;
 
 -- name: record-merge-replay-conflict<!
@@ -1950,6 +1956,10 @@ ON CONFLICT (repo, pr, head_sha, base_sha) DO UPDATE SET
     detail = excluded.detail
 WHERE auto_rebase.outcome IN ('failed', 'noop')
 RETURNING id;
+
+-- name: exact-auto-rebase-attempt?
+SELECT watch_id, attempted_at, finished_at, outcome, detail, new_head_sha FROM auto_rebase
+WHERE repo = :repo AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;
 
 -- name: auto-rebase-conflict?
 SELECT 1 FROM auto_rebase

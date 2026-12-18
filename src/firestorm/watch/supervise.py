@@ -30,6 +30,7 @@ import logging
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -40,7 +41,7 @@ import jinja2
 
 from firestorm import storms
 from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
-from firestorm.bundles.binding import applied_chart, target_scope
+from firestorm.bundles.binding import CATCH_UP_V2, applied_chart, target_scope
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
@@ -69,7 +70,7 @@ from firestorm.watch.mend_policy import FAILING
 from firestorm.watch.midden import Span
 from firestorm.watch.policy import verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
-from firestorm.watch.rebase import TaskCatchUp, shares_open_branch
+from firestorm.watch.rebase import AutoRebaseResult, ReplayPublicationDeferred, TaskCatchUp, shares_open_branch
 from firestorm.watch.review_snapshot import review_base_matches
 from firestorm.watch.scheduler import Request
 from firestorm.watch.spare_search import SpareSearches
@@ -1441,38 +1442,246 @@ class Supervising:
             self.tasks.clear_wip(task)
 
     def _catch_up(
-        self, pr: PullRequest, protected: set[str], approved: bool, ci: str, now: datetime,
-    ) -> bool:
+        self,
+        pr: PullRequest,
+        protected: set[str],
+        pulls: list[PullRequest],
+        matching_tasks: list[Any],
+        now: datetime,
+        *,
+        legacy_selected: bool,
+    ) -> str:
         bound, config = self.service.bound, self.config
         target = bound.target or {}
         ref = target.get("decisions", {}).get("catch_up")
-        jobs = target.get("attr", {}).get("catch_up_jobs", [])
-        if not ref or config.id not in jobs:
-            return False
-
-        def still_current(topic: PullRequest) -> bool:
-            return (
-                approved_at_head(topic, self.forgejo.reviews(topic.number)) == approved
-                and self.forgejo.ci(topic.head_sha)[0] == ci
-            )
-
-        replay = TaskCatchUp(self.tasks, still_current)
-        if not replay.eligible(pr, protected, now):
-            return False
-        if getattr(self, "_catch_up_bundle", None) is not bound.bundle:
+        # Dispatch only the protocol selected by the applied export, never a fallback.
+        if not ref:
+            return "follow"
+        legacy = ref["name"] != CATCH_UP_V2
+        if legacy and (not legacy_selected or config.id not in target.get("attr", {}).get("catch_up_jobs", [])):
+            return "follow"
+        if getattr(self, "_catch_up_binding", None) != (bound.bundle, ref):
             self._catch_up_chart = applied_chart(bound.bundle, ref)
-            self._catch_up_bundle = bound.bundle
+            self._catch_up_binding = (bound.bundle, ref)
         chart = self._catch_up_chart
-        result = chart.decide(dict(
-            job=config.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha,
-            merge_base=pr.merge_base, head_ref=pr.head_ref, base_ref=pr.base_ref,
-            approved=approved, ci=ci,
-        ))
-        self.service.store.record_decision(
-            config.id, f"pr:{pr.number}", pr.head_sha, chart.trace(result), now, decision_slot="catch_up",
-            invoked_from=target.get("invoked_from"), target_scope=target_scope(target),
+
+        def decide(facts: dict[str, Any], phase: str) -> str:
+            result = chart.decide(facts if legacy else facts | {"phase": phase})
+            self.service.store.record_decision(
+                config.id,
+                f"pr:{pr.number}",
+                pr.head_sha,
+                chart.trace(result),
+                now,
+                phase=phase,
+                decision_slot="catch_up",
+                invoked_from=target.get("invoked_from"),
+                target_scope=target_scope(target),
+            )
+            return result.get("action", "follow")
+
+        if legacy:
+            return self._catch_up_legacy(pr, protected, pulls, matching_tasks, now, decide)
+
+        def scope(topic: PullRequest) -> dict[str, Any]:
+            return {
+                "job": config.id,
+                "catch_up_jobs": target.get("attr", {}).get("catch_up_jobs", []),
+                "enabled": config.enabled,
+                "dry_run": config.dry_run,
+                "minions": list(config.minions),
+                "automatic": config.rebase.automatic if config.rebase else None,
+                "repo": config.repo,
+                "login": config.login,
+                "trusted_ref": config.trusted_ref,
+                "branch_prefix": config.policy.branch_prefix,
+                "protected": sorted(protected),
+                "tasks": [
+                    {"span": row.task, "pr": row.pr, "base": row.base, "state": row.state} for row in matching_tasks
+                ],
+                "branch_task_span": self._task_of(topic.head_ref),
+                "pr": topic.number,
+                "state": topic.state,
+                "merged": topic.merged,
+                "wip": topic.wip,
+                "author": topic.author,
+                "head_repo": topic.head_repo,
+                "head_ref": topic.head_ref,
+                "head_sha": topic.head_sha,
+                "base_repo": topic.base_repo,
+                "base_ref": topic.base_ref,
+                "base_sha": topic.base_sha,
+                "merge_base": topic.merge_base,
+                "mergeable": topic.mergeable,
+                "labels": list(topic.labels),
+            }
+
+        def observe(topic: PullRequest, opened: list[PullRequest]) -> dict[str, Any]:
+            owner = self.service.web_store.q.pr_owner(repo=config.repo_key, pr_number=topic.number)
+            # Observe the edges incident to this topic, not a Python stack-eligibility verdict.
+            branch = topic.head_repo, topic.head_ref
+            return {
+                "owner": {
+                    "job": owner.owner_job_id,
+                    "state": owner.state,
+                    "head": owner.head_ref,
+                    "base": owner.base_ref,
+                }
+                if owner
+                else None,
+                "held": self.service.store.pull_held(config.repo_key, topic.number),
+                "pending": self.tasks.rebases.pending(topic.number),
+                "rebase_state": self.tasks.rebases.tracked_state(topic),
+                "base_rewritten": self.tasks.rebases.rewritten(topic, now),
+                "workers": [{"pr": case.pr, "branch": case.branch} for case in self.tasks.running()],
+                "branch_users": [
+                    {
+                        "pr": other.number,
+                        "head": other.head_ref,
+                        "base": other.base_ref,
+                        "head_repo": other.head_repo,
+                        "base_repo": other.base_repo,
+                    }
+                    for other in opened
+                    if other.number != topic.number
+                    and branch in ((other.head_repo, other.head_ref), (other.base_repo, other.base_ref))
+                ],
+            }
+
+        def review_evidence(topic: PullRequest) -> dict[str, Any]:
+            reviews = sorted(self.forgejo.reviews(topic.number), key=lambda review: (review.submitted_at, review.id))
+            _, checks = self.forgejo.ci(topic.head_sha)
+            selector = bound.review_verdicts
+            selected = verdicts_at_head(
+                [review for review in reviews if review.user != topic.author], topic.head_sha, frozenset(), select=selector,
+            ) if selector is not None else None
+            evidence = {
+                "reviews": [
+                    {
+                        "id": r.id,
+                        "user": r.user,
+                        "state": r.state,
+                        "commit_id": r.commit_id,
+                        "dismissed": r.dismissed,
+                        "submitted_at": r.submitted_at.isoformat(),
+                        "stale": r.stale,
+                    }
+                    for r in reviews
+                ],
+                "checks": [
+                    {"context": check["context"], "status": check["status"], "id": check.get("id")} for check in checks
+                ],
+            }
+            if chart.observation_fields is None or "selected_verdicts" in chart.observation_fields:
+                evidence["selected_verdicts"] = (
+                    [{"user": user, "id": r.id, "state": r.state} for user, r in sorted(selected.items())]
+                    if selected is not None else None
+                )
+            return evidence
+
+        facts = scope(pr)
+        action = decide(facts, "scope")
+        if action != "observe":
+            return action
+
+        publication_evidence: dict[str, Any] | None = None
+
+        def authorize_publication(live: PullRequest) -> bool:
+            nonlocal publication_evidence
+            current = scope(live) | observe(live, self.forgejo.open_pulls())
+            publication_evidence = review_evidence(live)
+            return decide(current | publication_evidence, "publication") == "publish"
+
+        def verify_evidence(live: PullRequest) -> None:
+            # Compare the reviews and checks the pin saw, without imposing host policy.
+            if review_evidence(live) != publication_evidence:
+                raise ReplayPublicationDeferred("CI or review evidence changed during replay")
+
+        try:
+            facts |= observe(pr, pulls) | review_evidence(pr)
+        except ForgejoError:
+            effect = AutoRebaseResult("failed", "Forgejo did not provide the topic observations")
+        else:
+            action = decide(facts, "settled")
+            if action != "rebase":
+                return action
+            effect = TaskCatchUp(self.tasks, authorize_publication, verify_evidence=verify_evidence).replay_topic(
+                pr, protected, pulls, now,
+            )
+        action = decide(
+            facts | {"effect": {"outcome": effect.outcome, "detail": effect.detail, "head_sha": effect.head_sha}},
+            "result",
         )
-        return result.get("action") == "rebase" and replay.attempt(pr, protected, now)
+        # No pin may use approval or CI from a superseded snapshot. Otherwise the pin
+        # decides whether the rest of the follow sweep should consume this observation.
+        return "next_sweep" if effect.head_sha and effect.head_sha != pr.head_sha else action
+
+    def _catch_up_legacy(
+        self,
+        pr: PullRequest,
+        protected: set[str],
+        pulls: list[PullRequest],
+        matching_tasks: list[Any],
+        now: datetime,
+        decide: Callable[[dict[str, Any], str], str],
+    ) -> str:
+        """Adapt the pre-phased ABI: the pin receives one already-scoped topic snapshot."""
+        config = self.config
+        if (
+            pr.state != "open" or pr.merged or pr.base_ref != config.trusted_ref
+            or not pr.mergeable or pr.merge_base in (None, "", pr.head_sha, pr.base_sha)
+            or shares_open_branch(pr, pulls)
+        ):
+            return "follow"
+        task = max(
+            (row for row in matching_tasks if row.state == "open"),
+            key=lambda row: (row.pr == pr.number, row.task),
+            default=None,
+        )
+        managed = (
+            task is not None and "mend" in config.minions
+            and (task.base == pr.base_ref or (pr.base_ref in protected and self._is_task_branch(task.base)))
+            and pr.author == config.login and pr.head_repo == pr.base_repo == config.repo
+        )
+        if not managed and not any(row.pr == pr.number and row.state == "no_change" for row in matching_tasks):
+            return "follow"
+        rebase = self.tasks.rebases
+        if managed and (rebase.tracked_state(pr) == "contained" or rebase.automatic(pr, now)):
+            return "follow"
+
+        def snapshot(topic: PullRequest) -> dict[str, Any]:
+            # Keep the legacy pin's approval semantics on every read. Only v2
+            # catch-up uses the bound review selector.
+            reviews = self.forgejo.reviews(topic.number)
+            return {
+                "job": self.config.id, "pr": topic.number,
+                "head_sha": topic.head_sha, "base_sha": topic.base_sha, "merge_base": topic.merge_base,
+                "head_ref": topic.head_ref, "base_ref": topic.base_ref,
+                "approved": approved_at_head(topic, reviews),
+                "ci": self.forgejo.ci(topic.head_sha)[0],
+            }
+
+        try:
+            facts = snapshot(pr)
+        except ForgejoError:
+            return "follow"
+        if decide(facts, "settled") != "rebase":
+            return "follow"
+
+        def verify_evidence(live: PullRequest) -> None:
+            if snapshot(live) != facts:
+                raise ReplayPublicationDeferred("CI or review evidence changed during replay")
+
+        def authorize_publication(live: PullRequest) -> bool:
+            verify_evidence(live)
+            if decide(facts, "publication") != "rebase":
+                raise ReplayPublicationDeferred("the pinned replay policy declined publication")
+            return True
+
+        effect = TaskCatchUp(self.tasks, authorize_publication, verify_evidence=verify_evidence).replay_topic(
+            pr, protected, pulls, now,
+        )
+        return "next_sweep" if effect.head_sha and effect.head_sha != pr.head_sha else "follow"
 
     async def _follow_pulls(self, now: datetime) -> None:
         """Tell the head what changed on every pull request it has a stake in, and merge
@@ -1483,6 +1692,11 @@ class Supervising:
         assigned = {row.pr: row for row in tasks.values() if row.pr is not None}
         no_change_pulls = {row.pr: row.task for row in history if row.state == "no_change" and row.pr is not None}
         no_change_branches = {row.task for row in history if row.state == "no_change" and row.pr is None}
+        tasks_by_pr: dict[int, list[Any]] = {}
+        for row in history:
+            if row.pr is not None:
+                tasks_by_pr.setdefault(row.pr, []).append(row)
+        tasks_by_span = {row.task: row for row in history}
         all_pulls = self.forgejo.open_pulls()
         opened = {
             pr.number: pr
@@ -1506,17 +1720,35 @@ class Supervising:
                 if pr.base_ref in own or self._is_task_branch(pr.base_ref):
                     self.tasks.rebases.observe(pr.base_ref, pr.base_sha, now)
         refresh_targets = await self.refreshes.sweep(opened, now)
-        for number in sorted(opened):
-            pr = opened[number]
-            if legacy_refresh_branch(pr.head_ref):
-                continue  # Legacy merge-refresh PRs are excluded from automatic landing.
-            if pr.merged:
-                self.service.web_store.topics.pr_merged(config.forgejo_url, config.repo, pr, now, watch_id=config.id)
-                self._retarget_children(pr, opened, tasks, assigned, own, now)
-            if pr.state == "open" or pr.merged:
-                self._link_task_pull(pr)
-            if pr.state == "open" and not pr.merged:
-                self._release_idle_hold(pr, own, now)
+        # Catch-up gets the open PR stream before the other follow lanes' selection
+        # gates. Include previously followed closed/merged PRs, too.
+        listed = {pr.number: pr for pr in all_pulls}
+        for number in sorted(listed.keys() | opened.keys()):
+            pr = opened[number] if number in opened else listed[number]
+            follow = number in opened and not legacy_refresh_branch(pr.head_ref)
+            if follow:
+                if pr.merged:
+                    self.service.web_store.topics.pr_merged(
+                        config.forgejo_url, config.repo, pr, now, watch_id=config.id
+                    )
+                    self._retarget_children(pr, opened, tasks, assigned, own, now)
+                if pr.state == "open" or pr.merged:
+                    self._link_task_pull(pr)
+                if pr.state == "open" and not pr.merged:
+                    self._release_idle_hold(pr, own, now)
+            origin = self._task_of(pr.head_ref)
+            matching_tasks = list(tasks_by_pr.get(pr.number, ()))
+            if (branch_task := tasks_by_span.get(origin)) and branch_task.pr != pr.number:
+                matching_tasks.append(branch_task)
+            route = self._catch_up(
+                pr, own, all_pulls, matching_tasks, now,
+                legacy_selected=follow,
+            )
+            if route == "next_sweep":
+                continue
+            if not follow:
+                continue
+            task = assigned.get(pr.number) or tasks.get(origin)
             state = "merged" if pr.merged else pr.state
             mergeable = (
                 pr.mergeable
@@ -1535,8 +1767,6 @@ class Supervising:
                 select=self.service.bound.review_verdicts,
             )
             verdicts = sorted((user, review.state) for user, review in selected.items())
-            origin = self._task_of(pr.head_ref)
-            task = assigned.get(pr.number) or tasks.get(origin)
             states = {review.state for review in selected.values()}
             approved = "APPROVED" in states and "REQUEST_CHANGES" not in states
             if approved and self.service.bound.review_verdicts:
@@ -1552,14 +1782,6 @@ class Supervising:
             needs_restack = managed and (
                 self.tasks.rebases.tracked_state(pr) == "contained" or self.tasks.rebases.automatic(pr, now)
             )
-            # no_change frees the worker, not the storm's ownership of its open PR.
-            if (
-                (managed or pr.number in no_change_pulls)
-                and state == "open" and not needs_restack and pr.base_ref == config.trusted_ref
-                and not shares_open_branch(pr, all_pulls)
-                and self._catch_up(pr, own, approved_at_head(pr, reviews), ci_state, now)
-            ):
-                continue  # Discard old verdicts and CI; the push must earn both again.
             unassigned = (
                 state == "open"
                 and task is None

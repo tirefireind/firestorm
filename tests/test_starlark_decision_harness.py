@@ -267,12 +267,41 @@ def test_native_decision_functions_receive_records_and_return_policy_choices(
 def test_prime_catch_up_preserves_green_and_in_flight_heads(applied) -> None:
     bundle, hooks = applied
     chart = applied_chart(bundle, hooks["prime", "catch_up"])
+    facts = {
+        "phase": "settled",
+        "job": "sv-ktf",
+        "catch_up_jobs": ["sv-ktf"],
+        "automatic": True,
+        "minions": ["mend", "rebase"],
+        "state": "open",
+        "author": "author",
+        "login": "author",
+        "head_ref": "arrdem/sv-ktf-task",
+        "branch_prefix": "arrdem/sv-ktf-",
+        "head_sha": "h",
+        "base_ref": "trunk",
+        "trusted_ref": "trunk",
+        "base_sha": "b",
+        "merge_base": "m",
+        "mergeable": True,
+        "pr": 31,
+        "tasks": [{"span": 1, "pr": 31, "base": "trunk", "state": "no_change"}],
+        "owner": {"job": "sv-ktf", "state": "open", "head": "arrdem/sv-ktf-task", "base": "trunk"},
+        "reviews": [{"user": "critic", "commit_id": "h", "state": "APPROVED", "dismissed": False}],
+    }
     for status in ("none", "pending", "running", "warning", "success"):
-        assert chart.decide({"approved": True, "ci": status}).get("action") != "rebase"
-    assert chart.decide({"approved": False, "ci": "failure"})["turn"] == "reviewer"
-    replay = chart.decide({"approved": True, "ci": "failure"})
+        assert chart.decide(facts | {"checks": [{"context": "test", "status": status}]})["action"] == "follow"
+    red = facts | {"checks": [{"context": "test", "status": "failure"}]}
+    assert chart.decide(red | {"reviews": []})["turn"] == "reviewer"
+    objection = {"user": "operator", "commit_id": "h", "state": "REQUEST_CHANGES", "dismissed": False}
+    assert chart.decide(red | {"reviews": [*facts["reviews"], objection]})["action"] == "follow"
+    stopped = {**facts["tasks"][0], "state": "stopped"}
+    assert chart.decide(red | {"tasks": [stopped]})["action"] == "follow"
+    replay = chart.decide(red)
     assert replay["action"] == "rebase" and not replay["dispatch"]
     assert chart.trace(replay).path == ("assess",)
+    assert chart.decide(red | {"phase": "publication"})["action"] == "publish"
+    assert chart.decide(red | {"phase": "result", "effect": {"outcome": "rebased"}})["action"] == "next_sweep"
 
 
 def test_watchdog_scores_observed_activity_and_suppresses_a_recent_alarm(applied) -> None:

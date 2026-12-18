@@ -18,8 +18,10 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.error import URLError
 
 import jinja2
+from starlark import StarlarkError
 
 from firestorm.bundles.runtime import FlowError, record
 from firestorm.envelopes import pull_cause
@@ -484,6 +486,14 @@ class AutoRebaseResult:
     handoff: dict[str, Any] | None = None
 
 
+class RebaseRefused(CheckoutError):
+    """A write fence denied a replay after its claim was acquired."""
+
+
+class ReplayPublicationDeferred(RebaseRefused):
+    """Publication did not start a push; the exact pair can be tried again."""
+
+
 def _approval(pr: PullRequest, reviews: list[Review], login: str) -> Review | None:
     """Do not resurrect a prior approval behind a newer negative, unknown, or dismissed one."""
     latest = max(
@@ -550,6 +560,9 @@ class HostAutoRebase:
         """Return true only when this sweep has replaced the head it observed."""
         if not self.eligible(pr, protected, now) or self._active_repair(pr.head_ref):
             return False
+        return self._apply(pr, protected, now).outcome == "rebased"
+
+    def _apply(self, pr: PullRequest, protected: set[str], now: datetime) -> AutoRebaseResult:
         store, config = self.review.service.store, self.review.config
         # Claims are repo-wide, so two opted-in watches cannot both try the same snapshot.
         with store.db:
@@ -562,7 +575,7 @@ class HostAutoRebase:
                 at=now.isoformat(),
             )
             if not claims:
-                return False
+                return AutoRebaseResult("already_claimed", "A replay already claimed this head and base")
             [row] = claims
             store.q.set_auto_rebase_feed_base(id=row.id, base_ref=pr.base_ref)
         try:
@@ -571,19 +584,23 @@ class HostAutoRebase:
             # Leave authenticated remote response bodies out of the public event feed.
             status = f" (HTTP {exc.status})" if exc.status else ""
             result = AutoRebaseResult("failed", f"Forgejo could not verify the pull or branches{status}")
+        except ReplayPublicationDeferred as exc:
+            result = AutoRebaseResult("deferred", str(exc))
+        except RebaseRefused as exc:
+            result = AutoRebaseResult("refused", str(exc))
         except (CheckoutError, OSError, ValueError) as exc:
             result = AutoRebaseResult("failed", str(exc)[:400])
         with store.db:
             store.q.finish_auto_rebase(
                 id=row.id,
                 at=now.isoformat(),
-                outcome=result.outcome,
+                outcome={"refused": "failed", "deferred": "noop"}.get(result.outcome, result.outcome),
                 detail=result.detail,
                 new_head_sha=result.head_sha,
             )
             if result.handoff:
                 store.q.put_auto_rebase_review_handoff(id=row.id, handoff=json.dumps(result.handoff))
-        return result.outcome == "rebased"
+        return result
 
     def _handoff_scope(self, pr: PullRequest, protected: set[str], now: datetime) -> bool:
         review = self.review
@@ -703,8 +720,25 @@ class HostAutoRebase:
         )
 
     @contextmanager
-    def _publication(self, pr: PullRequest) -> Iterator[PullRequest]:
+    def _publication(self, pr: PullRequest, protected: set[str]) -> Iterator[PullRequest]:
         yield self.review.forgejo.pull(pr.number)
+
+    def _check_publication(self, live: PullRequest, protected: set[str], now: datetime) -> None:
+        if not self.eligible(live, protected, now):
+            raise RebaseRefused("rewrite eligibility changed before publication")
+
+    @staticmethod
+    def _replay_read[T](read: Callable[[], T]) -> T:
+        return read()
+
+    def _fence_before_push(self, live: PullRequest, protected: set[str]) -> None:
+        forge = self.review.forgejo
+        if self._replay_read(lambda: forge.branch_head(live.base_ref)) != live.base_sha:
+            raise RebaseRefused("head or base moved before publication")
+        if shares_open_branch(live, self._replay_read(forge.open_pulls)):
+            raise RebaseRefused("the branch is shared with another open pull")
+        if self._replay_read(lambda: forge.writable_branch_head(live.head_ref)) != live.head_sha:
+            raise RebaseRefused("head is protected, non-writable or no longer current")
 
     def _run(self, pr: PullRequest, protected: set[str], now: datetime) -> AutoRebaseResult:
         config, checkout, forge = self.review.config, self.review.checkout, self.review.forgejo
@@ -756,8 +790,8 @@ class HostAutoRebase:
             [merge_base] = common
             if repo.run("rev-list", "--merges", "-1", f"{merge_base}..{pr.head_sha}").strip():
                 raise CheckoutError("head has merge commits; a linear replay could drop changes")
-            if forge.writable_branch_head(pr.head_ref) != pr.head_sha:
-                raise CheckoutError("head is protected, non-writable or no longer current")
+            if self._replay_read(lambda: forge.writable_branch_head(pr.head_ref)) != pr.head_sha:
+                raise RebaseRefused("head is protected, non-writable or no longer current")
             repo.run("worktree", "add", "--detach", str(worktree), pr.head_sha)
             git = GitRebase(worktree, account, isolated=True)
             if git.run("status", "--porcelain").strip():
@@ -779,18 +813,14 @@ class HostAutoRebase:
             if candidate == pr.head_sha or not git.paths(pr.base_sha, candidate):
                 return AutoRebaseResult("noop", "rebase did not produce a new head with pull request changes")
             handoff = self._validate_replay(pr, protected, now, git, merge_base, candidate)
-            with self._publication(pr) as live:
-                if (
-                    not self.eligible(live, protected, now)
-                    or _pins(live) != _pins(pr)
-                    or shares_open_branch(live, forge.open_pulls())
-                    or forge.branch_head(pr.base_ref) != pr.base_sha
-                    or forge.writable_branch_head(pr.head_ref) != pr.head_sha
-                ):
-                    raise CheckoutError("head, base or rewrite eligibility changed before publication")
+            with self._publication(pr, protected) as live:
+                if _pins(live) != _pins(pr):
+                    raise RebaseRefused("head or base moved before publication")
+                self._check_publication(live, protected, now)
+                self._fence_before_push(live, protected)
                 # Repair activation and this synchronous publication run in the dispatcher.
                 if self._active_repair(pr.head_ref):
-                    raise CheckoutError("an active repair took ownership of the branch before publication")
+                    raise RebaseRefused("an active repair took ownership of the branch before publication")
                 pushed = git.run(
                     "push",
                     "--porcelain",
@@ -810,73 +840,173 @@ class HostAutoRebase:
 class TaskCatchUp(HostAutoRebase):
     """Reuse the isolated Git replay and repo-wide claim with the task author's credential."""
 
-    def __init__(self, tasks: Any, still_current: Callable[[PullRequest], bool]) -> None:
-        super().__init__(tasks)
-        self.still_current = still_current
+    _HOLD = "firestorm:catch-up"
 
-    def eligible(self, pr: PullRequest, protected: set[str], now: datetime) -> bool:
+    def __init__(
+        self,
+        tasks: Any,
+        authorize_publication: Callable[[PullRequest], bool],
+        *,
+        verify_evidence: Callable[[PullRequest], None] | None = None,
+    ) -> None:
+        super().__init__(tasks)
+        self.authorize_publication = authorize_publication
+        self.verify_evidence = verify_evidence
+
+    @staticmethod
+    def _replay_read[T](read: Callable[[], T]) -> T:
+        """Defer only transient failures from read-only calls before topic publication."""
+        try:
+            return read()
+        except ForgejoError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, URLError):
+                cause = cause.reason
+            if exc.status in (408, 429, 500, 502, 503, 504) or (
+                exc.status is None and isinstance(cause, (TimeoutError, ConnectionError))
+            ):
+                raise ReplayPublicationDeferred("Forgejo observations were temporarily unavailable before push") from exc
+            raise
+
+    def _fence_before_push(self, live: PullRequest, protected: set[str]) -> None:
+        if (verify_evidence := self.verify_evidence) is not None:
+            self._replay_read(lambda: verify_evidence(live))
+        super()._fence_before_push(live, protected)
+        # The lease pins the head ref, not the pull's labels or local ownership.
+        # Refresh after the evidence reads, which can overlap a human hold.
+        current = self._held_pull(live)
+        if refusal := self._write_refusal(current, protected):
+            raise refusal
+
+    def replay_topic(
+        self,
+        pr: PullRequest,
+        protected: set[str],
+        pulls: list[PullRequest],
+        now: datetime,
+    ) -> AutoRebaseResult:
+        if refusal := self._write_refusal(pr, protected):
+            return AutoRebaseResult("refused", str(refusal))
+        if shares_open_branch(pr, pulls):
+            return AutoRebaseResult("refused", "the branch is shared with another open pull")
+        if self._active_repair(pr.head_ref):
+            return AutoRebaseResult("refused", "an active repair owns the branch")
+        return self._apply(pr, protected, now)
+
+    def _write_refusal(self, pr: PullRequest, protected: set[str]) -> RebaseRefused | None:
+        """Enforce authority and exclusive access, not the reasons to request a replay."""
         tasks = self.review
         config, service = tasks.config, tasks.service
-        web = service.web_store
-        owner = web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
-        return bool(
-            config.enabled and not config.dry_run and config.rebase and config.rebase.automatic
-            and "mend" in config.minions and "rebase" in config.minions
-            and owner and owner.state == "open"
-            and (owner.owner_job_id, owner.head_ref, owner.base_ref) == (config.id, pr.head_ref, pr.base_ref)
-            and supervisor_rebase_allowed(config, pr)
-            and pr.base_ref == config.trusted_ref and not human_gated_ref(pr.head_ref, config.trusted_ref)
-            and pr.head_ref.startswith(config.policy.branch_prefix) and pr.head_ref not in protected
-            and pr.mergeable and not pr.labels
-            and SHA.fullmatch(pr.head_sha) and SHA.fullmatch(pr.base_sha) and SHA.fullmatch(pr.merge_base or "")
-            and pr.merge_base not in (pr.head_sha, pr.base_sha)
-            and not service.store.pull_held(config.repo_key, pr.number)
-            and not tasks.rebases.pending(pr.number)
-            and not any(case.pr == pr.number or case.branch == pr.head_ref for case in tasks.running())
-            and config.id in (service.bound.target or {}).get("attr", {}).get("catch_up_jobs", [])
-        )
+        target = service.bound.target if service.bound else None
+        if config.id not in (target or {}).get("attr", {}).get("catch_up_jobs", []):
+            return RebaseRefused("the job has no supervised catch-up grant")
+        if (
+            not config.enabled
+            or config.dry_run
+            or not (config.rebase and config.rebase.automatic)
+            or not {"mend", "rebase"} <= set(config.minions)
+            or not tasks.token
+        ):
+            return RebaseRefused("the job has no active topic rewrite capability")
+        owner = service.web_store.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
+        if not owner or (owner.state, owner.owner_job_id, owner.head_ref, owner.base_ref) != (
+            "open",
+            config.id,
+            pr.head_ref,
+            pr.base_ref,
+        ):
+            return RebaseRefused("the job does not own these pull refs")
+        if (
+            not _supervisor_rewrite_scope(config, pr)
+            or pr.base_ref != config.trusted_ref
+            or human_gated_ref(pr.head_ref, config.trusted_ref)
+            or not config.policy.branch_prefix
+            or not pr.head_ref.startswith(config.policy.branch_prefix)
+            or pr.head_ref in protected
+        ):
+            return RebaseRefused("the topic or base ref is outside the job's rewrite authority")
+        if not (SHA.fullmatch(pr.head_sha) and SHA.fullmatch(pr.base_sha) and SHA.fullmatch(pr.merge_base or "")):
+            return RebaseRefused("the topic snapshot has incomplete Git pins")
+        if tasks.rebases.pending(pr.number) or any(
+            case.pr == pr.number or case.branch == pr.head_ref for case in tasks.running()
+        ):
+            return RebaseRefused("the topic is busy")
+        if pr.wip or pr.labels or service.store.pull_held(config.repo_key, pr.number):
+            return ReplayPublicationDeferred("the pull is draft or held")
+        return None
+
+    def _check_publication(self, live: PullRequest, protected: set[str], now: datetime) -> None:
+        if refusal := self._write_refusal(live, protected):
+            raise refusal
 
     def _validate_replay(
         self, pr: PullRequest, protected: set[str], now: datetime, git: GitRebase, merge_base: str, candidate: str,
     ) -> None:
         # A topic refresh must reproduce the exact clean merge tree. No approval or CI transfer.
-        if merge_base != pr.merge_base or git.run("merge-tree", "--write-tree", pr.base_sha, pr.head_sha).strip() != (
+        if merge_base != pr.merge_base or git.run("merge-tree", "--write-tree", "--no-messages", pr.base_sha, pr.head_sha).strip() != (
             git.run("rev-parse", f"{candidate}^{{tree}}").strip()
         ):
-            raise CheckoutError("topic replay differs from the clean merge tree")
+            raise RebaseRefused("topic replay differs from the clean merge tree")
 
     @contextmanager
-    def _publication(self, pr: PullRequest) -> Iterator[PullRequest]:
+    def _publication(self, pr: PullRequest, protected: set[str]) -> Iterator[PullRequest]:
         # The local dispatcher lease is invisible to external reviewers. Acquire
         # the visible hold only for the push, never for candidate preparation or CI.
         forge = self.review.forgejo
         # Forgejo's add-label is idempotent and cannot prove acquisition of
         # a shared label. Only this host effect writes its reserved marker.
-        label = "firestorm:catch-up"
-        live = forge.pull(pr.number)
-        if live.labels or _pins(live) != _pins(pr) or live.wip or not self.still_current(live):
-            raise CheckoutError("hold, approval, CI or pins changed during topic replay")
-        forge.add_label(pr.number, label)
+        live = self._replay_read(lambda: forge.pull(pr.number))
+        self._require_topic_pins(pr, live)
+        if refusal := self._write_refusal(live, protected):
+            raise refusal
         try:
-            held = forge.pull(pr.number)
-            if label not in held.labels:
-                raise CheckoutError("could not verify the topic hold before publication")
-            yield replace(held, labels=tuple(name for name in held.labels if name != label))
+            authorized = self._replay_read(lambda: self.authorize_publication(live))
+        except StarlarkError as exc:
+            raise RebaseRefused("the pinned publication decision could not be evaluated") from exc
+        if not authorized:
+            raise ReplayPublicationDeferred("the pinned replay policy declined publication")
+        # Resolve the marker separately so a failed GET cannot be confused with an uncertain POST.
+        hold_id = self._replay_read(lambda: forge.label_id(self._HOLD))
+        forge.add_label(pr.number, hold_id)
+        deferred = False
+        try:
+            yield self._held_pull(pr)
+        except ReplayPublicationDeferred:
+            deferred = True
+            raise
         finally:
             try:
-                forge.remove_label(pr.number, label)
+                forge.remove_label(pr.number, hold_id)
             except ForgejoError:
+                if deferred:
+                    # Uncertain cleanup makes even a pre-push deferral non-retryable.
+                    raise
                 # A confirmed push is still a push. Never retry it as a cleanup action.
-                log.error("%s could not release %s on #%s after catch-up", self.review.config.id, label, pr.number)
+                log.error("%s could not release %s on #%s after catch-up", self.review.config.id, self._HOLD, pr.number)
+
+    def _held_pull(self, expected: PullRequest) -> PullRequest:
+        live = self._replay_read(lambda: self.review.forgejo.pull(expected.number))
+        self._require_topic_pins(expected, live)
+        if self._HOLD not in live.labels:
+            raise RebaseRefused("could not verify the topic hold before publication")
+        return replace(live, labels=tuple(name for name in live.labels if name != self._HOLD))
+
+    @staticmethod
+    def _require_topic_pins(expected: PullRequest, live: PullRequest) -> None:
+        if _pins(live) != _pins(expected) or live.merge_base != expected.merge_base:
+            raise RebaseRefused("the pull pins changed during topic replay")
 
 
 def supervisor_rebase_allowed(config: WatchConfig, pr: PullRequest) -> bool:
+    return not pr.wip and _supervisor_rewrite_scope(config, pr)
+
+
+def _supervisor_rewrite_scope(config: WatchConfig, pr: PullRequest) -> bool:
     prefix = config.policy.branch_prefix
     namespace = prefix.rpartition("/")[0] + "/" if "/" in prefix else prefix
     return (
         pr.state == "open"
         and not pr.merged
-        and not pr.wip
         and pr.author == config.login
         and pr.head_repo == pr.base_repo == config.repo
         and pr.head_ref != pr.base_ref
