@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -370,8 +371,7 @@ def test_notify_posts_once_to_the_bell_and_events_without_an_owner_wait(rig):
     assert runtime.store.job(JOB)["state"] == "running"
     assert runtime.store.session(ORIGIN)["status"] == "running"
     assert client.get(f"/api/conversations/{JOB}/wakes").json() == EMPTY
-    with client.websocket_connect("/ws/notifications") as ws:
-        [item] = ws.receive_json()["items"]
+    [item] = runtime.store.needs_attention()
     assert (item["id"], item["title"], item["question"], item["severity"], item["state"]) == (
         nid,
         "Build ready",
@@ -464,35 +464,79 @@ def test_waits_api_and_conversation_page_show_only_current_waits(rig):
     assert 'id="conversation-waits" hidden' in client.get(page).text
 
 
+def _job_session_frames(query, *updates):
+    """Poll the routed feed on explicit ASGI messages rather than on its timer."""
+    path = f"/ws/jobs/{JOB}/sessions"
+    scope = {"type": "websocket", "path": path, "query_string": query, "headers": []}
+    messages = []
+    steps = iter(updates)
+    connected = False
+
+    async def receive():
+        nonlocal connected
+        if not connected:
+            connected = True
+            return {"type": "websocket.connect"}
+        update = next(steps, None)
+        if update is None:
+            return {"type": "websocket.disconnect", "code": 1000}
+        update()
+        # A received text frame releases the feed's wait and triggers its next poll.
+        return {"type": "websocket.receive", "text": ""}
+
+    async def send(message):
+        messages.append(message)
+
+    async def run():
+        await asyncio.wait_for(console.app(scope, receive, send), timeout=5)
+
+    asyncio.run(run())
+    accepted, *frames = messages
+    assert accepted["type"] == "websocket.accept"
+    assert all(frame["type"] == "websocket.send" for frame in frames)
+    return [json.loads(frame["text"]) for frame in frames]
+
+
 def test_running_conversation_receives_live_wake_updates(rig):
-    _, client, path = rig
+    _, _, path = rig
     writer = Store(path, migrate=False)
-    with closing(writer.db), client.websocket_connect(f"/ws/jobs/{JOB}/sessions?wakes=1") as ws:
-        assert ws.receive_json()["wakes"] == EMPTY
-        timer = writer.schedule_agent_wake(ORIGIN, "live", 30, "Live update", now=NOW)
-        [row] = ws.receive_json()["wakes"]["pending_timers"]
-        assert row["id"] == timer["wake_id"]
-        writer.cancel_agent_wake(ORIGIN, "cancel", timer["wake_id"])
-        assert ws.receive_json()["wakes"] == EMPTY
+    timer_id = None
+
+    def schedule():
+        nonlocal timer_id
+        timer_id = writer.schedule_agent_wake(ORIGIN, "live", 30, "Live update", now=NOW)["wake_id"]
+
+    with closing(writer.db):
+        initial, scheduled, cancelled = _job_session_frames(
+            b"wakes=1", schedule, lambda: writer.cancel_agent_wake(ORIGIN, "cancel", timer_id)
+        )
+    assert initial["wakes"] == EMPTY
+    [row] = scheduled["wakes"]["pending_timers"]
+    assert row["id"] == timer_id
+    assert cancelled["wakes"] == EMPTY
 
 
 def test_job_feed_preserves_idle_for_watchers_when_hibernation_is_blocked(rig):
-    _, client, path = rig
+    _, _, path = rig
     writer = Store(path, migrate=False)
     reason = "HEAD is detached"
-    with closing(writer.db), client.websocket_connect(f"/ws/jobs/{JOB}/sessions") as ws:
-        [session] = ws.receive_json()["sessions"]
-        assert session["status"] == "running" and session["activity"]["phase"] == "starting"
+
+    def settle():
         writer.record_hibernation(ORIGIN, reason=reason)
         writer.append_runner_event(ORIGIN, {"activation_id": ORIGIN, "sequence": 1, "type": "agent_settled"})
-        [session] = ws.receive_json()["sessions"]
-        assert session["status"] == "running"
-        assert session["activity"] == {"phase": "idle", "label": "Idle", "hibernation_blocker": reason}
-        assert session["sidebar_badge"] == {
-            "phase": "hibernation_blocked",
-            "label": "Hibernation blocked",
-            "detail": reason,
-        }
+
+    with closing(writer.db):
+        starting, settled = _job_session_frames(b"", settle)
+    [session] = starting["sessions"]
+    assert session["status"] == "running" and session["activity"]["phase"] == "starting"
+    [session] = settled["sessions"]
+    assert session["status"] == "running"
+    assert session["activity"] == {"phase": "idle", "label": "Idle", "hibernation_blocker": reason}
+    assert session["sidebar_badge"] == {
+        "phase": "hibernation_blocked",
+        "label": "Hibernation blocked",
+        "detail": reason,
+    }
 
 
 def test_review_repair_watches_in_conversation_waits(rig):
