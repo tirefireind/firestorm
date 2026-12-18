@@ -69,16 +69,32 @@ class WatchStore:
         self.mailbox = Mailbox(db, migrate=migrate)
         self.mends = MendCases(self)
 
-    def branch_owner(self, web: Any, repo_key: str, project: str, branch: str) -> str | None:
-        """Resolve one authoritative branch assignment; a shared login cannot disambiguate two."""
-        candidates = []
+    def _branch_owners(self, web: Any, repo_key: str, project: str, branch: str) -> set[str]:
+        candidates = set()
         for row in self.q.supervisor_branch_owners(branch=branch):
             job = web.job(row.watch_id)
             if job and job["state"] != "archived" and web.job_repository(row.watch_id) == (
                 repo_key.removesuffix(f"/{project}"), project,
             ):
-                candidates.append(row.watch_id)
-        return candidates[0] if len(candidates) == 1 else None
+                candidates.add(row.watch_id)
+        return candidates
+
+    def branch_owner(self, web: Any, repo_key: str, project: str, branch: str) -> str | None:
+        """Resolve one authoritative branch assignment; a shared login cannot disambiguate two."""
+        candidates = self._branch_owners(web, repo_key, project, branch)
+        return candidates.pop() if len(candidates) == 1 else None
+
+    def refresh_conversation_branch(
+        self, web: Any, repo_key: str, project: str, job_id: str, branch: str, trusted_ref: str,
+    ) -> None:
+        """Remember checkout metadata, not a branch grant or evidence of PR ownership."""
+        if not branch or branch in {"HEAD", trusted_ref.removeprefix("refs/heads/")}:
+            return
+        with web.q.transaction(mode="IMMEDIATE") as tx:
+            owners = self._branch_owners(web, repo_key, project, branch)
+            owners.update(row.owner_job_id for row in tx.open_pr_head_owners(repo=repo_key, branch=branch))
+            if not owners - {job_id}:
+                tx.refresh_conversation_worktree_branch(job_id=job_id, branch=branch)
 
     def observe_pr_owner(self, web: Any, repo_key: str, project: str, pr: PullRequest) -> str | None:
         if (pr.head_repo, pr.base_repo) != (project, project):

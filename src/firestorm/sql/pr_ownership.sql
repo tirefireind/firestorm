@@ -73,21 +73,22 @@ SELECT * FROM pr_ownership WHERE repo = :repo AND pr_number = :pr_number;
 -- name: open-owned-prs
 SELECT pr_number FROM pr_ownership WHERE repo = :repo AND state = 'open';
 
--- name: merged-owned-prs
-SELECT pr_number, merge_acknowledged FROM pr_ownership
-WHERE owner_job_id = :job_id AND state = 'merged'
+-- name: terminal-owned-prs
+-- The legacy column name also covers closures without a merge.
+SELECT pr_number, state, merge_acknowledged AS acknowledged FROM pr_ownership
+WHERE owner_job_id = :job_id AND state IN ('merged', 'closed')
 ORDER BY pr_number;
 
--- name: acknowledge-owned-merges!
+-- name: acknowledge-terminal-owned-prs!
 UPDATE pr_ownership SET merge_acknowledged = 1
-WHERE owner_job_id = :job_id AND state = 'merged' AND merge_acknowledged = 0;
+WHERE owner_job_id = :job_id AND state IN ('merged', 'closed') AND merge_acknowledged = 0;
 
--- name: conversation-merge-candidates
+-- name: conversation-terminal-pr-candidates
 SELECT DISTINCT c.id
 FROM pr_ownership AS p
 JOIN conversation AS c ON c.job_id = p.owner_job_id
 JOIN job AS j ON j.id = c.job_id
-WHERE p.repo = :repo AND p.state = 'merged' AND p.merge_acknowledged = 0 AND c.mode = 'implementer'
+WHERE p.repo = :repo AND p.state IN ('merged', 'closed') AND p.merge_acknowledged = 0 AND c.mode = 'implementer'
     AND j.state NOT IN ('done', 'stopped', 'archived')
     AND json_extract(c.launch, '$.bounded') IS NOT 1
     AND NOT EXISTS (
@@ -105,6 +106,10 @@ SELECT 1 AS found FROM pr_repair
 WHERE owner_job_id = :job_id AND state IN ('queued', 'active')
 LIMIT 1;
 
+-- name: open-pr-head-owners
+SELECT DISTINCT p.owner_job_id FROM pr_ownership AS p JOIN job AS j ON j.id = p.owner_job_id
+WHERE p.repo = :repo AND p.head_ref = :branch AND p.state = 'open' AND j.state != 'archived';
+
 -- name: owned-pr-branches
 SELECT DISTINCT head_ref FROM pr_ownership WHERE owner_job_id = :owner_job_id AND repo = :repo;
 
@@ -114,7 +119,9 @@ VALUES (:repo, :pr_number, :owner_job_id, :head_ref, :base_ref, :state)
 ON CONFLICT (repo, pr_number) DO NOTHING;
 
 -- name: update-owned-pr!
-UPDATE pr_ownership SET head_ref = :head_ref, base_ref = :base_ref, state = :state, updated_at = CURRENT_TIMESTAMP
+UPDATE pr_ownership
+SET head_ref = :head_ref, base_ref = :base_ref, state = :state, updated_at = CURRENT_TIMESTAMP,
+    merge_acknowledged = CASE WHEN state != :state THEN 0 ELSE merge_acknowledged END
 WHERE repo = :repo AND pr_number = :pr_number
     AND (head_ref != :head_ref OR base_ref != :base_ref OR state != :state);
 

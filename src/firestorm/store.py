@@ -1581,10 +1581,16 @@ class Store:
                         "summary": request["summary"],
                     }
                 else:
-                    merged = tx.merged_owned_prs(job_id=job_id).fetchall()
-                    if not any(not pr.merge_acknowledged for pr in merged):
+                    terminal = tx.terminal_owned_prs(job_id=job_id).fetchall()
+                    if not any(not pr.acknowledged for pr in terminal):
                         return False
-                    outcome = {"reason": "owned_prs_merged", "merged_prs": [pr.pr_number for pr in merged]}
+                    closed = [pr.pr_number for pr in terminal if pr.state == "closed"]
+                    outcome = {
+                        "reason": "owned_prs_terminal" if closed else "owned_prs_merged",
+                        "merged_prs": [pr.pr_number for pr in terminal if pr.state == "merged"],
+                    }
+                    if closed:
+                        outcome["closed_prs"] = closed
                 tx.insert_event(
                     job_id=job_id,
                     session_id=close_session,
@@ -1619,8 +1625,8 @@ class Store:
                 raise ValueError("cannot reopen an archived conversation")
             job_id = conversation["job_id"]
             if conversation["state"] in (STOPPED, DONE):
-                # Old merges must not close the conversation again after it has been reopened.
-                tx.acknowledge_owned_merges(job_id=job_id)
+                # Old PR outcomes must not close the conversation again after it has been reopened.
+                tx.acknowledge_terminal_owned_prs(job_id=job_id)
             if prompt:
                 tx.set_conversation_reopen_prompt(job_id=job_id, prompt=prompt)
             tx.set_job_state(job_id=job_id, state="running")

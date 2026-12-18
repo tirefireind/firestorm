@@ -327,6 +327,11 @@ WHERE j.worktree_collected_at IS NULL AND (:job_id IS NULL OR j.id = :job_id)
     )
 ORDER BY j.id;
 
+-- name: refresh-conversation-worktree-branch!
+UPDATE conversation SET workspace_branch = :branch
+WHERE job_id = :job_id AND mode = 'implementer' AND workspace_branch IS NOT :branch
+    AND EXISTS (SELECT 1 FROM job WHERE id = :job_id AND state NOT IN ('done', 'stopped', 'archived'));
+
 -- name: remember-worktree-branch!
 UPDATE conversation SET workspace_branch = :branch WHERE job_id = :job_id;
 

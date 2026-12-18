@@ -648,15 +648,12 @@ class WatchService:
         if not parked or not (receipt := web.q.conversation_finish_request(session_id=parked.id, parked=True)):
             return
 
-        def pending_mail(job_id: str) -> bool:
-            return self.store.mailbox.has_pending(job_id) or bool(self.store.q.pending_supervisor_wake(watch_id=job_id))
-
         if web.close_conversation(
             self.conversation["id"],
             idle_sessions=(),
             auto_close_at=now,
             finished_head=parked.id,
-            has_pending_mail=pending_mail,
+            has_pending_mail=self._conversation_has_pending_mail,
         ):
             parent = self.conversation["parent_job_id"]
             if parent and (web.job(parent) or {}).get("state") == "running":
@@ -665,20 +662,23 @@ class WatchService:
                 web.submit_watch_trigger(parent, source="watchdog", reason=f"helper {job} finished")
             commands.wake_dispatcher(self.instance_root)
 
+    def _conversation_has_pending_mail(self, job_id: str) -> bool:
+        return self.store.mailbox.has_pending(job_id) or bool(self.store.q.pending_supervisor_wake(watch_id=job_id))
+
     async def reconcile_conversation_closures(self, now: datetime) -> None:
-        """Retry after a fresh PR snapshot, even if an owner was busy when its last PR merged."""
+        """Retry after a fresh PR snapshot, even if an owner was busy when its last PR finished."""
         web = self.web_store
-        for candidate in web.q.conversation_merge_candidates(repo=self.config.repo_key).fetchall():
+        for candidate in web.q.conversation_terminal_pr_candidates(repo=self.config.repo_key).fetchall():
             conversation = web.conversation(candidate.id)
             if conversation is None:
                 continue
             job_id = conversation["job_id"]
             idle = await commands.idle_conversation_sessions(web, job_id, self.instance_root, driver=self.driver)
-            if (
-                idle is not None
-                and not self.store.q.pending_supervisor_wake(watch_id=job_id)
-                and not any(row["to_actor"] == job_id for row in self.store.mailbox.pending())
-                and web.close_conversation(candidate.id, idle_sessions=idle, auto_close_at=now)
+            if idle is not None and web.close_conversation(
+                candidate.id,
+                idle_sessions=idle,
+                auto_close_at=now,
+                has_pending_mail=self._conversation_has_pending_mail,
             ):
                 commands.wake_dispatcher(self.instance_root)
 
@@ -1303,6 +1303,12 @@ class WatchService:
                     self.web_store.queue_continuation(case.activation_id, sequence)
         return finished
 
+    def refresh_conversation_branch(self, branch: str) -> None:
+        config = self.config
+        self.store.refresh_conversation_branch(
+            self.web_store, config.repo_key, config.repo, self.job_id, branch, config.trusted_ref,
+        )
+
     async def _hibernate_if_idle(self, case: Any, summary: dict[str, Any], socket: Path, now: datetime) -> None:
         sid = case.activation_id
         legacy = "settled_sequence" not in summary
@@ -1368,6 +1374,15 @@ class WatchService:
             or receipt.get("stop_command_id") not in {f"hibernate:{sid}", f"stop:{sid}"}
         ):
             return False
+        if self.conversation and self.conversation["mode"] == "implementer":
+            parked = self.web_store.q.conversation_hibernation(session_id=sid)
+            if parked and parked.checkout:
+                try:
+                    checkout = self.work.hibernation_checkout()
+                except CheckoutError:
+                    checkout = None
+                if checkout and checkout.checkpoint() == parked.checkout:
+                    self.refresh_conversation_branch(checkout.branch)
         self.web_store.set_session_status(sid, "hibernated", ended_at=now.isoformat())
         (root / sid / "forge.json").unlink(missing_ok=True)
         self.audit.release_all(sid, now, detail="hibernated after idle timeout")
