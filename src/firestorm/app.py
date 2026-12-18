@@ -150,6 +150,7 @@ class Runtime:
         self.runner_discovery: asyncio.Task[None] | None = None
         self.journal_stamps: dict[str, tuple[int, int, int]] = {}
         self.reply_locks: dict[str, asyncio.Lock] = {}
+        self.notification_wakes: set[asyncio.Event] = set()
         self._tracker_snapshots: dict[str, tuple[tuple[str, int, int], dict[str, Any]]] = {}
 
     def runner_client(self, session_id: str) -> RunnerClient | None:
@@ -721,6 +722,8 @@ class Runtime:
 
     def mark_notification_read(self, notification_id: str) -> None:
         self.store.mark_notification_read(notification_id)
+        for wake in self.notification_wakes:
+            wake.set()
 
     async def ignore_question(self, consultation_id: str, expected_revision: int, note: str = "") -> dict[str, Any]:
         """Dismiss a question without choosing an option. A note the owner wrote goes to the agent as their reply."""
@@ -2923,15 +2926,33 @@ async def artifact(request: Request):
 #: A feed with nothing to say still speaks this often, so a browser that hears nothing at all knows the
 #: connection is dead (a sleeping laptop, a changed network) rather than quiet, and reconnects.
 HEARTBEAT_SECONDS = 15.0
+FEED_POLL_SECONDS = 0.5
 
 
-async def _serve_feed(ws: WebSocket, poll: Callable[[], tuple[list[dict[str, Any]], bool]]) -> None:
-    """Send what `poll` finds, about twice a second, until the client goes. `poll` returns the frames to
-    send and whether more are waiting at once. A heartbeat goes out when nothing else has for
-    HEARTBEAT_SECONDS. However the connection ends, the feed ends with it, quietly."""
+async def _wait_for_feed_activity(ws: WebSocket, wake: asyncio.Event) -> None:
+    receive = asyncio.create_task(ws.receive_text())
+    changed = asyncio.create_task(wake.wait())
+    tasks = (receive, changed)
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=FEED_POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+        if receive in done:
+            receive.result()  # Propagate disconnects.
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _serve_feed(
+    ws: WebSocket, poll: Callable[[], tuple[list[dict[str, Any]], bool]], *, wake: asyncio.Event | None = None
+) -> None:
+    """Send what `poll` finds until the client goes. Poll after a local wake or on a timer for changes
+    from other processes. A heartbeat goes out when nothing else has for HEARTBEAT_SECONDS."""
     spoke = time.monotonic()
     try:
         while True:
+            if wake is not None:
+                wake.clear()  # Clear before reading so a change during a send is not lost.
             frames, more = poll()
             for frame in frames:
                 await ws.send_json(frame)
@@ -2942,10 +2963,13 @@ async def _serve_feed(ws: WebSocket, poll: Callable[[], tuple[list[dict[str, Any
                 spoke = time.monotonic()
             if more:
                 continue
-            try:
-                await asyncio.wait_for(ws.receive_text(), timeout=0.5)
-            except asyncio.TimeoutError:
-                pass
+            if wake is not None:
+                await _wait_for_feed_activity(ws, wake)
+            else:
+                try:
+                    await asyncio.wait_for(ws.receive_text(), timeout=FEED_POLL_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
     except (WebSocketDisconnect, OSError):
         pass
 
@@ -3123,7 +3147,13 @@ async def notifications_websocket(ws: WebSocket) -> None:
                 frames.append({"type": "sidebar_changed"})
         return frames, False
 
-    await _serve_feed(ws, poll)
+    wake = asyncio.Event()
+    listeners = runtime.notification_wakes
+    listeners.add(wake)
+    try:
+        await _serve_feed(ws, poll, wake=wake)
+    finally:
+        listeners.remove(wake)
 
 
 @asynccontextmanager

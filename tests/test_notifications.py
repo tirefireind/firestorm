@@ -3,20 +3,24 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
 
+import httpx
 import pytest
 from starlette.requests import Request
 
 from firestorm import app as app_module
+from firestorm import storms
 from firestorm.app import Runtime
 from firestorm.driver.main import _config
 from firestorm.driver.notifications import NotificationDelivery
 from firestorm.store import Store
+from firestorm.watch import commands
 
 
 def _register_demo_job(store: Store) -> None:
@@ -24,6 +28,188 @@ def _register_demo_job(store: Store) -> None:
     store.register_activation(
         activation_id="buer-001", job_id="demo-job", role="mender", task_ref="span:1", tasking="Demo"
     )
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    rt = Runtime()
+    monkeypatch.setattr(app_module, "runtime", rt, raising=False)
+    try:
+        yield rt
+    finally:
+        rt.store.db.close()
+
+
+@asynccontextmanager
+async def _notifications_socket(*, sidebar=False):
+    """Drive the routed WebSocket with a bounded receive, without running app lifespan."""
+    inbox = asyncio.Queue()
+    outbox = asyncio.Queue()
+    scope = {
+        "type": "websocket",
+        "path": "/ws/notifications",
+        "query_string": b"sidebar=1" if sidebar else b"",
+        "headers": [],
+    }
+    inbox.put_nowait({"type": "websocket.connect"})
+    task = asyncio.create_task(app_module.app(scope, inbox.get, outbox.put))
+
+    async def receive():
+        frame = await asyncio.wait_for(outbox.get(), timeout=3)
+        assert frame["type"] == "websocket.send"
+        return json.loads(frame["text"])
+
+    try:
+        assert (await asyncio.wait_for(outbox.get(), timeout=3))["type"] == "websocket.accept"
+        yield receive
+    finally:
+        inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(task, timeout=3)
+
+
+def _post_job_notifications(store, job, session):
+    store.record_model_incident(session, 1)
+    return store.post_agent_notification(session, "posted", "Build ready", "Review is optional.")["notification_id"]
+
+
+def _assert_retired(store, job, session):
+    assert not any(item["job_id"] == job for item in store.needs_attention())
+    [row] = store.sessions_with_activity(job)
+    assert row["id"] == session and row["attention_count"] == 0
+    for query in (
+        "SELECT read_at FROM agent_notification WHERE job_id = ?",
+        "SELECT read_at FROM owner_incident WHERE job_id = ?",
+    ):
+        [row] = store.db.execute(query, (job,)).fetchall()
+        assert row["read_at"] is not None
+
+
+@pytest.mark.parametrize("auto_close", [False, True], ids=["manual", "merged-pr"])
+def test_conversation_close_retires_notifications(runtime, auto_close):
+    job, session = "conv-demo", "conv-head"
+    store = runtime.store
+    options = commands._supervisor_options(
+        job_id=job, title="Demo", goal="Do work", project={"name": "owner/repo", "forge": "https://forge.test"}
+    )
+    store.register_conversation_config(job, "Demo", "implementer", options=options, defaults={})
+    store.register_activation(
+        activation_id=session, job_id=job, role="supervisor", task_ref=f"goal:{job}", tasking="Head"
+    )
+    _post_job_notifications(store, job, session)
+    [row] = store.sessions_with_activity(job)
+    assert row["attention_count"] == 1
+
+    async def exercise():
+        async with _notifications_socket(sidebar=True) as receive:
+            frame = await receive()
+            assert frame["type"] == "notifications"
+            assert {item["state"] for item in frame["items"]} == {"incident", "notification"}
+            assert await receive() == {"type": "sidebar_changed"}
+            if auto_close:
+                now = datetime.now(timezone.utc)
+                # An idle check alone cannot close a conversation or retire its notifications.
+                assert not store.close_conversation(job, idle_sessions=(session,), auto_close_at=now)
+                assert len(store.needs_attention()) == 2
+                store.q.record_pr_owner(
+                    repo="https://forge.test/owner/repo",
+                    pr_number=1,
+                    owner_job_id=job,
+                    head_ref=f"arrdem/{job}-work",
+                    base_ref="trunk",
+                    state="merged",
+                )
+                store.db.commit()
+                assert store.close_conversation(job, idle_sessions=(session,), auto_close_at=now)
+            else:
+                commands.close_conversation(store, job)
+            assert store.conversation(job)["state"] == "done"
+            _assert_retired(store, job, session)
+            assert await receive() == {"type": "notifications", "items": []}
+            assert await receive() == {"type": "sidebar_changed"}
+
+    asyncio.run(exercise())
+
+
+def test_storm_finish_retires_only_its_own_notifications(runtime):
+    store = runtime.store
+    _register_demo_job(store)
+    _post_job_notifications(store, "demo-job", "buer-001")
+    store.register_job("other-job", "Other Job", "goal:contact-light/source")
+    store.register_activation(
+        activation_id="other-head", job_id="other-job", role="supervisor", task_ref="goal:other-job", tasking="Head"
+    )
+    _post_job_notifications(store, "other-job", "other-head")
+    unread = {item["id"] for item in store.needs_attention() if item["job_id"] == "other-job"}
+    assert len(unread) == 2
+
+    storms.pause(store, "demo-job")
+    assert len(store.needs_attention()) == 4
+    storms.finish(store, "demo-job")
+    assert store.job("demo-job")["state"] == "done"
+    _assert_retired(store, "demo-job", "buer-001")
+    assert {item["id"] for item in store.needs_attention()} == unread
+
+
+def test_read_notification_pushes_to_connected_consoles(runtime, monkeypatch):
+    # Disable timer-driven polls for this test: only a real wake can beat the receive watchdog.
+    monkeypatch.setattr(app_module, "FEED_POLL_SECONDS", 60)
+    store = runtime.store
+    _register_demo_job(store)
+    _post_job_notifications(store, "demo-job", "buer-001")
+
+    async def exercise():
+        question = await runtime.question(
+            "demo-job",
+            "Adapter contract",
+            "Should it stay private?",
+            details={
+                "decision_needed": "Choose the scope.",
+                "understanding": "The contract is unsettled.",
+                "unresolved_reason": "Standing instructions do not settle it.",
+                "options": [
+                    {"id": "private", "label": "Keep private", "consequence": "No migration.", "recommended": True},
+                    {"id": "public", "label": "Make public", "consequence": "Migrate consumers."},
+                ],
+            },
+            idempotency_key="question",
+        )
+        unread = {item["id"] for item in store.needs_attention()}
+        assert len(unread) == 3
+
+        async with (
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://console") as client,
+            _notifications_socket() as first,
+            _notifications_socket(sidebar=True) as second,
+        ):
+            for receive in (first, second):
+                frame = await receive()
+                assert frame["type"] == "notifications"
+                assert {item["id"] for item in frame["items"]} == unread
+            assert await second() == {"type": "sidebar_changed"}
+
+            for notification_id in sorted(unread):
+                response = await client.post(f"/api/notifications/{notification_id}/read")
+                assert response.status_code == 200 and response.json() == {"ok": True}
+                unread.remove(notification_id)
+                for receive in (first, second):
+                    frame = await receive()
+                    assert frame["type"] == "notifications"
+                    assert {item["id"] for item in frame["items"]} == unread
+                assert await second() == {"type": "sidebar_changed"}
+
+        assert store.needs_attention() == []
+        # Reading the notification does not answer or dismiss the question itself.
+        assert store.consultation_by_id(question)["state"] == "awaiting_owner"
+        for query in (
+            "SELECT read_at FROM agent_notification",
+            "SELECT read_at FROM owner_incident",
+            "SELECT read_at FROM notification WHERE channel = 'in_app'",
+        ):
+            [row] = store.db.execute(query).fetchall()
+            assert row["read_at"] is not None
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("dismiss_first", [False, True])

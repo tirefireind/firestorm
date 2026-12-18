@@ -117,7 +117,7 @@ def _check_or_retire(web_path, dispatch_path, conversation_id, caller, expected_
                         }
                     ),
                 )
-                tx.set_job_state(job_id=job, state=DONE)
+                store.finish_job(tx, job)
                 store.wq.insert_watch_trigger(
                     id=str(uuid.uuid4()), watch_id=job, source="console", reason="retire legacy helper", retry="[]"
                 )
