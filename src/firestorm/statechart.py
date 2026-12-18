@@ -478,7 +478,7 @@ class StateChart:
         return cls.from_source(path.read_text(), chart_name=chart_name, filename=f"defs/{filename}")
 
     def load(self) -> None:
-        source = files("firestorm").joinpath(self.resource).read_text()
+        source = files("firestorm_starlark").joinpath(self.resource).read_text()
         loaded = next(iter(load_charts(source, filename=self.resource, single=True).values()))
         self.__dict__.update(loaded.__dict__)
         if self.verify_completeness():

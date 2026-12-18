@@ -1,0 +1,20 @@
+repo = storm.repo(
+    name = "repo",
+    forge = "https://forge.example",
+    repo = "owner/repo",
+    clone = "ssh://git@forge.example/owner/repo.git",
+)
+actor = storm.actor(
+    name = "reader",
+    role = "critic",
+    model = storm.model("openai/gpt-6.1-sol"),
+    template = storm.prompt("prompt.md.j2"),
+)
+scenario = storm.rule(
+    name = "scenario",
+    implementation = storm.function(":scenario.star", "scenario"),
+    key = storm.function(":scenario.star", "key"),
+    attrs = {"repo": attr.repo(), "actor": attr.actor_bundle()},
+    inputs = {"actor": ["subject"]},
+)
+storm.apply([storm.flowset(name = "scenarios", flows = [scenario(name = "scenario", repo = repo, actor = actor)])])

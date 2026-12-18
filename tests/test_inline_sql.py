@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src" / "firestorm"
 LEDGER = ROOT / "inline_sql.ledger"
 CALLS = {"execute", "executemany", "executescript"}
-STARLARK_ROOTS = (SOURCE, ROOT / "tests" / "fixtures" / "stormfile")
+STARLARK_ROOTS = (ROOT / "starlark" / "firestorm_starlark", ROOT / "tests" / "fixtures" / "stormfile")
 STARLARK_SQL = re.compile(
     r"\b(?:SELECT\b[^;]{0,200}\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[A-Za-z_][A-Za-z0-9_.\"`]*\s+SET\b"
     r"|DELETE\s+FROM\b|CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\b|DROP\s+TABLE\b|ALTER\s+TABLE\b)",
