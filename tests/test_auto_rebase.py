@@ -96,7 +96,7 @@ class Rig:
             checkout_for=lambda *_: self.checkout,
             environ={"REVIEWER": "test-secret"},
             forge=lambda *_: self.forge,
-            bound=SimpleNamespace(target=None, rule_workflow=False, turn_chart=None, max_repairs=None),
+            bound=SimpleNamespace(target=None, rule_workflow=False, turn_chart=None, review_status=None, max_repairs=None),
             offer=lambda offers, _now: self.offers.extend(offers),
             notify_review_merge=lambda _pr: None,
             stopping=set(),

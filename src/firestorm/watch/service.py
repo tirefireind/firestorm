@@ -123,6 +123,7 @@ class Bound:
     bundle: Any = None
     turn_chart: StateChart | None = None
     landing_chart: StateChart | None = None
+    review_status: Callable[..., Any] | None = None
     review_verdicts: Callable[..., Any] | None = None
     on_review_verdict: Callable[..., Any] | None = None
     max_repairs: int | None = None
@@ -414,11 +415,13 @@ class WatchService:
         turn_chart = applied_chart(found["bundle"], turn) if turn else None
         landing = policy_target.get("decisions", {}).get("landing") if config.kind == REVIEW and config.trigger_bound else None
         landing_chart = applied_chart(found["bundle"], landing) if landing else None
-        review_verdicts = rebase_conflict_phase = on_review_verdict = None
+        review_status = review_verdicts = rebase_conflict_phase = on_review_verdict = None
         max_repairs = None
         if found:
             if config.kind == REVIEW:
                 attrs = found["target"]["attr"]
+                if status := found["target"].get("decisions", {}).get("review_status"):
+                    review_status = partial(FlowHost(found["bundle"]).call, status)
                 max_repairs = attrs.get("max_repairs")
                 route = attrs.get("on_verdict")
                 # Use the installed default with the host circuit breaker even when
@@ -458,6 +461,7 @@ class WatchService:
             bundle=found["bundle"] if found else None,
             turn_chart=turn_chart,
             landing_chart=landing_chart,
+            review_status=review_status,
             review_verdicts=review_verdicts,
             on_review_verdict=on_review_verdict,
             max_repairs=max_repairs,

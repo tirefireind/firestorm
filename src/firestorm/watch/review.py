@@ -47,7 +47,7 @@ from firestorm.watch.forgejo import (
 )
 from firestorm.watch.landing import ProtectedLanding
 from firestorm.watch.merge_rejection import route_verified_merge_conflict
-from firestorm.watch.policy import Decision, decide, hold, scope, verdicts_at_head
+from firestorm.watch.policy import Decision, decide, hold, review_status, scope, verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
 from firestorm.watch.rebase import SHA, HostAutoRebase, shares_open_branch, supervisor_rebase_allowed
 from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs, conflict_approval, recorded_rebase_conflict
@@ -489,10 +489,13 @@ class Reviewing:
             ready_state = None
             if not recovering and not self.config.dry_run and pr.head_sha:
                 if observed:
-                    if state or acceptance_required or self._projected(pr, REVIEW_CONTEXT):
-                        ready_state = self._project_readiness(pr, now, state or "pending", contexts, handoff=handoff)
-                elif (prior := self._projected(pr, READY_CONTEXT)) and prior.state == "success":
-                    self._project(pr, now, READY_CONTEXT, "pending", "Pull request is not ready for review")
+                    if state or reviews or acceptance_required or self._projected(pr, REVIEW_CONTEXT):
+                        ready_state = self._project_readiness(
+                            pr, now, state or "pending", contexts, handoff=handoff, reviews=reviews
+                        )
+                elif self._projected(pr, READY_CONTEXT):
+                    # Holds stop work, not revocation of a previously published green status.
+                    self._project_readiness(pr, now, "pending", None)
             merged = False
             landing = self.service.bound.landing_chart if self.config.trigger_bound else None
             if pr.base_ref in ("trunk", self.config.trusted_ref) and landing is not None:
@@ -956,9 +959,10 @@ class Reviewing:
         description: str,
         *,
         contexts: list[dict[str, str]] | None = None,
+        evidence_url: str | None = None,
     ) -> bool:
         description = description[:STATUS_DESCRIPTION_LIMIT]
-        target_url = pr.html_url or None
+        target_url = evidence_url or pr.html_url or None
         prior = self._projected(pr, context)
         if prior and (prior.state, prior.description, prior.target_url) == (state, description, target_url):
             live = next((row for row in contexts or () if row["context"] == context), {})
@@ -1019,12 +1023,17 @@ class Reviewing:
         contexts: list[dict[str, str]] | None,
         *,
         handoff: str | None = None,
+        reviews: list[Review] | None = None,
     ) -> str | None:
         if self.config.dry_run or not pr.head_sha:
             return None
-        published = self._project(
-            pr, now, REVIEW_CONTEXT, review, handoff or REVIEW_DESCRIPTIONS[review], contexts=contexts
-        )
+        if reviews is None:
+            try:
+                reviews = self.forgejo.reviews(pr.number)
+            except ForgejoError:
+                # Never assert success after losing the independent review evidence.
+                reviews = []
+                review, handoff = "pending", None
         ci = ci_verdict(contexts or [])
         acceptance = next((row["status"] for row in contexts or () if row["context"] == ACCEPTANCE_CONTEXT), None)
         if self.workflows.requires_acceptance():
@@ -1034,25 +1043,23 @@ class Reviewing:
             description = {"success": "Accepted", "failure": "Acceptance rejected", "pending": "Waiting for acceptance"}
             if not self._project(pr, now, ACCEPTANCE_CONTEXT, acceptance, description[acceptance], contexts=contexts):
                 acceptance = "pending"
-        if pr.state != "open" or pr.merged or pr.wip:
-            state, reason = "pending", "Pull request must be open and non-draft"
-        elif review == "failure":
-            state, reason = "failure", REVIEW_DESCRIPTIONS[review]
-        elif acceptance in ("failure", "error"):
-            state, reason = "failure", "Acceptance failed"
-        elif ci in ("failure", "error"):
-            state, reason = "failure", "Repository CI failed"
-        elif not published:
+        projection = review_status(
+            reviews, pr.author, self.config.login, review, handoff or REVIEW_DESCRIPTIONS[review],
+            ci, acceptance, pr.state == "open" and not pr.merged and not pr.wip,
+            select=self.service.bound.review_status,
+        )
+        index = projection.get("index")
+        link = reviews[index].html_url if index is not None else None
+        published = self._project(
+            pr, now, REVIEW_CONTEXT, projection["review"], projection["description"],
+            contexts=contexts, evidence_url=link,
+        )
+        state, reason = projection["ready"], projection["reason"]
+        if state == "success" and not published:
             state, reason = "pending", "Technical review status not published"
-        elif review != "success":
-            state, reason = "pending", REVIEW_DESCRIPTIONS[review]
-        elif acceptance not in (None, "success"):
-            state, reason = "pending", "Waiting for acceptance"
-        elif ci != "success":
-            state, reason = "pending", "Waiting for successful repository CI"
-        else:
-            state, reason = "success", "Technical review, acceptance (if present), and repository CI passed"
-        return state if self._project(pr, now, READY_CONTEXT, state, reason, contexts=contexts) else None
+        return state if self._project(
+            pr, now, READY_CONTEXT, state, reason, contexts=contexts, evidence_url=link,
+        ) else None
 
     def _status_after_verdict(
         self, pr: PullRequest, now: datetime, verdict: str, *, legacy_case: Any = None,
@@ -1135,7 +1142,7 @@ class Reviewing:
                     self._project_readiness(live, now, review or "pending", None)
                 return False
             _, contexts = self.forgejo.ci(live.head_sha)
-            if self._project_readiness(live, now, "success", contexts, handoff=handoff) != "success":
+            if self._project_readiness(live, now, "success", contexts, handoff=handoff, reviews=reviews) != "success":
                 return False
             # CI/status I/O can race another landing on the integration branch. Re-read
             # the approval and target tip last. Only Forgejo can close the remaining

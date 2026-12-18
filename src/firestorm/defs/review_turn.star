@@ -101,10 +101,57 @@ def _last_reviewed(pr, policy):
     mine = [review for review in pr.reviews if review.user == policy.reviewer_login and _is_verdict(review)]
     return mine[-1].commit_id if mine else None
 
+def _objection(reviews, author, critic):
+    # Native requests by other reviewers are not superseded by a critic's later
+    # approval, a comment, or a push. Match the protected landing contract.
+    latest = {}
+    for review in storm.wrap(reviews):
+        user = review.user.lower()
+        if user not in [author.lower(), critic.lower()] and _is_verdict(review):
+            latest[user] = review
+    for review in latest.values():
+        if review.state == "REQUEST_CHANGES":
+            return review
+    return None
+
+def _reason(review):
+    return "Changes requested by @" + review.user
+
+def _review_status(reviews, author, critic, technical, description, ci, acceptance, reviewable):
+    objection = _objection(reviews, author, critic)
+    if objection != None:
+        reason = _reason(objection)
+        return dict(
+            review = "failure", description = reason, ready = "failure", reason = reason,
+            index = objection.index, mandatory = True,
+        )
+    if not reviewable:
+        ready, reason = "pending", "Pull request must be open and non-draft"
+    elif technical == "failure":
+        ready, reason = "failure", description
+    elif acceptance in ["failure", "error"]:
+        ready, reason = "failure", "Acceptance failed"
+    elif ci in ["failure", "error"]:
+        ready, reason = "failure", "Repository CI failed"
+    elif technical != "success":
+        ready, reason = "pending", description
+    elif acceptance not in [None, "success"]:
+        ready, reason = "pending", "Waiting for acceptance"
+    elif ci != "success":
+        ready, reason = "pending", "Waiting for successful repository CI"
+    else:
+        ready, reason = "success", "Technical review, acceptance (if present), and repository CI passed"
+    return dict(review = technical, description = description, ready = ready, reason = reason, index = None)
+
+review_status = _review_status
+
 def wait_quiet(pr, policy):
     sha = _last_reviewed(pr, policy)
     verdicts = _verdicts_at_head(pr.reviews, pr.head_sha, pr.equivalent_heads, pr.author)
     verdict = verdicts.get(policy.reviewer_login)
+    objection = _objection(pr.reviews, pr.author, policy.reviewer_login)
+    if objection != None and (verdict != None or objection.commit_id == pr.head_sha):
+        return step.wait(turn = "author", reason = _reason(objection), sha = sha)
     if verdict != None:
         if verdict.commit_id != pr.head_sha:
             return step.escalate("approved at patch-equivalent head %s" % verdict.commit_id[:10], sha = verdict.commit_id)

@@ -125,6 +125,29 @@ def scope(
     return decision
 
 
+def review_status(reviews: Sequence[Review], *facts: object, select: Callable[..., object] | None) -> dict:
+    evidence = _reviews(reviews)
+    baseline = _review_chart().call("review_status", evidence, *facts)
+    # A mandatory projection must reach the forge even if a project override
+    # would return a conflicting status or fail during evaluation.
+    if baseline.get("mandatory"):
+        return baseline
+    result = select(evidence, *facts) if select else baseline
+    if not isinstance(result, dict) or result.get("review") not in ("success", "pending", "failure", "error"):
+        raise ValueError("invalid review status")
+    if result.get("ready") not in ("success", "pending", "failure"):
+        raise ValueError("invalid readiness status")
+    # An applied policy can withhold success, never manufacture approval or bypass CI.
+    if any(result[k] == "success" and baseline[k] != "success" for k in ("review", "ready")):
+        raise ValueError("review status attempted to promote unverified evidence")
+    if result["ready"] == "success" and result["review"] != "success":
+        raise ValueError("readiness requires successful review")
+    index = result.get("index")
+    if index is not None and (type(index) is not int or not 0 <= index < len(reviews)):
+        raise ValueError("invalid review status evidence")
+    return result
+
+
 def verdicts_at_head(
     reviews: Sequence[Review],
     head: str,

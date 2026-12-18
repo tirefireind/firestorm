@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from test_bundle_binding import _merge_pull, _merge_watch
+from test_bundle_binding import _merge_pull, _merge_watch, apply
 from watch_rig import NOW
 
 from firestorm.watch.forgejo import Forgejo, ForgejoError
@@ -130,6 +130,90 @@ def test_review_and_ready_transitions(tmp_path, verdict, ci, review, ready, merg
     assert rig.forgejo.merged == ([(pr.number, pr.head_sha)] if merge else [])
     topics = rig.web.topics.digest("sv-netauth", NOW + timedelta(seconds=302))
     assert [(row["kind"], row["event_key"]) for row in topics] == ([("pr_merged", str(pr.number))] if merge else [])
+
+
+@pytest.mark.parametrize("resolution", ["dismiss", "approve"])
+def test_owner_objection_overrides_bot_green_on_both_contexts(tmp_path, resolution):
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31, base_ref="trunk")
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    forge.review(pr.number, forge.login, "APPROVED", pr.head_sha)
+    forge.review(pr.number, "arrdem", "COMMENT", pr.head_sha)
+    rig.tick(0, service=watch)
+    assert [_state(rig, pr, c) for c in (REVIEW, READY)] == ["success", "success"]
+
+    forge.review(pr.number, "arrdem", "REQUEST_CHANGES", pr.head_sha)
+    link = pr.html_url + "#issuecomment-49364"
+    request = replace(forge.others[pr.number][-1], html_url=link)
+    forge.others[pr.number][-1] = request
+    forge.review(pr.number, "arrdem", "COMMENT", pr.head_sha)
+    forge.review(pr.number, "another", "APPROVED", pr.head_sha)
+    rig.tick(301, service=watch)
+    for context in (REVIEW, READY):
+        status = forge.statuses[pr.head_sha, context]
+        assert status["status"] == "failure"
+        assert "Changes requested by @arrdem" in status["description"]
+        assert status["target_url"] == link
+    assert not forge.merged
+    if resolution == "dismiss":
+        forge.dismiss_review(pr.number, request.id, reason="resolved")
+    else:
+        forge.review(pr.number, "arrdem", "APPROVED", pr.head_sha)
+    rig.tick(602, service=watch)
+    assert [_state(rig, pr, c) for c in (REVIEW, READY)] == ["success", "success"]
+
+
+def test_pinned_review_status_can_withhold_delivery_on_identical_facts(tmp_path):
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    forge.review(pr.number, forge.login, "APPROVED", pr.head_sha)
+    (tmp_path / "stormfile/_status.star").write_text(
+        'def pause(reviews, author, critic, technical, description, ci, acceptance, reviewable):\n'
+        '    return dict(review = technical, description = description, ready = "pending", reason = "Manual gate")\n'
+    )
+    settings = '    auto_merge_bases = ["%s"],' % pr.base_ref
+    apply(tmp_path, tmp_path, review_settings=settings +
+          '\n    decisions = {"review_status": storm.function(":_status.star", "pause")},')
+    rig.tick(0, service=watch)
+    assert not forge.merged
+    assert forge.statuses[pr.head_sha, READY]["description"] == "Manual gate"
+    assert _state(rig, pr, REVIEW) == "success"
+    pinned = watch.bound.manifest_id
+    forge.review(pr.number, "arrdem", "REQUEST_CHANGES", pr.head_sha)
+    link = pr.html_url + "#issuecomment-49364"
+    request = replace(forge.others[pr.number][-1], html_url=link)
+    forge.others[pr.number][-1] = request
+    tick = rig.tick(100, service=watch)
+    assert not tick.get("fault"), tick
+    assert watch.bound.manifest_id == pinned
+    for context in (REVIEW, READY):
+        status = forge.statuses[pr.head_sha, context]
+        assert status["status"] == "failure"
+        assert status["description"] == "Changes requested by @arrdem"
+        assert status["target_url"] == link
+    assert not forge.merged
+    forge.dismiss_review(pr.number, request.id, reason="resolved")
+    rig.tick(200, service=watch)
+    assert watch.bound.manifest_id == pinned
+    assert forge.statuses[pr.head_sha, READY]["description"] == "Manual gate"
+    assert not forge.merged
+    apply(tmp_path, tmp_path, review_settings=settings)
+    rig.tick(301, service=watch)
+    assert forge.merged == [(pr.number, pr.head_sha)]
+
+
+def test_owner_request_during_review_prevents_immediate_green_and_merge(tmp_path):
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31)
+    activation = _dispatch(rig, watch, pr)
+    rig.forgejo.review(pr.number, "arrdem", "REQUEST_CHANGES", pr.head_sha)
+    _report(rig, watch, pr, activation, "approve")
+    assert not rig.forgejo.merged
+    assert [_state(rig, pr, c) for c in (REVIEW, READY)] == ["failure", "failure"]
+    assert not any(post[2] == "success" for post in rig.forgejo.status_posts)
 
 
 def test_approval_waits_for_ci_and_acceptance_and_posts_only_transitions(tmp_path):

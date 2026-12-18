@@ -534,7 +534,15 @@ def test_supervisor_and_review_watch_agree_on_carried_approvals(
     def previous_label(label, *args, **kwargs):
         if label == "//projects/firestorm/defs:review_turn.star":
             return previous_turn
-        return resolve_label(label, *args, **kwargs)
+        source = resolve_label(label, *args, **kwargs)
+        if label == "//projects/firestorm/defs:minions.star":
+            # The historical chart predates the review_status function and its slot.
+            old = tmp_path / "minions.star"
+            old.write_text("".join(
+                line for line in source.read_text().splitlines(keepends=True) if '"review_status":' not in line
+            ))
+            return old
+        return source
 
     with monkeypatch.context() as build:
         if applied_before_upgrade:
