@@ -2096,3 +2096,24 @@ WHERE id = :id AND outcome = 'queued';
 -- name: finish-scout!
 UPDATE scout_request SET outcome = :outcome, finished_at = :finished_at
 WHERE id = :id AND outcome IN ('queued', 'running');
+
+-- name: migration_0052_watchdog_handoffs#
+CREATE TABLE watchdog_handoff (
+    watch_id TEXT NOT NULL,
+    alarm_key TEXT NOT NULL,
+    queued_at TEXT NOT NULL,
+    dossier TEXT NOT NULL,
+    PRIMARY KEY (watch_id, alarm_key)
+);
+
+-- name: queue-watchdog-handoff!
+INSERT INTO watchdog_handoff (watch_id, alarm_key, queued_at, dossier)
+VALUES (:watch_id, :alarm_key, :queued_at, :dossier)
+ON CONFLICT (watch_id, alarm_key) DO UPDATE SET dossier = excluded.dossier;
+
+-- name: next-watchdog-handoff?
+SELECT * FROM watchdog_handoff WHERE watch_id = :watch_id
+ORDER BY queued_at, alarm_key LIMIT 1;
+
+-- name: complete-watchdog-handoff!
+DELETE FROM watchdog_handoff WHERE watch_id = :watch_id AND alarm_key = :alarm_key;

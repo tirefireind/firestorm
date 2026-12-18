@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 from test_supervise import GOAL, NOW, TRUNK, WORKING, Rig, pull
 
+from firestorm.bundles.manifest import digest
 from firestorm.watch import commands
 from firestorm.watch.cases import read_efficacy
 from firestorm.watch.watchdog import Watchdog
@@ -204,7 +206,9 @@ def test_a_prime_samples_its_scorecard_and_tells_the_director_of_a_new_alarm_onc
     [finding] = seen["findings"]
     assert finding["severity"] == "needs_director" and finding["summary"].startswith("dry_spin: 5 tasks ended")
     assert finding["evidence"].startswith("# Efficacy dossier: sv-netauth")
-    assert [item["title"] for item in rig.web.needs_attention()].count("Efficacy watchdog finding") == 1
+    [incident] = [item for item in rig.web.needs_attention() if item.get("kind") == "efficacy_finding"]
+    assert incident["state"] == "incident" and incident["dedupe_key"] == str(finding["id"])
+    assert auditor_of(rig) == []
     rig.tick(40 * 60)
     assert len(read_efficacy(rig.dispatch_path, "sv-netauth")["findings"]) == 1
 
@@ -292,18 +296,94 @@ def auditor_of(rig: Rig) -> list[dict]:
 def test_a_new_alarm_wakes_the_model_auditor_once_with_its_dossier(tmp_path: Path) -> None:
     """A prime whose source names a watchdog authority has a model auditor woken on each new alarm:
     a bounded session, handed the dossier and told its authority. The same alarm does not wake it again."""
-    rig, head = dry_run(tmp_path, authority="steer")
+    rig, _head = dry_run(tmp_path, authority="steer")
     rig.tick(20 * 60)
+    [initial] = read_efficacy(rig.dispatch_path, "sv-netauth")["findings"]
+    assert initial["severity"] == "warning" and initial["summary"].startswith("dry_spin:")
+    assert initial["evidence"].startswith("# Efficacy dossier: sv-netauth")
+    assert not any(item.get("kind") == "efficacy_finding" for item in rig.web.needs_attention())
     [auditor] = auditor_of(rig)
     prompt = rig.runners.prompts[auditor["activation_id"]]
-    assert "Your authority is steer" in prompt and "# Efficacy dossier: sv-netauth" in prompt
+    assert "Your authority is steer" in prompt and initial["evidence"] in prompt
     assert "`prune_deadlock`" in prompt and "`redrive_prime`" not in prompt
+
+    commands.submit_watchdog(
+        rig.web,
+        command_id="escalate",
+        activation_id=auditor["activation_id"],
+        action="report_finding",
+        payload={"severity": "needs_director", "summary": "Needs a director decision"},
+    )
+    rig.tick(21 * 60)
+    escalation, unchanged = read_efficacy(rig.dispatch_path, "sv-netauth")["findings"]
+    assert escalation["severity"] == "needs_director" and unchanged == initial
+    [incident] = [item for item in rig.web.needs_attention() if item.get("kind") == "efficacy_finding"]
+    assert incident["state"] == "incident" and incident["dedupe_key"] == str(escalation["id"])
     rig.tick(40 * 60)
     assert len(auditor_of(rig)) == 1
-    # Without an authority in the source, an alarm is reported to the director and no model is woken.
-    plain, _ = dry_run(tmp_path / "plain")
-    plain.tick(20 * 60)
-    assert auditor_of(plain) == []
+
+
+def test_failed_auditor_launch_retries_the_dossier_during_cooldown(tmp_path: Path, monkeypatch) -> None:
+    rig, _head = dry_run(tmp_path, authority="advise")
+    launch = rig.runners.launch
+
+    def fail_auditor_once(**kwargs):
+        if kwargs.get("role") == "watchdog":
+            monkeypatch.setattr(rig.runners, "launch", launch)
+            raise OSError("auditor runner temporarily unavailable")
+        return launch(**kwargs)
+
+    monkeypatch.setattr(rig.runners, "launch", fail_auditor_once)
+    rig.tick(20 * 60)
+    job = "sv-netauth"
+    seen = read_efficacy(rig.dispatch_path, job)
+    [initial] = seen["findings"]
+    assert initial["severity"] == "warning" and seen["sample"]["woke"]
+    assert auditor_of(rig) == []
+    [failed] = rig.service.work.records.audits(job)
+    assert failed.state == "failed" and "runner temporarily unavailable" in failed.detail
+
+    # A fresh watch service still retries the original dossier even though the alarm itself is in cooldown.
+    rig.service = rig.make(job)
+    rig.tick(40 * 60)
+    [auditor] = auditor_of(rig)
+    assert initial["evidence"] in rig.runners.prompts[auditor["activation_id"]]
+    seen = read_efficacy(rig.dispatch_path, job)
+    assert seen["findings"] == [initial] and not seen["sample"]["woke"]
+    assert not any(item.get("kind") == "efficacy_finding" for item in rig.web.needs_attention())
+
+    rig.settle(auditor["activation_id"])
+    rig.tick(60 * 60)
+    assert len(auditor_of(rig)) == 1  # A successful handoff is not retried again.
+
+
+def test_initial_severity_uses_the_pinned_watchdog_decision_with_a_packaged_fallback(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, visible_hold=True)
+    rig.start()
+    bound = rig.service.bound
+    alarm = [{"name": "dry_spin"}]
+
+    def severity():
+        return Watchdog(rig.service.work).initial_severity(alarm, has_auditor=True)
+
+    assert severity() == "warning"
+    manifest = deepcopy(bound.bundle.manifest)
+    watchdog_ref = bound.target["attr"]["watchdog_ref"]["ref"]
+    [flow] = [flow for flowset in manifest["flowsets"] for flow in flowset["flows"] if flow["name"] == watchdog_ref]
+    label = flow["decisions"]["initial_severity"]["label"]
+    override = """\
+def initial_severity(alarms, has_auditor):
+    return "needs_director" if has_auditor and alarms[0]["name"] == "dry_spin" else "info"
+"""
+    key = digest(override)
+    manifest["modules"][label] = key
+    bundle = replace(bound.bundle, manifest=manifest, layers={**bound.bundle.layers, key: override})
+    rig.service.bound = replace(bound, bundle=bundle)
+    assert severity() == "needs_director"
+
+    # An older pin does not declare the decision; use the packaged default, not the bound module.
+    del flow["decisions"]["initial_severity"]
+    assert severity() == "warning"
 
 
 @pytest.mark.parametrize(("busy", "severity"), [(False, "info"), (True, "warning"), (False, "needs_director")])

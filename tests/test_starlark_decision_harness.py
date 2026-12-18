@@ -43,6 +43,7 @@ def applied(tmp_path_factory):
         ("watchdog", "score"),
         ("watchdog", "wake"),
         ("watchdog", "cooldown_seconds"),
+        ("watchdog", "initial_severity"),
     }
     return bundle, hooks
 
@@ -300,6 +301,8 @@ def test_watchdog_scores_observed_activity_and_suppresses_a_recent_alarm(applied
     first = decide("wake", card.as_dict(), [])
     assert first["keys"] == ["dry_spin:8"]
     assert first["fresh"][0]["target"] == "8"
+    assert decide("initial_severity", first["fresh"], True) == "warning"
+    assert decide("initial_severity", first["fresh"], False) == "needs_director"
     assert decide("cooldown_seconds") == 7200
     assert decide("wake", card.as_dict(), first["keys"])["fresh"] == []
 

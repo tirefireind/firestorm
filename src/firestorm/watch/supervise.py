@@ -2464,7 +2464,7 @@ class Supervising:
 
     async def _watch_efficacy(self, now: datetime) -> None:
         """Sample the run's Efficacy Scorecard at its configured interval, at no model cost. A new alarm is
-        recorded as a finding with its dossier as the evidence, and the director is told."""
+        recorded as a finding with its dossier as evidence, then handed to the auditor if configured."""
         if self._efficacy_at is not None and now - self._efficacy_at < timedelta(
             seconds=self.config.watchdog_every_seconds
         ):
@@ -2474,6 +2474,7 @@ class Supervising:
         self._efficacy_at = now
         watchdog = Watchdog(self, thresholds=self.config.watchdog_thresholds)
         try:
+            has_auditor = bool(self.config.watchdog_authority)
             sample = watchdog.sample(now)
             if sample.wake:
                 dossier = watchdog.dossier(sample.card)
@@ -2484,28 +2485,37 @@ class Supervising:
                     "advise",
                     "report_finding",
                     {
-                        "severity": (
-                            "warning"
-                            if all(alarm["name"] == "priority_stall" for alarm in sample.fresh)
-                            else "needs_director"
-                        ),
+                        "severity": watchdog.initial_severity(sample.fresh, has_auditor),
                         "summary": "\n".join(f"{alarm['name']}: {alarm['detail']}" for alarm in sample.fresh),
                         "evidence": dossier,
                         "recommendation": "\n".join(alarm["recommendation"] for alarm in sample.fresh),
                     },
                     now,
                 )
-                if self.config.watchdog_authority:
-                    await self._start_auditor(sample.key, dossier, now)
+                if has_auditor:
+                    store = self.service.store
+                    with store.db:
+                        store.q.queue_watchdog_handoff(
+                            watch_id=self.config.id, alarm_key=sample.key, queued_at=now.isoformat(), dossier=dossier
+                        )
+            if has_auditor:
+                await self._dispatch_watchdog_handoff(now)
         except (CheckoutError, ForgejoError, LedgerError, TattleError, OSError, ValueError, KeyError) as exc:
             log.warning("could not sample the efficacy of %s: %s", self.config.id, exc)
 
-    async def _start_auditor(self, alarm_key: str, dossier: str, now: datetime) -> None:
-        """Wake the prime's model auditor on a new alarm: a bounded session, handed the dossier and told
-        its authority. One runs at a time."""
-        config = self.config
-        if any(row.state == "running" for row in self.records.audits(config.id)):
+    async def _dispatch_watchdog_handoff(self, now: datetime) -> None:
+        """Retry unhanded dossiers on the sampling cadence, independent of alarm cooldown."""
+        job, store = self.config.id, self.service.store
+        if any(row.state == "running" for row in self.records.audits(job)):
             return
+        handoff = store.q.next_watchdog_handoff(watch_id=job)
+        if handoff and await self._start_auditor(handoff.alarm_key, handoff.dossier, now):
+            with store.db:
+                store.q.complete_watchdog_handoff(watch_id=job, alarm_key=handoff.alarm_key)
+
+    async def _start_auditor(self, alarm_key: str, dossier: str, now: datetime) -> bool:
+        """Wake a bounded model auditor with the dossier and its authority; return whether it started."""
+        config = self.config
         authority = config.watchdog_authority
         prompt = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(
             AUDITOR_TEMPLATE.read_text()
@@ -2546,6 +2556,7 @@ class Supervising:
         )
         if reason:
             log.warning("could not wake the auditor of %s: %s", config.id, reason)
+        return reason is None
 
     async def _tend_auditors(self, now: datetime) -> None:
         """An auditor's session ends when it settles, or when it outlasts its budget."""

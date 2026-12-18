@@ -252,5 +252,6 @@ watchdog_minion = storm.rule(
         "score": storm.function("//projects/firestorm/defs:watchdog.star", "score"),
         "wake": storm.function("//projects/firestorm/defs:watchdog.star", "wake"),
         "cooldown_seconds": storm.function("//projects/firestorm/defs:watchdog.star", "cooldown_seconds"),
+        "initial_severity": storm.function("//projects/firestorm/defs:watchdog.star", "initial_severity"),
     },
 )
