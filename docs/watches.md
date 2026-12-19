@@ -29,7 +29,7 @@ A prime is never swept on its own. Starting a storm from it (console, or `POST /
 - `review_ref` (required): the standing review watch that reviews the storm's pull requests. It is shared, never attached.
 - `watchdog_ref`: a watchdog that audits every storm started from this prime.
 
-A task minion with an empty `branch_prefix` takes the prime's `branch_prefix`, with `{job}` replaced by the storm's job id. The head's actions (`spawn_task`, `open_pull`, `rebase_pull`, `request_review`, ...) are listed in [storms.md](storms.md).
+A task minion with an empty `branch_prefix` takes the prime's `branch_prefix`, with `{job}` replaced by the storm's job id. The head's actions (`spawn_task`, `open_pull`, `rebase_pull`, `request_review`, ...) are listed in [agent-tools.md](agent-tools.md).
 
 ## Turns
 
@@ -114,7 +114,7 @@ A sweep offers; the scheduler admits. Requests from every job wait in one queue 
 
 For each admitted PR the watch fetches the head, base and trusted ref, checks out the head in a free slot, and starts a `critic` with the trusted ref's instructions and the review packet. The critic gets the identity's token to read threads and CI logs; the watch does the posting. The critic ends by calling `firestorm_submit_review` with `approve`, `request_changes` or `no_verdict`. A critic that stops without a report is nudged twice, then failed; one that exceeds its budget or loses its runner is failed. `no_verdict` is final for that head.
 
-With `workflow` instead of `critic`, the review is a Starlark pull flow (panels, lenses, acceptance); see [storms.md](storms.md#starlark-review-workflows).
+With `workflow` instead of `critic`, the review is a Starlark pull flow (panels, lenses, acceptance); see [review-workflows.md](review-workflows.md#starlark-review-workflows).
 
 ### Publication
 
@@ -146,25 +146,11 @@ After posting, the watch calls `on_verdict`. The default ignores approvals and u
 
 Each PR has a repair budget of `max_repairs` (default: `max_change_requests`). When it is spent and the next review still requests changes, Firestorm opens one owner consultation and pauses repair prompts and, with the default `repair_step`, reviews of that PR. Choosing to extend the budget re-evaluates the blocked verdict. A push does not reset the budget.
 
-PR outcomes from webhooks (`merged`, `closed`, `changes_requested`, `ci_failure`) wake the owner only after the watch verifies them on the forge; see [notifications.md](notifications.md).
-
-The review target's pinned `owner_ci_wake` function receives `pr`, `head_sha`,
-`annotations`, and the observed `checks` (`id`, `context`, `status`). Check IDs
-are local to that observation. The function returns `action` (`notify` or
-`skip`), `check_ids` (distinct observed IDs for `notify`, empty for `skip`), and
-`reason`. The default selects failing or errored checks, excluding Firestorm
-projections and CI annotations. Owner CI wakes are failure notices: every
-selected check must have status `failure` or `error`. Otherwise the host
-records `non_failing_selection` without consuming the once-per-head wake.
-The host still verifies the live PR, ownership, and deduplication before
-queueing. `firestorm-bundle replay` compares selections without reading the
-forge or queuing anything. A recorded `queued` receipt is not a claim that the
-runner accepted the notice, or that a candidate would have passed the live
-fences.
+PR outcomes from webhooks (`merged`, `closed`, `changes_requested`, `ci_failure`) wake the owner only after the watch verifies them on the forge. See [owner notifications](notifications.md) and [owner CI wake selection](review-decisions.md#owner-ci-wake-selection).
 
 ### Merging into integration bases
 
-`auto_merge_bases` lists branches the watch may merge into with `auto_merge_method`. It never merges into `trunk` or the trusted ref, and refuses them at validation. It merges an open, unheld, non-draft, mergeable PR into this repository by another author, with no active repair on its branch, at the exact head, with the watch identity's own approval, green `firestorm/ready` and CI `success`. It checks the base repository, not the head's: a fork PR that passes these gates is merged if Forgejo lets the identity merge it, so use Forgejo permissions to keep fork PRs manual. `auto_rebase_bases`, a subset, lets the watch replay a PR whose merge needs an updated base. When the watch's own replay keeps the approved patch identical, the approval can carry to the rebased head if it is still live and applicable: the merge then waits for fresh CI there, not a new review. Acceptance never carries. These checks are looser than [protected landing](#protected-landing)'s, which apply only to the trusted ref. Details: [auto-merge](storms.md#auto-merge-into-integration-branches) and [auto-rebase](storms.md#host-auto-rebase-into-integration-branches).
+`auto_merge_bases` lists branches the watch may merge into with `auto_merge_method`. It never merges into `trunk` or the trusted ref, and refuses them at validation. It merges an open, unheld, non-draft, mergeable PR into this repository by another author, with no active repair on its branch, at the exact head, with the watch identity's own approval, green `firestorm/ready` and CI `success`. It checks the base repository, not the head's: a fork PR that passes these gates is merged if Forgejo lets the identity merge it, so use Forgejo permissions to keep fork PRs manual. `auto_rebase_bases`, a subset, lets the watch replay a PR whose merge needs an updated base. When the watch's own replay keeps the approved patch identical, the approval can carry to the rebased head if it is still live and applicable: the merge then waits for fresh CI there, not a new review. Acceptance never carries. These checks are looser than [protected landing](#protected-landing)'s, which apply only to the trusted ref. Details: [auto-merge](review-workflows.md#auto-merge-into-integration-branches) and [auto-rebase](review-workflows.md#host-auto-rebase--approval-handoff).
 
 ### Protected landing
 
@@ -274,7 +260,7 @@ The console serves MCP at `/mcp` (streamable HTTP, stateless). It adds no author
 
 ## Configuration
 
-Durations use `duration.minutes/hours/days`. Attributes marked tunable can be overridden at runtime (see [storms.md](storms.md#dynamic-parameters)).
+Durations use `duration.minutes/hours/days`. Attributes marked tunable can be overridden at runtime (see [stormfile-guide.md](stormfile-guide.md#dynamic-parameters-stormparam)).
 
 ### `review_minion`
 
@@ -292,7 +278,7 @@ Durations use `duration.minutes/hours/days`. Attributes marked tunable can be ov
 | `sign`, `dry_run` | `True`, `False` (tunable) | Sign posted reviews; record verdicts without posting. |
 | `auto_merge_bases`, `auto_rebase_bases`, `auto_merge_method` | `[]`, `[]`, `"squash"` | Integration merging; see above. |
 | `on_verdict`, `repair_step`, `repair_arbitrator` | `defs/review_repair.star`, `defs/repair_arbitration.star` | Repair routing policy. |
-| `reactor`, `review_publication` | `defs/review_reactor.star`, `defs/review_publication_v1.star` | Sweep scheduling; publication outcomes. |
+| `reactor`, `review_publication` | `defs/review_reactor.star`, `defs/review_publication.star` | Sweep scheduling; publication outcomes. |
 
 Decision slots, overridable with `decisions = {...}` using the same kind of reference:
 
@@ -301,9 +287,10 @@ Decision slots, overridable with `decisions = {...}` using the same kind of refe
 | `turn` | `review_turn.star` `review_turn` | [Review turns](#review-turns) |
 | `review_sweep` | `review_sweep.star` `review_sweep` | Read-side effect order and review selection |
 | `auto_rebase` | `auto_rebase.star` `auto_rebase_v1` | Integration replays |
-| `review_continuation` | `review_continuation_v1.star` | Readiness, required checks, merge routing |
+| `review_continuation` | `review_continuation.star` | Readiness, required checks, merge routing |
+| `owner_ci_wake` | `owner_ci_wake.star` | [Owner CI wake selection](review-decisions.md#owner-ci-wake-selection) |
 | `review_status`, `verdicts_at_head` | `review_turn.star` | Status projection; which verdicts count at a head |
-| `landing` | `landing_turn.star` `director_landing` | [Protected landing](#protected-landing) |
+| `landing` | `landing.star` `director_landing` | [Protected landing](#protected-landing) |
 
 `turn_baseline` and `turn_compat` are also slots; leave them at their defaults. The trigger is `source.forgejo_pulls(repo, identity, active_within = None, exclude_labels = [])` with the same repository and identity as the target.
 
