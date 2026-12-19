@@ -1,5 +1,5 @@
 load("//projects/firestorm/starlark/testing:tests/helper.star", "record_with_number")
-load("@firestorm//defs:flow_keys.star", "review_key")
+load("@firestorm//defs:review.star", "review_key")
 
 DEFAULTS = {"number": 41}
 

@@ -12,7 +12,15 @@ from types import SimpleNamespace
 import pytest
 from jsonschema import Draft202012Validator
 from starlette.testclient import TestClient
-from test_review_panel import _RETAIN_DEFERRED, _bundle, _finding, _installed_review, _patch, _report, _write_retain_deferred
+from test_review_panel import (
+    _RETAIN_DEFERRED,
+    _bundle,
+    _finding,
+    _installed_review,
+    _patch,
+    _report,
+    _write_retain_deferred,
+)
 from test_supervise import DEFAULT_PROJECT, Rig
 from test_watch_web import call
 from watch_rig import NOW, pull
@@ -455,7 +463,7 @@ def test_shadow_queue_cannot_reuse_acceptance_after_changed_policy(tmp_path, mon
         slot = "review_continuation"
         intent = "invalid_intent" if refused else "keep"
         source = f"""
-load("//projects/firestorm/defs:review_continuation_v1.star", "review_continuation")
+load("//projects/firestorm/defs:review_continuation.star", "review_continuation")
 def decide(phase, facts):
     if phase == "{phase}":
         return "{intent}"
@@ -550,7 +558,7 @@ def test_opt_in_after_technical_approval_waits_for_acceptance_and_its_publicatio
 @pytest.mark.parametrize("withhold", [False, True])
 def test_the_pinned_publication_policy_controls_a_completed_panel(tmp_path, withhold):
     (tmp_path / "publication.star").write_text("""
-load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+load("//projects/firestorm/defs:review_publication.star", "review_publication")
 def publication(phase, facts):
     if phase == "plan" and facts["verdict"] == "approve":
         return {"action": "finish", "state": "withheld"}
@@ -626,7 +634,7 @@ def tier(pr):
 @pytest.mark.parametrize("terminal", [False, True])
 def test_pinned_panel_policy_chooses_what_to_do_after_a_refusal(tmp_path, monkeypatch, terminal):
     (tmp_path / "publication.star").write_text('''
-load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+load("//projects/firestorm/defs:review_publication.star", "review_publication")
 def publication(phase, facts):
     if phase == "plan" and facts["write_refusal"] == {"status": 403}:
         return {"action": "finish", "state": "failed"}

@@ -19,8 +19,8 @@ _LEGACY_DIGEST = "sha256:91d14b7f22437550faa6411ce42c36f2b0b6ce63612176a1b4d27d8
 @lru_cache(maxsize=1)
 def _legacy_reactor() -> ReviewReactor:
     # A host upgrade cannot change the policy of a pre-reactor bundle.
-    # Keep this module immutable; change the stock export for new bundles instead.
-    source = DEFS.joinpath("review_reactor_v1.star").read_text()
+    # Keep its recorded label and digest; new bundles may bind another implementation.
+    source = DEFS.joinpath("review_reactor.star").read_text()
     if digest(source) != _LEGACY_DIGEST:
         raise FlowError("the immutable review reactor v1 compatibility module has changed")
     return ReviewReactor(

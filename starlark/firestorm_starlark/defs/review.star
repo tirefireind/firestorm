@@ -149,3 +149,9 @@ def review_workflow(ctx):
     reports = ctx.actions.await_all(futures)
     result = fold_reports(profiles, reports, change)
     ctx.item.post(result, publish = result["verdict"] != "no_verdict", max_body_chars = 59000)
+
+def review_key(pr):
+    return "%d@%s" % (pr.number, pr.head)
+
+def review_supersedes(pr):
+    return str(pr.number)

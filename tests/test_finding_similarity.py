@@ -270,7 +270,7 @@ def test_ambiguous_critic_post_replays_the_original_ordered_effects(tmp_path, mo
     apply_standing_review(
         tmp_path,
         publication_policy="""
-load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+load("//projects/firestorm/defs:review_publication.star", "review_publication")
 def publication(phase, facts):
     if phase == "settle" and facts["receipt_live"]:
         return ["repair", "status", "answer"]
@@ -296,7 +296,7 @@ def publication(phase, facts):
     apply_standing_review(
         tmp_path,
         publication_policy="""
-load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+load("//projects/firestorm/defs:review_publication.star", "review_publication")
 def publication(phase, facts):
     if phase == "settle":
         return []
@@ -410,7 +410,7 @@ def test_pinned_policy_can_publish_an_observed_repeat(tmp_path, monkeypatch):
     apply_standing_review(
         tmp_path,
         publication_policy="""
-load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+load("//projects/firestorm/defs:review_publication.star", "review_publication")
 def publication(phase, facts):
     result = review_publication(phase, facts)
     if phase == "plan" and result["action"] == "consult_repeat":

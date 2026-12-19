@@ -347,8 +347,8 @@ def test_verdict_origin_landing_requires_the_pinned_selector(tmp_path, withhold)
     path = project / "Stormfile"
     override = project / "_continuation.star"
     stock = """
-load("//projects/firestorm/defs:review_continuation_v1.star", "review_continuation")
-load("//projects/firestorm/defs:review_verdicts_v1.star", "verdicts_at_head")
+load("//projects/firestorm/defs:review_continuation.star", "review_continuation")
+load("//projects/firestorm/defs:review_verdicts.star", "verdicts_at_head")
 
 def continue_review(phase, facts):
     if phase == "route" and facts["origin"] == "verdict" and facts["protected"]:
@@ -519,7 +519,7 @@ def test_named_ci_pin_on_identical_evidence_cannot_enlarge_grant(tmp_path, capsy
 
     stormfile = tmp_path / "stormfile" / "Stormfile"
     (stormfile.parent / "_continuation.star").write_text(
-        'load("@firestorm//defs:review_continuation_v1.star", stock = "review_continuation")\n'
+        'load("@firestorm//defs:review_continuation.star", stock = "review_continuation")\n'
         "def named(phase, facts):\n"
         f'    return [{CHECK!r}] if phase == "checks" else stock(phase, facts)\n'
     )

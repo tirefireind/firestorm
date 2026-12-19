@@ -1,6 +1,6 @@
 """Alternate integration policy from the #1196 host trace."""
 
-load("//projects/firestorm/defs:auto_rebase.star", "Replay", "assess")
+load("@firestorm//defs:auto_rebase.star", "Replay", "assess")
 
 def no_repair(pull):
     if hasattr(pull.effects, "replay") and pull.effects.replay.outcome == "conflict":

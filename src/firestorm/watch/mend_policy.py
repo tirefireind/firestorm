@@ -289,7 +289,7 @@ _LEGACY_EXECUTION_DIGEST = "sha256:46d0dd65af950ef67ae4adea91abe84df243c83d898ac
 
 @cache
 def _legacy_execution_chart() -> StateChart:
-    source = DEFS.joinpath(_LEGACY_EXECUTION).read_text()
+    source = DEFS.joinpath("mend_execution.star").read_text()
     if digest(source) != _LEGACY_EXECUTION_DIGEST:
         raise ValueError("the immutable mend execution v1 compatibility module has changed")
     return StateChart.from_source(source, filename=f"defs/{_LEGACY_EXECUTION}")

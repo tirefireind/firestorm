@@ -1,6 +1,6 @@
 """Two test-only pins; neither grants a host effect."""
 
-load("//projects/firestorm/defs:supervision.star", "supervisor_follow_v1")
+load("@firestorm//defs:supervision.star", "supervisor_follow_v1")
 
 # A project can request a combined follow-up instead of a resolver-first turn.
 def combined_follow(facts):

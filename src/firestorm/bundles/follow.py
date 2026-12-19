@@ -12,7 +12,7 @@ from firestorm.bundles.stormfile import DEFS
 from firestorm.statechart import DecisionTrace
 
 FOLLOW = "supervisor_follow"
-SUPERVISION = "//projects/firestorm/defs:supervision.star"
+SUPERVISION = "@firestorm//defs:supervision.star"
 _LEGACY_LABEL = "//projects/firestorm/defs:supervision_v1.star"
 _LEGACY_DIGEST = "sha256:f6cfae29cf17f8edcf553f85cb3dbc732bb0b57afc32aaa2655afa25587a82da"
 _LEGACY_REF = {"kind": "function", "label": _LEGACY_LABEL, "name": "supervisor_follow_v1"}
@@ -23,7 +23,7 @@ _MERGE_FIELDS = ("mode", "open", "owned_base", "mergeable", "held", "restacking"
 def legacy_follow() -> tuple[Bundle, FlowHost]:
     # Pre-follow manifests have no slot to pin. Their compatibility revision is fixed, not
     # the current stock export. Ship this exact module on upgrades; never edit it in place.
-    source = DEFS.joinpath("supervision_v1.star").read_text()
+    source = DEFS.joinpath("follow_decision.star").read_text()
     if digest(source) != _LEGACY_DIGEST:
         raise ValueError("the immutable supervisor follow v1 compatibility module has changed")
     bundle = Bundle({"modules": {_LEGACY_LABEL: _LEGACY_DIGEST}}, {_LEGACY_DIGEST: source})
@@ -36,7 +36,8 @@ def packaged_supervision() -> tuple[Bundle, FlowHost]:
     legacy, _ = legacy_follow()
     source = DEFS.joinpath("supervision.star").read_text()
     layer = digest(source)
-    bundle = Bundle({"modules": legacy.manifest["modules"] | {SUPERVISION: layer}}, legacy.layers | {layer: source})
+    modules = {"@firestorm//defs:follow_decision.star": _LEGACY_DIGEST, SUPERVISION: layer}
+    bundle = Bundle({"modules": modules}, legacy.layers | {layer: source})
     return bundle, FlowHost(bundle)
 
 

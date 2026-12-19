@@ -20,8 +20,8 @@ separate typed receipts. Only sweep integration can pass a native needs-update
 or rebase-conflict receipt to the existing rebase and conflict-routing paths. Neither a
 refusal nor an unconfirmed write is a recorded merge.
 
-Readiness binds the digest-checked `defs/review_status_v1.star` compatibility
-baseline together with any applied `review_status` override. Updating the
+Readiness binds the digest-checked `defs/review_status.star` baseline
+together with any applied `review_status` override. Updating the
 running turn chart cannot change an existing pin's readiness behavior. A native
 objection still takes precedence over the override. Recorded replay uses the
 saved baseline and override pins, including the serialized turn chart in legacy
