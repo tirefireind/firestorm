@@ -44,7 +44,7 @@ from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
 from firestorm.projects import describe
 from firestorm.runtime.journal import retired_command_outcomes
-from firestorm.schema import prepare
+from firestorm.schema import prepare, upgrade_repair_dispatch
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
@@ -176,6 +176,8 @@ class Store:
         self.artifact_root = path.parent / "artifacts"
         self.artifact_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
+            if migrate:
+                upgrade_repair_dispatch(self.q)
             prepare(self.db, CONSOLE_SCHEMA, migrate=migrate, store="web")
         except Exception:
             self.db.close()

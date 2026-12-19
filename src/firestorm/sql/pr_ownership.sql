@@ -87,6 +87,30 @@ INSERT INTO pr_repair_dispatch (repo, pr_number, publication, attempt_key)
 SELECT repo, pr_number, publication, '' FROM pr_repair_dispatch_history;
 DROP TABLE pr_repair_dispatch_history;
 
+-- name: repair-dispatch-columns
+SELECT name, pk FROM pragma_table_info('pr_repair_dispatch') ORDER BY cid;
+
+-- These single-statement queries mirror migration-pr-repair-receipt-retry for
+-- startup reconciliation, which holds an explicit transaction across the rebuild.
+-- name: rename-legacy-repair-dispatch!
+ALTER TABLE pr_repair_dispatch RENAME TO pr_repair_dispatch_history;
+
+-- name: create-rekeyed-repair-dispatch!
+CREATE TABLE pr_repair_dispatch (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    publication TEXT NOT NULL,
+    attempt_key TEXT NOT NULL,
+    PRIMARY KEY (repo, pr_number, publication, attempt_key)
+);
+
+-- name: copy-legacy-repair-dispatch!
+INSERT INTO pr_repair_dispatch (repo, pr_number, publication, attempt_key)
+SELECT repo, pr_number, publication, '' FROM pr_repair_dispatch_history;
+
+-- name: drop-legacy-repair-dispatch!
+DROP TABLE pr_repair_dispatch_history;
+
 -- name: migration-legacy-repair-arbitrator#
 -- Modern bindings record the function in their own content-addressed manifest.
 CREATE TABLE legacy_repair_arbitrator (
