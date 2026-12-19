@@ -45,6 +45,34 @@ def test_managed_services_require_prepared_schemas(tmp_path: Path) -> None:
         dispatch.db.close()
 
 
+def test_managed_migration_rekeys_legacy_repair_receipts(tmp_path: Path) -> None:
+    web_state = tmp_path / "state.sqlite3"
+    with sqlite3.connect(web_state) as db:
+        db.execute("""CREATE TABLE pr_repair_dispatch (
+            repo TEXT NOT NULL, pr_number INTEGER NOT NULL, publication TEXT NOT NULL,
+            PRIMARY KEY (repo, pr_number, publication)
+        )""")
+        db.execute("INSERT INTO pr_repair_dispatch VALUES ('owner/repo', 42, 'publication-a')")
+
+    migrate_databases(tmp_path, web_state)
+    store = Store(web_state, migrate=False)
+    try:
+        receipt = dict(repo="owner/repo", pr_number=42, publication="publication-a")
+        assert store.q.record_pr_repair_dispatch(**receipt, retry_of=None) == 0
+        assert store.q.record_pr_repair_dispatch(**receipt, retry_of="refused-command") == 1
+        assert store.q.record_pr_repair_dispatch(**receipt, retry_of="refused-command") == 0
+        store.db.commit()
+    finally:
+        store.db.close()
+
+    migrate_databases(tmp_path, web_state)
+    with sqlite3.connect(web_state) as db:
+        assert db.execute("SELECT * FROM pr_repair_dispatch ORDER BY attempt_key").fetchall() == [
+            ("owner/repo", 42, "publication-a", ""),
+            ("owner/repo", 42, "publication-a", "refused-command"),
+        ]
+
+
 def test_managed_services_open_a_newer_schema(tmp_path: Path) -> None:
     instance_root = tmp_path / "instance"
     web_state = tmp_path / "web.sqlite3"
