@@ -302,6 +302,9 @@ class FakeCheckout:
                 return older
         return None
 
+    def has_stable_ancestry(self) -> bool:
+        return True
+
     def merge_bases(self, left: str, right: str) -> tuple[str, ...] | None:
         base = self.merge_base(left, right)
         return (base,) if base else None
