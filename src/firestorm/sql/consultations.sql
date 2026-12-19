@@ -491,7 +491,7 @@ WITH recent AS (
         m.created_at,
         s.started_at
     FROM session_message AS m INNER JOIN agent_session AS s ON m.session_id = s.id
-    WHERE s.job_id = :job_id AND m.status != 'rejected' AND trim(m.message) != ''
+    WHERE s.job_id = :job_id AND m.status NOT IN ('rejected', 'imported') AND trim(m.message) != ''
         AND m.idempotency_key NOT GLOB 'agent-wake:*'
     ORDER BY m.rowid DESC LIMIT :limit
 )

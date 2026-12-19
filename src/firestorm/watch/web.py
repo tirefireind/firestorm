@@ -66,18 +66,13 @@ def trigger_authorized(secret: str, body: bytes, headers: Any) -> bool:
     return bool(signature) and hmac.compare_digest(signature, expected)
 
 
-def _fork_with_connection(
-    store_path: Path, operation: Callable[..., dict[str, Any]], source_id: str, *, at_seq: int | None, instance_root: Path
+def _with_store_connection(
+    store_path: Path, operation: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any
 ) -> dict[str, Any]:
-    """A worker owns its connection for the entire fork, including publication/rollback.
-
-    The live console connection must never cross this thread boundary: its journal
-    transactions can otherwise commit or roll back an in-progress fork transaction.
-    Schema migrations stay on startup's owning thread, not on this request path.
-    """
+    """A worker owns its connection through publication/rollback; migrations stay on startup."""
     store = Store(store_path, migrate=False)
     try:
-        return operation(store, source_id, at_seq=at_seq, instance_root=instance_root)
+        return operation(store, *args, **kwargs)
     finally:
         store.db.close()
 
@@ -712,6 +707,30 @@ def watch_routes(
         return JSONResponse({"ok": True, "conversation": reopened})
 
 
+    async def import_conversation(request: Request) -> JSONResponse:
+        app = runtime()
+        try:
+            raw = bytearray()
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > 24 * 1024 * 1024:
+                    return JSONResponse({"error": "the Pi session upload is too large"}, status_code=413)
+                raw.extend(chunk)
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("expected a JSON object with project and session_jsonl")  # noqa: TRY004 -- API validation
+            if "session_path" in body:
+                raise ValueError("upload session_jsonl text; server-side session paths are not accepted")
+            if app.driver_path is None or not app.driver_path.is_file():
+                return JSONResponse({"error": "the Firestorm dispatcher is unavailable"}, status_code=503)
+            imported = await asyncio.to_thread(
+                _with_store_connection, app.store.path, commands.import_pi_conversation,
+                project=body.get("project"), session_jsonl=body.get("session_jsonl"), title=body.get("title"),
+                mode=body.get("mode", "implementer"), apex=body.get("apex", False), instance_root=app.driver_path.parent,
+            )
+        except (ValueError, RecursionError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, **imported}, status_code=201)
+
     async def fork_actor(request: Request) -> JSONResponse:
         """A fork is a new detached chat, even when its source is an autonomous storm."""
         app = runtime()
@@ -735,7 +754,7 @@ def watch_routes(
         try:
             fork = commands.fork_conversation if conversation_id else commands.fork_storm
             made = await asyncio.to_thread(
-                _fork_with_connection, app.store.path, fork, source_id,
+                _with_store_connection, app.store.path, fork, source_id,
                 at_seq=at_seq, instance_root=app.driver_path.parent,
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -846,6 +865,7 @@ def watch_routes(
         Route("/api/agents", start_agent, methods=["POST"]),
         Route("/api/models", available_models),
         Route("/api/bundles/replay", replay_bundle, methods=["POST"]),
+        Route("/api/conversations/import", import_conversation, methods=["POST"]),
         Route("/api/conversations/{conversation_id}", conversation_resource, methods=["GET", "PATCH"]),
         Route("/api/conversations/{conversation_id}/close", close_standalone_conversation, methods=["POST"]),
         Route("/api/conversations/{conversation_id}/reopen", reopen_standalone_conversation, methods=["POST"]),

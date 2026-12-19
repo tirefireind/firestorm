@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from firestorm.runtime.paths import control_cwd
 from firestorm.runtime.roles import TANK_CONTEXT_FILE
 
 
@@ -95,7 +96,7 @@ def prepare_control_sandbox(
         raise RuntimeError("control session path must not be a symlink")
     session_dir = session_dir.resolve()
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    private_cwd = session_dir.parent / "control-cwd"
+    private_cwd = control_cwd(session_dir)
     if writable_worktree is None and not isolated_worktree:
         if private_cwd.is_symlink():
             raise RuntimeError("control working directory must not be a symlink")

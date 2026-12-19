@@ -37,9 +37,10 @@ from firestorm.bundles.binding import (
 )
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.chat_models import validate_chat_model
+from firestorm.pi_session_import import parse_pi_session
 from firestorm.runtime.attachments import attachment_refs
 from firestorm.envelopes import command_cause
-from firestorm.runtime.paths import driver_directory
+from firestorm.runtime.paths import control_cwd, driver_directory
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.titles import normalize_job_title
 from firestorm.watch.cases import read_supervisor_usage
@@ -1090,6 +1091,82 @@ def create_agent(
         "job_id": owner_id,
         "url": f"/conversations/{owner_id}",
     }
+
+
+def import_pi_conversation(
+    store: Any,
+    *,
+    project: str,
+    session_jsonl: str,
+    instance_root: Path,
+    title: str | None = None,
+    mode: str = "implementer",
+    apex: bool = False,
+) -> dict[str, Any]:
+    """Stage an idle Pi head and publish its conversation only once it is resumable."""
+    from firestorm.driver.scheduler import DispatchStore  # noqa: PLC0415 -- dispatch depends on commands
+
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError("project must name a mounted project")
+    chosen = store.project(project)
+    if chosen is None:
+        raise ValueError(f"there is no project {project}")
+    if chosen.get("error"):
+        raise ValueError(chosen["error"])
+    if mode not in ("implementer", "investigate", "summit"):
+        raise ValueError("mode must be implementer, investigate, or summit")
+    if type(apex) is not bool or (mode == "summit" and not apex):
+        raise ValueError("apex must be a boolean; summit mode requires apex=true")
+    title = normalize_job_title("Imported Pi session" if title is None else title)
+    imported = parse_pi_session(session_jsonl)
+
+    slug = uuid.uuid4().hex[:12]
+    owner_id, activation_id = f"conv-import-{slug}", f"import-{slug}"
+    goal = "Continue the imported Pi conversation when the director sends a message."
+    options = _supervisor_options(
+        job_id=owner_id, title=title, goal=goal, project=chosen,
+        interactive=mode == "implementer", apex=apex, minions=[], tokens=1,
+        initial_prompt=goal if mode == "summit" else None,
+    )
+    activation_root = instance_root / "activations" / activation_id
+    session_file = activation_root / "pi-session" / f"imported_{imported.id}.jsonl"
+    workspace = instance_root / "watch" / owner_id / "head"
+    # Read-only heads launch Pi from the private sandbox cwd, not the checkout.
+    transcript = imported.for_workspace(workspace if options.get("interactive") else control_cwd(session_file.parent))
+    now = datetime.now(UTC).isoformat()
+    dispatch = DispatchStore(instance_root / "dispatch.sqlite3", migrate=False)
+    try:
+        activation_root.mkdir(parents=True, mode=0o700)
+        recorded = False
+        try:
+            session_file.parent.mkdir(mode=0o700)
+            session_file.write_text(transcript, encoding="utf-8")
+            # Commit the scheduler head before publishing the owner. The dispatcher
+            # cannot admit a head for an owner it cannot see. No Git checkout,
+            # runner, leases, or initial prompt are created until a real wake.
+            with dispatch.watches.q.transaction(mode="IMMEDIATE") as tx:
+                tx.insert_supervisor_head(
+                    activation_id=activation_id, watch_id=owner_id, session_root=activation_id,
+                    started_at=now, goal_digest=hashlib.sha256(goal.encode()).hexdigest(),
+                )
+                tx.finish_supervisor_head(
+                    activation_id=activation_id, state="hibernated", detail="Imported Pi session", finished_at=now,
+                )
+            recorded = True
+            store.register_conversation_config(
+                owner_id, title, mode, options=options, defaults=_default_supervisor_defaults(),
+                imported_session=(activation_id, session_file.resolve(), imported),
+            )
+        except Exception:
+            if recorded:
+                with dispatch.watches.q.transaction(mode="IMMEDIATE") as tx:
+                    tx.discard_import_head(activation_id=activation_id, watch_id=owner_id)
+            shutil.rmtree(activation_root)
+            raise
+    finally:
+        dispatch.db.close()
+    return {"kind": "conversation", "conversation_id": owner_id, "job_id": owner_id,
+            "session_id": activation_id, "url": f"/conversations/{owner_id}"}
 
 
 def _with_chat_model(source: str, chat_model: dict[str, str] | None) -> str:

@@ -376,7 +376,7 @@ SELECT
     json_extract(body, '$.pi.sessionFile') AS session_file
 FROM event
 WHERE
-    session_id = :activation_id AND kind = 'runner_ready'
+    session_id = :activation_id AND kind IN ('runner_ready', 'pi_session_imported')
     AND json_extract(body, '$.pi.sessionId') IS NOT NULL
 ORDER BY seq DESC LIMIT 1;
 

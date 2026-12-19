@@ -39,6 +39,7 @@ from firestorm.instance import load_policy, packaged_policy
 from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field, label_filters, label_record
 from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
+from firestorm.pi_session_import import PiSessionImport
 from firestorm.pr_events import location
 from firestorm.pr_events import reason as event_reason
 from firestorm.projects import describe
@@ -3963,6 +3964,33 @@ class Store:
                         job_id=conversation_id, session_id=activation_id, kind=event["kind"], body=json.dumps(body)
                     )
 
+    @staticmethod
+    def _record_imported_session(
+        tx: Queries, job_id: str, title: str, persona: str, activation_id: str, session_file: Path,
+        imported: PiSessionImport,
+    ) -> None:
+        tx.register_session(
+            id=activation_id, job_id=job_id, persona=persona, task_ref=f"goal:{job_id}", tasking=title,
+            daemon="Imported Pi session", status="hibernated",
+        )
+        tx.set_session_status(id=activation_id, status="hibernated", ended_at=None)
+        kind = "pi_session_imported"
+        tx.insert_event(job_id=job_id, session_id=activation_id, kind=kind, body=json.dumps({
+            "type": kind, "pi": {"sessionId": imported.id, "sessionFile": str(session_file)},
+        }))
+        for ordinal, message in enumerate(imported.messages):
+            if message.role in {"user", "assistant"}:
+                # Provenance only, not a queued prompt or a message from the Firestorm director.
+                tx.insert_session_message(
+                    idempotency_key=f"{activation_id}:import:{ordinal}", session_id=activation_id,
+                    message=message.text, status="imported", attachments="[]",
+                )
+            # The console reads events, not the message delivery outbox. Record only
+            # inert text and never re-ingest historical runner/usage/extension events.
+            tx.insert_event(job_id=job_id, session_id=activation_id, kind="message_end", body=json.dumps({
+                "type": "message_end", "message": {"role": message.role, "content": message.text},
+            }))
+
     def register_conversation_config(
         self,
         conversation_id: str,
@@ -3976,8 +4004,9 @@ class Store:
         original_assignment: str | None = None,
         parent_job_id: str | None = None,
         root_id: str | None = None,
+        imported_session: tuple[str, Path, PiSessionImport] | None = None,
     ) -> None:
-        """Register a conversation directly from structured options and actor defaults."""
+        """Register a conversation and any imported history in one console transaction."""
         config = validate_source(conversation_id, SUPERVISE, options)
         launch = {
             "kind": SUPERVISE,
@@ -4009,6 +4038,9 @@ class Store:
             )
             if root_id:
                 self.envelopes.link(job_cause(conversation_id), root_id)
+            if imported_session is not None:
+                persona = INTERACTIVE_IMPLEMENTER if config.interactive else "supervisor"
+                self._record_imported_session(tx, conversation_id, title, persona, *imported_session)
 
     def promote_conversation(
         self,

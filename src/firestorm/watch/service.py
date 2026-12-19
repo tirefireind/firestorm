@@ -834,7 +834,8 @@ class WatchService:
             (self.instance_root / "activations" / root / "pi-session").glob("*_*.jsonl"),
             key=lambda path: path.stat().st_mtime,
         )
-        return saved[-1].stem.rpartition("_")[2] if saved else None
+        # The prefix is a timestamp (or a staging label); explicit Pi IDs may contain underscores.
+        return saved[-1].stem.partition("_")[2] if saved else None
 
     def _runner_events(self, activation_id: str) -> Iterator[dict[str, Any]]:
         # Read directly even if the web process has not yet tailed the old runner.

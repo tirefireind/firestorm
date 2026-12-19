@@ -651,7 +651,17 @@ class RunnerHost:
             )
         else:
             sandbox = None
-        resume_session = self._ever_started and any(self.session_dir.glob("*.jsonl"))
+        transcript_files = list(self.session_dir.glob("*.jsonl"))
+        resume_session = self._ever_started and bool(transcript_files)
+        expected_id = (
+            self.extra_args[self.extra_args.index("--session-id") + 1] if "--session-id" in self.extra_args else None
+        )
+        # A new activation continuing a shared session uses --session-id, not
+        # --continue. Pi may start blank with that exact ID if discovery missed
+        # the existing file, so keep the file identity as well as the ID.
+        expected_files = {
+            path.resolve() for path in transcript_files if path.stem.partition("_")[2] == expected_id
+        }
         started = self.journal.append({"type": "runner_started", "cwd": str(self.cwd)}, durable=True)
         write_birth_marker(
             self.driver_socket.parent / "birth.json",
@@ -662,7 +672,7 @@ class RunnerHost:
         self._ever_started = True
         resume_args = (
             ("--continue", *self.extra_args)
-            if resume_session and "--session-id" not in self.extra_args
+            if resume_session and expected_id is None
             else self.extra_args
         )
         self.rpc = await PiRpcProcess.start(
@@ -681,10 +691,11 @@ class RunnerHost:
             if not response.get("success"):
                 raise RuntimeError(response.get("error", "Pi RPC get_state failed"))
             self._state = response.get("data", {})
-            if "--session-id" in self.extra_args:
-                expected = self.extra_args[self.extra_args.index("--session-id") + 1]
-                if self._state.get("sessionId") != expected:
-                    raise RuntimeError("Pi opened a different planning episode session")
+            if expected_id is not None and self._state.get("sessionId") != expected_id:
+                raise RuntimeError("Pi opened a different session ID")
+            opened = self._state.get("sessionFile")
+            if expected_files and (not isinstance(opened, str) or Path(opened).resolve() not in expected_files):
+                raise RuntimeError("Pi did not open the selected saved transcript")
             self._phase = "running"
             phase = (
                 "running" if self._state.get("isStreaming") else "settled" if self._last_settled_sequence else "idle"

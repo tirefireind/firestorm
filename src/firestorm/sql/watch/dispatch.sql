@@ -488,6 +488,11 @@ VALUES (:activation_id, :watch_id, 'running', :session_root, :started_at, :goal_
 UPDATE supervisor_head SET state = :state, detail = :detail, finished_at = :finished_at
 WHERE activation_id = :activation_id AND state = 'running';
 
+-- name: discard-import-head!
+-- The import owns this staged row; it never launched a runner or acquired a slot.
+DELETE FROM supervisor_head
+WHERE activation_id = :activation_id AND watch_id = :watch_id AND state = 'hibernated';
+
 -- name: supervisor-allocation-usage
 -- An open task drafting a new pull request holds an implementer token. One handed a pull request, or
 -- whose own pull request needs a follow-up, holds a finisher token. A pull request simply waiting on

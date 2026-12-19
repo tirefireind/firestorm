@@ -601,6 +601,170 @@ def _saved_chat(root: Path, head: str) -> Path:
     return transcript
 
 
+@pytest.fixture
+def pi_snapshot():
+    header = {
+        "type": "session", "version": 3, "id": "local_pi-123", "cwd": "/local/efficacy",
+        "timestamp": "2026-11-22T12:00:00.000Z", "parentSession": "/local/parent.jsonl",
+    }
+    rows = [header]
+
+    def add(entry_id, kind, parent, **fields):
+        rows.append({"id": entry_id, "type": kind, "parentId": parent, "timestamp": header["timestamp"], **fields})
+
+    add("a", "message", None, message={"role": "user", "content": "Investigate efficacy.", "timestamp": 1})
+    add("abandoned", "message", "a", message={"role": "assistant", "content": "Wrong branch.", "timestamp": 2})
+    add("b", "message", "a", message={
+        "role": "assistant", "timestamp": 3, "provider": "anthropic", "model": "claude-sonnet-4-6",
+        "api": "anthropic-messages", "stopReason": "toolUse",
+        "content": [
+            {"type": "thinking", "thinking": "private reasoning"},
+            {"type": "text", "text": "I’ll inspect the report."},
+            {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": "efficacy.md"}},
+        ],
+    })
+    add("c", "message", "b", message={
+        "role": "toolResult", "timestamp": 4, "toolCallId": "call-1", "toolName": "read", "isError": False,
+        "content": [{"type": "text", "text": "tool output"}],
+    })
+    add("d", "compaction", "c", summary="Earlier work: inspected efficacy.", firstKeptEntryId="d", tokensBefore=100)
+    add("e", "message", "d", message={
+        "role": "user", "timestamp": 5, "content": [{"type": "text", "text": "What’s next?"}],
+    })
+    return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n"
+
+
+@pytest.mark.parametrize(("mode", "apex"), [("implementer", True), ("investigate", False), ("summit", True)])
+def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monkeypatch, pi_snapshot, mode, apex):
+    rig = Rig(tmp_path)
+    monkeypatch.setenv("FIRESTORM_STATE", str(rig.web.path))
+    monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(tmp_path))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    import_route = next(
+        route for route in watch_routes(lambda: runtime, None, None) if route.path == "/api/conversations/import"
+    )
+    send_route = Route("/api/sessions/{session_id}/messages", app_module.send_message, methods=["POST"])
+    view_route = Route("/conversations/{conversation_id}", app_module.conversation_view)
+    with closing(runtime.store.db), TestClient(Starlette(routes=[import_route, send_route, view_route])) as client:
+        response = client.post("/api/conversations/import", json={
+            "project": DEFAULT_PROJECT["name"], "session_jsonl": pi_snapshot, "title": "Efficacy follow-up",
+            "mode": mode, "apex": apex,
+        })
+        assert response.status_code == 201, response.text
+        imported = response.json()
+        job, parked = imported["conversation_id"], imported["session_id"]
+        assert imported["url"] == f"/conversations/{job}"
+        conversation = rig.web.conversation(job)
+        assert (conversation["title"], conversation["mode"]) == ("Efficacy follow-up", mode)
+        assert commands.job_settings(rig.web, job).apex is apex
+        assert rig.web.session(parked)["status"] == "hibernated"
+        assert rig.web.pi_session_identity(parked) == "local_pi-123"
+        activation_root = tmp_path / "activations" / parked
+        [saved] = list((activation_root / "pi-session").glob("*.jsonl"))
+        header, _, entries = saved.read_text(encoding="utf-8").partition("\n")
+        assert entries == pi_snapshot.partition("\n")[2]
+        cwd = tmp_path / "watch" / job / "head" if mode == "implementer" else activation_root / "control-cwd"
+        assert json.loads(header)["cwd"] == str(cwd.resolve())
+        assert "parentSession" not in json.loads(header)
+        rendered = client.get(imported["url"])
+        assert rendered.status_code == 200
+        assert "Earlier work: inspected efficacy." in rendered.text
+        assert "Wrong branch." not in rendered.text
+        messages = [
+            event["message"] for event in rig.web.console_events_page(parked)["items"]
+            if event["type"] == "message_end"
+        ]
+        assert messages == [
+            {"role": "user", "content": "Investigate efficacy."},
+            {"role": "assistant", "content": "I’ll inspect the report."},
+            {"role": "Compaction summary", "content": "Earlier work: inspected efficacy."},
+            {"role": "user", "content": "What’s next?"},
+        ]
+        for ordinal in (0, 1, 3):
+            row = rig.web.q.session_message(idempotency_key=f"{parked}:import:{ordinal}")
+            assert row.status == "imported" and row.message == messages[ordinal]["content"]
+        assert not rig.web.pending_session_messages(parked)
+        assert not rig.web.q.director_chat_messages(job_id=job, limit=20).fetchall()
+
+        service = rig.make(job)
+        # Use the real launcher through command construction; fake only tmux
+        # and the runner it would start. Keep would-be socket paths short.
+        monkeypatch.chdir(tmp_path)
+        manager = ActivationManager(instance_root=Path("."), runner_command=["runner"])
+        launched = []
+
+        def launch_tmux(*, activation_id, command, cwd, environment):
+            launched.append((activation_id, command))
+            return rig.runners.launch(activation_id=activation_id, start_idle="--start-idle" in command)
+
+        monkeypatch.setattr(manager.tmux, "find", lambda _activation_id: None)
+        monkeypatch.setattr(manager.tmux, "launch", launch_tmux)
+        service.manager = manager
+        initial = rig.tick(0, service, sweep=False)
+        assert not initial.get("fault"), initial
+        [head] = service.work.records.heads(job)
+        assert (head.state, head.session_root) == ("hibernated", parked)
+        assert not launched
+        payload = {"idempotency_key": "continue", "message": "Carry on with the next step."}
+        assert client.post(f"/api/sessions/{parked}/messages", json=payload).json() == {
+            "status": "queued", "duplicate": False,
+        }
+        wake = rig.tick(1, service, sweep=False)
+        assert launched, wake.get("admission_failed", wake)
+        [(resumed, command)] = launched
+        assert Path(command[command.index("--session-dir") + 1]).resolve() == saved.parent
+        pi_args = [arg.removeprefix("--pi-arg=") for arg in command if arg.startswith("--pi-arg=")]
+        assert pi_args[pi_args.index("--session-id") + 1] == "local_pi-123"
+        assert "--start-idle" in command and resumed not in rig.runners.prompts
+        asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
+        assert rig.runners.messages[resumed] == [("continue", payload["message"])]
+
+
+@pytest.mark.parametrize("malformed", [
+    "", "not JSON", '{"type":"message","message":{"role":"user","content":"No header"}}',
+    '{"type":"session","id":"header-only"}\n',
+    '{"type":"session","id":"../escape"}\n{"type":"message","message":{"role":"user","content":"x"}}',
+    '{"type":"session","id":"valid-id"}\n{"type":"message","message":{"role":"user","content":null}}',
+])
+def test_import_rejects_malformed_pi_jsonl_without_publishing(tmp_path, malformed):
+    rig = Rig(tmp_path)
+    runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
+    before = rig.web.jobs(include_conversations=True)
+    routes = watch_routes(lambda: runtime, None, None)
+    with TestClient(Starlette(routes=routes)) as client:
+        response = client.post("/api/conversations/import", json={
+            "project": DEFAULT_PROJECT["name"], "session_jsonl": malformed,
+        })
+    assert response.status_code == 400, response.text
+    assert rig.web.jobs(include_conversations=True) == before
+    assert not rig.web.conversations()
+    assert not list(tmp_path.glob("activations/import-*"))
+
+
+def test_pi_import_rolls_back_staged_artifacts_if_publication_fails(tmp_path, monkeypatch, pi_snapshot):
+    rig = Rig(tmp_path)
+    register_history = Store._record_imported_session
+    attempted = []
+
+    def reject_after_writing(tx, job_id, title, persona, activation_id, *args):
+        register_history(tx, job_id, title, persona, activation_id, *args)
+        attempted.append((job_id, activation_id))
+        raise ValueError("cannot publish")
+
+    monkeypatch.setattr(Store, "_record_imported_session", staticmethod(reject_after_writing))
+    with pytest.raises(ValueError, match="cannot publish"):
+        commands.import_pi_conversation(
+            rig.web, project=DEFAULT_PROJECT["name"], session_jsonl=pi_snapshot, instance_root=tmp_path,
+        )
+    [(job, activation)] = attempted
+    assert rig.web.job(job) is None
+    assert rig.web.session(activation) is None
+    assert rig.web.q.session_message(idempotency_key=f"{activation}:import:0") is None
+    assert rig.dispatch.watches.q.supervisor_head(activation_id=activation) is None
+    assert not (tmp_path / "activations" / activation).exists()
+
+
 @pytest.mark.parametrize("wake", ["owner", "during_stop", "trigger", "timer"])
 def test_idle_chat_hibernates_and_resumes_without_an_extra_prompt(tmp_path, monkeypatch, wake):
     rig = Rig(tmp_path)
