@@ -58,6 +58,8 @@ from firestorm.watch.review_continuation import (
 from firestorm.watch.review_publication import PUBLICATION, PublicationPolicy
 from firestorm.watch.review_publication import bind as bind_publication
 from firestorm.watch.review_reactor import REACTOR, ReviewReactor
+from firestorm.watch.review_replay import SLOT as INTEGRATION_REPLAY
+from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
 from firestorm.watch.sources import ForgejoPulls
 
 CATEGORIES = ("unchanged", "newly_dispatched", "newly_suppressed", "outcome_changed")
@@ -212,6 +214,19 @@ def _check_selection_turns(number: str, turn: StateChart | None, upstream: list[
             raise _UnavailableObservation(f"PR #{number} candidate {step} differs before offer admission")
 
 
+def _check_integration_replay(number: str, chart: StateChart | None, path: dict | None, phase: str) -> None:
+    if path is None and chart is None:
+        return
+    if path is None or chart is None:
+        raise _UnavailableObservation(f"PR #{number} has no compatible integration replay for {phase}")
+    try:
+        after = shadow_replay(chart, path, require_complete=True)
+    except MissingReplayEvidence as exc:
+        raise _UnavailableObservation(f"PR #{number} {phase}: {exc}") from exc
+    if after != path["outcome"]:
+        raise _UnavailableObservation(f"PR #{number} candidate {phase} differs before offer admission")
+
+
 def _check_selection_continuation(
     number: str,
     policy: ContinuationPolicy | None,
@@ -225,6 +240,11 @@ def _check_selection_continuation(
     for key, chart in (("handoff_policy", auto_rebase), ("landing_policy", landing)):
         if key in observed and observed[key] != (chart.digest if chart else None):
             raise _UnavailableObservation(f"PR #{number} candidate {key} differs before offer admission")
+    for key in ("handoff_replay", "rejection_replay"):
+        if key in observed:
+            _check_integration_replay(number, auto_rebase, observed[key], key)
+    if "handoff_policy" in observed and "handoff_replay" not in observed and auto_rebase is not None:
+        raise _UnavailableObservation(f"PR #{number} lacks an ordered handoff replay receipt")
     # The live sweep must finish this entire path before admit_offer runs. A
     # changed intent (even a valid one) cannot reuse later facts or effect receipts.
     for receipt in steps:
@@ -260,13 +280,18 @@ def _review_selection(
     continued = set()
     for number, path in paths.items():
         initial, probes = path["initial"], path["probes"]
+        integration = path.get("integration_replay")
+        replayed_before_review = False
 
-        def perform(action: str, *, probes=probes, number=number) -> dict | None:
+        def perform(action: str) -> dict | None:
+            nonlocal replayed_before_review
             if action in probes:
+                if action == "before_review":
+                    _check_integration_replay(number, auto_rebase, integration, action)
+                    replayed_before_review = True
                 return probes[action]
-            # before_review can also observe Git for the same immutable head/base pair.
             routed = probes.get("before_review") or {}
-            if action == "probe_git" and action in routed:
+            if action == "probe_git" and replayed_before_review and action in routed:
                 return {action: routed[action]}
             raise _UnavailableObservation(f"PR #{number} has no recorded {action} receipt for selection")
 
@@ -280,6 +305,11 @@ def _review_selection(
             return {"host_disposition": disposition, "reason": f"PR #{number}: {exc}"}
         if result is None or result.get("action") != "observe_turn":
             continue
+        # Even effects that leave no downstream inputs are part of admission provenance.
+        if integration is not None and integration["steps"] and not replayed_before_review:
+            raise _UnavailableObservation(
+                f"PR #{number} candidate skipped recorded integration replay effects before admission"
+            )
         recorded = path["continuation"]
         # Only a replayed before_review receipt can supply the recorded preloaded
         # checks. The helper drops them if the candidate skipped that read.
@@ -497,6 +527,13 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         try:
                             _, after, _ = continuation.run(policy, row.phase, observation)
                         except MissingDeliveryEvidence as exc:
+                            raise _UnavailableObservation(str(exc)) from exc
+                    elif slot == INTEGRATION_REPLAY:
+                        if not isinstance(policy, StateChart) or policy.arity != 1 or "integration_replay" not in observation:
+                            raise _UnavailableObservation("missing compatible ordered integration replay evidence")
+                        try:
+                            after = shadow_replay(policy, observation["integration_replay"])
+                        except MissingReplayEvidence as exc:
                             raise _UnavailableObservation(str(exc)) from exc
                     elif isinstance(policy, SupervisorFollow):
                         after, calls = policy.decide(*args)

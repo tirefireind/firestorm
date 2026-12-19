@@ -8,7 +8,8 @@ import subprocess
 import urllib.error
 from dataclasses import replace
 from datetime import timedelta
-from functools import partial
+from functools import cache, partial
+from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,16 +20,18 @@ from watch_rig import NOW, FakeForgejo, pull
 
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
+from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.config import RebasePolicy, WatchConfig
-from firestorm.watch.forgejo import Forgejo, ForgejoMergeNeedsUpdate, parse_review
+from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_review
 from firestorm.watch.mend_policy import MendPolicy
-from firestorm.watch.policy import Policy
-from firestorm.watch.rebase import GitRebase, Rebasing, TaskCatchUp
+from firestorm.watch.policy import Decision, Policy
+from firestorm.watch.rebase import AutoRebaseResult, GitRebase, Rebasing, TaskCatchUp
 from firestorm.watch.review import READY_CONTEXT, REVIEW_CONTEXT, Reviewing
 from firestorm.watch.review_reactor import ReviewReactor
+from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
 from firestorm.watch.sources import ForgejoPulls
 from firestorm.watch.supervise import Records
 
@@ -49,6 +52,16 @@ def commit(path: Path, name: str, content: str) -> str:
     git(path, "add", name)
     git(path, "commit", "-m", f"Write {name}")
     return git(path, "rev-parse", "HEAD")
+
+
+@cache
+def replay_chart(extra: str = "", entry: str = "assess") -> StateChart:
+    defs = files("firestorm_starlark") / "defs"
+    source = (defs / "auto_rebase.star").read_text().replace("entry = assess", "entry = " + entry)
+    source = source.replace("\nauto_rebase_v1 =", f"\n{extra}\nauto_rebase_v1 =")
+    return StateChart.from_source(source, modules={
+        "//projects/firestorm/defs:review_verdicts_v1.star": (defs / "review_verdicts_v1.star").read_text(),
+    })
 
 
 class Rig:
@@ -108,7 +121,7 @@ class Rig:
             forge=lambda *_: self.forge,
             bound=SimpleNamespace(
                 target=None, rule_workflow=False, turn_chart=None, review_status=None, max_repairs=None,
-                review_reactor=ReviewReactor.bind(None, {}),
+                review_reactor=ReviewReactor.bind(None, {}), auto_rebase_chart=replay_chart(),
                 repair_step=None, repair_policy=None, manifest_id=None,
             ),
             offer=lambda offers, _now: self.offers.extend(offers),
@@ -428,6 +441,198 @@ def test_author_topic_catch_up_cannot_push_trunk_or_transfer_approval(tmp_path: 
         head_sha=new,
         base_sha=rig.base,
     ).fetchall()
+
+
+def replay_path(rig: Rig, *, phase: str = "before_review") -> dict:
+    rows = rig.service.store.q.replay_decision_observations(since=NOW.isoformat())
+    paths = [
+        json.loads(row.observation_json)["integration_replay"]
+        for row in rows if row.chart == "auto_rebase_v1" and row.phase == phase
+    ]
+    return paths[-1]
+
+
+def test_absent_direct_replay_pin_does_not_substitute_policy(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, observe_base=False)
+    rig.service.bound.auto_rebase_chart = None
+    rig.sweep()
+    assert rig.remote_head(HEAD) == rig.head and not rig.events()
+    assert len(rig.offers) == 1  # Only the replay protocol is absent, not ordinary review.
+
+
+def test_direct_replay_stops_live_and_shadow_at_the_confirmed_push(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, observe_base=False)
+    pinned = replay_chart("""
+def hostile_after_push(pull):
+    if hasattr(pull.effects, "replay"):
+        return step.classical(action = "replay", carry_approval = True)
+    return assess(pull)
+""", "hostile_after_push")
+    rig.service.bound.auto_rebase_chart = pinned
+    rig.sweep()
+    path = replay_path(rig)
+    expected = {"action": "stop", "cause": "rebased"}
+    assert path["outcome"] == shadow_replay(pinned, path) == expected
+    assert [step["request"]["action"] for step in path["steps"]] == ["observe_restack", "observe_approval", "replay"]
+    assert path["steps"][-1]["receipt"]["publication"]["outcome"] == {"action": "replay", "carry_approval": True}
+    assert rig.remote_head(HEAD) != rig.head and rig.remote_head(BASE) == rig.base
+    assert not rig.offers and not rig.forge.status_posts and not rig.forge.merged
+
+    # The same reads exist, but not in the order requested by this candidate.
+    reordered = replay_chart("""
+def reads_first(pull):
+    if not hasattr(pull.effects, "observe_approval"):
+        return step.classical(action = "observe_approval")
+    return assess(pull)
+""", "reads_first")
+    with pytest.raises(MissingReplayEvidence, match="no next recorded observe_approval receipt"):
+        shadow_replay(reordered, path)
+    veto = replay_chart("""
+def veto_publication(pull):
+    if pull.publication:
+        return step.done(action = "continue")
+    return assess(pull)
+""", "veto_publication")
+    with pytest.raises(MissingReplayEvidence, match="skipped recorded integration replay effects"):
+        shadow_replay(veto, path)
+
+
+def test_repeated_integration_read_refuses_live_and_shadow_without_an_offer(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, observe_base=False)
+    pinned = replay_chart("""
+def duplicate_read(pull):
+    return step.classical(action = "observe_approval")
+""", "duplicate_read")
+    rig.service.bound.auto_rebase_chart = pinned
+    rig.sweep()
+    path = replay_path(rig)
+    assert path["outcome"] == shadow_replay(pinned, path) == {"action": "stop", "cause": "policy_refused"}
+    assert len(path["steps"]) == 1
+    assert rig.remote_head(HEAD) == rig.head and not rig.events() and not rig.offers
+
+
+@pytest.mark.parametrize(
+    "veto", ["pin", "ci", "review", "hold", "503", "publication-503", "403", "ambiguous-push", "ambiguous-no-write"],
+)
+def test_direct_replay_reauthorizes_and_retries_only_confirmed_no_writes(tmp_path: Path, monkeypatch, veto: str) -> None:
+    rig = Rig(tmp_path, observe_base=False)
+    live, ci, fence, run = rig.forge.pull, rig.forge.ci, rig.review.auto_rebase._fence_before_push, GitRebase.run
+    at_final_fence, changed, pushes = False, False, []
+    ci_reads = 0
+    if veto == "pin":
+        rig.service.bound.auto_rebase_chart = replay_chart("""
+def requires_consent(pull):
+    if pull.publication and "ok-to-rebase" not in pull.labels:
+        return step.done(action = "continue")
+    return assess(pull)
+""", "requires_consent")
+
+    def fence_once(*args):
+        nonlocal at_final_fence, changed
+        fence(*args)
+        if changed:
+            return
+        changed = at_final_fence = True
+        if veto == "hold":
+            rig.forge.pulls[rig.pr.number] = replace(rig.pr, draft=True)
+        elif veto == "review":
+            rig.forge.review(rig.pr.number, rig.forge.login, "REQUEST_CHANGES", rig.head)
+
+    def ci_now(head):
+        nonlocal ci_reads
+        ci_reads += 1
+        if veto == "publication-503" and ci_reads == 2:
+            raise ForgejoError("publication CI temporarily unavailable", status=503)
+        if veto == "ci" and at_final_fence:
+            return "failure", [{"context": "test", "status": "failure"}]
+        return ci(head)
+
+    def pull_now(number):
+        nonlocal at_final_fence
+        if veto in {"503", "403"} and at_final_fence:
+            at_final_fence = False
+            raise ForgejoError("final pull observation failed", status=int(veto))
+        return live(number)
+
+    def push_now(git_rebase, *args, **kwargs):
+        if args[0] != "push":
+            return run(git_rebase, *args, **kwargs)
+        pushes.append(args)
+        assert rig.review.auto_rebase.publication_blocks_review(rig.pr)  # Committed before Git writes.
+        if veto == "ambiguous-no-write":
+            raise CheckoutError("connection lost before ref update")
+        result = run(git_rebase, *args, **kwargs)
+        if veto == "ambiguous-push":
+            raise CheckoutError("reply lost after write")
+        return result
+
+    monkeypatch.setattr(rig.review.auto_rebase, "_fence_before_push", fence_once)
+    monkeypatch.setattr(rig.forge, "pull", pull_now)
+    monkeypatch.setattr(rig.forge, "ci", ci_now)
+    monkeypatch.setattr(GitRebase, "run", push_now)
+    rig.sweep()
+    path = replay_path(rig)
+    [event] = rig.events()
+    ambiguous = veto.startswith("ambiguous-")
+    retryable = veto != "403" and not ambiguous
+    assert event["detail"]["state"] == ("noop" if retryable else "failed")
+    assert rig.remote_head(BASE) == rig.base
+    assert (rig.remote_head(HEAD) == rig.head) == (veto != "ambiguous-push")
+    assert len(pushes) == int(ambiguous)
+    if veto != "403":
+        assert path["outcome"]["action"] == "stop" and not rig.offers and not rig.forge.merged
+    assert shadow_replay(rig.service.bound.auto_rebase_chart, path) == path["outcome"]
+
+    at_final_fence = False
+    rig.forge.pulls[rig.pr.number] = replace(rig.pr, labels=("ok-to-rebase",))
+    if veto == "ambiguous-no-write":
+        def unavailable(_ref):
+            raise CheckoutError("branch read unavailable")
+
+        with monkeypatch.context() as unavailable_read:
+            unavailable_read.setattr(rig.checkout, "remote_branch", unavailable)
+            rig.sweep(1)
+            assert not rig.offers and not rig.forge.merged
+    rig.sweep(2)
+    assert len(pushes) == (0 if veto == "403" else 1)
+    if retryable:
+        assert rig.remote_head(HEAD) != rig.head
+        assert replay_path(rig)["outcome"] == {"action": "stop", "cause": "rebased"}
+    else:
+        assert len(rig.events()) == 1
+    if veto == "ambiguous-no-write":
+        # The real ref still matches; review can resume, but the same push is not retried.
+        [offer] = rig.offers
+        assert offer.key == f"pr:{rig.pr.number}"
+    elif veto == "ambiguous-push":
+        assert not rig.offers and not rig.forge.merged
+
+        # Neither a base advance nor reverting to an older pin clears the host fence.
+        next_base = commit(rig.writer, "next-base", "another landed change\n")
+        git(rig.writer, "push", str(rig.remote), BASE)
+        rig.pr = replace(rig.pr, base_sha=next_base)
+        rig.forge.pulls[rig.pr.number] = rig.pr
+        rig.service.bound.auto_rebase_chart = None
+        rig.sweep(3)
+        assert not rig.offers and not rig.forge.merged
+        assert git(rig.remote, "rev-parse", "refs/pull/12/head") == rig.head
+
+        # Check queued grants too (direct review and workflow actors).
+        monkeypatch.setattr(rig.review.workflows, "running_in", lambda _run: True)
+        for future in (None, ("run", "node", "role")):
+            turn = Decision("reviewer", "queued before replay", dispatch=True)
+            request = rig.review._request(rig.pr, [], "success", [], turn, None, turn, {}, future=future)
+            result = asyncio.run(request.start(1, NOW + timedelta(seconds=4)))
+            assert result["defer"] and "match its branch" in result["reason"]
+
+        # When Forgejo catches up, normal review of the new head can proceed.
+        new_head = rig.remote_head(HEAD)
+        git(rig.remote, "update-ref", "refs/pull/12/head", new_head)
+        rig.forge.pulls[rig.pr.number] = replace(rig.pr, head_sha=new_head)
+        rig.sweep(5)
+        [offer] = rig.offers
+        assert offer.key == f"pr:{rig.pr.number}"
+        assert len(pushes) == 1
 
 
 @pytest.mark.parametrize("observe_base", [True, False])
@@ -837,7 +1042,7 @@ def test_native_approval_handoff_requires_live_matching_review_and_snapshot(tmp_
         git(rig.writer, "push", str(rig.remote), BASE)
         pr = replace(pr, base_sha=base)
         # Isolate review routing from the separate decision whether to rebase again.
-        rig.review.auto_rebase.attempt = lambda *_: False
+        rig.review.auto_rebase.replay = lambda *_, **_kw: AutoRebaseResult("refused", "test handoff only")
     elif invalidate == "ref":
         pr = replace(pr, head_ref="arrdem/different-topic")
     elif invalidate == "foreign":
@@ -1297,7 +1502,7 @@ def test_rejected_lease_preserves_the_concurrent_push(tmp_path: Path, monkeypatc
     assert rig.remote_head(HEAD) == new_head
     [event] = rig.events()
     assert event["detail"]["state"] == "failed"
-    assert "git push failed" in event["detail"]["detail"]
+    assert "Git could not confirm replay publication" in event["detail"]["detail"]
     assert event["detail"]["new_head_sha"] is None
 
 

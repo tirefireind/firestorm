@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
 from time import monotonic
@@ -49,7 +49,6 @@ from firestorm.watch.forgejo import (
     failed_action_runs,
 )
 from firestorm.watch.landing import ProtectedLanding
-from firestorm.watch.merge_rejection import route_verified_merge_conflict
 from firestorm.watch.policy import (
     REVIEW_SWEEP_RECEIPT_VERSION,
     Decision,
@@ -64,7 +63,7 @@ from firestorm.watch.policy import (
     unavailable_offer_trace,
 )
 from firestorm.watch.pr_outcomes import record_host_merge
-from firestorm.watch.rebase import SHA, HostAutoRebase, shares_open_branch, supervisor_rebase_allowed
+from firestorm.watch.rebase import SHA, HostAutoRebase, supervisor_rebase_allowed
 from firestorm.watch.review_continuation import (
     Continuation,
     MergeOutcome,
@@ -81,7 +80,8 @@ from firestorm.watch.review_publication import (
     settlement_fault,
 )
 from firestorm.watch.review_publication import load as load_publication
-from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs, conflict_approval, recorded_rebase_conflict
+from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs
+from firestorm.watch.review_replay import ReplaySweep
 from firestorm.watch.review_snapshot import (
     legacy_base_matches,
     patch_endpoint_matches,
@@ -94,6 +94,7 @@ from firestorm.watch.sources import SnapshotPoll, read_snapshot
 
 EVENTS = {"approve": "APPROVED", "request_changes": "REQUEST_CHANGES"}
 READY_CONTEXT = "firestorm/ready"
+_REPLAY_PUBLICATION_PENDING = "Waiting for the pull head to match its branch after replay"
 ACCEPTANCE_CONTEXT = "firestorm/acceptance"
 REVIEW_STATES = {"approve": "success", "request_changes": "failure", "no_verdict": "error"}
 REVIEW_DESCRIPTIONS = {
@@ -112,36 +113,6 @@ def _excerpt(text: str, *, max_bytes: int, max_lines: int | None = None) -> str:
     if len(encoded) > max_bytes or (max_lines is not None and len(lines) > max_lines):
         return "".join(lines[:max_lines]).rstrip("\n") + "\n[Output truncated]"
     return prefix.rstrip("\n")
-
-
-@dataclass
-class _ReviewEvidence:
-    watch: Reviewing
-    pr: PullRequest
-    pulls: list[PullRequest]
-    protected: set[str]
-    restacks: list[WatchConfig]
-    owner: str | None
-    now: datetime
-    reviews: list[Review] | None = None
-    ci_state: str = "none"
-    checks: list[dict[str, Any]] | None = None
-    rebased: bool = False
-    repair_queued: bool = False
-    before_review_git_requested: bool = False
-    git_probed: bool = False
-    git_clean: bool | None = None
-
-    def probe_git(self) -> bool | None:
-        if not self.git_probed:
-            self.git_clean = self.watch.checkout.pull_merges_cleanly(self.pr, self.watch.config.trusted_ref)
-            self.git_probed = True
-        return self.git_clean
-
-
-    def probe_before_review_git(self) -> bool | None:
-        self.before_review_git_requested = True
-        return self.probe_git()
 
 
 class Reviewing:
@@ -308,27 +279,20 @@ class Reviewing:
         self._restack_cache[pr.number] = (key, rewritten)
         return rewritten
 
-    def _automatic_restack_available(
-        self, pr: PullRequest, restacks: list[WatchConfig], *, git_conflict: bool,
-    ) -> bool:
-        # Notification-only. An eligible assignment can queue this conflict on its next
-        # mend sweep; the order of the two sweeps must not turn it into a human blocker.
-        if not SHA.fullmatch(pr.head_sha) or not SHA.fullmatch(pr.base_sha):
-            return False
+    def _restack_queues(self, pr: PullRequest, restacks: list[WatchConfig]) -> list[dict]:
+        """Read pending rows and assignments for supervisors authorized on these refs."""
+        queues = []
         for storm in restacks:
             if not storm.rebase.automatic or not supervisor_rebase_allowed(storm, pr):
                 continue
             row = self.cases.q.rebase_at_head(watch_id=storm.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha)
-            if row is not None and row.state == "pending" and row.base_ref == pr.base_ref:
-                return True
-            if row is not None and row.state not in {"pending", "stale"}:
-                continue
-            legacy_queue = row is not None and row.state == "pending" and row.base_ref is None
-            if (git_conflict or legacy_queue) and self.cases.q.assigned_supervisor_pull(
-                watch_id=storm.id, pr=pr.number, base=pr.base_ref,
-            ):
-                return True
-        return False
+            queues.append({
+                "state": row.state if row else None,
+                "same_base": bool(row and row.base_ref == pr.base_ref),
+                "legacy": bool(row and row.base_ref is None),
+                "assigned": bool(self.cases.q.assigned_supervisor_pull(watch_id=storm.id, pr=pr.number, base=pr.base_ref)),
+            })
+        return queues
 
     def _carried_approval_applies(self, pr: PullRequest, equivalent_heads: set[str], review: Review) -> bool:
         config = self.config
@@ -478,78 +442,9 @@ class Reviewing:
             observe=self._turn_trace(pr, now, phase),
         )
 
-    def _before_review(self, evidence: _ReviewEvidence) -> Decision | None:
-        """Keep existing integration replay and repair fences behind one sweep effect."""
-        pr, pulls, branches, restacks, now = evidence.pr, evidence.pulls, evidence.protected, evidence.restacks, evidence.now
-        # Shared or stacked branches cannot be rewritten. A known rewritten
-        # base needs the storm's recorded fork point, not plain Git replay.
-        decision = None
-        ci_state, contexts = "none", []
-        watch_id = self.config.id
-        if self.repairs.pauses_review(pr):
-            return Decision("director", "review-repair circuit open; awaiting a human decision")
-        shared_branch = shares_open_branch(pr, pulls)
-        replay_eligible = self.auto_rebase.eligible(pr, branches, now) and not self._awaiting_rebase(
-            pr, restacks, managed=False
-        )
-        can_rebase = replay_eligible and not shared_branch
-        # False from Forgejo can mean it is still checking. Only Git conflict
-        # evidence or an explicit fast-forward requirement justifies replay
-        # before review. Otherwise let the normal ready/merge path run.
-        needs_replay = can_rebase and (
-            self.config.auto_merge_method == "fast-forward-only"
-            or evidence.probe_before_review_git() is False
-        )
-        if needs_replay and self.auto_rebase.attempt(pr, branches, now):
-            evidence.rebased = True
-            return Decision("author", "Host auto-rebased; waiting for Forgejo to report the new head")
-        owner = evidence.owner
-        raw_reviews = None
-        if (
-            can_rebase
-            and owner
-            and self.service.web_store.is_pr_repair_owner(owner)
-            and (
-                recorded_rebase_conflict(self.cases, self.config.repo_key, pr)
-                or (not pr.mergeable and evidence.probe_before_review_git() is False)
-            )
-        ):
-            # Check the verdict on this exact head before merge-readiness filters
-            # invalidate reviews on a conflicting base. Approval here permits a
-            # rebase prompt, not merging or carrying approval to the new head.
-            raw_reviews = self.forgejo.reviews(pr.number)
-            ci_state, contexts = self.forgejo.ci(pr.head_sha)
-            approval = conflict_approval(pr, self.config.login, raw_reviews, contexts)
-            if approval and self.repairs.route_conflict(pr, owner, approval):
-                evidence.repair_queued = True
-                decision = Decision("author", "Approved pull request conflicts with its integration base; needs rebase")
-        if (
-            decision is None
-            and replay_eligible
-            and (shared_branch or not owner or not self.service.web_store.is_pr_repair_owner(owner))
-        ):
-            git_conflict = (
-                not pr.mergeable and evidence.probe_before_review_git() is False
-            )
-            if (
-                (git_conflict or recorded_rebase_conflict(self.cases, self.config.repo_key, pr))
-                and not self._automatic_restack_available(pr, restacks, git_conflict=git_conflict)
-            ):
-                try:
-                    if raw_reviews is None:
-                        checked = self.forgejo.reviews(pr.number)
-                        ci_state, contexts = self.forgejo.ci(pr.head_sha)
-                        raw_reviews = checked
-                    if conflict_approval(pr, self.config.login, raw_reviews, contexts):
-                        self._record_rebase_blocker(pr, pulls, shared_branch=shared_branch, owner=owner, now=now)
-                except ForgejoError:
-                    log.warning("%s could not verify approval for blocked PR #%s", watch_id, pr.number)
-        evidence.reviews, evidence.ci_state, evidence.checks = raw_reviews, ci_state, contexts
-        return decision
-
     def _review_evidence(
         self,
-        replay: _ReviewEvidence,
+        replay: ReplaySweep,
         authors: set[str],
         gate: Decision | None,
         *,
@@ -570,9 +465,13 @@ class Reviewing:
         }
         if gate is not None:
             return gate, None, intake
+        # Host write fence: even a pin with no before_review effect must not use a stale PR ref.
+        if self.auto_rebase.publication_blocks_review(pr):
+            replay.stopped = True
+            return Decision("author", _REPLAY_PUBLICATION_PENDING), None, intake
         if sweep_chart is None and not grant:
             # Compatibility for applied bundles predating the sweep effect protocol.
-            if gate := self._before_review(replay):
+            if gate := replay.run("before_review"):
                 return gate, None, intake
 
         if sweep_chart is None:
@@ -604,7 +503,7 @@ class Reviewing:
                 nonlocal gate
                 receipt: dict | None = None
                 if action == "before_review":
-                    gate = self._before_review(replay)
+                    gate = replay.run("before_review")
                     if gate is None:
                         receipt = {action: {"approval_observed": replay.reviews is not None}}
                         if replay.before_review_git_requested:
@@ -623,7 +522,10 @@ class Reviewing:
             observed = result is not None and result.get("action") == "observe_turn"
             continuation = review_sweep_observation(facts, effects, observed_checks=replay.checks) if observed else None
             if sweep_paths is not None:
-                sweep_paths[pr.number] = {"initial": facts, "probes": probes, "continuation": continuation}
+                sweep_paths[pr.number] = {
+                    "initial": facts, "probes": probes, "continuation": continuation,
+                    "integration_replay": replay.path,
+                }
             if result is None:
                 assert gate is not None
                 return gate, None, intake
@@ -758,7 +660,7 @@ class Reviewing:
         changed = self._apply_host_merges(opened)
         if changed:
             await self._reconcile_reviews(opened, now)
-        rebased, approved_conflicts = set(), set()
+        deferred, approved_conflicts = set(), set()
         acceptance_required = self.workflows.requires_acceptance()
         sweep_paths: dict[int, dict] = {}
         admissions: dict[int, dict] = {}
@@ -768,7 +670,7 @@ class Reviewing:
             upstream = selection_turns.setdefault(pr.number, []) if capture_turns else None
             gate = self._review_scope(pr, now, phase="scope", selection_turns=upstream)
             owner = self.repairs.observe_owner(pr) if gate is None else None
-            replay = _ReviewEvidence(self, pr, pulls, branches, restacks, owner, now)
+            replay = ReplaySweep(self, pr, pulls, branches, restacks, owner, now)
             decision, current_reviews, intake = self._review_evidence(
                 replay,
                 authors,
@@ -778,22 +680,29 @@ class Reviewing:
             )
             observed = current_reviews is not None
             reviews, ci_state, contexts = current_reviews or [], replay.ci_state, replay.checks or []
-            if replay.rebased:
-                rebased.add(pr.number)
             if replay.repair_queued:
                 approved_conflicts.add(pr.number)
-            run = None if pr.number in rebased else self.workflows.run(pr)
+            if replay.stopped:
+                observations.append({"pr": pr.number, "title": pr.title, "head_sha": pr.head_sha,
+                                     "turn": decision.turn, "reason": decision.reason, "trace": None})
+                if not replay.repair_queued:
+                    deferred.add(pr.number)  # Do not reconcile existing repairs against a suspect snapshot.
+                continue
+            run = self.workflows.run(pr)
             offer_inputs: dict[str, Any] = {"steps": []}
             continuation = self._continuation(pr, now, "sweep", offer_inputs=offer_inputs if capture_turns else None)
             state = self._observed_review_state(continuation, reviews, run, stage="sweep") if observed else None
-            handoff = None
             if observed and state is None and not run and decision.dispatch:
-                # Only the established host handoff can supply this approval.
-                offer_inputs["handoff_policy"] = None
-                handoff = self.auto_rebase.carried_approval(pr, branches, now)
-                if handoff:
-                    state = "success"
-                    decision = Decision("director", handoff)
+                adopted = replay.run("review_handoff")
+                offer_inputs["handoff_replay"] = replay.path
+                if replay.stopped:
+                    observations.append({"pr": pr.number, "title": pr.title, "head_sha": pr.head_sha,
+                                         "turn": adopted.turn, "reason": adopted.reason, "trace": None})
+                    deferred.add(pr.number)
+                    continue
+                if adopted:
+                    state, decision = "success", adopted
+            handoff = replay.handoff
             acceptance_turn = continuation.decide(
                 "acceptance_turn",
                 required=acceptance_required,
@@ -821,14 +730,12 @@ class Reviewing:
                 "entry",
                 observed=observed,
                 recovering=bool(recovering),
-                rebased=pr.number in rebased,
+                rebased=False,
                 has_review_evidence=bool(
                     state or reviews or acceptance_required or self._projected(pr, REVIEW_CONTEXT)
                 ),
                 previous_ready=bool(self._projected(pr, READY_CONTEXT)),
             )
-            if pr.number in rebased:
-                continue  # This head no longer has effect authority, regardless of the pin.
             if pr.number not in changed:
                 self._observe_owner_ci(pr, now, replay.checks)
             readiness = Readiness()
@@ -851,46 +758,18 @@ class Reviewing:
                 recovering=bool(recovering),
                 opened=pulls,
             )
-            if rejection_phase == "needs_update":
-                shared_branch = shares_open_branch(pr, pulls)
-                replay_eligible = (
-                    gate is None
-                    and self.auto_rebase.eligible(pr, branches, now)
-                    and not self._awaiting_rebase(pr, restacks, managed=False)
-                )
-                can_rebase = replay_eligible and not shared_branch
-                # This is evidence from the ordinary, fenced merge attempt,
-                # not a guess based on CI or the base advancing.
-                if can_rebase and self.auto_rebase.attempt(pr, branches, now):
-                    rebased.add(pr.number)
-                    observations[-1].update(
-                        turn="author",
-                        reason="Forgejo required an update; waiting for the rebased head",
-                        trace=None,
-                    )
+            if rejection_phase and gate is None:
+                routed = replay.run(rejection_phase, rejection=rejection)
+                offer_inputs["rejection_replay"] = replay.path
+                if replay.stopped:
+                    if replay.repair_queued:
+                        approved_conflicts.add(pr.number)
+                    else:
+                        deferred.add(pr.number)
+                    observations[-1].update(turn=routed.turn, reason=routed.reason, trace=None)
                     continue
-                if (
-                    replay_eligible
-                    and shared_branch
-                    and not self._automatic_restack_available(pr, restacks, git_conflict=False)
-                ):
-                    self._record_rebase_blocker(pr, pulls, shared_branch=True, owner=owner, now=now)
-            elif rejection_phase == "merge_conflict" and rejection is not None:
-                can_rebase = (
-                    gate is None
-                    and not shares_open_branch(pr, pulls)
-                    and self.auto_rebase.eligible(pr, branches, now)
-                    and not self._awaiting_rebase(pr, restacks, managed=False)
-                )
-                if can_rebase and owner and route_verified_merge_conflict(self, pr, rejection, owner, branches, now):
-                    approved_conflicts.add(pr.number)
-                    observations[-1].update(
-                        turn="author",
-                        reason="Approved pull request conflicts with its integration base; needs rebase",
-                        trace=None,
-                    )
-                    continue
-                log.warning("%s could not auto-merge #%s into %s: %s", watch_id, pr.number, pr.base_ref, rejection)
+                if rejection is not None:
+                    log.warning("%s could not auto-merge #%s into %s: %s", watch_id, pr.number, pr.base_ref, rejection)
             if merged:
                 # Use the confirmed landing immediately, not the stale poll that started this sweep.
                 changed.update(self._apply_host_merges(opened))
@@ -938,7 +817,7 @@ class Reviewing:
                     ambient=True,
                 )
         # Retry previous publications before replay can create new pending routes.
-        self.repairs.retry_validations(frozenset(rebased))
+        self.repairs.retry_validations(frozenset(deferred))
         offers, on_selected, offer_pulls = [], {}, {}
         for item in ready:
             pr, reviews, ci_state, contexts, offered, decision, intake = item
@@ -979,7 +858,7 @@ class Reviewing:
             opened,
             pending_reviews,
             now,
-            deferred=frozenset(rebased | changed),
+            deferred=frozenset(deferred | changed),
             approved_conflicts=frozenset(approved_conflicts),
         )
         await self.service.reconcile_conversation_closures(now)
@@ -989,12 +868,11 @@ class Reviewing:
         self.service.offer(offers, now)
 
     def _record_rebase_blocker(
-        self, pr: PullRequest, pulls: list[PullRequest], *, shared_branch: bool, owner: str | None, now: datetime
+        self, pr: PullRequest, *, shared: list[int], owner: str | None, now: datetime
     ) -> None:
-        if shared_branch:
-            blockers = sorted(other.number for other in pulls if shares_open_branch(pr, [other]))
+        if shared:
             reason = event_reason("stack_guard", "The head needs an update but is shared by other open PRs; coordinate the restack",
-                                  blocking_prs=blockers)
+                                  blocking_prs=shared)
         elif owner:
             reason = event_reason("no_eligible_owner", "The recorded owner cannot receive automated conflict repair",
                                   owner_job_id=owner)
@@ -1069,12 +947,14 @@ class Reviewing:
                     missing = "live_turn"
                     authors, branches, restacks = self._managed_scope()
                     owner = self.repairs.observe_owner(current)
-                    replay = _ReviewEvidence(self, current, list(self._observed_pulls.values()), branches, restacks, owner, now)
+                    replay = ReplaySweep(self, current, list(self._observed_pulls.values()), branches, restacks, owner, now)
                     fresh_turn, evidence, fresh_intake = self._review_evidence(replay, authors, None, grant=True, read=read)
                     if evidence is None:
                         return {"defer": True, "reason": fresh_turn.reason}
                     fresh_reviews, live_ci, live_checks = evidence, replay.ci_state, replay.checks
                 else:
+                    if self.auto_rebase.publication_blocks_review(current):
+                        return {"defer": True, "reason": _REPLAY_PUBLICATION_PENDING}
                     live_ci, live_checks = read("live_ci", self.forgejo.ci, current.head_sha)
             except ForgejoError as exc:
                 status = exc.status

@@ -372,9 +372,31 @@ eligible, and the watch identity must be allowed to push the PR branch. The host
 does not rewrite `trunk`, the trusted ref, integration branches, protected
 branches, or branches with active repairs, stacked children or shared PR heads.
 
-A clean replay with changes is pushed with a lease on the observed head. CI runs
-on the new head; review normally does too. Firestorm tries each PR/head/base tuple
-at most once and reports the result in `classical_auto_rebase` events in `/events`.
+Direct replay requires the review target's pinned `auto_rebase` decision (the
+stock `review_minion` binds `auto_rebase_v1`). An older applied bundle without
+this slot does not perform direct replay, conflict routing, or approval handoff,
+even with the branch grant. A trusted operator must build and explicitly apply a
+new bundle to enable the slot; building or upgrading the host alone never
+changes the pin. This does not affect supervised catch-up.
+
+The selecting pin runs again against fresh observations in the original replay
+phase before any push. This pass can observe and authorize publication, but cannot
+push, notify, or route a repair. The host compares the exact-head CI and review
+evidence again and checks live scope, refs, protection, and consent. The Git lease
+fences the head ref, not Forgejo metadata. A confirmed pre-push deferral (including
+transient read failures) may retry the same head/base; failed or unfinished writes
+are not reopened. The host records the push boundary before invoking Git. If a
+later poll still reports the selecting head, Firestorm blocks review while the
+push is unfinished or the actual branch cannot confirm that head. A base advance
+or bundle change does not remove that fence. CI runs on the new head; review
+normally does too.
+
+`classical_auto_rebase` events in `/events` show attempt outcomes. Read-only bundle
+replay uses the ordered `auto_rebase` receipt for the original phase, including
+any reached publication pass. A candidate that reaches offer admission must
+consume the recorded integration effects, even when they supply no downstream
+fields. A candidate can still stop before admission. Shadow replay does not read
+Forgejo or run Git.
 
 Firestorm can skip a redundant technical review when that same host push preserved
 an applicable legacy or panel approval. Its rebase record ties the native approval

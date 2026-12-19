@@ -104,6 +104,7 @@ def conflict_approval(
         return None
     if pr.html_url and any(
         row["context"] == REVIEW_CONTEXT and row["status"] == "success" and row.get("target_url") == pr.html_url
+        and not (row.get("description") or "").startswith("Approval #")
         for row in contexts
     ):
         return "status"

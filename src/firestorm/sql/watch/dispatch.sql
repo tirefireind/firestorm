@@ -1945,9 +1945,12 @@ ON CONFLICT (repo, pr, head_sha, base_sha) DO UPDATE SET
     finished_at = NULL, outcome = NULL, detail = NULL, new_head_sha = NULL
 -- Retry the retired fork-point vetoes and explicit pre-push publication deferrals only.
 -- Failed or unfinished attempts may have written the remote; never reopen them here.
-WHERE auto_rebase.finished_at IS NOT NULL
+WHERE auto_rebase.finished_at IS NOT NULL AND auto_rebase.push_started = 0
     AND auto_rebase.outcome = 'noop' AND auto_rebase.detail IN (
         'the pull is draft or held',
+        'the pull is outside review scope at publication',
+        'the pull changed during replay reauthorization',
+        'CI or review evidence changed or became unavailable during replay',
         'the pinned replay policy declined publication',
         'CI or review evidence changed during replay',
         'Forgejo observations were temporarily unavailable before push',
@@ -2136,3 +2139,15 @@ ORDER BY queued_at, alarm_key LIMIT 1;
 
 -- name: complete-watchdog-handoff!
 DELETE FROM watchdog_handoff WHERE watch_id = :watch_id AND alarm_key = :alarm_key;
+
+-- name: migration_0053_direct_replay_push_started#
+ALTER TABLE auto_rebase ADD COLUMN push_started INTEGER NOT NULL DEFAULT 0;
+
+-- name: mark-auto-rebase-push-started!
+UPDATE auto_rebase SET push_started = 1 WHERE id = :id;
+
+-- name: auto-rebase-push-for-head?
+-- A base advance does not make a potentially superseded head safe to review.
+SELECT finished_at FROM auto_rebase
+WHERE repo = :repo AND pr = :pr AND head_sha = :head_sha AND push_started = 1
+ORDER BY finished_at LIMIT 1;

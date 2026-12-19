@@ -805,7 +805,7 @@ def test_applied_panel_keeps_in_flight_review_on_clean_integration_head(tmp_path
     moved = replace(candidate, base_sha="f" * 40)
     rig.checkout.descends.add((candidate.base_sha, moved.base_sha))
     rig.forgejo.pulls[moved.number] = moved
-    monkeypatch.setattr(watch.work.auto_rebase, "attempt", lambda *_: pytest.fail("must not attempt a clean replay"))
+    monkeypatch.setattr(watch.work.auto_rebase, "replay", lambda *_, **_kw: pytest.fail("must not attempt a clean replay"))
     rig.tick(6, watch)
     assert rig.runners.launched == [launch]
     assert watch.work.workflows.run(moved).id == run.id

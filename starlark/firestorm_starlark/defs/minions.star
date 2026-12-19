@@ -123,6 +123,7 @@ review_minion = storm.rule(
         # An offer-only turn can keep the default scope and observations pinned.
         "turn_baseline": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
         "turn_compat": storm.machine_ref("//projects/firestorm/defs:review_intake_compat.star", "review_intake_compat"),
+        "auto_rebase": storm.machine_ref("//projects/firestorm/defs:auto_rebase.star", "auto_rebase_v1"),
         "review_sweep": storm.machine_ref("//projects/firestorm/defs:review_sweep.star", "review_sweep"),
         "review_continuation": storm.function("//projects/firestorm/defs:review_continuation_v1.star", "review_continuation"),
         "review_status": storm.function("//projects/firestorm/defs:review_turn.star", "review_status"),
