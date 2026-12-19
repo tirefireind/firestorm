@@ -755,7 +755,7 @@ role-specific sandboxes. The `summit` mode's read-only label does not imply host
 | Tool | Granted Roles | Capabilities |
 | --- | --- | --- |
 | `firestorm_log` | `critic`, `mender`, `implementer`, `supervisor`, `watchdog`, `search` | Append structured progress notes to the session feed. |
-| `firestorm_consult` | `implementer`, `supervisor` | File or revise a structured consultation (`decision_needed`, `understanding`, `unresolved_reason`, `options[]`, `blocked_scope`) and receive answered decisions. |
+| `firestorm_consult` | `implementer`, `supervisor` | File or revise a structured cold-reader consultation (`title`, `question`, `decision_needed`, `options[]` with `who_acts`, optional `blocked_scope`, `evidence_refs`, `independent_work`) and receive answered decisions. |
 | `firestorm_ci_diagnostics` | `critic`, `mender`, `implementer`, `supervisor` | Inspect Forgejo Actions step status and bounded Kubernetes CI runner pod logs. Available only for the Forgejo repository configured by `FIRESTORM_CI_DIAGNOSTICS_CONFIG` in the instance environment. |
 | `firestorm_look` | `implementer`, `supervisor`, `watchdog` | Read storm summaries, sessions, transcripts, pull requests, consultations, efficacy, audits, bundles, projects, and models. An Apex can use `overview` to discover storms across all projects in its Firestorm instance and `storm` with `job_id` to inspect one before or after its first sweep. Storm summaries include `project` and `project_forge`. |
 | `firestorm_submit_review` | `critic` | Submit a bound PR verdict (`approve \| request_changes \| no_verdict`), optional `max_severity` (`none \| P2 \| P1 \| P0`; non-blocking `none`/`P2` `request_changes` are rejected), and `ci_unrelated`. |

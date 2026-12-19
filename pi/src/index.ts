@@ -202,22 +202,22 @@ export default function (pi: ExtensionAPI) {
 		name: "firestorm_consult",
 		label: "Ask Firestorm lead",
 		description:
-			"Request a decision when an important ambiguity or blocked dependency cannot be resolved from repository instructions or evidence. Start with the strategic outcome, then explain the tactical approach and why you chose it, then describe the exact mechanical blocker. Continue safe independent work while waiting. Unanswered owner questions expire. Ask again only after checking that the decision is still needed, and explain why. "
-			+ "Ask for one permission, priority, or policy decision per consultation. Keep unrelated decisions separate. Primes record repeatable external failures with record_external_incident and continue independent work. "
-			+ "Choose records the decision and sends the selected text and any note back to your session. Changes to scheduler limits, pull requests, or CI require a separate action. "
-			+ "Each option must name an exposed action you can carry out once authorized or give the director the exact manual step they can take outside the question.",
-		promptSnippet: "Ask the Firestorm lead for a structured decision when genuinely blocked",
+			"Ask the director for a policy, priority, or permission decision that cannot be resolved from repository instructions or live evidence. Verify your premise against current repo, forge, and CI state before escalating — never consult on routine engineering, diagnosis, or mechanical work you can inspect or dispatch yourself. "
+			+ "Write for a cold reader who has not read your session: put the whole concise Markdown brief in question (what is at stake, concrete evidence, and comparative tradeoffs across options with your recommendation), and put one direct call in decision_needed. "
+			+ "Ask for one decision per consultation and keep unrelated PRs or policy calls separate. Do not construct false binaries or strawman options; give every realistic path an explicit who_acts ('agent' if you carry it out once authorized, 'director' if it requires a manual step outside Firestorm) and concrete consequence. "
+			+ "Choose records the selected option and returns it with any director note to your session; it does not directly mutate scheduler limits, pull requests, or CI. Continue safe independent work while waiting. Primes record repeatable external failures with record_external_incident rather than escalating them as consultations. Unanswered questions expire; re-ask only after verifying the decision is still needed and explaining what changed.",
+		promptSnippet: "Ask the director for a structured policy, priority, or permission decision when genuinely blocked",
 		parameters: {
 			type: "object",
 			properties: {
-				title: stringField("Short owner-facing title that identifies the outcome at stake"),
-				question: stringField("In this order, explain the strategic outcome and why it matters, the tactical approach and why it advances that outcome, then the exact mechanical step that is blocked and the evidence of the blocker. Use separate short paragraphs in clear English."),
-				decision_needed: stringField("The exact decision the owner must make"),
-				understanding: stringField("Why you believe the blocked step is necessary to your approach, which viable alternatives you considered, and which option you recommend"),
-				unresolved_reason: stringField("Why you cannot safely choose or proceed using the instructions and evidence already available"),
-				blocked_scope: stringField("Work that must pause pending an answer"),
-				consultation_id: stringField("Only for a same-decision revision, the consultation you are revising"),
-				expected_revision: { type: "integer", minimum: 1, description: "The observed revision of that consultation" },
+				title: stringField("Short, scannable headline naming the subject and decision at stake"),
+				question: stringField("Concise Markdown brief for a cold reader: (1) what is at stake and current state, (2) concrete evidence (PRs, paths, runs, or error lines — no raw log dumps), and (3) comparative tradeoffs across options with why you recommend one. Do not repeat decision_needed."),
+				decision_needed: stringField("One direct question stating the exact policy, priority, or permission decision the director is making"),
+				understanding: stringField("Optional legacy field; put rationale, alternatives, and tradeoffs in question instead"),
+				unresolved_reason: stringField("Optional legacy field; explain why director authority is required inside question instead"),
+				blocked_scope: stringField("Specific work that must pause pending an answer"),
+				consultation_id: stringField("Only for a same-decision revision, the consultation ID you are revising"),
+				expected_revision: { type: "integer", minimum: 1, description: "Observed revision of the consultation being revised" },
 				options: {
 					type: "array",
 					minItems: 2,
@@ -226,19 +226,20 @@ export default function (pi: ExtensionAPI) {
 						type: "object",
 						properties: {
 							id: stringField("Stable lowercase option ID"),
-							label: stringField("Supported action you can take after authorization, or the exact manual step for the director"),
-							consequence: stringField("Material consequence of choosing this option"),
-							recommended: { type: "boolean", description: "Set true for your recommended option" },
+							label: stringField("Concise action naming what happens next (an exposed action you execute once authorized, or an exact manual step for the director)"),
+							consequence: stringField("Concrete tradeoff, cost, or benefit of choosing this option (do not merely restate label)"),
+							who_acts: { type: "string", enum: ["agent", "director"], description: "'agent' if you carry out this option once authorized; 'director' if it requires a manual step outside Firestorm" },
+							recommended: { type: "boolean", description: "Set true on your single recommended option (false on all others)" },
 						},
-						required: ["id", "label", "consequence", "recommended"],
+						required: ["id", "label", "consequence", "who_acts", "recommended"],
 						additionalProperties: false,
 					},
 				},
-				evidence_refs: stringList("Paths, event IDs or other durable references. For a blocked plan item include plan:<item-id>."),
-				independent_work: stringList("Safe work that can continue without the decision"),
-				affected_assignments: stringList("Assignment IDs that need to apply the eventual decision"),
+				evidence_refs: stringList("Durable references (file paths, PRs, runs, event IDs). For a blocked plan item include plan:<item-id>."),
+				independent_work: stringList("Safe work you will continue while waiting for an answer"),
+				affected_assignments: stringList("Assignment IDs that must apply the eventual decision"),
 			},
-			required: ["title", "question", "decision_needed", "understanding", "unresolved_reason", "options"],
+			required: ["title", "question", "decision_needed", "options"],
 			additionalProperties: false,
 		},
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
