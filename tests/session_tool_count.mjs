@@ -54,7 +54,8 @@ class Element {
     this.children.splice(index, 0, child);
   }
   append(...children) { for (const child of children) this.insertBefore(child, null); }
-  remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = undefined; }
+  // As the DOM's: removing a node already out of the tree does nothing.
+  remove() { if (!this.parent) return; this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = undefined; }
   replaceChildren() { for (const child of this.children) child.parent = undefined; this.children = []; }
   addEventListener(name, listener) { this.listeners[name] = listener; }
   setAttribute(name, value) { this.attributes[name] = value; }
@@ -90,11 +91,12 @@ const mode = get('tools-mode');
 get('session-pane').querySelector = selector => get(selector.slice(1));
 assert.match(
   html,
-  /<div id="events"[^>]*>(?:(?!<\/div>).)*<details id="tool-count"[^>]*><\/details>\s*<div id="pending-sends"[^>]*><\/div>\s*<p id="composer-status"[^>]*><\/p>\s*<\/div>/s,
-  'the run going on, ghosted sends and notices belong at the end of the chat log',
+  /<div id="events"[^>]*>(?:(?!<\/div>).)*<details id="tool-count"[^>]*><\/details>\s*<div id="live-calls"[^>]*><\/div>\s*<div id="pending-sends"[^>]*><\/div>\s*<p id="composer-status"[^>]*><\/p>\s*<\/div>/s,
+  'the run going on and its running calls, ghosted sends and notices belong at the end of the chat log',
 );
 assert.doesNotMatch(html, /id="pending-tools"/, 'running calls are rows of the run going on, not a list of their own');
-log.append(get('load-earlier'), count, get('pending-sends'), get('composer-status'));
+const live = get('live-calls');
+log.append(get('load-earlier'), count, live, get('pending-sends'), get('composer-status'));
 assert.match(html, /<form id="composer" class="chat-input composer-box drop-zone">\s*<div id="attachment-tray"[^>]* hidden><\/div>\s*<div class="slash-composer">\s*<textarea id="reply"/);
 assert.doesNotMatch(html, /id="drop-zone"/);
 const composer = get('composer');
@@ -196,17 +198,19 @@ function expectCount(expected) {
   assert.equal(count.hidden, expected === null);
   if (expected instanceof RegExp) assert.match(count.children[0].textContent, expected);
   else if (expected !== null) assert.equal(count.children[0].textContent, expected);
-  assert.equal(log.children.at(-3), count, 'the run going on stays after new log entries');
+  assert.equal(log.children.at(-4), count, 'the run going on stays after new log entries');
+  assert.equal(log.children.at(-3), live, 'its running calls right under it');
   assert.equal(log.children.filter(el => el === count || el.id === 'tool-count').length, 1);
 }
-// The open line's list: the run's finished calls, then its running ones, oldest first, each a live row.
+// The open line's list: the run's finished calls. Under the line, open or closed, its running ones, oldest first.
 const countList = () => count.children[1]?.children ?? [];
-const liveRows = () => countList().filter(row => row.classList.contains('live-call'));
+const liveRows = () => live.children;
 function expectPending(...ids) {
   assert.deepEqual(liveRows().map(row => row.dataset.toolCallId), ids);
+  assert.ok(liveRows().every(row => row.classList.contains('live-call')));
+  assert.equal(live.hidden, ids.length === 0, 'the running calls show while any runs, whether the line is open or not');
   assert.equal(count.classList.contains('live'), ids.length > 0, 'the line flashes while a call runs');
-  const rows = countList();
-  assert.deepEqual(rows.slice(rows.length - ids.length), liveRows(), 'running calls float to the foot of the list');
+  assert.ok(countList().every(row => !row.classList.contains('live-call')), 'the line\'s own list is the finished calls');
 }
 const changeMode = value => { mode.value = value; mode.listeners.change(); };
 let seq = JSON.parse(get('initial-events').textContent).at(-1).seq;
@@ -230,10 +234,14 @@ const runLabels = () => runs().map(el => el.children[0].textContent);
 assert.deepEqual(runLabels(), ['Ran 1 command']);
 assert.ok(afterRun(runs()[0]).classList.contains('msg-assistant'));
 assert.ok(log.classList.contains('count-tools'), 'only Count mode shows the runs');
+// The line closed, its running call shows under it all the same, unfurled, flashing its status dot.
+assert.ok(!count.open, "the line starts closed");
+expectPending('large');
+assert.equal(countList().length, 0, 'closed, the line lists none of its finished calls');
 count.open = true;
 count.listeners.toggle();
 expectPending('large');
-assert.equal(countList().length, 2, 'the finished call, then the running one');
+assert.equal(countList().length, 1, 'opened, it lists the finished call; the running one stays under it');
 assert.equal(countList()[0].children[0].textContent, 'tool');
 const [fold, cancel] = liveRows()[0].children;
 assert.equal(fold.tagName, 'details');
@@ -265,7 +273,7 @@ receive({seq, type: 'tool_execution_start', toolCallId: 'live'}); // Reconnect r
 send({type: 'tool_execution_end', toolCallId: 'live'});
 expectPending('large');
 // The call that ended joins the finished rows, above the one still running; the open running row stays open.
-assert.equal(countList().length, 3);
+assert.equal(countList().length, 2);
 assert.equal(countList()[1].children[0].textContent, 'read');
 assert.equal(liveRows()[0].children[0], fold);
 assert.equal(fold.open, true);
@@ -284,7 +292,7 @@ send({type: 'tool_execution_update', toolCallId: 'shown'});
 // Shown has the calls inline: its line is only the running ones, for their time and Cancel.
 expectCount(/^Running Tool · \d+s$/);
 expectPending('shown');
-assert.equal(countList().length, 1);
+assert.equal(countList().length, 0, 'Shown has the finished calls inline; its line lists none');
 changeMode('hidden');
 assert.ok(!log.classList.contains('show-technical'));
 expectCount(null);
@@ -350,7 +358,7 @@ count.listeners.toggle();
 expectCount(/^Running Tool · \d+s$/);
 count.open = true;
 count.listeners.toggle();
-assert.deepEqual(countList(), liveRows(), 'the held row went when the line closed');
+assert.deepEqual(countList(), [], 'the held row went when the line closed');
 expectPending('held-b');
 send({type: 'tool_execution_end', toolCallId: 'held-b'});
 count.open = false;
@@ -602,15 +610,68 @@ assert.match(liveRow.children[1].textContent, /Arguments\n\{\n  "command": "ls"\
 
 // Closing and reopening the live run's line keeps its list (no second set of rows); when the run ends, its rows are
 // let go, so a late result for one of its calls no longer reaches a row nobody can see.
-const liveList = () => count.children.find(el => el.className === 'log-summary-list');
+const lineList = () => count.children.find(el => el.className === 'log-summary-list');
 count.open = false;
 count.listeners.toggle();
 count.open = true;
 count.listeners.toggle();
-assert.deepEqual(liveList().children, [liveRow], 'reopening shows the same rows, not a second set');
+assert.deepEqual(lineList().children, [liveRow], 'reopening shows the same rows, not a second set');
 send({type: 'message_end', message: {role: 'assistant', content: 'Done looking.'}});
 assert.equal(count.open, false, 'the foot\'s line closes when its run ends');
-assert.equal(liveList(), undefined, 'and lets its rows go');
+assert.equal(lineList(), undefined, 'and lets its rows go');
 send({type: 'tool_execution_end', toolCallId: 'live-output', toolName: 'bash', isError: false,
   result: {content: [{type: 'text', text: 'late'}]}});
 assert.match(liveRow.children[1].textContent, /ls: cannot open directory/, 'a let-go row is no longer registered');
+
+// A call ends while the line is closed. One the director had unfurled under it: the line opens, so the row finishes
+// where they were reading it, still open, with its output. One they had not: its row leaves the running calls, the
+// closed line counts it, and opening the line lists it among the finished.
+send({type: 'tool_execution_start', toolCallId: 'read-me', toolName: 'bash', args: {command: 'make'}});
+assert.ok(!count.open);
+expectPending('read-me');
+const reading = liveRows()[0].children[0];
+reading.open = true;
+send({type: 'tool_execution_end', toolCallId: 'read-me', toolName: 'bash',
+  result: {content: [{type: 'text', text: 'built'}]}});
+expectPending();
+assert.equal(count.open, true, 'the line opened for the row being read');
+assert.deepEqual(countList(), [reading], 'the same row, finished in place');
+assert.equal(reading.open, true);
+assert.match(reading.children[1].textContent, /Output\nbuilt/);
+count.open = false;
+count.listeners.toggle();
+send({type: 'tool_execution_start', toolCallId: 'quiet', toolName: 'read', args: {path: 'notes.md'}});
+expectPending('quiet');
+send({type: 'tool_execution_end', toolCallId: 'quiet', toolName: 'read', result: {content: [{type: 'text', text: 'notes'}]}});
+expectPending();
+assert.ok(!count.open, 'a row nobody had unfurled leaves without opening the line');
+expectCount('Ran 2 commands');
+count.open = true;
+count.listeners.toggle();
+assert.deepEqual(countList().map(row => row.children[0].textContent), ['bash', 'read']);
+
+// A run with one command finished and one running; the line opened once and closed again. The director unfurls the
+// running one, and an entry (a reply, a settings notice) ends the run before the command does. When it ends, the line
+// opens and the same row stays, finished, open, with its output: the new run's list takes it, held there.
+send({type: 'message_end', message: {role: 'assistant', content: 'Next run.'}});
+send({type: 'tool_execution_start', toolCallId: 'first', toolName: 'read', args: {path: 'a.md'}});
+send({type: 'tool_execution_end', toolCallId: 'first', toolName: 'read', result: {content: [{type: 'text', text: 'a'}]}});
+send({type: 'tool_execution_start', toolCallId: 'long', toolName: 'bash', args: {command: 'make check'}});
+count.open = true;
+count.listeners.toggle();
+assert.equal(countList().length, 1, 'the finished one is listed');
+count.open = false;
+count.listeners.toggle();
+expectPending('long');
+const unfurled = liveRows()[0].children[0];
+unfurled.open = true;
+send({type: 'message_end', message: {role: 'assistant', content: 'A reply while it runs.'}});
+expectPending('long');
+send({type: 'tool_execution_end', toolCallId: 'long', toolName: 'bash',
+  result: {content: [{type: 'text', text: 'checked at last'}]}});
+expectPending();
+assert.equal(count.open, true, 'the line opened for the row being read');
+assert.equal(count.hidden, false, 'and shows, holding it');
+assert.deepEqual(countList(), [unfurled], 'the same row, finished in place; the old run\'s row is gone');
+assert.equal(unfurled.open, true);
+assert.match(unfurled.children[1].textContent, /Output\nchecked at last/);
