@@ -2,7 +2,7 @@
 
 A ledger definition names a file in the repository and how to read it: every tracked ledger is a
 list of rows being burned down toward zero. Measuring reads the file as committed at one SHA, with no checkout, and turns it into rows
-with a pure Starlark reader: a packaged one from `@firestorm//repo:ledgers.star`, or one the
+with a pure Starlark reader: a packaged one from `@firestorm//defs:ledgers.star`, or one the
 coordinator wrote. The count is the number of rows; the digest is the SHA-256 of the sorted rows,
 one LF after each. Two measurements' difference is a multiset delta, which is how a merge is
 credited with what it retired.
@@ -16,24 +16,15 @@ import subprocess
 import tomllib
 from collections import Counter
 from dataclasses import dataclass
-from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import starlark as sl
 
-from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS
+from firestorm.bundles.stormfile import DEFS, PACKAGED_DEFS_LABEL, STARLARK_DIALECT, STARLARK_GLOBALS
 
-
-def library(label: str) -> str:
-    if not label.startswith("@firestorm//") or ":" not in label:
-        raise LedgerError(f"no flow library {label}")
-    pkg, name = label.removeprefix("@firestorm//").split(":", 1)
-    path = files("firestorm_starlark").joinpath("flows", "star", *filter(None, pkg.split("/")), name)
-    if not path.is_file():
-        raise LedgerError(f"no flow library {label}")
-    return path.read_text()
-
+#: The packaged readers: part of Firestorm's rule library, named as a Stormfile loads it.
+LIBRARY_LABEL = f"{PACKAGED_DEFS_LABEL}:ledgers.star"
 
 FORMATS = ("text", "json", "toml")
 READERS = ("sinbin", "lines", "table", "entries")
@@ -148,8 +139,7 @@ def rows(ledger: Ledger, content: Any) -> list[str]:
         sl.eval(module, ast, STARLARK_GLOBALS)
         frozen, entry, options = module.freeze(), "rows", {}
     else:
-        label = "@firestorm//repo:ledgers.star"
-        ast = sl.parse(label, library(label), dialect=STARLARK_DIALECT)
+        ast = sl.parse(LIBRARY_LABEL, DEFS.joinpath("ledgers.star").read_text(), dialect=STARLARK_DIALECT)
         sl.eval(module, ast, STARLARK_GLOBALS)
         frozen, entry, options = module.freeze(), ledger.reader, ledger.options
     try:

@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 
 import httpx
 import pytest
+from job_fixtures import add_job
 from starlette.requests import Request
 
 from firestorm import app as app_module
@@ -24,7 +25,7 @@ from firestorm.watch import commands
 
 
 def _register_demo_job(store: Store) -> None:
-    store.register_job("demo-job", "Demo Job", "goal:contact-light/source")
+    add_job(store, "demo-job", "Demo Job", "goal:contact-light/source")
     store.register_activation(
         activation_id="buer-001", job_id="demo-job", role="mender", task_ref="span:1", tasking="Demo"
     )
@@ -135,7 +136,7 @@ def test_storm_finish_retires_only_its_own_notifications(runtime):
     store = runtime.store
     _register_demo_job(store)
     _post_job_notifications(store, "demo-job", "buer-001")
-    store.register_job("other-job", "Other Job", "goal:contact-light/source")
+    add_job(store, "other-job", "Other Job", "goal:contact-light/source")
     store.register_activation(
         activation_id="other-head", job_id="other-job", role="supervisor", task_ref="goal:other-job", tasking="Head"
     )

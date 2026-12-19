@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
+from job_fixtures import add_job
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
@@ -94,7 +95,7 @@ def test_projection_resumes_and_effectiveness_reads_the_same_duty(tmp_path, monk
     path = tmp_path / "dispatch.sqlite3"
     dispatch = DispatchStore(path).watches
     job = "sv-duty"
-    web.register_job(job, "Prime duty", "goal:fixture")
+    add_job(web, job, "Prime duty", "goal:fixture")
     web.register_activation(
         activation_id="a", job_id=job, role="supervisor", task_ref="goal", tasking="Finish the repair"
     )

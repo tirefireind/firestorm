@@ -5,12 +5,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from job_fixtures import add_job
+
 from firestorm.store import Store
 
 
 def _store(tmp_path: Path) -> Store:
     store = Store(tmp_path / "web.sqlite3")
-    store.register_job("job-a", "Job A", "goal:test")
+    add_job(store, "job-a", "Job A", "goal:test")
     store.register_activation(
         activation_id="agent-1", job_id="job-a", role="supervisor", task_ref="goal:job-a", tasking="Work"
     )

@@ -2028,10 +2028,6 @@ class Queries:
         _cur = self.__named_query(self._conn, "insert_persona_bundle", "execute", "INSERT INTO persona_bundle (job_id, role, revision, config, template_source, note) VALUES (:job_id, :role, :revision, :config, :template_source, :note);", {"job_id": job_id, "role": role, "revision": revision, "config": config, "template_source": template_source, "note": note})
         return _cur.rowcount
 
-    def seed_persona_bundle(self, *, job_id: str, role: str, config: str, template_source: str) -> int:
-        _cur = self.__named_query(self._conn, "seed_persona_bundle", "execute", "INSERT OR IGNORE INTO persona_bundle (job_id, role, revision, config, template_source, note) VALUES (:job_id, :role, 1, :config, :template_source, 'Packaged baseline');", {"job_id": job_id, "role": role, "config": config, "template_source": template_source})
-        return _cur.rowcount
-
     def latest_graph_bundle(self, *, job_id: Any) -> GraphBundle | None:
         _cur = self.__named_query(self._conn, "latest_graph_bundle", "execute", "SELECT * FROM graph_bundle WHERE job_id = :job_id ORDER BY revision DESC LIMIT 1;", {"job_id": job_id})
         _row = _cur.fetchone()
@@ -3593,10 +3589,6 @@ class AsyncQueries:
 
     async def insert_persona_bundle(self, *, job_id: str, role: str, revision: int, config: str, template_source: str, note: str) -> int:
         _cur = await self._conn.execute("INSERT INTO persona_bundle (job_id, role, revision, config, template_source, note) VALUES (:job_id, :role, :revision, :config, :template_source, :note);", {"job_id": job_id, "role": role, "revision": revision, "config": config, "template_source": template_source, "note": note})
-        return _cur.rowcount
-
-    async def seed_persona_bundle(self, *, job_id: str, role: str, config: str, template_source: str) -> int:
-        _cur = await self._conn.execute("INSERT OR IGNORE INTO persona_bundle (job_id, role, revision, config, template_source, note) VALUES (:job_id, :role, 1, :config, :template_source, 'Packaged baseline');", {"job_id": job_id, "role": role, "config": config, "template_source": template_source})
         return _cur.rowcount
 
     async def latest_graph_bundle(self, *, job_id: Any) -> GraphBundle | None:

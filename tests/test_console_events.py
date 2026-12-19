@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from job_fixtures import add_job
+
 from firestorm.store import Store
 
 
 def test_large_reasoning_metadata_does_not_hide_an_agent_reply(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
-    store.register_job("sv-x", "Supervisor", "goal:o/r", chart="supervise")
+    add_job(store, "sv-x", "Supervisor", "goal:o/r")
     store.register_activation(activation_id="sv1", job_id="sv-x", role="supervisor", task_ref="goal:sv-x", tasking="t")
     reasoning = {"type": "thinking", "thinking": "Summary", "thinkingSignature": "x" * 80_000}
     reply = {"type": "text", "text": "Six more agents can start now."}
@@ -34,7 +36,7 @@ def test_large_reasoning_metadata_does_not_hide_an_agent_reply(tmp_path: Path) -
 
 def test_a_tool_call_with_a_large_result_still_says_which_call_it_ended(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
-    store.register_job("sv-x", "Supervisor", "goal:o/r", chart="supervise")
+    add_job(store, "sv-x", "Supervisor", "goal:o/r")
     store.register_activation(activation_id="sv1", job_id="sv-x", role="supervisor", task_ref="goal:sv-x", tasking="t")
     store.append("sv1", "sv-x", "tool_execution_start", {"toolCallId": "call-1", "toolName": "firestorm_look"})
     store.append(
@@ -52,7 +54,7 @@ def test_a_tool_call_with_a_large_result_still_says_which_call_it_ended(tmp_path
 
 def test_tool_count_survives_the_agents_reply_and_pending_calls_clear_when_the_turn_stops(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
-    store.register_job("sv-x", "Supervisor", "goal:o/r", chart="supervise")
+    add_job(store, "sv-x", "Supervisor", "goal:o/r")
     store.register_activation(activation_id="sv1", job_id="sv-x", role="supervisor", task_ref="goal:sv-x", tasking="t")
     store.append("sv1", "sv-x", "message_end", {"message": {"role": "user", "content": "Run the checks."}})
     store.append("sv1", "sv-x", "tool_execution_start", {"toolCallId": "call1", "toolName": "read"})

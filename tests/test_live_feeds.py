@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import add_job
 from starlette.websockets import WebSocket
 
 from firestorm import app as app_module
@@ -47,7 +48,7 @@ async def _drive(handler, path: str, path_params: dict[str, str], seconds: float
 @pytest.fixture
 def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
     store = Store(tmp_path / "web.sqlite3")
-    store.register_job("job-a", "Job A", "tattle:job-a")
+    add_job(store, "job-a", "Job A", "tattle:job-a")
     store.register_activation(activation_id="s-1", job_id="job-a", role="mender", task_ref="span:1", tasking="task")
     monkeypatch.setattr(
         app_module,
@@ -89,7 +90,7 @@ def test_sidebar_feed_invalidates_only_on_sidebar_changes(console: Store, tmp_pa
         writer.append("s-2", "job-b", kind, {"type": kind, **body})
 
     changes = [
-        (True, lambda: writer.register_job("job-b", "New storm", "goal:o/r")),
+        (True, lambda: add_job(writer, "job-b", "New storm", "goal:o/r")),
         (
             True,
             lambda: writer.register_activation(

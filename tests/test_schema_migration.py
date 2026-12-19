@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from job_fixtures import add_job
 
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops.migrate import migrate_databases
@@ -27,7 +28,7 @@ def test_managed_services_require_prepared_schemas(tmp_path: Path) -> None:
     web = Store(web_state, migrate=False)
     dispatch = DispatchStore(instance_root / "dispatch.sqlite3", migrate=False)
     try:
-        web.register_job("watch-a", "Watch A", "forgejo:owner/repo")
+        add_job(web, "watch-a", "Watch A", "forgejo:owner/repo")
         dispatch.watches.ensure("watch-a")
     finally:
         web.db.close()

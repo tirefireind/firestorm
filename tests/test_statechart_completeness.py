@@ -10,7 +10,7 @@ from firestorm.statechart import StateChart
 
 
 def test_trampolined_machines_load_verify_complete_and_run() -> None:
-    consult = StateChart("charts/consultation.star")
+    consult = StateChart("defs/consultation.star")
     consult.load()
     assert consult.name == "consultation" and consult.verify_completeness() == []
     assert consult.advance("awaiting_owner", "structured_option") == "resolved"

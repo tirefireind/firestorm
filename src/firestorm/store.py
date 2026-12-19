@@ -22,12 +22,10 @@ from firestorm._watch_web_queries import Queries as WatchWebQueries
 
 from firestorm.activity import ACTIVITY_EVENTS, activity_for_event, display_activity, sidebar_activity
 from firestorm.bundles import params
-from firestorm.bundles.binding import resolve, standing_targets
 from firestorm.bundles.personas import (
     ALL_ROLES,
     INTERACTIVE_IMPLEMENTER,
     SOURCE_ROLES,
-    default_persona,
     validate_persona,
 )
 from firestorm.bundles.repair import RepairPolicy, pickup_intent
@@ -53,7 +51,7 @@ from firestorm.topics import TopicStore
 from firestorm.watch.config import SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
 from firestorm.watch.forgejo import PullRequest
 from firestorm.watch.review_subjects import review_subjects
-from firestorm.workflow import OrchestrationWorkflow, packaged_chart
+from firestorm.workflow import OrchestrationWorkflow
 
 
 def conversation_url(job_id: str, session_id: str, question_id: str | None = None, event: int | None = None) -> str:
@@ -344,46 +342,6 @@ class Store:
         with self.q.transaction(mode="IMMEDIATE") as tx:
             tx.delete_tunable_override(target_id=target_id, param_name=param_name)
 
-    def register_job(
-        self,
-        job_id: str,
-        title: str,
-        tracker: str,
-        *,
-        dispatch_managed: bool = False,
-        chart: str | None = None,
-        configured_source: str | None = None,
-        note: str = "",
-        project: dict[str, str] | None = None,
-    ) -> int:
-        """Publish the job with its seeded graph and any invocation-specific revision together."""
-        with self.q.transaction(mode="IMMEDIATE"):
-            row = self.job(job_id)
-            if row and configured_source is not None:
-                raise ValueError(f"there is already a job {job_id}")
-            if row and row["tracker"] != tracker:
-                raise ValueError("job ID belongs to a different tracker")
-            self.q.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=int(dispatch_managed))
-            self._seed_bundles(job_id, chart)
-            graph = self.graph_bundle(job_id)
-            revision = graph["revision"]
-            if configured_source is not None:
-                revision = self._insert_graph_bundle(job_id, revision, configured_source, graph["persona_refs"], note)
-            if project:
-                self.q.set_job_project(job_id=job_id, project=project["name"], forge=project["forge"].rstrip("/"))
-            elif (row is None or row["project"] is None) and configured_source is None and watched(tracker):
-                forge = ""
-                _, _, target = tracker.partition(":")
-                if chart:
-                    wf = OrchestrationWorkflow()
-                    wf.load(source=packaged_chart(chart))
-                    if wf.sources:
-                        cfg = next(iter(wf.sources.values()))["settings"]
-                        target, forge = cfg.repo, cfg.forgejo_url.rstrip("/")
-                if "/" in target:
-                    self.q.set_job_project(job_id=job_id, project=target, forge=forge)
-            return revision
-
     def register_bundle_job(self, job_id: str, title: str, tracker: str, *, project: str, forge: str) -> None:
         """Register an applied standing target without generating a legacy graph or persona."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
@@ -391,43 +349,6 @@ class Store:
                 return
             tx.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=1)
             tx.set_job_project(job_id=job_id, project=project, forge=forge.rstrip("/"))
-
-    def create_source_job(self, chart: str, *, instance_root: Path | None = None) -> dict[str, Any]:
-        """Register a packaged source, binding it to a matching applied target where available."""
-
-        workflow = OrchestrationWorkflow()
-        workflow.load(source=packaged_chart(chart))
-        if not workflow.sources:
-            raise ValueError("only a workflow that declares a source becomes a job this way")
-        settings = next(iter(workflow.sources.values()))["settings"]
-        tracker = f"{TRACKER_BY_KIND[settings.kind]}:{settings.repo}"
-        job_id, title = workflow.name, workflow.objective
-        if self.storm_configuration(job_id):
-            return {"job_id": job_id, "created": False, "replaced_baseline": False}
-        direct = standing_targets(instance_root).get(job_id) if instance_root else None
-        if direct and direct[0].repo_key == settings.repo_key:
-            created = self.job(job_id) is None
-            self.register_bundle_job(job_id, title, tracker, project=settings.repo, forge=settings.forgejo_url)
-            return {"job_id": job_id, "created": created, "replaced_baseline": False}
-        target = (
-            resolve(instance_root, job_id, repository=(settings.forgejo_url.rstrip("/"), settings.repo))
-            if instance_root
-            else None
-        )
-        if target and not self.job(job_id):
-            self._register_storm(job_id, title, tracker, workflow)
-            return {"job_id": job_id, "created": True, "replaced_baseline": False}
-        before = self.graph_bundle(job_id)
-        self.register_job(
-            job_id, title, tracker, chart=chart, project={"name": settings.repo, "forge": settings.forgejo_url}
-        )
-        after = self.graph_bundle(workflow.name)["revision"]
-        return {
-            "job_id": workflow.name,
-            "graph_revision": after,
-            "created": before is None,
-            "replaced_baseline": before is not None and before["revision"] != after,
-        }
 
     def set_job_state(self, job_id: str, state: str) -> None:
         with self.q.transaction(mode="IMMEDIATE") as tx:
@@ -2213,7 +2134,7 @@ class Store:
         """Record an Apex/owner consultation option, free-text reply, or dismissal for outbox delivery."""
         from firestorm.statechart import StateChart  # noqa: PLC0415
 
-        chart = StateChart("charts/consultation.star")
+        chart = StateChart("defs/consultation.star")
         chart.load()
         msg = message.strip()
         attachments = attachments or []
@@ -2380,7 +2301,7 @@ class Store:
 
         if type(expected_revision) is not int or not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 2000:
             raise ValueError("withdrawal requires the observed revision and a reason")
-        chart = StateChart("charts/consultation.star")
+        chart = StateChart("defs/consultation.star")
         chart.load()
         with self.q.transaction(mode="IMMEDIATE") as tx:
             c = self.consultation_by_id(consultation_id)
@@ -4243,26 +4164,6 @@ class Store:
         )
         self.db.commit()
 
-    def _seed_bundles(self, job_id: str, chart: str | None = None) -> None:
-        """Pin packaged defaults once; later package upgrades never rewrite job history."""
-        source = packaged_chart(chart) if chart else 'workflow("empty", "Empty")\nnode("n", "n", "work")\n'
-        workflow = OrchestrationWorkflow()
-        workflow.load(source=source)
-        current = self.graph_bundle(job_id)
-        if current is not None and set(workflow.roles) <= set(current["persona_refs"]):
-            return
-        for role in workflow.roles:
-            config, template = default_persona(role, workflow.persona_templates.get(role))
-            self.q.seed_persona_bundle(
-                job_id=job_id, role=role, config=json.dumps(config, sort_keys=True), template_source=template
-            )
-        refs = {role: self.persona_bundle(job_id, role)["revision"] for role in workflow.roles}
-        revision = current["revision"] + 1 if current else 1
-        note = "Packaged baseline" if current is None else f"Packaged {chart} workflow"
-        self.q.insert_graph_bundle(
-            job_id=job_id, revision=revision, source=source, persona_refs=json.dumps(refs, sort_keys=True), note=note
-        )
-
     def persona_bundle(self, job_id: str, role: str, revision: int | None = None) -> dict[str, Any] | None:
         if role not in ALL_ROLES:
             raise ValueError("unknown persona role")
@@ -4724,21 +4625,6 @@ class Store:
             )
             if root_id:
                 self.envelopes.link(job_cause(job_id), root_id)
-
-    def register_storm(self, job_id: str, title: str, tracker: str, source: str) -> None:
-        workflow = OrchestrationWorkflow()
-        workflow.load(source=source)
-        self._register_storm(job_id, title, tracker, workflow)
-
-    def _register_storm(self, job_id: str, title: str, tracker: str, workflow: OrchestrationWorkflow) -> None:
-        with self.q.transaction(mode="IMMEDIATE") as tx:
-            if self.job(job_id):
-                raise ValueError(f"there is already a job {job_id}")
-            tx.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=0)
-            name, source, defaults = self._source_definition(workflow)
-            if source["kind"] == SUPERVISE:
-                self._capture_storm_assignment(tx, job_id, source["options"])
-            self._save_storm_configuration(job_id, name, source, defaults)
 
     @staticmethod
     def _capture_storm_assignment(tx: Queries, job_id: str, options: dict[str, Any]) -> None:

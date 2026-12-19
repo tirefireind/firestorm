@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from job_fixtures import add_job
 from starlette.requests import Request
 
 from firestorm import app as app_module
@@ -54,7 +55,7 @@ HEADERS = {
 
 
 def _events(store: Store) -> None:
-    store.register_job("job-a", "Job A", "goal:o/r")
+    add_job(store, "job-a", "Job A", "goal:o/r")
     store.register_activation(
         activation_id="sv-1", job_id="job-a", role="supervisor", task_ref="goal:job-a", tasking="Coordinate"
     )
@@ -188,7 +189,7 @@ UNAVAILABLE = (
 
 
 def _retries(store: Store) -> None:
-    store.register_job("job-b", "Job B", "goal:o/r")
+    add_job(store, "job-b", "Job B", "goal:o/r")
     store.register_activation(activation_id="mn-1", job_id="job-b", role="mender", task_ref="span:1", tasking="Fix")
     for sequence, event in enumerate(
         [

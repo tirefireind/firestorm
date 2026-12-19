@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from job_fixtures import add_job
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.routing import Route
@@ -162,7 +163,7 @@ def test_the_drawer_serves_the_selected_activations_launch_packet(console) -> No
 
 def test_the_drawer_never_serves_another_jobs_launch_packet(console) -> None:
     _app, runtime, client = console
-    runtime.store.register_job("other", "Other job", "tattle:other")
+    add_job(runtime.store, "other", "Other job", "tattle:other")
     for job, session in (("sv-drawer", "local-runner"), ("other", "other-runner")):
         runtime.store.register_activation(
             activation_id=session, job_id=job, role="implementer", task_ref=f"goal:{job}", tasking="Implement"

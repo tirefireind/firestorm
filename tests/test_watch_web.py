@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from job_fixtures import add_job
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
@@ -67,8 +68,8 @@ def call(
 @pytest.fixture
 def console(tmp_path: Path):
     web = Store(tmp_path / "web.sqlite3")
-    web.register_job("cl-review", "Contact Light review", "forgejo:contact-light/source")
-    web.register_job("pr1089", "PR 1089", "tattle:pr1089", dispatch_managed=True)
+    add_job(web, "cl-review", "Contact Light review", "forgejo:contact-light/source")
+    add_job(web, "pr1089", "PR 1089", "tattle:pr1089", dispatch_managed=True)
     emitted = []
 
     async def emit(session_id: str, kind: str, **payload) -> None:
@@ -121,7 +122,7 @@ def test_ci_diagnostics_is_scoped_to_the_activations_repository_and_exact_forgej
     console.web.register_activation(
         activation_id="cr-1", job_id="cl-review", role="critic", task_ref=f"pr:7@{HEAD}", tasking="Review #7"
     )
-    console.web.register_job("other", "Other review", "forgejo:org/other")
+    add_job(console.web, "other", "Other review", "forgejo:org/other")
     console.web.register_activation(
         activation_id="cr-2", job_id="other", role="critic", task_ref=f"pr:7@{HEAD}", tasking="Review #7"
     )
@@ -227,7 +228,7 @@ def test_a_structured_review_report_is_validated_and_recorded_idempotently(conso
 
 
 def test_a_menders_outcome_is_saved_once_and_only_from_a_mender(console) -> None:
-    console.web.create_source_job("mend")
+    add_job(console.web, "cl-mend", "Mend", "midden:contact-light/source")
     console.web.register_activation(
         activation_id="mn-1", job_id="cl-mend", role="mender", task_ref=f"span:14@{HEAD}", tasking="Repair //x:y"
     )

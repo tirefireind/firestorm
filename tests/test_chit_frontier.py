@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import stat
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from job_fixtures import frontier_graph, seed_graph_job
 from watch_rig import NOW, TRUNK, Runners
 
 from firestorm.driver.scheduler import DispatchStore
@@ -18,7 +18,7 @@ from firestorm.store import Store
 from firestorm.watch.chit import ChitCli, ChitError, parse_frontier
 from firestorm.watch.config import validate_source
 from firestorm.watch.service import WatchService
-from firestorm.workflow import OrchestrationWorkflow, packaged_chart
+from firestorm.workflow import OrchestrationWorkflow
 
 TREE = "/home/someone/project/chit"
 OPTIONS = dict(repo="o/r", root=TREE)
@@ -96,20 +96,19 @@ def test_a_frontier_source_is_checked_by_name_and_by_value(change: dict, complai
     )
 
 
-def test_the_packaged_workflow_reads_the_frontier_and_binds_no_persona(tmp_path: Path):
+def test_a_frontier_workflow_reads_the_frontier_and_binds_no_persona(tmp_path: Path):
     workflow = OrchestrationWorkflow()
-    workflow.load(source=packaged_chart("deliver"))
+    workflow.load(source=chart())
     [(name, entry)] = workflow.sources.items()
     assert (workflow.name, name, entry["kind"], entry["settings"].chit_root) == (
         "cl-deliver",
         "frontier",
         "chit_frontier",
-        Path("~/Documents/hobby/contact-light/chit").expanduser(),
+        Path(TREE),
     )
     assert workflow.roles == () and workflow.actors == {}
     web = Store(tmp_path / "web.sqlite3")
-    assert web.create_source_job("deliver")["job_id"] == "cl-deliver"
-    assert web.job("cl-deliver")["tracker"] == "chit:contact-light/source"
+    seed_graph_job(web, "cl-deliver", "Deliver", "chit:o/r", chart())
     assert web.graph_bundle("cl-deliver")["persona_refs"] == {}
 
 
@@ -136,9 +135,7 @@ def chart(**options) -> str:
     call = 'source("frontier", "chit_frontier", "Ready tickets", %s)\n' % ", ".join(
         f"{key} = {value!r}" for key, value in {**OPTIONS, **options}.items()
     )
-    text, replaced = re.subn(r"(?ms)^source\(.*?^\)\n", lambda _match: call, packaged_chart("deliver"), count=1)
-    assert replaced == 1
-    return text
+    return frontier_graph(call)
 
 
 class Rig:
@@ -147,7 +144,7 @@ class Rig:
         self.dispatch = DispatchStore(tmp_path / "dispatch.sqlite3")
         self.chit = FakeChit()
         self.runners = Runners(tmp_path)
-        assert self.web.create_source_job("deliver")["job_id"] == "cl-deliver"
+        seed_graph_job(self.web, "cl-deliver", "Deliver", "chit:o/r", chart())
         current = self.web.graph_bundle("cl-deliver")
         self.web.add_graph_bundle(
             "cl-deliver",
