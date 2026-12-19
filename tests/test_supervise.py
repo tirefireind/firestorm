@@ -2599,7 +2599,10 @@ def test_a_pull_request_waiting_on_review_holds_no_token_and_is_not_orphaned_for
     _opened(rig, head)
     usage = rig.service.store.supervisor_usage("sv-netauth")
     assert (usage["implementer"], usage["finisher"]) == (0, 0)
-    rig.ask(head, "stop_task", task=1, reason="free a finisher token for #1594")
+    reason = "free a finisher token for #1594"
+    rig.ask(head, "stop_task", task="1", reason=reason)
+    command = rig.web.wq.supervisor_command(id=f"call-{rig.calls}")
+    assert json.loads(command.payload) == {"task": 1, "reason": reason}
     rig.tick(300)
     rig.settle(head)
     rig.tick(310)
