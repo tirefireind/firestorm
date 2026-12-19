@@ -22,8 +22,9 @@ from firestorm import scoreboard
 from firestorm.bundles import editing, stormfile
 from firestorm.bundles.actions import for_job
 from firestorm.bundles.binding import resolve
+from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.editing import revise_actor
-from firestorm.bundles.manifest import BundleError, build_stormfile, install
+from firestorm.bundles.manifest import BundleError, build_stormfile, install, read, write
 from firestorm.bundles.mirror import mirror, mirror_text, self_graph
 from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
@@ -922,6 +923,419 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
         [wait] = [sample for sample in baseline["samples"]["newly_suppressed"] if sample["phase"] == "after_ci_rerun"]
         assert not wait["after"]["dispatch"]
     assert reruns == [77] and rig.runners.launched == launched and not rig.forgejo.labelled
+
+
+STOCK_FOLLOW = "def follow(f):\n    return stock(f)\n"
+REFUSE_INTAKE = (
+    'def follow(f):\n    if f.stage == "intake" and f.span == 1:\n        return False\n    return stock(f)\n'
+)
+
+
+def _install_follow(path, source):
+    if source is not None:
+        template = path.read_text()
+        if '"follow": storm.function(":_follow.star", "follow")' not in template:
+            path.write_text(
+                template.replace(
+                    "cl_prime = prime(",
+                    'cl_prime = prime(decisions = {"follow": storm.function(":_follow.star", "follow")},',
+                    1,
+                )
+            )
+        (path.parent / "_follow.star").write_text(
+            'load("//projects/firestorm/defs:supervision.star", stock = "supervisor_follow_v1")\n' + source
+        )
+    bundle = build_stormfile(path)
+    if source is None:
+        # Install the decision tables of a pre-follow bundle, including the attached rebase hook.
+        flows = {flow["name"]: flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"]}
+        ref = flows["cl-prime"]["decisions"].pop("follow")
+        flows["cl-prime"]["decisions"].update(
+            merge_phase={**ref, "name": "merge_phase"}, release_orphan_hold={**ref, "name": "release_orphan_hold"}
+        )
+        flows["cl-rebase"]["decisions"]["conflict_phase"] = {**ref, "name": "rebase_conflict_phase"}
+        for flow in flows.values():
+            flow["decisions"].pop("follow", None)
+    return install(bundle, path.parent.parent, environ=SECRETS, read_1password=lambda _: True)
+
+
+@pytest.fixture
+def recovery_topic(tmp_path):
+    def make(source, *, assigned=True, base=WORKING, recovery=True):
+        rig = Rig(tmp_path)
+        apply(tmp_path, tmp_path)
+        _install_follow(tmp_path / "stormfile" / "Stormfile", source)
+        job = rig.service.job_id
+        if recovery:
+            commands.attach_minion(rig.web, job, "rebase", note="Enable owned restacks", instance_root=tmp_path)
+        rig.start()
+        records = rig.service.work.records
+        records.add_branch(job, WORKING, "trunk", TRUNK, NOW)
+        if base == "trunk":
+            # Even an erroneous local ownership record cannot delegate the trusted ref.
+            records.add_branch(job, base, WORKING, TRUNK, NOW)
+        pr = _merge_pull(
+            31, author="claude", head_ref="arrdem/sv-netauth-1-task", base_ref=base, base_sha=TRUNK, mergeable=False
+        )
+        rig.forgejo.pulls[pr.number] = pr
+        rig.forgejo.branches[base] = pr.base_sha
+        rig.checkout.merge_checks[pr.base_sha, pr.head_sha] = False
+        if assigned:
+            records.add_task(
+                job, title="Recover topic", brief="Resolve the conflict.", base=base, now=NOW, pr=pr.number
+            )
+        return rig, job, pr
+
+    return make
+
+
+@pytest.mark.parametrize("mode", ["new", "refused", "legacy-auto", "legacy-explicit"])
+def test_pinned_managed_intake_controls_actual_restack_dispatch(recovery_topic, monkeypatch, mode):
+    source = {"new": STOCK_FOLLOW, "refused": REFUSE_INTAKE}.get(mode)
+    rig, job, pr = recovery_topic(source)
+    if source is None:
+        assert "follow" not in rig.service.bound.target["decisions"]
+        assert rig.service.bound.rebase_conflict_phase is not None
+    if mode == "legacy-explicit":
+        queued = asyncio.run(rig.service.work._carry_out("rebase_pull", {"pr": pr.number}, NOW))
+        assert queued.endswith("is pending")
+    rig.forgejo.review(pr.number, "claude-reviewer", "REQUEST_CHANGES", pr.head_sha, "Fix this review finding.")
+    prepared = []
+
+    def prepare(_git, fetched, _ledgers):
+        prepared.append((fetched.head_sha, fetched.base_sha))
+        return ["ordinary.txt"]
+
+    monkeypatch.setattr(GitRebase, "prepare", prepare)
+    monkeypatch.setattr(GitRebase, "run", lambda *_args, **_kw: pytest.fail("attempted a push"))
+    tick = rig.tick(1)
+    assert tick["sweep"]["error"] is None, tick
+    status = rig.dispatch.watches.status(job)
+    [case] = status["repairs"]
+    if mode == "refused":
+        assert not prepared and not status["rebases"]
+        assert case["kind"] == "follow_up"
+    else:
+        assert prepared == [(pr.head_sha, pr.base_sha)]
+        assert status["rebases"][0]["state"] == "running"
+        assert case["kind"] == "rebase"
+
+
+@pytest.mark.parametrize("rewritten", [False, True])
+def test_intake_distinguishes_conflicts_by_fork_ancestry(recovery_topic, monkeypatch, rewritten):
+    rig, job, pr = recovery_topic(
+        """\
+def follow(f):
+    if f.stage == "intake" and f.conflict and not f.requested and not f.rewritten:
+        return False
+    return stock(f)
+"""
+    )
+    previous_base = sha(40)
+    rig.service.work.tasks.rebases.observe(pr.base_ref, previous_base, NOW)
+    rig.checkout.descends.add((previous_base, pr.head_sha))
+    if not rewritten:
+        rig.checkout.descends.add((previous_base, pr.base_sha))
+    rig.forgejo.review(pr.number, "claude-reviewer", "REQUEST_CHANGES", pr.head_sha, "Fix this review finding.")
+    preparations = []
+
+    def prepare(_git, fetched, _ledgers):
+        preparations.append((fetched.head_sha, fetched.base_sha, fetched.fork))
+        return ["ordinary.txt"]
+
+    monkeypatch.setattr(GitRebase, "prepare", prepare)
+    tick = rig.tick(1)
+    assert tick["sweep"]["error"] is None, tick
+    status = rig.dispatch.watches.status(job)
+    [repair] = status["repairs"]
+    assert repair["kind"] == ("rebase" if rewritten else "follow_up")
+    assert preparations == ([(pr.head_sha, pr.base_sha, previous_base)] if rewritten else [])
+    assert [row["state"] for row in status["rebases"]] == (["running"] if rewritten else [])
+    root = rig.runners.root
+    bundle = read(root / "bundles" / rig.service.bound.manifest_id.removeprefix("sha256:"))
+    since = (NOW + timedelta(seconds=1)).isoformat()
+    report = replay_bundle(bundle, root, since=since)
+    assert report["total"] == report["replayed"] == report["counts"]["unchanged"] > 0
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_applying_refusal_retires_pending_restack_before_mend_priority(
+    recovery_topic,
+    tmp_path,
+    monkeypatch,
+    capsys,
+    requested,
+):
+    rig, job, pr = recovery_topic(STOCK_FOLLOW)
+    work = rig.service.work
+    stock_id = rig.service.bound.manifest_id
+    assert work.tasks.rebases.intake(pr, NOW, lane="managed", span=1, requested=requested)
+    assert work.tasks.rebases.remember(1, pr, pr.base_sha, NOW, requested=requested).state == "pending"
+    rig.forgejo.review(pr.number, "claude-reviewer", "REQUEST_CHANGES", pr.head_sha, "Fix this review finding.")
+    refused = _install_follow(tmp_path / "stormfile" / "Stormfile", REFUSE_INTAKE)
+    monkeypatch.setattr(GitRebase, "prepare", lambda *_: pytest.fail("prepared the refused restack"))
+
+    for after in (1, 2):
+        tick = rig.tick(after)
+        assert tick["sweep"]["error"] is None, tick
+        status = rig.dispatch.watches.status(job)
+        [offer] = status["rebases"]
+        assert offer["state"] == "stale"
+        [repair] = status["repairs"]
+        assert repair["kind"] == "follow_up"
+
+    since = (NOW + timedelta(seconds=1)).isoformat()
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=since).fetchall()
+    receipts = [json.loads(row.observation_json) for row in rows if row.phase == "intake"]
+    receipt = next(item for item in receipts if item["facts"]["requested"] is requested)
+    assert {k: receipt["facts"][k] for k in ("pr", "head_sha", "base_sha", "tracked")} == {
+        "pr": pr.number,
+        "head_sha": pr.head_sha,
+        "base_sha": pr.base_sha,
+        "tracked": "pending",
+    }
+    assert receipt["outcome"] == {"result": False, "effects": []}
+    [call] = receipt["calls"]
+    assert call["policy"]["manifest_id"] == rig.service.bound.manifest_id == "sha256:" + refused.name
+    assert call["policy"]["ref"]["name"] == "follow"
+    assert call["facts"] == receipt["facts"] and call["result"] is False
+
+    def no_effects(*_args, **_kwargs):
+        pytest.fail("shadow replay attempted to construct a watch or push")
+
+    monkeypatch.setattr(WatchService, "__init__", no_effects)
+    monkeypatch.setattr(GitRebase, "run", no_effects)
+    pointers = {path: path.read_bytes() for path in (tmp_path / "bundles/active").glob("*.json")}
+    reports = []
+    for pin in (refused, tmp_path / "bundles" / stock_id.removeprefix("sha256:")):
+        assert bundle_main(["replay", str(pin), "--instance", str(tmp_path), "--since", since]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["replayed"] == len(rows) and report["unmatched"] == report["unavailable"] == 0
+        reports.append(report)
+    original, alternate = reports
+    assert original["counts"]["unchanged"] == len(rows)
+    assert any(
+        item["phase"] == "intake"
+        and item["entity_key"] == f"pr:{pr.number}"
+        and item["before"] == {"result": False, "effects": []}
+        and item["after"] == {"result": True, "effects": ["offer_restack"]}
+        and item["after_policy"][0]["manifest_id"] == stock_id
+        for item in alternate["samples"]["outcome_changed"]
+    )
+    assert {path: path.read_bytes() for path in pointers} == pointers
+    assert rig.dispatch.watches.q.replay_decision_observations(since=since).fetchall() == rows
+
+
+def test_legacy_follow_survives_a_changed_host_default_until_policy_apply(
+    recovery_topic, tmp_path, monkeypatch, capsys
+):
+    from firestorm.bundles import follow
+
+    rig, job, pr = recovery_topic(None)
+    old_pin = rig.service.bound.manifest_id
+    assert "follow" not in rig.service.bound.target["decisions"]
+    assert rig.service.work.tasks.rebases.intake(pr, NOW, lane="managed", span=1)
+
+    # Simulate an upgraded host with a different default follow sequence. An existing
+    # pin never reads that default, even when neither host has a cached compatibility interpreter.
+    defs = tmp_path / "upgraded_defs"
+    shutil.copytree(stormfile.DEFS, defs, copy_function=shutil.copyfile)
+    current = defs / "supervision.star"
+    replacement = REFUSE_INTAKE.replace("def follow", "def supervisor_follow_v1").replace(
+        "stock", "_supervisor_follow_v1"
+    )
+    current.write_text(current.read_text().replace("supervisor_follow_v1 = _supervisor_follow_v1", replacement))
+    monkeypatch.setattr(stormfile, "DEFS", defs)
+    monkeypatch.setattr(follow, "DEFS", defs)
+    follow.legacy_follow.cache_clear()
+    candidate = build_stormfile(tmp_path / "stormfile" / "Stormfile")
+    assert candidate.manifest_id != old_pin
+    watch = rig.make(job)
+    after_upgrade = NOW + timedelta(seconds=1)
+    assert watch.refresh(after_upgrade) is None
+    assert watch.bound.manifest_id == old_pin and watch.config.rebase.automatic
+    assert watch.work.tasks.rebases.intake(pr, after_upgrade, lane="managed", span=1)
+
+    since = (NOW + timedelta(seconds=1)).isoformat()
+    original = tmp_path / "bundles" / old_pin.removeprefix("sha256:")
+    assert bundle_main(["replay", str(original), "--instance", str(tmp_path), "--since", since]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["unchanged"] == report["total"] > 0
+    intake = next(sample for sample in report["samples"]["unchanged"] if sample["phase"] == "intake")
+    assert intake["after"]["effects"] == ["offer_restack"]
+    assert intake["before_policy"]["applied_manifest_id"] == old_pin
+    [compat] = intake["after_policy"]
+    assert compat["manifest_id"] != old_pin and compat["ref"]["label"].endswith(":supervision_v1.star")
+
+    shadow = write(candidate, tmp_path / "candidate")
+    assert bundle_main(["replay", str(shadow), "--instance", str(tmp_path), "--since", since]) == 0
+    alternate = json.loads(capsys.readouterr().out)
+    assert any(
+        sample["phase"] == "intake" and sample["after"]["effects"] == []
+        for sample in alternate["samples"]["outcome_changed"]
+    )
+
+    # Only applying the newly built trusted pin changes the live decision; the grant stays the same.
+    install(candidate, tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    after_apply = NOW + timedelta(seconds=2)
+    assert watch.refresh(after_apply) is None
+    assert watch.bound.manifest_id == candidate.manifest_id and watch.config.rebase.automatic
+    assert not watch.work.tasks.rebases.intake(pr, after_apply, lane="managed", span=1)
+
+
+@pytest.mark.parametrize("merged,recovery", [(False, True), (True, False), (True, True)])
+def test_pinned_merge_effects_require_forge_evidence_and_retarget_grant(recovery_topic, merged, recovery):
+    rig, job, parent = recovery_topic(
+        """\
+def follow(f):
+    if f.stage == "observe" and f.selected:
+        return dict(effects = ["record_merge", "retarget"], inspect = True)
+    if f.stage == "notice":
+        notice = stock(f)
+        if notice != None:
+            notice["close_tasks"] = True
+        return notice
+    return stock(f)
+""",
+        recovery=recovery,
+    )
+    work = rig.service.work
+    asyncio.run(work._follow_pulls(NOW))  # Establish known parents through the bound follow loop.
+    assert parent.number not in rig.web.topics.pending_pr_merges(work.config.forgejo_url, PROJECT)
+    assert work.records.task(job, 1).state == "open"
+    child = replace(parent, number=32, head_ref="arrdem/sv-netauth-2-child", base_ref=parent.head_ref)
+    rig.forgejo.pulls[child.number] = child
+    work.records.add_task(job, title="Child", brief="Stacked repair", base=parent.head_ref, now=NOW, pr=child.number)
+    rig.forgejo.pulls[parent.number] = replace(parent, state="closed", merged=merged)
+    asyncio.run(work._follow_pulls(NOW + timedelta(seconds=1)))
+    assert (parent.number in rig.web.topics.pending_pr_merges(work.config.forgejo_url, PROJECT)) is merged
+    assert work.records.task(job, 1).state == ("merged" if merged else "open")
+    expected_base = WORKING if merged and recovery else parent.head_ref
+    assert rig.forgejo.pulls[child.number].base_ref == expected_base
+    assert work.records.task(job, 2).base == expected_base
+
+
+@pytest.mark.parametrize("mode", ["orphan", "legacy-orphan", "managed-refusal"])
+def test_known_rewritten_base_blocks_landing_without_an_admitted_restack(recovery_topic, monkeypatch, mode):
+    source = {"orphan": STOCK_FOLLOW, "legacy-orphan": None, "managed-refusal": REFUSE_INTAKE}[mode]
+    rig, job, pr = recovery_topic(source, assigned=mode == "managed-refusal")
+    pr = replace(pr, mergeable=True)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = "success"
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", pr.head_sha)
+    previous_base = sha(40)
+    work = rig.service.work
+    work.tasks.rebases.observe(pr.base_ref, previous_base, NOW)
+    rig.checkout.descends.add((previous_base, pr.head_sha))
+    attempts = []
+
+    def prepare(_git, fetched, _ledgers):
+        attempts.append(fetched.fork)
+        return ["conflict.txt"]
+
+    monkeypatch.setattr(GitRebase, "prepare", prepare)
+    asyncio.run(work._follow_pulls(NOW + timedelta(seconds=1)))
+    assert attempts == ([] if mode == "managed-refusal" else [previous_base])
+    assert [row["state"] for row in rig.dispatch.watches.status(job)["rebases"]] == (
+        [] if mode == "managed-refusal" else ["stale"]
+    )
+    # Reload the watch: the fork, not the failed operation or an in-memory veto, fences landing.
+    tick = rig.tick(2, service=rig.make(job))
+    assert tick["sweep"]["error"] is None, tick
+    assert attempts == ([] if mode == "managed-refusal" else [previous_base])
+    assert rig.forgejo.merged == []
+
+    replacement = replace(pr, head_sha=sha(32))
+    rig.forgejo.pulls[pr.number] = replacement
+    rig.forgejo.ci_states[replacement.head_sha] = "success"
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", replacement.head_sha)
+    tick = rig.tick(3, service=rig.make(job))
+    assert tick["sweep"]["error"] is None, tick
+    assert rig.forgejo.merged == [(pr.number, replacement.head_sha)]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cancelled_restack_requires_a_fresh_request_after_reassignment(recovery_topic, legacy):
+    rig, job, pr = recovery_topic(None if legacy else STOCK_FOLLOW)
+    work = rig.service.work
+    rebases = work.tasks.rebases
+    payload = {"pr": pr.number}
+
+    def request(after):
+        return asyncio.run(work._bound("rebase_pull", payload, NOW + timedelta(seconds=after)))
+
+    assert request(1).endswith("is pending")
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed")
+    if legacy:
+        # The old follow ABI doesn't reconcile an external close. Stopping an assignment
+        # cancels the same pending operation through the explicit stop path instead.
+        asyncio.run(work._bound("stop_task", {"task": 1, "reason": "Pull closed"}, NOW + timedelta(seconds=2)))
+    else:
+        asyncio.run(work._follow_pulls(NOW + timedelta(seconds=2)))
+    assert work.records.task(job, 1).state == "stopped"
+    assert rebases.tracked_state(pr) == "cancelled"
+
+    rig.forgejo.pulls[pr.number] = pr
+    with pytest.raises(ValueError, match="needs an existing assignment"):
+        request(3)
+    work.records.add_task(
+        job, title="Take over", brief="Recover the reopened pull", base=pr.base_ref, now=NOW, pr=pr.number
+    )
+    asyncio.run(work._follow_pulls(NOW + timedelta(seconds=4)))
+    assert not rebases.pending(pr.number)
+    assert rebases.remember(2, pr, pr.base_sha, NOW).state == "cancelled"
+    assert request(5).endswith("is pending")
+    [row] = rebases.store.q.pending_rebases(watch_id=job).fetchall()
+    assert (row.span, row.pr, row.head_sha, row.base_sha) == (2, pr.number, pr.head_sha, pr.base_sha)
+    assert rebases.requested(row)
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "stock"])
+def test_confirmed_local_merge_reconciles_assignment_after_prior_close_notice(recovery_topic, legacy):
+    rig, job, pr = recovery_topic(None if legacy else STOCK_FOLLOW)
+    work = rig.service.work
+    pr = replace(pr, mergeable=True)
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed")
+    asyncio.run(work._follow_pulls(NOW + timedelta(seconds=1)))
+    closed_signature = work.records.signature(job, pr.number)
+    assert json.loads(closed_signature)[0] == "closed"
+    task = 1
+    if not legacy:
+        assert work.records.task(job, 1).state == "stopped"
+        work.records.add_task(
+            job, title="Take over", brief="Finish the reopened pull.", base=pr.base_ref, now=NOW, pr=pr.number
+        )
+        task = 2
+    assert work.records.task(job, task).state == "open"
+
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", pr.head_sha)
+    rig.forgejo.ci_states[pr.head_sha] = "success"
+    asyncio.run(work._follow_pulls(NOW + timedelta(seconds=2)))
+
+    assert rig.forgejo.merged == [(pr.number, pr.head_sha)]
+    assert work.records.signature(job, pr.number) == closed_signature
+    assert work.records.task(job, task).state == "merged"
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_old_recovery_pin_can_land_a_clean_green_replacement(recovery_topic, monkeypatch, pending):
+    rig, job, pr = recovery_topic(None, assigned=False)
+    assert "follow" not in rig.service.bound.target["decisions"]
+    assert rig.service.config.rebase.automatic
+    # A pre-upgrade pending offer is not a veto on a different, clean snapshot.
+    if pending:
+        rig.service.work.tasks.rebases.remember(1, pr, pr.base_sha, NOW)
+    replacement = replace(pr, head_sha=sha(32), mergeable=True)
+    rig.forgejo.pulls[pr.number] = replacement
+    rig.forgejo.ci_states[replacement.head_sha] = "success"
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", replacement.head_sha)
+    monkeypatch.setattr(GitRebase, "prepare", lambda *_: pytest.fail("prepared a restack for a clean replacement"))
+    tick = rig.tick(1, service=rig.make(job))
+    assert tick["sweep"]["error"] is None, tick
+    assert rig.forgejo.merged == [(pr.number, replacement.head_sha)]
+    rows = rig.dispatch.watches.status(job)["rebases"]
+    assert [(row["head_sha"], row["state"]) for row in rows] == ([(pr.head_sha, "stale")] if pending else [])
 
 
 def _detached_owner(rig: Rig, *, mode: str = "implementer") -> tuple[str, str]:
@@ -2298,7 +2712,7 @@ def test_replay_of_a_live_template_invocation_matches_its_declared_template(tmp_
     for row in rows:
         observation = json.loads(row.observation_json)
         assert observation["invoked_from"] == "cl-prime"
-        assert observation["decision_slot"] == "turn"
+        assert observation["decision_slot"] in {"turn", "follow"}
         assert observation["target_scope"] == (None if global_template else ["https://git.tirefireind.us", "contact-light/source"])
 
 
@@ -2308,6 +2722,7 @@ def test_replay_of_a_live_template_invocation_matches_its_declared_template(tmp_
 ])
 def test_replay_separates_same_named_templates_in_two_active_repository_bundles(tmp_path, other_forge, other_repo):
     from test_supervise import register_test_project
+
     from firestorm.bundles.replay import replay_stormfile
 
     rig = Rig(tmp_path)

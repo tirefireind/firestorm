@@ -1,7 +1,7 @@
 """firestorm-bundle: build, check, replay and apply a Stormfile or Stormfile directory.
 
   firestorm-bundle check <Stormfile>
-  firestorm-bundle replay <Stormfile> --instance <dir> [--since 24h] [--project owner/repo]
+  firestorm-bundle replay <Stormfile-or-bundle-dir> --instance <dir> [--since 24h] [--project owner/repo]
   firestorm-bundle build <Stormfile> [-o <dir>] [--pin <bundle>[.model]=<provider>/<model>]...
   firestorm-bundle apply <Stormfile-or-bundle-dir> --instance <dir> [--env-file <file>] [--skip-1password]
 
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.manifest import BundleError, build_stormfile, check, install, op_read, read, read_env_file, write
-from firestorm.bundles.replay import replay_stormfile
+from firestorm.bundles.replay import replay_bundle, replay_stormfile
 from firestorm.projects import describe
 from firestorm.watch.commands import _project_repo_spec
 
@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     applying.add_argument("--env-file", type=Path, help="the instance's environment file, as its units read it")
     applying.add_argument("--skip-1password", action="store_true", help="do not check 1Password references")
     replaying = commands.add_parser("replay", help="$0 read-only policy comparison against recorded observations")
-    replaying.add_argument("stormfile", type=Path)
+    replaying.add_argument("stormfile", type=Path, help="a Stormfile, Stormfile directory, or built bundle directory")
     replaying.add_argument("--instance", type=Path, required=True, help="the instance's root directory")
     replaying.add_argument("--since", default="24h", help="lookback window (24h, 7d) or aware ISO timestamp")
     replaying.add_argument("--project", help="registered project name to bind storm.current_repo()")
@@ -70,10 +70,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "replay":
-            print(json.dumps(replay_stormfile(
-                args.stormfile, args.instance, since=args.since,
-                **({"project": args.project, "web_state": args.web_state} if args.project is not None else {}),
-            ), sort_keys=True))
+            if (args.stormfile / "manifest.json").is_file():
+                report = replay_bundle(read(args.stormfile), args.instance, since=args.since)
+            else:
+                report = replay_stormfile(
+                    args.stormfile, args.instance, since=args.since,
+                    **({"project": args.project, "web_state": args.web_state} if args.project is not None else {}),
+                )
+            print(json.dumps(report, sort_keys=True))
             return 0
         if args.command == "check":
             problems = check(args.stormfile, current_repo=_directory_repo(args.stormfile))

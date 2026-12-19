@@ -481,8 +481,15 @@ def test_automatic_rebase_hands_off_once_and_rechecks_base_before_publication(
         ),
     )
     rig.forgejo.branches["trunk"] = "d" * 40
-    rig.submit(aid, pr=1501)
+    rig.submit(aid, pr=1501, summary="Resolver diagnostic with a scratch credential")
     rig.sweep(2)
+    [collect] = [
+        row for row in rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()) if row.phase == "collect"
+    ]
+    receipt = json.loads(collect.observation_json)
+    assert receipt["facts"] == {"stage": "collect", "candidate": True, "detail": ""}
+    assert "scratch credential" not in collect.observation_json
+    assert receipt["outcome"] == {"result": "publish", "effects": ["publish"]}
     status = rig.dispatch.watches.status("cl-mend")
     assert status["rebases"][0]["state"] == "escalated"
     assert "head or base moved" in status["rebases"][0]["detail"]

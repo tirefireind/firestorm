@@ -32,6 +32,7 @@ from firestorm.bundles.binding import (
     standing_job_settings,
     standing_target_for_job,
 )
+from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES, WATCH_ROLES
 from firestorm.bundles.runtime import FlowHost
 from firestorm.runtime.control_sandbox import project_scratch_path
@@ -127,8 +128,8 @@ class Bound:
     review_status: Callable[..., Any] | None = None
     review_verdicts: Callable[..., Any] | None = None
     on_review_verdict: Callable[..., Any] | None = None
+    rebase_conflict_phase: dict[str, str] | None = None
     max_repairs: int | None = None
-    rebase_conflict_phase: Callable[..., Any] | None = None
     skills: dict[str, tuple[Path, ...]] = field(default_factory=dict)
     #: The applied bundles this revision was bound against: a new one rebinds.
     bundles: str | None = None
@@ -446,10 +447,7 @@ class WatchService:
             reviewer = found["targets"].get(review_ref, {})
             if select := reviewer.get("decisions", {}).get("verdicts_at_head"):
                 review_verdicts = partial(FlowHost(found["bundle"]).call, select)
-            rebase_ref = (found["target"]["attr"].get("rebase_ref") or {}).get("ref")
-            rebase = found["targets"].get(rebase_ref, {})
-            if phase := rebase.get("decisions", {}).get("conflict_phase"):
-                rebase_conflict_phase = partial(FlowHost(found["bundle"]).call, phase)
+            rebase_conflict_phase = conflict_phase(found["target"], found["targets"])
         skills = (
             {**{role: bound["skills"] for role, bound in found["roles"].items()}, "resolver": found["resolver_skills"]}
             if found

@@ -11,6 +11,7 @@ import pytest
 
 from firestorm import app as console
 from firestorm.activity import activity_for_event
+from firestorm.bundles.follow import SupervisorFollow
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.statechart import DecisionTrace
 from firestorm.store import Store
@@ -263,6 +264,28 @@ def test_unified_feed_filtering_order_and_limits(populated):
     assert {row["source"] for row in events(job_id=JOB, node="trigger:" + JOB)} == {"watch_trigger", "watch_sweep"}
     assert events(job_id=JOB, node=JOB) == events(job_id=JOB)
     assert not events(job_id=JOB, node="unrelated")
+
+
+def test_follow_receipts_do_not_turn_an_idle_sweep_into_activity(instance):
+    _, watch = instance
+    now = datetime.now(UTC)
+    watermark = watch.sweep_watermark()
+    follow = SupervisorFollow(None, {}, None, None)
+    facts = {"stage": "observe", "selected": True, "legacy_refresh": False, "merged": False, "open": True}
+    outcome, calls = follow.decide(facts)
+    watch.record_decision(
+        JOB, "pr:12", "abcdef12", follow.trace(facts, outcome, calls), now, phase="observe", decision_slot="follow"
+    )
+    watch.record_sweep(JOB, reason="interval", error=None, now=now, watermark=watermark)
+
+    assert not events(job_id=JOB)
+    diagnostic = events(job_id=JOB, include_noop=1)
+    assert {row["kind"] for row in diagnostic} == {"decision", "trigger"}
+    assert all(row["noop"] for row in diagnostic)
+    decision = next(row for row in diagnostic if row["kind"] == "decision")
+    assert decision["detail"]["effect"] == "link,release_hold"
+    assert decision["detail"]["sweep"] is not None
+    assert len(watch.q.replay_decision_observations(since=now.isoformat()).fetchall()) == 1
 
 
 def test_workflow_node_controls_target_the_shared_drawer(instance):

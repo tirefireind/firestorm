@@ -67,6 +67,8 @@ def _observed_conformance(definitions: list[Any], traces: list[Any]) -> dict[str
     illegal = []
     transitions: Counter[str] = Counter()
     for row in traces:
+        if row.exit_kind == "function":
+            continue  # A pure decision has no state-machine path to validate.
         key = (row.chart, row.digest)
         if key not in checked:
             checked.add(key)
@@ -95,7 +97,7 @@ def _observed_conformance(definitions: list[Any], traces: list[Any]) -> dict[str
             if not chart.can_transition(current, target):
                 illegal.append(f"{context}: transition {current!r} -> {target!r} is absent from the recorded chart")
     return {
-        "observed_paths": len(traces),
+        "observed_paths": sum(row.exit_kind != "function" for row in traces),
         "observed_transitions": dict(transitions),
         "illegal_transitions": illegal,
     }

@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
-import subprocess
 import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import copy
@@ -21,9 +21,11 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.testclient import TestClient
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 
-from firestorm import app as app_module, storms
+from firestorm import app as app_module
+from firestorm import storms
 from firestorm.app import Runtime
 from firestorm.bundles.manifest import build_stormfile, digest, install
+from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _config
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
@@ -2819,7 +2821,7 @@ def test_external_merge_reports_landed_commit_and_finishes_work_on_the_pr(tmp_pa
     [mender] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
     pr = pull(
         1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING,
-        base_repo=rig.service.config.repo, head_sha="a" * 40,
+        base_repo=rig.service.config.repo, head_repo=rig.service.config.repo, head_sha="a" * 40,
     )
     rig.forgejo.pulls[pr.number] = pr
     rig.tick(120)
@@ -2838,6 +2840,51 @@ def test_external_merge_reports_landed_commit_and_finishes_work_on_the_pr(tmp_pa
     rig.tick(200)
     [event] = rig.web.topics.digest("sv-netauth", NOW + timedelta(seconds=200))
     assert (event["kind"], event["event_key"]) == ("pr_merged", "1401")
+
+
+def _assert_reuses_delivery_slot(rig: Rig, head: str, slot: int, after: int, *, span: int = 2) -> None:
+    assert slot in rig.service.free_slots()
+    rig.ask(head, "spawn_task", title="Next delivery", brief="Take the released slot.", base=WORKING)
+    [activation] = rig.tick(after)["sweep"]["dispatched"]
+    case = rig.service.work.tasks.cases.case(activation)
+    assert (case.span, case.slot, case.state) == (span, slot, "running")
+    assert slot not in rig.service.free_slots()
+
+
+def test_external_merge_reconciles_reassigned_pull_after_observed_close(tmp_path: Path):
+    rig = Rig(tmp_path, visible_hold=True)
+    head = rig.start()
+    _opened(rig, head)
+    config, work = rig.service.config, rig.service.work
+    number = 1401
+    opened = rig.forgejo.pulls[number]
+    rig.forgejo.pulls[number] = replace(opened, state="closed")
+    assert rig.tick(120)["sweep"]["error"] is None
+    assert work.records.task(config.id, 1).state == "stopped"
+    closed_signature = work.records.signature(config.id, number)
+    assert json.loads(closed_signature)[0] == "closed"
+
+    rig.forgejo.pulls[number] = opened
+    rig.ask(head, "spawn_task", title="Take over", brief="Work on the reopened PR.", base=WORKING, pr=number)
+    [activation] = rig.tick(130)["sweep"]["dispatched"]
+    case = work.tasks.cases.case(activation)
+    assert (case.span, case.pr, case.kind, case.state) == (2, number, "follow_up", "running")
+    assert rig.service.store.pull_held(config.repo_key, number)
+    assert work.records.signature(config.id, number) == closed_signature
+
+    rig.forgejo.pulls[number] = replace(opened, state="closed", merged=True, merge_commit_sha=sha(99))
+    assert rig.tick(140)["sweep"]["error"] is None
+    assert work.records.task(config.id, 1).state == "stopped"
+    assert work.records.task(config.id, 2).state == "merged"
+    assert work.tasks.cases.case(activation).state != "running" and activation not in rig.runners.summaries
+    assert not rig.service.store.pull_held(config.repo_key, number)
+    assert work.records.signature(config.id, number) == closed_signature
+
+    _assert_reuses_delivery_slot(rig, head, case.slot, 150, span=3)
+    assert rig.forgejo.merge_styles == []
+    assert rig.forgejo.labelled.count(("remove", number, "wip")) == 1
+    [receipt] = rig.web.topics.digest(config.id, NOW + timedelta(seconds=150))
+    assert (receipt["kind"], receipt["event_key"]) == ("pr_merged", str(number))
 
 
 def test_only_director_answered_consultations_can_unlock_p0_review_dismissal(tmp_path: Path):
@@ -3668,15 +3715,15 @@ def test_a_failed_pr_status_decision_leaves_the_update_available_for_retry(tmp_p
     rig.forgejo.pulls[pr.number] = pr
     rig.forgejo.ci_states[pr.head_sha] = "failure"
 
-    decision = work._decision
+    call = FlowHost.call
 
-    def broken_policy(name, **facts):
-        if name == "prime_event_ambient":
+    def broken_policy(host, ref, *args):
+        if ref["name"] == "prime_event_ambient":
             raise RuntimeError("invalid pinned wake decision")
-        return decision(name, **facts)
+        return call(host, ref, *args)
 
     with monkeypatch.context() as patch:
-        patch.setattr(work, "_decision", broken_policy)
+        patch.setattr(FlowHost, "call", broken_policy)
         with pytest.raises(RuntimeError, match="invalid pinned wake decision"):
             asyncio.run(work._follow_pulls(NOW))
 

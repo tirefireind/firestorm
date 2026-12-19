@@ -23,6 +23,7 @@ from firestorm._queries import Queries as ConsoleQueries
 from firestorm._watch_queries import Queries
 
 from firestorm.bundles.binding import CATCH_UP_V2, adapter, applied_chart, target_scope
+from firestorm.bundles.follow import SupervisorFollow, conflict_phase
 from firestorm.bundles.manifest import Bundle, build_stormfile
 from firestorm.connections import read_only
 from firestorm.projects import describe
@@ -56,8 +57,9 @@ def parse_since(since: str, *, now: datetime | None = None) -> datetime:
     return cutoff.astimezone(timezone.utc)
 
 
-def _charts(bundle: Bundle) -> tuple[
-    dict[tuple[tuple[str, str] | None, str, str], StateChart], set[tuple[tuple[str, str] | None, str]],
+def _decisions(bundle: Bundle) -> tuple[
+    dict[tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow],
+    set[tuple[tuple[str, str] | None, str]],
 ]:
     """Bind by declared repository scope, target and slot, never a reusable machine symbol.
 
@@ -70,7 +72,7 @@ def _charts(bundle: Bundle) -> tuple[
             if target["name"] in targets and targets[target["name"]] != target:
                 raise ValueError(f"ambiguous candidate target {target['name']!r}")
             targets[target["name"]] = target
-    by_target: dict[tuple[tuple[str, str] | None, str, str], StateChart] = {}
+    by_target: dict[tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow] = {}
     menders: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
     for name, target in targets.items():
@@ -84,9 +86,13 @@ def _charts(bundle: Bundle) -> tuple[
             decisions.pop("turn", None)
             if turn := tasks.get("decisions", {}).get("turn"):
                 decisions["turn"] = turn
+        if capability in {"prime", "mend"}:
+            by_target[scope, name, "follow"] = SupervisorFollow(
+                bundle, target, conflict_phase(target, targets), bundle.manifest_id
+            )
         for slot, reference in decisions.items():
             if reference.get("kind") != "machine_ref":
-                continue  # Pure helper functions do not produce decision observations.
+                continue
             key = json.dumps(reference, sort_keys=True)
             if key not in compiled:
                 compiled[key] = applied_chart(bundle, reference)
@@ -138,7 +144,13 @@ def replay_stormfile(
     stormfile: Path, instance: Path, *, since: str = "24h", project: str | None = None,
     web_state: Path | None = None,
 ) -> dict[str, Any]:
-    """Build in memory and compare recorded decisions; behavioral differences are successful data.
+    """Build a candidate Stormfile in memory and compare recorded decisions."""
+    bundle = build_stormfile(Path(stormfile), current_repo=_project_binding(Path(instance), project, web_state))
+    return replay_bundle(bundle, instance, since=since)
+
+
+def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict[str, Any]:
+    """Compare recorded decisions against a built bundle; differences are successful data.
 
     `counts` partitions replayed observations into four exclusive categories. `samples` holds
     at most ten ordered examples per category (entity keys and before/after reasons/outcomes).
@@ -146,18 +158,12 @@ def replay_stormfile(
     `unmatched` counts missing target/slot bindings, which are not silently treated as
     unchanged or as dispatch suppression.
     """
-    bundle = build_stormfile(Path(stormfile), current_repo=_project_binding(Path(instance), project, web_state))
-    return replay_bundle(bundle, instance, since=since)
-
-
-def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict[str, Any]:
-    """Shadow the selected bundle without installing it or running its effects."""
     cutoff = parse_since(since).isoformat()
-    by_target, menders = _charts(bundle)
+    by_target, menders = _decisions(bundle)
     report: dict[str, Any] = {
         "manifest_id": bundle.manifest_id,
         "scope": (
-            "candidate machines matched by declared scope/target/slot on recorded facts and effective policy/prior_state; "
+            "candidate decisions matched by declared scope/target/slot on recorded facts and effective policy/prior_state; "
             "scope gates only where recorded; no counterfactual tuning or state evolution"
         ),
         "since": cutoff,
@@ -207,25 +213,28 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         scope = (scope[0].rstrip("/"), scope[1])
                     key.update(decision_slot=slot, target=target,
                                target_scope=list(scope) if scope is not None else None)
-                    chart = by_target.get((scope, target, slot))
+                    policy = by_target.get((scope, target, slot))
                     if slot == "turn" and start in EXECUTION_ENTRIES and (scope, target) in menders:
-                        _, after = evaluate_execution(start, *args, chart=chart)
-                    elif chart is None:
+                        _, after = evaluate_execution(start, *args, chart=policy)
+                    elif policy is None:
                         report["unmatched"] += 1
                         if len(report["unmatched_samples"]) < SAMPLE_LIMIT:
                             report["unmatched_samples"].append({
                                 **key, "reason": "candidate has no matching declared scope/target/decision slot",
                             })
                         continue
+                    elif isinstance(policy, SupervisorFollow):
+                        after, calls = policy.decide(*args)
+                        key.update(before_policy=observation["policy"], after_policy=[call["policy"] for call in calls])
                     else:
                         # The machine name distinguishes catch_up protocols without translating inputs.
-                        if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (chart.name == CATCH_UP_V2):
+                        if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (policy.name == CATCH_UP_V2):
                             recorded = CATCH_UP_V2 if row.chart == CATCH_UP_V2 else "legacy"
-                            candidate = CATCH_UP_V2 if chart.name == CATCH_UP_V2 else "legacy"
+                            candidate = CATCH_UP_V2 if policy.name == CATCH_UP_V2 else "legacy"
                             raise _UnavailableObservation(
                                 f"recorded catch_up input protocol {recorded} is incompatible with candidate {candidate}"
                             )
-                        after = chart.decide(*args, start=start)
+                        after = policy.decide(*args, start=start)
                     if slot == "turn" and (row.phase != "scope" or after.get("action") != "observe"):
                         validate_turn_result(after)
                 except _UnavailableObservation as exc:

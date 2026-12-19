@@ -35,6 +35,8 @@ def applied(tmp_path_factory):
         ("review", "review_status"),
         ("review", "verdicts_at_head"),
         ("mend", "turn"),
+        ("mend", "follow"),
+        ("prime", "follow"),
         ("prime", "catch_up"),
         ("prime", "merge_phase"),
         ("prime", "prime_event_ambient"),

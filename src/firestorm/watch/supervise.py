@@ -33,8 +33,8 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 import jinja2
@@ -42,12 +42,11 @@ import jinja2
 from firestorm import storms
 from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
 from firestorm.bundles.binding import CATCH_UP_V2, applied_chart, target_scope
-from firestorm.bundles.manifest import Bundle, digest
+from firestorm.bundles.follow import SUPERVISION, packaged_supervision
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
 from firestorm.bundles.prompt_fragments import fragment
 from firestorm.bundles.runtime import FlowHost, record
-from firestorm.bundles.stormfile import DEFS
 from firestorm.burndown_list import hotspots as list_hotspots
 from firestorm.burndown_list import label as list_label
 from firestorm.burndown_list import sync as sync_burndown_list
@@ -66,9 +65,8 @@ from firestorm.watch.incidents import ExternalIncidents
 from firestorm.watch.investigator import Investigators
 from firestorm.watch.ledger_tracking import LedgerTracking
 from firestorm.watch.mend import Mending
-from firestorm.watch.mend_policy import FAILING
 from firestorm.watch.midden import Span
-from firestorm.watch.policy import verdicts_at_head
+from firestorm.watch.policy import review_status, verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
 from firestorm.watch.rebase import AutoRebaseResult, ReplayPublicationDeferred, TaskCatchUp, shares_open_branch
 from firestorm.watch.review_snapshot import review_base_matches
@@ -85,23 +83,12 @@ HEAD, IMPLEMENTER = "supervisor", "mender"
 AUDITOR = "watchdog"
 AUDITOR_TEMPLATE = files("firestorm").joinpath("templates", "prompts", "watchdog.md.j2")
 AUDIT_BUDGET = timedelta(minutes=15)
-#: Combined CI states a merge may follow: `warning` is a run whose failures were all forgiven.
 #: How much of what happened one message to the head carries; the rest waits for the next.
 MAX_EVENTS = 40
 #: Who a blocked plan item waits on, by its tattle `awaits`: the head is the plan's orchestrator.
 WAITS_ON = {"orchestrator": "you", "owner": "the director"}
 #: A plan item still blocked on the head or the director is raised again this long after it was last raised.
 PLAN_REMINDER = timedelta(hours=4)
-
-
-_SUPERVISION = "//projects/firestorm/defs:supervision.star"
-
-
-@lru_cache(maxsize=1)
-def _packaged_supervision() -> FlowHost:
-    source = DEFS.joinpath("supervision.star").read_text()
-    key = digest(source)
-    return FlowHost(Bundle({"modules": {_SUPERVISION: key}}, {key: source}))
 
 
 def _parse(text: str) -> datetime:
@@ -394,6 +381,14 @@ def approved_at_head(pr: PullRequest, reviews: list[Any], equivalents: set[str] 
     at_head = verdicts_at_head(independent, pr.head_sha, equivalents)
     states = {review.state for review in at_head.values()}
     return "APPROVED" in states and "REQUEST_CHANGES" not in states
+
+
+def _has_native_objection(pr: PullRequest, reviews: list[Any]) -> bool:
+    # Treat all independent native objections as landing fences, like protected
+    # landing. In particular, a push does not supersede a reviewer's verdict.
+    return bool(
+        review_status(reviews, pr.author, "", "pending", "", "pending", None, True, select=None).get("mandatory")
+    )
 
 
 class Supervising:
@@ -1440,7 +1435,7 @@ class Supervising:
 
     def _link_task_pull(self, pr: PullRequest) -> None:
         task = self._task_of(pr.head_ref)
-        if task is None or pr.author != self.config.login or pr.head_repo != pr.base_repo:
+        if task is None or pr.author != self.config.login or not pr.head_repo == pr.base_repo == self.config.repo:
             return
         row = self.records.task(self.config.id, task)
         if row is not None and row.pr is None and row.base == pr.base_ref:
@@ -1652,7 +1647,7 @@ class Supervising:
         if not managed and not any(row.pr == pr.number and row.state == "no_change" for row in matching_tasks):
             return "follow"
         rebase = self.tasks.rebases
-        if managed and (rebase.tracked_state(pr) == "contained" or rebase.automatic(pr, now)):
+        if managed and (rebase.tracked_state(pr) == "contained" or rebase.legacy_catch_up_restack(pr, now)):
             return "follow"
 
         def snapshot(topic: PullRequest) -> dict[str, Any]:
@@ -1728,55 +1723,87 @@ class Supervising:
                 tasks_by_pr.setdefault(row.pr, []).append(row)
         tasks_by_span = {row.task: row for row in history}
         all_pulls = self.forgejo.open_pulls()
-        opened = {
-            pr.number: pr
-            for pr in all_pulls
-            if (pr.base_ref in own or pr.head_ref in own or self._is_task_branch(pr.head_ref) or pr.number in assigned)
+        rebase = self.tasks.rebases
+        automatic = bool(config.rebase and config.rebase.automatic)
+        mend = "mend" in config.minions
+        legacy_known = set(self.records.followed(config.id))
+        parents = {self._task_of(row.base) for row in tasks.values()}
+        parent_pulls = {row.pr for row in history if row.pr is not None and row.task in parents}
+        known = legacy_known | (parent_pulls if rebase.follow("parent", now, automatic=automatic) else set())
+        observed = {pr.number: pr for pr in all_pulls}
+        # Assignments must remain observable even when the pin has never emitted a notice.
+        for number in (known | assigned.keys()) - observed.keys():
+            try:
+                observed[number] = self.forgejo.pull(number)
+            except ForgejoError:
+                continue
+        selected_pulls = {
+            number: pr
+            for number, pr in observed.items()
+            if rebase.follow(
+                "scope", now, pr,
+                owned_base=pr.base_ref in own,
+                owned_head=pr.head_ref in own,
+                task_branch=self._is_task_branch(pr.head_ref),
+                assigned=number in assigned,
+                known=number in known,
+            )
         }
-        known = self.records.followed(config.id)
-        if config.rebase and config.rebase.automatic:
-            parents = {self._task_of(row.base) for row in tasks.values()}
-            known = {*known, *(row.pr for row in history if row.task in parents and row.pr is not None)}
-        for number in known:
-            if number not in opened:
-                try:
-                    opened[number] = self.forgejo.pull(number)
-                except ForgejoError:
-                    continue
-        for pr in opened.values():
+        for pr in selected_pulls.values():
             if pr.head_repo == pr.base_repo == config.repo:
                 if pr.head_ref in own or self._is_task_branch(pr.head_ref):
                     self.tasks.rebases.observe(pr.head_ref, pr.head_sha, now)
                 if pr.base_ref in own or self._is_task_branch(pr.base_ref):
                     self.tasks.rebases.observe(pr.base_ref, pr.base_sha, now)
-        refresh_targets = await self.refreshes.sweep(opened, now)
+        refresh_targets = await self.refreshes.sweep(selected_pulls, now)
         # Catch-up gets the open PR stream before the other follow lanes' selection
         # gates. Include previously followed closed/merged PRs, too.
-        listed = {pr.number: pr for pr in all_pulls}
-        for number in sorted(listed.keys() | opened.keys()):
-            pr = opened[number] if number in opened else listed[number]
-            follow = number in opened and not legacy_refresh_branch(pr.head_ref)
-            if follow:
-                if pr.merged:
-                    self.service.web_store.topics.pr_merged(
-                        config.forgejo_url, config.repo, pr, now, watch_id=config.id
-                    )
-                    self._retarget_children(pr, opened, tasks, assigned, own, now)
-                if pr.state == "open" or pr.merged:
+        for number in sorted(observed):
+            pr = selected_pulls.get(number, observed[number])
+            observation = rebase.follow(
+                "observe", now, pr,
+                selected=number in selected_pulls,
+                legacy_refresh=legacy_refresh_branch(pr.head_ref),
+                merged=pr.merged,
+                open=pr.state == "open",
+                automatic=automatic,
+                mend=mend,
+            )
+            effects = observation["effects"] if number in selected_pulls and observation is not None else ()
+            for effect in effects:
+                if effect == "record_merge":
+                    if pr.merged and pr.base_repo == config.repo:
+                        self.service.web_store.topics.pr_merged(
+                            config.forgejo_url, config.repo, pr, now, watch_id=config.id
+                        )
+                elif effect == "retarget":
+                    self._retarget_children(pr, selected_pulls, tasks, assigned, own, now)
+                elif effect == "link":
                     self._link_task_pull(pr)
-                if pr.state == "open" and not pr.merged:
+                elif effect == "close_tasks":
+                    await self._close_tasks_of(pr, now)
+                elif effect == "release_hold":
                     self._release_idle_hold(pr, own, now)
+                else:
+                    raise ValueError(f"unknown supervisor observation effect: {effect}")
             origin = self._task_of(pr.head_ref)
             matching_tasks = list(tasks_by_pr.get(pr.number, ()))
             if (branch_task := tasks_by_span.get(origin)) and branch_task.pr != pr.number:
                 matching_tasks.append(branch_task)
             route = self._catch_up(
                 pr, own, all_pulls, matching_tasks, now,
-                legacy_selected=follow,
+                legacy_selected=not legacy_refresh_branch(pr.head_ref) and (
+                    number in legacy_known
+                    or (automatic and number in parent_pulls)
+                    or (pr.state == "open" and (
+                        pr.base_ref in own or pr.head_ref in own or self._is_task_branch(pr.head_ref)
+                        or number in assigned
+                    ))
+                ),
             )
             if route == "next_sweep":
                 continue
-            if not follow:
+            if number not in selected_pulls or observation is None or not observation["inspect"]:
                 continue
             task = assigned.get(pr.number) or tasks.get(origin)
             state = "merged" if pr.merged else pr.state
@@ -1798,59 +1825,59 @@ class Supervising:
             )
             verdicts = sorted((user, review.state) for user, review in selected.items())
             states = {review.state for review in selected.values()}
-            approved = "APPROVED" in states and "REQUEST_CHANGES" not in states
+            approved = "APPROVED" in states and "REQUEST_CHANGES" not in states and not _has_native_objection(pr, reviews)
             if approved and self.service.bound.review_verdicts:
                 approved = approved_at_head(pr, reviews, equivalents)
-            managed = (
-                state == "open"
-                and "mend" in config.minions
-                and task is not None
-                and (task.base == pr.base_ref or (pr.base_ref in own and self._is_task_branch(task.base)))
-                and pr.author == config.login
-                and pr.head_repo == pr.base_repo == config.repo
-            )
-            needs_restack = managed and (
-                self.tasks.rebases.tracked_state(pr) == "contained" or self.tasks.rebases.automatic(pr, now)
-            )
-            unassigned = (
-                state == "open"
-                and task is None
-                and pr.author == config.login
-                and pr.head_repo == pr.base_repo == config.repo
-                and pr.base_ref in own
-                and pr.base_ref != config.trusted_ref
-            )
-            unassigned_approved = unassigned and approved and self._is_task_branch(pr.head_ref) and not pr.wip
-            no_change = unassigned and (pr.number in no_change_pulls or origin in no_change_branches)
-            orphan_restack = (
-                unassigned_approved
-                and "mend" in config.minions
-                and config.policy.hold_label not in pr.labels
-                and self.tasks.rebases.automatic(pr, now)
-            )
-            if orphan_restack:
-                span = no_change_pulls.get(pr.number, origin)
-                if (
-                    span is not None
-                    and not any(case.pr == pr.number for case in self.tasks.running())
-                    and self.tasks.rebases.restack_unassigned(span, pr, now)
-                ):
-                    continue  # Recheck approval, CI and mergeability at the published head on the next sweep.
             owned_base = pr.base_repo == config.repo and pr.base_ref in own and pr.base_ref != config.trusted_ref
             held = config.policy.hold_label in pr.labels
-            restacking = needs_restack or orphan_restack or self.tasks.rebases.pending(pr.number)
-            # Applied policy can defer a merge inside the host's authorization and readiness fences.
-            can_land = (
-                config.merge_mode == "auto"
-                and state == "open"
-                and not pr.wip
-                and owned_base
-                and mergeable
-                and not held
-                and not restacking
+            span = no_change_pulls.get(pr.number, origin)
+            decision = rebase.follow(
+                "snapshot", now, pr,
+                open=state == "open",
+                mend=mend,
+                assigned=task is not None,
+                assignment_base=task is not None
+                and (task.base == pr.base_ref or (pr.base_ref in own and self._is_task_branch(task.base))),
+                authored_here=pr.author == config.login and pr.head_repo == pr.base_repo == config.repo,
+                owned_base=owned_base,
+                approved=approved,
+                task_branch=self._is_task_branch(pr.head_ref),
+                wip=pr.wip,
+                no_change=pr.number in no_change_pulls or origin in no_change_branches,
+                span=span,
             )
-            phase = self._decision(
-                "merge_phase",
+            rebase.supersede(pr, now)
+            managed = decision["managed"]
+            managed_restack = False
+            if managed and task is not None:
+                admitted = rebase.intake(pr, now, lane="managed", span=task.task, clean=mergeable)
+                managed_restack = rebase.follow(
+                    "managed", now, pr, tracked=rebase.tracked_state(pr), admitted=admitted,
+                ) in ("contained", "pending")
+            orphan_restack = decision["restack_orphan"] and rebase.intake(
+                pr,
+                now,
+                lane="orphan",
+                span=span,
+                approved=approved,
+                held=held,
+                clean=mergeable,
+                busy=any(case.pr == pr.number for case in self.tasks.running()),
+            )
+            if (
+                orphan_restack
+                and task is None
+                and span is not None
+                and self._is_task_branch(pr.head_ref)
+                and rebase.restack_unassigned(span, pr, own, now, approved=approved)
+            ):
+                continue  # A publication invalidates the review and CI snapshot for this sweep.
+            # A known rewritten fork makes an unchanged head unsafe to land, even
+            # when policy refuses a restack or an earlier attempt could not preserve the patch.
+            rewritten_base = state == "open" and owned_base and approved and mergeable is True and rebase.rewritten(pr, now)
+            restacking = managed_restack or orphan_restack or rebase.pending(pr.number) or rewritten_base
+            landing = rebase.follow(
+                "landing", now, pr,
                 mode=config.merge_mode,
                 open=state == "open" and not pr.wip,
                 owned_base=owned_base,
@@ -1859,39 +1886,57 @@ class Supervising:
                 restacking=restacking,
                 approved=approved,
                 ci=ci_state,
+                legacy=False,
+                legacy_phase=None,
+                automatic=automatic,
+                mend=mend,
             )
             item = f"pr:{pr.number}"
-            self.service.store.record_pipeline_wait(config.id, item, phase, now)
-            # Every sweep, not only on a change: a merge the forge refused is tried again.
+            self.service.store.record_pipeline_wait(config.id, item, landing["phase"], now)
+            landed_here = False
             if (
-                phase == "merge_wait"
-                and can_land
+                "land" in landing["effects"]
+                and config.merge_mode == "auto"
+                and state == "open"
+                and owned_base
+                and not pr.wip
+                and pr.mergeable
+                and not held
+                and not restacking
                 and approved
                 and ci_state in GREEN
                 and pr.base_ref not in refresh_targets
                 and not self.refreshes.waiting_for_base(pr)
-                and pr.mergeable
-                and await self._maybe_merge(pr, ci_state, now)
+                and (merged := self._merge_if_current(pr, ci_state, now)) is not None
             ):
-                self.service.store.record_pipeline_wait(config.id, item, None, now)
-                self._retarget_children(pr, opened, tasks, assigned, own, now)
-                continue
-            before = self.records.signature(config.id, pr.number)
-            previous = json.loads(before) if before is not None else None
-            if previous and previous[0] in ("merged", "closed"):
-                continue  # Already told it ended.
-            same_head = previous is not None and previous[1] == pr.head_sha
-            warned = same_head and len(previous) > 5 and previous[5]
-            follow_unassigned = no_change or unassigned_approved
-            needs_attention = follow_unassigned and (mergeable is False or orphan_restack)
-            alert = needs_attention and not warned
-            # Remember the alert through an inconclusive merge check, until a clean check or a new head.
-            alerted = needs_attention or (warned and follow_unassigned and mergeable is None)
-            signature = json.dumps([state, pr.head_sha, mergeable, verdicts, ci_state, alerted])
-            if before == signature:
-                continue
-            if state == "merged":
+                pr, state, landed_here = merged, "merged", True
+                # A confirmed local merge releases its assignment even if the pin suppresses the notice.
                 await self._close_tasks_of(pr, now)
+                self.service.store.record_pipeline_wait(config.id, item, None, now)
+                if "retarget" in landing["effects"]:
+                    self._retarget_children(pr, selected_pulls, tasks, assigned, own, now)
+            before = self.records.signature(config.id, pr.number)
+            notice = rebase.follow(
+                "notice", now, pr,
+                previous=json.loads(before) if before else None,
+                state=state,
+                landed_here=landed_here,
+                head=pr.head_sha,
+                mergeable=mergeable,
+                verdicts=[list(verdict) for verdict in verdicts],
+                ci=ci_state,
+                managed=managed,
+                follow_orphan=decision["follow_orphan"],
+                orphan_restack=orphan_restack,
+                **self._prime_activity(),
+            )
+            if notice is None:
+                continue
+            if notice["close_tasks"] and pr.merged:
+                if not landed_here and "close_tasks" not in effects:
+                    await self._close_tasks_of(pr, now)
+                if pr.state == "closed" and pr.base_repo == config.repo:
+                    self.searches.on_pull_merged(pr.base_ref)
             said = f"#{pr.number} {pr.title} ({pr.head_ref} into {pr.base_ref}) is {state} at {pr.head_sha[:10]}" + (
                 f"; CI {ci_state}; "
                 + {True: "mergeable", False: "conflicts with its base", None: "mergeability is still being checked"}[
@@ -1912,37 +1957,28 @@ class Supervising:
                         landed = self.forgejo.branch_head(pr.base_ref)
                     except ForgejoError:
                         pass
-                said = (
-                    f"#{pr.number} {pr.title} ({pr.head_ref} into {pr.base_ref}) is merged at "
-                    f"{(landed or pr.head_sha)[:10]} (head {pr.head_sha[:10]})"
-                )
-            old_verdicts = {tuple(item) for item in previous[3]} if same_head else set()
-            terminal_ci = ci_state in GREEN + FAILING and (not same_head or ci_state != previous[4])
-            changes_requested = any(
-                verdict == "REQUEST_CHANGES" and (user, verdict) not in old_verdicts for user, verdict in verdicts
-            )
-            if alert:
+                if landed_here:
+                    said = (
+                        f"Merged #{pr.number} into {pr.base_ref}: approved at its head "
+                        f"{pr.head_sha[:10]} and CI {ci_state}."
+                    )
+                    if landed:
+                        said += f" It landed on it as {landed[:10]}."
+                else:
+                    said = (
+                        f"#{pr.number} {pr.title} ({pr.head_ref} into {pr.base_ref}) is merged at "
+                        f"{(landed or pr.head_sha)[:10]} (head {pr.head_sha[:10]})"
+                    )
+            if notice["alert"]:
                 if mergeable is True:
                     said += ". Its base history changed and it needs a restack"
                 said += (
                     f". Assign a restack with spawn_task {{pr: {pr.number}, base: {pr.base_ref}, …}} "
                     f"or close it with close_pull {{pr: {pr.number}, reason}} if it is obsolete."
                 )
-            ambient = self._decision(
-                "prime_event_ambient",
-                kind="pr_status",
-                state=state,
-                managed=managed,
-                follow_unassigned=follow_unassigned,
-                ci_state=ci_state,
-                has_verdicts=bool(verdicts),
-                changes_requested=changes_requested,
-                terminal_ci=terminal_ci,
-                mergeable=mergeable,
-                alert=alert,
-                **self._prime_activity(),
+            self.records.pr_status_event(
+                config.id, pr.number, json.dumps(notice["signature"]), said, now, ambient=notice["ambient"]
             )
-            self.records.pr_status_event(config.id, pr.number, signature, said, now, ambient=ambient)
 
     def _retarget_children(
         self,
@@ -1957,10 +1993,10 @@ class Supervising:
         config = self.config
         rebase = self.tasks.rebases
         if (
-            not config.rebase
-            or not config.rebase.automatic
-            or "mend" not in config.minions
+            not parent.merged
+            or not (config.rebase and config.rebase.automatic and "mend" in config.minions)
             or parent.base_ref not in own
+            or parent.base_ref == config.trusted_ref
             or parent.author != config.login
             or parent.base_repo != config.repo
             or parent.head_repo != config.repo
@@ -1974,6 +2010,7 @@ class Supervising:
                 row is None
                 or row.base != parent.head_ref
                 or number in busy
+                or self.service.store.pull_held(config.repo_key, number)
                 or not rebase.allowed(child)
                 or child.base_ref not in (parent.head_ref, parent.base_ref)
                 or config.policy.hold_label in child.labels
@@ -1984,7 +2021,11 @@ class Supervising:
             try:
                 if child.base_ref != parent.base_ref:
                     live = self.forgejo.pull(number)
-                    if not rebase.allowed(live) or (live.head_sha, live.base_ref) != (child.head_sha, child.base_ref):
+                    if (
+                        not rebase.allowed(live)
+                        or (live.head_sha, live.base_ref) != (child.head_sha, child.base_ref)
+                        or config.policy.hold_label in live.labels
+                    ):
                         continue
                     child = self.forgejo.edit_pull(number, base=parent.base_ref)
                 if child.base_ref != parent.base_ref:
@@ -2019,8 +2060,8 @@ class Supervising:
                 self._decision_bundle = bound.bundle
                 self._decision_host = FlowHost(bound.bundle)
             return self._decision_host.call(ref, record(**facts))
-        return _packaged_supervision().call(
-            {"kind": "function", "label": _SUPERVISION, "name": name},
+        return packaged_supervision()[1].call(
+            {"kind": "function", "label": SUPERVISION, "name": name},
             record(**facts),
         )
 
@@ -2044,8 +2085,8 @@ class Supervising:
         if (
             working
             or rebasing
-            or not self._decision(
-                "release_orphan_hold",
+            or not self.tasks.rebases.follow(
+                "hold", now, pr,
                 enabled=owns_label,
                 labelled=True,
                 owned_pull=owns_pull,
@@ -2066,23 +2107,25 @@ class Supervising:
             ambient=True,
         )
 
-    async def _maybe_merge(self, pr: PullRequest, ci_state: str, now: datetime) -> bool:
-        """Try to merge an approved, green and unheld pull request. True once it is merged."""
+    def _merge_if_current(self, pr: PullRequest, ci_state: str, now: datetime) -> PullRequest | None:
+        """Land the authorized snapshot and return confirmed facts, not a follow-up decision."""
         if self.service.store.pull_held(self.config.repo_key, pr.number):
-            return False
+            return None
         try:
             if not self._live_merge_approved(pr):
-                return False
+                return None
             # Compatibility may have required a Git fetch. Re-read the exact pair before landing it.
             live = self.forgejo.pull(pr.number)
             if (
                 (live.head_sha, live.base_sha, live.base_ref) != (pr.head_sha, pr.base_sha, pr.base_ref)
                 or live.state != "open"
+                or live.merged
+                or live.base_repo != self.config.repo
                 or live.wip
                 or not live.mergeable
                 or self.config.policy.hold_label in live.labels
             ):
-                return False
+                return None
             method = self.forgejo.default_merge_style()
             self.forgejo.merge(
                 pr.number,
@@ -2097,27 +2140,17 @@ class Supervising:
             if self.records.signature(self.config.id, -pr.number) != failure:
                 self.records.put_signature(self.config.id, -pr.number, failure)
                 self.records.event(self.config.id, failure, now)
-            return False
+            return None
         record_host_merge(self.service.web_store.topics, self.config, self.forgejo, live, now, method=method)
-        self.service.notify_review_merge(pr)
-        # Where it landed too: a squash merge makes a new commit, which the head never appears in.
-        try:
-            landed = self.forgejo.branch_head(pr.base_ref)
-        except ForgejoError:
-            landed = None
-        self.records.event(
-            self.config.id,
-            f"Merged #{pr.number} into {pr.base_ref}: approved at its head "
-            f"{pr.head_sha[:10]} and CI {ci_state}." + (f" It landed on it as {landed[:10]}." if landed else ""),
-            now,
-        )
-        await self._close_tasks_of(pr, now)
-        self.records.put_signature(self.config.id, pr.number, json.dumps(["merged", pr.head_sha, True, [], ci_state]))
-        return True
+        self.service.notify_review_merge(live)
+        # The 204 confirms the merge, even if Forgejo has not published its commit SHA yet.
+        return replace(live, state="closed", merged=True)
 
     def _live_merge_approved(self, pr: PullRequest) -> bool:
         cases, config = self.service.store, self.config
         reviews = [review for review in self.forgejo.reviews(pr.number) if review.user != pr.author]
+        if _has_native_objection(pr, reviews):
+            return False
         equivalents = cases.equivalent_heads(config.repo_key, pr.number, pr.head_sha) if reviews else set()
 
         compatible: dict[int, bool] = {}
@@ -2146,29 +2179,38 @@ class Supervising:
         return approved() and (select is None or approved(select))
 
     async def _close_tasks_of(self, pr: PullRequest, now: datetime) -> None:
-        """A merged pull request finishes the task that opened it, and any it was handed to."""
-        job, opened_by = self.config.id, self._task_of(pr.head_ref)
-        mine = [
-            row
-            for row in self.records.tasks(job)
-            if row.task == opened_by
-            or row.pr == pr.number
-            or any(case.pr == pr.number for case in self.tasks.cases.for_span(job, row.task))
-        ]
-        spans = {row.task for row in mine}
-        detail = f"#{pr.number} merged into {pr.base_ref}"
-        self.tasks.rebases.cancel_pull(pr.number, now)
+        """Reconcile local resources for a confirmed terminal pull, not for its branch name alone."""
+        config = self.config
+        if pr.state != "closed" or pr.base_repo != config.repo:
+            return
+        job = config.id
+        origin = self._task_of(pr.head_ref) if pr.head_repo == config.repo and pr.author == config.login else None
+        mine = []
+        for row in self.records.tasks(job):
+            if row.pr is not None:
+                if row.pr == pr.number:
+                    mine.append(row)
+                continue  # A current explicit assignment outranks branch or historical case evidence.
+            cases = self.tasks.cases.for_span(job, row.task)
+            if any(case.pr == pr.number for case in cases) or (
+                row.task == origin
+                and row.base == pr.base_ref
+                and any(case.branch == pr.head_ref and case.pr is None for case in cases)
+            ):
+                mine.append(row)
+        active = {row.task for row in mine if row.state == "open"}
+        detail = f"#{pr.number} merged into {pr.base_ref}" if pr.merged else f"#{pr.number} closed without merging"
+        self.tasks.rebases.cancel_pull(pr.number, now, detail=detail)
         for case in self.tasks.running():
-            if case.span in spans or case.pr == pr.number:
+            if case.pr == pr.number or (case.pr is None and case.span in active):
                 await self.service.close(case.activation_id, "no_change", now, detail=detail)
         for row in mine:
-            self.tasks.clear_wip(row.task)
             if row.state == "open":
-                self.records.close_task(self.config.id, row.task, "merged", detail, now)
-        if mine and not any(row.state in ("open", "merged") for row in mine):
+                self.tasks.clear_wip(row.task)
+                self.records.close_task(job, row.task, "merged" if pr.merged else "stopped", detail, now)
+        if pr.merged and mine and not any(row.state in ("open", "merged") for row in mine):
             # Stopped while its pull request was open, which merged anyway: that is the run's merge.
-            self.records.merged_after_close(self.config.id, mine[-1].task, detail, now)
-        self.searches.on_pull_merged(pr.base_ref)
+            self.records.merged_after_close(job, mine[-1].task, detail, now)
 
     def _rerun_ci(self, payload: dict[str, Any], own: set[str], now: datetime) -> str:
         config = self.config
@@ -2423,8 +2465,10 @@ class Supervising:
             if row is None:
                 raise ValueError(f"#{pr.number} needs an existing assignment before it can be rebased")
             base = self.forgejo.branch_head(pr.base_ref)
-            if not base:
-                raise ValueError("pull request base is unavailable")
+            if not base or base != pr.base_sha:
+                raise ValueError("pull request and branch tip do not agree on the base")
+            if not self.tasks.rebases.intake(pr, now, lane="managed", span=row.task, requested=True):
+                raise ValueError("the pinned follow policy declined this rebase request")
             self._link_plan_pull(pr.number, root_id)
             operation = self.tasks.rebases.remember(row.task, pr, base, now, requested=True)
             return f"rebase of #{pr.number} at {pr.head_sha[:10]} onto {base[:10]} is {operation.state}"

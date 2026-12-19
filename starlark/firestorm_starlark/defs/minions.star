@@ -178,7 +178,10 @@ mend_minion = storm.rule(
         "wip",
     ]},
     roles = {"mender": ["mender"], "resolver": ["rebase_ref", "resolver"]},
-    decisions = {"turn": storm.machine_ref("//projects/firestorm/defs:mend_turn.star", "mend_turn")},
+    decisions = {
+        "turn": storm.machine_ref("//projects/firestorm/defs:mend_turn.star", "mend_turn"),
+        "follow": storm.function("//projects/firestorm/defs:supervision.star", "supervisor_follow_v1"),
+    },
 )
 
 prime = storm.rule(
@@ -226,6 +229,7 @@ prime = storm.rule(
     template = True,
     decisions = {
         "catch_up": storm.machine_ref("//projects/firestorm/defs:catch_up.star", "catch_up_v2"),
+        "follow": storm.function("//projects/firestorm/defs:supervision.star", "supervisor_follow_v1"),
         "merge_phase": storm.function("//projects/firestorm/defs:supervision.star", "merge_phase"),
         "prime_event_ambient": storm.function("//projects/firestorm/defs:supervision.star", "prime_event_ambient"),
         "release_orphan_hold": storm.function("//projects/firestorm/defs:supervision.star", "release_orphan_hold"),

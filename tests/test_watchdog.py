@@ -280,8 +280,12 @@ def test_a_pull_request_merged_after_its_task_was_stopped_is_still_the_runs_merg
     rig.ask(head, "stop_task", task=1, reason="superseded")
     rig.tick(70)
     assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "stopped"
-    rig.forgejo.pulls[1401] = pull(1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude")
+    repo = rig.service.config.repo
+    rig.forgejo.pulls[1401] = pull(
+        1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude", head_repo=repo, base_repo=repo
+    )
     rig.tick(80)
+    assert rig.service.work.records.task("sv-netauth", 1).pr == 1401
     rig.forgejo.pulls[1401] = replace(rig.forgejo.pulls[1401], state="closed", merged=True)
     rig.tick(90)
     row = rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1)

@@ -29,6 +29,7 @@ from firestorm.watch.mend_policy import (
     REBASE,
     MendDecision,
     MendView,
+    PendingRebase,
     RepairPull,
     Verdict,
     branch,
@@ -185,7 +186,9 @@ class Mending:
         # Don't revive a reviewer's older verdict by dropping a checked snapshot before selection.
         return [review for review in selected.values() if self._review_applies(pr, review)]
 
-    def _repair_pulls(self, span: Span, opened: list[PullRequest], now: datetime) -> list[RepairPull]:
+    def _repair_pulls(
+        self, span: Span, opened: list[PullRequest], now: datetime,
+    ) -> tuple[list[RepairPull], PendingRebase | None]:
         """Every pull request that set out to repair this span: the open ones the forge
         shows on the span's branch, and the ones earlier menders reported, as they are now.
         An open one is read in full: its reviews, its CI and whether it merges cleanly."""
@@ -196,6 +199,7 @@ class Mending:
         for case in self.cases.for_span(self.config.id, span.id):
             if case.pr and case.pr not in found:
                 found[case.pr] = self.forgejo.pull(case.pr)
+        pending = self.rebases.queued(span.id, found, now)
         pulls = []
         for pr in sorted(found.values(), key=lambda pr: pr.number):
             state = "merged" if pr.merged else "open" if pr.state == "open" else "closed"
@@ -228,12 +232,13 @@ class Mending:
                     head_seen_at=self.service.store.observe_head(self.config.id, pr.number, pr.head_sha, now),
                 )
                 if self.config.kind == SUPERVISE and self.config.rebase and self._is_repair(pr, {self.base(span)}):
-                    state_at_head = self.rebases.tracked_state(pr)
-                    if state_at_head in ("contained", "escalated"):
-                        seen["restack"] = state_at_head
-                    elif state_at_head in (None, "pending", "stale") and self.rebases.automatic(pr, now):
+                    admitted = self.rebases.intake(pr, now, lane="managed", span=span.id, clean=seen["mergeable"])
+                    tracked = self.rebases.tracked_state(pr)
+                    restack = self.rebases.follow("managed", now, pr, tracked=tracked, admitted=admitted)
+                    if admitted and restack == "pending":
                         self.rebases.remember(span.id, pr, pr.base_sha, now)
-                        seen["restack"] = "pending"
+                    if restack in ("contained", "escalated") or (admitted and restack == "pending"):
+                        seen["restack"] = restack
             pulls.append(
                 RepairPull(
                     number=pr.number,
@@ -243,7 +248,7 @@ class Mending:
                     **seen,
                 )
             )
-        return pulls
+        return pulls, pending
 
     def _attribute_ci(self, pr: PullRequest, triage: TriageResult) -> TriageResult:
         if not triage.failed_targets:
@@ -300,10 +305,11 @@ class Mending:
         self._record_effect(span, decision.head_sha, entry, decision, now)
         return decision
 
-    def _turn(self, span: Span, pulls: list[RepairPull], cases: list[MendView], now: datetime) -> MendDecision:
+    def _turn(
+        self, span: Span, pulls: list[RepairPull], pending: PendingRebase | None, cases: list[MendView], now: datetime,
+    ) -> MendDecision:
         config = self.config
         chart = self.service.bound.turn_chart
-        pending = self.rebases.queued(span.id, pulls, now)
         applied = set()
         while True:
             decision = decide(span, pulls, cases, now=now, policy=config.policy, pending_rebase=pending, chart=chart)
@@ -419,9 +425,9 @@ class Mending:
             )
             scope_gate = decision is not None
             if decision is None:
-                pulls = self._repair_pulls(span, opened, now)
+                pulls, pending = self._repair_pulls(span, opened, now)
                 cases = self.cases.views(config.id, span.id)
-                decision = self._turn(span, pulls, cases, now)
+                decision = self._turn(span, pulls, pending, cases, now)
             observations.append(
                 {
                     "span": span.id,
@@ -673,7 +679,7 @@ class Mending:
             config.rebase is not None
             and (automatic or decision.requested_rebase)
             and fetched.base_sha == pr.base_sha
-            and self.rebases.allowed(pr)
+            and self.rebases.intake(pr, now, lane="managed", span=span.id, requested=decision.requested_rebase)
         )
 
         def route(*, restack_unavailable: bool = False) -> MendDecision:
