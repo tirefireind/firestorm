@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,17 @@ if TYPE_CHECKING:
     from firestorm.store import Store
 
 MAX_BODY_BYTES = 1024 * 1024
+_EVENT_HEADER = re.compile(r"[a-zA-Z0-9_.-]{1,80}")
+
+
+def _event_headers(headers: Headers) -> dict[str, str]:
+    """Persist bounded event names only, never credentials or arbitrary HTTP headers."""
+    found = {}
+    for key in ("x-forgejo-event", "x-gitea-event", "x-github-event"):
+        values = headers.getlist(key)
+        if len(values) == 1 and _EVENT_HEADER.fullmatch(values[0]):
+            found[key] = values[0]
+    return found
 
 
 def _reconciled_bundle(instance: Path, project: dict[str, Any]) -> Bundle | None:
@@ -116,6 +128,7 @@ async def accept(request: Request, store: Store, instance: Path, bound: WebhookB
             source=bound.source,
             manifest_id=bound.manifest_id,
             payload=body,
+            headers=_event_headers(request.headers),
         )
     except sqlite3.Error:
         return JSONResponse({"error": "webhook receipt unavailable"}, status_code=503)

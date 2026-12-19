@@ -438,11 +438,14 @@ class ReviewRepairs:
                 repo, row.pr_number, row.repair, facts=facts, decision=decision, validated_base_sha=validated_base,
             )
 
-    def observe_owner(self, pr: PullRequest) -> str | None:
-        config = self.watch.config
-        return self.watch.cases.observe_pr_owner(
-            self.service.web_store, config.repo_key, config.repo, pr,
-        )
+    def observe_owner(self, pr: PullRequest, *, now: datetime | None = None) -> str | None:
+        config, web = self.watch.config, self.service.web_store
+        if now is not None and (pr.merged or pr.state != "open") and pr.base_repo == config.repo:
+            if owner := web.q.pr_owner(repo=config.repo_key, pr_number=pr.number):
+                if web.observe_owned_pr(config.repo_key, pr, watch_id=None if config.dry_run else config.id, now=now):
+                    commands.wake_dispatcher(self.service.instance_root)
+                return owner.owner_job_id
+        return self.watch.cases.observe_pr_owner(web, config.repo_key, config.repo, pr)
 
     def _reconcile_snapshot(self, row: Any, pr: PullRequest | None) -> bool:
         web, config = self.service.web_store, self.watch.config
@@ -491,7 +494,7 @@ class ReviewRepairs:
         for owned in web.q.open_owned_prs(repo=config.repo_key).fetchall():
             if owned.pr_number not in observed:
                 pr = self.watch.forgejo.pull(owned.pr_number)
-                web.observe_owned_pr(config.repo_key, pr)
+                self.observe_owner(pr, now=now)
                 observed[owned.pr_number] = pr
         if not config.dry_run:
             self._resume(observed, deferred)
@@ -569,7 +572,7 @@ class ReviewRepairs:
                 continue
             pr = self.watch.forgejo.pull(row.pr_number)
             if (pr.head_repo, pr.base_repo) == (config.repo, config.repo):
-                web.observe_owned_pr(config.repo_key, pr)
+                self.observe_owner(pr, now=now)
             if self._reconcile_snapshot(row, pr) and (
                 not pr.wip and not hold(pr, now=now, policy=config.policy)[1]
                 and not self.watch.cases.pull_held(config.repo_key, pr.number)

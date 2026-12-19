@@ -512,11 +512,24 @@ def test_the_verdict_is_posted_bound_to_the_reviewed_commit_and_the_runner_is_st
     assert len(rig.forgejo.posted) == 1
 
 
-def register_chat(rig: Rig, job: str = "change-team", *, status: str = "running") -> str:
+def register_chat(rig: Rig, job: str = "change-team", *, status: str = "running", bounded: bool = False) -> str:
     rig.web.register_conversation_config(
-        job, "Repair my stack", "implementer", defaults={},
-        options=dict(forge="https://forge", repo="o/r", clone="ssh://forge/o/r.git", login="claude",
-                     credential="env:AUTHOR", role="supervisor", interactive=True, goal="Repair my stack", minions=[]),
+        job,
+        "Repair my stack",
+        "implementer",
+        defaults={},
+        bounded=bounded,
+        options=dict(
+            forge="https://forge",
+            repo="o/r",
+            clone="ssh://forge/o/r.git",
+            login="claude",
+            credential="env:AUTHOR",
+            role="supervisor",
+            interactive=True,
+            goal="Repair my stack",
+            minions=[],
+        ),
     )
     session = f"{job}-session"
     rig.web.register_activation(activation_id=session, job_id=job, role="implementer",
@@ -525,6 +538,82 @@ def register_chat(rig: Rig, job: str = "change-team", *, status: str = "running"
         rig.runners.summaries[session] = {"agent_phase": "settled", "is_streaming": False}
         rig.runners.prompts[session] = "Review repairs"  # The installed receiver has completed its handshake.
     return session
+
+
+def test_owned_pr_ci_status_wakes_once_per_current_failing_head(tmp_path: Path) -> None:
+    pr = pull(70)
+    rig = Rig(tmp_path, [pr], every_seconds=300)
+    owner, repo = "change-team", "https://forge/o/r"
+    session = register_chat(rig, owner)
+    rig.web.register_pr_ownership(repo, pr, owner)
+
+    def trigger(at: int) -> int:
+        rig.web.submit_watch_trigger("cl-review", source="ingress:forgejo", retry=[pr.number])
+        assert not rig.tick(at)["sweep"]["error"]
+        return rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=at))[0]
+
+    rig.forgejo.set_commit_status(pr.head_sha, context="firestorm/review", state="failure", description="Review")
+    assert trigger(0) == 0  # Passing CI and a Firestorm projection are not failing checks.
+    rig.forgejo.set_commit_status(
+        pr.head_sha,
+        context="actions/test",
+        state="failure",
+        description="Failed",
+        target_url=f"{repo}/actions/runs/93",
+    )
+    assert trigger(1) == 1
+    [notice] = rig.web.pending_session_messages(session)
+    assert f"PR #{pr.number} at {pr.head_sha[:12]}: actions/test (failure); Forgejo Actions runs: #93" in notice.message
+    assert rig.web.claim_agent_wake_message(notice.idempotency_key, session)
+    assert rig.web.finish_session_message_delivery(notice.idempotency_key, "accepted", session_id=session)
+    assert not rig.web.finish_session_message_delivery(notice.idempotency_key, "accepted", session_id=session)
+    assert trigger(2) == trigger(3) == 0
+    assert not rig.web.pending_session_messages(session)
+    feed = read_events(rig.web, rig.tmp_path / "dispatch.sqlite3", EventFilters(job_id=owner))["events"]
+    [wake] = [row for row in feed if row["source"] == "pr_owner_wake"]
+    assert (wake["detail"]["event_kind"], wake["detail"]["head_sha"]) == ("ci_failure", pr.head_sha)
+
+    live = replace(pr, head_sha=sha(701))
+    rig.forgejo.pulls[pr.number] = live
+    assert trigger(4) == 0  # The old failing SHA does not follow the PR to its next head.
+    rig.forgejo.ci_states[live.head_sha] = "error"
+    assert trigger(5) == 1
+    [next_notice] = rig.web.pending_session_messages(session)
+    assert next_notice.idempotency_key != notice.idempotency_key
+    # A push arrives before pickup: do not deliver an unclaimed notice for a superseded head.
+    rig.forgejo.pulls[pr.number] = replace(live, head_sha=sha(702))
+    assert trigger(6) == 0
+    assert not rig.web.pending_session_messages(session)
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_terminal_pr_wakes_parked_bounded_owner_even_before_first_review(tmp_path: Path, merged: bool) -> None:
+    pr = pull(70)
+    terminal = replace(pr, state="closed", merged=merged)
+    rig = Rig(tmp_path, [terminal], every_seconds=30)
+    owner, repo = "change-team", "https://forge/o/r"
+    old = register_chat(rig, owner, bounded=True)
+    rig.web.q.set_session_status(id=old, status="hibernated", ended_at=NOW.isoformat())
+    rig.web.db.commit()
+    rig.web.register_pr_ownership(repo, pr, owner)
+    rig.tick(0)
+    assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number).state == ("merged" if merged else "closed")
+    assert rig.web.fire_due_agent_wakes(owner, NOW) == (0, True)
+    assert not rig.web.pending_session_messages(old)
+    assert rig.web.conversation(owner)["state"] == "running"
+
+    rig.web.register_activation(
+        activation_id="resumed", job_id=owner, role="implementer", task_ref=f"goal:{owner}", tasking="Repair my stack"
+    )
+    assert rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=1)) == (1, False)
+    [notice] = rig.web.pending_session_messages("resumed")
+    assert ("merged into trunk" if merged else "closed without merging") in notice.message
+    assert rig.web.claim_agent_wake_message(notice.idempotency_key, "resumed")
+    assert rig.web.finish_session_message_delivery(notice.idempotency_key, "accepted", session_id="resumed")
+    rig.tick(30)
+    assert rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=30)) == (0, False)
+    assert not rig.web.pending_session_messages("resumed")
+    assert rig.web.conversation(owner)["state"] == "running"  # The helper gets to call finish.
 
 
 def test_pr_ownership_is_durable_and_not_inferred_from_names_or_forks(tmp_path: Path) -> None:

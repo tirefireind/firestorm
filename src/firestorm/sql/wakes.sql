@@ -36,6 +36,35 @@ CREATE TABLE agent_notification (
 );
 CREATE INDEX unread_agent_notifications ON agent_notification (created_at) WHERE read_at IS NULL;
 
+-- name: migration_0026_pr_status_wakes#
+ALTER TABLE agent_wake ADD COLUMN pr_status TEXT;
+
+-- name: insert-pr-status-wake!
+INSERT INTO agent_wake (id, job_id, conversation_id, session_id, wake_key, wake_at, reason, state, pr_status)
+SELECT :id, c.job_id, c.id, s.id, :id, :wake_at, :reason, 'pending', :pr_status
+FROM conversation AS c
+JOIN job AS j ON j.id = c.job_id
+JOIN agent_session AS s ON s.job_id = c.job_id AND s.task_ref = 'goal:' || c.job_id
+WHERE c.job_id = :job_id AND j.state IN ('running', 'paused', 'needs_owner')
+ORDER BY s.rowid DESC LIMIT 1
+ON CONFLICT (id) DO NOTHING;
+
+-- name: superseded-pr-wakes
+SELECT id FROM agent_wake
+WHERE job_id = :job_id AND state IN ('pending', 'fired') AND pr_status IS NOT NULL
+    AND (:auto_close OR (
+        json_extract(pr_status, '$.event_kind') = 'ci_failure'
+        AND json_extract(pr_status, '$.forge') || '/' || json_extract(pr_status, '$.repo') = :repo
+        AND json_extract(pr_status, '$.pr') = :pr
+        AND (:state != 'open' OR json_extract(pr_status, '$.head_sha') != :head_sha)
+    ))
+    AND (state = 'pending' OR EXISTS (
+        SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || agent_wake.id AND status = 'queued'
+    ));
+
+-- name: reject-unclaimed-pr-wake!
+UPDATE session_message SET status = 'rejected' WHERE idempotency_key = :idempotency_key AND status = 'queued';
+
 -- name: agent-wake?
 SELECT * FROM agent_wake WHERE id = :id;
 
@@ -45,12 +74,12 @@ VALUES (:id, :job_id, :conversation_id, :session_id, :wake_key, :wake_at, :reaso
 
 -- name: replace-pending-agent-wake!
 UPDATE agent_wake SET state = 'cancelled'
-WHERE job_id = :job_id AND wake_key = :wake_key AND state = 'pending';
+WHERE job_id = :job_id AND wake_key = :wake_key AND state = 'pending' AND pr_status IS NULL;
 
 -- name: cancel-agent-wake!
 -- Prefer an exact ID (including a retired ID) over an identically named key.
 UPDATE agent_wake SET state = 'cancelled'
-WHERE job_id = :job_id AND state = 'pending' AND id = COALESCE(
+WHERE job_id = :job_id AND state = 'pending' AND pr_status IS NULL AND id = COALESCE(
     (SELECT id FROM agent_wake WHERE job_id = :job_id AND id = :key),
     (SELECT id FROM agent_wake WHERE job_id = :job_id AND wake_key = :key AND state = 'pending')
 );
@@ -69,7 +98,7 @@ SELECT 1 AS found FROM agent_wake WHERE job_id = :job_id AND state = 'pending' L
 
 -- name: pending-agent-wakes
 SELECT id, wake_key AS key, wake_at, reason FROM agent_wake
-WHERE job_id = :job_id AND state = 'pending'
+WHERE job_id = :job_id AND state = 'pending' AND pr_status IS NULL
 ORDER BY wake_at, id;
 
 -- name: due-agent-wakes
@@ -84,7 +113,7 @@ WITH due AS (
     WHERE s.job_id = :job_id AND s.status = 'archived' AND m.status = 'queued'
         AND m.idempotency_key GLOB 'agent-wake:*' AND w.state = 'fired'
 )
-SELECT w.id, w.wake_key, w.wake_at, w.reason, w.conversation_id, w.state,
+SELECT w.id, w.wake_key, w.wake_at, w.reason, w.conversation_id, w.state, w.pr_status,
        origin.status AS origin_status, origin.task_ref = 'goal:' || w.job_id AS is_head,
        CASE WHEN origin.status = 'running' THEN origin.id ELSE (
            SELECT s.id FROM agent_session AS s

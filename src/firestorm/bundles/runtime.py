@@ -29,11 +29,12 @@ def call(args, paths):
 """
 
 _HARNESS = """
-def replay(values, paths, results, legacy):
+def replay(values, paths, results, legacy, webhook):
     event, attrs, resources = _restore(values, paths)
     actors = {}
     publications = []
     completions = []
+    webhook_effects = []
 
     def spawn_actor(key, actor, inputs = {}, deadline = None, retry = None):
         if key in actors:
@@ -58,16 +59,29 @@ def replay(values, paths, results, legacy):
     def done(result):
         completions.append(result)
 
+    def trigger_watch(watch, retry = []):
+        webhook_effects.append({"action": "trigger_watch", "watch": watch, "retry": retry})
+
+    def wake_pr_owner(watch, event_kind, pr = None):
+        # This is an observation request, never permission to prompt from a payload.
+        webhook_effects.append({"action": "wake_pr_owner", "watch": watch, "event_kind": event_kind, "pr": pr})
+
+    actions = dict(spawn_actor = spawn_actor, await_all = await_all, done = done)
+    if webhook:
+        actions.update(trigger_watch = trigger_watch, wake_pr_owner = wake_pr_owner)
     item = event.get("pr", {})
     _entry(struct(
         event = event,
         args = struct(**event.get("args", {})),
         attr = attrs if legacy else struct(**attrs),
         resources = struct(**resources),
-        actions = struct(spawn_actor = spawn_actor, await_all = await_all, done = done),
+        actions = struct(**actions),
         item = struct(post = post, **item),
     ))
-    return {"actors": actors, "publications": publications, "completions": completions}
+    plan = {"actors": actors, "publications": publications, "completions": completions}
+    if webhook:
+        plan["webhook_effects"] = webhook_effects
+    return plan
 """
 
 
@@ -179,13 +193,14 @@ class FlowHost:
         results: dict[str, Any],
         *,
         resources: dict[str, Any] | None = None,
+        webhook: bool = False,
     ) -> dict[str, Any]:
         if self.implementation is None:
             raise FlowError("flow replay requires a bundled implementation")
         module = self._module(self.implementation)
         tracking = self._waiting.set(None)
         try:
-            plan = module.call("replay", *_packed([event, attrs, resources or {}]), results, self.legacy)
+            plan = module.call("replay", *_packed([event, attrs, resources or {}]), results, self.legacy, webhook)
             suspended = False
         except sl.StarlarkError as exc:
             plan = self._waiting.get()

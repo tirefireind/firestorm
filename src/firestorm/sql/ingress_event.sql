@@ -19,9 +19,12 @@ CREATE TABLE ingress_event (
 CREATE INDEX ingress_event_by_source ON ingress_event (project, forge, source, id);
 CREATE INDEX ingress_event_pending ON ingress_event (id) WHERE completed_at IS NULL;
 
+-- name: migration-ingress-event-headers#
+ALTER TABLE ingress_event ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}';
+
 -- name: record-ingress-event<!
-INSERT INTO ingress_event (project, forge, source, manifest_id, received_at, payload)
-VALUES (:project, :forge, :source, :manifest_id, :received_at, :payload);
+INSERT INTO ingress_event (project, forge, source, manifest_id, received_at, payload, headers_json)
+VALUES (:project, :forge, :source, :manifest_id, :received_at, :payload, :headers_json);
 
 -- name: ingress-events-after
 SELECT * FROM ingress_event

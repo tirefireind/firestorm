@@ -70,24 +70,21 @@ def _source_jobs(web_store: Store, dispatch: DispatchStore | None = None) -> lis
     )
 
 
-async def _sleep_or_wake(wake_file: Path, interval: float) -> None:
-    """Sleep up to `interval` seconds, returning early within ~0.25s if `wake_file` is touched."""
+def _wake_version(wake_file: Path) -> int:
     try:
-        before = wake_file.stat().st_mtime_ns
+        return wake_file.stat().st_mtime_ns
     except OSError:
-        before = 0
+        return 0
+
+
+async def _sleep_or_wake(wake_file: Path, interval: float, before: int) -> None:
+    """Honor signals during the preceding tick as well as while sleeping."""
     deadline = asyncio.get_running_loop().time() + interval
-    while True:
+    while _wake_version(wake_file) == before:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             return
         await asyncio.sleep(min(0.25, remaining))
-        try:
-            after = wake_file.stat().st_mtime_ns
-        except OSError:
-            after = 0
-        if after != before:
-            return
 
 
 def _register_applied_jobs(web_store: Store, instance_root: Path) -> None:
@@ -190,7 +187,9 @@ async def _run(args: argparse.Namespace) -> int:
             last_reconcile = 0.0
             last_maintenance: float | None = None
             loop = asyncio.get_running_loop()
+            wake_file = instance_root / "dispatch.wake"
             while True:
+                wake_version = _wake_version(wake_file)
                 tanks.tick()
                 now_mono = loop.time()
                 if last_maintenance is None or now_mono - last_maintenance >= 3600.0:
@@ -299,7 +298,7 @@ async def _run(args: argparse.Namespace) -> int:
                             return 1
                 if args.once:
                     return 0
-                await _sleep_or_wake(instance_root / "dispatch.wake", args.interval)
+                await _sleep_or_wake(wake_file, args.interval, wake_version)
         finally:
             if not args.once:
                 stop_directions.set()
