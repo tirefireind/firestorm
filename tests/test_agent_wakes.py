@@ -73,6 +73,80 @@ def rig(tmp_path, monkeypatch):
         yield runtime, client, path
 
 
+@pytest.mark.parametrize("tail", [b"", b'{"sequence":3,"payload":"' + b"x" * 10_000])
+def test_caught_up_runner_replay_reads_only_the_journal_tail(rig, monkeypatch, tail):
+    runtime, _, _ = rig
+    path = runtime.runner_root / ORIGIN / "events.jsonl"
+    journal = EventJournal(path, ORIGIN)
+    for size in (200_000, 25):
+        event = journal.append({"type": "journal_test", "payload": "a" * size})
+        runtime.store.append_runner_event(ORIGIN, event)
+    with path.open("ab") as stream:
+        stream.write(tail)
+
+    orig_open = Path.open
+    read_sizes = []
+
+    class TailReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.stream.close()
+
+        def __iter__(self):
+            pytest.fail("caught-up journal was scanned from the beginning")
+
+        def seek(self, offset):
+            assert offset > 0
+            return self.stream.seek(offset)
+
+        def read(self, count):
+            read_sizes.append(count)
+            return self.stream.read(count)
+
+    def open_tail(candidate, *args, **kwargs):
+        stream = orig_open(candidate, *args, **kwargs)
+        if candidate != path:
+            return stream
+        reader = TailReader()
+        reader.stream = stream
+        return reader
+
+    monkeypatch.setattr(Path, "open", open_tail)
+    runtime._replay_runner_journal(ORIGIN)
+    stat = path.stat()
+    assert 0 < sum(read_sizes) < 20_000
+    assert runtime.journal_stamps[ORIGIN] == (2, stat.st_size, stat.st_mtime_ns)
+    read_sizes.clear()
+    runtime._replay_runner_journal(ORIGIN)
+    assert not read_sizes
+
+
+def test_runner_replay_drains_only_complete_records(rig):
+    runtime, _, _ = rig
+    path = runtime.runner_root / ORIGIN / "events.jsonl"
+    journal = EventJournal(path, ORIGIN)
+    runtime._replay_runner_journal(ORIGIN)
+    assert runtime.journal_stamps[ORIGIN][0:2] == (0, 0)
+
+    first = journal.append({"type": "journal_test"})
+    runtime.store.append_runner_event(ORIGIN, first)
+    # The last complete record itself spans several tail blocks.
+    journal.append({"type": "journal_test", "payload": "a" * 20_000})
+    with path.open("ab") as stream:
+        stream.write(json.dumps({"sequence": 3, "activation_id": ORIGIN, "type": "journal_test"}).encode())
+    runtime._replay_runner_journal(ORIGIN)
+    assert runtime.store.session(ORIGIN)["runner_cursor"] == 2
+    assert runtime.journal_stamps[ORIGIN][0] == 2
+
+    # A valid JSON value isn't committed by the journal until its terminating newline arrives.
+    with path.open("ab") as stream:
+        stream.write(b"\n")
+    runtime._replay_runner_journal(ORIGIN)
+    assert runtime.store.session(ORIGIN)["runner_cursor"] == 3
+
+
 @pytest.fixture
 def resident_mender(rig):
     runtime, _, _ = rig

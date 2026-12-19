@@ -8,7 +8,30 @@ import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+
+def last_complete_line(stream: BinaryIO, size: int) -> bytes | None:
+    """Read the last newline-terminated record within a snapshot of an append-only file."""
+    end = None
+    offset = size
+    while offset:
+        start = max(0, offset - 8192)
+        stream.seek(start)
+        block = stream.read(offset - start)
+        newline = block.rfind(b"\n")
+        if end is None and newline != -1:
+            end = start + newline
+            newline = block.rfind(b"\n", 0, newline)
+        if end is not None and newline != -1:
+            begin = start + newline + 1
+            stream.seek(begin)
+            return stream.read(end - begin)
+        offset = start
+    if end is None:
+        return None
+    stream.seek(0)
+    return stream.read(end)
 
 
 def retired_command_outcomes(path: Path, activation_id: str, command_ids: set[str]) -> dict[str, str] | None:

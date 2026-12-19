@@ -108,15 +108,19 @@ def clean_exited_sessions(instance_root: Path, before_owners: dict[int, str], af
     return clean
 
 
-def sqlite_health(path: Path, *, database: Database) -> None:
+def sqlite_health(path: Path, *, database: Database, quick_check: bool = False) -> None:
     with closing(read_only(path, database=database)) as db:
-        if HealthQueries(db).quick_check().quick_check != "ok":
+        health = HealthQueries(db)
+        health.schema_version()
+        if quick_check and health.quick_check().quick_check != "ok":
             raise RuntimeError(f"SQLite quick_check failed: {path}")
 
 
-def cursors(web_state: Path, dispatch_state: Path) -> tuple[dict[str, int], dict[str, int]]:
-    sqlite_health(web_state, database="web")
-    sqlite_health(dispatch_state, database="dispatch")
+def cursors(
+    web_state: Path, dispatch_state: Path, *, quick_check: bool = False
+) -> tuple[dict[str, int], dict[str, int]]:
+    sqlite_health(web_state, database="web", quick_check=quick_check)
+    sqlite_health(dispatch_state, database="dispatch", quick_check=quick_check)
     with closing(read_only(web_state, database="web")) as db:
         web = {row.id: row.runner_cursor for row in ConsoleQueries(db).session_cursors().fetchall()}
     return web, {}
@@ -224,6 +228,7 @@ def main() -> None:
     parser.add_argument("--component", choices=("web", "dispatch", "both"), default="both")
     parser.add_argument("--job", action="append", default=[], help="job IDs whose WebSocket feeds should be checked")
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--quick-check", action="store_true", help="also scan both databases for integrity errors")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     root = Path(config["instance_root"])
@@ -235,7 +240,7 @@ def main() -> None:
     before_processes = protected_processes(socket, before_owners)
     if len(before_processes) < 3:
         raise RuntimeError("expected a hold pane and an active runner with a Pi child")
-    before_cursors = cursors(web_state, dispatch_state)
+    before_cursors = cursors(web_state, dispatch_state, quick_check=args.quick_check)
     http_healthy(args.url)
     websocket_healthy(args.url, job_ids)
     components = ("web", "dispatch") if args.component == "both" else (args.component,)
@@ -251,7 +256,7 @@ def main() -> None:
             raise RuntimeError(f"unexpected service PID transition after {component} restart")
         after_owners: dict[int, str] = {}
         after_processes = protected_processes(socket, after_owners)
-        after_cursors = cursors(web_state, dispatch_state)
+        after_cursors = cursors(web_state, dispatch_state, quick_check=args.quick_check)
         clean_exits = clean_exited_sessions(root, before_owners, after_owners)
         verify_survival(
             before_processes,

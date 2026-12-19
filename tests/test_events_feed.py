@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from threading import Event, get_ident
 from urllib.parse import urlencode
 
 import pytest
@@ -37,7 +38,7 @@ def test_compaction_activity(event, phase, label):
     assert activity_for_event(event) == {"phase": phase, "label": label}
 
 
-def get(path, **query):
+async def get_async(path, **query):
     messages = []
 
     async def send(message):
@@ -46,21 +47,23 @@ def get(path, **query):
     async def receive():
         return {"type": "http.request", "body": b""}
 
-    asyncio.run(
-        console.app(
-            {
-                "type": "http",
-                "method": "GET",
-                "path": path,
-                "scheme": "http",
-                "headers": [],
-                "query_string": urlencode(query).encode(),
-            },
-            receive,
-            send,
-        )
+    await console.app(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": path,
+            "scheme": "http",
+            "headers": [],
+            "query_string": urlencode(query).encode(),
+        },
+        receive,
+        send,
     )
     return messages[0]["status"], b"".join(message.get("body", b"") for message in messages[1:])
+
+
+def get(path, **query):
+    return asyncio.run(get_async(path, **query))
 
 
 def events(**query):
@@ -142,6 +145,86 @@ def test_web_feed_reads_a_bounded_indexed_page(instance, kind):
     scans = [step for step in plan if step.split()[:2] in (["SCAN", "e"], ["SCAN", "event"]) and "USING" not in step]
     assert not scans, plan
     # VM steps, not wall time: a page should not walk the full history of even an indexed branch.
+    assert len(steps) < 200, (len(steps), plan)
+
+
+def test_events_api_serves_other_requests_while_feed_read_is_waiting(instance, monkeypatch):
+    writer, _ = instance
+    original_read = console.read_events
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        entered = asyncio.Event()
+        release = Event()
+
+        def slow_read(store, *args, **kwargs):
+            assert get_ident() != loop_thread
+            assert store.db is not writer.db
+            assert store.db.execute("PRAGMA query_only").fetchone()[0] == 1
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(timeout=5), "the event loop did not serve the other request"
+            return original_read(store, *args, **kwargs)
+
+        monkeypatch.setattr(console, "read_events", slow_read)
+        slow = asyncio.create_task(get_async("/api/events"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            status, _ = await asyncio.wait_for(get_async("/api/commands"), timeout=5)
+            assert status == 200
+            assert not slow.done()
+        finally:
+            release.set()
+            status, _ = await slow
+            assert status == 200
+
+    asyncio.run(check())
+
+
+def dispatch_events(watch, **overrides):
+    params = dict(job_id=None, jobs=None, kind=None, node=None, since=None, limit=60, include_noop=0)
+    return watch.q.feed_dispatch_events(**(params | overrides)).fetchall()
+
+
+@pytest.mark.parametrize("include_noop", [0, 1])
+def test_dispatch_feed_reads_a_bounded_indexed_page(instance, include_noop):
+    _, watch = instance
+    with watch.db:
+        watch.db.execute("INSERT INTO decision_chart_definition VALUES ('review_turn', 'digest', '{}')")
+        watch.db.execute("""
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 6000)
+            INSERT INTO decision_chart_trace
+                (id, watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, observed_at)
+            SELECT i, ?, 'pr:12', 'head', 'settled', 'review_turn', 'digest', '["check","ready"]',
+                CASE WHEN i > 4000 THEN 'out_of_scope' ELSE 'active' END, '',
+                CASE WHEN i > 4000 THEN '2026-12-05T12:00:00Z' ELSE '2026-12-04T12:00:00Z' END
+            FROM n
+        """, (JOB,))
+        watch.db.execute("""
+            INSERT INTO watch_sweep_event (id, watch_id, at, reason, noop, triggers, first_trace, last_trace)
+            SELECT id, watch_id, observed_at, 'interval', exit_kind = 'out_of_scope', '[]', id, id
+            FROM decision_chart_trace
+        """)
+        watch.db.execute("ANALYZE")
+
+    statements = []
+    steps = []
+    watch.db.set_trace_callback(statements.append)
+    watch.db.set_progress_handler(lambda: steps.append(1) or 0, 100)
+    try:
+        rows = dispatch_events(watch, include_noop=include_noop)
+    finally:
+        watch.db.set_progress_handler(None, 0)
+        watch.db.set_trace_callback(None)
+    assert len(rows) == 60
+    assert {row.noop for row in rows} == {include_noop}
+    [query] = statements
+    plan = [row[3] for row in watch.db.execute("EXPLAIN QUERY PLAN " + query)]
+    for stem in ("decision", "sweep"):
+        for suffix in ("_top", "_active_top"):
+            assert any(step.startswith("SEARCH ") and f"dispatch_feed_{stem}{suffix}" in step for step in plan), plan
+    assert not any(step.startswith(("SCAN decision_chart_trace", "SCAN watch_sweep_event", "SCAN ws")) for step in plan), plan
+    # A plan can use an index but still read all of it. Bound VM work independently of machine speed.
     assert len(steps) < 200, (len(steps), plan)
 
 
@@ -234,6 +317,79 @@ def populated(instance):
     for status in ("installed", "unchanged", "unchanged", "error"):
         web.record_project_reconcile({"project": PROJECT, "status": status, "commit": "reconciled"})
     return trigger
+
+
+def test_dispatch_feed_filters_before_limit_and_matches_pr_projection(populated, instance):
+    _, watch = instance
+    since = "2030-01-01T12:00:00.000Z"
+    with watch.db:
+        # Equal instants in different formats and IDs whose text and numeric orders differ.
+        watch.db.executemany("""
+            INSERT INTO decision_chart_trace
+                (id, watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, observed_at)
+            VALUES (?, ?, 'pr:12', 'head', 'settled', 'review_turn', 'digest', '["ready"]', ?, '', ?)
+        """, [
+            (9, JOB, "active", "2030-01-01T07:00:00-05:00"),
+            (10, JOB, "active", since),
+            (11, JOB, "out_of_scope", "2030-01-01T12:02:00Z"),
+            (12, OTHER, "active", "2030-01-01T12:01:00Z"),
+            (13, JOB, "active", "2030-01-01T13:59:59+02:00"),
+            (14, JOB, "active", "unparseable"),
+        ])
+        watch.db.execute("""
+            INSERT INTO watch_sweep_event (id, watch_id, at, reason, noop, triggers, first_trace, last_trace)
+            VALUES (99, ?, ?, 'workflow_binding', 0, '[12]', 9, 10)
+        """, (JOB, since))
+        watch.db.execute("""
+            INSERT INTO pr_feed_fact (watch_id, at, pr, source, detail, dedupe_key)
+            VALUES (?, ?, 12, 'pr_head_changed', '{"summary":"New head"}', 'new-head')
+        """, (JOB, since))
+        watch.db.execute("""
+            INSERT INTO watch_rebase (watch_id, span, pr, head_sha, base_sha, state, updated_at)
+            VALUES (?, 3, 12, 'head', 'base', 'conflict', ?)
+        """, (JOB, since))
+        watch.db.execute("""
+            INSERT INTO mend_case
+                (activation_id, watch_id, span, label, branch, trunk_sha, attempt, slot, state, started_at, finished_at)
+            VALUES ('repair-act', ?, 3, 'Build failure', 'repair', 'tip', 1, 0, 'failed', ?, ?)
+        """, (JOB, since, since))
+        watch.db.execute("""
+            INSERT INTO auto_rebase (repo, watch_id, pr, head_sha, base_sha, attempted_at, finished_at, outcome)
+            VALUES ('owner/two', ?, 12, 'head', 'base', ?, ?, 'conflict')
+        """, (OTHER, since, since))
+        watch.db.execute("UPDATE watch SET last_sweep_at = ?, last_error = 'legacy error' WHERE id = ?", (since, OTHER))
+    all_rows = dispatch_events(watch, include_noop=1)
+    assert all_rows[-1].at is None
+    assert all_rows == sorted(all_rows, key=lambda row: (row.at or "", row.id), reverse=True)
+    projected = {row.id: row for row in all_rows}
+    for original in watch.db.execute("SELECT * FROM pr_dispatch_feed"):
+        row = projected[original["id"]]
+        assert row.kind == ("lifecycle" if row.source == "pr_head_changed" else original["kind"])
+        for column in ("job_id", "source", "summary", "session_id", "pr", "noop", "nodes", "detail"):
+            assert getattr(row, column) == original[column]
+
+    for row_id in ("decision:9", "decision:10"):
+        assert json.loads(projected[row_id].detail)["sweep"] == 99
+        assert json.loads(projected[row_id].detail)["triggers"] == [12]
+    matching = dispatch_events(
+        watch, job_id=JOB, jobs=json.dumps([JOB]), kind="decision", node="policy:review_turn:ready", since=since, limit=2,
+    )
+    assert [row.id for row in matching] == ["decision:9", "decision:10"]
+    assert not dispatch_events(watch, job_id=JOB, jobs=json.dumps([OTHER]))
+    assert not dispatch_events(watch, node="not-a-node")
+    assert not dispatch_events(watch, jobs="[]")
+    for include_noop in (0, 1):
+        for kind in {row.kind for row in all_rows} | {None}:
+            for node in (None, "actor:review", "trigger", "actor:rebase", "policy:review_turn:ready"):
+                opts = dict(include_noop=include_noop, kind=kind, node=node, since=since, limit=2,
+                            jobs=json.dumps([JOB, OTHER]))
+                expected = [
+                    row for row in all_rows
+                    if (include_noop or not row.noop) and (kind is None or row.kind == kind)
+                    and (node is None or node in json.loads(row.nodes))
+                    and row.at is not None and row.at >= since
+                ][:2]
+                assert dispatch_events(watch, **opts) == expected, opts
 
 
 def test_unified_feed_filtering_order_and_limits(populated):

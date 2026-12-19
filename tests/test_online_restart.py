@@ -17,6 +17,42 @@ from firestorm.ops.migrate import migrate_databases
 from firestorm.ops.online_restart import verify_survival
 
 
+@pytest.mark.parametrize("quick_check", [False, True])
+def test_restart_cli_checks_schema_and_only_scans_on_request(tmp_path, monkeypatch, quick_check):
+    web_state = tmp_path / "state.sqlite3"
+    with closing(sqlite3.connect(web_state)) as db:
+        db.execute("CREATE TABLE agent_session (id TEXT, runner_cursor INTEGER)")
+    dispatch_state = tmp_path / "dispatch.sqlite3"
+    with closing(sqlite3.connect(dispatch_state)) as db:
+        db.execute("CREATE TABLE watch (id TEXT)")
+    config = tmp_path / "dispatch.json"
+    config.write_text(json.dumps({"instance_root": str(tmp_path), "web_state": str(web_state)}))
+    statements = []
+    original_read_only = online_restart.read_only
+
+    def traced_read_only(path, **kwargs):
+        db = original_read_only(path, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(online_restart, "read_only", traced_read_only)
+    monkeypatch.setattr(online_restart, "protected_processes", lambda *_: {1: (), 2: (), 3: ()})
+
+    class StopAfterPreflight(Exception):
+        pass
+
+    def stop(_url):
+        raise StopAfterPreflight
+
+    monkeypatch.setattr(online_restart, "http_healthy", stop)
+    args = ["online-restart", "--instance", "test", "--config", str(config), "--url", "http://localhost"]
+    monkeypatch.setattr(sys, "argv", args + (["--quick-check"] if quick_check else []))
+    with pytest.raises(StopAfterPreflight):
+        online_restart.main()
+    assert sum("pragma_schema_version" in query for query in statements) == 2
+    assert sum("pragma_quick_check" in query for query in statements) == (2 if quick_check else 0)
+
+
 @pytest.mark.parametrize("failure", [None, "web", "dispatch"])
 def test_release_switches_launchers_and_preserves_dispatch_writes_across_rollback(tmp_path, monkeypatch, failure):
     previous, candidate = tmp_path / "r1", tmp_path / "r2"
