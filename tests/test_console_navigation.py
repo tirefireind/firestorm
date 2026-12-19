@@ -2152,14 +2152,17 @@ def test_sidebar_crowns_apex_sessions_and_flags_primes_left_of_their_names(conso
     store.add_project(path=str(_checkout(tmp_path / "glyph_repo")))
     apex = create_agent(store, task="Steer the storms", mode="implementer")
     looking = create_agent(store, task="Look into the flake", mode="investigate")
-    # A chat the apex spawned runs with apex options too (an implementer's), but is its descendant: no crown.
+    # A delegated chat may use the same mode but has no director authority or crown.
     spawned = create_agent(store, task="Spawned helper", mode="implementer", parent_job_id=apex["job_id"])
     add_job(store, "sv-flagged", "Burn down known failures", "goal:arrdem/source")
     for session, role in (("flag-prime", "supervisor"), ("flag-worker", "mender")):
         store.register_activation(
             activation_id=session, job_id="sv-flagged", role=role, task_ref=f"goal:{session}", tasking=session
         )
-    assert store.apex_jobs() >= {apex["job_id"], spawned["job_id"]} and looking["job_id"] not in store.apex_jobs()
+    directors = store.apex_jobs()
+    assert apex["job_id"] in directors
+    assert looking["job_id"] not in directors
+    assert spawned["job_id"] not in directors
     page = _sidebar(app, job="sv-flagged")
     crown = '<svg class="role-glyph role-apex" viewBox="0 0 16 16" role="img" aria-label="Apex"><title>Apex</title>'
     pennant = '<svg class="role-glyph role-prime" viewBox="0 0 16 16" role="img" aria-label="Prime"><title>Prime</title>'

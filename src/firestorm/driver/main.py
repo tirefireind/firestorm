@@ -10,11 +10,13 @@ import logging
 import os
 import sqlite3
 import sys
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from threading import Event
+from time import monotonic
 from typing import Any
 
 from firestorm.bundles.binding import active_manifest, standing_targets
@@ -38,6 +40,9 @@ from firestorm.watch.webhook_service import WebhookService
 
 _LOG = logging.getLogger(__name__)
 _DIRECTION_REFRESH_INTERVAL = 60.0
+_PROJECT_RECONCILE_INTERVAL = 60.0
+_WORKTREE_GC_INTERVAL = 60.0
+_WAKE_FILE_POLL_INTERVAL = 0.25
 
 
 def _config(path: Path) -> tuple[Path, Path, dict[str, Any] | None]:
@@ -77,14 +82,20 @@ def _wake_version(wake_file: Path) -> int:
         return 0
 
 
-async def _sleep_or_wake(wake_file: Path, interval: float, before: int) -> None:
+async def _sleep_or_wake(wake_file: Path, interval: float, before: int, ready: asyncio.Event) -> None:
     """Honor signals during the preceding tick as well as while sleeping."""
-    deadline = asyncio.get_running_loop().time() + interval
-    while _wake_version(wake_file) == before:
-        remaining = deadline - asyncio.get_running_loop().time()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + interval
+    while not ready.is_set() and _wake_version(wake_file) == before:
+        remaining = deadline - loop.time()
         if remaining <= 0:
             return
-        await asyncio.sleep(min(0.25, remaining))
+        # Workers wake this wait directly; other processes still signal via the file.
+        try:
+            async with asyncio.timeout(min(_WAKE_FILE_POLL_INTERVAL, remaining)):
+                await ready.wait()
+        except TimeoutError:
+            pass
 
 
 def _register_applied_jobs(web_store: Store, instance_root: Path) -> None:
@@ -116,6 +127,25 @@ def _maintain_directions(web_state: Path, instance_root: Path, stop: Event, *, o
             _LOG.exception("Could not enumerate projects for direction refresh")
         if once or stop.wait(_DIRECTION_REFRESH_INTERVAL):
             return
+
+
+def _reconcile(web_store: Store, instance_root: Path) -> None:
+    for outcome in reconcile_projects(web_store, instance_root, fetch=True):
+        if outcome.get("status") in ("installed", "error"):
+            print(json.dumps({"reconcile": outcome}), flush=True)
+
+
+def _maintain_projects(web_state: Path, instance_root: Path, stop: Event, wake: Callable[[], None]) -> None:
+    """Keep network I/O off the dispatch loop, with at most one reconcile in flight."""
+    while not stop.is_set():
+        try:
+            store = Store(web_state, seed_demo=False, migrate=False)
+            with closing(store.db):
+                _reconcile(store, instance_root)
+        except Exception:  # noqa: BLE001 -- retry on the next interval, not at dispatch's expense.
+            _LOG.exception("Project reconciliation failed")
+        wake()
+        stop.wait(_PROJECT_RECONCILE_INTERVAL)
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -164,6 +194,9 @@ async def _run(args: argparse.Namespace) -> int:
             policy_source=lambda: (lambda row: (row["revision"], row["source"]))(web_store.instance_bundle()),
             record=lambda state, waiting: record_queue(store.watches, state, waiting),
         )
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
+        wake = partial(loop.call_soon_threadsafe, ready.set)
         watches = (
             None
             if args.once
@@ -174,32 +207,40 @@ async def _run(args: argparse.Namespace) -> int:
                 partial(
                     make_worker_service, instance_root=instance_root, web_state=web_state, make_manager=make_manager
                 ),
+                wake=wake,
             )
         )
         advisor = Advisor(web_store)
-        stop_directions = Event()
-        direction_worker = asyncio.create_task(
-            asyncio.to_thread(_maintain_directions, web_state, instance_root, stop_directions, once=args.once)
-        )
+        stop_maintenance = Event()
+        background = [
+            asyncio.create_task(
+                asyncio.to_thread(_maintain_directions, web_state, instance_root, stop_maintenance, once=args.once)
+            )
+        ]
+        if not args.once:
+            background.append(
+                asyncio.create_task(
+                    asyncio.to_thread(_maintain_projects, web_state, instance_root, stop_maintenance, wake)
+                )
+            )
         try:
             print(json.dumps({"ready": "dispatch"}), flush=True)
             applied = None
-            last_reconcile = 0.0
             last_maintenance: float | None = None
-            loop = asyncio.get_running_loop()
+            last_worktree_gc: float | None = None
             wake_file = instance_root / "dispatch.wake"
             while True:
+                # This tick consumes the last signal. Anything arriving during it
+                # stays set until the next tick, including before we start waiting.
+                ready.clear()
                 wake_version = _wake_version(wake_file)
                 tanks.tick()
-                now_mono = loop.time()
+                now_mono = monotonic()
                 if last_maintenance is None or now_mono - last_maintenance >= 3600.0:
                     store.maintenance()
                     last_maintenance = now_mono
-                if now_mono - last_reconcile >= 60.0:
-                    for outcome in reconcile_projects(web_store, instance_root, fetch=True):
-                        if outcome.get("status") in ("installed", "error"):
-                            print(json.dumps({"reconcile": outcome}), flush=True)
-                    last_reconcile = now_mono
+                if args.once:
+                    _reconcile(web_store, instance_root)
                 seen = active_manifest(instance_root)
                 if seen != applied:
                     _register_applied_jobs(web_store, instance_root)
@@ -224,7 +265,7 @@ async def _run(args: argparse.Namespace) -> int:
                             instance_root=instance_root,
                             scheduler=scheduler,
                         )
-                        if not await sweep(service):
+                        if await sweep(service) is None:
                             failed = True
                     if failed:
                         return 1
@@ -239,20 +280,23 @@ async def _run(args: argparse.Namespace) -> int:
                     print(json.dumps({"ingress_error": type(exc).__name__}), file=sys.stderr, flush=True)
                     if args.once:
                         return 1
-                try:
-                    collected = await collect_worktrees(
-                        web_store,
-                        manager,
-                        instance_root,
-                        worktree_ttl,
-                        exclude=watches.owned_jobs() if watches is not None else (),
-                    )
-                    if collected:
-                        print(json.dumps({"worktree_gc": collected}), flush=True)
-                except Exception as exc:
-                    print(json.dumps({"worktree_gc_error": str(exc)}), file=sys.stderr, flush=True)
-                    if args.once:
-                        return 1
+                if args.once or last_worktree_gc is None or now_mono - last_worktree_gc >= _WORKTREE_GC_INTERVAL:
+                    try:
+                        collected = await collect_worktrees(
+                            web_store,
+                            manager,
+                            instance_root,
+                            worktree_ttl,
+                            exclude=watches.owned_jobs() if watches is not None else (),
+                        )
+                        if collected:
+                            print(json.dumps({"worktree_gc": collected}), flush=True)
+                    except Exception as exc:
+                        print(json.dumps({"worktree_gc_error": str(exc)}), file=sys.stderr, flush=True)
+                        if args.once:
+                            return 1
+                    finally:
+                        last_worktree_gc = monotonic()
                 try:
                     started = await watches.grant() if watches is not None else await scheduler.grant(once_services)
                     if started:
@@ -298,13 +342,15 @@ async def _run(args: argparse.Namespace) -> int:
                             return 1
                 if args.once:
                     return 0
-                await _sleep_or_wake(wake_file, args.interval, wake_version)
+                await _sleep_or_wake(wake_file, args.interval, wake_version, ready)
         finally:
             if not args.once:
-                stop_directions.set()
+                stop_maintenance.set()
             try:
                 try:
-                    await asyncio.gather(direction_worker, tanks.close())
+                    # Keep the dispatch lock until in-flight reconciliation and watch
+                    # work have stopped writing, even when the loop is shutting down.
+                    await asyncio.gather(*background, tanks.close())
                 finally:
                     if watches is not None:
                         await watches.close()
