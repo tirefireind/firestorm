@@ -170,8 +170,8 @@ def navigation(
     entries: dict[str, dict[str, Any]] = {}  # What the sidebar's trees list.
     entries_all: list[dict[str, Any]] = []  # Every storm and chat, ended or not.
     projects: dict[str, dict[str, Any]] = {}
-    # The crown is for the director's own apex sessions: those with no parent. A session an apex spawned may run
-    # with apex options (an implementer chat does) but is that apex's descendant, not an apex of the director's.
+    # An apex session can delegate with the same options. Only the director's
+    # own sessions (with no parent) get a crown.
     apex = store.apex_jobs()
     current_project = project
 

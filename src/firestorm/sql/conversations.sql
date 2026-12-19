@@ -1,3 +1,8 @@
+-- name: migration_0028_worktree_gc_indexes#
+CREATE INDEX IF NOT EXISTS event_conversation_retention ON event (job_id, session_id)
+WHERE kind IN ('conversation_auto_closed', 'conversation_legacy_retired');
+CREATE INDEX IF NOT EXISTS agent_session_by_job_status ON agent_session (job_id, status);
+
 -- An assignment is captured only at owner creation. Legacy rows without one stay unknown.
 -- name: insert-original-assignment!
 INSERT INTO job_assignment (job_id, original_assignment) VALUES (:job_id, :original_assignment);

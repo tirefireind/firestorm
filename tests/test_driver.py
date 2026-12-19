@@ -26,16 +26,41 @@ from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
 
 
-def test_wake_during_tick_skips_the_dispatcher_sleep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_file_wake_during_tick_skips_the_dispatcher_sleep(tmp_path: Path) -> None:
     wake = tmp_path / "dispatch.wake"
     before = main._wake_version(wake)
     commands.wake_dispatcher(tmp_path)
 
-    async def unexpected_sleep(_: float) -> None:
-        pytest.fail("dispatcher slept through a pending signal")
+    class NoWait(asyncio.Event):
+        async def wait(self) -> bool:
+            pytest.fail("dispatcher slept through a pending file signal")
 
-    monkeypatch.setattr(main.asyncio, "sleep", unexpected_sleep)
-    asyncio.run(main._sleep_or_wake(wake, 5, before))
+    asyncio.run(main._sleep_or_wake(wake, 5, before, NoWait()))
+
+
+def test_in_process_wake_interrupts_dispatcher_sleep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Make the file poll too slow to satisfy the test either.
+    monkeypatch.setattr(main, "_WAKE_FILE_POLL_INTERVAL", 300)
+
+    async def exercise() -> None:
+        waiting = asyncio.Event()
+
+        class ObservedEvent(asyncio.Event):
+            async def wait(self) -> bool:
+                waiting.set()
+                return await super().wait()
+
+        ready = ObservedEvent()
+        wake = tmp_path / "dispatch.wake"
+        sleeping = asyncio.create_task(main._sleep_or_wake(wake, 300, 0, ready))
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        ready.set()
+        await asyncio.wait_for(sleeping, timeout=2)
+        # A completion during a tick is sticky until the next tick starts.
+        await asyncio.wait_for(main._sleep_or_wake(wake, 300, 0, ready), timeout=2)
+        assert not wake.exists()
+
+    asyncio.run(exercise())
 
 
 class Rig:
@@ -372,6 +397,100 @@ def test_reaped_reviewer_does_not_charge_compute_during_a_blocked_poll(
         asyncio.run(run())
 
 
+def test_worker_offer_and_start_wake_the_dispatcher(tmp_path: Path) -> None:
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.conversation()
+
+        async def exercise() -> None:
+            loop = asyncio.get_running_loop()
+            ready = asyncio.Event()
+            wake = tmp_path / "dispatch.wake"
+            rig.dispatch.wake = partial(loop.call_soon_threadsafe, ready.set)
+            try:
+                rig.dispatch.refresh()
+                assert await rig.dispatch.grant() == []
+                rig.dispatch.kick(NOW)
+                await asyncio.wait_for(main._sleep_or_wake(wake, 300, 0, ready), timeout=2)
+                assert rig.dispatch.workers[job].pending.done()
+
+                ready.clear()
+                rig.dispatch.refresh()
+                assert (job, "head") in rig.scheduler.waiting
+                assert await rig.dispatch.grant() == []
+                await asyncio.wait_for(main._sleep_or_wake(wake, 300, 0, ready), timeout=2)
+                assert rig.dispatch.workers[job].pending.done()
+                rig.dispatch.refresh()
+                [started] = await rig.dispatch.grant()
+                assert started["job"] == job and started["activation_id"]
+                assert not wake.exists()
+
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                ready.clear()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+            finally:
+                await rig.dispatch.close()
+            assert not ready.is_set(), "an unchanged sweep must not drive another dispatch tick"
+
+        asyncio.run(exercise())
+
+
+def test_continuous_gc_cadence_while_project_fetch_is_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_state = tmp_path / "web.sqlite3"
+    config = tmp_path / "dispatch.json"
+    config.write_text(json.dumps({"instance_root": str(tmp_path), "web_state": str(web_state)}))
+    monkeypatch.setattr(main, "_maintain_directions", lambda *_args, **_kwargs: None)
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = Event()
+        fetch_finished = Event()
+        released_by_dispatch = False
+        times = iter([1.0, 59.0, 60.0, 61.0, 120.0, None])
+        now = 0.0
+        gc_at = []
+
+        def reconcile(store: Store, root: Path, *, fetch: bool) -> list:
+            nonlocal released_by_dispatch
+            try:
+                assert root == tmp_path and fetch
+                assert store.projects() == []  # This SQLite connection must belong to the worker thread.
+                loop.call_soon_threadsafe(started.set)
+                released_by_dispatch = release.wait(timeout=5)
+                return []
+            finally:
+                fetch_finished.set()
+
+        async def collect(*_args: Any, **_kwargs: Any) -> list:
+            gc_at.append(now)
+            return []
+
+        async def tick(*_args: Any) -> None:
+            nonlocal now
+            # Prove dispatch keeps ticking before the simulated network call returns.
+            await asyncio.wait_for(started.wait(), timeout=2)
+            assert not fetch_finished.is_set(), f"fetch returned before dispatch reached {now=}"
+            next_time = next(times)
+            if next_time is None:
+                release.set()
+                raise asyncio.CancelledError
+            now = next_time
+
+        monkeypatch.setattr(main, "reconcile_projects", reconcile)
+        monkeypatch.setattr(main, "collect_worktrees", collect)
+        monkeypatch.setattr(main, "_sleep_or_wake", tick)
+        monkeypatch.setattr(main, "monotonic", lambda: now)
+        with pytest.raises(asyncio.CancelledError):
+            await main._run(argparse.Namespace(config=config, once=False, interval=5))
+        assert fetch_finished.is_set() and released_by_dispatch, "fetch did not wait for dispatch to release it"
+        assert gc_at == [0.0, 60.0, 120.0]
+
+    asyncio.run(exercise())
+
+
 def test_once_awaits_one_sorted_pass_before_ingress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with ExitStack() as stack:
         rig = Rig(tmp_path, stack)
@@ -379,7 +498,18 @@ def test_once_awaits_one_sorted_pass_before_ingress(tmp_path: Path, monkeypatch:
         config = tmp_path / "dispatch.json"
         config.write_text(json.dumps({"instance_root": str(tmp_path), "web_state": str(rig.web_path)}))
         order = []
-        monkeypatch.setattr(main, "reconcile_projects", lambda *_args, **_kwargs: ())
+        def reconcile(store: Store, root: Path, *, fetch: bool) -> list:
+            assert root == tmp_path and fetch
+            store.projects()
+            order.append("reconcile")
+            return []
+
+        async def collect(*_args: Any, **_kwargs: Any) -> list:
+            order.append("gc")
+            return []
+
+        monkeypatch.setattr(main, "reconcile_projects", reconcile)
+        monkeypatch.setattr(main, "collect_worktrees", collect)
         monkeypatch.setattr(main, "_maintain_directions", lambda *_args, **_kwargs: None)
 
         async def fake_sweep(service: WatchService) -> dict[str, Any]:
@@ -399,4 +529,4 @@ def test_once_awaits_one_sorted_pass_before_ingress(tmp_path: Path, monkeypatch:
         monkeypatch.setattr(WatchService, "run_once", fake_sweep)
         monkeypatch.setattr(main.WebhookService, "run_once", ingress)
         assert asyncio.run(main._run(argparse.Namespace(config=config, once=True, interval=5))) == 0
-        assert order == [(job, event) for job in jobs for event in ("started", "finished")] + ["ingress"]
+        assert order == ["reconcile", *((job, event) for job in jobs for event in ("started", "finished")), "ingress", "gc"]
