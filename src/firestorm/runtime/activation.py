@@ -18,7 +18,7 @@ from typing import Sequence
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
-from firestorm.runtime.paths import driver_directory, valid_pi_session_id
+from firestorm.runtime.paths import driver_directory, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
 from firestorm.runtime.roles import RUNNER_ROLES, TANK_READER, TANK_ROLES, TANK_WRITER
 from firestorm.runtime.suspension import resume_activation, suspend_activation
@@ -331,8 +331,8 @@ class ActivationManager:
             if worker_session_root
             else runner_root / "pi-session"
         )
-        if worker_session_root and not any(session_dir.glob(f"*_{worker_pi_session_id}.jsonl")):
-            raise ValueError("previous worker Pi transcript is unavailable")
+        if worker_pi_session_id is not None:
+            worker_pi_transcript(session_dir, worker_pi_session_id)
         journal = runner_root / "events.jsonl"
         control = runner_root / "control.sock"
         events = runner_root / "events.sock"
@@ -521,8 +521,8 @@ class ActivationManager:
             if type(compact_at_tokens) is not int:
                 raise ValueError("a compaction threshold is a whole number of tokens")
             command.extend(["--compact-at-tokens", str(compact_at_tokens)])
-        if worker_pi_session_id:
-            command.extend(["--pi-arg=--session-id", f"--pi-arg={worker_pi_session_id}"])
+        if worker_pi_session_id is not None:
+            command.extend(["--resume-pi-session-id", worker_pi_session_id])
         if system_prompt is not None:
             # Repository instructions can exceed tmux's packed command size limit.
             prompt_file = runner_root / "system-prompt.txt"

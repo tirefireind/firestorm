@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from firestorm.runtime.control_sandbox import (
     prepare_supervisor_sandbox,
     project_scratch_path,
 )
+from firestorm.runtime.pi_rpc import PiRpcProcess
 from firestorm.runtime.runner_host import RunnerHost, firestorm_extension
 from firestorm.store import Store
 from firestorm.watch.checkout import CheckoutError, ReviewCheckout
@@ -935,10 +937,16 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
     )
     command = launched["command"]
     assert command[command.index("--session-dir") + 1] == str(saved)
-    assert (
-        f"--pi-arg={session}" in command
-        and command[command.index(f"--pi-arg={session}") - 1] == "--pi-arg=--session-id"
-    )
+    assert command[command.index("--resume-pi-session-id") + 1] == session
+    (saved / f"duplicate_{session}.jsonl").write_text("{}\n")
+    with pytest.raises(ValueError, match="previous worker Pi transcript is ambiguous"):
+        manager.launch(
+            activation_id="mender-c",
+            cwd=tmp_path,
+            bazel_cache_dir=tmp_path / "cache",
+            worker_session_root="mender-a",
+            worker_pi_session_id=session,
+        )
     # A head lost with its runner continues its own session in the next.
     head_saved = tmp_path / "instance/activations/sv-a/pi-session"
     head_saved.mkdir(parents=True, exist_ok=True)
@@ -964,6 +972,85 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
             worker_session_root="mender-a",
             worker_pi_session_id=session,
         )
+
+
+@pytest.mark.skipif(not Path("/usr/bin/pi").is_file(), reason="requires system Pi")
+@pytest.mark.parametrize("unsandboxed", [False, True], ids=["sandboxed-mender", "unsandboxed-head"])
+def test_real_pi_opens_saved_history_from_another_slot(tmp_path, forge, monkeypatch, unsandboxed):
+    if not unsandboxed:
+        if not shutil.which("bwrap"):
+            pytest.skip("requires bubblewrap")
+        probe = subprocess.run(
+            ["bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--", "/usr/bin/true"], capture_output=True
+        )
+        if probe.returncode:
+            pytest.skip("bubblewrap namespaces unavailable")
+    checkout = ReviewCheckout(tmp_path / "watch", str(forge))
+    head = checkout.fetch_ref("trunk")
+    first, second = (checkout.prepare_slot(slot, head).resolve() for slot in (1, 0))
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+    monkeypatch.setattr(os, "environ", env)
+    session_dir = tmp_path / "prior" / "pi-session"
+    # Let real Pi persist a message without credentials, a provider, or a model turn.
+    seed = tmp_path / "seed.ts"
+    seed.write_text("""
+export default function(pi) {
+  pi.on("session_start", async (_event, ctx) => {
+    ctx.sessionManager.appendMessage({role: "user", content: "cross-slot history", timestamp: Date.now()});
+  });
+}
+""")
+    pi_args = (
+        "--offline", "--no-extensions", "--no-skills", "--no-mcp", "--no-prompt-templates",
+        "--no-context-files", "--no-tools",
+    )
+
+    async def ignore_event(_event):
+        pass
+
+    async def exercise(root: Path):
+        initial = await PiRpcProcess.start(
+            cwd=first, session_dir=session_dir, executable="/usr/bin/pi",
+            extra_args=(*pi_args, "--extension", str(seed)), on_event=ignore_event, base_env=env,
+        )
+        try:
+            state = (await initial.command("get_state"))["data"]
+        finally:
+            await initial.close(timeout=1)
+        saved = Path(state["sessionFile"])
+        before = saved.read_text()
+        assert json.loads(before.splitlines()[0])["cwd"] == str(first)
+        assert "cross-slot history" in before
+
+        host = RunnerHost(
+            activation_id="second", role="supervisor" if unsandboxed else "mender",
+            cwd=second, session_dir=session_dir, executable="/usr/bin/pi",
+            journal_path=root / "events.jsonl", control_socket=root / "control.sock",
+            events_socket=root / "events.sock", driver_socket=root / "driver.sock",
+            extra_args=pi_args, resume_pi_session_id=state["sessionId"], start_idle=unsandboxed,
+            bazel_cache_dir=tmp_path / "bazel-cache", unsandboxed=unsandboxed,
+        )
+        try:
+            await host.start()
+        except Exception as exc:
+            pytest.fail(f"{exc}: {list(host.journal.iter_after(0))}")
+        try:
+            resumed = await host.rpc.command("get_messages")
+            assert resumed["data"]["messages"][0]["content"] == "cross-slot history"
+            assert host.snapshot()["pi_session_id"] == state["sessionId"]
+            assert host.snapshot()["pi_session_file"] == str(saved)
+            assert list(session_dir.glob("*.jsonl")) == [saved]
+            new_header, _, history = saved.read_text().partition("\n")
+            assert json.loads(new_header)["cwd"] == str(second)
+            assert history.startswith(before.partition("\n")[2])
+        finally:
+            await host.close()
+
+    # Keep socket paths under the AF_UNIX limit even in Bazel's long test temp paths.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="pi-resume-") as root:
+        asyncio.run(exercise(Path(root)))
 
 
 def test_an_interactive_worktree_reuses_its_branch_without_discarding_edits(tmp_path: Path, forge: Path) -> None:

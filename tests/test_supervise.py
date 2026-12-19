@@ -776,8 +776,7 @@ def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monk
         assert launched, wake.get("admission_failed", wake)
         [(resumed, command)] = launched
         assert Path(command[command.index("--session-dir") + 1]).resolve() == saved.parent
-        pi_args = [arg.removeprefix("--pi-arg=") for arg in command if arg.startswith("--pi-arg=")]
-        assert pi_args[pi_args.index("--session-id") + 1] == "local_pi-123"
+        assert command[command.index("--resume-pi-session-id") + 1] == "local_pi-123"
         assert "--start-idle" in command and resumed not in rig.runners.prompts
         asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
         assert rig.runners.messages[resumed] == [("continue", payload["message"])]

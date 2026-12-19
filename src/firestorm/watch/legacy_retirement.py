@@ -37,9 +37,10 @@ async def legacy_retirement(
     if evidence and len(evidence) > 4000:
         raise ValueError("completion evidence must be at most 4000 characters")
 
-    # Use private connections off the event loop. In the live case the final driver
-    # probe is bounded and runs *inside* both admission fences: otherwise input could
-    # be admitted, delivered and marked accepted between the probe and the commit.
+    # Use private connections off the caller's event loop. The final probe runs
+    # inside both admission fences: otherwise input could be admitted, delivered
+    # and marked accepted between the probe and the commit. DriverClient.summary
+    # is a bounded socket read of runner-local state; it must not need either DB.
     return await asyncio.to_thread(
         _check_or_retire,
         web_path,

@@ -14,6 +14,20 @@ def valid_pi_session_id(value: object) -> bool:
     return isinstance(value, str) and _PI_SESSION_ID.fullmatch(value) is not None
 
 
+def worker_pi_transcript(session_dir: Path, session_id: str) -> Path:
+    """Select one regular saved transcript for this exact Pi ID."""
+    if not valid_pi_session_id(session_id):
+        raise ValueError("invalid worker Pi session ID")
+    files = [
+        path for path in session_dir.glob(f"*_{session_id}.jsonl") if path.stem.partition("_")[2] == session_id
+    ]
+    if len(files) > 1:
+        raise ValueError("previous worker Pi transcript is ambiguous")
+    if not files or files[0].is_symlink() or not files[0].is_file():
+        raise ValueError("previous worker Pi transcript is unavailable")
+    return files[0].resolve()
+
+
 def control_cwd(session_dir: Path) -> Path:
     """Private cwd shared by read-only activations that use the same Pi session directory."""
     return session_dir.parent / "control-cwd"

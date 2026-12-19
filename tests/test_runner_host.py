@@ -754,8 +754,15 @@ def test_interrupt_stops_an_active_critic_pi_turn(tmp_path: Path, monkeypatch: p
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("opened_saved_file", [True, False])
-def test_exact_pi_resume_requires_the_saved_file_even_when_the_id_matches(tmp_path, monkeypatch, opened_saved_file):
+@pytest.mark.parametrize(
+    ("opened_saved_file", "session_id", "error"),
+    [
+        (True, "local_pi-123", None),
+        (False, "local_pi-123", "Pi did not open the selected saved transcript"),
+        (True, "different-id", "Pi opened a different session ID"),
+    ],
+)
+def test_exact_pi_resume_verifies_the_id_and_file(tmp_path, monkeypatch, opened_saved_file, session_id, error):
     session_dir = tmp_path / "previous" / "pi-session"
     session_dir.mkdir(parents=True)
     saved = session_dir / "imported_local_pi-123.jsonl"
@@ -771,7 +778,7 @@ def test_exact_pi_resume_requires_the_saved_file_even_when_the_id_matches(tmp_pa
                 return {"success": True}
             assert kind == "get_state"
             return {"success": True, "data": {
-                "isStreaming": False, "sessionId": "local_pi-123",
+                "isStreaming": False, "sessionId": session_id,
                 "sessionFile": str(saved if opened_saved_file else blank),
             }}
 
@@ -791,35 +798,40 @@ def test_exact_pi_resume_requires_the_saved_file_even_when_the_id_matches(tmp_pa
     host = RunnerHost(
         activation_id="resumed", cwd=tmp_path, session_dir=session_dir, journal_path=tmp_path / "events.jsonl",
         control_socket=tmp_path / "c", events_socket=tmp_path / "e", driver_socket=tmp_path / "d",
-        extra_args=("--session-id", "local_pi-123"), start_idle=True, idle_compaction_seconds=0,
+        resume_pi_session_id="local_pi-123", start_idle=True, idle_compaction_seconds=0,
     )
-    if opened_saved_file:
+    if error is None:
         asyncio.run(host.start())
         assert host.snapshot()["pi_session_file"] == str(saved)
         assert len(listeners) == 3
     else:
-        with pytest.raises(RuntimeError, match="did not open the selected saved transcript"):
+        with pytest.raises(RuntimeError, match=error):
             asyncio.run(host.start())
         assert not listeners
         assert not any(event["type"] == "runner_ready" for event in host.journal.iter_after(0))
-    assert rpc_calls == [(session_dir, ("--session-id", "local_pi-123"))]
+        failure = json.loads((tmp_path / "failure.json").read_text())
+        assert (failure["activation_id"], failure["startup_error"]) == ("resumed", error)
+    assert rpc_calls == [(session_dir, ("--session", str(saved)))]
 
 
 def test_a_restored_runner_waits_for_the_wake_message_without_a_model_turn(tmp_path: Path) -> None:
     async def exercise() -> None:
         root = tmp_path / "resumed"
+        session_dir = tmp_path / "previous" / "pi-session"
+        session_dir.mkdir(parents=True)
+        (session_dir / "saved_fake-session.jsonl").write_text('{"type":"session","id":"fake-session"}\n')
         host = RunnerHost(
             activation_id="resumed",
             role="supervisor",
             task_ref="goal:conversation",
             bazel_cache_dir=Path("cache"),
             cwd=tmp_path,
-            session_dir=tmp_path / "previous" / "pi-session",
+            session_dir=session_dir,
             journal_path=root / "events.jsonl",
             control_socket=root / "control.sock",
             events_socket=root / "events.sock",
             executable=str(FAKE_PI),
-            extra_args=("--session-id", "fake-session"),
+            resume_pi_session_id="fake-session",
             start_idle=True,
         )
         await host.start()

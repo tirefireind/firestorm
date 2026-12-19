@@ -172,6 +172,46 @@ class Rig:
         return read_watch_status(self.tmp_path / "dispatch.sqlite3", "cl-mend")["watch"]["last_error"]
 
 
+@pytest.mark.parametrize(
+    ("failure", "detail"),
+    [
+        ({"startup_error": "Pi did not open the selected saved transcript"},
+         "Pi did not open the selected saved transcript"),
+        ({"pi_returncode": 2}, "Pi exited with code 2"),
+    ],
+)
+def test_launch_reports_failure_marker_without_waiting_for_driver_socket(tmp_path, monkeypatch, failure, detail):
+    rig = Rig(tmp_path, [])
+    assert rig.service.refresh(NOW) is None
+    rig.service.runner_ready_timeout = 30
+    launch = rig.runners.launch
+
+    def crashing_runner(**kwargs):
+        activation = launch(**kwargs)
+        activation_id = kwargs["activation_id"]
+        rig.runners.summaries.pop(activation_id)  # the socket never binds
+        marker = activation.driver_socket.with_name("failure.json")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        # Publish after the first connection attempt, while readiness is polling.
+        asyncio.get_running_loop().call_soon(marker.write_text, json.dumps({"activation_id": activation_id, **failure}))
+        return activation
+
+    monkeypatch.setattr(rig.runners, "launch", crashing_runner)
+
+    async def exercise():
+        return await asyncio.wait_for(
+            rig.service.launch(
+                activation_id="failed-start", task_ref="span:1", tasking="Test startup failure",
+                worktree=tmp_path, context={}, record=lambda **_: None, forge=None, now=NOW,
+                prompt_override="Never sent",
+            ),
+            timeout=3,
+        )
+
+    assert asyncio.run(exercise()) == f"launch failed: runner failed during startup: {detail}"
+    assert "failed-start" not in rig.runners.prompts
+
+
 def test_restack_uses_the_nearest_recorded_ancestor_and_keeps_only_the_pr_net_changes(tmp_path: Path) -> None:
     checkout = ReviewCheckout(tmp_path, "")
     checkout.repo.mkdir()

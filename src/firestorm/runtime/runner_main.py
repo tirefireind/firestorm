@@ -27,6 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--activation-token-file", required=True, type=Path)
     parser.add_argument("--pi", default="pi", dest="executable")
     parser.add_argument("--pi-arg", action="append", default=[])
+    parser.add_argument("--resume-pi-session-id", help="open the exact saved Pi transcript in --session-dir")
     parser.add_argument("--system-prompt-file", type=Path, help="activation-private UTF-8 system prompt addendum")
     parser.add_argument("--request-parameters-json", default="{}")
     parser.add_argument("--budget-json", default="{}")
@@ -105,6 +106,7 @@ async def _run(args: argparse.Namespace) -> None:
         activation_token_file=args.activation_token_file,
         executable=args.executable,
         extra_args=extra_args,
+        resume_pi_session_id=args.resume_pi_session_id,
         request_parameters_json=args.request_parameters_json,
         budget_json=args.budget_json,
         tool_timeouts_json=args.tool_timeouts_json,

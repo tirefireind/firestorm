@@ -1345,14 +1345,17 @@ class WatchService:
             if ledger_home is not None:
                 self.audit.record(activation_id, LEDGER_HOME, str(ledger_home), "use", now)
             client = self.driver(activation.driver_socket)
+            failure_marker = activation.driver_socket.with_name("failure.json")
             deadline = asyncio.get_running_loop().time() + self.runner_ready_timeout
             while True:
                 try:
                     await client.summary()
                     break
-                except (OSError, ConnectionError):
+                except OSError:
+                    if error := self._startup_failure(failure_marker, activation_id):
+                        raise RuntimeError(error) from None
                     if asyncio.get_running_loop().time() >= deadline:
-                        raise TimeoutError("runner did not become ready")
+                        raise TimeoutError("runner did not become ready") from None
                     await asyncio.sleep(0.2)
             started = start_idle
             if not start_idle:
@@ -1380,6 +1383,22 @@ class WatchService:
                 await self.stop(activation_id)
                 log.warning("could not finish failed launch %s: %s", activation_id, cleanup_error)
             return detail[:300]
+        return None
+
+    @staticmethod
+    def _startup_failure(marker: Path, activation_id: str) -> str | None:
+        try:
+            failure = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(failure, dict) or failure.get("activation_id") != activation_id:
+            return None
+        detail = failure.get("startup_error")
+        if isinstance(detail, str) and detail:
+            return f"runner failed during startup: {detail}"
+        code = failure.get("pi_returncode")
+        if type(code) is int:
+            return f"runner failed during startup: Pi exited with code {code}"
         return None
 
     def _runner_secrets(self, role: str) -> dict[str, str]:
