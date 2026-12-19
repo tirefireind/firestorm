@@ -1015,7 +1015,7 @@ class Reviewing(ReplayObservations):
         """Use recorded branch ownership and the current director-authored workflow, never PR claims."""
         web = self.service.web_store
         candidates = [
-            (job["id"], {row.branch for row in self.cases.q.supervisor_branches(watch_id=job["id"])})
+            (job["id"], {row.branch for row in self.cases.q.dispatch_branches(watch_id=job["id"])})
             for job in web.jobs()
             if job["tracker"] == f"goal:{self.config.repo}"
         ]
@@ -2468,11 +2468,11 @@ class Reviewing(ReplayObservations):
             or pr.base_repo != config.repo
             or pr.author != config.login
             or "mend" not in config.minions
-            or not self.cases.q.assigned_supervisor_pull(watch_id=requester, pr=pr.number, base=pr.base_ref)
+            or not self.cases.q.assigned_dispatch_pull(watch_id=requester, pr=pr.number, base=pr.base_ref)
         ):
             return False, False
         return True, pr.base_ref != config.trusted_ref and any(
-            row.branch == pr.base_ref for row in self.cases.q.supervisor_branches(watch_id=requester)
+            row.branch == pr.base_ref for row in self.cases.q.dispatch_branches(watch_id=requester)
         )
 
     def _answer(

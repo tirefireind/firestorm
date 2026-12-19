@@ -821,7 +821,7 @@ def test_pi_import_rolls_back_staged_artifacts_if_publication_fails(tmp_path, mo
     assert rig.web.job(job) is None
     assert rig.web.session(activation) is None
     assert rig.web.q.session_message(idempotency_key=f"{activation}:import:0") is None
-    assert rig.dispatch.watches.q.supervisor_head(activation_id=activation) is None
+    assert rig.dispatch.watches.q.dispatch_head(activation_id=activation) is None
     assert not (tmp_path / "activations" / activation).exists()
 
 
@@ -2666,7 +2666,7 @@ def test_a_pull_request_waiting_on_review_holds_no_token_and_is_not_orphaned_for
     rig.tick(300)
     rig.settle(head)
     rig.tick(310)
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "open"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "open"
     assert "refused: task 1's pull request #1401 is open and its minion is working it" in rig.told(head)
     assert "close it with close_pull" in rig.told(head)
 
@@ -2724,7 +2724,7 @@ def test_a_prime_closes_its_own_redundant_pull_request_and_the_task_on_it_frees_
     assert (closed.state, closed.merged) == ("closed", False)
     assert rig.forgejo.comments == [(1401, "Closed by supervisor sv-netauth: Subsumed by #1402.")]
     assert ("remove", 1401, "wip") in rig.forgejo.labelled
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "stopped"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "stopped"
     assert "closed #1401 and stopped task 1" in told
 
 
@@ -2775,7 +2775,7 @@ def test_a_pull_request_into_the_heads_branch_merges_when_approved_at_head_and_g
     rig.tick(240)
     assert rig.forgejo.merged == [(1401, sha(1401))]
     assert set(rig.forgejo.merge_styles) == {"squash"}  # the repository's own style
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "merged"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "merged"
     rig.settle(head)
     rig.tick(300)
     assert f"Merged #1401 into {WORKING}: approved at its head {sha(1401)[:10]} and CI warning." in rig.told(head)
@@ -3137,7 +3137,7 @@ def test_a_task_that_ends_without_a_pull_request_is_closed_and_a_run_of_them_is_
             evidence=[],
         )
         rig.tick(60 * number + 30, sweep=False)
-        assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=number).state == "no_fix"
+        assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=number).state == "no_fix"
     assert rig.service.store.supervisor_usage("sv-netauth")["implementer"] == 0
     rig.settle(head)
     rig.tick(300)
@@ -3313,7 +3313,7 @@ def test_a_head_adopts_an_existing_branch_and_takes_over_the_pull_requests_into_
     rig.forgejo.review(1608, "claude-reviewer", "APPROVED", sha(1608))
     rig.tick(80)
     assert (1608, sha(1608)) in rig.forgejo.merged
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=2).state == "merged"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=2).state == "merged"
     assert (1700, sha(1700)) not in rig.forgejo.merged
 
 
@@ -4023,7 +4023,7 @@ def test_rerun_ci_is_bound_to_failed_forge_runs_and_one_attempt_per_head(tmp_pat
     ]
     assert rig.forgejo.pulls[owned.number].head_sha == owned.head_sha
     assert approved_at_head(owned, rig.forgejo.reviews(owned.number))
-    row = rig.dispatch.watches.q.supervisor_ci_rerun(watch_id=config.id, pr=owned.number, head_sha=owned.head_sha)
+    row = rig.dispatch.watches.q.dispatch_ci_rerun(watch_id=config.id, pr=owned.number, head_sha=owned.head_sha)
     assert json.loads(row.run_ids) == [7265]
     rig.ask(prime, "rerun_ci", pr=owned.number, reason=reason)
     rig.tick(30)
@@ -4227,7 +4227,7 @@ def test_a_follow_up_that_pushes_nothing_closes_its_task_and_frees_its_finisher_
     )
     rig.tick(140, sweep=False)
     rig.tick(150)
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "no_change"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "no_change"
     assert rig.forgejo.pulls[1401].state == "open"
     rig.settle(head)
     rig.tick(160)
@@ -4286,7 +4286,7 @@ def test_a_runner_left_without_its_task_by_a_dispatcher_restart_is_handed_it_aga
     assert implementer not in rig.runners.prompts  # still starting, as far as anyone can tell
     rig.tick(300, sweep=False)
     assert rig.runners.prompts[implementer] == prompt
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "open"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "open"
 
 
 @pytest.mark.parametrize("allow_new_tests", [False, True])

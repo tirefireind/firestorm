@@ -154,7 +154,7 @@ def test_the_auditor_acts_only_as_far_as_its_authority_goes(tmp_path: Path) -> N
     assert "Efficacy watchdog finding" in [item["title"] for item in rig.web.needs_attention()]
     # Steering frees a dead task's token.
     act("steer", "prune_deadlock", {"stop_tasks": [2], "note": "dead for six hours"})
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=2).state == "stopped"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=2).state == "stopped"
     with pytest.raises(ValueError, match="needs more than the steer authority"):
         act("steer", "redrive_prime", {"amendment": "x"})
     # Re-driving amends the goal, and the prime starts again on a fresh session with it.
@@ -279,7 +279,7 @@ def test_a_pull_request_merged_after_its_task_was_stopped_is_still_the_runs_merg
     rig.tick(60)
     rig.ask(head, "stop_task", task=1, reason="superseded")
     rig.tick(70)
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "stopped"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "stopped"
     repo = rig.service.config.repo
     rig.forgejo.pulls[1401] = pull(
         1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude", head_repo=repo, base_repo=repo
@@ -288,7 +288,7 @@ def test_a_pull_request_merged_after_its_task_was_stopped_is_still_the_runs_merg
     assert rig.service.work.records.task("sv-netauth", 1).pr == 1401
     rig.forgejo.pulls[1401] = replace(rig.forgejo.pulls[1401], state="closed", merged=True)
     rig.tick(90)
-    row = rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1)
+    row = rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1)
     assert (row.state, row.detail) == ("merged", f"#1401 merged into {WORKING}")
     assert Watchdog(rig.service.work, on_branch=lambda _sha: True).gather(NOW + timedelta(hours=1)).last_merge
 
@@ -459,7 +459,7 @@ def test_the_auditor_acts_through_its_tool_only_as_far_as_its_authority_goes(tmp
     )
     rig.settle(head)
     rig.tick(21 * 60)
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=6).state == "stopped"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=6).state == "stopped"
     told = "\n".join(text for _key, text in rig.runners.messages.get(auditor, []))
     assert "prune_deadlock (w1): task 6 is stopped" in told
     assert "redrive_prime (w2): refused: redrive_prime needs more than the steer authority" in told

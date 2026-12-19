@@ -26,7 +26,7 @@ def test_a_storm_pauses_plays_stops_and_archives_and_its_agents_follow(tmp_path:
     rig.tick(100)
     rig.tick(110)
     assert len(menders()) == before and rig.web.job("sv-netauth")["state"] == "paused"
-    assert rig.dispatch.watches.q.supervisor_task(watch_id="sv-netauth", task=1).state == "open"
+    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "open"
     # Played: it starts again.
     storms.resume(rig.web, "sv-netauth")
     rig.tick(120)
@@ -156,7 +156,7 @@ def test_a_done_storm_played_comes_back_and_one_finished_before_storms_could_be_
     rig.web.db.execute("UPDATE job SET state='running', updated_at='2026-11-01 00:00:00' WHERE id='sv-netauth'")
     rig.web.db.commit()
     with rig.dispatch.watches.db:
-        rig.dispatch.watches.db.execute("UPDATE supervisor_head SET goal_digest=NULL WHERE watch_id='sv-netauth'")
+        rig.dispatch.watches.db.execute("UPDATE dispatch_head SET goal_digest=NULL WHERE watch_id='sv-netauth'")
     rig.tick(100)
     assert _heads(rig) == 1 and rig.web.job("sv-netauth")["state"] == "done"
     # Played: it comes back.

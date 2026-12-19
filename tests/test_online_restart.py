@@ -2,18 +2,23 @@
 
 import fcntl
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from firestorm import _watch_queries
+from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops import online_restart, release
+from firestorm.ops.migrate import migrate_databases
 from firestorm.ops.online_restart import verify_survival
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_release_switches_all_launcher_paths_and_rolls_back_a_failed_web_start(tmp_path, monkeypatch, fail):
+@pytest.mark.parametrize("failure", [None, "web", "dispatch"])
+def test_release_switches_launchers_and_preserves_dispatch_writes_across_rollback(tmp_path, monkeypatch, failure):
     previous, candidate = tmp_path / "r1", tmp_path / "r2"
     env = tmp_path / "storm.env"
     rollback = tmp_path / "release-rollback.json"
@@ -25,6 +30,14 @@ def test_release_switches_all_launcher_paths_and_rolls_back_a_failed_web_start(t
     env.write_text(original)
     env.chmod(0o600)
     actions = []
+    web_path = tmp_path / "web.sqlite3"
+    dispatch_path = tmp_path / "dispatch.sqlite3"
+    stamp = "2026-12-18T10:00:00+00:00"
+    cutover = "migration_0055_dispatch_bookkeeping"
+    old_migrations = [entry for entry in _watch_queries._MIGRATIONS if entry[0] < cutover]
+    with monkeypatch.context() as old:
+        old.setattr(_watch_queries, "_MIGRATIONS", old_migrations)
+        migrate_databases(tmp_path, web_path)
 
     def control(*args, **_kwargs):
         if args[0] == "stop":
@@ -39,7 +52,40 @@ def test_release_switches_all_launcher_paths_and_rolls_back_a_failed_web_start(t
         assert f"APPLICATION_NOTE={previous}\n" in content
         assert env.stat().st_mode & 0o777 == 0o600
         actions.append((component, selected))
-        if fail and component == "web" and selected == candidate:
+        if component == "web":
+            # Run the selected release's pre-start migration even if readiness then fails.
+            with monkeypatch.context() as old:
+                if selected == previous:
+                    old.setattr(_watch_queries, "_MIGRATIONS", old_migrations)
+                migrate_databases(tmp_path, web_path)
+        elif selected == candidate:
+            dispatch = DispatchStore(dispatch_path, migrate=False)
+            with closing(dispatch.db) as db, db:
+                dispatch.watches.q.reserve_dispatch_ci_rerun(
+                    watch_id="watch-a", pr=42, head_sha="candidate-head", run_ids="[1]", reason="CI", created_at=stamp
+                )
+        else:
+            # The previous dispatcher uses the old SQL and consumes the same recovery view.
+            with closing(sqlite3.connect(dispatch_path)) as db, db:
+                assert db.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (cutover,)).fetchone()
+                if failure == "dispatch":
+                    assert db.execute(
+                        "SELECT run_ids FROM supervisor_ci_rerun WHERE head_sha = 'candidate-head'"
+                    ).fetchone() == ("[1]",)
+                db.execute(
+                    "INSERT OR IGNORE INTO supervisor_ci_rerun (watch_id, pr, head_sha, run_ids, reason, created_at) "
+                    "VALUES ('watch-a', 42, 'rollback-head', '[2]', 'CI', ?)",
+                    (stamp,),
+                )
+                db.execute(
+                    "INSERT INTO supervisor_head (activation_id, watch_id, state, started_at) "
+                    "VALUES ('restart-me', 'watch-a', 'running', ?)",
+                    (stamp,),
+                )
+                assert db.execute("SELECT watch_id FROM watch_activation WHERE state = 'running'").fetchall() == [
+                    ("watch-a",)
+                ]
+        if failure == component and selected == candidate:
             raise RuntimeError("broken candidate")
 
     monkeypatch.setattr(release, "preflight", lambda selected: actions.append(("preflight", selected)))
@@ -47,21 +93,28 @@ def test_release_switches_all_launcher_paths_and_rolls_back_a_failed_web_start(t
     monkeypatch.setattr(release, "starts", starts)
     monkeypatch.setattr(release, "protected_processes", lambda *_: {42: (42, 99)})
     probe = "http://127.0.0.1:8766/"
-    if fail:
+    rollout = [("preflight", candidate), ("stop", previous), ("web", candidate), ("dispatch", candidate)]
+    if failure:
         with pytest.raises(RuntimeError, match="broken candidate"):
             release.activate("storm", env, candidate, probe, 1)
-        assert actions == [
-            ("preflight", candidate),
-            ("stop", previous),
-            ("web", candidate),
-            ("stop", candidate),
-            ("web", previous),
-            ("dispatch", previous),
-        ]
+        attempted = rollout[:-1] if failure == "web" else rollout
+        assert actions == attempted + [("stop", candidate), ("web", previous), ("dispatch", previous)]
         assert env.read_text() == original
+        assert not rollback.exists()
+
+        failure = None
+        actions.clear()
+        release.activate("storm", env, candidate, probe, 1)
+        dispatch = DispatchStore(dispatch_path, migrate=False)
+        with closing(dispatch.db):
+            q = dispatch.watches.q
+            receipt = dict(watch_id="watch-a", pr=42, head_sha="rollback-head")
+            assert q.reserve_dispatch_ci_rerun(**receipt, run_ids="[3]", reason="CI", created_at=stamp) == 0
+            assert q.dispatch_ci_rerun(**receipt).run_ids == "[2]"
+            assert [row.watch_id for row in q.watches_needing_recovery()] == ["watch-a"]
     else:
         release.activate("storm", env, candidate, probe, 1)
-        assert actions == [("preflight", candidate), ("stop", previous), ("web", candidate), ("dispatch", candidate)]
+    assert actions == rollout
     assert not rollback.exists()
 
 
