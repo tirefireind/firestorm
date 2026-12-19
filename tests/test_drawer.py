@@ -290,10 +290,15 @@ def test_the_drawer_is_called_details_and_closes_like_the_conversation(console) 
     assert (
         '<button id="drawer-toggle" type="button" aria-expanded="false" aria-controls="drawer">Details</button>' in page
     )
-    controls = page.split('<div class="chat-controls" data-page-control="first" role="group" aria-label="This chat">', 1)
+    controls_start = (
+        '<div class="chat-controls" data-page-control data-gear-order="20" role="group" aria-label="This chat">'
+    )
+    controls = page.split(controls_start, 1)
     controls = controls[1].split("</div>", 1)[0]
     assert 'id="drawer-toggle"' in controls
-    assert '<button id="close-chat" class="chat-close" type="button">Close chat</button>' in controls
+    end_start = '<div class="chat-end" data-page-control data-gear-order="90" role="group" aria-label="Close chat">'
+    end = page.split(end_start, 1)
+    assert '<button id="close-chat" class="chat-close gear-danger" type="button">Close chat</button>' in end[1]
     assert 'class="chat-actions"' not in page
     assert '<h3 id="drawer-title" tabindex="-1">Details</h3>' in page
     assert '<button id="drawer-close" class="pane-close" type="button" aria-label="Close details">X</button>' in page
@@ -392,8 +397,11 @@ def test_every_storm_has_its_lifecycle_controls_and_archives_only_when_nothing_r
 
     controls = page().split('class="storm-controls"')[1].split("</div>")[0]
     assert 'data-lifecycle="pause"' in controls and "Ⅱ Pause" in controls
-    assert 'data-lifecycle="stop"' in controls and 'data-confirm="Stop storm Drawer?' in controls
-    assert 'data-lifecycle="archive"' in controls and "disabled" not in controls.split('data-lifecycle="archive"')[1]
+    # Stopping and archiving are their own group, sunk to the bottom of the gear.
+    danger = page().split('class="storm-controls storm-danger"')[1].split("</div>")[0]
+    assert 'data-gear-order="80"' in danger and "data-lifecycle" not in controls.split("Ⅱ Pause")[1]
+    assert 'data-lifecycle="stop"' in danger and 'data-confirm="Stop storm Drawer?' in danger
+    assert 'data-lifecycle="archive"' in danger and "disabled" not in danger.split('data-lifecycle="archive"')[1]
     assert 'class="sidebar-archive" data-flow-id="sv-drawer"' in page()
     lifecycle = TestClient(
         Starlette(

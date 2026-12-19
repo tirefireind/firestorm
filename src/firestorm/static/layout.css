@@ -196,3 +196,31 @@ ol {
     background: rgb(20 18 16 / 35%);
   }
 }
+
+/* On wider screens the header's sheets, the gear's page controls and the bell's notifications, are one kind of
+   dropdown: hung just below the header's rule (--sheet-top), right-aligned under their button (--sheet-right). */
+@media (min-width: 761px) {
+  :is(.page-sheet, .notification-panel):not([hidden]) {
+    position: fixed;
+    z-index: 100;
+    top: calc(var(--sheet-top, 3rem) + .35rem);
+    right: var(--sheet-right, 1.5rem);
+    width: max-content;
+    min-width: 16rem;
+    max-width: min(26rem, calc(100vw - 2rem));
+    max-height: calc(100dvh - var(--sheet-top, 3rem) - 2rem);
+    overflow: auto;
+    box-sizing: border-box;
+    padding: .8rem 1rem;
+    border: 1px solid var(--tfi-light-grey);
+    border-radius: 8px;
+    background: var(--tfi-cream);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 20%);
+  }
+
+  /* Notifications read as sentences: a wider sheet of the same kind. */
+  .notification-panel:not([hidden]) {
+    width: min(34rem, calc(100vw - 2rem));
+    max-width: none;
+  }
+}

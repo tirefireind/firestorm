@@ -88,7 +88,7 @@ const mode = get('tools-mode');
 get('session-pane').querySelector = selector => get(selector.slice(1));
 assert.match(
   html,
-  /<div id="events"[^>]*>(?:(?!<\/div>).)*<p id="tool-count"[^>]*>[^<]*<\/p>\s*<div id="pending-tools"[^>]* hidden><\/div>\s*<div id="pending-sends"[^>]*><\/div>\s*<p id="composer-status"[^>]*><\/p>\s*<\/div>/s,
+  /<div id="events"[^>]*>(?:(?!<\/div>).)*<details id="tool-count"[^>]*><\/details>\s*<div id="pending-tools"[^>]* hidden><\/div>\s*<div id="pending-sends"[^>]*><\/div>\s*<p id="composer-status"[^>]*><\/p>\s*<\/div>/s,
   'the count, hidden pending calls, ghosted sends and notices belong at the end of the chat log',
 );
 log.append(get('load-earlier'), count, pending, get('pending-sends'), get('composer-status'));
@@ -132,11 +132,12 @@ let historyResponse;
 const cursors = [];
 const requests = [], intervals = [];
 const posted = [];
-let nextSendStatus = 'accepted';
+let nextSendStatus = 'accepted', failingSends = 0;
 const fetch = async (url, options = {}) => {
   if (url === '/api/sessions/tool-count-session/messages') {
     posted.push(JSON.parse(options.body));
-    return {ok: true, json: async () => ({status: nextSendStatus})};
+    if (failingSends > 0) { failingSends--; return {ok: false, status: 503, text: async () => JSON.stringify({error: 'busy'})}; }
+    return {ok: true, text: async () => JSON.stringify({status: nextSendStatus})};
   }
   requests.push(url);
   const expected = `/api/sessions/tool-count-session/events/${tool_start.seq}`;
@@ -172,8 +173,15 @@ const FirestormChatSettings = {attach: () => ({show() {}, choice: () => ({}), cl
 // The pane sends through slash_complete.js's sendSessionMessage, which it imports by URL. Hand it the
 // real module's helper, bound to this harness's fetch.
 const slashComplete = await import(new URL('slash_complete.js', staticDir));
-const sendThroughHost = {sendSessionMessage: (...args) => slashComplete.sendSessionMessage(...args, fetch)};
-const paneScript = script.replace("await import('/app/slash_complete.js')", 'sendThroughHost');
+// Its backoff waits run whatever the test hands betweenSends (the director's typing while a send retries).
+let betweenSends = null;
+const sendThroughHost = {
+  sendSessionMessage: (id, message, attachments, key, _request, options) =>
+    slashComplete.sendSessionMessage(id, message, attachments, key, fetch, {
+      ...options, sleep: async () => { const edit = betweenSends; betweenSends = null; edit?.(); },
+    }),
+};
+const paneScript = script.replace(/await import\('\/app\/slash_complete\.js\?v=[^']*'\)/, 'sendThroughHost');
 assert.notEqual(paneScript, script, 'the pane sends through slash_complete.js');
 new Function(
   'document', 'window', 'location', 'liveFeed', 'requestAnimationFrame', 'setTimeout', 'setInterval', 'fetch', 'localStorage',
@@ -183,7 +191,7 @@ new Function(
 
 function expectCount(expected) {
   assert.equal(count.hidden, expected === null);
-  if (expected !== null) assert.equal(count.textContent, expected);
+  if (expected !== null) assert.equal(count.children[0].textContent, expected);
   assert.equal(log.children.at(-4), count);
   assert.equal(log.children.filter(el => el === count || el.id === 'tool-count').length, 1);
 }
@@ -204,18 +212,20 @@ const assistantLink = log.children.find(el => el.classList.contains('msg-assista
 assert.equal(assistantLink.href, 'https://firestorm.test/conversations/other');
 assert.equal(assistantLink.target, undefined, 'internal links navigate in the same document');
 assert.equal(assistantLink.listeners.click, undefined);
-expectCount('2 tool calls'); // Replay counts both normal and compacted starts, but not the one before the reply.
+expectCount('Ran 2 commands'); // Replay counts both normal and compacted starts, but not the one before the reply.
 // That one keeps its own count where it ran, between its call and the reply that ended the run.
 const runs = () => log.children.filter(el => el.classList.contains('tool-run'));
-const runLabels = () => runs().map(el => el.textContent);
-assert.deepEqual(runLabels(), ['1 tool call']);
-assert.ok(runs()[0].nextElementSibling.classList.contains('msg-assistant'));
+// A run's line stands at the start of its run; the entry that ended the run follows the run's calls.
+const afterRun = marker => { let node = marker.nextElementSibling; while (node?.classList.contains('event-status')) node = node.nextElementSibling; return node; };
+const runLabels = () => runs().map(el => el.children[0].textContent);
+assert.deepEqual(runLabels(), ['Ran 1 command']);
+assert.ok(afterRun(runs()[0]).classList.contains('msg-assistant'));
 assert.ok(log.classList.contains('count-tools'), 'only Count mode shows the runs');
 expectPending('large');
 const [fold, cancel] = pending.children[0].children;
 assert.equal(fold.tagName, 'details');
 assert.equal(fold.children[0].tagName, 'summary');
-assert.match(fold.children[0].textContent, /^Waiting on bash/);
+assert.match(fold.children[0].textContent, /^bash · running /);
 assert.equal(cancel.tagName, 'button');
 assert.equal(cancel.textContent, 'Cancel');
 assert.equal(requests.length, 0, 'arguments are not loaded until expansion');
@@ -226,7 +236,7 @@ for (const tick of intervals) tick();
 assert.deepEqual(pending.children[0].children, [fold, cancel]);
 assert.equal(fold.open, true);
 send({type: 'tool_execution_start', toolName: 'read', toolCallId: 'live'});
-expectCount('3 tool calls');
+expectCount('Ran 3 commands');
 expectPending('large', 'live');
 assert.deepEqual(pending.children[0].children, [fold, cancel]);
 const liveFold = pending.children[1].children[0];
@@ -239,7 +249,7 @@ expectPending('large');
 send({type: 'large_event', original_type: 'tool_execution_end', toolCallId: 'large', body_bytes: 70000, preview: 'output'});
 expectPending();
 send({type: 'message_end', message: {role: 'assistant', content: [{type: 'toolCall', name: 'read'}]}});
-expectCount('3 tool calls'); // Neither tool ends nor tool-only assistant messages reset the count.
+expectCount('Ran 3 commands'); // Neither tool ends nor tool-only assistant messages reset the count.
 changeMode('shown');
 assert.ok(log.classList.contains('show-technical'));
 expectCount(null);
@@ -251,26 +261,26 @@ assert.ok(!log.classList.contains('show-technical'));
 expectCount(null);
 assert.ok(pending.hidden);
 changeMode('count');
-expectCount('4 tool calls');
+expectCount('Ran 4 commands');
 expectPending('shown');
 send({type: 'tool_execution_end', toolCallId: 'shown'});
 send({type: 'delivery', status: 'accepted'}); // Delivery progress draws nothing, so it ends no run.
-expectCount('4 tool calls');
+expectCount('Ran 4 commands');
 send({type: 'delivery', status: 'rejected', detail: 'runner refused'});
 expectCount(null);
-assert.deepEqual(runLabels(), ['1 tool call', '4 tool calls']);
-assert.equal(runs()[1].nextElementSibling.textContent, 'Reply rejected: runner refused');
+assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands']);
+assert.equal(afterRun(runs()[1]).textContent, 'Reply rejected: runner refused');
 send({type: 'tool_execution_start', toolCallId: 'new-group'});
-expectCount('1 tool call');
+expectCount('Ran 1 command');
 send({type: 'message_update', assistantMessageEvent: {type: 'text_delta', delta: 'Live reply'}});
 assert.ok(count.previousElementSibling.classList.contains('msg-streaming'));
 expectCount(null);
-assert.equal(runs().at(-1).textContent, '1 tool call');
-assert.ok(runs().at(-1).nextElementSibling.classList.contains('msg-streaming'));
+assert.equal(runs().at(-1).children[0].textContent, 'Ran 1 command');
+assert.ok(afterRun(runs().at(-1)).classList.contains('msg-streaming'));
 expectPending('new-group');
 send({type: 'message_end', message: {role: 'assistant', content: 'Live reply'}});
 expectCount(null);
-assert.ok(runs().at(-1).nextElementSibling.classList.contains('msg-assistant'), 'the reply takes the stream\'s place');
+assert.ok(afterRun(runs().at(-1)).classList.contains('msg-assistant'), 'the reply takes the stream\'s place');
 expectPending('new-group');
 send({type: 'agent_settled'});
 expectPending();
@@ -289,7 +299,7 @@ assert.deepEqual(links.map(a => [a.href, a.target, a.rel]), [
 assert.ok(links.every(link => link.listeners.click === undefined));
 changeMode('count');
 expectCount(null);
-assert.deepEqual(runLabels(), ['1 tool call', '4 tool calls', '1 tool call', '1 tool call'], 'every mode counts runs');
+assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 1 command'], 'every mode counts runs');
 
 const earlier = get('load-earlier');
 assert.equal(earlier.hidden, false);
@@ -312,7 +322,7 @@ assert.deepEqual(cursors, [first, first, first - 2], 'a click crosses an empty w
 assert.equal(earlier.nextElementSibling.id, `event-${item.seq}`);
 assert.equal(earlier.nextElementSibling.nextElementSibling, anchor);
 assert.equal(log.scrollTop, 70, 'prepending preserves the visible scroll position');
-assert.deepEqual(runLabels(), ['1 tool call', '4 tool calls', '1 tool call', '1 tool call'], 'a history page redraws the same runs');
+assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 1 command'], 'a history page redraws the same runs');
 
 historyResponse = () => ({items: [], next_before: null, has_earlier: false});
 await earlier.listeners.click();
@@ -348,6 +358,10 @@ assert.deepEqual(options, {
   FORBID_ATTR: ['id', 'name', 'target', 'style'],
 });
 assert.equal(quote.innerHTML, '<p>Sanitized output</p>');
+
+// What the director typed is shown as typed: a raw tag in it is escaped, not parsed and dropped.
+send({type: 'message_end', message: {role: 'user', content: 'set the <proxy> header'}});
+assert.match(sanitizerCalls.at(-1).html, /set the &lt;proxy&gt; header/);
 
 // Model lookalike nodes already rendered in the transcript before the overview script runs.
 // Give them inert values: this tests the binding boundary independently of the sanitizer.
@@ -465,6 +479,23 @@ send({type: 'owner_message', command_id: nextKey, role: 'user', message: 'carry 
 send({type: 'message_end', message: {role: 'user', content: 'carry on'}});
 assert.equal(pendingSends.children.length, 0, 'the next message settles its own ghost, not a duplicate');
 
+// A send that retries owns what it took, not the box: a draft edited and a file attached while it waited survive.
+get('reply').value = 'first draft';
+failingSends = 1;
+betweenSends = () => {
+  get('reply').value = 'second draft';
+  composer.listeners.drop({dataTransfer: {files: [notes]}, preventDefault() {}});
+};
+await composer.listeners.submit({preventDefault() {}});
+assert.deepEqual(posted.slice(-2).map(send => [send.message, send.idempotency_key === posted.at(-1).idempotency_key]),
+  [['first draft', true], ['first draft', true]], 'the retry resends the first draft with its own key');
+assert.equal(get('reply').value, 'second draft', 'the draft written meanwhile stays');
+assert.deepEqual(tray.children.map(el => el.children.at(-2)?.textContent ?? el.children[0].textContent), [notes.name], 'so does the file attached meanwhile');
+send({type: 'message_end', message: {role: 'user', content: 'first draft'}});
+assert.equal(pendingSends.children.length, 0, 'Pi\'s copy settles the retried send\'s ghost');
+tray.children[0].children.at(-1).onclick();
+get('reply').value = '';
+
 // A send queued while the storm is paused, then refused when it is delivered: the delivery update
 // names the send, and its ghost says it was not sent instead of waiting on as queued.
 nextSendStatus = 'queued';
@@ -476,3 +507,33 @@ assert.equal(queuedGhost.querySelector('.pending-label').textContent, 'Queued un
 send({type: 'delivery', status: 'rejected', detail: 'Pi RPC command result recorded by the activation runner', command_id: queuedKey});
 assert.equal(queuedGhost.querySelector('.pending-label').textContent, 'Not sent · refused at delivery');
 assert.ok(queuedGhost.classList.contains('msg-error'));
+
+// A live run opened before its command finishes: the open row takes the command's output when it arrives, without
+// being redrawn (and closed) or needing a close and reopen.
+changeMode('count');
+send({type: 'tool_execution_start', toolCallId: 'live-output', toolName: 'bash', args: {command: 'ls'}});
+count.open = true;
+count.listeners.toggle();
+const liveRow = count.children.find(el => el.className === 'log-summary-list').children.at(-1);
+assert.equal(liveRow.children[0].textContent, 'bash');
+assert.doesNotMatch(liveRow.children[1].textContent, /Output/);
+send({type: 'tool_execution_end', toolCallId: 'live-output', toolName: 'bash', isError: true,
+  result: {content: [{type: 'text', text: 'ls: cannot open directory'}]}});
+assert.ok(count.children.find(el => el.className === 'log-summary-list').children.includes(liveRow), 'the same row stays open');
+assert.equal(liveRow.children[0].textContent, 'bash · failed');
+assert.match(liveRow.children[1].textContent, /Output\nls: cannot open directory/);
+
+// Closing and reopening the live run's line keeps its list (no second set of rows); when the run ends, its rows are
+// let go, so a late result for one of its calls no longer reaches a row nobody can see.
+const liveList = () => count.children.find(el => el.className === 'log-summary-list');
+count.open = false;
+count.listeners.toggle();
+count.open = true;
+count.listeners.toggle();
+assert.deepEqual(liveList().children, [liveRow], 'reopening shows the same rows, not a second set');
+send({type: 'message_end', message: {role: 'assistant', content: 'Done looking.'}});
+assert.equal(count.open, false, 'the foot\'s line closes when its run ends');
+assert.equal(liveList(), undefined, 'and lets its rows go');
+send({type: 'tool_execution_end', toolCallId: 'live-output', toolName: 'bash', isError: false,
+  result: {content: [{type: 'text', text: 'late'}]}});
+assert.match(liveRow.children[1].textContent, /ls: cannot open directory/, 'a let-go row is no longer registered');

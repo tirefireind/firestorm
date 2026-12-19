@@ -3,10 +3,11 @@
 {% set storm_tab = (prime['label'] if prime and session_pane.session['persona'] in ('supervisor', 'orchestrator') else none) if session_pane else "Overview" %}
 {% block title %}{{ job['title'] }} · Firestorm{% endblock %}
 {% block head %}{% include "session_assets.html" %}{% endblock %}
+{% block session_gear %}{% set star_job = job %}{% include "session_gear.html" %}{% endblock %}
 {% block head_title %}{% include "storm_nav.html" %}{% endblock %}
 {% block main %}<section class="conversation" aria-label="Conversation" data-drawer="hidden"><div id="overview" class="overview"{% if session_pane %} hidden{% endif %}><p class="eyebrow flow-lead">{{ job['tracker'] }}</p><p class="flow-status"><span id="campaign-state">{{ job['state'] }}</span> · <span id="storm-live-count">{{ flow['live'] }} live</span>{% if flow['slots'] %} of {{ flow['slots'] }} slots{% endif %} · {{ '{:,}'.format(flow['credits']) }} credits in 24 h ({{ '{:,}'.format(flow['calls']) }} model calls){% if flow['retries'] %} · <a href="/api/usage" title="Retries Pi made through provider backpressure, by cause">{{ flow['retries'] }} provider retr{{ 'y' if flow['retries'] == 1 else 'ies' }} ({{ flow['backoff_s'] }} s backed off)</a>{% endif %}<span id="agent-summary" hidden></span></p>
 <p id="overview-attention" class="needs-you" {% if not consultation %}hidden{% endif %}>{% if consultation %}<a href="/jobs/{{ job['id']|urlencode }}?{{ {'session': consultation['session_id'], 'question': consultation['id']}|urlencode }}">Needs you: {{ consultation['title'] }} →</a>{% endif %}</p>
- {% set held = job['state'] in ('paused', 'stopped', 'done', 'archived') %}<div class="storm-controls" data-state="{{ job['state'] }}" data-page-control data-gear-title="Storm"><button type="button" id="fork-storm"{% if fork %} disabled title="Nested forks are unavailable until Git snapshot operations are isolated"{% endif %}>Fork into chat</button>{% if job['state'] != 'archived' %}<button type="button" class="storm-control-primary" data-lifecycle="{{ 'play' if held else 'pause' }}">{{ '▶ Play' if held else 'Ⅱ Pause' }}</button>{% if job['tracker'].startswith('goal:') %}<button type="button" class="storm-demote" id="storm-demote" data-confirm="Pause autonomy on {{ job['title'] }} and take over in interactive chat on its working branch?">Take over in chat</button>{% endif %}{% if job['state'] != 'stopped' %}<button type="button" class="storm-control-danger" data-lifecycle="stop" data-confirm="Stop storm {{ job['title'] }}? This stops the prime and all running agent sessions.">■ Stop storm</button>{% endif %}{% endif %}<button type="button" class="storm-archive storm-control-danger" data-lifecycle="archive" data-confirm="Archive storm {{ job['title'] }}? Its checkouts are removed; its ledgers and history stay."{% if storm_live or job['state'] == 'archived' %} disabled title="{{ 'Stop it or let it finish first: agents are running' if storm_live else 'Already archived' }}"{% endif %}>Archive storm</button><span class="muted storm-state">Storm {{ job['state']|replace('_', ' ') }}{% if job['state'] == 'paused' and storm_live %} · {{ storm_live }} session{{ 's' if storm_live != 1 else '' }} retained{% endif %}</span><span id="storm-status" class="muted" role="status"></span></div>
+ {% set held = job['state'] in ('paused', 'stopped', 'done', 'archived') %}{#- The storm's gear by how often each is wanted (shell_nav.js): Star and Rename… first (10), then play or pause, take over and fork (30); stopping and archiving sink to the bottom (80), far from the tap that opened the menu. -#}<div class="storm-controls" data-state="{{ job['state'] }}" data-page-control data-gear-order="30" data-gear-title="Storm">{% if job['state'] != 'archived' %}<button type="button" class="storm-control-primary" data-lifecycle="{{ 'play' if held else 'pause' }}"{% if job['state'] == 'paused' and storm_live %} title="{{ storm_live }} session{{ 's' if storm_live != 1 else '' }} retained"{% endif %}>{{ '▶ Play' if held else 'Ⅱ Pause' }}</button>{% if job['tracker'].startswith('goal:') %}<button type="button" class="storm-demote" id="storm-demote" data-confirm="Pause autonomy on {{ job['title'] }} and take over in interactive chat on its working branch?">Take over in chat</button>{% endif %}{% endif %}<button type="button" id="fork-storm"{% if fork %} disabled title="Nested forks are unavailable until Git snapshot operations are isolated"{% endif %}>Fork into chat</button><span id="storm-status" class="muted" role="status"></span></div><div class="storm-controls storm-danger" data-state="{{ job['state'] }}" data-page-control data-gear-order="80" role="group" aria-label="Stop or archive">{% if job['state'] != 'archived' %}{% if job['state'] != 'stopped' %}<button type="button" class="storm-control-danger" data-lifecycle="stop" data-confirm="Stop storm {{ job['title'] }}? This stops the prime and all running agent sessions.">■ Stop storm</button>{% endif %}{% endif %}<button type="button" class="storm-archive storm-control-danger" data-lifecycle="archive" data-confirm="Archive storm {{ job['title'] }}? Its checkouts are removed; its ledgers and history stay."{% if storm_live or job['state'] == 'archived' %} disabled title="{{ 'Stop it or let it finish first: agents are running' if storm_live else 'Already archived' }}"{% endif %}>Archive storm</button></div>
 {% if flow['goal'] or subgoals %}
 <section class="flow-goal-section" aria-label="Goal">
   <h3>Goal</h3>
@@ -69,11 +70,14 @@
     <span id="chat-title">{{ session_pane.session['display_name'] or session_pane.session['daemon'] }} · {{ session_pane.session['tasking'] }}</span>
   </div>
   {#- The chat's own settings and actions live in the gear, not on a bar over the chat. -#}
-  <div class="chat-controls" data-page-control="first" role="group" aria-label="This chat">
+  <div class="chat-controls" data-page-control data-gear-order="20" role="group" aria-label="This chat">
     <button id="drawer-toggle" type="button" aria-expanded="false" aria-controls="drawer">Details</button>
-    <button id="close-chat" class="chat-close" type="button">Close chat</button>
   </div>
-  <div class="chat-tools" data-page-control="first" data-gear-title="Tool calls">{% include "session_tools.html" %}</div>
+  {#- Closing the chat is last in the gear, far from the tap that opened it. -#}
+  <div class="chat-end" data-page-control data-gear-order="90" role="group" aria-label="Close chat">
+    <button id="close-chat" class="chat-close gear-danger" type="button">Close chat</button>
+  </div>
+  <div class="chat-tools" data-page-control data-gear-order="20" data-gear-title="Tool calls">{% include "session_tools.html" %}</div>
   <p id="close-chat-status" role="status" hidden></p>
   {% include "session_pane.html" %}
 </div>
@@ -201,9 +205,10 @@ function renderSessions(sessions){
   if(archiveButton&&stormState!=='archived'){
     archiveButton.disabled=running>0||archiveButton.getAttribute('aria-busy')==='true';
     archiveButton.title=running?'Stop it or let it finish first: agents are running':'';
-    if(stormState==='stopped'){
-      document.querySelector('.storm-state').textContent=running?'Stopping sessions…':'Storm stopped';
-    }
+    // The buttons say what state the storm is in; only a stop still draining sessions needs saying.
+    const status=document.querySelector('#storm-status'),stopping='Stopping sessions…';
+    if(stormState==='stopped'&&running)status.textContent=stopping;
+    else if(status.textContent===stopping)status.textContent='';
   }
   if(openInteractive){
     const implementer=sessions.find(session=>session.persona==='implementer'&&session.status==='running');

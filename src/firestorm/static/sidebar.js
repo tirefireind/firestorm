@@ -91,6 +91,7 @@
     sidebar.replaceChildren(template.content);
     rendered = next;
     configure();
+    syncStars();
     if (sidebar.contains(focus)) focus.focus({preventScroll: true});
   }
 
@@ -116,5 +117,83 @@
   window.addEventListener('firestorm:sidebar', () => {
     dirty = true;
     refresh();
+  });
+
+  // The gear's Rename… (session_gear.html) puts the gear away and asks for the name in a dialog.
+  document.addEventListener('click', event => {
+    const dialog = document.querySelector('#rename-dialog');
+    if (!dialog) return;
+    if (event.target.closest('.rename-open')) {
+      window.FirestormSheet?.close();
+      dialog.querySelector('.name-status').textContent = '';
+      // Start from the name as it stands, not what a cancelled edit left in the field.
+      const heading = document.querySelector('.pane-head .masthead-title');
+      if (heading) dialog.querySelector('input').value = heading.textContent.trim();
+      dialog.showModal();
+      dialog.querySelector('input').select();
+    } else if (event.target.closest('.rename-cancel') || event.target === dialog) {
+      dialog.close();  // Cancel, or a tap on the backdrop around the dialog.
+    }
+  });
+
+  // Its form: the page's heading, its tab title and the sidebar take the new name, and the dialog closes.
+  document.addEventListener('submit', async event => {
+    const form = event.target.closest('.name-control');
+    if (!form) return;
+    event.preventDefault();
+    const input = form.elements.rename, button = form.querySelector('[type=submit]'), status = form.querySelector('.name-status');
+    button.disabled = true;
+    status.textContent = '';
+    try {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(input.dataset.jobId)}/title`, {
+        method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({title: input.value})
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Could not rename');
+      input.value = body.title;
+      const heading = document.querySelector('.pane-head .masthead-title');
+      if (heading) heading.textContent = body.title;
+      document.title = `${body.title} · Firestorm`;
+      form.closest('dialog')?.close();
+      dirty = true;
+      refresh();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  // The gear's Star follows the Starred section, so a star made or taken away in another tab shows here too.
+  const setStar = (button, starred) => {
+    button.setAttribute('aria-pressed', String(starred));
+    button.textContent = starred ? '★ Starred' : '☆ Star';
+  };
+  function syncStars() {
+    const starred = new Set([...sidebar.querySelectorAll('.sidebar-starred .sidebar-entry')].map(row => row.dataset.jobId));
+    for (const button of document.querySelectorAll?.('.star-toggle') || []) {
+      if (!button.disabled) setStar(button, starred.has(button.dataset.jobId));
+    }
+  }
+
+  // The gear's Star (session_gear.html) files this storm or chat under Starred, or takes it out.
+  document.addEventListener('click', async event => {
+    const button = event.target.closest('.star-toggle');
+    if (!button || button.disabled) return;
+    const starred = button.getAttribute('aria-pressed') !== 'true';
+    button.disabled = true;
+    try {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(button.dataset.jobId)}/star`, {
+        method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({starred})
+      });
+      if (!response.ok) throw new Error((await response.json()).error || 'Could not star');
+      setStar(button, starred);
+      dirty = true;
+      refresh();
+    } catch (error) {
+      button.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
   });
 })();

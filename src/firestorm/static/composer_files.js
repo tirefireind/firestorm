@@ -4,6 +4,7 @@
 //
 //   const files = FirestormFiles.attach(form, {say: text => …});  // the form holds the parts below
 //   files.count; files.names(); await files.encoded(); files.clear();
+//   const sent = files.snapshot(); await files.encoded(sent); files.forget(sent);   // just what one send took
 //
 // Parts, found inside the form: .attachment-tray, .composer-attach, input[type=file] (whose
 // accept lists the image types and text suffixes allowed), and its textarea.
@@ -88,8 +89,11 @@
       get count() { return selected.length; },
       names: () => selected.map(({ file }) => file.name),
       clear() { selected = []; show(); },
+      // The files one send takes, and forgetting just those once it lands: files attached meanwhile stay.
+      snapshot: () => [...selected],
+      forget(sent) { selected = selected.filter(entry => !sent.includes(entry)); show(); },
       // What the console's upload endpoints take: each file's name, type and base64 bytes.
-      encoded: () => Promise.all(selected.map(({ file }) => new Promise((resolve, reject) => {
+      encoded: (entries = selected) => Promise.all(entries.map(({ file }) => new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve({ name: file.name, mime_type: file.type, data: String(reader.result).split(',')[1] });
         reader.onerror = () => reject(reader.error);

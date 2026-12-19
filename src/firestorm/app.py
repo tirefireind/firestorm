@@ -1497,6 +1497,40 @@ async def attach_job_minion(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "kind": kind, "minions": attached})
 
 
+async def rename_job(request: Request) -> JSONResponse:
+    """The director renames a storm or conversation from its gear; the name sticks over automatic retitles."""
+    job_id = request.path_params["job_id"]
+    try:
+        title = (await request.json()).get("title")
+    except (TypeError, ValueError, AttributeError):
+        title = None
+    try:
+        title = runtime.store.rename_job(job_id, title)
+    except LookupError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    for wake in runtime.notification_wakes:
+        wake.set()  # Every open tab's sidebar shows the new name now.
+    return JSONResponse({"ok": True, "title": title})
+
+
+async def star_job(request: Request) -> JSONResponse:
+    """The director stars a storm or conversation to keep it in the sidebar's Starred section, or unstars it."""
+    job_id = request.path_params["job_id"]
+    try:
+        starred = (await request.json()).get("starred")
+    except (TypeError, ValueError, AttributeError):
+        starred = None
+    if type(starred) is not bool:
+        return JSONResponse({"error": "starred is true or false"}, status_code=400)
+    if not runtime.store.job(job_id) or not runtime.store.set_job_starred(job_id, starred):
+        return JSONResponse({"error": "no such storm or conversation"}, status_code=404)
+    for wake in runtime.notification_wakes:
+        wake.set()  # Every open tab's sidebar picks the star up now, not at the next poll.
+    return JSONResponse({"ok": True, "starred": starred})
+
+
 async def restate_job_goal(request: Request) -> JSONResponse:
     """The director restates a prime's goal; its head is re-driven on a fresh session with it."""
     job_id = request.path_params["job_id"]
@@ -2901,6 +2935,13 @@ async def send_message(request: Request) -> JSONResponse:
         )
     except (KeyError, ValueError, json.JSONDecodeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
+    except sqlite3.Error as exc:
+        # A busy store (a locked database) is transient: say so, in JSON, so the composer can show it.
+        _LOG.warning("could not record a message for session %s: %s", request.path_params["session_id"], exc)
+        return JSONResponse({"error": f"Could not record the message, try again: {exc}"}, status_code=503)
+    except Exception as exc:  # noqa: BLE001 -- the composer must hear why, not get a bare text 500
+        _LOG.exception("sending a message to session %s failed", request.path_params["session_id"])
+        return JSONResponse({"error": f"Sending failed: {type(exc).__name__}: {exc}"}, status_code=500)
     return JSONResponse(result, status_code=409 if result.get("status") == "rejected" else 200)
 
 
@@ -3401,6 +3442,8 @@ app = Starlette(
         Route("/api/minions/catalog", minion_catalog_json),
         Route("/api/jobs/{job_id}/minions", attach_job_minion, methods=["POST"]),
         Route("/api/jobs/{job_id}/goal", restate_job_goal, methods=["POST"]),
+        Route("/api/jobs/{job_id}/star", star_job, methods=["POST"]),
+        Route("/api/jobs/{job_id}/title", rename_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/drawer", job_drawer),
         Route("/api/jobs/{job_id}/ledgers/{ledger}/items", slip_ledger_item, methods=["POST"]),
         Route("/api/jobs/{job_id}/subgoals", restate_job_subgoals, methods=["POST"]),
