@@ -207,6 +207,7 @@ class WatchConfig:
     max_nudges: int = 2
     dry_run: bool = False
     sign_reviews: bool = True
+    max_repairs: int | None = None
     auto_merge_bases: tuple[str, ...] = ()
     auto_rebase_bases: tuple[str, ...] = ()
     auto_merge_method: str = "squash"
@@ -274,6 +275,11 @@ class WatchConfig:
         if isinstance(self.policy, FrontierPolicy):
             return ""
         return self.policy.reviewer_login if isinstance(self.policy, Policy) else self.policy.author_login
+
+    @property
+    def review_repair_limit(self) -> int:
+        assert isinstance(self.policy, Policy)
+        return self.policy.max_change_requests if self.max_repairs is None else self.max_repairs
 
     @property
     def binding(self) -> tuple[str, ...]:

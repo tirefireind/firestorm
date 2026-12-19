@@ -109,6 +109,7 @@ class Rig:
             bound=SimpleNamespace(
                 target=None, rule_workflow=False, turn_chart=None, review_status=None, max_repairs=None,
                 review_reactor=ReviewReactor.bind(None, {}),
+                repair_step=None, repair_policy=None, manifest_id=None,
             ),
             offer=lambda offers, _now: self.offers.extend(offers),
             notify_review_merge=lambda _pr: None,

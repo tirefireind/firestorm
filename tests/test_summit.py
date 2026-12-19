@@ -365,6 +365,7 @@ def test_legacy_retirement_rechecks_after_dry_run(tmp_path: Path, race: str) -> 
                 patch_base_sha="b" * 40,
                 validated_base_sha="b" * 40,
                 publication="audit-review",
+                policy_pin=None,
                 prompt="Follow up on review.",
             )
     elif race in {"consultation", "reply"}:

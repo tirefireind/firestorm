@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -19,14 +20,19 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 
 from firestorm import app as console_app
 from firestorm import storms
+from firestorm.bundles import repair as repair_bundle
 from firestorm.bundles.binding import standing_targets
+from firestorm.bundles.cli import main as bundle_main
+from firestorm.bundles.editing import bundle
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.personas import default_persona
-from firestorm.bundles.replay import replay_bundle, replay_stormfile
+from firestorm.bundles.repair_replay import replay_repair_delivery
+from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, replay_stormfile
 from firestorm.bundles.stormfile import DEFS
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
 from firestorm.runtime.activation import ActivationManager
+from firestorm.runtime.runner_client import RunnerRejected, RunnerSuspended
 from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands, review_reactor
@@ -96,7 +102,7 @@ class Rig:
             web_store=self.web,
             manager=self.runners,
             instance_root=self.tmp_path,
-            environ={"REVIEWER": "secret"},
+            environ={"REVIEWER": "secret", "FIRESTORM_AUTHOR_TOKEN": "author-secret"},
             forge=self._forge,
             checkout=lambda _config, _root: self.checkout,
             driver=self.runners.driver,
@@ -775,6 +781,8 @@ def apply_standing_review(
     webhook_only: bool = False, dry_run_tunable: bool = False,
     legacy_reactor: bool = False,
     publication_policy: str | None = None,
+    repair_step: str | None = None, repair_arbitrator: str | None = None, max_repairs: int | None = None,
+    legacy_binding: bool = False,
 ) -> None:
     project = instance / "project"
     project.mkdir(exist_ok=True)
@@ -788,7 +796,16 @@ def apply_standing_review(
         review_options += f", auto_merge_bases = {bases}, auto_rebase_bases = {bases}"
     if repair_policy is not None:
         (project / "repair.star").write_text(repair_policy)
-        review_options += ', max_repairs = 1, on_verdict = storm.function(":repair.star", "route")'
+        review_options += ', on_verdict = storm.function(":repair.star", "route")'
+        max_repairs = 1 if max_repairs is None else max_repairs
+    if max_repairs is not None:
+        review_options += f", max_repairs = {max_repairs}"
+    if repair_step is not None:
+        (project / "repair_step.star").write_text(repair_step)
+        review_options += ', repair_step = storm.function(":repair_step.star", "step")'
+    if repair_arbitrator is not None:
+        (project / "arbitrate.star").write_text(repair_arbitrator)
+        review_options += ', repair_arbitrator = storm.function(":arbitrate.star", "choose")'
     if reactor_policy is not None:
         (project / "reactor.star").write_text(
             'load("//projects/firestorm/defs:review_reactor.star", "review_reactor")\n' + reactor_policy,
@@ -800,7 +817,7 @@ def apply_standing_review(
     schedule = (
         'storm.webhook(repo, events = ["pull_request"])' if webhook_only else 'storm.timer(every = duration.minutes(5))'
     )
-    stormfile.write_text('''
+    stormfile.write_text("""
 load("//projects/firestorm/defs:minions.star", "review_minion")
 repo = storm.repo(name = "repo", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
 identity = storm.identity(login = "claude-reviewer", token = storm.env_secret("REVIEWER"))
@@ -812,11 +829,16 @@ storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [
     storm.trigger(target = review, source = source.forgejo_pulls(repo, identity = identity),
                   on = REVIEW_SCHEDULE),
 ])])
-'''.replace("REVIEW_TARGET", target).replace("REVIEW_OPTIONS", review_options).replace("REVIEW_SCHEDULE", schedule))
+""".replace("REVIEW_TARGET", target).replace("REVIEW_OPTIONS", review_options).replace("REVIEW_SCHEDULE", schedule))
     compiled = build_stormfile(stormfile)
     if legacy_reactor:
         # Model an already-applied manifest from before the reactor attr existed.
         compiled.manifest["flowsets"][0]["flows"][0]["attr"].pop("reactor")
+    if legacy_binding:
+        # Simulate a manifest compiled before the review rule had repair_step.
+        attrs = compiled.manifest["flowsets"][0]["flows"][0]["attr"]
+        attrs.pop("repair_step")
+        attrs.pop("repair_arbitrator", None)
     install(compiled, instance, environ={"REVIEWER": "secret"})
 
 
@@ -870,6 +892,803 @@ def test_a_linear_stack_still_reviews_its_parent_first(tmp_path: Path) -> None:
     rig.tick()
     assert rig.turns()[10][0] == "reviewer"
     assert [row["task_ref"] for row in rig.runners.launched] == [f"pr:10@{parent.head_sha}"]
+
+
+
+@pytest.mark.parametrize("outcome", ["deliver", "wait", "circuit"])
+def test_pinned_owner_repair_step_selects_effects(tmp_path: Path, outcome: str) -> None:
+    repo, pr = "https://forge/o/r", pull(80)
+    rig = Rig(tmp_path, [pr])
+    # Deliberately ask to send even if held in the default branch; the host must refuse.
+    original_policy = f"""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    outcome = {json.dumps(outcome)}
+    if phase == "budget" and outcome == "circuit" and facts.extra_rounds == 0:
+        return {{"reason": "Escalate this repair before spending a round.", "extension": 1}}
+    if phase == "resume" and outcome == "circuit":
+        return "wait"
+    if phase == "pickup":
+        return "send" if outcome == "deliver" else "wait"
+    return repair_step(phase, facts)
+"""
+    apply_standing_review(tmp_path, repair_step=original_policy)
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, "change-team")
+    [review] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(review, "request_changes")
+    rig.tick(20)
+
+    if outcome == "circuit":
+        assert rig.web.review_repair_circuit_open(repo, pr.number)
+        question = rig.web.consultation("change-team")
+        assert question["question"] == "Escalate this repair before spending a round."
+        assert not rig.web.pending_session_messages(session)
+        assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+        rig.web.answer_consultation_durable(
+            job_id="change-team", consultation_id=question["id"], expected_revision=1, key="extend", option_id="extend",
+        )
+        rig.tick(40)
+        assert not rig.web.pending_session_messages(session)
+        assert rig.web.q.pr_repair_resumptions(repo=repo, watch_id="cl-review", trigger_bound=True).fetchall()
+        [verdict] = rig.forgejo.reviews(pr.number)
+        key = {"repo": repo, "publication": f"pr:{pr.number}:review:{verdict.id}"}
+        publication = rig.web.q.repair_decision(**key)
+        apply_standing_review(tmp_path)
+        rig.tick(60)
+        [message] = rig.web.pending_session_messages(session)
+        assert rig.web.q.repair_decision(**key) == publication
+        apply_standing_review(tmp_path, repair_step=original_policy)
+        rig.deliver_repairs(80)
+        rig.deliver_repairs(100)
+        assert rig.runners.messages[session] == [(message.idempotency_key, message.message)]
+        assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 1
+        return
+
+    [message] = rig.web.pending_session_messages(session)
+    # Replace the applied policy after publication. Pickup still uses the policy
+    # pinned to this route, and must still consult live controls and evidence.
+    apply_standing_review(tmp_path, repair_step=original_policy.replace('outcome = "wait"', 'outcome = "deliver"'))
+    candidate = standing_targets(tmp_path)["cl-review"][1].manifest_id
+    rig.forgejo.pulls[pr.number] = replace(pr, draft=True)
+    rig.deliver_repairs(40)
+    assert not rig.runners.messages.get(session)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.deliver_repairs(60)
+    sent = outcome == "deliver"
+    assert rig.runners.messages.get(session, []) == ([(message.idempotency_key, message.message)] if sent else [])
+    replay_args = {"web_state": tmp_path / "web.sqlite3"}
+    receipts = replay_repair_delivery(tmp_path, message.idempotency_key, **replay_args)
+    blocked, ready = receipts[:2]
+    assert blocked["outcome"] == "blocked" and blocked["facts"]["blockers"]["draft"] and blocked["matches"]
+    assert (ready["intent"], ready["outcome"], ready["matches"]) == (
+        "send" if sent else "wait", "claimed" if sent else "withheld", True,
+    )
+    if sent:
+        assert receipts[2]["phase"] == "transport" and receipts[2]["outcome"] == "accepted"
+    else:
+        chosen = replay_repair_delivery(tmp_path, message.idempotency_key, revision=candidate, **replay_args)
+        assert [(row["intent"], row["replayed_intent"], row["outcome"], row["matches"]) for row in chosen] == [
+            ("wait", "send", "blocked", False), ("wait", "send", "withheld", False),
+        ]
+        assert rig.web.q.session_message(idempotency_key=message.idempotency_key).status == "queued"
+        assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+        assert replay_repair_delivery(tmp_path, message.idempotency_key, **replay_args) == receipts
+        assert not rig.runners.messages.get(session)
+    assert len(rig.forgejo.posted) == 1
+
+
+@pytest.mark.parametrize("offer", ["start", None])
+def test_queued_owner_repair_uses_its_pinned_offer(tmp_path: Path, offer: str | None) -> None:
+    pr, repo = pull(80), "https://forge/o/r"
+    rig = Rig(tmp_path, [pr])
+
+    def apply_offer(action: str | None) -> None:
+        effect = "None" if action is None else json.dumps({"index": 0, "action": action})
+        apply_standing_review(tmp_path, repair_step=f"""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "offer":
+        return {effect}
+    return repair_step(phase, facts)
+""")
+
+    apply_offer(offer)
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, "change-team")
+    [review] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(review, "request_changes")
+    rig.runners.summaries[session]["agent_phase"] = "running"
+    rig.tick(20)
+    [queued] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert queued.state == "queued"
+    assert not rig.web.pending_session_messages(session)
+
+    apply_offer("start" if offer is None else None)
+    rig.runners.summaries[session]["agent_phase"] = "settled"
+    rig.tick(40)
+    rig.deliver_repairs(60)
+    rig.deliver_repairs(80)
+    [repair] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert repair.state == ("active" if offer else "queued")
+    assert len(rig.runners.messages.get(session, [])) == bool(offer)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == bool(offer)
+
+    if offer is None:
+        # The other policy can authorize its own row for this owner, not the
+        # older row even though it remains first in queue order.
+        other = pull(81)
+        rig.forgejo.pulls[other.number] = other
+        rig.web.register_pr_ownership(repo, other, "change-team")
+        [review] = rig.tick(100)["sweep"]["dispatched"]
+        rig.submit(review, "request_changes")
+        rig.tick(120)
+        rig.deliver_repairs(140)
+        assert {row.pr_number: row.state for row in rig.web.q.outstanding_pr_repairs(repo=repo)} == {
+            pr.number: "queued", other.number: "active",
+        }
+        [(_, message)] = rig.runners.messages[session]
+        assert "o/r#81" in message
+
+
+@pytest.mark.parametrize(("scenario", "choice"), [
+    ("same_policy", None), ("reapplied_policy", None), ("competing_offers", "default"),
+    ("competing_offers", "newest"), ("competing_offers", "decline"),
+    ("competing_offers", "wake"), ("competing_offers", "reopen"),
+])
+def test_owner_repair_arbitrates_mixed_pins(
+    tmp_path: Path, scenario: str, choice: str | None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = "https://forge/o/r"
+    first, second, third = pull(80), pull(81), pull(82)
+    rig = Rig(tmp_path, [first])
+    def apply(*, prefer_later: bool = False, max_repairs: int | None = None, arbitrator: str | None = None) -> None:
+        wrapper = None
+        if scenario == "competing_offers":
+            # Identical entry point, different transitive load. The pins must
+            # not share a cohort just because the entry module is unchanged.
+            project = tmp_path / "project"
+            project.mkdir(exist_ok=True)
+            (project / "offer.star").write_text(f'''
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def decide(phase, facts):
+    effect = repair_step(phase, facts)
+    if {prefer_later} and phase == "offer" and effect != None and len(facts.candidates) == 2:
+        return {{"index": 1, "action": effect["action"]}}
+    return effect
+''')
+            wrapper = '''
+load(":offer.star", "decide")
+def step(phase, facts):
+    return decide(phase, facts)
+'''
+        apply_standing_review(tmp_path, repair_step=wrapper, repair_arbitrator=arbitrator, max_repairs=max_repairs)
+
+    apply(prefer_later=True)
+    session = register_chat(rig)
+    rig.runners.summaries[session]["agent_phase"] = "running"
+
+    def publish(pr: PullRequest, after: int) -> None:
+        rig.forgejo.pulls[pr.number] = pr
+        rig.web.register_pr_ownership(repo, pr, "change-team")
+        [review] = rig.tick(after)["sweep"]["dispatched"]
+        rig.submit(review, "request_changes")
+        rig.tick(after + 20)
+
+    publish(first, 0)
+    if scenario == "competing_offers":
+        apply()
+    elif scenario == "reapplied_policy":
+        apply(max_repairs=4)
+    publish(second, 40)
+    if scenario == "competing_offers":
+        apply(prefer_later=True)
+        publish(third, 80)
+    else:
+        rig.forgejo.pulls[first.number] = replace(first, draft=True)
+
+    queued = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert len(queued) == (3 if scenario == "competing_offers" else 2)
+    assert all(row.state == "queued" for row in queued)
+    revisions = {rig.web.q.repair_decision(repo=repo, publication=row.publication).policy_revision for row in queued}
+    assert len(revisions) == (1 if scenario == "same_policy" else 2)
+    trigger_reason = {"wake": "queued repair needs its owner", "reopen": "reopen conversation"}.get(choice)
+    if choice in ("newest", "decline") or trigger_reason:
+        # Reapply only after both policies have published their repairs. The
+        # new arbitrator must see both offers without rebinding either repair.
+        result = "None" if choice == "decline" else 'max([offer["queue_index"] for offer in facts.offers])'
+        apply(prefer_later=True, arbitrator=f'''
+def choose(facts):
+    return {result} if sorted([offer["pr"] for offer in facts.offers]) == [81, 82] else None
+''')
+    if choice == "wake":
+        rig.web.set_session_status(session, "hibernated")
+    if choice == "reopen":
+        rig.web.set_session_status(session, "archived")
+        assert rig.web.close_conversation("change-team")
+    rig.runners.summaries[session]["agent_phase"] = "settled"
+    rig.tick(120)
+    if choice == "newest" or trigger_reason:
+        arbitration_revision = rig.service.bound.manifest_id
+        [original] = [row for row in queued if row.pr_number == third.number]
+        route_args = {"repo": repo, "publication": original.publication}
+        original_route = rig.web.q.repair_decision(**route_args)
+        assert original_route.policy_revision != arbitration_revision
+        if trigger_reason:
+            [trigger] = [
+                t for t in rig.web.wq.pending_watch_triggers(watch_id="change-team") if t.reason == trigger_reason
+            ]
+            effect_key = trigger.id
+            assert rig.web.conversation("change-team")["state"] == "running"
+        else:
+            [message] = rig.web.pending_session_messages(session)
+            effect_key = message.idempotency_key
+
+        # C would choose the other offer, but replay must actually execute B with B's ordered inputs.
+        apply(prefer_later=True, arbitrator='def choose(facts):\n    return min([o["queue_index"] for o in facts.offers])\n')
+        rig.tick(130)
+        assert rig.service.bound.manifest_id != arbitration_revision
+        assert rig.web.q.repair_decision(**route_args) == original_route
+        repairs = list(rig.web.q.outstanding_pr_repairs(repo=repo))
+        if trigger_reason:
+            assert all(row.state == "queued" and row.message_key is None for row in repairs)
+            [winner] = [row for row in repairs if row.pr_number == third.number]
+            assert [
+                t.id for t in rig.web.wq.pending_watch_triggers(watch_id="change-team") if t.reason == trigger_reason
+            ] == [effect_key]
+        else:
+            [winner] = [row for row in repairs if row.state == "active"]
+            assert (winner.pr_number, winner.message_key) == (third.number, effect_key)
+        assert winner.policy_pin == original.policy_pin
+        capsys.readouterr()
+        assert bundle_main([
+            "replay-repair", effect_key, "--instance", str(tmp_path),
+            "--web-state", str(tmp_path / "web.sqlite3"),
+        ]) == 0
+        replay = json.loads(capsys.readouterr().out)
+        action = choice if trigger_reason else "start"
+        assert replay["matches"]
+        assert replay["outcome"] == (choice if trigger_reason else "activated")
+        assert replay["publication"] == original.publication
+        assert replay["replayed_choice"] == 2
+        assert replay["decision"] == {
+            "revision": arbitration_revision,
+            "function": {"kind": "function", "label": ":arbitrate.star", "name": "choose"},
+            "facts": {"offers": [
+                {"queue_index": 2, "pr": third.number, "action": action},
+                {"queue_index": 1, "pr": second.number, "action": action},
+            ]},
+            "choice": 2,
+        }
+        if trigger_reason:
+            assert not rig.runners.messages.get(session)
+            return
+    rig.deliver_repairs(140)
+    rig.tick(160)  # The winning offer still excludes other starts on the owner lease.
+    rig.deliver_repairs(180)
+    active = [row.pr_number for row in rig.web.q.outstanding_pr_repairs(repo=repo) if row.state == "active"]
+    messages = rig.runners.messages.get(session, [])
+    if choice in ("default", "newest"):
+        selected = third.number if choice == "newest" else second.number
+        assert active == [selected]
+        [(_, message)] = messages
+        assert f"o/r#{selected}" in message
+    else:
+        assert not active
+        assert not messages
+
+
+@pytest.mark.parametrize("effect", ["ignore", "escalate_consultation", "stale"])
+def test_published_approval_routes_only_the_selected_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effect: str,
+) -> None:
+    pr, repo, owner = pull(80), "https://forge/o/r", "change-team"
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, max_repairs=0, repair_policy=None if effect == "ignore" else '''
+def route(facts):
+    if facts.verdict == "approve":
+        return {"action": "escalate_consultation", "job_id": facts.owner_job_id,
+                "pr": facts.pr, "reason": "Ask the owner about the approved change."}
+    return {"action": "ignore"}
+''')
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    if effect == "stale":
+        forge_pull = rig.forgejo.pull
+
+        def changed_after_publication(number: int) -> PullRequest:
+            live = forge_pull(number)
+            return replace(live, head_sha="f" * 40) if rig.forgejo.posted else live
+
+        monkeypatch.setattr(rig.forgejo, "pull", changed_after_publication)
+    [review] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(review, "approve")
+    rig.tick(20)
+    rig.deliver_repairs(40)
+    decision = rig.web.q.repair_decision(repo=repo, publication="pr:80:review:1")
+    selected = "ignore" if effect == "stale" else effect
+    assert json.loads(decision.decision)["action"] == selected
+    questions = rig.web.list_consultations(job_id=owner)
+    assert len(questions) == (selected == "escalate_consultation")
+    assert not rig.web.review_repair_circuit_open(repo, 80)
+    assert not rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert not rig.runners.messages.get(session)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=80).attempts == 0
+
+
+@pytest.mark.parametrize(("pickup", "claimed"), [("wait", False), ("defer", False), ("defer", True)])
+def test_pinned_pickup_can_release_an_unsent_lease(tmp_path: Path, pickup: str, claimed: bool) -> None:
+    first, second, repo = pull(80), pull(81), "https://forge/o/r"
+    rig = Rig(tmp_path, [first, second])
+    apply_standing_review(tmp_path, repair_step=f'''
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "pickup" and facts.blockers["held"]:
+        return {pickup!r}
+    if phase == "offer" and facts.ready:
+        for index, candidate in enumerate(facts.candidates):
+            if not candidate["held"]:
+                return {{"index": index, "action": "start"}}
+        return None
+    return repair_step(phase, facts)
+''')
+    session = register_chat(rig)
+    for pr in (first, second):
+        rig.web.register_pr_ownership(repo, pr, "change-team")
+    for review in rig.tick()["sweep"]["dispatched"]:
+        rig.submit(review, "request_changes")
+    rig.tick(20)
+    rows = {row.pr_number: row for row in rig.web.q.outstanding_pr_repairs(repo=repo)}
+    assert (rows[80].state, rows[81].state) == ("active", "queued")
+    key = rows[80].message_key
+    assert rig.web.q.session_message(idempotency_key=key).status == "queued"
+
+    if claimed:
+        assert rig.claim_repair(key)
+    # Hold the repair after activation. A queued command can release its slot,
+    # but an already claimed command may still be in flight.
+    rig.forgejo.pulls[80] = replace(first, labels=("wip",), updated_at=NOW)
+    rig.deliver_repairs(40)
+    assert not rig.runners.messages.get(session)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=80).attempts == int(claimed)
+    rig.tick(60)
+    rig.deliver_repairs(80)
+    rows = {row.pr_number: row for row in rig.web.q.outstanding_pr_repairs(repo=repo)}
+    if pickup == "defer" and not claimed:
+        assert (rows[80].state, rows[81].state) == ("queued", "active")
+        assert rig.web.q.session_message(idempotency_key=key).status == "rejected"
+        [(_, message)] = rig.runners.messages[session]
+        assert "o/r#81" in message
+    else:
+        assert (rows[80].state, rows[81].state) == ("active", "queued")
+        assert rows[80].message_key == key
+        assert not rig.runners.messages.get(session)
+
+
+def test_new_repair_from_legacy_binding_keeps_the_shipped_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pr, repo = pull(80), "https://forge/o/r"
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, legacy_binding=True)
+    session = register_chat(rig)
+    rig.runners.summaries[session]["agent_phase"] = "running"
+    rig.web.register_pr_ownership(repo, pr, "change-team")
+    [review] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(review, "request_changes")
+    rig.tick(20)
+    [row] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert row.state == "queued"
+    arbiter = rig.web.q.legacy_repair_arbitrator(watch_id="cl-review", binding_revision=rig.service.bound.manifest_id)
+    assert arbiter is not None
+    binding_revision = rig.service.bound.manifest_id
+
+    # Upgrade both packaged defaults but leave the old applied manifest in place.
+    upgraded = tmp_path / "upgraded-defs"
+    upgraded.mkdir()
+    source = (repair_bundle.DEFS / "review_repair.star").read_text()
+    changed = source.replace('return _offer(facts)', 'return None').replace(
+        'return "wait" if any(facts.blockers.values()) else "send"', 'return "wait"',
+    ).replace('return "pause"', 'return "review"')
+    assert changed != source
+    (upgraded / "review_repair.star").write_text(changed)
+    (upgraded / "repair_arbitration.star").write_text("def arbitrate_offers(facts):\n    return None\n")
+    for name in ("review_repair_v1.star", "repair_arbitration_v1.star"):
+        (upgraded / name).write_text((repair_bundle.DEFS / name).read_text())
+    with monkeypatch.context() as m:
+        m.setattr(repair_bundle, "DEFS", upgraded)
+        repair_bundle.installed_policy.cache_clear()
+        try:
+            rig.runners.summaries[session]["agent_phase"] = "settled"
+            rig.tick(40)
+            [message] = rig.web.pending_session_messages(session)
+            replay = replay_repair_arbitration(tmp_path, message.idempotency_key, web_state=tmp_path / "web.sqlite3")
+            assert replay["matches"]
+            assert replay["decision"]["revision"] == arbiter.policy_revision
+            assert replay["decision"]["function"] == json.loads(arbiter.reference)
+            rig.deliver_repairs(60)
+            rig.deliver_repairs(80)
+
+            # Neither a new decision on the same legacy binding, nor an existing
+            # review circuit, may start using the upgraded stock defaults.
+            with rig.web.db:
+                rig.web.q.trip_pr_repair_circuit(repo=repo, pr_number=pr.number, consultation_id="open", repair="{}")
+            assert rig.service.work.repairs.pauses_review(pr)
+            later = pull(81)
+            rig.forgejo.pulls[later.number] = later
+            second_session = register_chat(rig, "later-owner")
+            rig.web.register_pr_ownership(repo, later, "later-owner")
+            [activation] = rig.tick(100)["sweep"]["dispatched"]
+            rig.submit(activation, "request_changes")
+            rig.tick(120)
+            rig.deliver_repairs(140)
+            [(key, prompt)] = rig.runners.messages[second_session]
+            assert "o/r#81" in prompt
+            later_replay = replay_repair_delivery(tmp_path, key, web_state=tmp_path / "web.sqlite3")
+            assert later_replay[0]["revision"] == replay["decision"]["revision"]
+            assert later_replay[0]["intent"] == "send"
+            assert rig.service.bound.manifest_id == binding_revision
+        finally:
+            repair_bundle.installed_policy.cache_clear()
+    [(_, message)] = rig.runners.messages[session]
+    assert "o/r#80" in message
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 1
+    assert rig.web.q.legacy_repair_arbitrator(watch_id="cl-review", binding_revision=rig.service.bound.manifest_id) == arbiter
+    facts = json.loads(rig.web.q.repair_decision(repo=repo, publication=row.publication).facts)
+    pinned = bundle(tmp_path, facts["repair_revision"])
+    assert pinned.layers[pinned.manifest["modules"][facts["repair_step"]["label"]]] == source
+
+
+@pytest.mark.parametrize("validation_effect", ["finish", "retry"])
+def test_pinned_policy_decides_first_successful_validation(tmp_path: Path, validation_effect: str) -> None:
+    pr, repo, owner = pull(80), "https://forge/o/r", "change-team"
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, repair_step=f"""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "validation_result" and facts.validated_base == {pr.base_sha!r} and not facts.inconclusive:
+        return {validation_effect!r}
+    return repair_step(phase, facts)
+""")
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation, "request_changes")
+    rig.tick(20)
+    key = {"repo": repo, "publication": "pr:80:review:1"}
+    decision = json.loads(rig.web.q.repair_decision(**key).decision)
+    if validation_effect == "retry":
+        assert decision["action"] == "pending_validation"
+        assert decision["snapshot"]["validated_base_sha"] == pr.base_sha
+        assert decision["effect"]["action"] == "enqueue_repair"
+        assert not rig.web.pending_session_messages(session)
+    else:
+        assert decision["action"] == "enqueue_repair"
+        assert rig.web.pending_session_messages(session)
+    rig.tick(40)
+    rig.deliver_repairs(60)
+    assert len(rig.forgejo.posted) == 1
+    assert len(rig.runners.messages.get(session, [])) == (validation_effect == "finish")
+
+
+@pytest.mark.parametrize("original_effect", ["ignore", "enqueue_repair"])
+def test_validation_retry_keeps_the_published_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original_effect: str,
+) -> None:
+    pr, repo, owner = pull(80), "https://forge/o/r", "change-team"
+    rig = Rig(tmp_path, [pr])
+    verdict_policy = """
+load("//projects/firestorm/defs:review_repair.star", "on_verdict")
+def route(facts):
+    return {"action": "ignore"} if ACTION == "ignore" else on_verdict(facts)
+"""
+    apply_standing_review(tmp_path, repair_policy=verdict_policy.replace("ACTION", json.dumps(original_effect)))
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    forge_pull = rig.forgejo.pull
+
+    def unavailable_after_publication(number: int) -> PullRequest:
+        if rig.forgejo.posted:
+            raise ForgejoError("GET PR temporarily unavailable", status=503)
+        return forge_pull(number)
+
+    monkeypatch.setattr(rig.forgejo, "pull", unavailable_after_publication)
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation, "request_changes")
+    rig.tick(20)
+    key = {"repo": repo, "publication": "pr:80:review:1"}
+    pending = rig.web.q.repair_decision(**key)
+    assert json.loads(pending.decision)["effect"]["action"] == original_effect
+    assert not rig.web.pending_session_messages(session)
+
+    alternate = "enqueue_repair" if original_effect == "ignore" else "ignore"
+    apply_standing_review(tmp_path, repair_policy=verdict_policy.replace("ACTION", json.dumps(alternate)), repair_step="""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    return "retry" if phase == "validation_result" else repair_step(phase, facts)
+""")
+    monkeypatch.setattr(rig.forgejo, "pull", forge_pull)
+    rig.tick(40)
+    final = rig.web.q.repair_decision(**key)
+    assert (final.policy_revision, final.facts) == (pending.policy_revision, pending.facts)
+    assert json.loads(final.decision)["action"] == original_effect
+    rig.deliver_repairs(60)
+    rig.deliver_repairs(80)
+    assert len(rig.forgejo.posted) == 1
+    assert len(rig.runners.messages.get(session, [])) == (original_effect == "enqueue_repair")
+
+
+
+@pytest.mark.parametrize("legacy_policy", ["shipped", "applied", "unavailable"])
+def test_effectless_validation_recovers_the_original_verdict_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_policy: str,
+) -> None:
+    pr, repo, owner = pull(80), "https://forge/o/r", "change-team"
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, legacy_binding=True, repair_policy=None if legacy_policy == "shipped" else """
+load("//projects/firestorm/defs:review_repair.star", "on_verdict")
+def route(facts):
+    effect = on_verdict(facts)
+    effect["prompt"] = "From the original pin."
+    return effect
+""")
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    original_pin = rig.service.bound.manifest_id
+    rig.submit(activation, "request_changes")
+    forge_pull = rig.forgejo.pull
+
+    def unavailable(number: int) -> PullRequest:
+        if rig.forgejo.posted:
+            raise ForgejoError("unavailable after publication", status=503)
+        return forge_pull(number)
+
+    monkeypatch.setattr(rig.forgejo, "pull", unavailable)
+    rig.tick(20)
+    key = {"repo": repo, "publication": "pr:80:review:1"}
+    pending = rig.web.q.repair_decision(**key)
+    # Recreate the persisted trunk shape, including its former source-only revision.
+    decision, facts = json.loads(pending.decision), json.loads(pending.facts)
+    del decision["effect"]
+    del facts["repair_step"], facts["repair_revision"]
+    old_revision = {
+        "shipped": repair_bundle.LEGACY_VERDICT_REVISION, "applied": original_pin, "unavailable": "sha256:missing",
+    }[legacy_policy]
+    with rig.web.db:
+        rig.web.db.execute("DELETE FROM pr_repair_decision WHERE repo = ? AND publication = ?", tuple(key.values()))
+        rig.web.q.record_repair_decision(
+            **key, watch_id="cl-review", policy_revision=old_revision, requires_standing_target=True,
+            decision=json.dumps(decision), facts=json.dumps(facts),
+        )
+    apply_standing_review(tmp_path, repair_policy='def route(facts):\n    return {"action": "ignore"}\n')
+    monkeypatch.setattr(rig.forgejo, "pull", forge_pull)
+    rig.tick(40)
+    rig.deliver_repairs(60)
+    rig.tick(80)
+    rig.deliver_repairs(100)
+    route = rig.web.q.repair_decision(**key)
+    assert route.policy_revision == old_revision
+    assert len(rig.forgejo.posted) == 1
+    if legacy_policy == "unavailable":
+        assert json.loads(route.decision)["action"] == "pending_validation"
+        assert not rig.runners.messages.get(session)
+        assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+    else:
+        [(_, prompt)] = rig.runners.messages[session]
+        assert json.loads(route.decision)["action"] == "enqueue_repair"
+        assert (prompt == "From the original pin.") == (legacy_policy == "applied")
+        assert json.loads(route.facts)["recovered_verdict_policy"]["function"]
+        assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 1
+
+
+@pytest.mark.parametrize("outcome", ["settle", "retry_accept", "retry_cap", "retry_escalate", "escalate"])
+@pytest.mark.parametrize("advance", [False, True])
+def test_pinned_owner_repair_policy_handles_runner_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, advance: bool,
+) -> None:
+    pr, repo = pull(80), "https://forge/o/r"
+    live = replace(pr, base_sha=sha(201)) if advance else pr
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, max_repairs=2, repair_step=f"""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "delivery_result" and facts.status == "rejected" and facts.validated_base == {live.base_sha!r}:
+        if {outcome!r} == "escalate":
+            return {{"reason": "The receiving activation refused the repair", "extension": 2}}
+        if {outcome!r}.startswith("retry"):
+            return "retry"  # Deliberately request a retry even at the host cap.
+    if phase == "offer" and {outcome!r} in ("retry_accept", "retry_cap", "escalate"):
+        # Wait for the normal conversation lifecycle, rather than escalating again.
+        if any([candidate.get("receiver_blocked", False) for candidate in facts.candidates]):
+            return None
+    return repair_step(phase, facts)
+""")
+    project = tmp_path / "owner-project"
+    subprocess.run(["git", "init", "-q", "-b", "trunk", str(project)], check=True)
+    subprocess.run(["git", "-C", str(project), "remote", "add", "origin", "ssh://forge/o/r.git"], check=True)
+    rig.web.add_project(path=str(project))
+    owner = commands.create_agent(rig.web, task="Repair my stack.")["job_id"]
+    owner_service = rig.make_service(owner)
+    author_forge = FakeForgejo([pr])
+    author_forge.login = "claude"
+    owner_service.forge = lambda _config, _token: author_forge
+    owner_service.idle_hibernate_seconds = 0
+
+    def tick_owner(after: int) -> None:
+        result = asyncio.run(owner_service.run_once(now=NOW + timedelta(seconds=after)))
+        assert not result.get("fault"), result
+
+    tick_owner(0)
+    [session] = rig.web.active_conversation_sessions(owner)
+    rig.runners.summaries[session].update(
+        phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1,
+    )
+    rig.web.register_pr_ownership(repo, pr, owner)
+    refused = []
+    refuse = {session}
+    send_message = Runners.Client.send_message
+
+    async def send(client, command_id, message, attachments=None):
+        if client.activation_id in refuse:
+            if advance and not refused:
+                sending = rig.web.q.session_message(idempotency_key=command_id)
+                assert sending.status == "sending"
+                rig.forgejo.pulls[pr.number] = live
+                rig.checkout.descends.add((pr.base_sha, live.base_sha))
+                await rig.service.run_once(now=NOW + timedelta(seconds=36))
+                active = rig.web.q.repair_at_pickup(message_key=command_id)
+                assert (active.state, active.head_sha, active.base_sha, active.validated_base_sha) == (
+                    "active", pr.head_sha, pr.base_sha, live.base_sha,
+                )
+            refused.append(command_id)
+            raise RunnerRejected("activation budget reached; no new Pi command accepted")
+        return await send_message(client, command_id, message, attachments)
+
+    monkeypatch.setattr(Runners.Client, "send_message", send)
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation, "request_changes")
+    rig.tick(20)
+    [first] = rig.web.pending_session_messages(session)
+    # The publisher's original pin owns the receipt even when a different
+    # policy has been applied before dispatch.
+    apply_standing_review(tmp_path, max_repairs=2)
+    rig.deliver_repairs(30)
+    rig.deliver_repairs(40)
+    assert refused == [first.idempotency_key]
+    assert rig.web.q.session_message(idempotency_key=first.idempotency_key).status == "rejected"
+    key = {"repo": repo, "pr_number": pr.number}
+
+    def attempts() -> int:
+        return rig.web.q.repair_attempts(**key).attempts
+
+    assert attempts() == 1
+    if outcome == "retry_escalate":
+        [waiting] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+        assert (waiting.state, waiting.retry_of) == ("queued", first.idempotency_key)
+        assert not rig.web.start_pr_repair(waiting, session, watch_id="cl-review", trigger_bound=True)
+        # The new bundle would not escalate. The queued retry must use its original offer policy.
+        apply_standing_review(tmp_path, max_repairs=2, repair_step="""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    return None if phase == "offer" else repair_step(phase, facts)
+""")
+        rig.tick(60)
+        assert rig.web.session(session)["status"] == "running"
+        assert not rig.web.q.outstanding_pr_repairs(repo=repo).fetchone()
+        question = rig.web.consultation(owner)
+        assert (question["session_id"], question["state"]) == (session, "awaiting_owner")
+        assert "refused" in question["question"]
+        rig.tick(80)
+        rig.deliver_repairs(100)
+        assert rig.web.consultation(owner)["id"] == question["id"]
+        assert not rig.web.pending_session_messages(session)
+        assert refused == [first.idempotency_key] and attempts() == 1
+        return
+
+    rig.tick(60)
+    assert not rig.web.pending_session_messages(session)
+    if outcome == "escalate":
+        assert rig.web.review_repair_circuit_open(repo, pr.number)
+        circuit = rig.web.q.pr_repair_circuit(**key)
+        assert json.loads(circuit.repair)["snapshot"]["validated_base_sha"] == live.base_sha
+    elif outcome.startswith("retry"):
+        [waiting] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+        assert waiting.state == "queued"
+    else:
+        assert not rig.web.q.outstanding_pr_repairs(repo=repo).fetchone()
+
+    if outcome == "settle":
+        return
+
+    # Let the owner service park the settled receiver and preserve its Pi
+    # session. Only the normal wake lifecycle can start a new receiver.
+    transcript = tmp_path / "activations" / session / "pi-session" / "2026_00000000-0000-4000-8000-000000000000.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text('{"type":"session"}\n')
+    tick_owner(61)
+    tick_owner(62)
+    assert rig.web.session(session)["status"] == "hibernated"
+    if outcome == "escalate":
+        question = rig.web.consultation(owner)
+        assert question["question"] == "The receiving activation refused the repair"
+        rig.web.answer_consultation_durable(
+            job_id=owner, consultation_id=question["id"], expected_revision=1, key="extend", option_id="extend",
+        )
+    rig.tick(80)
+    tick_owner(81)
+    [fresh] = rig.web.active_conversation_sessions(owner)
+    assert fresh != session and rig.runners.launched[-1]["worker_session_root"] == session
+    if outcome == "retry_cap":
+        refuse.add(fresh)
+    rig.tick(100)
+    [second] = rig.web.pending_session_messages(fresh)
+    assert second.idempotency_key != first.idempotency_key
+    assert second.message == first.message
+    rig.deliver_repairs(110)
+    rig.deliver_repairs(120)
+    assert attempts() == 2
+    if outcome == "retry_cap":
+        assert refused == [first.idempotency_key, second.idempotency_key]
+        rig.tick(140)
+        assert not rig.web.pending_session_messages(fresh)
+        assert not rig.web.q.outstanding_pr_repairs(repo=repo).fetchone()
+    else:
+        assert refused == [first.idempotency_key]
+        assert rig.runners.messages == {fresh: [(second.idempotency_key, second.message)]}
+
+
+@pytest.mark.parametrize("hold_parent", [False, True])
+@pytest.mark.parametrize("child_first", [False, True])
+def test_pinned_owner_repair_step_orders_the_same_stack(tmp_path: Path, child_first: bool, hold_parent: bool) -> None:
+    parent = pull(80, head_ref="custom/parent")
+    child = pull(70, head_ref="custom/child", base_ref=parent.head_ref, base_sha=parent.head_sha)
+    repo, owner = "https://forge/o/r", "change-team"
+    rig = Rig(tmp_path, [parent, child])
+    apply_standing_review(tmp_path, repair_step="""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "offer" and facts.phase == "settled":
+        for index, candidate in enumerate(facts.candidates):
+            if candidate["queued_parents"] and not candidate["held"]:
+                return {"index": index, "action": "start"}
+    return repair_step(phase, facts)
+""" if child_first else None)
+    session = register_chat(rig)
+    for pr in (parent, child):
+        rig.web.register_pr_ownership(repo, pr, owner)
+    launched = rig.tick()["sweep"]["dispatched"]
+    assert len(launched) == 2
+    for activation in launched:
+        rig.submit(activation, "request_changes")
+    rig.runners.summaries[session]["agent_phase"] = "running"
+    rig.tick(20)
+    assert {row.pr_number: row.state for row in rig.web.q.outstanding_pr_repairs(repo=repo)} == {
+        parent.number: "queued", child.number: "queued",
+    }
+
+    # A held parent remains a dependency in the default policy, but does not
+    # own the slot. Changing policy alone lets an eligible child take it.
+    if hold_parent:
+        rig.forgejo.pulls[parent.number] = replace(parent, draft=True)
+    rig.runners.summaries[session]["agent_phase"] = "settled"
+    rig.tick(40)
+    if hold_parent and not child_first:
+        assert not rig.web.pending_session_messages(session)
+        rig.forgejo.pulls[parent.number] = parent
+        rig.tick(60)
+    [message] = rig.web.pending_session_messages(session)
+    first, second = (child, parent) if child_first else (parent, child)
+    assert f"o/r#{first.number}" in message.message
+    rig.deliver_repairs(80)
+    assert rig.runners.messages[session] == [(message.idempotency_key, message.message)]
+    assert not rig.web.pending_session_messages(session)
+    rig.forgejo.pulls[parent.number] = parent
+    rig.tick(100)
+    rows = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert {row.pr_number: row.state for row in rows} == {first.number: "active", second.number: "queued"}
+    [waiting] = [row for row in rows if row.pr_number == second.number]
+    assert not rig.web.start_pr_repair(waiting, session, watch_id="cl-review", trigger_bound=True)
 
 
 @pytest.mark.parametrize("defer", [False, True])
@@ -1750,6 +2569,7 @@ def test_repair_wakes_an_inactive_owner_without_rewriting_its_prompt(
 
 
 def record_conflict_attempt(rig: Rig, pr: PullRequest, *, host_conflict: bool) -> None:
+    rig.forgejo.branches[pr.base_ref] = pr.base_sha
     rig.forgejo.branches[pr.head_ref] = pr.head_sha
     store = rig.dispatch.watches
     with store.db:
@@ -1830,13 +2650,27 @@ def test_approved_conflict_reopens_and_wakes_owner_once_per_pair(tmp_path: Path,
     assert len(rig.runners.messages[session]) == 2
 
 
-@pytest.mark.parametrize("when", ["routing", "pickup"])
-@pytest.mark.parametrize("blocker", ["dismissed", "other-pr-status", "child", "shared-head", "protected"])
-def test_conflict_prompt_rechecks_approval_and_branch_dependencies(tmp_path: Path, blocker: str, when: str) -> None:
+@pytest.mark.parametrize(
+    ("when", "blocker", "pickup"),
+    [
+        (when, blocker, "default")
+        for when in ("routing", "pickup")
+        for blocker in ("dismissed", "other-pr-status", "child", "shared-head", "protected")
+    ] + [("pickup", "dismissed", effect) for effect in ("wait", "defer", "send")],
+)
+def test_conflict_prompt_rechecks_approval_and_branch_dependencies(
+    tmp_path: Path, blocker: str, when: str, pickup: str,
+) -> None:
     base, repo, owner = "arrdem/integration", "https://forge/o/r", "change-team"
     pr = pull(58, head_ref="custom/topic", base_ref=base, base_sha=sha(61), mergeable=False)
     rig = Rig(tmp_path, [pr])
-    apply_standing_review(tmp_path, integration_base=base)
+    apply_standing_review(tmp_path, integration_base=base, repair_step=None if pickup == "default" else f"""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "pickup" and facts.blockers["conflict_ineligible"]:
+        return "{pickup}"
+    return repair_step(phase, facts)
+""")
     session = register_chat(rig)
     rig.web.register_pr_ownership(repo, pr, owner)
     record_conflict_attempt(rig, pr, host_conflict=False)
@@ -1875,10 +2709,16 @@ def test_conflict_prompt_rechecks_approval_and_branch_dependencies(tmp_path: Pat
         [message] = rig.web.pending_session_messages(session)
         block()
         rig.deliver_repairs(1)
-        assert rig.web.q.session_message(idempotency_key=message.idempotency_key).status == "rejected"
+        retains_lease = pickup in ("wait", "send")
+        assert rig.web.q.session_message(idempotency_key=message.idempotency_key).status == (
+            "queued" if retains_lease else "rejected"
+        )
         rig.tick(400)
-    assert not rig.web.pending_session_messages(session)
+        [blocked] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+        assert blocked.state == ("active" if retains_lease else "queued")
+        assert blocked.message_key == (message.idempotency_key if retains_lease else None)
     assert not rig.runners.messages.get(session)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
 
     # Blocking pickup must not consume a turn; once the same tuple is safe again it can be delivered.
     if when == "pickup":
@@ -1892,7 +2732,135 @@ def test_conflict_prompt_rechecks_approval_and_branch_dependencies(tmp_path: Pat
             rig.forgejo.close_pull(59)
         rig.tick(800)
         rig.deliver_repairs(801)
-        assert len(rig.runners.messages[session]) == 1
+        [(delivered_key, _)] = rig.runners.messages[session]
+        assert (delivered_key == message.idempotency_key) == retains_lease
+
+
+def test_conflict_pickup_replays_send_intent_but_requires_fresh_consent(tmp_path: Path) -> None:
+    base, repo, owner = "arrdem/integration", "https://forge/o/r", "change-team"
+    pr = pull(58, head_ref="custom/topic", base_ref=base, base_sha=sha(61), mergeable=False)
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, integration_base=base, repair_step="""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    return "send" if phase == "pickup" else repair_step(phase, facts)
+""")
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    record_conflict_attempt(rig, pr, host_conflict=False)
+    rig.tick()
+    [message] = rig.web.pending_session_messages(session)
+    selection_revision = rig.service.bound.manifest_id
+    [row] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    route = rig.web.q.repair_decision(repo=repo, publication=row.publication)
+    assert json.loads(route.facts)["conflict_selection"]["revision"] == selection_revision
+
+    apply_standing_review(tmp_path, integration_base=base)
+    rig.forgejo.review(pr.number, rig.forgejo.login, "REQUEST_CHANGES", pr.head_sha)
+    rig.deliver_repairs(1)
+    assert rig.web.q.session_message(idempotency_key=message.idempotency_key).status == "queued"
+    assert not rig.runners.messages.get(session)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+    observed, blocked = replay_repair_delivery(tmp_path, message.idempotency_key, web_state=tmp_path / "web.sqlite3")
+    assert observed["outcome"] == "conflict_approval_changed"
+    assert blocked["intent"] == "send" and blocked["outcome"] == "blocked"
+    assert blocked["facts"]["blockers"]["conflict_ineligible"]
+
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    # Forgejo can report the old base on the PR even after the ref advances.
+    rig.forgejo.branches[base] = sha(62)
+    rig.deliver_repairs(2)
+    assert not rig.runners.messages.get(session)
+    rig.forgejo.branches[base] = pr.base_sha
+    rig.deliver_repairs(3)
+    assert rig.runners.messages[session] == [(message.idempotency_key, message.message)]
+    transcript = replay_repair_delivery(tmp_path, message.idempotency_key, web_state=tmp_path / "web.sqlite3")
+    assert [entry["outcome"] for entry in transcript] == [
+        "conflict_approval_changed", "blocked", "conflict_refs_unverified", "blocked", "claimed", "accepted",
+    ]
+    assert all(entry["revision"] == selection_revision for entry in transcript)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+    assert not rig.forgejo.posted
+
+
+@pytest.mark.parametrize("state", ["active", "queued", "accepted", "claimed_then_queued"])
+def test_fresh_selection_replaces_only_unsent_legacy_conflict(tmp_path: Path, state: str) -> None:
+    base, repo = "arrdem/integration", "https://forge/o/r"
+    pr = pull(58, head_ref="custom/topic", base_ref=base, base_sha=sha(61), mergeable=False)
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, integration_base=base, repair_step="""
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "conflict":
+        return "Legacy conflict prompt"
+    return "send" if phase == "pickup" else repair_step(phase, facts)
+""")
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, "change-team")
+    record_conflict_attempt(rig, pr, host_conflict=False)
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    rig.tick()
+    [old] = rig.web.pending_session_messages(session)
+    [row] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    old_key = old.idempotency_key
+    assert old.message == "Legacy conflict prompt"
+    if state == "accepted":
+        rig.deliver_repairs(1)
+        assert rig.runners.messages[session] == [(old_key, old.message)]
+    elif state == "claimed_then_queued":
+        class Suspended:
+            async def snapshot(self) -> dict:
+                return {}
+
+            async def send_message(self, *_args: object) -> None:
+                raise RunnerSuspended("suspended after claim")
+
+        rig.repair_delivery.messenger = lambda *_args: Suspended()
+        rig.deliver_repairs(1)
+        rig.repair_delivery.messenger = rig.runners.messenger
+        assert rig.web.q.session_message(idempotency_key=old_key).status == "queued"
+        assert rig.web.q.repair_at_pickup(message_key=old_key).dispatched
+    # The previous host persisted this route and command, but not the selecting chart.
+    with rig.web.db:
+        rig.web.db.execute(
+            "UPDATE pr_repair_decision SET facts = json_remove(facts, '$.conflict_selection') WHERE publication = ?",
+            (row.publication,),
+        )
+    if state in ("active", "queued"):
+        rig.deliver_repairs(2)
+        assert rig.web.q.session_message(idempotency_key=old_key).status == "queued"
+        assert not rig.web.q.repair_at_pickup(message_key=old_key).dispatched
+        observed, blocked = replay_repair_delivery(tmp_path, old_key, web_state=tmp_path / "web.sqlite3")
+        assert observed["outcome"] == "conflict_selection_missing" and blocked["outcome"] == "blocked"
+        assert not rig.runners.messages.get(session)
+        if state == "queued":
+            rig.web.defer_undelivered_pr_repair(old_key)
+
+    apply_standing_review(tmp_path, integration_base=base)
+    rig.tick(400)
+    route = rig.web.q.repair_decision(repo=repo, publication=row.publication)
+    if state == "accepted":
+        assert "conflict_selection" not in json.loads(route.facts)
+        assert not rig.web.pending_session_messages(session)
+        assert rig.runners.messages[session] == [(old_key, old.message)]
+    elif state == "claimed_then_queued":
+        assert "conflict_selection" not in json.loads(route.facts)
+        [pending] = rig.web.pending_session_messages(session)
+        assert pending.idempotency_key == old_key
+        rig.deliver_repairs(401)
+        assert not rig.runners.messages.get(session)
+    else:
+        assert json.loads(route.facts)["conflict_selection"]["revision"] == rig.service.bound.manifest_id
+        assert rig.web.q.session_message(idempotency_key=old_key).status == "rejected"
+        [new] = rig.web.pending_session_messages(session)
+        assert new.idempotency_key != old_key and new.message != old.message
+        rig.deliver_repairs(401)
+        rig.deliver_repairs(402)
+        assert rig.runners.messages[session] == [(new.idempotency_key, new.message)]
+    assert rig.forgejo.pull(pr.number) == pr
+    assert not rig.forgejo.posted
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
 
 
 def test_parked_parent_conflict_does_not_block_the_open_childs_review_repair(tmp_path: Path) -> None:
@@ -1949,7 +2917,7 @@ def test_stale_waiting_repair_is_not_delivered_and_a_closed_owner_can_escalate(t
     assert not rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
     assert rig.web.pending_session_messages(session) == []
 
-    rig.service.bound = replace(rig.service.bound, max_repairs=0)
+    rig.service.bound = replace(rig.service.bound, config=replace(rig.service.config, max_repairs=0))
     current = rig.forgejo.pulls[90]
     result = dict(verdict="request_changes", body="Still broken", summary="Tests fail")
     publication = dict(state="posted", review_id=900, review_url="https://forge/reviews/900")
@@ -1973,8 +2941,6 @@ def test_review_repair_circuit_breaker(tmp_path: Path, budget: int, answer_in_we
     if custom_policy:
         apply_standing_review(tmp_path, repair_policy="""
 def route(facts):
-    if facts.repair_attempts >= facts.max_repairs:
-        return {"action": "escalate_consultation", "job_id": facts.owner_job_id, "pr": facts.pr, "reason": "Budget spent"}
     return {"action": "enqueue_repair", "job_id": facts.owner_job_id, "pr": facts.pr,
             "branch": facts.head_ref, "prompt": "Custom repair: " + facts.body}
 """)
@@ -2082,6 +3048,208 @@ def route(facts):
     first, second = circuit_events(rig.web)
     assert second["consultation_id"] != first["consultation_id"]
     assert second["rounds_spent"] == second["round_limit"] == budget + 2
+
+
+@pytest.mark.parametrize("scenario", ["pause", "review", "base moves during fetch", "base moves during similarity"])
+def test_open_repair_circuit_does_not_dictate_the_review_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    repo, owner = "https://forge/o/r", "change-team"
+    pr = pull(90, head_sha="a" * 40)
+    rig = Rig(tmp_path, [pr])
+    session = register_chat(rig, owner)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    effect = "pause" if scenario == "pause" else "review"
+    updated = replace(pr, head_sha="b" * 40)
+    moved = replace(updated, base_sha="c" * 40)
+    apply_standing_review(tmp_path, repair_step=f'''
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "budget":
+        return {{"extension": 1, "reason": "Pause automated repair before spending a round."}}
+    if phase == "review_circuit" and facts.circuit_open and facts.head_sha == "{updated.head_sha}":
+        return "{effect}" if facts.base_sha == "{updated.base_sha}" else "pause"
+    return repair_step(phase, facts)
+''')
+    [initial] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(initial, "request_changes")
+    rig.tick(20)
+    assert rig.web.review_repair_circuit_open(repo, pr.number)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+
+    rig.forgejo.pulls[pr.number] = updated
+    if scenario == "base moves during fetch":
+        fetch = rig.checkout.fetch
+
+        def fetch_after_base_move(number, base_ref, trusted_ref):
+            rig.forgejo.pulls[number] = moved
+            return fetch(number, base_ref, trusted_ref)
+
+        monkeypatch.setattr(rig.checkout, "fetch", fetch_after_base_move)
+
+    rig.web.submit_watch_trigger("cl-review", source="api", reason="owner pushed a manual fix")
+    dispatched = rig.tick(40)["sweep"]["dispatched"]
+    if scenario in {"review", "base moves during similarity"}:
+        [follow_up] = dispatched
+        if scenario == "base moves during similarity":
+            def embed(findings):
+                assert findings
+                rig.forgejo.pulls[pr.number] = moved
+                return None
+
+            monkeypatch.setattr(rig.service.work, "finding_embeddings", SimpleNamespace(embed=embed))
+        rig.submit(follow_up, "request_changes", body="- **P1** `foo.py:12` — Fix the blocking test.")
+        [collected] = rig.tick(60)["collected"]
+        assert collected["state"] == ("posted" if scenario == "review" else "held")
+    else:
+        assert dispatched == []
+        if scenario == "pause":
+            assert rig.turns()[pr.number][0] == "director"
+    assert rig.forgejo.pull(pr.number) == (moved if scenario.startswith("base moves") else updated)
+
+    rig.deliver_repairs(80)
+    assert [post["event"] for post in rig.forgejo.posted] == ["REQUEST_CHANGES"] * (2 if scenario == "review" else 1)
+    assert rig.web.review_repair_circuit_open(repo, pr.number)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+    assert not rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert not rig.runners.messages.get(session)
+
+
+def test_open_circuit_excludes_conflict_from_owner_arbitration(tmp_path: Path) -> None:
+    base, repo, owner = "arrdem/integration", "https://forge/o/r", "change-team"
+    conflict, other = pull(58, base_ref=base, base_sha=sha(61), mergeable=False), pull(59)
+    rig = Rig(tmp_path, [conflict, other])
+    session = register_chat(rig)
+    for pr in (conflict, other):
+        rig.web.register_pr_ownership(repo, pr, owner)
+    apply_standing_review(tmp_path, integration_base=base, repair_step='''
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    return "review" if phase == "review_circuit" else repair_step(phase, facts)
+''')
+    with rig.web.db:
+        rig.web.q.trip_pr_repair_circuit(repo=repo, pr_number=conflict.number, consultation_id="open", repair="{}")
+    rig.forgejo.review(conflict.number, rig.forgejo.login, "APPROVED", conflict.head_sha)
+    record_conflict_attempt(rig, conflict, host_conflict=False)
+
+    [review] = rig.tick()["sweep"]["dispatched"]
+    assert not rig.service.work.repairs.pauses_review(conflict)
+    rig.submit(review, "request_changes")
+    rig.tick(20)
+    rows = {row.pr_number: row.state for row in rig.web.q.outstanding_pr_repairs(repo=repo)}
+    assert rows == {conflict.number: "queued", other.number: "active"}
+    [message] = rig.web.pending_session_messages(session)
+    arbitration = replay_repair_arbitration(tmp_path, message.idempotency_key, web_state=tmp_path / "web.sqlite3")
+    assert arbitration["matches"]
+    assert arbitration["decision"]["facts"]["offers"] == [{"queue_index": 0, "pr": other.number, "action": "start"}]
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=other.number).attempts == 0
+    rig.deliver_repairs(21)
+    assert rig.runners.messages[session] == [(message.idempotency_key, message.message)]
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=other.number).attempts == 1
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=conflict.number).attempts == 0
+
+
+@pytest.mark.parametrize("stage", ["offer", "pickup", "sweep", "claimed", "claimed-queued"])
+def test_repair_circuit_rechecks_lease_without_releasing_claimed_turn(tmp_path: Path, stage: str) -> None:
+    base, repo, owner = "arrdem/integration", "https://forge/o/r", "change-team"
+    pr = pull(58, base_ref=base, base_sha=sha(61), mergeable=False)
+    rig = Rig(tmp_path, [pr])
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    apply_standing_review(tmp_path, integration_base=base)
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    record_conflict_attempt(rig, pr, host_conflict=False)
+    if stage == "offer":
+        rig.runners.summaries[session]["agent_phase"] = "running"
+    rig.tick()
+    [row] = rig.web.q.outstanding_pr_repairs(repo=repo)
+    if stage.startswith("claimed"):
+        assert rig.claim_repair(row.message_key)
+        if stage == "claimed-queued":
+            # A claim is durable even if the runner suspended before admission.
+            assert rig.web.finish_session_message_delivery(row.message_key, "queued")
+    # Open the circuit after the watch's observation. A pre-upgrade activation
+    # could already have reserved the slot while this circuit was open.
+    with rig.web.db:
+        rig.web.q.trip_pr_repair_circuit(repo=repo, pr_number=pr.number, consultation_id="open", repair="{}")
+        if stage.startswith("claimed"):
+            rig.web.q.cancel_circuit_repair_messages(repo=repo, pr_number=pr.number)
+            rig.web.q.supersede_circuit_repairs(repo=repo, pr_number=pr.number)
+    if stage == "offer":
+        assert not rig.web.start_pr_repair(row, session, watch_id="cl-review", trigger_bound=True)
+        assert not rig.web.pending_session_messages(session)
+        return
+    if stage != "sweep":
+        rig.deliver_repairs(1)
+        [refusal] = replay_repair_delivery(tmp_path, row.message_key, web_state=tmp_path / "web.sqlite3")
+        assert refusal["outcome"] == "circuit_open"
+        if stage == "pickup":
+            assert rig.web.q.session_message(idempotency_key=row.message_key).status == "rejected"
+    rig.tick(20)
+    [updated] = rig.web.q.outstanding_pr_repairs(repo=repo)
+    message = rig.web.q.session_message(idempotency_key=row.message_key)
+    if stage.startswith("claimed"):
+        assert (updated.state, updated.message_key) == ("active", row.message_key)
+        assert message.status == ("queued" if stage == "claimed-queued" else "sending")
+    else:
+        assert (updated.state, updated.message_key, message.status) == ("queued", None, "rejected")
+    assert not rig.runners.messages.get(session)
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+
+
+@pytest.mark.parametrize(
+    ("outcome", "replay_status"),
+    [("circuit", None), ("defer", None), ("replay", "uncertain"), ("replay", "queued")],
+)
+def test_lowered_repair_ceiling_applies_at_pickup(tmp_path: Path, outcome: str, replay_status: str | None) -> None:
+    repo, owner = "https://forge/o/r", "change-team"
+    pr, other = pull(90), pull(91)
+    rig = Rig(tmp_path, [pr, other])
+    session = register_chat(rig, owner)
+    for pull_request in (pr, other):
+        rig.web.register_pr_ownership(repo, pull_request, owner)
+    apply_standing_review(tmp_path, max_repairs=1, repair_step=None if outcome != "defer" else '''
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "pickup" and facts.blockers.get("budget_exhausted", False):
+        return "defer"
+    return repair_step(phase, facts)
+''')
+    for activation in rig.tick()["sweep"]["dispatched"]:
+        rig.submit(activation, "request_changes")
+    rig.tick(20)
+    [message] = rig.web.pending_session_messages(session)
+    assert "o/r#90" in message.message
+    if replay_status is not None:
+        assert rig.claim_repair(message.idempotency_key)
+        # A pre-admission suspension can leave an already ledgered command queued.
+        assert rig.web.finish_session_message_delivery(message.idempotency_key, replay_status)
+
+    # Dispatch sees the new ceiling without a watch sweep, but dispositions still use the old pin.
+    apply_standing_review(tmp_path, max_repairs=0, repair_step='''
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    if phase == "budget":
+        return "allow"
+    if phase == "pickup":
+        return "wait"
+    return repair_step(phase, facts)
+''')
+    rig.deliver_repairs(21)
+    rig.deliver_repairs(22)
+    assert rig.web.review_repair_circuit_open(repo, pr.number) == (outcome == "circuit")
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == int(replay_status is not None)
+    assert not rig.web.pending_session_messages(session)
+    receipt = rig.web.q.session_message(idempotency_key=message.idempotency_key)
+    if replay_status is not None:
+        assert receipt.status == "accepted"
+        assert rig.runners.messages[session] == [(message.idempotency_key, message.message)]
+    else:
+        assert receipt.status == "rejected"
+        assert not rig.runners.messages.get(session)
+        # The other repair is eligible for arbitration even while the ceiling stays at zero.
+        candidates = rig.web.q.next_pr_repairs(repo=repo, watch_id="cl-review", trigger_bound=True)
+        assert {row.pr_number for row in candidates} == ({90, 91} if outcome == "defer" else {91})
 
 
 def test_a_repair_queued_before_the_last_pickup_also_trips_the_breaker(tmp_path: Path) -> None:

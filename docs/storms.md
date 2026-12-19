@@ -408,6 +408,60 @@ Once claimed, the prompt keeps the branch reserved until the owner's turn
 settles, even if the base advances. The prompt can reopen the conversation,
 but does not spend a change-request round or carry approval to a new head.
 
+`review_minion.repair_step` handles validation, queued offers, pickup and
+refusals. Each row retains its recorded policy. Offers are evaluated once for
+rows with the same function and transitive module content, even across bundle
+reapplies. Each such group sees its candidates in queue order, with dependency
+facts even for parents outside the group.
+
+The applied `review_minion.repair_arbitrator` selects among the authorized
+cohort offers. It receives `facts.offers` with `queue_index`, `pr`, and `action`
+for each offer and returns one offered queue index or `None`. The default
+selects the earliest offered row. Reapplying can change the arbitrator without
+rebinding any queued repair. Bindings that predate the attribute record a
+content-addressed fallback at their first sweep with queued repairs. The host
+can apply only the selected offer and rechecks authority and the owner lease.
+
+A new publication from a binding without `repair_step` records a pin to a
+bundle snapshot of the shipped fallback. The snapshot is stored without
+changing any active binding. Only historical records without a reference use
+the immutable compatibility policy at pickup. `pickup` can return `wait` to keep
+the lease or `defer` to requeue a still-unclaimed prompt and free the lease. A
+claimed or uncertain command cannot be released this way. Conflict prompts
+also require fresh consent for the exact head and base at pickup: the publisher's
+review evidence, branch protection, and both live ref tips must still authorize
+that prompt. Unclaimed legacy conflict prompts without a selection can be
+replaced after a fresh sweep; already claimed prompts are never replaced.
+
+An open repair circuit keeps that PR's prompts out of arbitration, including
+conflict rebases. It releases an unclaimed repair slot without charging an
+attempt or interrupting a claimed turn. The watch's applied `repair_step` also
+receives `review_circuit` with `repo`, `pr`, `head_sha`,
+`base_sha`, and `circuit_open`. Return `review` to let ordinary review scope,
+dispatch, and publication continue, or `pause` (the default) to pause review
+too. Dispatch checks the policy against the fetched base, and publication
+checks it again if the pull request is refreshed during finding analysis.
+This does not reset the circuit or authorize a repair. At pickup, a new
+repair round must fit both the pinned budget and the current operator
+ceiling. If it does not, the pinned `pickup` policy gets the
+`budget_exhausted` blocker and can `defer` an unclaimed command to release
+the owner's lease. Otherwise the pinned `budget` phase can open the normal
+repair circuit. Neither phase can authorize a send over the ceiling, and
+retrying delivery of an already claimed command does not spend another round.
+
+`on_verdict` ignores approvals by default. A custom policy can request a
+consultation for an owned PR after fresh snapshot validation, without sending
+a repair or spending an attempt.
+
+A policy returning `retry` after a definitive refusal requests a fresh
+activation, not another send to the same receiver. At `offer`, a candidate's
+`receiver_blocked` fact means the live activation already received an attempt
+for that repair. The policy can wait for the normal conversation lifecycle or
+return `{"index": index, "action": "escalate", "reason": "..."}` to settle that
+retry and open an owner consultation. Escalation does not stop the activation
+or spend another round. The host checks the reviewed snapshot, ownership,
+receiver history and attempt ceiling before sending a replacement command.
+
 #### Starlark review workflows
 
 A `review_minion` can use a public Starlark `workflow` function in place of a single critic.

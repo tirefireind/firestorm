@@ -354,8 +354,8 @@ class Reviewing:
     ) -> list[dict[str, Any]]:
         self._observed_pulls = opened
         closed = closed or {}
-        blocked = {pr.number for pr in opened.values() if self.repairs.circuit_open(pr)}
-        self.workflows.reconcile(opened, blocked, now, closed=closed)
+        paused = {pr.number for pr in opened.values() if self.repairs.pauses_review(pr)}
+        self.workflows.reconcile(opened, paused, now, closed=closed)
         # A lens may have reported while its Pi turn was still winding down.
         # Its result is now fenced too, but its runner is tracked by the reaper, not running().
         stopping = {sid for sid in self.service.stopping if self.service.superseded_review_child(sid)}
@@ -368,7 +368,7 @@ class Reviewing:
                 retire.append(self._preempt(
                     case, now, requests.pop(case.pr, None), reason=reason, current=pr or closed.get(case.pr),
                 ))
-            elif case.pr in blocked:
+            elif case.pr in paused:
                 retire.append(self._preempt(case, now, reason="review-repair circuit open", state="held"))
             elif pr and hold(pr, now=now, policy=self.config.policy)[1]:
                 retire.append(self._preempt(case, now, reason="publication_held", current=pr))
@@ -450,7 +450,7 @@ class Reviewing:
             policy=self.config.policy,
             chart=self.service.bound.turn_chart,
             active_hold=self.cases.pull_held(self.config.repo_key, pr.number),
-            intake={"circuit_paused": self.repairs.circuit_open(pr)},
+            intake={"circuit_paused": self.repairs.pauses_review(pr)},
             compat=getattr(self.service.bound, "turn_compat_chart", None),
             observe=self._turn_trace(pr, now, phase, selection_turns=selection_turns),
         )
@@ -486,7 +486,7 @@ class Reviewing:
         decision = None
         ci_state, contexts = "none", []
         watch_id = self.config.id
-        if self.repairs.circuit_open(pr):
+        if self.repairs.pauses_review(pr):
             return Decision("director", "review-repair circuit open; awaiting a human decision")
         shared_branch = shares_open_branch(pr, pulls)
         replay_eligible = self.auto_rebase.eligible(pr, branches, now) and not self._awaiting_rebase(
@@ -1088,7 +1088,7 @@ class Reviewing:
                     )
                     return {"defer": True, "reason": f"live review evidence unavailable: {exc}"[:300]}
                 raise
-            if self.repairs.circuit_open(current):
+            if self.repairs.pauses_review(current):
                 return {"activation_id": None, "reason": "review-repair circuit open"}
             admitted = self._admit_review_offer(
                 current, now, fresh_intake | {"checks": live_checks}, fresh_turn, phase="review_offer_grant"
@@ -1362,8 +1362,6 @@ class Reviewing:
         actor: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         config = self.config
-        if self.repairs.circuit_open(pr):
-            return {"activation_id": None, "reason": "review-repair circuit open"}
         if self.cases.pull_held(config.repo_key, pr.number):
             return {"activation_id": None, "reason": "pull request held by a Firestorm activation"}
         fetched = self.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
@@ -1387,6 +1385,8 @@ class Reviewing:
         if "instruction_files" not in context:  # A flow may have been pinned by an older dispatcher.
             context = {**context, **self._instruction_hints(context["trusted_sha"])}
         context = {**context, **await self._review_snapshot(context)}
+        if self.repairs.pauses_review(replace(pr, base_sha=fetched.base_sha)):
+            return {"activation_id": None, "reason": "review-repair circuit open"}
         # Older bound templates render trusted docs inline and cannot opt out of that copy.
         system_prompt = None
         if template is None and "trusted_docs_in_system" in self.service.bound.inputs.get(config.role, ()):
@@ -2230,7 +2230,7 @@ class Reviewing:
                 snapshot = "stale"
             wip, human_hold = pr.wip, bool(hold(pr, now=now, policy=config.policy)[1])
             activation_hold = self.cases.pull_held(config.repo_key, pr.number)
-            circuit = self.repairs.circuit_open(pr)
+            circuit = self.repairs.pauses_review(pr)
             dry = dry_run or config.dry_run
             writable = snapshot in ("exact", "equivalent") and not (
                 wip or human_hold or activation_hold or circuit or dry
@@ -2315,7 +2315,7 @@ class Reviewing:
             # Evidence gathered after the first pull read cannot authorize a write on a moved target.
             if self.forgejo.pull(case.pr) != pr:
                 raise ForgejoError("pull request changed during review publication preflight")
-            if self.cases.pull_held(config.repo_key, pr.number) or self.repairs.circuit_open(pr):
+            if self.cases.pull_held(config.repo_key, pr.number) or self.repairs.pauses_review(pr):
                 raise ForgejoError("pull request held during review publication preflight")
         posted = None
         outcome = {"detail": review["summary"]}

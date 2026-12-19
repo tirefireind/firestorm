@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import closing
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ from firestorm.bundles.continuation_replay import (
 )
 from firestorm.bundles.follow import SupervisorFollow, conflict_phase
 from firestorm.bundles.manifest import Bundle, build_stormfile
+from firestorm.bundles.repair import bind_step, pinned_bundle
+from firestorm.bundles.runtime import record
 from firestorm.connections import read_only
 from firestorm.projects import describe
 from firestorm.statechart import StateChart, validate_turn_result
@@ -332,6 +335,21 @@ def _project_binding(instance: Path, project: str | None, web_state: Path | None
             if selected["name"] == project:
                 return _project_repo_spec(selected)
     raise ValueError(f"there is no readable registered project {project!r}")
+
+
+def replay_repair_arbitration(instance: Path, effect_key: str, *, web_state: Path | None = None) -> dict[str, Any]:
+    """Re-evaluate a repair effect's exact arbitration inputs under its recorded function."""
+    with closing(read_only((web_state or (instance / "state.sqlite3")).resolve(), database="web")) as db:
+        receipt = ConsoleQueries(db).pr_repair_arbitration(effect_key=effect_key)
+    if receipt is None:
+        raise ValueError(f"No repair arbitration recorded for {effect_key}")
+    decision = json.loads(receipt.decision)
+    arbitrate = bind_step(pinned_bundle(instance, decision["revision"]), decision["function"])
+    choice = arbitrate(record(**decision["facts"]))
+    return {
+        **asdict(receipt), "decision": decision, "replayed_choice": choice,
+        "matches": type(choice) is int and choice == decision["choice"],
+    }
 
 
 def replay_stormfile(

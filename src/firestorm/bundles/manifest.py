@@ -509,10 +509,10 @@ def write(bundle: Bundle, directory: Path) -> Path:
     layers = directory / "layers"
     layers.mkdir(parents=True, exist_ok=True)
     for key, text in bundle.layers.items():
-        (layers / key.removeprefix("sha256:")).write_text(text)
+        _write_atomically(layers / key.removeprefix("sha256:"), text)
     _write_atomically(
         directory / "manifest.json",
-        json.dumps({"manifest_id": bundle.manifest_id, **bundle.manifest}, indent=1, sort_keys=True),
+        json.dumps({"manifest_id": bundle.manifest_id, **bundle.manifest}, indent=1, sort_keys=True) + "\n",
     )
     return directory
 
@@ -607,7 +607,7 @@ def activate(instance: Path, flowset: str, manifest_id: str, at: str, *, expecte
             not pointer.is_file() or json.loads(pointer.read_text())["manifest_id"] != expected
         ):
             raise BundleError(["the applied bundle changed; read its current manifest before revising"])
-        _write_atomically(pointer, json.dumps({"manifest_id": manifest_id, "installed_at": at}, sort_keys=True))
+        _write_atomically(pointer, json.dumps({"manifest_id": manifest_id, "installed_at": at}, sort_keys=True) + "\n")
 
 
 def deactivate(instance: Path, flowset: str, *, expected: str) -> None:
@@ -644,5 +644,5 @@ def read_env_file(path: Path) -> dict[str, str]:
 def _write_atomically(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f".{path.name}.{os.getpid()}")
-    partial.write_text(text + "\n")
+    partial.write_text(text)
     partial.replace(path)

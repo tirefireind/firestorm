@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +30,8 @@ from firestorm.bundles.personas import (
     default_persona,
     validate_persona,
 )
+from firestorm.bundles.repair import RepairPolicy, pickup_intent
+from firestorm.bundles.repair import step as repair_step
 from firestorm.bundles.review_report import validate_report
 from firestorm.chat_models import validate_chat_model
 from firestorm.connections import writable
@@ -789,11 +791,16 @@ class Store:
                 match = next((row for row in pending if row.source == source and row.retry == "[]"), None)
                 if match is not None:
                     return {"trigger_id": match.id, "coalesced": True}
-            trigger_id = str(uuid.uuid4())
-            self.wq.insert_watch_trigger(
-                id=trigger_id, watch_id=watch_id, source=source, reason=reason, retry=json.dumps(sorted(set(retry)))
-            )
+            trigger_id = self._insert_watch_trigger(watch_id, source, reason, retry)
         return {"trigger_id": trigger_id, "coalesced": False}
+
+    def _insert_watch_trigger(self, watch_id: str, source: str, reason: str, retry: Sequence[int] = ()) -> str:
+        """Insert on the caller's transaction, without coalescing or committing."""
+        trigger_id = str(uuid.uuid4())
+        self.wq.insert_watch_trigger(
+            id=trigger_id, watch_id=watch_id, source=source, reason=reason, retry=json.dumps(sorted(set(retry)))
+        )
+        return trigger_id
 
     def record_project_reconcile(self, outcome: dict[str, Any], *, seed: bool = False) -> None:
         detail = {
@@ -1649,17 +1656,21 @@ class Store:
             conversation = self.conversation(conversation_id)
             if conversation is None:
                 raise ValueError(f"there is no conversation {conversation_id}")
-            if conversation["state"] == ARCHIVED:
-                raise ValueError("cannot reopen an archived conversation")
-            job_id = conversation["job_id"]
-            if conversation["state"] in (STOPPED, DONE):
-                # Old PR outcomes must not close the conversation again after it has been reopened.
-                tx.acknowledge_terminal_owned_prs(job_id=job_id)
-            if prompt:
-                tx.set_conversation_reopen_prompt(job_id=job_id, prompt=prompt)
-            tx.set_job_state(job_id=job_id, state="running")
-        self.submit_watch_trigger(job_id, source="console", reason="reopen conversation", coalesce=False)
+            self._reopen_conversation(tx, conversation, prompt)
+            self._insert_watch_trigger(conversation["job_id"], "console", "reopen conversation")
         return self.conversation(conversation_id) or conversation
+
+    @staticmethod
+    def _reopen_conversation(tx: Queries, conversation: dict[str, Any], prompt: str | None = None) -> None:
+        if conversation["state"] == ARCHIVED:
+            raise ValueError("cannot reopen an archived conversation")
+        job_id = conversation["job_id"]
+        if conversation["state"] in (STOPPED, DONE):
+            # Old PR outcomes must not close the conversation again after it has been reopened.
+            tx.acknowledge_terminal_owned_prs(job_id=job_id)
+        if prompt:
+            tx.set_conversation_reopen_prompt(job_id=job_id, prompt=prompt)
+        tx.set_job_state(job_id=job_id, state="running")
 
     def set_job_title(self, job_id: str, title: str) -> bool:
         title = normalize_job_title(title)
@@ -2667,7 +2678,8 @@ class Store:
         requires_standing_target: bool,
         patch_base_sha: str | None = None,
         validation_pending: bool = False,
-    ) -> None:
+        policy: Any = None,
+    ) -> bool:
         """Record a pending route, or record the final route and apply it atomically."""
         snapshot = {
             "owner_job_id": facts["owner_job_id"],
@@ -2682,38 +2694,64 @@ class Store:
             "publication": publication,
         }
         if validation_pending:
-            decision = {"action": "pending_validation", "snapshot": snapshot}
+            decision = {"action": "pending_validation", "snapshot": snapshot, "effect": decision}
+        record = {
+            "repo": repo, "publication": publication, "watch_id": watch_id, "policy_revision": revision,
+            "requires_standing_target": requires_standing_target, "facts": json.dumps(facts, sort_keys=True),
+            "decision": json.dumps(decision, sort_keys=True),
+        }
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            if publication.startswith(CONFLICT_REBASE_PREFIX) and tx.active_repair_on_branch(
-                repo=repo, branch=facts["head_ref"],
-            ):
-                return  # Do not consume this pair while an existing repair owns the branch.
-            if not tx.record_repair_decision(
-                repo=repo,
-                publication=publication,
-                watch_id=watch_id,
-                policy_revision=revision,
-                requires_standing_target=requires_standing_target,
-                facts=json.dumps(facts, sort_keys=True),
-                decision=json.dumps(decision, sort_keys=True),
-            ):
-                return
+            conflict = publication.startswith(CONFLICT_REBASE_PREFIX)
+            if conflict and (existing := tx.repair_decision(repo=repo, publication=publication)):
+                if (
+                    not facts.get("conflict_selection") or json.loads(existing.facts).get("conflict_selection") is not None
+                    or decision["action"] != "enqueue_repair" or validated_base_sha != base_sha
+                    or not self._replace_unsent_legacy_conflict(tx, snapshot, record)
+                ):
+                    return False
+            else:
+                if conflict and tx.active_repair_on_branch(repo=repo, branch=facts["head_ref"]):
+                    return False  # Do not consume this pair while an existing repair owns the branch.
+                if not tx.record_repair_decision(**record):
+                    return False
             # An unverified or incompatible publication cannot trip the repair circuit.
             if not validation_pending and validated_base_sha is not None:
-                self._apply_pr_review_route(tx, snapshot, facts, decision)
+                self._apply_pr_review_route(tx, snapshot, facts, decision, policy)
+        return True
+
+    def _replace_unsent_legacy_conflict(self, tx: Queries, snapshot: dict[str, Any], record: dict[str, Any]) -> bool:
+        """Retire the old command under the pickup lock before applying a fresh selection."""
+        owner = tx.pr_owner(repo=snapshot["repo"], pr_number=snapshot["pr_number"])
+        if (
+            not owner or owner.state != "open" or owner.owner_job_id != snapshot["owner_job_id"]
+            or not self.is_pr_repair_owner(owner.owner_job_id)
+        ):
+            return False
+        repair = tx.unsent_legacy_conflict_repair(**{
+            key: value for key, value in snapshot.items() if key not in ("patch_base_sha", "validated_base_sha")
+        })
+        if repair is None or not tx.replace_legacy_conflict_decision(**record):
+            return False
+        if repair.message_key is not None:
+            if not self._requeue_undelivered_pr_repair(tx, repair.message_key):
+                raise RuntimeError("legacy conflict command changed under the pickup lock")
+            self._record_repair_delivery(tx, repair.message_key, "observation", None, {}, None, "legacy_conflict_replaced")
+        return True
 
     def finish_pending_review_route(
-        self, snapshot: dict[str, Any], revision: str, facts: dict[str, Any], decision: dict[str, Any],
+        self, snapshot: dict[str, Any], pending: str, facts: dict[str, Any], decision: dict[str, Any], *, policy: Any,
+        recovered_facts: dict[str, Any] | None = None,
     ) -> None:
         """Replace a pending decision and apply its effect at most once."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             if not tx.finish_pending_review_route(
-                repo=snapshot["repo"], publication=snapshot["publication"], policy_revision=revision,
-                facts=json.dumps(facts, sort_keys=True), decision=json.dumps(decision, sort_keys=True),
+                repo=snapshot["repo"], publication=snapshot["publication"], pending=pending,
+                recovered_facts=json.dumps(recovered_facts, sort_keys=True) if recovered_facts is not None else None,
+                decision=json.dumps(decision, sort_keys=True),
             ):
                 return
             if snapshot["validated_base_sha"] is not None:
-                self._apply_pr_review_route(tx, snapshot, facts, decision)
+                self._apply_pr_review_route(tx, snapshot, facts, decision, policy)
 
     def resume_pr_review_route(
         self,
@@ -2724,6 +2762,7 @@ class Store:
         facts: dict[str, Any],
         decision: dict[str, Any] | None,
         validated_base_sha: str | None,
+        policy: Any,
     ) -> None:
         """Consume exactly the operator-authorized review; stale snapshots have no effect."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
@@ -2731,7 +2770,14 @@ class Store:
                 return
             if decision is not None and validated_base_sha is not None:
                 snapshot = json.loads(pending)["snapshot"]
-                self._apply_pr_review_route(tx, {**snapshot, "validated_base_sha": validated_base_sha}, facts, decision)
+                # Bind the resumed effect, not the immutable original verdict, to the new policy.
+                pin = json.dumps({
+                    "revision": facts["repair_revision"], "reference": facts["repair_step"],
+                    "base_max_repairs": facts["base_max_repairs"],
+                }, sort_keys=True)
+                self._apply_pr_review_route(
+                    tx, {**snapshot, "validated_base_sha": validated_base_sha}, facts, decision, policy, policy_pin=pin,
+                )
 
     def _apply_pr_review_route(
         self,
@@ -2739,19 +2785,19 @@ class Store:
         snapshot: dict[str, Any],
         facts: dict[str, Any],
         decision: dict[str, Any],
+        policy: Any,
+        *,
+        policy_pin: str | None = None,
     ) -> None:
         job_id, pr, repo = snapshot["owner_job_id"], snapshot["pr_number"], snapshot["repo"]
         owner = tx.pr_owner(repo=repo, pr_number=pr)
         if not owner or owner.owner_job_id != job_id or owner.state != "open" or not self.is_pr_repair_owner(job_id):
             return
-        if snapshot["publication"].startswith(CONFLICT_REBASE_PREFIX):
-            if facts["verdict"] == "approve" and decision["action"] == "enqueue_repair":
-                tx.enqueue_pr_repair(**snapshot, prompt=decision["prompt"])
-            return
-        if facts["verdict"] != "request_changes" or self._review_repair_blocked(tx, facts, snapshot):
-            return
         if decision["action"] == "enqueue_repair":
-            tx.enqueue_pr_repair(**snapshot, prompt=decision["prompt"])
+            if snapshot["publication"].startswith(CONFLICT_REBASE_PREFIX) or not self._review_repair_blocked(
+                tx, facts, snapshot, policy,
+            ):
+                tx.enqueue_pr_repair(**snapshot, prompt=decision["prompt"], policy_pin=policy_pin)
         elif decision["action"] == "escalate_consultation":
             session = self.pr_repair_session(job_id, running=False)
             cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:repair-limit:{repo}:{pr}:{facts['head_sha']}"))
@@ -2772,21 +2818,49 @@ class Store:
         tx: Queries,
         facts: dict[str, Any],
         snapshot: dict[str, Any],
+        policy: Any,
     ) -> bool:
-        repo, pr, job_id = snapshot["repo"], snapshot["pr_number"], snapshot["owner_job_id"]
+        """Offer fresh budget facts inside the transaction; never exceed the operator ceiling."""
+        repo, pr = snapshot["repo"], snapshot["pr_number"]
         circuit = tx.pr_repair_circuit(repo=repo, pr_number=pr)
         if circuit and circuit.consultation_id:
             return True
-        limit = facts.get("base_max_repairs", facts["max_repairs"]) + (circuit.extra_rounds if circuit else 0)
+        extra_rounds = circuit.extra_rounds if circuit else 0
+        limit = facts.get("base_max_repairs", facts["max_repairs"]) + extra_rounds
         attempts = tx.repair_attempts(repo=repo, pr_number=pr).attempts
-        if attempts < limit:
+        return self._apply_review_repair_budget(tx, facts, snapshot, policy, attempts, limit, extra_rounds)
+
+    def _apply_review_repair_budget(
+        self, tx: Queries, facts: dict[str, Any], snapshot: dict[str, Any], policy: Any,
+        attempts: int, limit: int, extra_rounds: int,
+    ) -> bool:
+        effect = repair_step(
+            policy, "budget", repo=snapshot["repo"], pr=snapshot["pr_number"], attempts=attempts, limit=limit,
+            extra_rounds=extra_rounds, summary=facts.get("summary", ""), body=facts.get("body", ""),
+        )
+        if effect == "allow":
+            return attempts >= limit
+        self._trip_repair_circuit(tx, facts, snapshot, effect, attempts, limit)
+        return True
+
+    def _trip_repair_circuit(
+        self, tx: Queries, facts: dict[str, Any], snapshot: dict[str, Any], effect: Any, attempts: int, limit: int,
+    ) -> bool:
+        if not isinstance(effect, dict) or effect.keys() != {"reason", "extension"}:
             return False
+        reason, extension = effect["reason"], effect["extension"]
+        if (
+            not isinstance(reason, str) or not reason.strip() or len(reason) > 32768
+            or type(extension) is not int or not 1 <= extension <= max(0, attempts - limit) + 2
+        ):
+            return False
+        repo, pr, job_id = snapshot["repo"], snapshot["pr_number"], snapshot["owner_job_id"]
         cid = str(uuid.uuid4())
         tx.trip_pr_repair_circuit(
             repo=repo,
             pr_number=pr,
             consultation_id=cid,
-            repair=json.dumps({"circuit_id": cid, "snapshot": snapshot, "extension": attempts - limit + 2}),
+            repair=json.dumps({"circuit_id": cid, "snapshot": snapshot, "extension": extension}),
         )
         tx.cancel_circuit_repair_messages(repo=repo, pr_number=pr)
         tx.supersede_circuit_repairs(repo=repo, pr_number=pr)
@@ -2794,12 +2868,7 @@ class Store:
         # A zero-round policy can trip before the owner has a receiver. The question
         # is still available to the director from the job and consultation lists.
         session_id = session["id"] if session else ""
-        reason = (
-            f"{repo}#{pr} has used {attempts} automated repair attempts (limit: {limit}). "
-            f"Further automated review and repair are paused.\n\n"
-            f"Latest blocking verdict: {facts['summary']}\n{facts['body'][:6000]}"
-        )
-        self._escalate_pr_repair(tx, cid, facts, reason, session_id, circuit_open=True)
+        self._escalate_pr_repair(tx, cid, facts, reason, session_id, extension=extension)
         kind = "review_repair_circuit_open"
         forge, namespace, name = repo.rsplit("/", 2)
         pr_location = location(forge, f"{namespace}/{name}", pr)
@@ -2817,7 +2886,9 @@ class Store:
                     "base_sha": snapshot["base_sha"],
                     "outcome": "blocked",
                     "action_required": True,
-                    "reason": event_reason("circuit_open", "Automated repair budget exhausted"),
+                    "reason": event_reason(
+                        "circuit_open", "Automated repair budget exhausted" if attempts >= limit else "Paused by repair policy",
+                    ),
                     "rounds_spent": attempts,
                     "round_limit": limit,
                     "head_sha": facts["head_sha"],
@@ -2916,7 +2987,7 @@ class Store:
         reason: str,
         session_id: str,
         *,
-        circuit_open: bool = False,
+        extension: int | None = None,
     ) -> None:
         job_id, pr = facts["owner_job_id"], facts["pr"]
         options = [
@@ -2927,12 +2998,12 @@ class Store:
                 "recommended": True,
             }
         ]
-        if circuit_open:
+        if extension is not None:
             options.extend(
                 [
                     {
                         "id": "extend",
-                        "label": "Allow 2 more automated repair rounds",
+                        "label": f"Raise the automated repair limit by {extension} rounds",
                         "consequence": "Resume automated review and repair, starting with the blocked verdict if still current.",
                         "recommended": False,
                     },
@@ -2954,7 +3025,7 @@ class Store:
                 }
             )
         details = dict(
-            title=f"{'Automated repair limit reached' if circuit_open else 'Automated repair escalated'} for PR #{pr}",
+            title=f"{'Automated repair paused' if extension is not None else 'Automated repair escalated'} for PR #{pr}",
             question=reason,
             decision_needed=f"How should PR #{pr} proceed?",
             understanding="The review watch needs an owner decision before further automated repair.",
@@ -3080,9 +3151,11 @@ class Store:
         )
 
     @staticmethod
-    def _requeue_undelivered_pr_repair(tx: Any, message_key: str) -> None:
-        if tx.requeue_undelivered_pr_repair(message_key=message_key):
-            tx.reject_undelivered_pr_repair(message_key=message_key)
+    def _requeue_undelivered_pr_repair(tx: Any, message_key: str) -> bool:
+        if not tx.requeue_undelivered_pr_repair(message_key=message_key):
+            return False
+        tx.reject_undelivered_pr_repair(message_key=message_key)
+        return True
 
     def defer_undelivered_pr_repair(self, message_key: str) -> None:
         """Free the slot without charging an attempt if pickup has not claimed the prompt."""
@@ -3112,11 +3185,12 @@ class Store:
                 session_id=message.session_id, message_key=row.message_key,
             )
             if not current:
+                conflict = row.publication.startswith(CONFLICT_REBASE_PREFIX)
                 claimed = row.state == "active" and message and message.status in {"sending", "accepted", "uncertain"}
-                if (
-                    row.publication.startswith(CONFLICT_REBASE_PREFIX)
-                    and claimed and not receiver_gone and not turn_settled
-                ):
+                if conflict and row.state == "active" and message and message.status == "queued":
+                    pickup = tx.repair_at_pickup(message_key=row.message_key)
+                    claimed = bool(pickup and pickup.dispatched)
+                if conflict and claimed and not receiver_gone and not turn_settled:
                     # This prompt can no longer be picked up, but the receiver
                     # may already be rebasing. Keep the branch reserved until
                     # that turn settles (or the receiver is archived).
@@ -3124,8 +3198,12 @@ class Store:
                 state = "settled" if claimed else "superseded"
             else:
                 assert pr is not None  # A current snapshot always has an open PR.
-                if receiver_gone and message.status == "queued":
-                    self._requeue_undelivered_pr_repair(tx, row.message_key)
+                if (
+                    row.state == "active" and message and message.status == "queued"
+                    and (receiver_gone or self.review_repair_circuit_open(row.repo, row.pr_number))
+                    and self._requeue_undelivered_pr_repair(tx, row.message_key)
+                ):
+                    # Release a stale, unclaimed lease even if the publisher or runner is unavailable.
                     return False
                 if message and (receiver_gone or message.status == "rejected" or turn_settled):
                     state = "settled"
@@ -3138,6 +3216,75 @@ class Store:
                 tx.reject_undelivered_pr_repair(message_key=row.message_key)
             return False
 
+    @staticmethod
+    def _record_pr_repair_arbitration(
+        tx: Queries, row: Any, watch_id: str, effect_key: str, decision: str, outcome: str,
+    ) -> None:
+        tx.record_pr_repair_arbitration(
+            effect_key=effect_key, watch_id=watch_id, owner_job_id=row.owner_job_id,
+            repo=row.repo, pr_number=row.pr_number, publication=row.publication, decision=decision, outcome=outcome,
+        )
+
+    def trigger_pr_repair_owner(self, row: Any, action: str, *, watch_id: str, arbitration: str) -> bool:
+        """Commit a receiver lifecycle effect with its replay receipt on the same trigger."""
+        job_id = row.owner_job_id
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if self.review_repair_circuit_open(row.repo, row.pr_number):
+                return False
+            conversation = self.conversation_for_job(job_id)
+            if not conversation or conversation["mode"] != "implementer":
+                return False
+            if action == "reopen" and conversation["state"] in (STOPPED, DONE):
+                self._reopen_conversation(tx, conversation)
+                key = self._insert_watch_trigger(job_id, "console", "reopen conversation")
+            elif action == "wake" and conversation["state"] == "running":
+                parked = tx.conversation_message_session(job_id=job_id)
+                if not parked or self.session(parked.id)["status"] not in {"hibernating", "hibernated"}:
+                    return False
+                if any(t.source == "review-repair" for t in self.wq.pending_watch_triggers(watch_id=job_id)):
+                    return False  # An existing trigger already has its own decision; don't overwrite it.
+                key = self._insert_watch_trigger(job_id, "review-repair", "queued repair needs its owner")
+            else:
+                return False
+            self._record_pr_repair_arbitration(tx, row, watch_id, key, arbitration, action)
+        return True
+
+    def escalate_blocked_pr_repair(
+        self, row: Any, session_id: str, base_sha: str, reason: Any,
+        *, watch_id: str, trigger_bound: bool, arbitration: str,
+    ) -> bool:
+        """Settle this queued retry and consult the owner without interrupting the live runner."""
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000 or not row.retry_of:
+            return False
+        repo, pr, job_id = row.repo, row.pr_number, row.owner_job_id
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session = self.pr_repair_session(job_id)
+            route = tx.repair_decision(repo=repo, publication=row.publication)
+            owner = tx.pr_owner(repo=repo, pr_number=pr)
+            if (
+                not session or session["id"] != session_id or (self.job(job_id) or {}).get("state") != "running"
+                or not self.is_pr_repair_owner(job_id)
+                or not route or route.watch_id != watch_id or (route.requires_standing_target and not trigger_bound)
+                or not owner or owner.owner_job_id != job_id or owner.state != "open"
+                or (owner.head_ref, owner.base_ref) != (row.branch, row.base_ref)
+                or not tx.pr_repair_attempted_receiver(
+                    repo=repo, pr_number=pr, publication=row.publication, retry_of=row.retry_of, session_id=session_id,
+                )
+                or not tx.settle_blocked_pr_repair(
+                    **self._repair_key(row), policy_pin=row.policy_pin, retry_of=row.retry_of, validated_base_sha=base_sha,
+                )
+            ):
+                return False
+            cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:repair-refused:{row.retry_of}"))
+            self._escalate_pr_repair(tx, cid, json.loads(route.facts), reason, session_id)
+            self._record_pr_repair_arbitration(tx, row, watch_id, cid, arbitration, "escalated")
+        return True
+
+    @staticmethod
+    def _pr_repair_base_limit(row: Any, facts: dict[str, Any]) -> int:
+        limit = facts.get("base_max_repairs", facts.get("max_repairs", 0))
+        return json.loads(row.policy_pin).get("base_max_repairs", limit) if row.policy_pin else limit
+
     def start_pr_repair(
         self,
         row: Any,
@@ -3146,6 +3293,9 @@ class Store:
         watch_id: str,
         trigger_bound: bool,
         base_limit: int | None = None,
+        policy: Any = None,
+        validated_base_sha: str | None = None,
+        arbitration: str | None = None,
     ) -> bool:
         """Acquire the owner's one repair slot and enqueue the exact prompt atomically."""
         job_id = row.owner_job_id
@@ -3162,6 +3312,10 @@ class Store:
                 or conversation["state"] != "running"
                 or self.pending_session_messages(session_id)
                 or self.awaiting_owner_input_for_session(session_id)
+                or tx.pr_repair_attempted_receiver(
+                    repo=row.repo, pr_number=row.pr_number, publication=row.publication,
+                    retry_of=row.retry_of, session_id=session_id,
+                )
             ):
                 return False
             route = tx.repair_decision(repo=row.repo, publication=row.publication)
@@ -3170,21 +3324,27 @@ class Store:
             conflict_rebase = row.publication.startswith(CONFLICT_REBASE_PREFIX)
             if conflict_rebase and tx.active_repair_on_branch(repo=row.repo, branch=row.branch):
                 return False
+            validated_base_sha = validated_base_sha or row.validated_base_sha
             if not tx.activate_pr_repair(
-                **self._repair_key(row), message_key=key, watch_id=watch_id, trigger_bound=trigger_bound
+                **self._repair_key(row), message_key=key, watch_id=watch_id, trigger_bound=trigger_bound,
+                policy_pin=row.policy_pin, validated_base_sha=validated_base_sha, retry_of=row.retry_of, prompt=row.prompt,
             ):
                 return False
             # A conflict rebase uses the same slot and verified delivery, but does
             # not spend a change-request round or open the review repair circuit.
             if not conflict_rebase:
                 snapshot = dict(
-                    self._repair_key(row), validated_base_sha=row.validated_base_sha, patch_base_sha=row.patch_base_sha
+                    self._repair_key(row), validated_base_sha=validated_base_sha, patch_base_sha=row.patch_base_sha
                 )
                 facts = json.loads(route.facts)
-                if base_limit is not None:
-                    facts["base_max_repairs"] = base_limit
-                if self._review_repair_blocked(tx, facts, snapshot):
+                pinned_limit = self._pr_repair_base_limit(row, facts)
+                # A new policy cannot raise the queued repair's budget. Current
+                # operator limits may still lower the ceiling.
+                facts["base_max_repairs"] = min(base_limit, pinned_limit) if base_limit is not None else pinned_limit
+                if self._review_repair_blocked(tx, facts, snapshot, policy):
                     tx.retire_pr_repair(**self._repair_key(row), message_key=key, state="superseded")
+                    if arbitration is not None:
+                        self._record_pr_repair_arbitration(tx, row, watch_id, key, arbitration, "budget_blocked")
                     return False
             tx.insert_session_message(
                 idempotency_key=key,
@@ -3193,6 +3353,8 @@ class Store:
                 status="queued",
                 attachments="[]",
             )
+            if arbitration is not None:
+                self._record_pr_repair_arbitration(tx, row, watch_id, key, arbitration, "activated")
         return True
 
     @staticmethod
@@ -3518,6 +3680,20 @@ class Store:
         with self.db:
             return bool(self.q.claim_agent_wake_message(idempotency_key=idempotency_key, session_id=session_id))
 
+    @staticmethod
+    def _record_repair_delivery(
+        tx: Queries, message_key: str, phase: str, policy: Any, facts: dict[str, Any],
+        intent: Any, outcome: str,
+    ) -> None:
+        pin = {"revision": policy.revision, "function": policy.reference} if isinstance(policy, RepairPolicy) else {}
+        tx.record_pr_repair_delivery(message_key=message_key, phase=phase, receipt=json.dumps({
+            **pin, "facts": facts, "intent": intent, "outcome": outcome,
+        }))
+
+    def record_repair_observation(self, message_key: str, outcome: str, *, policy: Any = None) -> None:
+        with self.db:
+            self._record_repair_delivery(self.q, message_key, "observation", policy, {}, None, outcome)
+
     def claim_pr_repair_message(
         self,
         message_key: str,
@@ -3525,6 +3701,9 @@ class Store:
         config: WatchConfig,
         base_sha: str,
         instance_root: Path | None,
+        expected_status: str = "queued",
+        policy: Any = None,
+        pickup_blockers: dict[str, bool] | None = None,
     ) -> bool:
         """Claim only if the settings and base used by pickup are still current."""
         from firestorm.watch.commands import (  # noqa: PLC0415 -- commands imports store peers
@@ -3532,9 +3711,29 @@ class Store:
         )
 
         with self.q.transaction(mode="IMMEDIATE") as tx:
+            inputs = None if pickup_blockers is None else {"status": expected_status, "blockers": pickup_blockers}
+
+            def journal(outcome: str, intent: str | None = None) -> bool:
+                if inputs is not None:
+                    self._record_repair_delivery(tx, message_key, "pickup", policy, inputs, intent, outcome)
+                return outcome == "claimed"
+
             repair = tx.repair_at_pickup(message_key=message_key)
-            if not repair or repair.state != "active" or self.review_repair_circuit_open(repair.repo, repair.pr_number):
-                return False
+            if not repair or repair.state != "active":
+                return journal("inactive_repair")
+            if inputs is not None:
+                inputs["pr"] = repair.pr_number
+            owner = tx.pr_owner(repo=repair.repo, pr_number=repair.pr_number)
+            if (
+                not owner or owner.state != "open" or owner.owner_job_id != repair.owner_job_id
+                or (owner.head_ref, owner.base_ref) != (repair.branch, repair.base_ref)
+            ):
+                return journal("owner_changed")
+            scope = {"repo": repair.repo, "pr_number": repair.pr_number}
+            circuit = tx.pr_repair_circuit(**scope)
+            if circuit and circuit.consultation_id:
+                self._requeue_undelivered_pr_repair(tx, message_key)
+                return journal("circuit_open")
             # The network read happened outside this lock. Recheck both the
             # operator controls and lifecycle state before claiming the prompt.
             try:
@@ -3546,28 +3745,71 @@ class Store:
                     requires_standing_target=repair.requires_standing_target,
                 )
             except (OSError, ValueError, KeyError):
-                return False  # A settings read failure isn't proof that the publisher was disabled.
+                return journal("publisher_unavailable")
             if publisher is None:
-                self._requeue_undelivered_pr_repair(tx, message_key)
-                return False
+                if repair_step(policy, "publisher", enabled=False) == "defer":
+                    self._requeue_undelivered_pr_repair(tx, message_key)
+                return journal("publisher_disabled")
             if publisher != config or repair.validated_base_sha != base_sha:
-                return False  # Re-read the live snapshot on the next pickup using current settings.
+                return journal("settings_or_base_changed")
             message = tx.session_message(idempotency_key=message_key)
             session = self.session(message.session_id) if message else None
             if (
                 not session
+                or message.status != expected_status
                 or session["status"] != "running"
                 or not self._pr_repair_receiver(session, repair.owner_job_id)
                 or self.conversation_closed(repair.owner_job_id)
                 or (self.job(repair.owner_job_id) or {}).get("state") == PAUSED
-                or not tx.claim_session_message(idempotency_key=message_key, session_id=message.session_id)
             ):
-                return False
-            tx.record_pr_repair_dispatch(repo=repair.repo, pr_number=repair.pr_number, publication=repair.publication)
+                return journal("receiver_changed")
+            # A new round must fit both the pinned budget and the current ceiling.
+            # Sending/uncertain commands (including legacy rows) and ledgered rounds
+            # have already been charged. Conflict rebases never spend a review round.
+            if (
+                not any((pickup_blockers or {}).values()) and message.status == "queued" and not repair.dispatched
+                and not repair.publication.startswith(CONFLICT_REBASE_PREFIX)
+            ):
+                facts = json.loads(repair.facts)
+                extra_rounds = circuit.extra_rounds if circuit else 0
+                limit = min(publisher.review_repair_limit, self._pr_repair_base_limit(repair, facts)) + extra_rounds
+                attempts = tx.repair_attempts(**scope).attempts
+                if attempts >= limit:
+                    # Offer the denial before claiming. Pickup can release the unsent
+                    # lease; otherwise budget can resolve it through the normal circuit.
+                    denied = {
+                        "pr": repair.pr_number, "status": message.status,
+                        "blockers": {**(pickup_blockers or {}), "budget_exhausted": True},
+                    }
+                    intent = pickup_intent(policy, denied)
+                    if inputs is not None:
+                        inputs.update(denied)
+                    if intent == "defer":
+                        self._requeue_undelivered_pr_repair(tx, message_key)
+                    else:
+                        snapshot = dict(
+                            self._repair_key(repair), validated_base_sha=base_sha, patch_base_sha=repair.patch_base_sha,
+                        )
+                        self._apply_review_repair_budget(tx, facts, snapshot, policy, attempts, limit, extra_rounds)
+                    return journal("budget_exhausted", intent)
+            intent = None
+            if inputs is not None:
+                intent = pickup_intent(policy, inputs)
+                blocked = any(pickup_blockers.values())
+                if intent == "defer":
+                    deferred = self._requeue_undelivered_pr_repair(tx, message_key)
+                    return journal("deferred" if deferred else "defer_refused", intent)
+                if blocked:
+                    return journal("blocked", intent)
+                if intent != "send":
+                    return journal("withheld", intent)
+            if not tx.claim_session_message(idempotency_key=message_key, session_id=message.session_id):
+                return journal("claim_refused", intent)
+            tx.record_pr_repair_dispatch(**scope, publication=repair.publication, retry_of=repair.retry_of)
             if root := self.envelopes.cause(pull_cause(repair.repo, repair.pr_number)):
                 message = tx.session_message(idempotency_key=message_key)
                 self.envelopes.link(input_cause(message.session_id, message_key), root)
-            return True
+            return journal("claimed", intent)
 
     def finish_session_message_delivery(self, idempotency_key: str, status: str, *, session_id: str | None = None) -> bool:
         if status not in {"queued", "accepted", "uncertain", "rejected"}:
@@ -3591,23 +3833,74 @@ class Store:
 
     def finish_pr_owner_wake(
         self, message_key: str, status: str, *, session_id: str, job_id: str, detail: dict[str, Any],
+        policy: RepairPolicy | None = None,
     ) -> bool:
-        """Record a wake only when the runner accepted the exact PR prompt or notice."""
-        if status != "accepted":
-            return self.finish_session_message_delivery(message_key, status, session_id=session_id)
+        """Record the receipt and its pinned follow-up in the same transaction."""
+        if status not in {"queued", "accepted", "uncertain", "rejected"}:
+            raise ValueError("invalid session message status")
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            if not tx.finish_session_message_delivery(
-                idempotency_key=message_key, session_id=session_id, status=status
-            ):
+            recorded = tx.finish_session_message_delivery(idempotency_key=message_key, session_id=session_id, status=status)
+            if policy is not None:
+                self._record_repair_delivery(tx, message_key, "transport", policy, {"status": status}, None,
+                                             status if recorded else "receipt_refused")
+            if not recorded:
                 return False
-            kind = "pr_owner_wake"
-            tx.insert_event(
-                job_id=job_id,
-                session_id=session_id,
-                kind=kind,
-                body=json.dumps({**detail, "type": kind, "outcome": "owner_woken", "action_required": False}),
-            )
+            if status == "accepted":
+                kind = "pr_owner_wake"
+                tx.insert_event(
+                    job_id=job_id, session_id=session_id, kind=kind,
+                    body=json.dumps({**detail, "type": kind, "outcome": "owner_woken", "action_required": False}),
+                )
+            elif status == "rejected":
+                self._apply_repair_refusal(tx, message_key, policy)
             return True
+
+    def _apply_repair_refusal(self, tx: Queries, message_key: str, policy: Any) -> None:
+        # The receipt belongs to the exact active command. During the RPC the
+        # publisher can validate a new base for the same reviewed patch, but an
+        # incompatible snapshot retires the command. Use that durable validation,
+        # not the base observed before the send.
+        row = tx.repair_at_pickup(message_key=message_key)
+        if not row or row.state != "active":
+            return
+        repo, pr = row.repo, row.pr_number
+        owner = tx.pr_owner(repo=repo, pr_number=pr)
+        if (
+            not owner or owner.owner_job_id != row.owner_job_id or owner.state != "open"
+            or (owner.head_ref, owner.base_ref) != (row.branch, row.base_ref)
+            or not self.is_pr_repair_owner(row.owner_job_id)
+        ):
+            return
+        route = tx.repair_decision(repo=repo, publication=row.publication)
+        facts = json.loads(route.facts)
+        conflict = row.publication.startswith(CONFLICT_REBASE_PREFIX)
+        circuit = tx.pr_repair_circuit(repo=repo, pr_number=pr)
+        extra = circuit.extra_rounds if circuit else 0
+        limit = self._pr_repair_base_limit(row, facts) + extra
+        attempts = tx.repair_attempts(repo=repo, pr_number=pr).attempts
+        blocked = conflict or bool(circuit and circuit.consultation_id)
+        inputs = {
+            "pr": pr, "status": "rejected", "attempts": attempts, "limit": limit,
+            "can_retry": not blocked and attempts < limit, "validated_base": row.validated_base_sha,
+        }
+        effect = repair_step(policy, "delivery_result", **inputs)
+        if effect == "retry" and not blocked and attempts < limit:
+            tx.retry_refused_pr_repair(message_key=message_key)
+            outcome = "retried"
+        elif isinstance(effect, dict) and not blocked and self._trip_repair_circuit(
+            tx, facts, dict(
+                self._repair_key(row), validated_base_sha=row.validated_base_sha, patch_base_sha=row.patch_base_sha,
+            ), effect, attempts, limit,
+        ):
+            # Resumption must still use a fresh receiver and charge the next attempt.
+            tx.remember_pr_repair_refusal(message_key=message_key)
+            outcome = "escalated"
+        else:
+            # A settled refusal, or an effect the host cannot authorize, has no
+            # admitted receiver turn to reserve and must not get a new command.
+            tx.retire_pr_repair(**self._repair_key(row), message_key=message_key, state="settled")
+            outcome = "settled"
+        self._record_repair_delivery(tx, message_key, "delivery_result", policy, inputs, effect, outcome)
 
     def continuation_current(self, session_id: str, settled_sequence: int, runner_last_sequence: int) -> str:
         session = self.session(session_id)
