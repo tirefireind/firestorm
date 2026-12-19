@@ -236,6 +236,53 @@ def test_pinned_investigator(rig, monkeypatch, status):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("continue_after_incomplete", [False, True], ids=["stop", "continue"])
+def test_pinned_policy_can_stop_or_report_after_the_same_incomplete_probe(rig, monkeypatch, continue_after_incomplete):
+    if continue_after_incomplete:
+        rig.work.service.bound = rig.binding("""
+def investigator(obs):
+    if obs.report != None:
+        return {"action": "finish", "reason": "leave the unconfirmed report with the operator"}
+    if len(obs.attempts) < 3:
+        return {"action": "run", "reason": "collect more evidence"}
+    return {"action": "report", "evidence": 3, "reason": "use the latest reproduced failure"}
+""")
+
+    def probe(checkout, sha, label, output):
+        ordinal = int(output.name.removeprefix("run-"))
+        return evidence("inconclusive" if ordinal == 2 else "failed", sha, label, ordinal=ordinal)
+
+    def report(resource, environ, packet, reason, before_post):
+        assert before_post()[0] == packet
+        rig.reports.append(packet)
+        return {"status": "unconfirmed"}
+
+    monkeypatch.setattr(investigator, "_probe", probe)
+    monkeypatch.setattr(investigator, "_report", report)
+
+    async def exercise():
+        assert "queued" in await request_action(rig, Investigators(rig.work))
+        worker = Investigators(rig.work)
+        receipt = await complete(worker)
+        history = transcript(worker, receipt)
+        assert [[p["status"] for p in row["observation"]["attempts"]] for row in history[:3]] == [
+            [],
+            ["failed"],
+            ["failed", "inconclusive"],
+        ]
+        actions = [row["decision"]["action"] for row in history]
+        if continue_after_incomplete:
+            # The selecting decision is reauthorized before POST, not sent twice.
+            assert actions == ["run", "run", "run", "report", "report", "finish"]
+            assert rig.reports == [evidence("failed", ordinal=3)]
+            assert history[-1]["observation"]["report"]["status"] == "unconfirmed"
+        else:
+            assert actions == ["run", "run", "retry"]
+            assert not rig.reports and receipt["decision"]["action"] == "retry"
+
+    asyncio.run(exercise())
+
+
 async def request_action(rig, worker):
     rig.work.investigators = worker
     return await Supervising._carry_out(rig.work, "investigate_failure", rig.payload, NOW)

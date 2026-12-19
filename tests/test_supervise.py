@@ -2832,6 +2832,53 @@ def _assert_reuses_delivery_slot(rig: Rig, head: str, slot: int, after: int, *, 
     assert slot not in rig.service.free_slots()
 
 
+@pytest.mark.parametrize("merged", [False, True], ids=["closed", "merged"])
+def test_external_terminal_receipt_releases_only_its_task_and_activation(tmp_path: Path, monkeypatch, merged: bool):
+    rig = Rig(tmp_path, visible_hold=True)
+    head = rig.start()
+    _opened(rig, head)
+    config, work = rig.service.config, rig.service.work
+    rig.forgejo.review(1401, "claude-reviewer", "REQUEST_CHANGES", sha(1401))
+    [activation] = rig.tick(120)["sweep"]["dispatched"]
+    case = work.tasks.cases.case(activation)
+
+    other = pull(
+        1402, head_ref="arrdem/sv-netauth-2-other", base_ref=WORKING, head_repo=config.repo, base_repo=config.repo,
+    )
+    wrong_base = replace(other, number=1403, base_ref="trunk", labels=("wip",))
+    rig.ask(head, "spawn_task", title="Other", brief="Unrelated delivery.", base=WORKING)
+    [other_activation] = rig.tick(130)["sweep"]["dispatched"]
+    rig.forgejo.pulls.update({other.number: other, wrong_base.number: wrong_base})
+    rig.tick(135)
+    assert work.records.task(config.id, 2).pr == other.number
+    assert rig.service.store.pull_held(config.repo_key, 1401)
+    assert case.slot not in rig.service.free_slots()
+
+    terminal = rig.forgejo.pulls[1401]
+    work.tasks.rebases.remember(1, terminal, terminal.base_sha, NOW)
+    rig.forgejo.pulls[1401] = replace(
+        terminal, state="closed", merged=merged, merge_commit_sha=sha(99) if merged else None,
+    )
+    rig.forgejo.pulls[1403] = replace(wrong_base, state="closed")
+    monkeypatch.setattr(rig.forgejo, "close_pull", lambda *_: pytest.fail("terminal reads must not close a PR"))
+    rig.tick(140)
+    assert work.records.task(config.id, 1).state == ("merged" if merged else "stopped")
+    assert activation not in rig.runners.summaries
+    assert not rig.service.store.pull_held(config.repo_key, 1401)
+    assert rig.checkout.slot(case.slot) in rig.checkout.removed
+    assert work.records.task(config.id, 2).state == "open"
+    assert other_activation in rig.runners.summaries
+    assert rig.forgejo.pulls[1403].labels == ("wip",)
+    [rebase] = rig.dispatch.watches.status(config.id)["rebases"]
+    assert (rebase["pr"], rebase["state"]) == (1401, "cancelled")
+
+    _assert_reuses_delivery_slot(rig, head, case.slot, 150, span=3)
+    assert not rig.forgejo.merge_styles and not rig.forgejo.comments
+    assert rig.forgejo.labelled.count(("remove", 1401, "wip")) == 1
+    topics = rig.web.topics.digest(config.id, NOW + timedelta(seconds=150))
+    assert [(topic["kind"], topic["event_key"]) for topic in topics] == ([("pr_merged", "1401")] if merged else [])
+
+
 def _replay_museum_follow(rig: Rig, pr: int, phase: str, head_sha: str) -> dict:
     trace = rig.dispatch.watches.q.latest_decision_trace(
         watch_id=rig.service.job_id, chart=FOLLOW, entity_key=f"pr:{pr}", phase=phase,
