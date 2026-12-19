@@ -387,6 +387,79 @@ def test_notify_posts_once_to_the_bell_and_events_without_an_owner_wait(rig):
     assert runtime.store.needs_attention() == []
 
 
+def test_notify_records_action_needed_and_coalesces_unread_dedupe_keys_across_jobs(rig):
+    runtime, client, _ = rig
+    store = runtime.store
+    first = signal(
+        client,
+        "notify",
+        "alert-1",
+        title="bazel-warm queue stalled",
+        body="No CI runner picked up PR #1284 for 20 minutes.",
+        action_needed="Check bazel-warm service status on bignode.",
+        dedupe_key="infra:bazel-warm-queue",
+        severity="warning",
+    )
+    assert first.status_code == 200, first.text
+    first_nid = first.json()["notification_id"]
+    assert "deduped" not in first.json()
+
+    open_conversation(store, "conv-other")
+    register_head(store, "other-head", job="conv-other")
+    other_token = runtime.runner_root / "other-head" / "activation.token"
+    other_token.parent.mkdir(parents=True)
+    other_token.write_text("other-secret")
+    dup = client.post(
+        "/api/agent/signals/notify",
+        headers={"Authorization": "Bearer other-secret"},
+        json={
+            "activation_id": "other-head",
+            "idempotency_key": "alert-2",
+            "title": "bazel-warm queue stalled",
+            "body": "PR #1285 also queued for 20 minutes.",
+            "action_needed": "Check bazel-warm service status on bignode.",
+            "dedupe_key": "infra:bazel-warm-queue",
+            "severity": "warning",
+        },
+    )
+    assert dup.status_code == 200, dup.text
+    assert dup.json() == {"notification_id": first_nid, "deduped": True}
+
+    [item] = store.needs_attention()
+    assert item["id"] == first_nid
+    assert item["action_needed"] == "Check bazel-warm service status on bignode."
+    assert item["dedupe_key"] == "infra:bazel-warm-queue"
+    events = client.get("/api/events", params={"kind": "notification"}).json()["events"]
+    assert len(events) == 1
+    assert events[0]["detail"]["action_needed"] == "Check bazel-warm service status on bignode."
+    assert events[0]["detail"]["dedupe_key"] == "infra:bazel-warm-queue"
+
+    assert client.post(f"/api/notifications/{first_nid}/read").status_code == 200
+    reopened = signal(
+        client,
+        "notify",
+        "alert-3",
+        title="bazel-warm queue stalled again",
+        body="Queue stalled after restart.",
+        action_needed="Inspect runner journal.",
+        dedupe_key="infra:bazel-warm-queue",
+        severity="error",
+    )
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["notification_id"] != first_nid
+    assert "deduped" not in reopened.json()
+
+    bad = signal(
+        client,
+        "notify",
+        "alert-bad",
+        title="Bad key",
+        body="Bad key test.",
+        dedupe_key="Not Valid Key!",
+    )
+    assert bad.status_code == 400
+
+
 def test_waits_api_and_conversation_page_show_only_current_waits(rig):
     runtime, client, _ = rig
     store = runtime.store

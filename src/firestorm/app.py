@@ -2798,7 +2798,13 @@ async def agent_signal(request: Request) -> JSONResponse:
             )
         else:
             result = runtime.store.post_agent_notification(
-                activation_id, key, body["title"], body["body"], body.get("severity", "info")
+                activation_id,
+                key,
+                body["title"],
+                body["body"],
+                body.get("severity", "info"),
+                action_needed=body.get("action_needed", ""),
+                dedupe_key=body.get("dedupe_key"),
             )
     except (KeyError, ValueError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -3170,7 +3176,9 @@ async def notifications_websocket(ws: WebSocket) -> None:
                     "state",
                     "url",
                 )
-            } | ({"severity": row["severity"]} if "severity" in row else {})
+            }
+            | ({"severity": row["severity"]} if "severity" in row else {})
+            | ({"action_needed": row["action_needed"]} if row.get("action_needed") else {})
             for row in runtime.store.needs_attention()
         ]
         fingerprint = [(item["id"], item["revision"], item["state"]) for item in items]

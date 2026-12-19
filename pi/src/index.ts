@@ -288,10 +288,16 @@ export default function (pi: ExtensionAPI) {
 		},
 		{
 			name: "firestorm_notify", operation: "notify", label: "Notify the director",
-			description: "Post an asynchronous notification to the Firestorm console without waiting for a reply. Use firestorm_consult instead when you need a decision.",
-			properties: { title: stringField("Short notification title"), body: stringField("Operator-facing message"),
-				severity: { type: "string", enum: ["info", "warning", "error"], description: "Defaults to info" } },
-			required: ["title", "body"],
+			description:
+				"Page the director in the Firestorm console only when out-of-band operator awareness or action is genuinely needed (for example, a shared CI/infra outage or a Firestorm platform defect blocking progress). Default to NOT notifying. Never narrate routine status (PR opened, CI green, PR merged, task claimed, waiting on review) — the console already shows status. Never echo an open consultation, and never use this for a policy or design decision (use firestorm_consult). Keep body to at most 3 short sentences: what is broken and its scope, one-line concrete evidence, and why it matters. You must name the concrete operator action in action_needed; if there is nothing for the director to do, do not notify.",
+			properties: {
+				title: stringField("Short plain-English alert headline naming the affected system or component"),
+				body: stringField("At most 3 crisp sentences: what is broken, affected scope, and one-line concrete evidence (no status narration or play-by-play logs)"),
+				action_needed: stringField("Exact concrete operator action or inspection step for the director; if there is none, do not call firestorm_notify"),
+				dedupe_key: stringField("Optional stable lowercase key (e.g. infra:bazel-warm-queue) to coalesce duplicate unread alerts about the same shared incident across workers"),
+				severity: { type: "string", enum: ["info", "warning", "error"], description: "Defaults to info; use warning/error for outages or blocking platform defects" },
+			},
+			required: ["title", "body", "action_needed"],
 		},
 	];
 	for (const { name, operation, label, description, properties, required } of signals) {

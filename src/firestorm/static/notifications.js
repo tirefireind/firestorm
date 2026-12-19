@@ -93,6 +93,14 @@
           const question = document.createElement('p');
           question.textContent = item.question;
           detail.insertBefore(question, meta);
+          if (item.action_needed) {
+            const needed = document.createElement('p');
+            needed.className = 'notification-action';
+            const prefix = document.createElement('strong');
+            prefix.textContent = 'Action: ';
+            needed.append(prefix, document.createTextNode(item.action_needed));
+            detail.insertBefore(needed, meta);
+          }
         } else {
           const action = document.createElement('a');
           action.href = item.url;
