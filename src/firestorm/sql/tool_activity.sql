@@ -43,8 +43,8 @@ WHERE session_id = :session_id;
 -- The raw scan is bounded and uses the covering (session_id, seq) index, without reading bodies.
 SELECT MIN(seq) AS oldest, MAX(seq) AS newest, COUNT(*) AS scanned
 FROM (
-    SELECT seq FROM event
-    WHERE session_id = :session_id AND seq <= :through
+    SELECT seq FROM event INDEXED BY event_by_session
+    WHERE session_id IN (SELECT value FROM json_each(:session_ids)) AND seq <= :through
     ORDER BY seq DESC
     LIMIT :chunk_size
 );
@@ -59,9 +59,9 @@ SELECT
     CASE WHEN length(CAST(body AS BLOB)) <= 65536 THEN body ELSE substr(body, 1, 512) END AS body_preview,
     json_extract(body, '$.toolCallId') AS tool_call_id,
     json_extract(body, '$.toolName') AS tool_name
-FROM event
+FROM event INDEXED BY event_by_session
 WHERE
-    session_id = :session_id
+    session_id IN (SELECT value FROM json_each(:session_ids))
     AND kind NOT IN ('message_update', 'tool_execution_update')
     AND seq BETWEEN :oldest AND :newest
 ORDER BY seq DESC;

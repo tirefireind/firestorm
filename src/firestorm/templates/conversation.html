@@ -27,7 +27,7 @@
       <section aria-label="Session history">
         <h2>Sessions</h2>
         <ul>
-          {% if focused_session %}<li><a href="/conversations/{{ conversation['id']|urlencode }}">Latest session</a></li>{% endif %}
+          {% if focused_session %}<li><a href="/conversations/{{ conversation['id']|urlencode }}">Full conversation</a></li>{% endif %}
           {% for activation in history %}<li>
             <a href="/conversations/{{ conversation['id']|urlencode }}?{{ {'session': activation['id']}|urlencode }}">{{ activation['started_at'] }} · {{ activation['status'] }}</a>
           </li>{% endfor %}

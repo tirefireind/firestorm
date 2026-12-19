@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 from starlette.applications import Starlette
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
 from starlette.testclient import TestClient
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 
@@ -696,7 +696,18 @@ def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monk
     )
     send_route = Route("/api/sessions/{session_id}/messages", app_module.send_message, methods=["POST"])
     view_route = Route("/conversations/{conversation_id}", app_module.conversation_view)
-    with closing(runtime.store.db), TestClient(Starlette(routes=[import_route, send_route, view_route])) as client:
+    stream_route = WebSocketRoute("/ws/sessions/{session_id}", app_module.websocket)
+
+    def pane_messages(page):
+        assert page.status_code == 200, page.text
+        data = page.text.split('<script id="initial-events" type="application/json">', 1)[1].split("</script>", 1)[0]
+        return [
+            {key: event[key] for key in ("seq", "session_id", "message")}
+            for event in json.loads(data) if event["type"] == "message_end"
+        ]
+
+    routes = [import_route, send_route, view_route, stream_route]
+    with closing(runtime.store.db), TestClient(Starlette(routes=routes)) as client:
         response = client.post("/api/conversations/import", json={
             "project": DEFAULT_PROJECT["name"], "session_jsonl": pi_snapshot, "title": "Efficacy follow-up",
             "mode": mode, "apex": apex,
@@ -721,10 +732,9 @@ def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monk
         assert rendered.status_code == 200
         assert "Earlier work: inspected efficacy." in rendered.text
         assert "Wrong branch." not in rendered.text
-        messages = [
-            event["message"] for event in rig.web.console_events_page(parked)["items"]
-            if event["type"] == "message_end"
-        ]
+        imported_events = pane_messages(rendered)
+        assert {event["session_id"] for event in imported_events} == {parked}
+        messages = [event["message"] for event in imported_events]
         assert messages == [
             {"role": "user", "content": "Investigate efficacy."},
             {"role": "assistant", "content": "I’ll inspect the report."},
@@ -769,6 +779,23 @@ def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monk
         assert "--start-idle" in command and resumed not in rig.runners.prompts
         asyncio.run(runtime._deliver_pending_session_messages(resumed, rig.runners.messenger(resumed)))
         assert rig.runners.messages[resumed] == [("continue", payload["message"])]
+        resumed_events = []
+        for role, content in [("user", payload["message"]), ("assistant", "I'll carry on.")]:
+            message = {"role": role, "content": content}
+            event = rig.web.append(resumed, job, "message_end", {"message": message})
+            resumed_events.append({"seq": event["seq"], "session_id": resumed, "message": message})
+        page = client.get(imported["url"])
+        assert f'data-session-id="{resumed}"' in page.text and 'id="composer"' in page.text
+        assert pane_messages(page) == imported_events + resumed_events
+        assert pane_messages(client.get(imported["url"], params={"session": parked})) == imported_events
+        assert pane_messages(client.get(imported["url"], params={"session": resumed})) == resumed_events
+
+        # The same sequence cursor used by the page continues on the resumed runner, not the import.
+        delta = rig.web.append(
+            resumed, job, "message_update", {"assistantMessageEvent": {"type": "text_delta", "delta": "Next"}}
+        )
+        with client.websocket_connect(f"/ws/sessions/{resumed}?after={resumed_events[-1]['seq']}") as stream:
+            assert stream.receive_json()["seq"] == delta["seq"]
 
 
 @pytest.mark.parametrize("malformed", [
