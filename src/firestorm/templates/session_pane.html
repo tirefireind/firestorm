@@ -5,6 +5,8 @@
   <div id="events" class="chat-log" aria-label="Conversation" aria-live="polite">
     <button id="load-earlier" type="button" {% if not session_pane.has_earlier %}hidden{% endif %}>↑ Load earlier events</button>
     <details id="tool-count" class="log-summary tool-count" hidden></details>
+    {#- The run's commands still running, under its line, shown whether the line is open or closed. -#}
+    <div id="live-calls" class="log-summary-list live-calls" aria-label="Commands running" hidden></div>
     {# Your messages Pi has not logged yet, ghosted; then the composer's other notices. Both stay in the log, never in the box, where they would move its buttons. #}
     <div id="pending-sends" aria-label="Messages not yet logged"></div>
     <p id="composer-status" class="send-status" role="status" aria-live="polite"></p>
@@ -364,34 +366,37 @@ function summaryRow(list,label,detail,before=null){
  else row.textContent=label;
  list.insertBefore(row,before);return row}
 const runLabel=(calls,failed)=>`Ran ${calls} command${calls===1?'':'s'}${failed?` (${failed} failed)`:''}`;
-// The run still going is the same line, at the foot of the log. Opened, it lists the run's finished calls, then the calls
-// still running, each flashing the status dot: a call that starts joins the foot, and one that ends moves up among the finished.
+// The run still going is the same line, at the foot of the log. Under it, open or closed, are the calls still running,
+// each flashing the status dot (#live-calls); opened, it lists the run's finished calls above them. A call that starts
+// joins the foot, and one that ends moves up among the finished.
 const toolCountLabel=document.createElement('summary');toolCount.append(toolCountLabel);
+const liveList=pane.querySelector('#live-calls');
 // Its rows are kept, not redrawn: a new call adds a row, and an open row stays open as its count or outcome changes.
 // Closing the line only hides its list, so reopening shows the same rows; the rows are let go (unregistered from
 // callRows as well as removed) only when the run ends or a new one begins.
 let trailingList=null,trailingListed=new Set(),trailingEntries=[];
 function dropTrailingRows(){
  for(const [id,entry] of trailingEntries){const rows=callRows.get(id);rows?.delete(entry);if(rows&&!rows.size)callRows.delete(id)}
- trailingEntries=[];trailingListed=new Set();retiredCalls.clear();heldRows.clear();
- // The running rows stay put (a focused Cancel keeps its focus); those no longer running go as the list is redrawn.
- for(const row of [...(trailingList?.children??[])])if(!row.classList.contains('live-call'))row.remove()
+ trailingEntries=[];trailingListed=new Set();heldRows.clear();
+ // Not the calls still to be retired: one that ended a moment ago, its row still drawn, is retired yet, into the new
+ // list (its row held there if its start was in the old run). The run's end lets them go (renderToolCount).
+ // The running rows are #live-calls', not the list's: they stay put (a focused Cancel keeps its focus).
+ for(const row of [...(trailingList?.children??[])])row.remove()
 }
 // Calls that ended while their live row was drawn, by id: the row itself becomes the finished one, open if it was.
 const retiredCalls=new Map();
 // Rows of calls that ended after an entry (a reply, a card) closed the run they started in: their start is in that
 // run, above the entry, but the row was open here, so here it takes the result and stays until the line is closed.
 const heldRows=new Map();  // call id -> row
-// Finished rows go above the running ones, which are never moved once drawn: moving one would take the focus off its
-// Cancel button.
-const firstLiveRow=()=>trailingList?.querySelector('.live-call')??null;
+// Finished rows go in the line's list, above the running ones, which are never moved once drawn: moving one would
+// take the focus off its Cancel button.
 function retirePending(id){const item=pendingToolCalls.get(id);if(item?.line)retiredCalls.set(id,item);pendingToolCalls.delete(id)}
 function retireRow(item,call){
  item.retired=true;
  if(!call.args&&item.args)call={...call,args:item.args};
  const outcome=call.id?toolOutcomes.get(call.id):null,[label,detail]=item.fold.children;
  item.fold.className='log-summary-row';label.textContent=callLabel(call,outcome);detail.textContent=callDetail(call,outcome);
- trailingList.insertBefore(item.fold,firstLiveRow());item.line.remove();
+ trailingList.append(item.fold);item.line.remove();
  const entry={row:item.fold,call};if(!callRows.has(call.id))callRows.set(call.id,new Set());callRows.get(call.id).add(entry);
  return [call.id,entry]
 }
@@ -410,22 +415,28 @@ function fillTrailingRun(){
    trailingListed.add(node);
    const call=toolCalls.get(node)||{},retired=call.id&&retiredCalls.get(call.id);
    if(retired){retiredCalls.delete(call.id);trailingEntries.push(retireRow(retired,call))}
-   else trailingEntries.push(...fillRun(trailingList,[node],firstLiveRow()));
+   else trailingEntries.push(...fillRun(trailingList,[node]));
   }
  }
- // The live rows go last, oldest first: a call that starts is the newest, so it joins at the end, and those already
- // drawn stay where they are.
+}
+// The calls still running, under the line whether it is open or closed, oldest first: a call that starts is the
+// newest, so it joins at the end, and those already drawn stay where they are. One that ends leaves.
+function fillLiveCalls(){
  const running=runningCalls();
- for(const row of trailingList.querySelectorAll('.live-call'))if(!running.some(([,item])=>item.line===row))row.remove();
- for(const [id,item] of running){if(!item.line)pendingToolRow(id,item);if(item.line.parentNode!==trailingList)trailingList.append(item.line)}
+ for(const row of [...liveList.children])if(!running.some(([,item])=>item.line===row))row.remove();
+ for(const [id,item] of running){if(!item.line)pendingToolRow(id,item);if(item.line.parentNode!==liveList)liveList.append(item.line)}
+ liveList.hidden=!running.length;
 }
 // A call that ended with its live row drawn: the row becomes its finished row where it is, whichever run its start
 // is in now.
 function retireInPlace(){
- if(toolsMode.value!=='count'||!trailingList)return;
+ if(toolsMode.value!=='count')return;
+ // One the director had unfurled, the line closed: the line opens, so the row finishes where they were reading it.
+ if(!toolCount.open&&[...retiredCalls.values()].some(item=>item.fold.open&&item.line.parentNode===liveList)){toolCount.open=true;fillTrailingRun()}
+ if(!toolCount.open||!trailingList)return;  // closed: each is listed when the line opens, if its start is in the run
  const run=trailingRun();
  for(const [id,item] of [...retiredCalls]){
-  if(item.line.parentNode!==trailingList)continue;  // not drawn here: listed when the line opens, if its start is in the run
+  if(item.line.parentNode!==liveList)continue;  // never drawn: listed when the line opens, if its start is in the run
   const node=callStarts.get(id),call=(node&&toolCalls.get(node))||{id,name:item.name};
   retiredCalls.delete(id);trailingEntries.push(retireRow(item,call));
   if(node&&run.includes(node))trailingListed.add(node);else heldRows.set(id,item.fold);
@@ -460,7 +471,8 @@ function renderToolCount(){
  toolCount.classList.toggle('live',live);
  const label=toolCountText();
  if(toolCountLabel.textContent!==label)toolCountLabel.textContent=label;
- fillTrailingRun()
+ fillTrailingRun();
+ fillLiveCalls()
 }
 // What each tool call was, for its row: its start's name and arguments, and its output, by call id.
 const toolCalls=new WeakMap(),toolOutcomes=new Map(),callStarts=new Map();  // callStarts: call id -> its start

@@ -204,8 +204,9 @@ body.standalone-session {
 .session-pane .tool-event pre { max-height: 40vh; overflow: auto; }
 /* One compact line for a run of tool calls and for what Firestorm sent the agent (an exogenous result): muted text
    and a chevron, "Ran 4 commands (1 failed) ›", opening to a rounded box with a row per call or update, each row
-   opening to its detail. The run still going is #tool-count, at the foot: its finished calls, then its running ones,
-   each flashing the status dot, as does the line itself while any runs. */
+   opening to its detail. The run still going is #tool-count, at the foot, flashing the status dot while any of its
+   calls runs. Its running calls are #live-calls, under it whether it is open or closed, each flashing the dot; opened,
+   its finished calls are above them, the two boxes drawn as one. */
 .session-pane .log-summary { align-self: stretch; margin: .1rem 0 .55rem; color: var(--tfi-dark-grey); font-size: .85rem; }
 .session-pane :is(.log-summary, .log-summary-row) > summary { width: max-content; max-width: 100%; cursor: pointer; list-style: none; }
 .session-pane :is(.log-summary, .log-summary-row) > summary::-webkit-details-marker { display: none; }
@@ -216,6 +217,21 @@ body.standalone-session {
   border: 1px solid var(--tfi-light-grey);
   border-radius: 10px;
   overflow: hidden;
+}
+.session-pane .live-calls { align-self: stretch; margin: .35rem 0 .55rem; color: var(--tfi-dark-grey); font-size: .85rem; }
+.session-pane .live-calls[hidden] { display: none; }
+/* Opened with nothing finished yet (or in Shown, whose finished calls are inline), the line has no rows: no empty box. */
+.session-pane #tool-count > .log-summary-list:empty { display: none; }
+.session-pane #tool-count:has(+ .live-calls:not([hidden])) { margin-bottom: 0; }
+.session-pane #tool-count[open]:has(> .log-summary-list > *):has(+ .live-calls:not([hidden])) > .log-summary-list {
+  border-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.session-pane #tool-count[open]:has(> .log-summary-list > *) + .live-calls {
+  margin-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 .session-pane .log-summary-row { padding: .45rem .75rem; overflow-wrap: anywhere; }
 .session-pane .log-summary-row + .log-summary-row { border-top: 1px solid var(--tfi-light-grey); }

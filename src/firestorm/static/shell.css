@@ -470,8 +470,8 @@ body.shell {
 .conversation-waits > summary { cursor: pointer; }
 
 /* In a chat's log it is the last thing: a full-width band in the log's own shade, held to its bottom just above
-   the message box, pushed down when the log is short and kept in view when it is scrolled up. The log fades out
-   above it rather than meeting a rule. No list ticks: each line is a link and its phase. */
+   the message box, pushed down when the log is short and kept in view when it is scrolled up. No fade over the log
+   above it, and no rule. No list ticks: each line is a link and its phase. */
 .session-pane .chat-log > .conversation-waits {
   position: sticky;
   bottom: -.9rem;  /* over the log's bottom padding, so nothing shows beneath it */
@@ -481,7 +481,6 @@ body.shell {
   padding: .4rem 1rem .5rem;
   border: 0;
   background: var(--tfi-white);
-  box-shadow: 0 -.9rem .9rem -.3rem var(--tfi-white);
 }
 .session-pane .chat-log > .conversation-waits ul { padding: 0 0 0 1.1rem; list-style: none; }
 .session-pane .chat-log > .conversation-waits li::before { content: none; }
