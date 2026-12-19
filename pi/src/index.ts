@@ -593,14 +593,14 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "firestorm_bundles",
 		label: "Read or tune applied Stormfile bundles",
-		description: "Read applied flowset bundles (action=read), revise an actor's prompt, model, tier, thinking, budget, or tool timeouts mid-flow (action=revise_actor), or revise worker slots/allocation from an Apex session (action=revise_capacity).",
+		description: "Read applied Stormfile bundles (action=read), revise an actor's prompt, model, tier, thinking, budget, or tool timeouts live (action=revise_actor), or revise worker slots/allocation from an Apex session (action=revise_capacity).",
 		promptSnippet: "Read or live-tune applied actor models, budgets, prompts, and capacity",
 		parameters: {
 			type: "object",
 			properties: {
 				action: { type: "string", enum: ["read", "revise_actor", "revise_capacity"] },
-				flowset: stringField("Flowset name, e.g. contact-light"),
-				target: stringField("Target flow or sv-<name> storm"),
+				flowset: stringField("Stormfile group name, e.g. contact-light"),
+				target: stringField("Rule target or sv-<name> storm"),
 				note: stringField("Why this bundle revision was made"),
 				model: stringField("Model ref provider/model"),
 				tier: { type: "string", enum: ["classical", "fast", "workhorse", "apex"] },
@@ -621,7 +621,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId: string, params: Json) {
 			const { activationId, token, baseUrl } = bridge();
 			const response = await postBridge(`${baseUrl}/api/agent/bundles`, token, { activation_id: activationId, ...params });
-			const result = await response.json() as { error?: string; manifest_id?: string; flowsets?: unknown };
+			const result = await response.json() as { error?: string };
 			if (!response.ok) throw new Error(result.error ?? `Firestorm returned HTTP ${response.status}`);
 			return { content: [{ type: "text", text: JSON.stringify(result, null, 1) }], details: result };
 		},

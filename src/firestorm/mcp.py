@@ -756,7 +756,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
 
     @server.tool()
     def storm_tune_bundle(
-        flowset: str,
+        flowset: str,  # Public MCP argument; internally this is a Stormfile group name.
         target: str,
         note: str,
         model: str | None = None,
@@ -769,11 +769,11 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         max_open: int | None = None,
         allocation: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Revise an applied bundle's actor parameters/prompt/model tier or capacity mid-flow and trigger a sweep."""
+        """Revise an applied bundle's actor parameters/prompt/model tier or capacity and trigger a sweep."""
         revised = (
             revise_capacity(
                 instance,
-                flowset=flowset,
+                group_name=flowset,
                 target=target,
                 slots=slots,
                 note=note,
@@ -784,7 +784,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
             if slots is not None
             else revise_actor(
                 instance,
-                flowset=flowset,
+                group_name=flowset,
                 target=target,
                 note=note,
                 template_source=template_source,
