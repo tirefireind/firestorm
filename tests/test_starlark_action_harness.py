@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from firestorm.bundles.actions import Actions, for_job
-from firestorm.bundles.manifest import Bundle, build_stormfile, install
+from firestorm.bundles.manifest import Bundle, build_stormfile, digest, install
 
 _ACTION = """storm.action(
     storm.function(":implementation.star", "record_disposition"),
@@ -72,8 +72,24 @@ def render(notes, metadata):
         [target] = flowset["flows"]
         target["actions"]["record_disposition"]["implementation"] = ":implementation.star.record_disposition"
         manifest.pop("prelude")
-        manifest.pop("machine_prelude")
-        bundle = Bundle(manifest=manifest, layers=bundle.layers)
+        # Before preludes were stored, libraries used function-valued constructors.
+        # Force the saved action implementation to load one such original library.
+        label = ":implementation.star"
+        source = bundle.layers[manifest["modules"][label]]
+        legacy_library = ":legacy.star"
+        legacy_source = """
+def dispose_impl(ctx):
+    pass
+
+old_action = action(dispose_impl)
+old_rule = flow_rule(dispose_impl, attrs = {}, actions = [old_action])
+old_target = old_rule(name = "legacy")
+"""
+        source = f'load("{legacy_library}", "old_target")\n' + source
+        layers = {**bundle.layers, digest(source): source, digest(legacy_source): legacy_source}
+        manifest["modules"].update({label: digest(source), legacy_library: digest(legacy_source)})
+        manifest["layers"] = sorted(layers)
+        bundle = Bundle(manifest=manifest, layers=layers)
     # Load the persisted implementation and its dependency after the checkout has changed.
     (tmp_path / "implementation.star").unlink()
     render.write_text('def render(notes, metadata):\n    return "checkout copy"\n')

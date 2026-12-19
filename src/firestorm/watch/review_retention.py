@@ -8,7 +8,7 @@ from typing import Any
 
 from firestorm.bundles.manifest import Bundle, BundleError, digest, read
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 
 RETENTION = "review_retention"
 CIRCUIT = "review_repair_circuit_open"
@@ -55,7 +55,7 @@ def _default_module() -> tuple[Bundle, dict[str, str]]:
     filename = "review_retention.star"
     source = (DEFS / filename).read_text()
     layer = digest(source)
-    label = f"{DEFS_LABEL}:{filename}"
+    label = f"{REPOSITORY_DEFS_LABEL}:{filename}"
     return Bundle({"modules": {label: layer}}, {layer: source}), {"kind": "function", "label": label, "name": RETENTION}
 
 

@@ -63,18 +63,18 @@ def replay_chart(extra: str = "", entry: str = "assess") -> StateChart:
     source = (defs / "auto_rebase.star").read_text().replace("entry = assess", "entry = " + entry)
     source = source.replace("\nauto_rebase_v1 =", f"\n{extra}\nauto_rebase_v1 =")
     return StateChart.from_source(source, modules={
-        "//projects/firestorm/defs:review_verdicts_v1.star": (defs / "review_verdicts_v1.star").read_text(),
+        "@firestorm//defs:review_verdicts.star": (defs / "review_verdicts.star").read_text(),
     })
 
 
-REPLAY_REF = {"kind": "machine_ref", "label": "//projects/firestorm/defs:auto_rebase.star", "name": "auto_rebase_v1"}
+REPLAY_REF = {"kind": "machine_ref", "label": "@firestorm//defs:auto_rebase.star", "name": "auto_rebase_v1"}
 
 
 @cache
 def stock_replay_bundle() -> Bundle:
     defs = files("firestorm_starlark") / "defs"
-    sources = {f"//projects/firestorm/defs:{name}": (defs / name).read_text()
-               for name in ("auto_rebase.star", "review_verdicts_v1.star")}
+    sources = {f"@firestorm//defs:{name}": (defs / name).read_text()
+               for name in ("auto_rebase.star", "review_verdicts.star")}
     layers = {digest(source): source for source in sources.values()}
     return Bundle({"layers": sorted(layers), "modules": {key: digest(text) for key, text in sources.items()}}, layers)
 

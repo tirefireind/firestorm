@@ -29,7 +29,7 @@ from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowHost, record
 from firestorm.bundles.stormfile import DEFS
 
-_WATCHDOG = "//projects/firestorm/defs:watchdog.star"
+_WATCHDOG = "@firestorm//defs:watchdog.star"
 
 
 @lru_cache(maxsize=1)

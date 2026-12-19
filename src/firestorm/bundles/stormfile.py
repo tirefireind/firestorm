@@ -9,9 +9,9 @@ brings. The Stormfile's single `apply([...])` hands back the flowsets.
 A directory of Stormfiles is evaluated in filename order with a shared loader. Each entrypoint
 calls apply() independently; the resulting flowsets are bundled together.
 
-Load labels can be repository-relative paths or Bazel labels. `@firestorm//defs:<file>` and
-`//projects/firestorm/defs:<file>` load Firestorm's shipped library; other `//package:file` labels
-resolve against the workspace root, and `:file` resolves beside the Stormfile.
+Load Firestorm's shipped library with `@firestorm//defs:<file>`. The reader also accepts
+its historical `//projects/firestorm/defs:<file>` spelling. Other `//package:file` labels and
+repository-relative paths resolve against the workspace root; `:file` resolves beside the Stormfile.
 """
 
 from __future__ import annotations
@@ -31,12 +31,11 @@ from firestorm.bundles import params
 from firestorm.bundles.personas import PARAMETER_BOUNDS
 from firestorm.watch.timer import TimerSource
 
-#: Firestorm's own rule library, as Stormfiles load it, and where it ships.
-DEFS_LABEL = "//projects/firestorm/defs"
-PACKAGED_DEFS_LABEL = "@firestorm//defs"
+#: Firestorm's rule library has one canonical spelling; old pins retain their recorded labels.
+DEFS_LABEL = "@firestorm//defs"
+REPOSITORY_DEFS_LABEL = "//projects/firestorm/defs"
 DEFS = files("firestorm_starlark").joinpath("defs")
 PRELUDE = files("firestorm_starlark").joinpath("bundles", "prelude.star").read_text()
-LEGACY_PRELUDE = files("firestorm_starlark").joinpath("bundles", "legacy_prelude.star").read_text()
 STARLARK_DIALECT = sl.Dialect.extended()
 STARLARK_GLOBALS = sl.Globals.extended_by([sl.LibraryExtension.StructType, sl.LibraryExtension.Json])
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -257,8 +256,8 @@ def _reference(kind: str):
     def reference(label: str, name: str) -> dict[str, Any]:
         value = {"kind": kind, "label": label, "name": name}
         function_parts(value)
-        if not label.startswith((":", "//", f"{PACKAGED_DEFS_LABEL}:")):
-            raise ValueError(f"a Starlark module label is //package:file, :file, or {PACKAGED_DEFS_LABEL}:file")
+        if not label.startswith((":", "//", f"{DEFS_LABEL}:")):
+            raise ValueError(f"a Starlark module label is //package:file, :file, or {DEFS_LABEL}:file")
         return value
 
     return reference
@@ -385,7 +384,7 @@ def discover_stormfiles(path: Path) -> list[Path]:
 def resolve_label(
     label: str, stormfile: Path, *, repo_root: Path | None = None, workspace: Path | None = None
 ) -> Traversable:
-    if label.startswith((f"{DEFS_LABEL}:", f"{PACKAGED_DEFS_LABEL}:")):
+    if label.startswith((f"{DEFS_LABEL}:", f"{REPOSITORY_DEFS_LABEL}:")):
         base, name = DEFS, label.split(":", 1)[1]
     elif label.startswith("//") and ":" in label:
         package, name = label[2:].split(":", 1)
@@ -421,20 +420,19 @@ _NAMESPACES = (
     "webhook = webhook_source)\n"
     "storm = struct(repo = git_repo, current_repo = _current_repo, mount = host_mount, identity = forge_identity, "
     "model = ModelRef, param = _param, prompt = PromptRef, skill = SkillRef, budget = budget, allocation = allocation, "
-    "actor = actor_bundle, record = storm.record, machine = storm.machine, wrap = storm.wrap, "
+    "actor = actor_bundle, record = _record, machine = _machine, wrap = _wrap, "
     "machine_ref = MachineRef, rule = flow_rule, action = action, function = FunctionRef, trigger = trigger, "
     "timer = timer, webhook = webhook, view = view, "
     "flowset = flowset, apply = apply, env_secret = env_secret, onepassword = onepassword)\n"
 )
 
 
-def machine_prelude() -> str:
-    return files("firestorm_starlark").joinpath("bundles", "machine_prelude.star").read_text()
+_LEGACY_CONSTRUCTORS = "action = _legacy_action\nflow_rule = _legacy_rule\nflowset = _legacy_flowset\n"
 
 
 def new_module(
     apply: Any,
-    prelude: str = PRELUDE,
+    prelude: str | None = PRELUDE,
     chart_prelude: str | None = None,
     *,
     current_repo: dict[str, Any] | None = None,
@@ -453,18 +451,24 @@ def new_module(
     made.add_callable("_current_repo", _current_repo)
     made.add_callable("_param", declare_param)
     made.add_callable("_apply", apply)
-    sl.eval(made, sl.parse("prelude.star", prelude, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
-    chart = machine_prelude() if chart_prelude is None else chart_prelude
-    sl.eval(made, sl.parse("machine_prelude.star", chart, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
+    sl.eval(
+        made, sl.parse("prelude.star", PRELUDE if prelude is None else prelude, dialect=STARLARK_DIALECT),
+        STARLARK_GLOBALS,
+    )
+    if chart_prelude is not None:
+        # Old applied bundles and decision definitions saved two independent layers.
+        sl.eval(made, sl.parse("machine_prelude.star", chart_prelude, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
     sl.eval(made, sl.parse("namespaces.star", _NAMESPACES, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
+    if prelude is None:
+        # Pre-layer bundles used bare action(function) and flow_rule(function, ...).
+        sl.eval(made, sl.parse("legacy_constructors", _LEGACY_CONSTRUCTORS, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
     return made
 
 
-def library_loader(sources: dict[str, str], *, prelude: str = PRELUDE, chart_prelude: str | None = None) -> Any:
+def library_loader(sources: dict[str, str], *, prelude: str | None = PRELUDE, chart_prelude: str | None = None) -> Any:
     """A loader over a bundle's own record of its modules (source by label), each evaluated as when the bundle
     was built. Its apply() does nothing, so even the Stormfile can be loaded for a function it defines."""
     frozen: dict[str, Any] = {}
-    chart_prelude = machine_prelude() if chart_prelude is None else chart_prelude
 
     def load(label: str) -> Any:
         if label not in frozen:
@@ -505,7 +509,7 @@ def _validate_references(flowset: dict[str, Any], loader: Any) -> None:
 
 
 def _evaluate_entry(
-    entry: Path, text: str, loader: Any, chart_prelude: str, current_repo: dict[str, Any] | None, declare_param: Any,
+    entry: Path, text: str, loader: Any, current_repo: dict[str, Any] | None, declare_param: Any,
 ) -> list[dict[str, Any]]:
     applied: list[list[dict[str, Any]]] = []
 
@@ -514,7 +518,7 @@ def _evaluate_entry(
             raise ValueError("a Stormfile calls apply() once")
         applied.append(flowsets)
 
-    module = new_module(apply, PRELUDE, chart_prelude, current_repo=current_repo, declare_param=declare_param)
+    module = new_module(apply, current_repo=current_repo, declare_param=declare_param)
     sl.eval(module, sl.parse(entry.name, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
     if not applied:
         raise StormfileError(f"{entry.name} applies nothing: end it with apply([flowset(...)])")
@@ -543,7 +547,6 @@ def evaluate(
     else:
         workspace = workspace_root(stormfile)
     entries = discover_stormfiles(stormfile) if is_directory else [stormfile]
-    chart_prelude = machine_prelude()
     modules: dict[str, str] = {}
     frozen: dict[str, Any] = {}
     flowsets: list[dict[str, Any]] = []
@@ -565,7 +568,7 @@ def evaluate(
         if label not in frozen:
             text = resolve_label(label, entries[0], repo_root=repo_root, workspace=workspace).read_text()
             modules[label] = text
-            loaded = new_module(no_apply, PRELUDE, chart_prelude, current_repo=current_repo, declare_param=declare_param)
+            loaded = new_module(no_apply, current_repo=current_repo, declare_param=declare_param)
             sl.eval(loaded, sl.parse(label, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
             frozen[label] = loaded.freeze()
         return frozen[label]
@@ -574,7 +577,7 @@ def evaluate(
     try:
         for entry in entries:
             text = entry.read_text()
-            applied = _evaluate_entry(entry, text, loader, chart_prelude, current_repo, declare_param)
+            applied = _evaluate_entry(entry, text, loader, current_repo, declare_param)
             for flowset in applied:
                 names = [("flowset", flowset["name"])] + [("flow target", flow["name"]) for flow in flowset["flows"]]
                 for kind, name in names:
