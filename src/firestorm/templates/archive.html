@@ -1,0 +1,29 @@
+{% extends "shell.html" %}
+{% set sidebar_page = "Archive" %}
+{% block title %}Archive · Firestorm{% endblock %}
+{% block heading %}Archive{% endblock %}
+{% block main %}
+{#- Storms and chats that have ended (closed, stopped, finished or archived): the sidebar leaves them out, and this
+    finds them (archive.py). Every word of the search must appear in a title, id, project or kind. -#}
+<section class="archive-page" aria-labelledby="archive-title">
+  <h1 id="archive-title">Archive</h1>
+  <form class="archive-search" method="get" action="/archive" role="search">
+    <label for="archive-q" class="visually-hidden">Search ended storms and chats</label>
+    <input id="archive-q" type="search" name="q" maxlength="300" value="{{ archive['query'] }}" placeholder="Search ended storms and chats" autofocus>
+    <button type="submit">Search</button>{% if archive['query'] %} <a href="/archive">Clear</a>{% endif %}
+  </form>
+  {% if archive['items'] %}
+  <p class="muted" role="status">{% if archive['total'] > archive['items']|length %}The {{ archive['items']|length }} most recently ended of {{ archive['total'] }}{% else %}{{ archive['total'] }}{% endif %} {{ 'match' if archive['query'] else 'ended' }}{{ 'es' if archive['query'] and archive['total'] != 1 else '' }}{% if archive['query'] %} for “{{ archive['query'] }}”{% endif %}.</p>
+  <ul class="archive-list">
+    {% for item in archive['items'] %}
+    <li>
+      <a href="{{ item.url }}">{{ item.title }}</a>
+      <span class="archive-meta">{{ item.project }} · {{ item.kind }} · {{ item.state }} · <time datetime="{{ item.ended_at }}">{{ item.ended_at[:16]|replace('T', ' ') }}</time></span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted" role="status">{% if archive['query'] %}Nothing ended matches “{{ archive['query'] }}”.{% else %}Nothing has ended yet.{% endif %}</p>
+  {% endif %}
+</section>
+{% endblock %}

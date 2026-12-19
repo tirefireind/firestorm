@@ -136,6 +136,10 @@ CONVERSATION_NAMES = {
     TEXT_ONLY_MODE: "Text-only",
 }
 CONVERSATION_END_STATES = {ARCHIVED, DONE, STOPPED}
+#: Work that has ended: closed, stopped, finished or archived. The sidebar leaves it out (but for the one open, so the
+#: director keeps their place); the archive page (/archive) finds it. What has not ended but has nothing live, a
+#: hibernated chat or an idle storm, is the sidebar's inactive work, behind its "Show inactive" toggle.
+ENDED_STATES = CONVERSATION_END_STATES | {"finished"}
 
 
 def flow_of(job: dict[str, Any]) -> tuple[str, str]:
@@ -163,8 +167,11 @@ def navigation(
         attention[item["job_id"]] = attention.get(item["job_id"], 0) + 1
         if item.get("session_id"):
             asking[item["session_id"]] = asking.get(item["session_id"], 0) + 1
-    entries: dict[str, dict[str, Any]] = {}
+    entries: dict[str, dict[str, Any]] = {}  # What the sidebar's trees list.
+    entries_all: list[dict[str, Any]] = []  # Every storm and chat, ended or not.
     projects: dict[str, dict[str, Any]] = {}
+    # The crown is for the director's own apex sessions: those with no parent. A session an apex spawned may run
+    # with apex options (an implementer chat does) but is that apex's descendant, not an apex of the director's.
     apex = store.apex_jobs()
     current_project = project
 
@@ -225,8 +232,12 @@ def navigation(
                 "name": session["display_name"],
                 "persona": session["persona"],
                 "role": ROLE_NAMES.get(session["persona"], session["persona"]),
-                # A prime's row is marked: a crown if it is an apex session, else the prime's flag.
-                "glyph": ("apex" if job["id"] in apex else "prime") if session["persona"] in COORDINATORS else None,
+                # A prime's row is marked: a crown if it is the director's own apex session, else the prime's flag.
+                "glyph": (
+                    ("apex" if job["id"] in apex and not job.get("parent_job_id") else "prime")
+                    if session["persona"] in COORDINATORS
+                    else None
+                ),
                 "summary": session.get("tasking"),
                 "attention": asking.get(session["id"], 0),
                 "badge": badges[session["id"]],
@@ -235,7 +246,9 @@ def navigation(
             for session in ordered
         ]
         group(home)["flows"].append(flow)
-        entries[flow["job_id"]] = flow
+        entries_all.append(flow)
+        if state not in ENDED_STATES or flow["selected"]:
+            entries[flow["job_id"]] = flow
 
     for conversation in store.conversations():
         owner = conversation["job_id"]
@@ -264,22 +277,32 @@ def navigation(
             "kind": "conversation",
             "children": [],
             "role": CONVERSATION_NAMES[conversation["mode"]],
-            "glyph": "apex" if owner in apex else None,  # An apex chat wears a crown.
+            "glyph": "apex" if owner in apex and not conversation.get("parent_job_id") else None,
             "live": live,
             **_badge_fields(_session_badges(store, live_sessions, state)),
             "opened_at": _opened_at(conversation, live_sessions or all_sessions),
             "attention": pending,
             "selected": selected,
-            "active": bool(live or pending or selected or state not in CONVERSATION_END_STATES),
+            # Hibernated, or paused, it is inactive: in the sidebar, behind its toggle. Queued is about to start.
+            "active": bool(live or pending or selected or activity == "queued"),
             "activity": activity,
         }
-        entries[owner] = item
+        entries_all.append(item)
+        if state not in ENDED_STATES or selected:
+            entries[owner] = item
         group(item["project"])["conversations"].append(item)
 
     parents: dict[str, str] = {}
     attached: set[str] = set()
+    every = {item["job_id"]: item for item in entries_all}
     for owner, item in entries.items():
         parent = item.get("parent_job_id")
+        # A parent that has ended is in no tree: what it spawned goes under its nearest ancestor that is, up a level
+        # for each that has ended, not to the project's root.
+        seen = {owner}
+        while parent not in entries and parent in every and parent not in seen:
+            seen.add(parent)
+            parent = every[parent].get("parent_job_id")
         storm = entries.get(item.get("storm_id"))
         # An explicit attachment controls placement; it does not overwrite spawn lineage.
         if (
@@ -320,7 +343,8 @@ def navigation(
         if not registered.get("error"):
             mounted.add(name)
     pinned = starred(entries.values())
-    _summarize_tree(list(pinned))
+    # What under them is inactive tucks away as in a project's tree; the starred rows themselves always show.
+    starred_inactive = _summarize_tree(list(pinned)) - sum(not item["active"] for item in pinned)
     # Spawned children may appear under another repo's sidebar root. Keep the main-pane
     # catalogs and the selected job's composer scoped to the repo where the work happens.
     for name, section in projects.items():
@@ -335,11 +359,14 @@ def navigation(
             + sum(item["tree_live"] for item in pinned if credited[item["job_id"]] == name),
             inactive=inactive,
         )
+    # Ended work is in no tree, but the main pane's catalogs (a project's home) still list it, summarized alike.
+    _summarize_tree([item for item in entries_all if item["job_id"] not in entries])
     for section in projects.values():
         _sort_sidebar_entries(section["flows"])
         _sort_sidebar_entries(section["conversations"])
     return {
         "starred": pinned,
+        "starred_inactive": starred_inactive,
         "projects": sorted(projects.values(), key=lambda section: (section["name"] == OTHER, section["name"])),
         "current_project": current_project,
     }
