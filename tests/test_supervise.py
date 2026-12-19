@@ -2672,7 +2672,8 @@ def test_a_pull_request_into_the_heads_branch_merges_when_approved_at_head_and_g
     rig.ask(head, "spawn_task", title="Task", brief="b", base=WORKING)
     rig.tick(60)
     branch = "arrdem/sv-netauth-1-task"
-    rig.forgejo.pulls[1401] = pull(1401, head_ref=branch, base_ref=WORKING, base_repo=rig.service.config.repo, author="claude")
+    repo = rig.service.config.repo
+    rig.forgejo.pulls[1401] = pull(1401, head_ref=branch, base_ref=WORKING, head_repo=repo, base_repo=repo, author="claude")
     # The same change into trunk, approved and green, is the director's: never merged here.
     rig.forgejo.pulls[1402] = pull(1402, head_ref=WORKING, base_ref="trunk", author="claude")
     rig.forgejo.review(1402, "claude-reviewer", "APPROVED", sha(1402))
@@ -2975,11 +2976,14 @@ def test_a_head_adopts_an_existing_branch_and_takes_over_the_pull_requests_into_
     adopted = "arrdem/no-simulation-in-godot-01a21c2e"
     rig.forgejo.branches[adopted] = sha(77)
     # Older component pull requests into it, opened by the same account; one conflicted.
+    repo = rig.service.config.repo
     rig.forgejo.pulls[1597] = pull(
-        1597, head_ref="arrdem/ship-unused-tumble-01a21c2e", base_ref=adopted, base_repo=rig.service.config.repo, author="claude", mergeable=False
+        1597, head_ref="arrdem/ship-unused-tumble-01a21c2e", base_ref=adopted, head_repo=repo, base_repo=repo,
+        author="claude", mergeable=False,
     )
     rig.forgejo.pulls[1608] = pull(
-        1608, head_ref="arrdem/path-linked-handle-coverage-01a21c2e", base_ref=adopted, base_repo=rig.service.config.repo, author="claude"
+        1608, head_ref="arrdem/path-linked-handle-coverage-01a21c2e", base_ref=adopted, head_repo=repo, base_repo=repo,
+        author="claude",
     )
     rig.forgejo.pulls[1700] = pull(1700, head_ref="someone/else", base_ref=adopted, base_repo=rig.service.config.repo, author="arrdem")
     rig.ask(head, "adopt_branch", branch=adopted)
@@ -3101,7 +3105,10 @@ def test_assignment_tokens_reserve_room_for_finishing_and_bound_child_supervisor
     rig.settle(head)
     rig.ask(head, "create_branch", branch=WORKING)
     rig.tick(10)
-    rig.forgejo.pulls[1620] = pull(1620, head_ref="arrdem/previous", base_ref=WORKING, author="claude")
+    repo = rig.service.config.repo
+    rig.forgejo.pulls[1620] = pull(
+        1620, head_ref="arrdem/previous", base_ref=WORKING, head_repo=repo, base_repo=repo, author="claude",
+    )
     for title in ("First", "Second"):
         rig.ask(head, "spawn_task", title=title, brief="b", base=WORKING)
     rig.ask(head, "spawn_supervisor", name="child", title="Child", goal="Finish the handoff.")
@@ -4028,7 +4035,10 @@ def test_implementer_launch_and_follow_up_receive_latest_director_overrides(tmp_
     [first] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
     assert "Keep existing tests only." in rig.runners.prompts[first]
     assert "Keep the explicit adapter exception." in rig.runners.prompts[first]
-    pr = pull(1401, head_ref="arrdem/sv-netauth-1-adapter", base_ref=WORKING, author="claude")
+    repo = rig.service.config.repo
+    pr = pull(
+        1401, head_ref="arrdem/sv-netauth-1-adapter", base_ref=WORKING, head_repo=repo, base_repo=repo, author="claude",
+    )
     rig.forgejo.pulls[1401] = pr
     rig.web.record_repair(
         command_id="adapter-pr",

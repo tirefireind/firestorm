@@ -28,6 +28,7 @@ from firestorm.connections import read_only
 from firestorm.projects import describe
 from firestorm.statechart import StateChart, validate_turn_result
 from firestorm.watch.commands import _project_repo_spec
+from firestorm.watch.mend_policy import EXECUTION_ENTRIES, evaluate_execution
 
 CATEGORIES = ("unchanged", "newly_dispatched", "newly_suppressed", "outcome_changed")
 SAMPLE_LIMIT = 10
@@ -55,7 +56,9 @@ def parse_since(since: str, *, now: datetime | None = None) -> datetime:
     return cutoff.astimezone(timezone.utc)
 
 
-def _charts(bundle: Bundle) -> dict[tuple[tuple[str, str] | None, str, str], StateChart]:
+def _charts(bundle: Bundle) -> tuple[
+    dict[tuple[tuple[str, str] | None, str, str], StateChart], set[tuple[tuple[str, str] | None, str]],
+]:
     """Bind by declared repository scope, target and slot, never a reusable machine symbol.
 
     As in WatchService.bind, a prime's turn policy belongs to its referenced task
@@ -68,10 +71,15 @@ def _charts(bundle: Bundle) -> dict[tuple[tuple[str, str] | None, str, str], Sta
                 raise ValueError(f"ambiguous candidate target {target['name']!r}")
             targets[target["name"]] = target
     by_target: dict[tuple[tuple[str, str] | None, str, str], StateChart] = {}
+    menders: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
     for name, target in targets.items():
         decisions = dict(target.get("decisions", {}))
-        if adapter(target) == "prime":
+        capability = adapter(target)
+        scope = target_scope(target)
+        if capability in {"mend", "prime"}:
+            menders.add((scope, name))
+        if capability == "prime":
             tasks = targets.get((target["attr"].get("minion_ref") or {}).get("ref"), {})
             decisions.pop("turn", None)
             if turn := tasks.get("decisions", {}).get("turn"):
@@ -82,8 +90,8 @@ def _charts(bundle: Bundle) -> dict[tuple[tuple[str, str] | None, str, str], Sta
             key = json.dumps(reference, sort_keys=True)
             if key not in compiled:
                 compiled[key] = applied_chart(bundle, reference)
-            by_target[target_scope(target), name, slot] = compiled[key]
-    return by_target
+            by_target[scope, name, slot] = compiled[key]
+    return by_target, menders
 
 
 class _UnavailableObservation(ValueError):
@@ -138,9 +146,14 @@ def replay_stormfile(
     `unmatched` counts missing target/slot bindings, which are not silently treated as
     unchanged or as dispatch suppression.
     """
-    cutoff = parse_since(since).isoformat()
     bundle = build_stormfile(Path(stormfile), current_repo=_project_binding(Path(instance), project, web_state))
-    by_target = _charts(bundle)
+    return replay_bundle(bundle, instance, since=since)
+
+
+def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict[str, Any]:
+    """Shadow the selected bundle without installing it or running its effects."""
+    cutoff = parse_since(since).isoformat()
+    by_target, menders = _charts(bundle)
     report: dict[str, Any] = {
         "manifest_id": bundle.manifest_id,
         "scope": (
@@ -195,23 +208,24 @@ def replay_stormfile(
                     key.update(decision_slot=slot, target=target,
                                target_scope=list(scope) if scope is not None else None)
                     chart = by_target.get((scope, target, slot))
-                    if chart is None:
+                    if slot == "turn" and start in EXECUTION_ENTRIES and (scope, target) in menders:
+                        _, after = evaluate_execution(start, *args, chart=chart)
+                    elif chart is None:
                         report["unmatched"] += 1
                         if len(report["unmatched_samples"]) < SAMPLE_LIMIT:
                             report["unmatched_samples"].append({
                                 **key, "reason": "candidate has no matching declared scope/target/decision slot",
                             })
                         continue
-                    # The catch_up slot spans two input protocols. The trace
-                    # records the machine name, which distinguishes them without
-                    # inferring or translating inputs.
-                    if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (chart.name == CATCH_UP_V2):
-                        recorded = CATCH_UP_V2 if row.chart == CATCH_UP_V2 else "legacy"
-                        candidate = CATCH_UP_V2 if chart.name == CATCH_UP_V2 else "legacy"
-                        raise _UnavailableObservation(
-                            f"recorded catch_up input protocol {recorded} is incompatible with candidate {candidate}"
-                        )
-                    after = chart.decide(*args, start=start)
+                    else:
+                        # The machine name distinguishes catch_up protocols without translating inputs.
+                        if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (chart.name == CATCH_UP_V2):
+                            recorded = CATCH_UP_V2 if row.chart == CATCH_UP_V2 else "legacy"
+                            candidate = CATCH_UP_V2 if chart.name == CATCH_UP_V2 else "legacy"
+                            raise _UnavailableObservation(
+                                f"recorded catch_up input protocol {recorded} is incompatible with candidate {candidate}"
+                            )
+                        after = chart.decide(*args, start=start)
                     if slot == "turn" and (row.phase != "scope" or after.get("action") != "observe"):
                         validate_turn_result(after)
                 except _UnavailableObservation as exc:

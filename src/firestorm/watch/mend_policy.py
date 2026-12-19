@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from functools import cache
 
+from firestorm.bundles.manifest import digest
+from firestorm.bundles.stormfile import DEFS
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.ci_triage import TriageResult
 from firestorm.watch.forgejo import PullRequest
@@ -108,6 +110,8 @@ class MendDecision:
     needs: tuple[str, ...] = field(default=())
     requested_rebase: bool = False
     action: str = ""
+    head_sha: str = ""
+    visible_hold: bool = False
     trace: DecisionTrace | None = field(default=None, compare=False)
 
 
@@ -219,6 +223,13 @@ def _pull(pr: RepairPull, span: Span, now: datetime, policy: MendPolicy) -> dict
     }
 
 
+def _visible_hold(result: dict) -> bool:
+    visible_hold = result.get("visible_hold", False)
+    if type(visible_hold) is not bool:
+        raise ValueError("invalid mend decision: visible_hold must be bool")
+    return visible_hold
+
+
 def _decision(chart: StateChart, result: dict) -> MendDecision:
     validate_turn_result(result)
     return MendDecision(
@@ -229,6 +240,7 @@ def _decision(chart: StateChart, result: dict) -> MendDecision:
         needs=tuple(result.get("needs", ())),
         requested_rebase=result.get("requested_rebase", False),
         action=result.get("action", ""),
+        visible_hold=_visible_hold(result),
         trace=chart.trace(result),
     )
 
@@ -266,4 +278,62 @@ def decide(
         },
         _policy(policy),
     )
-    return _decision(chart, result)
+    decision = _decision(chart, result)
+    return replace(decision, head_sha=next((pr.head_sha for pr in pulls if pr.number == decision.pr), ""))
+
+
+EXECUTION_ENTRIES = frozenset({"after_ci_rerun", "execute_follow_up", "follow_up_result"})
+_LEGACY_EXECUTION = "mend_execution_v1.star"
+_LEGACY_EXECUTION_DIGEST = "sha256:46d0dd65af950ef67ae4adea91abe84df243c83d898ac8817b2dacaef259b016"
+
+
+@cache
+def _legacy_execution_chart() -> StateChart:
+    source = DEFS.joinpath(_LEGACY_EXECUTION).read_text()
+    if digest(source) != _LEGACY_EXECUTION_DIGEST:
+        raise ValueError("the immutable mend execution v1 compatibility module has changed")
+    return StateChart.from_source(source, filename=f"defs/{_LEGACY_EXECUTION}")
+
+
+def _validate_execution(entry: str, facts: dict, result: dict) -> None:
+    """An execution exit can act only on the pull/head it observed."""
+    validate_turn_result(result)
+    _visible_hold(result)
+    for key in ("pr", "head_sha"):
+        if key in result and (type(result[key]) is not type(facts[key]) or result[key] != facts[key]):
+            raise ValueError(f"mend execution cannot change the observed {key}")
+
+    action, dispatch = result.get("action", ""), result["dispatch"]
+    if entry == "after_ci_rerun":
+        valid = action in ("", "start_follow_up") if dispatch else action in ("", "reobserve_turn")
+    elif entry == "execute_follow_up":
+        valid = action == "start_follow_up" if dispatch else action in ("", "start_restack")
+    else:  # follow_up_result: it can wait or close the existing activation, not dispatch another.
+        valid = not dispatch and (action == "" or (
+            action == "close_follow_up" and result["turn"] in {"updated", "no_change", "failed"}
+        ))
+        if action == "close_follow_up" and result["turn"] == "updated":
+            pull = facts["pull"]
+            if pull is None or pull["state"] != "open" or pull["merged"] or pull["head_sha"] == facts["head_sha"]:
+                raise ValueError("mend follow-up cannot record an update without a new open head")
+    if not valid:
+        raise ValueError(f"invalid mend execution exit for {entry}: {action!r}, dispatch={dispatch}")
+
+
+def evaluate_execution(
+    entry: str, item: dict, policy: dict, *, chart: StateChart | None,
+) -> tuple[StateChart, dict]:
+    """Resolve and validate the same execution entry in live dispatch and bundle replay."""
+    execution = chart if chart is not None and entry in chart.entries else _legacy_execution_chart()
+    result = execution.decide(item, policy, start=entry)
+    _validate_execution(entry, item["execution"], result)
+    return execution, result
+
+
+def execution_decision(
+    entry: str, facts: dict, *, policy: MendPolicy, chart: StateChart | None,
+) -> MendDecision:
+    execution, result = evaluate_execution(entry, {"execution": facts}, _policy(policy), chart=chart)
+    # Unlike a top-level turn, execution is already scoped to a single pull at
+    # an exact head. Keep that witness through the scheduler's live preflight.
+    return replace(_decision(execution, result), pr=facts["pr"], head_sha=facts["head_sha"])

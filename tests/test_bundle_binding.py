@@ -12,10 +12,11 @@ import subprocess
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_supervise import WORKING, Rig, _chat_journal, _opened, _saved_chat
-from watch_rig import NOW, pull, sha
+from watch_rig import NOW, TRUNK, pull, sha
 
 from firestorm import scoreboard
 from firestorm.bundles import editing, stormfile
@@ -24,11 +25,13 @@ from firestorm.bundles.binding import resolve
 from firestorm.bundles.editing import revise_actor
 from firestorm.bundles.manifest import BundleError, build_stormfile, install
 from firestorm.bundles.mirror import mirror, mirror_text, self_graph
+from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.watch import commands
 from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.forgejo import Forgejo, ForgejoError
+from firestorm.watch.midden import Span
 from firestorm.watch.rebase import AutoRebaseResult, GitRebase, TaskCatchUp
 from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.service import WatchService
@@ -715,6 +718,210 @@ def test_review_watch_binds_auto_rebase_opt_in(tmp_path: Path) -> None:
 
 def _merge_pull(number: int, **changes):
     return pull(number, **({"head_repo": PROJECT, "base_repo": PROJECT, "base_ref": INTEGRATION} | changes))
+
+
+def test_in_flight_follow_up_replays_with_an_old_turn_pin_and_a_replacement(tmp_path):
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    path = tmp_path / "stormfile" / "Stormfile"
+    current = stormfile.DEFS.joinpath("mend_turn.star").read_text()
+    # A pre-execution turn can request a follow-up, but has no effect continuation entries.
+    legacy = current[:current.index("def after_ci_rerun")] + current[current.index("def burnin"):]
+    (path.parent / "legacy-mend.star").write_text(legacy.replace(
+        "    entries = [scope, after_ci_rerun, execute_follow_up, follow_up_result],\n", "",
+    ).replace("    execution = None,\n", ""))
+    path.write_text(path.read_text().replace(
+        '    name = "cl-mend",',
+        '    name = "cl-mend",\n    decisions = {"turn": storm.machine_ref(":legacy-mend.star", "mend_turn")},',
+    ))
+    original = build_stormfile(path)
+    install(original, tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    job = rig.web.create_source_job("mend", instance_root=tmp_path)["job_id"]
+    watch = rig.make(job)
+    watch.environ.update(SECRETS)
+    span = Span(1, "//test:flake", TRUNK, NOW - timedelta(days=1), "ci", True, "Test failed.", {})
+    watch.midden = lambda *_: SimpleNamespace(
+        open_spans=lambda _: (TRUNK, [span]), signal=lambda *_: None, commit_url=lambda _: "https://midden/commit",
+    )
+    pr = _merge_pull(31, author="claude", head_ref="arrdem/flake-1-test-flake", base_ref="trunk", base_sha=TRUNK)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.review(pr.number, "claude-reviewer", "REQUEST_CHANGES", pr.head_sha)
+    tick = rig.tick(1, service=watch)
+    assert tick["sweep"]["error"] is None, tick
+    [activation] = tick["sweep"]["dispatched"]
+    assert watch.bound.manifest_id == original.manifest_id
+    assert watch.bound.turn_chart.entries == ("scope",)
+    assert watch.store.pull_held(watch.config.repo_key, pr.number)
+    rig.web.record_repair(
+        command_id=f"report:{activation}", activation_id=activation, span=span.id, outcome="pull_request",
+        pr=pr.number, summary="Pushed the fix.", root_cause="An unstable test.", evidence=[],
+    )
+    rig.forgejo.pulls[pr.number] = replace(pr, head_sha=sha(32))
+    assert rig.tick(2, service=watch)["collected"][0]["state"] == "updated"
+    assert not watch.store.pull_held(watch.config.repo_key, pr.number)
+
+    same = replay_bundle(original, tmp_path, since=NOW.isoformat())
+    assert same["replayed"] == same["total"] == same["counts"]["unchanged"]
+    assert {sample["phase"] for sample in same["samples"]["unchanged"]} >= {
+        "execute_follow_up", "follow_up_result",
+    }
+    route = watch.store.q.latest_decision_trace(
+        watch_id=job, chart="mend_turn", entity_key="span:1", phase="execute_follow_up",
+    )
+    assert json.loads(route.observation_json)["outcome"]["action"] == "start_follow_up"
+
+    # The same legacy chart can request CI reruns even though it cannot settle one.
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", sha(32))
+    reruns = []
+    rig.forgejo.ci = lambda _: ("failure", [{
+        "context": "ci/test", "status": "failure",
+        "target_url": f"{watch.config.forgejo_url}/{watch.config.repo}/actions/runs/77",
+    }])
+    rig.forgejo.failed_job_logs = lambda *_: ("CI credential-service: upstream request timed out",)
+    rig.forgejo.rerun_action_run = reruns.append
+    rig.web.submit_watch_trigger(job, source="test")
+    tick = rig.tick(3, service=watch)
+    assert tick["sweep"]["error"] is None, tick
+    assert reruns == [77] and not tick["sweep"]["dispatched"]
+    ci_since = (NOW + timedelta(seconds=3)).isoformat()
+    ci = replay_bundle(original, tmp_path, since=ci_since)
+    assert ci["replayed"] == ci["total"] == ci["counts"]["unchanged"]
+    assert "after_ci_rerun" in {sample["phase"] for sample in ci["samples"]["unchanged"]}
+
+    # A replacement execution pin owns the routing decision; the old pin's `mend`
+    # result must not override it. It can also choose to defer settlement.
+    (path.parent / "replacement-mend.star").write_text(current.replace(
+        '    restack = "rebase" in f.needs',
+        '    if "changes_requested" in f.needs:\n'
+        '        return step.wait(turn = "mender", reason = "wait for a second review")\n'
+        '    restack = "rebase" in f.needs',
+    ).replace(
+        'return step.done(turn = "updated", reason = reason, action = "close_follow_up")',
+        'return step.wait(turn = "running", reason = "wait for independent verification")',
+    ))
+    replacement_path = path.with_name("Replacement.Stormfile")
+    replacement_path.write_text(path.read_text().replace(":legacy-mend.star", ":replacement-mend.star"))
+    changed = replay_bundle(build_stormfile(replacement_path), tmp_path, since=NOW.isoformat())
+    assert changed["replayed"] == same["replayed"] + ci["replayed"]
+    [route] = [sample for sample in changed["samples"]["newly_suppressed"] if sample["phase"] == "execute_follow_up"]
+    assert route["before"]["action"] == "start_follow_up" and not route["after"].get("action")
+    [result] = [sample for sample in changed["samples"]["outcome_changed"] if sample["phase"] == "follow_up_result"]
+    assert (result["before"]["turn"], result["after"]["turn"]) == ("updated", "running")
+    assert watch.bound.manifest_id == original.manifest_id
+
+
+@pytest.mark.parametrize("scenario", ["wait", "dispatch", "stale", "held", "foreign"])
+def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario):
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    path = tmp_path / "stormfile" / "Stormfile"
+    stock = build_stormfile(path)
+    job = rig.web.create_source_job("mend", instance_root=tmp_path)["job_id"]
+    watch = rig.make(job)
+    watch.environ.update(SECRETS)
+    spans = []
+    watch.midden = lambda *_: SimpleNamespace(
+        open_spans=lambda _: (TRUNK, spans), signal=lambda *_: None, commit_url=lambda _: "https://midden/commit",
+    )
+    assert rig.tick(1, service=watch)["sweep"]["error"] is None
+    assert watch.bound.manifest_id == stock.manifest_id
+
+    pr = _merge_pull(31, author="claude", head_ref="arrdem/flake-1-test-flake", base_ref="trunk", base_sha=TRUNK)
+    rig.forgejo.pulls[pr.number] = pr
+    spans.append(Span(1, "//test:flake", TRUNK, NOW - timedelta(days=1), "ci", True, "Test failed.", {}))
+    rig.forgejo.review(pr.number, "claude-reviewer", "APPROVED", pr.head_sha)
+    rig.forgejo.ci = lambda _: ("failure", [{
+        "context": "ci/test", "status": "failure",
+        "target_url": f"{watch.config.forgejo_url}/{watch.config.repo}/actions/runs/77",
+    }])
+    rig.forgejo.failed_job_logs = lambda *_: ("CI credential-service: upstream request timed out",)
+    reruns = []
+
+    def unconfirmed_rerun(run):
+        reruns.append(run)
+        # Change the forge after the rerun's pre-write checks, before dispatch can start.
+        if scenario == "stale":
+            rig.forgejo.pulls[pr.number] = replace(pr, head_sha=sha(32))
+        elif scenario == "held":
+            rig.forgejo.pulls[pr.number] = replace(pr, labels=(watch.config.policy.hold_label,), updated_at=NOW)
+        raise ForgejoError("rerun unavailable")
+
+    rig.forgejo.rerun_action_run = unconfirmed_rerun
+    if scenario == "foreign":
+        rig.forgejo.pulls[32] = replace(pr, number=32, head_ref="different-repair")
+
+    source = stormfile.DEFS.joinpath("mend_turn.star").read_text()
+    target = "result.pr + 1" if scenario == "foreign" else "result.pr"
+    (path.parent / "post-rerun.star").write_text(source.replace(
+        "    if result.outcome == ",
+        '    if result.outcome == "attempted" and result.sent == 0:\n'
+        f'        return step.dispatch(turn = "mender", reason = "rerun not confirmed", pr = {target}, needs = ["ci_failing"])\n'
+        "    if result.outcome == ",
+        1,
+    ))
+    path.write_text(path.read_text().replace(
+        '    name = "cl-mend",',
+        '    name = "cl-mend",\n    decisions = {"turn": storm.machine_ref(":post-rerun.star", "mend_turn")},',
+    ))
+    candidate = build_stormfile(path)
+    if scenario != "wait":
+        install(candidate, tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    if scenario == "foreign":
+        with pytest.raises(ValueError, match="mend execution cannot change the observed pr"):
+            rig.tick(2, service=watch)
+        assert watch.bound.manifest_id == candidate.manifest_id
+        assert reruns == [77] and not rig.runners.launched and not rig.forgejo.labelled
+        return
+
+    sweep = rig.tick(2, service=watch)["sweep"]
+    assert watch.bound.manifest_id == (stock if scenario == "wait" else candidate).manifest_id
+    assert sweep["error"] is None, sweep
+    assert reruns == [77]
+    assert watch.store.q.supervisor_ci_rerun(watch_id=job, pr=pr.number, head_sha=pr.head_sha)
+    receipt = watch.store.q.latest_decision_trace(
+        watch_id=job, chart="mend_turn", entity_key="span:1", phase="after_ci_rerun",
+    )
+    observed = json.loads(receipt.observation_json)
+    assert receipt.revision == pr.head_sha
+    assert observed["facts"]["execution"] == {
+        "pr": pr.number, "head_sha": pr.head_sha, "outcome": "attempted", "sent": 0, "runs": 1,
+    }
+    assert observed["outcome"]["dispatch"] is (scenario != "wait")
+
+    status = rig.dispatch.watches.status(job)
+    if scenario == "dispatch":
+        [activation] = sweep["dispatched"]
+        [repair] = status["repairs"]
+        assert (repair["activation_id"], repair["kind"], repair["pr"], repair["head_sha"]) == (
+            activation, "follow_up", pr.number, pr.head_sha,
+        )
+        assert watch.store.pull_held(watch.config.repo_key, pr.number)
+    else:
+        assert not sweep["dispatched"] and not status["repairs"] and not rig.runners.launched
+        assert not watch.store.pull_held(watch.config.repo_key, pr.number)
+        [span_state] = status["spans"]
+        assert span_state["reason"] == {
+            "wait": "requested CI rerun at head; forge confirmed 0 of 1 runs",
+            "stale": "head moved during the sweep",
+            "held": "pull request held in the forge",
+        }[scenario]
+
+    # Shadow replay compares the observed choice, not whether a later live preflight passes.
+    since = (NOW + timedelta(seconds=2)).isoformat()
+    category = "newly_dispatched" if scenario == "wait" else "unchanged"
+    launched = list(rig.runners.launched)
+    shadow = replay_bundle(candidate, tmp_path, since=since)
+    if scenario == "wait":
+        assert shadow["counts"]["newly_dispatched"] == 1
+    [effect] = [sample for sample in shadow["samples"][category] if sample["phase"] == "after_ci_rerun"]
+    assert effect["revision"] == pr.head_sha
+    assert effect["after"]["dispatch"] and effect["after"]["pr"] == pr.number
+    if scenario == "dispatch":
+        baseline = replay_bundle(stock, tmp_path, since=since)
+        assert baseline["counts"]["newly_suppressed"] == 1
+        [wait] = [sample for sample in baseline["samples"]["newly_suppressed"] if sample["phase"] == "after_ci_rerun"]
+        assert not wait["after"]["dispatch"]
+    assert reruns == [77] and rig.runners.launched == launched and not rig.forgejo.labelled
 
 
 def _detached_owner(rig: Rig, *, mode: str = "implementer") -> tuple[str, str]:

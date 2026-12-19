@@ -17,6 +17,7 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 from firestorm.bundles.personas import default_persona
 from firestorm.driver.main import _source_jobs
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.cases import read_packet, read_watch_status
@@ -881,6 +882,105 @@ def opened(rig: Rig, *, transcript: bool = True) -> str:
 
 def push(rig: Rig, head: str) -> None:
     rig.forgejo.pulls[1301] = replace(rig.forgejo.pulls[1301], head_sha=head, updated_at=NOW + timedelta(hours=1))
+
+
+def test_pinned_mend_routes_the_same_conflict_to_restack_or_a_mender_with_a_visible_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    standard = StateChart.from_defs("mend_turn.star")
+    alternate = json.loads(standard.definition)
+    alternate["source"] = alternate["source"].replace(
+        'return step.classical(turn = "mender", reason = f.reason, action = "start_restack")',
+        'return step.dispatch(turn = "mender", reason = f.reason, action = "start_follow_up", visible_hold = True)',
+    )
+    changed = StateChart.from_source(chart_name="mend_turn", **alternate)
+    monkeypatch.setattr(GitRebase, "prepare", lambda *_: ["code.py"])
+
+    inputs = []
+    for pin in (standard, changed):
+        root = tmp_path / pin.digest[:10]
+        root.mkdir()
+        rig = Rig(root, [span(14, CLOCK)], rebase={"automatic": True})
+        opened(rig, transcript=False)
+        pr = replace(rig.forgejo.pulls[1301], mergeable=False, base_sha=TRUNK)
+        rig.forgejo.pulls[1301] = pr
+        rig.service.bound = replace(rig.service.bound, turn_chart=pin)
+        [activation] = rig.sweep(600)["sweep"]["dispatched"]
+        [route] = [
+            row for row in rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat())
+            if row.phase == "execute_follow_up"
+        ]
+        receipt = json.loads(route.observation_json)
+        inputs.append((receipt["facts"], receipt["prior_state"]))
+        assert receipt["facts"]["execution"]["admitted"] is True
+        assert pin.decide(*inputs[-1], start=receipt["start"]) == receipt["outcome"]
+        if pin is standard:
+            assert rig.cases()[activation]["kind"] == "rebase"
+            assert rig.forgejo.labelled == []
+        else:
+            assert rig.cases()[activation]["kind"] == "follow_up"
+            assert rig.forgejo.labelled == [("add", 1301, "wip")]
+            assert rig.service.store.pull_held(rig.service.config.repo_key, 1301)
+    assert inputs[0] == inputs[1]
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"head_sha": "9" * 40}, "head moved during the sweep"),
+    ({"head_repo": "foreign/fork"}, "pull request is outside this mender's write scope"),
+])
+def test_follow_up_refuses_a_moved_or_foreign_pull(tmp_path: Path, change: dict, reason: str) -> None:
+    rig = Rig(tmp_path, [span(14, CLOCK)])
+    opened(rig, transcript=False)
+    pr = rig.forgejo.pulls[1301]
+    rig.forgejo.review(1301, "arrdem", "REQUEST_CHANGES", pr.head_sha)
+    # The listing that drives the turn still shows the original pull; the preflight GET does not.
+    rig.forgejo.pull = lambda _number: replace(pr, **change)
+    assert rig.sweep(600)["sweep"]["dispatched"] == []
+    assert rig.turns()[14] == ("mender", reason)
+    assert len(rig.runners.launched) == 1
+    assert not rig.service.store.pull_held(rig.service.config.repo_key, 1301)
+
+
+@pytest.mark.parametrize("claim_update", [False, True])
+def test_pinned_follow_up_needs_a_new_open_head_to_settle_as_updated(tmp_path: Path, claim_update: bool) -> None:
+    rig = Rig(tmp_path, [span(14, CLOCK)])
+    opened(rig, transcript=False)
+    pr = rig.forgejo.pulls[1301]
+    rig.forgejo.review(1301, "arrdem", "REQUEST_CHANGES", pr.head_sha)
+    [activation] = rig.sweep(600)["sweep"]["dispatched"]
+    rig.submit(activation, pr=1301)
+
+    standard = StateChart.from_defs("mend_turn.star")
+    alternate = json.loads(standard.definition)
+    alternate["source"] = alternate["source"].replace(
+        'return step.done(turn = "failed", reason = reason, action = "close_follow_up")',
+        'return step.done(turn = "updated", reason = reason, action = "close_follow_up")'
+        if claim_update
+        else 'return step.wait(turn = "running", reason = "waiting for the reported push to appear")',
+    )
+    rig.service.bound = replace(rig.service.bound, turn_chart=StateChart.from_source(chart_name="mend_turn", **alternate))
+    if claim_update:
+        with pytest.raises(ValueError, match="cannot record an update without a new open head"):
+            rig.tick(700)
+    else:
+        assert rig.tick(700)["collected"][0]["state"] == "running"
+    assert rig.service.store.pull_held(rig.service.config.repo_key, 1301)
+    rig.service.bound = replace(rig.service.bound, turn_chart=standard)
+    assert rig.tick(701)["collected"][0]["state"] == "failed"
+    assert not rig.service.store.pull_held(rig.service.config.repo_key, 1301)
+
+    receipts = [
+        json.loads(row.observation_json)
+        for row in rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat())
+        if row.phase == "follow_up_result"
+    ]
+    if claim_update:
+        [settled] = receipts
+        assert settled["outcome"]["turn"] == "failed"
+    else:
+        first, second = receipts
+        assert first["facts"] == second["facts"]
+        assert first["prior_state"] == second["prior_state"]
 
 
 def test_a_change_request_brings_the_same_mender_back_to_its_branch_until_the_reviewer_approves(tmp_path: Path) -> None:
