@@ -197,7 +197,6 @@ def test_dispatch_loop_runs_maintenance_without_any_watches(tmp_path, monkeypatc
     calls = []
     monkeypatch.setattr(driver, "_config", lambda _: (instance, tmp_path / "web.sqlite3", None))
     monkeypatch.setattr(driver, "reconcile_projects", lambda *a, **kw: [])
-    monkeypatch.setattr(driver, "_source_jobs", lambda _: [])
     monkeypatch.setattr(driver.DispatchStore, "maintenance", lambda self: calls.append("maintenance"))
     assert asyncio.run(driver._run(SimpleNamespace(config=config, once=True, interval=1))) == 0
     assert calls == ["maintenance"]

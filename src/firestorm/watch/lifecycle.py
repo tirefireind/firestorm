@@ -8,7 +8,7 @@ import math
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -73,7 +73,13 @@ def _detach(root: Path, trash: Path, job_id: str, sessions: list[str]) -> None:
 
 
 async def collect_worktrees(
-    store: Any, manager: Any, instance_root: Path, ttl_seconds: float, *, now: datetime | None = None
+    store: Any,
+    manager: Any,
+    instance_root: Path,
+    ttl_seconds: float,
+    *,
+    now: datetime | None = None,
+    exclude: Collection[str] = (),
 ) -> list[str]:
     """Detach only ephemeral paths while serialized against reopen. Delete the trash off the event loop.
 
@@ -90,6 +96,8 @@ async def collect_worktrees(
     collected = []
     for row in store.q.worktree_gc_candidates(cutoff=cutoff, job_id=None).fetchall():
         job_id = row.id
+        if job_id in exclude:
+            continue  # A dispatch worker still owns this job's runtime and checkout.
         if store.fork_metadata(job_id):
             # A fork's sole Git store/checkout cannot be reconstructed by a host
             # fetch; neither inspect its actor-controlled Git nor collect it.

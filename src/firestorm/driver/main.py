@@ -12,6 +12,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -20,9 +21,10 @@ from firestorm.bundles.binding import active_manifest, standing_targets
 from firestorm.bundles.reconcile import reconcile_projects, refresh_project_directions
 from firestorm.driver.notifications import NotificationDelivery, validate_notification_url
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.driver.watches import WatchDispatch, make_worker_service, needs_watch, source_jobs, sweep
 from firestorm.mailbox_host import MailboxHost
 from firestorm.runtime.activation import ActivationManager
-from firestorm.store import Store, dispatched
+from firestorm.store import Store
 from firestorm.watch.cases import record_queue
 from firestorm.watch.config import TRACKER_BY_KIND
 from firestorm.watch.lifecycle import collect_worktrees, seconds
@@ -59,9 +61,13 @@ def _config(path: Path) -> tuple[Path, Path, dict[str, Any] | None]:
     return instance_root, web_state, notification_webhook
 
 
-def _source_jobs(web_store: Store) -> list[str]:
-    """Every job a source drives, discovered dynamically from web state."""
-    return sorted(row["id"] for row in web_store.jobs(include_conversations=True) if dispatched(row["tracker"]))
+def _source_jobs(web_store: Store, dispatch: DispatchStore | None = None) -> list[str]:
+    """Discover jobs for a deterministic pass, including startup recovery."""
+    triggered = {row.watch_id for row in web_store.wq.watch_jobs_with_pending_triggers().fetchall()}
+    known = {row.id for row in dispatch.watches.q.registered_watches().fetchall()} if dispatch else set()
+    return sorted(
+        job_id for job_id, job in source_jobs(web_store).items() if job_id in known or needs_watch(job, triggered)
+    )
 
 
 async def _sleep_or_wake(wake_file: Path, interval: float) -> None:
@@ -133,12 +139,14 @@ async def _run(args: argparse.Namespace) -> int:
         store = DispatchStore(instance_root / "dispatch.sqlite3", migrate=migrate)
         web_store = Store(web_state, seed_demo=False, migrate=migrate)
         runner_bin = os.environ.get("FIRESTORM_RUNNER_BIN")
-        manager = ActivationManager(
+        make_manager = partial(
+            ActivationManager,
             instance_root=instance_root,
             runner_command=[runner_bin] if runner_bin else ["bazel", "run", "//projects/firestorm:runner", "--"],
             artifact_root=web_store.artifact_root,
             workspace_root=repo_root,
         )
+        manager = make_manager()
         timers = TimerService(store.db, instance_root)
         mailbox_host = MailboxHost(store.watches.mailbox, web_store, instance_root)
         repair_delivery = ReviewRepairDelivery(web_store, store.watches, instance_root)
@@ -153,11 +161,23 @@ async def _run(args: argparse.Namespace) -> int:
             else None
         )
         tanks = TankService(web_store, manager, instance_root, pi=os.environ.get("FIRESTORM_PI", "pi"))
-        watch_services: dict[str, WatchService] = {}
+        once_services: dict[str, WatchService] = {}
         webhooks = WebhookService(web_store, instance_root)
         scheduler = Scheduler(
             policy_source=lambda: (lambda row: (row["revision"], row["source"]))(web_store.instance_bundle()),
             record=lambda state, waiting: record_queue(store.watches, state, waiting),
+        )
+        watches = (
+            None
+            if args.once
+            else WatchDispatch(
+                web_store,
+                store,
+                scheduler,
+                partial(
+                    make_worker_service, instance_root=instance_root, web_state=web_state, make_manager=make_manager
+                ),
+            )
         )
         advisor = Advisor(web_store)
         stop_directions = Event()
@@ -191,9 +211,13 @@ async def _run(args: argparse.Namespace) -> int:
                     print(json.dumps(outcome), file=sys.stderr if failed else sys.stdout, flush=True)
                     if failed and args.once:
                         return 1
-                for job_id in _source_jobs(web_store):
-                    if job_id not in watch_services:
-                        watch_services[job_id] = WatchService(
+                if watches is not None:
+                    watches.refresh()
+                    watch_services = watches.workers
+                else:
+                    failed = False
+                    for job_id in _source_jobs(web_store, store):
+                        service = once_services[job_id] = WatchService(
                             job_id,
                             store=store.watches,
                             web_store=web_store,
@@ -201,17 +225,11 @@ async def _run(args: argparse.Namespace) -> int:
                             instance_root=instance_root,
                             scheduler=scheduler,
                         )
-                for watch_service in watch_services.values():
-                    try:
-                        result = await watch_service.run_once()
-                        if result["collected"] or result["sweep"]:
-                            print(json.dumps({"watch": watch_service.job_id, **result}), flush=True)
-                    except Exception as exc:
-                        print(
-                            json.dumps({"watch": watch_service.job_id, "error": str(exc)}), file=sys.stderr, flush=True
-                        )
-                        if args.once:
-                            return 1
+                        if not await sweep(service):
+                            failed = True
+                    if failed:
+                        return 1
+                    watch_services = once_services
                 try:
                     for outcome in webhooks.run_once():
                         failed = outcome["status"] == "failed"
@@ -223,7 +241,13 @@ async def _run(args: argparse.Namespace) -> int:
                     if args.once:
                         return 1
                 try:
-                    collected = await collect_worktrees(web_store, manager, instance_root, worktree_ttl)
+                    collected = await collect_worktrees(
+                        web_store,
+                        manager,
+                        instance_root,
+                        worktree_ttl,
+                        exclude=watches.owned_jobs() if watches is not None else (),
+                    )
                     if collected:
                         print(json.dumps({"worktree_gc": collected}), flush=True)
                 except Exception as exc:
@@ -231,7 +255,7 @@ async def _run(args: argparse.Namespace) -> int:
                     if args.once:
                         return 1
                 try:
-                    started = await scheduler.grant(watch_services)
+                    started = await watches.grant() if watches is not None else await scheduler.grant(once_services)
                     if started:
                         print(json.dumps({"admitted": started}), flush=True)
                 except Exception as exc:
@@ -246,10 +270,12 @@ async def _run(args: argparse.Namespace) -> int:
                                 scheduler.policy,
                                 scheduler.revision,
                                 now,
-                                lambda: observe_slots(instance_root, web_store, watch_services, scheduler, now),
+                                partial(observe_slots, instance_root, web_store, watch_services, scheduler, now),
                             )
                         except Exception as exc:  # noqa: BLE001 -- advisory failures must not interrupt dispatch
                             print(json.dumps({"tuner_error": str(exc)[:300]}), file=sys.stderr, flush=True)
+                if watches is not None:
+                    watches.kick(datetime.now(UTC))
                 try:
                     await repair_delivery.run_once()
                 except Exception as exc:  # noqa: BLE001 -- an outbox failure must not stop other dispatch work
@@ -278,7 +304,11 @@ async def _run(args: argparse.Namespace) -> int:
             if not args.once:
                 stop_directions.set()
             try:
-                await asyncio.gather(direction_worker, tanks.close())
+                try:
+                    await asyncio.gather(direction_worker, tanks.close())
+                finally:
+                    if watches is not None:
+                        await watches.close()
             finally:
                 store.db.close()
                 web_store.db.close()

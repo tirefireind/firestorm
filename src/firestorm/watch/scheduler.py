@@ -14,9 +14,10 @@ by a finished activation is filled from the queue without waiting for a sweep.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any
 
 from firestorm.activity import WORKING_PHASES
 from firestorm.bundles.personas import SEARCH
@@ -32,8 +33,8 @@ class Request:
     role: str
     #: What the source said about the item, for the queue page.
     reason: str
-    #: Given a worker's free slot (or 0 for a head), starts the work and returns {"activation_id", "reason"}.
-    start: Callable[[int, datetime], Awaitable[dict[str, Any]]]
+    #: Start in the given slot (or 0 for a head). None means queued on a watch thread.
+    start: Callable[[int, datetime], Awaitable[dict[str, Any] | None]]
     #: Tells the source's turn table why the item has not started.
     note: Callable[[str], None] | None = None
     #: Another flow asked for this item (a review a supervisor requested): it goes first in its class.
@@ -108,9 +109,18 @@ class Scheduler:
         except ValueError as exc:
             self.fault = f"instance policy revision {current[0]} cannot run: {exc}"[:300]
 
-    async def grant(self, services: dict[str, Any], now: datetime | None = None) -> list[dict[str, Any]]:
-        """Start what fits, best first. `services` maps job id to its WatchService."""
-        now = now or datetime.now(timezone.utc)
+    async def grant(
+        self,
+        services: dict[str, Any],
+        now: datetime | None = None,
+        *,
+        unavailable: Collection[str] = (),
+        recovering_slots: int = 0,
+        starting: Collection[Request] = (),
+    ) -> list[dict[str, Any]]:
+        """Start what fits, best first. Busy watches and pending starts still count toward load."""
+        unavailable = set(unavailable)
+        now = now or datetime.now(UTC)
         self.refresh()
         policy = self.policy
         running = [
@@ -123,10 +133,12 @@ class Scheduler:
             (service, case) for service, case, phase in running if case.slot >= 0 and phase in WORKING_PHASES
         ]
         used = {
-            "slots": len(active_workers),
-            "compute": sum(policy.cost(service.role_of(case)) for service, case in active_workers),
+            "slots": len(active_workers) + recovering_slots,
+            "compute": sum(policy.cost(service.role_of(case)) for service, case in active_workers)
+            + recovering_slots * max((1, *policy.costs.values())),
         }
         activity = dict.fromkeys(("active", "idle", "paused", "unknown"), 0)
+        activity["unknown"] = recovering_slots
 
         def activity_bucket(phase: str) -> str:
             if phase in WORKING_PHASES:
@@ -135,11 +147,24 @@ class Scheduler:
 
         for _, _, phase in running:
             activity[activity_bucket(phase)] += 1
-        by_class: dict[str, int] = {}
+        # At startup an unbound watch can have durable leases before it publishes
+        # case roles/classes. Reserve their load pessimistically, not the entire queue.
+        by_class = dict.fromkeys(CLASSES, recovering_slots) if recovering_slots else {}
         for service, case in active_workers:
             cls = service.request_class(case)
             by_class[cls] = by_class.get(cls, 0) + 1
         started = []
+
+        def charge(request: Request) -> None:
+            activity["active"] += 1
+            if request.worker:
+                used["slots"] += 1
+                used["compute"] += policy.cost(request.role)
+                by_class[request.request_class] = by_class.get(request.request_class, 0) + 1
+
+        # A dispatched start might still be fetching, before any lease or runner exists.
+        for request in starting:
+            charge(request)
 
         def order(request: Request) -> tuple[bool, bool, int, bool, int, datetime, str, str]:
             service = services.get(request.job_id)
@@ -181,6 +206,8 @@ class Scheduler:
             return policy.admit(request.view(now, compute), load) or ""
 
         for request in sorted(self.waiting.values(), key=order):
+            if request.job_id in unavailable:
+                continue  # Its sweep owns the source and may replace these requests.
             request.slots_only_wait = False
             service = services.get(request.job_id)
             if service is None or service.bound is None or not service.config.enabled:
@@ -195,17 +222,24 @@ class Scheduler:
                 if request.capacity_lost:
                     request.capacity_lost()
                 continue
-            compute = policy.cost(request.role)
             free = service.free_slots() if request.worker else [0]  # The head has a dedicated checkout.
             hold = held(request, load_without_search())
             if (not free or hold) and not request.background and request.role != SEARCH:
                 for owner, case, phase in running.copy():
-                    if getattr(case, "kind", "") != SEARCH or (not free and owner is not service):
+                    if (
+                        getattr(case, "kind", "") != SEARCH
+                        or (unavailable and owner.job_id in unavailable)
+                        or (not free and owner is not service)
+                    ):
                         continue
                     active = phase in WORKING_PHASES
                     if (free and not active) or held(request, load_without_search(yielding_active=active)):
                         continue
-                    if not await owner.yield_search(case, now):
+                    yielded = await owner.yield_search(case, now)
+                    if yielded is None:
+                        unavailable.add(owner.job_id)
+                        break  # Don't release its charge until the watch confirms the yield.
+                    if not yielded:
                         continue
                     running.remove((owner, case, phase))
                     activity[activity_bucket(phase)] -= 1
@@ -223,20 +257,20 @@ class Scheduler:
                 continue
             try:
                 result = await request.start(free[0], now)
-            except Exception as exc:  # A start that fails leaves the rest of the queue to run.
+            except Exception as exc:  # noqa: BLE001 -- leave the rest of the queue running.
                 result = {"activation_id": None, "reason": f"could not start: {exc}"[:300]}
-            if request.background and result.get("defer"):
-                request.held = result["reason"]
-                continue
-            del self.waiting[(request.job_id, request.key)]
-            if result.get("activation_id"):
-                activity["active"] += 1
-                if request.worker:
-                    used["slots"] += 1
-                    used["compute"] += compute
-                    by_class[request.request_class] = by_class.get(request.request_class, 0) + 1
-            started.append({"job": request.job_id, "key": request.key, "class": request.request_class, **result})
+            if result is None:
+                unavailable.add(request.job_id)
+                request.held = "starting"
+                charge(request)
+                continue  # The watch will deliver the result and a new snapshot together.
+            if (outcome := self.finish_start(request, result)) is not None:
+                if result.get("activation_id"):
+                    charge(request)
+                started.append(outcome)
         for request in self.waiting.values():
+            if request.job_id in unavailable:
+                continue
             said = request.waiting_reason()
             if request.note is not None and said != request.noted:
                 request.note(said)
@@ -269,3 +303,10 @@ class Scheduler:
                 ],
             )
         return started
+
+    def finish_start(self, request: Request, result: dict[str, Any]) -> dict[str, Any] | None:
+        if request.background and result.get("defer"):
+            request.held = result["reason"]
+            return None
+        del self.waiting[(request.job_id, request.key)]
+        return {"job": request.job_id, "key": request.key, "class": request.request_class, **result}

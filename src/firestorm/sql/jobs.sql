@@ -51,6 +51,22 @@ WHERE
     ))
 ORDER BY j.updated_at DESC;
 
+-- name: dispatch-jobs
+-- Read membership and terminal-session blockers in one snapshot. Unlike jobs,
+-- dispatch discovery does not count each job's entire session history.
+SELECT j.id, j.tracker, j.state, j.state_changed_at,
+    EXISTS (SELECT 1 FROM conversation AS c WHERE c.job_id = j.id) AS conversation,
+    COALESCE(live.found, 0) AS live_session,
+    j.state = 'done' AND EXISTS (
+        SELECT 1 FROM agent_wake AS w WHERE w.job_id = j.id AND w.state = 'pending'
+    ) AS pending_wake
+FROM job AS j
+LEFT JOIN (
+    SELECT job_id, 1 AS found FROM agent_session
+    WHERE status IN ('running', 'unknown', 'hibernating')
+    GROUP BY job_id
+) AS live ON live.job_id = j.id;
+
 -- name: register-session!
 INSERT INTO agent_session (id, job_id, persona, daemon, tasking, task_ref, control, status, ended_at)
 VALUES (

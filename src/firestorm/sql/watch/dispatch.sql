@@ -310,6 +310,9 @@ WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha;
 INSERT INTO watch_head (watch_id, pr, head_sha, first_seen_at) VALUES (:watch_id, :pr, :head_sha, :first_seen_at)
 ON CONFLICT (watch_id, pr, head_sha) DO NOTHING;
 
+-- name: registered-watches
+SELECT id FROM watch;
+
 -- name: running-cases
 SELECT * FROM watch_case
 WHERE watch_id = :watch_id AND state = 'running'

@@ -98,6 +98,18 @@ class Queue:
         return asyncio.run(self.scheduler.grant(self.jobs, NOW + timedelta(seconds=after)))
 
 
+def test_unbound_watch_leases_reserve_compute_without_freezing_other_admissions() -> None:
+    job = Job("ready", "critic")
+    queue = Queue(ready=job)
+    queue.scheduler.offer("ready", [queue.request("ready", str(i), "review") for i in range(3)], NOW)
+
+    # A stalled cold watch owns one lease, but has not published its role yet.
+    # Reserve two compute (the maximum configured cost), leaving room for two critics.
+    granted = asyncio.run(queue.scheduler.grant(queue.jobs, NOW, recovering_slots=1))
+    assert [row["key"] for row in granted] == ["0", "1"]
+    assert ("ready", "2") in queue.scheduler.waiting
+
+
 # --- the policy ---------------------------------------------------------------------------
 
 
