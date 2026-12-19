@@ -1504,6 +1504,12 @@ class LandingGroupByMemberRow:
 
 
 @dataclass(slots=True)
+class RepairDispatchColumnsRow:
+    name: str
+    pk: Any
+
+
+@dataclass(slots=True)
 class LegacyRepairArbitratorRow:
     policy_revision: Any
     reference: str
@@ -2962,6 +2968,27 @@ dispatch discovery does not count each job's entire session history."""
 
     def set_landing_group_land_when_ready(self, *, land_when_ready: int, id: str) -> int:
         _cur = self.__named_query(self._conn, "set_landing_group_land_when_ready", "execute", "UPDATE landing_group SET land_when_ready = :land_when_ready WHERE id = :id;", {"land_when_ready": land_when_ready, "id": id})
+        return _cur.rowcount
+
+    def repair_dispatch_columns(self) -> Result[RepairDispatchColumnsRow]:
+        """These single-statement queries mirror migration-pr-repair-receipt-retry for
+startup reconciliation, which holds an explicit transaction across the rebuild."""
+        return Result(self._conn, "SELECT name, pk FROM pragma_table_info('pr_repair_dispatch') ORDER BY cid;", {}, lambda _r: RepairDispatchColumnsRow(name=_r["name"], pk=_r["pk"]), ("name", "pk", ), name="repair_dispatch_columns")
+
+    def rename_legacy_repair_dispatch(self) -> int:
+        _cur = self.__named_query(self._conn, "rename_legacy_repair_dispatch", "execute", "ALTER TABLE pr_repair_dispatch RENAME TO pr_repair_dispatch_history;")
+        return _cur.rowcount
+
+    def create_rekeyed_repair_dispatch(self) -> int:
+        _cur = self.__named_query(self._conn, "create_rekeyed_repair_dispatch", "execute", "CREATE TABLE pr_repair_dispatch (repo TEXT NOT NULL, pr_number INTEGER NOT NULL, publication TEXT NOT NULL, attempt_key TEXT NOT NULL, PRIMARY KEY (repo, pr_number, publication, attempt_key));")
+        return _cur.rowcount
+
+    def copy_legacy_repair_dispatch(self) -> int:
+        _cur = self.__named_query(self._conn, "copy_legacy_repair_dispatch", "execute", "INSERT INTO pr_repair_dispatch (repo, pr_number, publication, attempt_key) SELECT repo, pr_number, publication, '' FROM pr_repair_dispatch_history;")
+        return _cur.rowcount
+
+    def drop_legacy_repair_dispatch(self) -> int:
+        _cur = self.__named_query(self._conn, "drop_legacy_repair_dispatch", "execute", "DROP TABLE pr_repair_dispatch_history;")
         return _cur.rowcount
 
     def record_pr_repair_arbitration(self, *, effect_key: str, watch_id: str, owner_job_id: str, repo: str, pr_number: int, publication: str, decision: str, outcome: str) -> int:
@@ -4525,6 +4552,27 @@ dispatch discovery does not count each job's entire session history."""
 
     async def set_landing_group_land_when_ready(self, *, land_when_ready: int, id: str) -> int:
         _cur = await self._conn.execute("UPDATE landing_group SET land_when_ready = :land_when_ready WHERE id = :id;", {"land_when_ready": land_when_ready, "id": id})
+        return _cur.rowcount
+
+    def repair_dispatch_columns(self) -> AsyncResult[RepairDispatchColumnsRow]:
+        """These single-statement queries mirror migration-pr-repair-receipt-retry for
+startup reconciliation, which holds an explicit transaction across the rebuild."""
+        return AsyncResult(self._conn, "SELECT name, pk FROM pragma_table_info('pr_repair_dispatch') ORDER BY cid;", {}, lambda _r: RepairDispatchColumnsRow(name=_r["name"], pk=_r["pk"]), ("name", "pk", ))
+
+    async def rename_legacy_repair_dispatch(self) -> int:
+        _cur = await self._conn.execute("ALTER TABLE pr_repair_dispatch RENAME TO pr_repair_dispatch_history;")
+        return _cur.rowcount
+
+    async def create_rekeyed_repair_dispatch(self) -> int:
+        _cur = await self._conn.execute("CREATE TABLE pr_repair_dispatch (repo TEXT NOT NULL, pr_number INTEGER NOT NULL, publication TEXT NOT NULL, attempt_key TEXT NOT NULL, PRIMARY KEY (repo, pr_number, publication, attempt_key));")
+        return _cur.rowcount
+
+    async def copy_legacy_repair_dispatch(self) -> int:
+        _cur = await self._conn.execute("INSERT INTO pr_repair_dispatch (repo, pr_number, publication, attempt_key) SELECT repo, pr_number, publication, '' FROM pr_repair_dispatch_history;")
+        return _cur.rowcount
+
+    async def drop_legacy_repair_dispatch(self) -> int:
+        _cur = await self._conn.execute("DROP TABLE pr_repair_dispatch_history;")
         return _cur.rowcount
 
     async def record_pr_repair_arbitration(self, *, effect_key: str, watch_id: str, owner_job_id: str, repo: str, pr_number: int, publication: str, decision: str, outcome: str) -> int:
