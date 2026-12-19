@@ -179,6 +179,7 @@ def prepare_control_sandbox(
             mounts.append((path.resolve(), path.resolve(), "--ro-bind"))
     cwd = readable_worktree if isolated_worktree and readable_worktree is not None else private_cwd
     cache_env: dict[str, str] = {}
+    runtime_dir = None
     if writable_worktree is not None:
         if writable_worktree.is_symlink():
             raise RuntimeError("worker worktree must not be a symlink")
@@ -271,6 +272,12 @@ def prepare_control_sandbox(
         artifact_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         mounts.append((artifact_dir, artifact_dir, "--bind"))
         cwd = writable_worktree
+        # libdrm follows sysfs links from DRM classes and device numbers to PCI devices.
+        for name in ("/sys/class/drm", "/sys/dev/char", "/sys/devices", "/sys/bus/pci"):
+            path = Path(name)
+            if path.exists():
+                mounts.append((path, path, "--ro-bind"))
+        runtime_dir = "/tmp/xdg-runtime"
     # Tattle beside Firestorm's extension, read-only, for every role: the extension's Pi entry imports
     # it whether or not the role works ledgers, so a Pi without it fails before it starts.
     if not isolated_worktree:
@@ -318,6 +325,7 @@ def prepare_control_sandbox(
         "/proc",
         "--tmpfs",
         "/tmp",
+        *(["--perms", "0700", "--dir", runtime_dir] if runtime_dir else []),
     ]
     covered = {
         Path("/usr"),
@@ -348,6 +356,8 @@ def prepare_control_sandbox(
         else "/usr/bin:/bin"
     )
     env = {"PATH": path, "HOME": str(home), "LANG": os.environ.get("LANG", "C.UTF-8"), **cache_env}
+    if runtime_dir:
+        env["XDG_RUNTIME_DIR"] = runtime_dir
     if isolated_worktree:
         env.update(PI_CODING_AGENT_DIR=str(tank_config), FIRESTORM_TANK_CONTEXT=str(session_dir / TANK_CONTEXT_FILE))
     if local_only:
