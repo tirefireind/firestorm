@@ -14,7 +14,7 @@ from firestorm.bundles import stormfile
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.manifest import build_stormfile, install
-from firestorm.bundles.replay import replay_stormfile
+from firestorm.bundles.replay import replay_bundle, replay_stormfile
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
 from firestorm.watch.checkout import Fetched, ReviewCheckout
@@ -465,6 +465,44 @@ def test_ready_revoked_on_base_only_conflict_even_when_open_list_is_stale(tmp_pa
     receipts = replay_review_continuation(tmp_path, watch.job_id, f"pr:{pr.number}")
     [conflict] = [row for row in receipts if row["phase"] == "ready" and row["facts"]["base_sha"] == live.base_sha]
     assert conflict["facts"]["mergeable"] is False and conflict["matches"]
+
+
+@pytest.mark.parametrize("statuses", [None, [{"context": CHECK, "status": "pending"}]], ids=["null", "pending"])
+def test_replay_periodic_sweep_keeps_unobserved_or_pending_ci_non_green(tmp_path, monkeypatch, statuses):
+    rig, watch, pr, merger = setup(tmp_path)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    approve(forge, pr)
+
+    adapter = Forgejo("https://forge", "o/r", "token")
+    reads = []
+
+    def read_status(method, path, **_kwargs):
+        assert method == "GET" and path.endswith(f"/commits/{pr.head_sha}/status")
+        reads.append(path)
+        return {"statuses": statuses}
+
+    monkeypatch.setattr(adapter, "_call", read_status)
+    monkeypatch.setattr(forge, "ci", adapter.ci)
+    sweep(rig, watch)
+    interval = watch.config.interval_seconds
+    assert interval > 0 and reads
+    reads.clear()
+    assert rig.tick(interval - 1, service=watch, sweep=False)["sweep"] is None
+    assert not reads
+    assert rig.tick(interval, service=watch, sweep=False)["sweep"]["reason"] == "interval"
+    assert reads  # The host reread CI without a status webhook.
+
+    since = (NOW + timedelta(seconds=interval)).isoformat()
+    report = replay_bundle(watch.bound.bundle, tmp_path, since=since)
+    [timer] = [r for r in report["samples"]["unchanged"] if r["phase"] == "before_collect"]
+    assert timer["after"]["reason"] == "interval"
+    receipts = replay_review_continuation(tmp_path, watch.job_id, f"pr:{pr.number}")
+    ready = [r for r in receipts if r["phase"] == "ready"]
+    assert ready and all(r["matches"] and r["replayed_intent"][0] == "pending" for r in ready)
+    assert ready[-1]["facts"]["ci"] == ("none" if statuses is None else "pending")
+    assert forge.statuses[pr.head_sha, "firestorm/ready"]["status"] == "pending"
+    assert not merger.merge_styles and not forge.merge_styles
 
 
 @pytest.mark.parametrize("granted", [True, False])

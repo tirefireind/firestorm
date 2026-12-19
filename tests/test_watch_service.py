@@ -780,6 +780,7 @@ def apply_standing_review(
     publication_policy: str | None = None,
     repair_step: str | None = None, repair_arbitrator: str | None = None, max_repairs: int | None = None,
     legacy_binding: bool = False, auto_rebase: str | None = None, review_turn: str | None = None,
+    active_within_hours: int | None = None,
 ) -> None:
     project = instance / "project"
     project.mkdir(exist_ok=True)
@@ -821,7 +822,8 @@ def apply_standing_review(
     if review_turn is not None:
         (project / "intake.star").write_text(review_turn)
         review_options += ', decisions = {"turn": storm.machine_ref(":intake.star", "review_turn")}'
-    stormfile.write_text(replay_load + """
+    active_within = "" if active_within_hours is None else f", active_within = duration.hours({active_within_hours})"
+    source = """
 load("//projects/firestorm/defs:minions.star", "review_minion")
 repo = storm.repo(name = "repo", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
 identity = storm.identity(login = "claude-reviewer", token = storm.env_secret("REVIEWER"))
@@ -830,10 +832,16 @@ critic = storm.actor(name = "critic", role = "critic", model = storm.model("open
 review = review_minion(name = "REVIEW_TARGET", repo = repo, identity = identity, critic = critic,
                        quiet = duration.minutes(0)REVIEW_OPTIONS)
 storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [
-    storm.trigger(target = review, source = source.forgejo_pulls(repo, identity = identity),
+    storm.trigger(target = review, source = source.forgejo_pulls(repo, identity = identityREVIEW_SCOPE),
                   on = REVIEW_SCHEDULE),
 ])])
-""".replace("REVIEW_TARGET", target).replace("REVIEW_OPTIONS", review_options).replace("REVIEW_SCHEDULE", schedule))
+"""
+    stormfile.write_text(
+        replay_load + source.replace("REVIEW_TARGET", target)
+        .replace("REVIEW_OPTIONS", review_options)
+        .replace("REVIEW_SCOPE", active_within)
+        .replace("REVIEW_SCHEDULE", schedule)
+    )
     compiled = build_stormfile(stormfile)
     if auto_rebase is not None:
         [label] = [label for label in compiled.manifest["modules"] if label.endswith(":replay.star")]
@@ -4667,6 +4675,36 @@ def test_a_review_in_flight_is_collected_even_if_its_pull_request_falls_out_of_t
     collected = rig.tick(7200)
     assert [row["state"] for row in collected["collected"]] == ["posted"]
     assert rig.turns()[10] == ("out_of_scope", "no activity in the last 20h")
+
+
+def test_replay_24h_scope_expiry_and_same_head_reentry(tmp_path: Path) -> None:
+    pr = pull(10, mergeable=True, updated_at=NOW - timedelta(hours=24))
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path, active_within_hours=24)
+
+    [activation] = rig.tick()["sweep"]["dispatched"]  # Exactly at the boundary is eligible.
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    assert rig.tick(1)["sweep"]["dispatched"] == []
+    assert rig.turns()[pr.number] == ("out_of_scope", "no activity in the last 24h")
+
+    # New activity, not a new commit, makes the PR eligible again.
+    rig.forgejo.pulls[pr.number] = replace(pr, updated_at=NOW + timedelta(seconds=2))
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    assert rig.tick(2)["sweep"]["dispatched"] == []
+    for context in ("firestorm/review", "firestorm/ready"):
+        assert rig.forgejo.statuses[pr.head_sha, context]["status"] == "success"
+    assert rig.cases()[activation]["head_sha"] == pr.head_sha
+
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat())
+    scope = [json.loads(r.observation_json) for r in rows if r.phase == "scope" and r.chart == "review_turn"]
+    assert [(r["facts"]["activity_seconds"], r["outcome"].get("action")) for r in scope] == [
+        (86400, "observe"),
+        (86401, None),
+        (0, "observe"),
+    ]
+    report = replay_bundle(rig.service.bound.bundle, tmp_path, since=NOW.isoformat())
+    assert report["replayed"] and report["counts"]["unchanged"] == report["total"]
 
 
 def test_a_hold_prevents_review_and_discards_a_concurrent_verdict(tmp_path: Path) -> None:
