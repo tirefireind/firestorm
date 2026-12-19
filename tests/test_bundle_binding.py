@@ -2706,7 +2706,7 @@ def test_a_live_storm_binds_its_agents_from_the_applied_bundle_and_its_revisions
     # A revision of the actor bundle reaches the next task the storm starts.
     revise_actor(
         rig.runners.root,
-        flowset="contact-light",
+        group_name="contact-light",
         target="cl-tasks",
         note="Sharper.",
         template_source="A revised implementer prompt.\n",
@@ -2874,10 +2874,10 @@ def test_capacity_for_the_dispatcher_and_admission_comes_from_the_applied_invoca
     rig = Rig(tmp_path)
     instance = rig.runners.root
     apply(instance, tmp_path)
-    first = editing.applied(instance)[0]["manifest_id"]
+    first = editing.applied(instance)["contact-light"]["manifest_id"]
     revised = editing.revise_capacity(
         instance,
-        flowset="contact-light",
+        group_name="contact-light",
         target="sv-netauth",
         slots=20,
         max_open=20,
@@ -2897,7 +2897,7 @@ def test_capacity_for_the_dispatcher_and_admission_comes_from_the_applied_invoca
     assert another.target["attr"]["allocation"]["tokens"] == 16
     reviewed = editing.revise_capacity(
         instance,
-        flowset="contact-light",
+        group_name="contact-light",
         target="cl-review",
         slots=20,
         note="Use the available review quota",
@@ -2907,7 +2907,7 @@ def test_capacity_for_the_dispatcher_and_admission_comes_from_the_applied_invoca
     assert editing.bundle(instance, reviewed.manifest_id).manifest["revisions"][-1]["target"] == "cl-review"
     with pytest.raises(BundleError, match="applied bundle changed"):
         editing.revise_capacity(
-            instance, flowset="contact-light", target="cl-review", slots=1, note="Stale", expected_manifest_id=first
+            instance, group_name="contact-light", target="cl-review", slots=1, note="Stale", expected_manifest_id=first
         )
 
 

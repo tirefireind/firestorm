@@ -371,7 +371,8 @@ def watch_routes(
             return JSONResponse({"ok": True, "result": result})
         if what == "bundles":
             driver = runtime().driver_path
-            return JSONResponse({"ok": True, "result": {"flowsets": editing.applied(driver.parent) if driver else []}})
+            groups = editing.applied(driver.parent) if driver else {}
+            return JSONResponse({"ok": True, "result": editing.applied_payload(groups)})
         if what == "projects":
             return JSONResponse({"ok": True, "result": {"projects": runtime().store.projects()}})
         if what == "models":
@@ -439,9 +440,8 @@ def watch_routes(
         return JSONResponse({"ok": True, "result": result})
 
     async def agent_bundles(request: Request) -> JSONResponse:
-        """A prime reads the applied bundles, and revises an actor bundle in the flowset its own job is
-        declared by (as a target, or a storm invoked from its prime template), and in no other. Its goal is
-        its own, never the bundle's."""
+        """A prime reads applied bundles and can revise only the group that declares its job
+        (as a target or through a prime template). The storm's goal is its own, not the bundle's."""
         body = await request.json()
         session, error = agent_session(request, body.get("activation_id"), "bundles")
         if error:
@@ -452,11 +452,11 @@ def watch_routes(
         instance, action = driver.parent, body.get("action")
         if runtime().store.fork_metadata(session["job_id"]):
             if action == "read":
-                return JSONResponse({"ok": True, "flowsets": []})
+                return JSONResponse({"ok": True, **editing.applied_payload({})})
             return JSONResponse({"error": "local-only forks cannot revise instance bundles"}, status_code=403)
-        flowsets = editing.applied(instance)
+        groups = editing.applied(instance)
         if action == "read":
-            return JSONResponse({"ok": True, "flowsets": flowsets})
+            return JSONResponse({"ok": True, **editing.applied_payload(groups)})
         store = runtime().store
         if (conversation := store.conversation_for_job(session["job_id"])) and conversation["mode"] not in (
             "summit",
@@ -474,21 +474,22 @@ def watch_routes(
             invoke=settings.kind == SUPERVISE and not settings.interactive,
         )
         own = (
-            {entry["flowset"] for entry in flowsets}
+            set(groups)
             if settings.apex
             else {
-                entry["flowset"]
-                for entry in flowsets
-                if found is not None and entry["manifest_id"] == found.manifest_id
+                name
+                for name, group in groups.items()
+                if found is not None and group["manifest_id"] == found.manifest_id
             }
         )
-        if body.get("flowset") not in own:
+        group_name = body.get("flowset")
+        if group_name not in own:
             return JSONResponse({"error": "a prime revises only the flowset its own job is in"}, status_code=403)
         try:
             if action == "revise_actor":
                 revised = editing.revise_actor(
                     instance,
-                    flowset=body["flowset"],
+                    group_name=group_name,
                     target=body["target"],
                     note=str(body.get("note") or ""),
                     template_source=body.get("template_source"),
@@ -502,7 +503,7 @@ def watch_routes(
             elif action == "revise_capacity":
                 revised = editing.revise_capacity(
                     instance,
-                    flowset=body["flowset"],
+                    group_name=group_name,
                     target=body["target"],
                     slots=body["slots"],
                     note=str(body.get("note") or ""),

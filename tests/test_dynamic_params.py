@@ -483,11 +483,11 @@ def test_api_and_settings(rig: Rig) -> None:
 
 def test_legacy_revisions_cannot_replace_managed_fields(rig: Rig) -> None:
     with pytest.raises(BundleError, match="Dynamic parameters"):
-        editing.revise_actor(rig.instance, flowset="example", target="review", note="test", model="other/test-model")
+        editing.revise_actor(rig.instance, group_name="example", target="review", note="test", model="other/test-model")
     with pytest.raises(BundleError, match="Dynamic parameters"):
         editing.revise_capacity(
             rig.instance,
-            flowset="example",
+            group_name="example",
             target="review",
             note="test",
             slots=14,

@@ -1403,9 +1403,9 @@ def _instance() -> Path | None:
 
 
 async def bundles_json(_: Request) -> JSONResponse:
-    """Every applied flowset: its bundle, its actor bundles with their prompts, and its goals."""
+    """List applied bundles and their actor prompts."""
     instance = _instance()
-    return JSONResponse({"flowsets": editing.applied(instance) if instance else []})
+    return JSONResponse(editing.applied_payload(editing.applied(instance) if instance else {}))
 
 
 async def bundle_json(request: Request) -> JSONResponse:
@@ -1425,7 +1425,7 @@ async def revise_bundle_actor(request: Request) -> JSONResponse:
     try:
         revised = editing.revise_actor(
             _instance(),
-            flowset=body["flowset"],
+            group_name=body["flowset"],
             target=body["target"],
             note=str(body.get("note") or ""),
             template_source=body.get("template_source"),
@@ -1451,7 +1451,7 @@ async def revise_bundle_capacity(request: Request) -> JSONResponse:
             raise ValueError("capacity needs a registered storm or minion")
         revised = editing.revise_capacity(
             instance,
-            flowset=body["flowset"],
+            group_name=body["flowset"],
             target=target,
             slots=body["slots"],
             note=body["note"],
