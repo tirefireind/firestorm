@@ -16,3 +16,18 @@ Use the envelope's `source`, `project`, `pr`, `pr_url`, and `review_url`, and `d
 For a stale result, `previous_revision` and `current_revision` contain `head_sha`, `base_ref`, and `base_sha`. The current revision can be unknown. A stale `reason.code` of `head_rewritten` requires local evidence that the old head is not an ancestor of the current one. `base_advanced` requires ancestry evidence that the base only advanced. `patch_changed` requires different pinned Git patches. `base_retargeted` and `pr_closed` are observed PR changes; otherwise `unknown` means that the producer could not prove the cause. A changed SHA alone does not imply a change in the patch, a rewrite, or a forward move.
 
 Only explicit `action_required: true` should page an operator. Waiting for CI, a running review or rebase, an eligible supervisor restack (even before it is queued), and an unconfirmed runner delivery are not intervention events. The absence of a later outcome in a bounded window does not establish what happened.
+
+## Watch briefings
+
+`GET /api/watch-briefings` turns the same recorded payloads into decision-ready notifications. It never fetches a PR or infers a merge from an approval, a closed PR or a branch tip. Omit `cursor` to arm: the reply has an opaque `cursor`, `briefing: null`, and `interval_seconds`, and existing history is not replayed. Poll again with the same filters and the returned `cursor`. A non-null `briefing` has formatted `content`, structured `items`, and `wake` (false for a passive digest). Stop when `done` is true.
+
+| `mode` | Required filters | Briefs on |
+| --- | --- | --- |
+| `pr_progress` (default) | `project`, `repo`, `base_ref` | A `pr_merged` record with its merge commit, and explicit `action_required` blockers. Add `pr` and `include_pushes=true` to also brief on `pr_head_changed`. |
+| `outcome_only` | `project`, `repo`, `base_ref`, `pr` | The first verified merge of that PR; then `done` is true. |
+| `action_required` | none | Only explicit blockers: an open circuit, a missing or ineligible owner, a stack that needs a coordinated restack. |
+| `routine_digest` | none | A passive summary of the latest routine review and rebase outcome per PR, at most 12 PRs per interval. |
+
+Filters are exact; add `forge` to tell apart identically named repositories on different forges. `interval_seconds` is clamped to 5-60 seconds (default 15), or 60-3600 (default 300) for `routine_digest`.
+
+In Pi, `firestorm_watch_briefing` takes a `name`, the same `mode` and filters, and `once` (stop after the first briefing; always true for `outcome_only`). `firestorm_unwatch_events {"names": [...]}` stops named watches; ending the Pi session stops all of them. `firestorm_watch_events` remains the raw event subscription.

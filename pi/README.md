@@ -44,7 +44,7 @@ do not download npm packages at activation time.
 - **Director PR briefings:** `firestorm_watch_briefing` defaults to verified
   merges and explicit operator blockers for a scoped PR or branch. Confirmed
   head changes are opt-in for one PR; routine digests stay passive. See the
-  [watch examples and director migration](../docs/watches.md#pr-watch-briefings-in-pi).
+  [briefing modes and filters](../docs/pr-events.md#watch-briefings).
   `firestorm_watch_events` remains the raw/debug subscription tool.
 - **Hashline:** `read` produces `42:a7| content`; pass inclusive
   `{start:"42:a7", end:"48:c3", newText:"..."}` edits to `edit`. Omit

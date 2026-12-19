@@ -285,7 +285,7 @@ minion’s identity to add an out-of-band hold during acquisition.
 A review minion can set `auto_merge_bases = ["integration"]` to opt in
 specific branches. The default is no auto-merge, and `auto_merge_method` defaults
 to `"squash"`. Firestorm refuses `trunk` and the repository's `trusted_ref` even
-if listed explicitly. A separate [protected landing decision](watches.md#operator-only-trunk-squash-handoff)
+if listed explicitly. A separate [protected landing decision](watches.md#protected-landing)
 can request a squash, but a Stormfile cannot grant the capability to execute it.
 
 The watch can merge an unheld, mergeable PR when it posts or observes an approval
@@ -753,7 +753,7 @@ CI and graph evidence. On detailed facts it may settle to `director`, `wait`, or
 `step.classical(..., action = "squash", landing = squash_request(pr))`. That last settlement
 is a request pinned to the repository, PR, and head and base refs and commits. The host
 validates it against a separate grant and refreshed live observations; no chart receives
-credentials or runs an effect during replay. See the [landing example and runbook](watches.md#operator-only-trunk-squash-handoff).
+credentials or runs an effect during replay. See the [landing example and runbook](watches.md#protected-landing).
 
 The analyzer derives graph edges from the functions and checks that each path can settle. A
 turn decision starts from its entry state with fresh observations each sweep. Firestorm records
