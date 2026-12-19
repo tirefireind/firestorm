@@ -33,6 +33,7 @@ from firestorm.watch.timer import TimerSource
 
 #: Firestorm's own rule library, as Stormfiles load it, and where it ships.
 DEFS_LABEL = "//projects/firestorm/defs"
+PACKAGED_DEFS_LABEL = "@firestorm//defs"
 DEFS = files("firestorm_starlark").joinpath("defs")
 PRELUDE = files("firestorm_starlark").joinpath("bundles", "prelude.star").read_text()
 LEGACY_PRELUDE = files("firestorm_starlark").joinpath("bundles", "legacy_prelude.star").read_text()
@@ -256,8 +257,8 @@ def _reference(kind: str):
     def reference(label: str, name: str) -> dict[str, Any]:
         value = {"kind": kind, "label": label, "name": name}
         function_parts(value)
-        if not label.startswith((":", "//")):
-            raise ValueError("a Starlark module label is //package:file or :file")
+        if not label.startswith((":", "//", f"{PACKAGED_DEFS_LABEL}:")):
+            raise ValueError(f"a Starlark module label is //package:file, :file, or {PACKAGED_DEFS_LABEL}:file")
         return value
 
     return reference
@@ -384,7 +385,7 @@ def discover_stormfiles(path: Path) -> list[Path]:
 def resolve_label(
     label: str, stormfile: Path, *, repo_root: Path | None = None, workspace: Path | None = None
 ) -> Traversable:
-    if label.startswith((f"{DEFS_LABEL}:", "@firestorm//defs:")):
+    if label.startswith((f"{DEFS_LABEL}:", f"{PACKAGED_DEFS_LABEL}:")):
         base, name = DEFS, label.split(":", 1)[1]
     elif label.startswith("//") and ":" in label:
         package, name = label[2:].split(":", 1)
