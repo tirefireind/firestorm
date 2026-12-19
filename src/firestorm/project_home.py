@@ -7,7 +7,8 @@ from typing import Any
 from urllib.parse import quote
 
 from firestorm.events_view import EventFilters
-from firestorm.navigation import CONVERSATION_END_STATES, ROLE_NAMES
+from firestorm.navigation import CONVERSATION_END_STATES
+from firestorm.plugins.agent import session_display
 
 EVENT_FILTERS = {"all": "All", "reviews": "Reviews", "dispatches": "Dispatches", "errors": "Errors"}
 
@@ -49,8 +50,7 @@ def event_rows(feed: list[dict], owners: dict[str, dict]) -> list[dict]:
         detail = event["detail"]
         label = event["summary"][:240]
         if event["source"] == "session_registered":
-            role = detail["role"]
-            label = "Session started" if chat else f"Dispatched {ROLE_NAMES.get(role, role)}"
+            label = "Session started" if chat else f"Dispatched {session_display(detail['role']).label}"
         elif chat and event["source"] == "watch_trigger" and detail.get("reason") == "reopen conversation":
             label = "Conversation reopened"
         elif event["source"] == "watch_sweep" and event["kind"] == "error":
