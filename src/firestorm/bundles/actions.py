@@ -137,20 +137,29 @@ class Actions:
         return effects
 
     def check(self, action: str, payload: Any) -> dict[str, Any]:
-        """`payload` if it is a call `action` takes, else a refusal naming what is wrong."""
+        """The validated, normalized payload, or a refusal naming what is wrong."""
         if action not in self.manifest:
             raise ValueError(f"unknown supervisor action {action!r}; the actions are {sorted(self.manifest)}")
         args = self.manifest[action]["args"]
         if not isinstance(payload, dict) or set(payload) - set(args):
             raise ValueError(f"{action} takes only {sorted(args)}")
+        payload = dict(payload)
         for name, spec in args.items():
             if name not in payload:
                 if spec["mandatory"]:
                     raise ValueError(f"{action} needs {name}")
                 continue
             value = payload[name]
+            if spec["type"] == "int" and isinstance(value, str):
+                digits = value.strip()
+                if re.fullmatch(r"[+-]?[0-9]+", digits):
+                    try:
+                        value = int(digits, 10)
+                    except ValueError:
+                        pass  # An overlong integer string is still rejected by _fits.
             if not _fits(spec, value):
                 raise ValueError(f"{action}: {name} is not a valid {spec.get('kind') or spec['type']}")
+            payload[name] = value
             if spec["type"] != "string":
                 continue
             text = _string_value(spec, value)

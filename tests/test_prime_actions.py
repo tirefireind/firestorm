@@ -57,6 +57,21 @@ def test_each_action_is_carried_out_through_the_harness_bindings() -> None:
         assert binding in BINDINGS
 
 
+@pytest.mark.parametrize("task", ["55", " +055 "])
+def test_stop_task_coerces_digit_strings(task: str) -> None:
+    actions = prime_actions()
+    payload = {"task": task, "reason": "superseded"}
+    checked = actions.check("stop_task", payload)
+    assert checked == {"task": 55, "reason": "superseded"}
+    assert payload["task"] == task
+
+
+@pytest.mark.parametrize("task", ["55.0", 55.0, "abc", "", True, False, "0", "-1", "5_5", "５５"])
+def test_stop_task_rejects_invalid_integers(task: str | float | bool) -> None:
+    with pytest.raises(ValueError, match="stop_task: task is not a valid number"):
+        prime_actions().check("stop_task", {"task": task, "reason": "superseded"})
+
+
 def test_negative_finding_action_has_no_caller_supplied_project_or_recipient() -> None:
     actions = prime_actions()
     payload = {"key": "cache-dead-end", "summary": "Cache off did not change the offsets."}
@@ -75,7 +90,7 @@ def _retire_pull_impl(ctx, pr, reason):
     ctx.pulls.edit(pr = pr, body = "Retired: " + reason)
     ctx.pulls.close(pr = pr, reason = reason)
 
-CUSTOM = [_runtime_action("retire_pull", _retire_pull_impl, args = {"pr": attr.int(mandatory = True, min = 1, doc = "the pull request"),
+CUSTOM = [_runtime_action("retire_pull", _retire_pull_impl, args = {"pr": attr.int(mandatory = True, min = 1, max = 10, doc = "the pull request"),
                                              "reason": attr.string(mandatory = True, doc = "why")},
                  doc = "close a pull request with a note")]
 """
@@ -85,8 +100,9 @@ CUSTOM = [_runtime_action("retire_pull", _retire_pull_impl, args = {"pr": attr.i
         ("pulls.edit", {"pr": 9, "body": "Retired: dup"}),
         ("pulls.close", {"pr": 9, "reason": "dup"}),
     ]
-    with pytest.raises(ValueError, match="retire_pull: pr is not a valid int"):
-        actions.check("retire_pull", {"pr": 0, "reason": "dup"})
+    for pr in (0, "11"):
+        with pytest.raises(ValueError, match="retire_pull: pr is not a valid int"):
+            actions.check("retire_pull", {"pr": pr, "reason": "dup"})
 
 
 def test_an_action_can_reach_only_the_bindings_the_harness_has() -> None:
