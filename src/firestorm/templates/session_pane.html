@@ -431,7 +431,15 @@ function retireInPlace(){
   if(node&&run.includes(node))trailingListed.add(node);else heldRows.set(id,item.fold);
  }
 }
-toolCount.addEventListener('toggle',()=>{if(toolCount.open)fillTrailingRun();else if(heldRows.size)renderToolCount()});
+// Closing the line lets the held rows go, as the director has seen them: the line then counts only the run's own calls.
+function dropHeldRows(){
+ const held=new Set(heldRows.values());heldRows.clear();
+ trailingEntries=trailingEntries.filter(([id,entry])=>{
+  if(!held.has(entry.row))return true;
+  const rows=callRows.get(id);rows?.delete(entry);if(rows&&!rows.size)callRows.delete(id);return false});
+ for(const row of held)row.remove()
+}
+toolCount.addEventListener('toggle',()=>{if(toolCount.open)fillTrailingRun();else if(heldRows.size){dropHeldRows();renderToolCount()}});
 // "Ran 3 commands (1 failed)", and while calls run, the oldest of them and how long it has run:
 // "Ran 3 commands · running bash 4m 22s", or with nothing finished yet, "Running bash +1 · 12s".
 function toolCountText(){

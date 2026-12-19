@@ -333,6 +333,29 @@ expectCount('Ran 1 command');
 count.open = false;
 count.listeners.toggle();
 expectCount(null);
+// Two calls run across a reply and one ends: its row is held. Closing the line lets that row go, so the call still
+// running is all the line counts, and reopening it lists only that one.
+send({type: 'tool_execution_start', toolCallId: 'held-a'});
+send({type: 'tool_execution_start', toolCallId: 'held-b'});
+count.open = true;
+count.listeners.toggle();
+expectPending('held-a', 'held-b');
+send({type: 'message_end', message: {role: 'assistant', content: 'Another reply'}});
+assert.equal(runLabels().at(-1), 'Ran 2 commands', 'both calls started in the run the reply ended');
+send({type: 'tool_execution_end', toolCallId: 'held-a', toolName: 'bash'});
+expectPending('held-b');
+expectCount(/^Ran 1 command · running Tool \d+s$/);
+count.open = false;
+count.listeners.toggle();
+expectCount(/^Running Tool · \d+s$/);
+count.open = true;
+count.listeners.toggle();
+assert.deepEqual(countList(), liveRows(), 'the held row went when the line closed');
+expectPending('held-b');
+send({type: 'tool_execution_end', toolCallId: 'held-b'});
+count.open = false;
+count.listeners.toggle();
+expectCount(null);
 changeMode('shown');
 send({type: 'tool_execution_start', toolCallId: 'hidden-by-message'});
 send({type: 'message_end', message: {role: 'user', content:
@@ -348,7 +371,7 @@ assert.deepEqual(links.map(a => [a.href, a.target, a.rel]), [
 assert.ok(links.every(link => link.listeners.click === undefined));
 changeMode('count');
 expectCount(/^Running Tool · \d+s$/); // Its run ended at the message; the call still runs.
-assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 1 command'], 'every mode counts runs');
+assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 2 commands', 'Ran 1 command'], 'every mode counts runs');
 
 const earlier = get('load-earlier');
 assert.equal(earlier.hidden, false);
@@ -371,7 +394,7 @@ assert.deepEqual(cursors, [first, first, first - 2], 'a click crosses an empty w
 assert.equal(earlier.nextElementSibling.id, `event-${item.seq}`);
 assert.equal(earlier.nextElementSibling.nextElementSibling, anchor);
 assert.equal(log.scrollTop, 70, 'prepending preserves the visible scroll position');
-assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 1 command'], 'a history page redraws the same runs');
+assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 2 commands', 'Ran 1 command'], 'a history page redraws the same runs');
 
 historyResponse = () => ({items: [], next_before: null, has_earlier: false});
 await earlier.listeners.click();
