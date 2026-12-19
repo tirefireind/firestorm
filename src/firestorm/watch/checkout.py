@@ -354,6 +354,18 @@ class ReviewCheckout:
             return None
         return tuple(result.stdout.splitlines()) or None
 
+    def has_stable_ancestry(self) -> bool:
+        """Whether full commit IDs describe this mirror's graph without mutable overlays."""
+        if any(
+            name in os.environ
+            for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE")
+        ) or any((self.repo / path).exists() for path in ("shallow", "info/grafts")):
+            return False
+        try:
+            return not self._git("for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/")
+        except CheckoutError:
+            return False
+
     def show(self, sha: str, path: str) -> str:
         """One file as it stands at a commit. Raises CheckoutError where it does not exist."""
         return self._git("show", f"{sha}:{path}")

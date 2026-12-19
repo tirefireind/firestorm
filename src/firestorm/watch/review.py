@@ -510,7 +510,11 @@ class Reviewing:
             landing = self.service.bound.landing_chart if self.config.trigger_bound else None
             if pr.base_ref in ("trunk", self.config.trusted_ref) and landing is not None:
                 landed = self.landing.consider(
-                    pr, landing, now, handoff=handoff is not None or bool(recovering),
+                    pr,
+                    landing,
+                    now,
+                    handoff=handoff is not None or bool(recovering),
+                    opened=pulls,
                 )
                 if landed is not None:
                     self._record_auto_merge(landed, now, method="squash")

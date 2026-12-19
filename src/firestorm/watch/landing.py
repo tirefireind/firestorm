@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 GRANT_ENV = "FIRESTORM_LANDING_GRANT"
 _HOLD_LABELS = {"do not merge", "playtest", "stale needs rework", "wip"}
+_ANCESTRY_CACHE_SIZE = 8192
 _STACK_PARENT = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?\**stack[ \t]+parent\**[ \t]*:\**[ \t]*(.*)$",
     re.IGNORECASE | re.MULTILINE,
@@ -161,6 +162,7 @@ class LandingRequest:
 class ProtectedLanding:
     def __init__(self, watch: Reviewing) -> None:
         self.watch = watch
+        self._ancestry_pairs: dict[tuple[str, str, str], str] = {}
 
     def _delivery(self, owner: str) -> tuple[str, str]:
         """Only the owner's applied task minion may delegate delivery to this standing reviewer."""
@@ -241,37 +243,63 @@ class ProtectedLanding:
             "handoff": handoff,
         }
 
-    def _ancestry(self, pr: PullRequest, opened: list[PullRequest]) -> str:
+    def _ancestry(self, pr: PullRequest, opened: list[PullRequest], *, memoize: bool = True) -> str:
         # Git catches stacks in either direction, even when head names differ or come from forks.
         checkout = self.watch.checkout
         if len(opened) > 1 and checkout.local_pull(pr.head_sha, pr.base_sha) is None:
             fetched = checkout.fetch(pr.number, pr.base_ref, self.watch.config.trusted_ref)
             if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
                 return "unknown"
+
+        cache = self._ancestry_pairs if memoize and len(opened) > 1 and checkout.has_stable_ancestry() else None
+        published = set()
         for other in opened:
             if other.number == pr.number:
                 continue
             if not SHA.fullmatch(other.head_sha):
                 return "unknown"
-            common = checkout.merge_bases(pr.head_sha, other.head_sha)
-            if common is None:
-                fetched = checkout.fetch(other.number, other.base_ref, self.watch.config.trusted_ref)
-                if fetched.head_sha != other.head_sha:
-                    return "unknown"
+            key = (pr.head_sha, pr.base_sha, other.head_sha)
+            verdict = cache.get(key) if cache is not None else None
+            if verdict is None:
                 common = checkout.merge_bases(pr.head_sha, other.head_sha)
-            if common is None:
-                return "unknown"
-            if any(checkout.merge_base(sha, pr.base_sha) != sha for sha in common):
+                if common is None:
+                    fetched = checkout.fetch(other.number, other.base_ref, self.watch.config.trusted_ref)
+                    if fetched.head_sha != other.head_sha:
+                        return "unknown"
+                    common = checkout.merge_bases(pr.head_sha, other.head_sha)
+                if common is None:
+                    return "unknown"
+                verdict = "independent"
+                for sha in common:
+                    if sha in published:
+                        continue
+                    base = checkout.merge_base(sha, pr.base_sha)
+                    if base is None:
+                        return "shared"  # Fail closed as before, but don't cache missing evidence.
+                    if base != sha:
+                        verdict = "shared"
+                        break
+                    if cache is not None:
+                        published.add(sha)
+                if cache is not None:
+                    if len(cache) >= _ANCESTRY_CACHE_SIZE:
+                        cache.pop(next(iter(cache)))
+                    cache[key] = verdict
+            if verdict == "shared":
                 return "shared"
         return "independent"
 
-    def _observe(self, pr: PullRequest, *, handoff: bool) -> tuple[PullRequest, dict[str, Any]]:
+    def _observe(
+        self, pr: PullRequest, *, handoff: bool, opened: list[PullRequest] | None = None
+    ) -> tuple[PullRequest, dict[str, Any]]:
         watch, forge = self.watch, self.watch.forgejo
-        opened = forge.open_pulls()
+        from_sweep = opened is not None
+        if opened is None:
+            opened = forge.open_pulls()
         current = next((row for row in opened if row.number == pr.number), None)
         shared = shares_open_branch(pr, opened)
         ancestry = (
-            self._ancestry(pr, opened)
+            self._ancestry(pr, opened, memoize=from_sweep)
             if current is not None
             and _pins(current) == _pins(pr)
             and not shared
@@ -393,6 +421,7 @@ class ProtectedLanding:
         merger = service.forge(watch.config, token)
         if merger.whoami() != grant.landing_login:
             return None, "Landing credential does not match the granted landing principal"
+        # Re-read both the live graph and its ancestry before executing a squash.
         live, fresh = self._observe(pr, handoff=observed["handoff"])
         if fresh != observed or not self._safe(live, fresh, now, grant=grant):
             return None, "Landing evidence changed; re-evaluate on the next sweep"
@@ -425,6 +454,7 @@ class ProtectedLanding:
         now: datetime,
         *,
         handoff: bool,
+        opened: list[PullRequest] | None = None,
     ) -> PullRequest | None:
         service = self.watch.service
         target = service.bound.target or {}
@@ -454,7 +484,7 @@ class ProtectedLanding:
             result = decide(self._scope(pr, handoff=handoff), "scope")
             if result.get("action") != "observe":
                 return None  # Scope observations can never authorize an effect.
-            live, facts = self._observe(pr, handoff=handoff)
+            live, facts = self._observe(pr, handoff=handoff, opened=opened)
             result = decide(facts, "settled")
             if result.get("action") != "squash":
                 return None

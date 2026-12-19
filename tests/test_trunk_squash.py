@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_bundle_binding import PROJECT, _merge_pull, _merge_watch
@@ -13,10 +14,10 @@ from firestorm.bundles import stormfile
 from firestorm.bundles.replay import replay_stormfile
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
-from firestorm.watch.checkout import ReviewCheckout
+from firestorm.watch.checkout import Fetched, ReviewCheckout
 from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
 from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
-from firestorm.watch.landing import GRANT_ENV, LandingGrant, _stack_parents
+from firestorm.watch.landing import GRANT_ENV, LandingGrant, ProtectedLanding, _stack_parents
 from firestorm.watch.supervise import Records
 
 RULE = {
@@ -157,7 +158,14 @@ def test_actual_ktf_snapshot_waits_on_real_check_then_squashes_with_warning_anno
     forge.set_commit_status(pr.head_sha, context="firestorm/ready", state="failure", description="Repository CI failed")
     # The list provides graph pins; only the live detail may attest mergeability.
     list_pulls = forge.open_pulls
-    monkeypatch.setattr(forge, "open_pulls", lambda: [replace(row, mergeable=listed_mergeable) for row in list_pulls()])
+    polls = []
+
+    def open_pulls():
+        rows = list_pulls()
+        polls.append([row.number for row in rows])
+        return [replace(row, mergeable=listed_mergeable) for row in rows]
+
+    monkeypatch.setattr(forge, "open_pulls", open_pulls)
     statuses = {"status": "failure"}
     wire = Forgejo("https://git.tirefireind.us", PROJECT, "fake-reviewer-token")
 
@@ -174,6 +182,8 @@ def test_actual_ktf_snapshot_waits_on_real_check_then_squashes_with_warning_anno
     monkeypatch.setattr(forge, "ci", wire.ci)
     observed_at = (datetime.fromisoformat("2026-12-17T17:04:00+00:00") - NOW).total_seconds()
     sweep(rig, watch, after=observed_at)
+    assert polls == [[pr.number]]  # No second listing to settle the landing decision.
+    polls.clear()
     waiting = traces(watch, pr, phase="settled")
     assert waiting["facts"]["stack_parents"] == ["trunk"]
     assert waiting["facts"]["direct_approval"] is True
@@ -183,6 +193,8 @@ def test_actual_ktf_snapshot_waits_on_real_check_then_squashes_with_warning_anno
 
     statuses["status"] = "success"
     sweep(rig, watch, after=observed_at + 1)
+    # One sweep listing, then fresh observation and a final graph check before squash.
+    assert [poll for poll in polls if pr.number in poll] == [[pr.number]] * 3
     requested = traces(watch, pr, phase="settled")
     assert requested["facts"]["ci"] == "success"
     assert {row["context"]: row["status"] for row in requested["facts"]["contexts"]}["ci/forgiven"] == "warning"
@@ -648,21 +660,114 @@ def test_noncanonical_or_ambiguous_stack_declaration_blocks_squash(tmp_path, pol
     assert not merger.merged
 
 
-def test_git_distinguishes_orphan_histories_from_missing_or_shallow_evidence(tmp_path):
+@pytest.fixture
+def ancestry_repo(tmp_path):
     checkout = ReviewCheckout(tmp_path, "unused")
     checkout._git("init", "--bare", str(checkout.repo), cwd=tmp_path)
     tree = checkout._git_process("mktree", stdin="").stdout.strip()
 
-    def root(name):
+    def commit(name, *parents):
+        args = [arg for parent in parents for arg in ("-p", parent)]
         return checkout._git(
-            "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", tree, "-m", name
+            "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", tree, "-m", name, *args
         )
 
-    topic, book = root("campaign"), root("orphan docs")
+    return checkout, commit
+
+
+def test_git_distinguishes_orphan_histories_from_missing_or_shallow_evidence(ancestry_repo):
+    checkout, commit = ancestry_repo
+    trunk, book = commit("trunk"), commit("orphan docs")
+    topic = commit("campaign", trunk)
     assert checkout.merge_bases(topic, book) == ()
     assert checkout.merge_bases(topic, sha(999)) is None
-    (checkout.repo / "shallow").write_text(book + "\\n")
+    assert checkout.has_stable_ancestry()
+    (checkout.repo / "shallow").write_text(book + "\n")
     assert checkout.merge_bases(topic, book) is None
+    assert not checkout.has_stable_ancestry()
+
+
+def test_ancestry_reuses_results_until_a_commit_pin_moves(ancestry_repo, monkeypatch):
+    checkout, commit = ancestry_repo
+    trunk = commit("trunk")
+    parent = commit("unpublished", trunk)
+    topic = commit("topic", parent)
+    unrelated = commit("unrelated", trunk)
+    orphan = commit("orphan")
+    landing = ProtectedLanding(SimpleNamespace(checkout=checkout))
+    pr = _merge_pull(37, head_sha=topic, base_sha=trunk)
+    stale = [_merge_pull(n, head_sha=commit(f"stale {n}", trunk)) for n in range(40, 50)]
+    fork = _merge_pull(38, head_repo="someone/fork", head_sha=unrelated)
+    opened = [pr, *stale, _merge_pull(39, head_sha=orphan), fork]
+    compare = checkout.merge_bases
+    pairs = []
+
+    def merge_bases(left, right):
+        pairs.append((left, right))
+        return compare(left, right)
+
+    monkeypatch.setattr(checkout, "merge_bases", merge_bases)
+    assert landing._ancestry(pr, opened) == "independent"
+    assert len(pairs) == len(opened) - 1
+    pairs.clear()
+    assert landing._ancestry(pr, opened) == "independent"
+    assert not pairs  # No Git pair comparisons when the poll returns the same pins.
+
+    # Only the fork moved. Same branch names, but it now contains the candidate's commits.
+    fork = replace(fork, head_sha=commit("fork stacked on topic", topic))
+    assert landing._ancestry(pr, [*opened[:-1], fork]) == "shared"
+    assert landing._ancestry(pr, [*opened[:-1], fork]) == "shared"
+    assert pairs == [(topic, fork.head_sha)]
+    assert landing._ancestry(replace(fork, base_sha=trunk), [pr, fork]) == "shared"
+    assert pairs[-1] == (fork.head_sha, topic)
+
+    # An older stack becomes independent once its common commits are published to the base.
+    fork = replace(fork, head_sha=parent)
+    assert landing._ancestry(pr, [pr, fork]) == "shared"
+    advanced = replace(pr, base_sha=parent)
+    assert landing._ancestry(advanced, [advanced, fork]) == "independent"
+    # Rewriting the candidate itself also invalidates comparisons keyed by its old head.
+    rewritten = replace(pr, head_sha=unrelated)
+    assert landing._ancestry(rewritten, [rewritten, fork]) == "independent"
+
+
+def test_ancestry_does_not_cache_incomplete_evidence(ancestry_repo, monkeypatch):
+    checkout, commit = ancestry_repo
+    trunk = commit("trunk")
+    pr = _merge_pull(37, head_sha=commit("topic", trunk), base_sha=trunk)
+    fork = _merge_pull(38, head_sha=sha(999), head_repo="someone/fork")
+    landing = ProtectedLanding(SimpleNamespace(checkout=checkout, config=SimpleNamespace(trusted_ref="trunk")))
+    fetches = []
+    fetched_head = sha(1000)
+
+    def fetch(number, base_ref, trusted_ref):
+        fetches.append((number, base_ref, trusted_ref))
+        return Fetched(fetched_head, trunk, trunk, trunk)
+
+    monkeypatch.setattr(checkout, "fetch", fetch)
+    assert landing._ancestry(pr, [pr, replace(fork, head_sha="not-a-commit")]) == "unknown"
+    assert not fetches
+    assert landing._ancestry(pr, [pr, fork]) == "unknown"  # The fetched pin differs.
+    fetched_head = fork.head_sha
+    assert landing._ancestry(pr, [pr, fork]) == "unknown"  # The matching commit is still missing.
+    fetched = False
+    compare = checkout.merge_bases
+
+    def merge_bases(left, right):
+        if right == fork.head_sha and fetched:
+            return (trunk,)
+        return compare(left, right)
+
+    def fetch_with_object(*args):
+        nonlocal fetched
+        fetched = True
+        return fetch(*args)
+
+    monkeypatch.setattr(checkout, "merge_bases", merge_bases)
+    monkeypatch.setattr(checkout, "fetch", fetch_with_object)
+    assert landing._ancestry(pr, [pr, fork]) == "independent"
+    assert landing._ancestry(pr, [pr, fork]) == "independent"
+    assert fetches == [(fork.number, fork.base_ref, "trunk")] * 3
 
 
 @pytest.mark.parametrize("stack", ["parent", "shared-head", "common-commits", "unrelated", "orphan", "missing"])
@@ -688,13 +793,27 @@ def test_stack_guard(tmp_path, monkeypatch, stack):
 
 
 @pytest.mark.parametrize(
-    "race", ["retarget", "head-moved", "base-moved", "late-hold", "late-stack", "withdrawn", "ci-rerun", "not-ready"]
+    "race",
+    [
+        "retarget",
+        "head-moved",
+        "base-moved",
+        "late-hold",
+        "late-stack",
+        "lost-ancestry",
+        "withdrawn",
+        "ci-rerun",
+        "not-ready",
+    ],
 )
 def test_rechecks_after_ready_observation(tmp_path, monkeypatch, race):
     rig, watch, pr, merger = setup(tmp_path)
     forge = rig.forgejo
     forge.pulls[pr.number] = pr
     approve(forge, pr)
+    if race == "lost-ancestry":
+        forge.pulls[42] = _merge_pull(42, base_ref="docs", author="someone-else")
+        monkeypatch.setattr(rig.checkout, "merge_bases", lambda *_: (pr.base_sha,))
 
     # Race after the persisted affirmative chart decision, before the host's final observation.
     def authorize():
@@ -711,6 +830,8 @@ def test_rechecks_after_ready_observation(tmp_path, monkeypatch, race):
             forge.branches[pr.base_ref] = sha(999)
         elif race == "late-stack":
             forge.pulls[42] = _merge_pull(42, base_ref=pr.head_ref)
+        elif race == "lost-ancestry":
+            monkeypatch.setattr(rig.checkout, "merge_bases", lambda *_: None)
         elif race == "withdrawn":
             forge.posted.clear()
         elif race == "ci-rerun":
