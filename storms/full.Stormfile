@@ -1,0 +1,169 @@
+# Every standing watch, coordinated by a prime: agents take tasks toward a goal,
+# open pull requests, review them, rebase them and repair what review finds.
+load("@firestorm//defs:minions.star", "mend_minion", "prime", "rebase_minion", "review_minion", "watchdog_minion")
+
+# 1. The repository, host paths and forge accounts.
+
+# owner/name on the forge. The webhook path below is built from it too.
+FORGE_REPO = "example/widget"
+
+REPO = storm.repo(
+    name = "widget",
+    forge = "https://forge.example.com",
+    repo = FORGE_REPO,
+    clone = "ssh://git@forge.example.com/example/widget.git",
+    trusted_ref = "main",
+)
+
+# Read-only reference material outside the repository, bound into every sandbox that lists it.
+DOCS = storm.mount("/srv/widget/design-docs", read_only = True)
+
+# Two accounts, so an agent never reviews its own work. The author commits and
+# opens pull requests; the reviewer posts reviews.
+AUTHOR = storm.identity(
+    login = "widget-bot",
+    token = storm.env_secret("WIDGET_AUTHOR_TOKEN"),
+    name = "widget-bot",
+    email = "widget-bot@example.com",
+)
+REVIEWER = storm.identity(
+    login = "widget-reviewer",
+    token = storm.env_secret("WIDGET_REVIEWER_TOKEN"),
+)
+
+# 2. Actors: a prompt, a model and limits for each role.
+
+workhorse = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse")
+
+critic = storm.actor(
+    name = "critic",
+    role = "critic",
+    model = workhorse,
+    template = storm.prompt("prompts/critic.md.j2"),
+    # A review checklist kept in the repository, read from the trusted ref.
+    skill = storm.skill(REPO, "docs/review-checklist.md"),
+    budget = storm.budget(elapsed = duration.hours(1)),
+    timeouts = {"default": duration.minutes(20), "bash": duration.minutes(15)},
+)
+implementer = storm.actor(
+    name = "implementer",
+    role = "mender",
+    model = workhorse,
+    template = storm.prompt("prompts/implementer.md.j2"),
+    budget = storm.budget(elapsed = duration.hours(4)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+director = storm.actor(
+    name = "prime",
+    role = "prime",
+    model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "apex"),
+    template = storm.prompt("prompts/prime.md.j2"),
+    timeouts = {"default": duration.minutes(3)},
+)
+auditor = storm.actor(
+    name = "watchdog",
+    role = "watchdog",
+    model = workhorse,
+    template = storm.prompt("prompts/watchdog.md.j2"),
+    budget = storm.budget(elapsed = duration.minutes(15)),
+)
+
+# 3. Watches.
+
+review = review_minion(
+    name = "widget-review",
+    repo = REPO,
+    critic = critic,
+    identity = REVIEWER,
+    mounts = [DOCS],
+    hold_labels = ["wip", "do not merge"],
+    slots = 2,
+    quiet = duration.minutes(1),
+    max_change_requests = 3,
+)
+
+# Replays a pull request onto its moved base. Git, Mergiraf and Gazelle go first;
+# only a conflict they cannot settle reaches an agent.
+rebase = rebase_minion(
+    name = "widget-rebase",
+    repo = REPO,
+    identity = AUTHOR,
+)
+
+# Runs the prime's tasks and answers review on the pull requests they open.
+tasks = mend_minion(
+    name = "widget-tasks",
+    repo = REPO,
+    mender = implementer,
+    identity = AUTHOR,
+    review_ref = review,
+    rebase_ref = rebase,
+    mounts = [DOCS],
+    slots = 2,
+    # Open task pull requests at once, and review rounds answered on each.
+    max_open = 3,
+    max_follow_ups = 4,
+    # The prime decides when a finished task's pull request merges.
+    merge = "director",
+)
+
+# Scores running storms on a timer and wakes an auditor when one stalls or spins.
+watchdog = watchdog_minion(
+    name = "widget-watchdog",
+    auditor = auditor,
+    every = duration.minutes(20),
+    # advise: report only. steer: also clear deadlocks. redrive: also restart a stuck prime.
+    authority = "steer",
+)
+
+# The coordinator. A prime is a template: an operator starts a storm from it
+# with a goal, and the prime splits that goal into tasks for `tasks`.
+coordinator = prime(
+    name = "widget-prime",
+    repo = REPO,
+    head = director,
+    minion_ref = tasks,
+    review_ref = review,
+    rebase_ref = rebase,
+    watchdog_ref = watchdog,
+    mounts = [DOCS],
+    branch_prefix = "widget-bot/{job}-",
+    # Open assignments across the storm, and the most each kind may hold: new tasks
+    # (implementer), work on existing pull requests (finisher) and child primes.
+    allocation = storm.allocation(tokens = 3, implementer = 2, finisher = 1, prime = 1),
+)
+
+# 4. Triggers and the terminal apply.
+
+# Signed Forgejo deliveries wake the review watch as soon as something changes.
+# Point a Forgejo repository hook at this path with the same secret.
+forgejo_receiver = storm.rule(
+    name = "forgejo_receiver",
+    implementation = storm.function("@firestorm//defs:forgejo_webhook.star", "receive_forgejo"),
+    attrs = {"repo": attr.repo(), "watch": attr.string()},
+)
+forgejo_events = forgejo_receiver(name = "forgejo-events", repo = REPO, watch = "widget-review")
+
+storm.apply([
+    storm.flowset(
+        name = "widget",
+        flows = [review, rebase, tasks, watchdog, coordinator, forgejo_events],
+        triggers = [
+            storm.trigger(
+                target = forgejo_events,
+                source = source.webhook(
+                    name = "forgejo",
+                    path = "/api/webhooks/%s/forgejo" % FORGE_REPO,
+                    secret_ref = storm.env_secret("WIDGET_WEBHOOK_SECRET"),
+                    verify = "hmac_sha256",
+                ),
+            ),
+            # The timer is the fallback for a missed delivery.
+            storm.trigger(
+                target = review,
+                source = source.forgejo_pulls(REPO, REVIEWER, active_within = duration.days(2)),
+                on = [storm.timer(every = duration.minutes(5))],
+            ),
+        ],
+    ),
+])
