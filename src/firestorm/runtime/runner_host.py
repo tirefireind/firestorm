@@ -192,6 +192,7 @@ class RunnerHost:
         readable_paths: tuple[Path, ...] = (),
         forge_file: Path | None = None,
         local_only: bool = False,
+        unsandboxed: bool = False,
         ledger_home: Path | None = None,
         ci_diagnostics: bool = False,
         agent_id: str | None = None,
@@ -230,6 +231,9 @@ class RunnerHost:
         role = role or "supervisor"
         if role not in RUNNER_ROLES:
             raise ValueError("invalid activation role")
+        if unsandboxed and (role not in {"supervisor", INTERACTIVE_IMPLEMENTER} or local_only):
+            raise ValueError("only a director's head can run unsandboxed")
+        self.unsandboxed = unsandboxed
         if bazel_cache_dir is None:
             if explicit_role:
                 raise ValueError(f"a {role} needs an explicit Bazel cache")
@@ -609,7 +613,7 @@ class RunnerHost:
         self.events_socket.unlink(missing_ok=True)
         self.driver_socket.unlink(missing_ok=True)
         extension_path = firestorm_extension(self.extra_args)
-        kind = sandbox_kind(self.role)
+        kind = None if self.unsandboxed else sandbox_kind(self.role)
         if kind == "tank":
             writable = self.role != TANK_READER
             sandbox = prepare_control_sandbox(
@@ -675,6 +679,14 @@ class RunnerHost:
             if resume_session and expected_id is None
             else self.extra_args
         )
+        base_env = None
+        if sandbox is not None:
+            base_env = {**self.credential_env, **sandbox.env}
+        elif self.unsandboxed:
+            # Keep the runner's host environment and its activation-specific credentials.
+            base_env = {**os.environ, **self.credential_env}
+            if self.ledger_home is not None:
+                base_env["TATTLE_HOME"] = str(self.ledger_home.resolve())
         self.rpc = await PiRpcProcess.start(
             cwd=sandbox.cwd if sandbox else self.cwd,
             session_dir=self.session_dir.resolve() if sandbox else self.session_dir,
@@ -682,7 +694,7 @@ class RunnerHost:
             executable=sandbox.executable if sandbox else self.executable,
             extra_args=resume_args,
             command_prefix=sandbox.prefix if sandbox else (),
-            base_env={**self.credential_env, **sandbox.env} if sandbox else None,
+            base_env=base_env,
             env_overrides=self.pi_environment(),
         )
         self._process_monitor = asyncio.create_task(self._watch_pi_process())

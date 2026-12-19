@@ -693,7 +693,10 @@ Firestorm exposes four coordinated surfaces over the same SQLite stores and runn
 
 ### A. In-Session Pi Extension Tools (`pi/src/index.ts`)
 
-Sandboxed Pi activations load only Firestorm's extension; `runtime/activation.py` allowlists tools strictly by role:
+Pi activations use a role-based tool allowlist in `runtime/activation.py`. The director's own
+`apex = True` head runs on the Firestorm host with shell access. Delegated conversations
+(including ones with Apex tool permissions), child primes, and all worker roles retain their
+role-specific sandboxes. The `summit` mode's read-only label does not imply host filesystem isolation.
 
 | Tool | Granted Roles | Capabilities |
 | --- | --- | --- |

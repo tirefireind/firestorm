@@ -85,6 +85,7 @@ def _parser() -> argparse.ArgumentParser:
         "--forge-file", type=Path, help="source roles only: private JSON file with forge credentials and runner secrets"
     )
     parser.add_argument("--local-only", action="store_true", help="fork: no forge credentials or shared Git config")
+    parser.add_argument("--unsandboxed", action="store_true", help="run the director's head directly on the host")
     return parser
 
 
@@ -119,6 +120,7 @@ async def _run(args: argparse.Namespace) -> None:
         readable_paths=tuple(args.readable_path),
         forge_file=args.forge_file,
         local_only=args.local_only,
+        unsandboxed=args.unsandboxed,
         ledger_home=args.ledger_home,
         ci_diagnostics=args.ci_diagnostics,
         agent_id=args.agent_id,

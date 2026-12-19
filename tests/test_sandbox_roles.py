@@ -1,13 +1,16 @@
-"""Every role Firestorm starts runs inside a sandbox and receives only its declared checks and manifests."""
+"""Firestorm runner isolation, tools, and launch-bound configuration."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 
 from firestorm.bundles.personas import ALL_ROLES
+from firestorm.runtime import runner_host, runner_main
 from firestorm.runtime.activation import ActivationManager
+from firestorm.runtime.control_sandbox import ControlSandbox
 from firestorm.runtime.runner_host import RunnerHost, sandbox_kind
 from firestorm.runtime.runner_main import _parser
 from firestorm.runtime.worker_checks import default_ship_when_green_packet
@@ -63,6 +66,77 @@ def _host(tmp_path, activation_id: str, role: str, **extra) -> RunnerHost:
 @pytest.mark.parametrize("role", [role for role in ALL_ROLES if role != "worker"])
 def test_every_role_runs_sandboxed(role: str) -> None:
     assert sandbox_kind(role) is not None
+
+
+@pytest.mark.parametrize(
+    ("role", "apex", "prepare"),
+    [
+        ("supervisor", True, None),
+        ("implementer", True, None),
+        ("supervisor", False, "prepare_supervisor_sandbox"),
+        ("mender", False, "prepare_mender_sandbox"),
+        ("implementer", False, "prepare_mender_sandbox"),
+    ],
+)
+def test_apex_runner_launch(tmp_path_factory, monkeypatch, role, apex, prepare) -> None:
+    # Keep the derived socket paths short. No sockets or subprocesses are opened.
+    root = tmp_path_factory.mktemp("apex")
+    manager, launched = _manager(root)
+    credential = root / "forge.json"
+    credential.write_text(json.dumps({"token": "assigned-token", "host": "https://forge.example", "repo": "o/r"}))
+    monkeypatch.setenv("FORGEJO_TOKEN", "ambient-token")
+    monkeypatch.setenv("FIRESTORM_APEX_TOKEN", "host-mcp-token")
+    monkeypatch.setenv("FIRESTORM_LANDING_TOKEN", "not-for-pi")
+
+    def sandbox(name):
+        def prepare_sandbox(*args, **kwargs):
+            assert name == prepare, f"unexpected sandbox preparation: {name}"
+            return ControlSandbox(("bwrap", "--"), "sandboxed-pi", root, {"HOME": "/private"})
+
+        return prepare_sandbox
+
+    for name in ("prepare_supervisor_sandbox", "prepare_mender_sandbox", "prepare_control_sandbox"):
+        monkeypatch.setattr(runner_host, name, sandbox(name))
+
+    class PiLaunchCaptured(Exception):
+        pass
+
+    launch = {}
+
+    async def capture(*argv, **kwargs):
+        launch.update(argv=argv, **kwargs)
+        raise PiLaunchCaptured
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    monkeypatch.setattr(runner_main, "run_host", RunnerHost.start)
+    manager.launch(
+        activation_id="head",
+        cwd=root,
+        role=role,
+        task_ref="goal:head" if role != "mender" else "span:1@x",
+        bazel_cache_dir=root / "cache",
+        ledger_home=root / "ledger",
+        forge_file=credential,
+        **({"unsandboxed": True} if apex else {}),
+    )
+    args = _parser().parse_args(launched["command"][1:])
+    with pytest.raises(PiLaunchCaptured):
+        asyncio.run(runner_main._run(args))
+
+    env = launch["env"]
+    assert launch["cwd"] == root
+    assert env["FORGEJO_TOKEN"] == "assigned-token"
+    assert "FIRESTORM_LANDING_TOKEN" not in env
+    if apex:
+        assert launch["argv"][:3] == ("pi", "--mode", "rpc")
+        assert env["FIRESTORM_APEX_TOKEN"] == "host-mcp-token"
+        assert env["TATTLE_HOME"] == str(root / "ledger")
+    else:
+        assert launch["argv"][:3] == ("bwrap", "--", "sandboxed-pi")
+        assert env["HOME"] == "/private"
+        assert "FIRESTORM_APEX_TOKEN" not in env
+    tools = launch["argv"][launch["argv"].index("--tools") + 1].split(",")
+    assert ("bash" in tools) == (apex or role != "supervisor")
 
 
 def test_a_primes_auditor_reads_as_its_prime_does() -> None:

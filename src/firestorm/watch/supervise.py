@@ -3078,7 +3078,8 @@ class Supervising:
         elif conversation:
             system_prompt = self._conversation_text("investigation_system", context)
             prompt = config.goal
-        if prompt and conversation and (self.service.web_store.conversation_configuration(config.id) or {}).get("bounded"):
+        conversation_settings = (self.service.web_store.conversation_configuration(config.id) or {}) if conversation else {}
+        if prompt and conversation_settings.get("bounded"):
             prompt += (
                 "\n\nThis is a bounded Apex assignment. When it is done, call firestorm_supervise with "
                 'action="finish" and a short summary with results and any PR or branch references. '
@@ -3105,6 +3106,8 @@ class Supervising:
             forge=forge,
             now=now,
             role=self._head_role,
+            # Delegated chats can retain Apex tool permissions without inheriting host access.
+            unsandboxed=config.apex and not (fork or conversation_settings.get("started_by")),
             root_id=root_id,
             actor_override=actor,
             model_override=config.chat_model,
