@@ -18,6 +18,7 @@ from typing import Any
 
 from firestorm import storms
 from firestorm.bundles.binding import review_turn_slot, target_scope
+from firestorm.bundles.manifest import digest
 from firestorm.bundles.prompt_fragments import director_context
 from firestorm.bundles.runtime import FlowError
 from firestorm.envelopes import pull_cause
@@ -47,6 +48,8 @@ from firestorm.watch.forgejo import (
     failed_action_runs,
 )
 from firestorm.watch.landing import ProtectedLanding
+from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
+from firestorm.watch.owner_ci_wake import compatibility_policy as compatibility_owner_ci_wake
 from firestorm.watch.policy import (
     REVIEW_SWEEP_RECEIPT_VERSION,
     Decision,
@@ -1648,10 +1651,18 @@ class Reviewing(ReplayObservations):
         contexts: list[dict[str, str]] | None,
     ) -> None:
         config, web = self.config, self.service.web_store
-        if config.dry_run or not pr.head_sha or pr.base_repo != config.repo or pr.head_repo != config.repo:
+        if (
+            config.dry_run
+            or not pr.head_sha
+            or pr.state != "open"
+            or pr.merged
+            or (pr.base_repo, pr.head_repo) != (config.repo, config.repo)
+        ):
             return
         owner = web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
-        conversation = web.conversation_for_job(owner.owner_job_id) if owner else None
+        if not owner:
+            return
+        conversation = web.conversation_for_job(owner.owner_job_id)
         if not conversation or conversation["state"] not in ("running", storms.PAUSED, "needs_owner"):
             return
         if web.has_pr_ci_wake(config.repo_key, pr):
@@ -1659,36 +1670,103 @@ class Reviewing(ReplayObservations):
         try:
             if contexts is None:
                 _, contexts = self.forgejo.ci(pr.head_sha)
-            failed = [
-                row
-                for row in contexts
-                if (
-                    row["status"] in ("failure", "error")
-                    and not row["context"].startswith("firestorm/")
-                    and row["context"] not in ANNOTATIONS
-                )
-            ]
-            if not failed:
-                return
-            # A delayed hook or an in-flight sweep must not wake someone for a replaced head.
-            live = self.forgejo.pull(pr.number)
         except ForgejoError:
             log.warning("%s could not verify CI for owned PR #%s", config.id, pr.number)
             return
-        if live.state != "open" or live.merged or live.head_sha != pr.head_sha:
-            return
+
+        facts = {
+            "pr": pr.number,
+            "head_sha": pr.head_sha,
+            "checks": [{"id": i, "context": row["context"], "status": row["status"]} for i, row in enumerate(contexts)],
+            "annotations": list(ANNOTATIONS),
+        }
+        bound = self.service.bound
+        policy = getattr(bound, "owner_ci_wake", None) or compatibility_owner_ci_wake()
+        outcome = policy.evaluate(facts)
+        intent = outcome["intent"]
+        if intent is None:
+            receipt = "policy_refused"
+        elif intent["action"] == "skip":
+            receipt = "not_requested"
+        else:
+            selected = [contexts[i] for i in intent["check_ids"]]
+            receipt = self._queue_owner_ci(pr, now, owner.owner_job_id, selected)
+
+        definition = json.dumps(policy.definition, sort_keys=True)
+        observation = {
+            "version": 2,
+            "facts": facts,
+            "outcome": outcome,
+            "policy": policy.definition,
+            "receipt": receipt,
+        }
+        target = getattr(bound, "target", None) or {}
+        self.cases.record_decision(
+            config.id,
+            f"pr:{pr.number}",
+            pr.head_sha,
+            DecisionTrace(
+                OWNER_CI_WAKE,
+                digest(definition),
+                definition,
+                (OWNER_CI_WAKE,),
+                "function",
+                intent["action"] if intent else "refused",
+                json.dumps(observation, allow_nan=False),
+            ),
+            now,
+            phase=OWNER_CI_WAKE,
+            decision_slot=OWNER_CI_WAKE,
+            invoked_from=target.get("invoked_from"),
+            target_scope=target_scope(target),
+        )
+        if receipt == "queued":
+            commands.wake_dispatcher(self.service.instance_root)
+
+    def _queue_owner_ci(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        owner_job_id: str,
+        selected: list[dict[str, str]],
+    ) -> str:
+        # A failure notice both asserts failure and consumes the once-per-head failure key.
+        if not selected or any(row["status"] not in ("failure", "error") for row in selected):
+            return "non_failing_selection"
+        config, web = self.config, self.service.web_store
+        try:
+            # A delayed hook or an in-flight sweep must not wake someone for a replaced head.
+            live = self.forgejo.pull(pr.number)
+        except ForgejoError:
+            log.warning("%s could not verify live head for owned PR #%s", config.id, pr.number)
+            return "pull_unavailable"
+        if (
+            live.number != pr.number
+            or live.state != "open"
+            or live.merged
+            or live.head_sha != pr.head_sha
+            or (live.base_repo, live.head_repo) != (config.repo, config.repo)
+        ):
+            return "pull_changed"
         self.repairs.observe_owner(live)
         checks = ", ".join(
-            f"{' '.join(row['context'].split())[:120] or '(unnamed check)'} ({row['status']})" for row in failed[:5]
+            f"{' '.join(row['context'].split())[:120] or '(unnamed check)'} ({row['status']})" for row in selected[:5]
         )
-        if len(failed) > 5:
-            checks += f", +{len(failed) - 5} more"
-        runs = failed_action_runs(config.forgejo_url, config.repo, failed, states=("failure", "error"))
+        if len(selected) > 5:
+            checks += f", +{len(selected) - 5} more"
+        runs = failed_action_runs(config.forgejo_url, config.repo, selected, states=("failure", "error"))
         if runs:
             checks += "; Forgejo Actions runs: " + ", ".join(f"#{run}" for run in runs[:5])
         summary = f"CI failed on {config.repo} PR #{pr.number} at {pr.head_sha[:12]}: {checks}."
-        if web.record_pr_ci_wake(config.repo_key, live, summary, watch_id=config.id, now=now):
-            commands.wake_dispatcher(self.service.instance_root)
+        queued = web.record_pr_ci_wake(
+            config.repo_key,
+            live,
+            summary,
+            owner_job_id=owner_job_id,
+            watch_id=config.id,
+            now=now,
+        )
+        return "queued" if queued else "not_queued"
 
     def _record_auto_merge(self, pr: PullRequest, now: datetime, *, method: str) -> None:
         config = self.config

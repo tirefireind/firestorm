@@ -41,6 +41,7 @@ from firestorm.projects import describe
 from firestorm.statechart import StateChart, validate_turn_result
 from firestorm.watch.commands import _project_repo_spec
 from firestorm.watch.mend_policy import EXECUTION_ENTRIES, evaluate_execution
+from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE, OwnerCIWakePolicy
 from firestorm.watch.policy import (
     REVIEW_SWEEP_RECEIPT_VERSION,
     intake_fault,
@@ -98,6 +99,7 @@ _Decision = (
     | ContinuationPolicy
     | StatusPolicy
     | VerdictPolicy
+    | OwnerCIWakePolicy
 )
 _DecisionKey = tuple[tuple[str, str] | None, str, str]
 
@@ -142,6 +144,7 @@ def _decisions(
                 bundle, target, conflict_phase(target, targets), bundle.manifest_id
             )
         if capability == "review" or (name in review_sources and target.get("implementation")):
+            by_target[scope, name, OWNER_CI_WAKE] = OwnerCIWakePolicy.bind(bundle, target)
             by_target[scope, name, REACTOR] = ReviewReactor.bind(bundle, target)
             publication = bind_publication(bundle, target)
             by_target[scope, name, PUBLICATION] = publication
@@ -444,7 +447,7 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     slot = observation.get("decision_slot", "turn")
                     if not isinstance(slot, str) or not slot:
                         raise ValueError("invalid recorded decision slot")
-                    function = slot in (CONTINUATION, PUBLICATION)
+                    function = slot in (CONTINUATION, PUBLICATION, OWNER_CI_WAKE)
                     if function:
                         args, start, before = [], None, observation["outcome"]
                     else:
@@ -468,7 +471,7 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         decision_slot=slot, target=target, target_scope=list(scope) if scope is not None else None
                     )
                     continuation = None
-                    if function or slot == "landing":
+                    if slot in (CONTINUATION, PUBLICATION, "landing"):
                         # Publication revisions are applied bundles; continuation
                         # revisions are PR heads. A shared entity identifies the turn.
                         stream = (row.watch_id, row.entity_key)
@@ -506,6 +509,12 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                                 **key, "reason": "candidate has no matching declared scope/target/decision slot",
                             })
                         continue
+                    elif isinstance(policy, OwnerCIWakePolicy):
+                        if observation.get("version") != 2 or "receipt" not in observation:
+                            raise _UnavailableObservation("missing owner CI wake facts or host receipt")
+                        after = policy.evaluate(observation["facts"])
+                        key.update(before_policy=observation["policy"], after_policy=policy.definition,
+                                   recorded_receipt=observation["receipt"])
                     elif isinstance(policy, (PublicationPolicy, ContinuationPolicy, StatusPolicy, VerdictPolicy)):
                         if not function:
                             raise _UnavailableObservation("candidate requires a review function receipt")
