@@ -11,7 +11,9 @@ exported to [github.com/tirefireind/firestorm](https://github.com/tirefireind/fi
 along with the query modules and chart bundle that Bazel generates. The
 `bazel run` commands below work only in the monorepo. Firestorm runs from a
 checkout and expects [tattle](https://github.com/tirefireind/tattle) checked out
-beside it. It also needs Node on `PATH`:
+beside it. It also needs Node 24.2 or newer on `PATH`: tattle's Pi package and
+`tattlectl` are TypeScript that Node runs directly, and an older Node can't run
+them, so the tests that drive them fail:
 
 ```sh
 git clone https://github.com/tirefireind/firestorm
