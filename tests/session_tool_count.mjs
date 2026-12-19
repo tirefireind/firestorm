@@ -44,15 +44,18 @@ class Element {
   get nextElementSibling() {
     return this.parent.children[this.parent.children.indexOf(this) + 1];
   }
+  get parentNode() { return this.parent; }
   insertBefore(child, before) {
+    // As in a browser, inserting a node already in the tree moves it (and a focused control in it loses focus).
+    if (child.parent) { child.parent.children.splice(child.parent.children.indexOf(child), 1); child.moves = (child.moves ?? 0) + 1; }
     const index = before === null ? this.children.length : this.children.indexOf(before);
     assert.notEqual(index, -1, 'insertion anchor must be a child of the log');
     child.parent = this;
     this.children.splice(index, 0, child);
   }
   append(...children) { for (const child of children) this.insertBefore(child, null); }
-  remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); }
-  replaceChildren() { this.children = []; }
+  remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = undefined; }
+  replaceChildren() { for (const child of this.children) child.parent = undefined; this.children = []; }
   addEventListener(name, listener) { this.listeners[name] = listener; }
   setAttribute(name, value) { this.attributes[name] = value; }
   getAttribute(name) { return this.attributes[name]; }
@@ -83,15 +86,15 @@ for (const [, id, data] of html.matchAll(/<script id="([\w-]+)" type="applicatio
 }
 const log = get('events');
 const count = get('tool-count');
-const pending = get('pending-tools');
 const mode = get('tools-mode');
 get('session-pane').querySelector = selector => get(selector.slice(1));
 assert.match(
   html,
-  /<div id="events"[^>]*>(?:(?!<\/div>).)*<details id="tool-count"[^>]*><\/details>\s*<div id="pending-tools"[^>]* hidden><\/div>\s*<div id="pending-sends"[^>]*><\/div>\s*<p id="composer-status"[^>]*><\/p>\s*<\/div>/s,
-  'the count, hidden pending calls, ghosted sends and notices belong at the end of the chat log',
+  /<div id="events"[^>]*>(?:(?!<\/div>).)*<details id="tool-count"[^>]*><\/details>\s*<div id="pending-sends"[^>]*><\/div>\s*<p id="composer-status"[^>]*><\/p>\s*<\/div>/s,
+  'the run going on, ghosted sends and notices belong at the end of the chat log',
 );
-log.append(get('load-earlier'), count, pending, get('pending-sends'), get('composer-status'));
+assert.doesNotMatch(html, /id="pending-tools"/, 'running calls are rows of the run going on, not a list of their own');
+log.append(get('load-earlier'), count, get('pending-sends'), get('composer-status'));
 assert.match(html, /<form id="composer" class="chat-input composer-box drop-zone">\s*<div id="attachment-tray"[^>]* hidden><\/div>\s*<div class="slash-composer">\s*<textarea id="reply"/);
 assert.doesNotMatch(html, /id="drop-zone"/);
 const composer = get('composer');
@@ -191,14 +194,19 @@ new Function(
 
 function expectCount(expected) {
   assert.equal(count.hidden, expected === null);
-  if (expected !== null) assert.equal(count.children[0].textContent, expected);
-  assert.equal(log.children.at(-4), count);
+  if (expected instanceof RegExp) assert.match(count.children[0].textContent, expected);
+  else if (expected !== null) assert.equal(count.children[0].textContent, expected);
+  assert.equal(log.children.at(-3), count, 'the run going on stays after new log entries');
   assert.equal(log.children.filter(el => el === count || el.id === 'tool-count').length, 1);
 }
+// The open line's list: the run's finished calls, then its running ones, oldest first, each a live row.
+const countList = () => count.children[1]?.children ?? [];
+const liveRows = () => countList().filter(row => row.classList.contains('live-call'));
 function expectPending(...ids) {
-  assert.equal(log.children.at(-3), pending, 'pending calls remain after new log entries');
-  assert.equal(pending.hidden, ids.length === 0);
-  assert.deepEqual(pending.children.map(line => line.dataset.toolCallId), ids);
+  assert.deepEqual(liveRows().map(row => row.dataset.toolCallId), ids);
+  assert.equal(count.classList.contains('live'), ids.length > 0, 'the line flashes while a call runs');
+  const rows = countList();
+  assert.deepEqual(rows.slice(rows.length - ids.length), liveRows(), 'running calls float to the foot of the list');
 }
 const changeMode = value => { mode.value = value; mode.listeners.change(); };
 let seq = JSON.parse(get('initial-events').textContent).at(-1).seq;
@@ -212,7 +220,8 @@ const assistantLink = log.children.find(el => el.classList.contains('msg-assista
 assert.equal(assistantLink.href, 'https://firestorm.test/conversations/other');
 assert.equal(assistantLink.target, undefined, 'internal links navigate in the same document');
 assert.equal(assistantLink.listeners.click, undefined);
-expectCount('Ran 2 commands'); // Replay counts both normal and compacted starts, but not the one before the reply.
+// Replay counts both normal and compacted starts, but not the one before the reply; the one still running is named.
+expectCount(/^Ran 1 command · running bash \d+s$/);
 // That one keeps its own count where it ran, between its call and the reply that ended the run.
 const runs = () => log.children.filter(el => el.classList.contains('tool-run'));
 // A run's line stands at the start of its run; the entry that ended the run follows the run's calls.
@@ -221,8 +230,12 @@ const runLabels = () => runs().map(el => el.children[0].textContent);
 assert.deepEqual(runLabels(), ['Ran 1 command']);
 assert.ok(afterRun(runs()[0]).classList.contains('msg-assistant'));
 assert.ok(log.classList.contains('count-tools'), 'only Count mode shows the runs');
+count.open = true;
+count.listeners.toggle();
 expectPending('large');
-const [fold, cancel] = pending.children[0].children;
+assert.equal(countList().length, 2, 'the finished call, then the running one');
+assert.equal(countList()[0].children[0].textContent, 'tool');
+const [fold, cancel] = liveRows()[0].children;
 assert.equal(fold.tagName, 'details');
 assert.equal(fold.children[0].tagName, 'summary');
 assert.match(fold.children[0].textContent, /^bash · running /);
@@ -233,21 +246,34 @@ fold.open = true;
 await fold.listeners.toggle();
 assert.deepEqual(JSON.parse(fold.children[1].textContent), tool_start.args);
 for (const tick of intervals) tick();
-assert.deepEqual(pending.children[0].children, [fold, cancel]);
+assert.deepEqual(liveRows()[0].children, [fold, cancel]);
 assert.equal(fold.open, true);
+const largeRow = liveRows()[0], largeMoves = largeRow.moves ?? 0;
 send({type: 'tool_execution_start', toolName: 'read', toolCallId: 'live'});
-expectCount('Ran 3 commands');
+assert.equal(largeRow.moves ?? 0, largeMoves, 'a call that starts joins below without moving the others');
+expectCount(/^Ran 1 command · running bash \+1 \d+s$/);
 expectPending('large', 'live');
-assert.deepEqual(pending.children[0].children, [fold, cancel]);
-const liveFold = pending.children[1].children[0];
+assert.deepEqual(liveRows()[0].children, [fold, cancel]);
+const liveFold = liveRows()[1].children[0];
 liveFold.open = true;
 await liveFold.listeners.toggle();
 assert.deepEqual(JSON.parse(liveFold.children[1].textContent), {path: 'live.txt'});
+// Progress on a running call moves no row: a Cancel button focused in it keeps its focus.
+send({type: 'tool_execution_update', toolCallId: 'large'});
+assert.equal(largeRow.moves ?? 0, largeMoves, 'a progress event leaves the running rows where they are');
 receive({seq, type: 'tool_execution_start', toolCallId: 'live'}); // Reconnect replay is deduplicated.
 send({type: 'tool_execution_end', toolCallId: 'live'});
 expectPending('large');
+// The call that ended joins the finished rows, above the one still running; the open running row stays open.
+assert.equal(countList().length, 3);
+assert.equal(countList()[1].children[0].textContent, 'read');
+assert.equal(liveRows()[0].children[0], fold);
+assert.equal(fold.open, true);
+assert.equal(largeRow.moves ?? 0, largeMoves, 'the finished row goes in above the running one, which stays put');
 send({type: 'large_event', original_type: 'tool_execution_end', toolCallId: 'large', body_bytes: 70000, preview: 'output'});
 expectPending();
+expectCount('Ran 3 commands');
+assert.deepEqual(countList().map(row => row.children[0].textContent), ['tool', 'read', 'bash']);
 send({type: 'message_end', message: {role: 'assistant', content: [{type: 'toolCall', name: 'read'}]}});
 expectCount('Ran 3 commands'); // Neither tool ends nor tool-only assistant messages reset the count.
 changeMode('shown');
@@ -255,13 +281,16 @@ assert.ok(log.classList.contains('show-technical'));
 expectCount(null);
 send({type: 'tool_execution_start', toolCallId: 'shown'});
 send({type: 'tool_execution_update', toolCallId: 'shown'});
+// Shown has the calls inline: its line is only the running ones, for their time and Cancel.
+expectCount(/^Running Tool · \d+s$/);
 expectPending('shown');
+assert.equal(countList().length, 1);
 changeMode('hidden');
 assert.ok(!log.classList.contains('show-technical'));
 expectCount(null);
-assert.ok(pending.hidden);
+expectPending();
 changeMode('count');
-expectCount('Ran 4 commands');
+expectCount(/^Ran 3 commands · running Tool \d+s$/);
 expectPending('shown');
 send({type: 'tool_execution_end', toolCallId: 'shown'});
 send({type: 'delivery', status: 'accepted'}); // Delivery progress draws nothing, so it ends no run.
@@ -271,19 +300,39 @@ expectCount(null);
 assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands']);
 assert.equal(afterRun(runs()[1]).textContent, 'Reply rejected: runner refused');
 send({type: 'tool_execution_start', toolCallId: 'new-group'});
-expectCount('Ran 1 command');
+expectCount(/^Running Tool · \d+s$/);
+assert.equal(count.open, false, 'a new run starts closed');
+count.open = true;
+count.listeners.toggle();
+expectPending('new-group');
 send({type: 'message_update', assistantMessageEvent: {type: 'text_delta', delta: 'Live reply'}});
 assert.ok(count.previousElementSibling.classList.contains('msg-streaming'));
-expectCount(null);
+// The reply ends the run, but the call still running stays on the line at the foot.
+expectCount(/^Running Tool · \d+s$/);
 assert.equal(runs().at(-1).children[0].textContent, 'Ran 1 command');
 assert.ok(afterRun(runs().at(-1)).classList.contains('msg-streaming'));
 expectPending('new-group');
+const boundFold = liveRows()[0].children[0];
+boundFold.open = true;
 send({type: 'message_end', message: {role: 'assistant', content: 'Live reply'}});
-expectCount(null);
+expectCount(/^Running Tool · \d+s$/);
 assert.ok(afterRun(runs().at(-1)).classList.contains('msg-assistant'), 'the reply takes the stream\'s place');
 expectPending('new-group');
-send({type: 'agent_settled'});
+assert.equal(liveRows()[0].children[0], boundFold, 'the reply leaves the open running row where it is');
+// It ends after the reply closed the run it started in: the open row takes its result here, and the line stays,
+// until the director closes it.
+send({type: 'tool_execution_end', toolCallId: 'new-group', toolName: 'bash',
+  result: {content: [{type: 'text', text: 'built after the reply'}]}});
 expectPending();
+expectCount('Ran 1 command');
+assert.deepEqual(countList(), [boundFold], 'the same row, now finished');
+assert.equal(boundFold.open, true);
+assert.match(boundFold.children[1].textContent, /Output\nbuilt after the reply/);
+send({type: 'agent_settled'});
+expectCount('Ran 1 command');
+count.open = false;
+count.listeners.toggle();
+expectCount(null);
 changeMode('shown');
 send({type: 'tool_execution_start', toolCallId: 'hidden-by-message'});
 send({type: 'message_end', message: {role: 'user', content:
@@ -298,7 +347,7 @@ assert.deepEqual(links.map(a => [a.href, a.target, a.rel]), [
 ]);
 assert.ok(links.every(link => link.listeners.click === undefined));
 changeMode('count');
-expectCount(null);
+expectCount(/^Running Tool · \d+s$/); // Its run ended at the message; the call still runs.
 assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 1 command'], 'every mode counts runs');
 
 const earlier = get('load-earlier');
@@ -508,20 +557,25 @@ send({type: 'delivery', status: 'rejected', detail: 'Pi RPC command result recor
 assert.equal(queuedGhost.querySelector('.pending-label').textContent, 'Not sent · refused at delivery');
 assert.ok(queuedGhost.classList.contains('msg-error'));
 
-// A live run opened before its command finishes: the open row takes the command's output when it arrives, without
-// being redrawn (and closed) or needing a close and reopen.
+// A live run opened before its command finishes: the command's row, opened while it runs, becomes its finished row
+// in place when it ends, still open, and takes the output without being redrawn (and closed) or a close and reopen.
+send({type: 'tool_execution_end', toolCallId: 'hidden-by-message'});
+send({type: 'message_end', message: {role: 'assistant', content: 'Next.'}});
 changeMode('count');
 send({type: 'tool_execution_start', toolCallId: 'live-output', toolName: 'bash', args: {command: 'ls'}});
 count.open = true;
 count.listeners.toggle();
-const liveRow = count.children.find(el => el.className === 'log-summary-list').children.at(-1);
-assert.equal(liveRow.children[0].textContent, 'bash');
-assert.doesNotMatch(liveRow.children[1].textContent, /Output/);
+expectPending('live-output');
+const liveRow = liveRows()[0].children[0];
+assert.match(liveRow.children[0].textContent, /^bash · running /);
+liveRow.open = true;
 send({type: 'tool_execution_end', toolCallId: 'live-output', toolName: 'bash', isError: true,
   result: {content: [{type: 'text', text: 'ls: cannot open directory'}]}});
-assert.ok(count.children.find(el => el.className === 'log-summary-list').children.includes(liveRow), 'the same row stays open');
+expectPending();
+assert.deepEqual(countList(), [liveRow], 'the same row stays, now among the finished');
+assert.equal(liveRow.open, true);
 assert.equal(liveRow.children[0].textContent, 'bash · failed');
-assert.match(liveRow.children[1].textContent, /Output\nls: cannot open directory/);
+assert.match(liveRow.children[1].textContent, /Arguments\n\{\n  "command": "ls"\n\}\n\nOutput\nls: cannot open directory/);
 
 // Closing and reopening the live run's line keeps its list (no second set of rows); when the run ends, its rows are
 // let go, so a late result for one of its calls no longer reaches a row nobody can see.
