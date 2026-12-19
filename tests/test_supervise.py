@@ -325,6 +325,7 @@ def test_web_apex_dispatches_the_full_initial_message_on_its_first_tick(tmp_path
         response = client.post("/api/agents", json={"mode": "summit", "task": message})
     assert response.status_code == 200, response.text
     [launch] = launched
+    assert launch["unsandboxed"] is True
     assert rig.runners.prompts[launch["activation_id"]] == message
     assert "director's Apex session" in launch["system_prompt"]
     assert message not in launch["system_prompt"]
@@ -2908,14 +2909,15 @@ def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard
     head = rig.start()
     rig.ask(head, "spawn_supervisor", name="ledgers", title="Build the ledgers", goal="Build every missing ledger.")
     rig.tick(60)
+    assert rig.runners.launched[0]["unsandboxed"] is True
     child = rig.web.storm_configuration("sv-ledgers")
     assert child["revision"] == 1 and child["options"]["parent"] == "sv-netauth"
     assert "/docs/book" in child["options"]["readable"]  # it reads what its parent reads
     under = rig.make("sv-ledgers")
     rig.tick(70, service=under)
-    [child_head] = [
-        launch["activation_id"] for launch in rig.runners.launched if launch["task_ref"] == "goal:sv-ledgers"
-    ]
+    [child_launch] = [launch for launch in rig.runners.launched if launch["task_ref"] == "goal:sv-ledgers"]
+    assert not child_launch.get("unsandboxed")
+    child_head = child_launch["activation_id"]
     assert "You answer to the prime sv-netauth" in rig.runners.prompts[child_head]
     rig.ask(child_head, "finish", summary="All four ledgers exist.")
     rig.tick(80, service=under)

@@ -982,6 +982,9 @@ def test_apex_close_requires_an_idle_child_unless_forced(tmp_path: Path) -> None
     [child] = [c["id"] for c in rig.web.conversations() if c["id"] not in {apex, other}]
     rig.tick(2, service=rig.make(child))
     [sid] = rig.web.active_conversation_sessions(child)
+    [apex_launch, child_launch] = rig.runners.launched
+    assert apex_launch["unsandboxed"] is True
+    assert child_launch["role"] == "implementer" and not child_launch.get("unsandboxed")
 
     rig.ask(head, "close_conversation", job=child)
     rig.ask(head, "close_conversation", job=apex, force=True)

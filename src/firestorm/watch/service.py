@@ -927,6 +927,7 @@ class WatchService:
         resume: tuple[str, str] | None = None,
         start_idle: bool = False,
         role: str | None = None,
+        unsandboxed: bool = False,
         actor_override: dict[str, Any] | None = None,
         model_override: dict[str, str] | None = None,
         compact_at_tokens: int | None = None,
@@ -1069,6 +1070,7 @@ class WatchService:
                 pi=self.pi,
                 role=role,
                 task_ref=task_ref,
+                **({"unsandboxed": True} if unsandboxed else {}),
                 model_config={
                     key: actor[key]
                     for key in ("template", "provider", "model", "thinking", "parameters", "budget", "tool_timeouts")

@@ -250,6 +250,7 @@ class ActivationManager:
         readable_paths: Sequence[Path] = (),
         forge_file: Path | None = None,
         local_only: bool = False,
+        unsandboxed: bool = False,
         ledger_home: Path | None = None,
         ci_diagnostics: bool = False,
         agent_id: str | None = None,
@@ -268,6 +269,8 @@ class ActivationManager:
         self.tmux.session_name(activation_id)  # validate before deriving any filesystem path
         if role not in RUNNER_ROLES:
             raise ValueError("invalid activation role")
+        if unsandboxed and (role not in {"supervisor", INTERACTIVE_IMPLEMENTER} or local_only or text_only):
+            raise ValueError("only a director's head can run unsandboxed")
         if text_only and (
             role != "supervisor"
             or any((readable_paths, forge_file, ledger_home, ci_diagnostics, actions_manifest, skill_paths))
@@ -464,8 +467,12 @@ class ActivationManager:
             command.append("--resume-runner")
         if start_idle:
             command.append("--start-idle")
+        if unsandboxed:
+            command.append("--unsandboxed")
         if not text_only:
             tools = ROLE_TOOLS[role]
+            if unsandboxed and role == "supervisor":
+                tools += ",bash"
             if role in {"critic", "supervisor", "mender", INTERACTIVE_IMPLEMENTER}:
                 tools += ",checkpoint,rewind"
             if role in {"critic", "mender", INTERACTIVE_IMPLEMENTER}:
