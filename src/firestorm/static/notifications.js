@@ -156,7 +156,10 @@
   const sidebar = document.querySelector('.sidebar-projects[data-refresh]');
   window.liveFeed(sidebar ? '/ws/notifications?sidebar=1' : '/ws/notifications', {
     message: packet => {
-      if (packet.type === 'notifications') render(packet.items);
+      if (packet.type === 'notifications') {
+        window.FirestormVersion?.heard(packet.version);  // static/version.js: reload a page the console has outgrown.
+        render(packet.items);
+      }
       else if (packet.type === 'sidebar_changed') window.dispatchEvent(new Event('firestorm:sidebar'));
     },
   });

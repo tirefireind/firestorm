@@ -164,6 +164,27 @@ ol {
   border: 0;
 }
 
+/* The console was updated under an open page that holds unsent work (static/version.js): say so, at the top, over
+   everything, until the page reloads. Not at the foot, where the composer holding that work is. */
+.update-notice {
+  position: fixed;
+  inset: calc(.75rem + env(safe-area-inset-top)) 1rem auto 1rem;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .75rem;
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: .6rem .9rem;
+  border: 1px solid var(--tfi-blue, #2563eb);
+  border-radius: 8px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+  box-shadow: 0 4px 16px rgb(0 0 0 / .25);
+  font-size: .85rem;
+}
+
 /* Sheets (static/sheets.js) — the bell's notifications, the gear's page controls, anything a
    button opens. On a phone every one drops from under the bar (or its button: --sheet-top) over a
    dimmed page, which a tap puts away; wider screens keep each sheet's own popover styling. */
