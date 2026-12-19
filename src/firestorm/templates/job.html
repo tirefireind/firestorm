@@ -497,7 +497,7 @@ slip.addEventListener('submit',async event=>{
   try{
     const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/ledgers/${encodeURIComponent(data.get('ledger'))}/items`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({item:data.get('item'),done:data.get('done'),depends,note:data.get('note')})});
     const result=await response.json();if(!response.ok)throw new Error(result.error||'not slipped');
-    slipStatus.textContent=`Queued ${data.get('item')} on ${data.get('ledger')}.`;slip.elements.item.value='';slip.elements.done.value='';slip.elements.depends.value='';slip.elements.note.value='';refresh();
+    slipStatus.textContent=`Queued ${data.get('item')} on ${data.get('ledger')}.`;slip.elements.item.value='';slip.elements.done.value='';slip.elements.depends.value='';slip.elements.note.value='';slip.elements.ledger.defaultValue=slip.elements.ledger.value;refresh();
   }catch(error){slipStatus.textContent=`Could not slip it: ${error.message}`}
 });
 })();

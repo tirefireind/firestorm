@@ -6,7 +6,7 @@
 {% set cs_word = {'xhigh': 'x-high'}.get(cs_effort, cs_effort) if cs_effort else none %}
 {% set cs_presets = [100000, 150000, 200000, 300000, 400000, 500000, 750000] %}
 <button type="button" class="chat-settings-open" title="{% if cs_model %}{{ cs_model.provider }}/{{ cs_model.model }}{% if cs_effort %} · {{ 'extra high' if cs_effort == 'xhigh' else cs_effort }} effort{% endif %} · {% endif %}{{ 'compacts past %dK tokens'|format(cs_compact // 1000) if cs_compact else 'Pi decides when to compact' }}"><span id="chat-model" class="chat-model" aria-live="polite">{% if cs_model %}{{ cs_model.model }}{% if cs_word %} · {{ cs_word }}{% endif %}{% else %}Model{% endif %}</span><span class="chat-settings-caret" aria-hidden="true">▾</span></button>
-<div class="chat-settings" role="group" aria-label="Model, effort and compaction" data-live="{{ 'none' if cs_live is none else cs_live|lower }}" hidden>
+<div class="chat-settings" role="group" aria-label="Model, effort and compaction" data-live="{{ 'none' if cs_live is none else cs_live|lower }}"{% if cs_live %} data-applies-at-once{% endif %} hidden>
   <label>Model
     <select name="model" aria-label="Model and provider"{% if cs_live == false %} disabled{% endif %}>
       {% if cs_model %}<option value="{{ cs_model.provider }}/{{ cs_model.model }}" selected>{{ cs_model.provider }}/{{ cs_model.model }}</option>{% else %}<option value="" selected disabled>Not reported yet</option>{% endif %}
