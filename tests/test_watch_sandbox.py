@@ -29,6 +29,10 @@ from firestorm.store import Store
 from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.forgejo import parse_pull
 
+# Reads the monorepo itself through Bazel's runfiles, so it has nothing to check
+# in Firestorm's exported repo.
+_MONOREPO = pytest.mark.skipif("TEST_SRCDIR" not in os.environ, reason="needs the monorepo's Bazel runfiles")
+
 FAKE_PI = Path(__file__).with_name("fake_pi.py")
 IDENTITY = ("-c", "user.name=Firestorm", "-c", "user.email=firestorm@example.invalid")
 DRM_SYSFS = ("/sys/class/drm", "/sys/dev/char", "/sys/devices", "/sys/bus/pci")
@@ -44,6 +48,7 @@ def _mock_sysfs(monkeypatch: pytest.MonkeyPatch, paths: tuple[str, ...]) -> None
     monkeypatch.setattr(Path, "exists", path_exists)
 
 
+@_MONOREPO
 @pytest.mark.parametrize("source", [None, "", "explicit"])
 def test_repo_bazel_resolves_source_from_the_launcher_when_unset(tmp_path: Path, source: str | None) -> None:
     runfiles = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]

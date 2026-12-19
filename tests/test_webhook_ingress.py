@@ -30,6 +30,11 @@ from firestorm.watch.web import watch_routes
 from firestorm.watch.webhook import authorized
 from firestorm.watch.webhook_service import WebhookService
 
+
+# Reads the monorepo itself through Bazel's runfiles, so it has nothing to check
+# in Firestorm's exported repo.
+_MONOREPO = pytest.mark.skipif("TEST_SRCDIR" not in os.environ, reason="needs the monorepo's Bazel runfiles")
+
 FORGE = "https://forge.test"
 FLOW = """
 def receive(ctx):
@@ -170,6 +175,7 @@ def test_native_forgejo_signatures_commit_one_receipt(tmp_path: Path, monkeypatc
             assert (receipt.id, receipt.payload) == (accepted.json()["event_id"], body)
 
 
+@_MONOREPO
 def test_source_stormfile_binds_forgejo_without_provisioning_the_web_secret(tmp_path: Path) -> None:
     root = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
     bundle = build_stormfile(root / ".firestorm" / "Stormfile")
