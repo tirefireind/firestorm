@@ -1,31 +1,51 @@
-# Firestorm deployment snapshots
+# Example storms
 
-These are inputs to installed bundles, not test fixtures. Keep the
-filenames: the module name is part of the manifest digest. The matching
-Firestorm evaluator and packaged definitions matter too.
+Two Stormfiles to start from. Both describe the same made-up repository,
+`example/widget` on `forge.example.com`.
 
-- [source-review.Stormfile](source-review.Stormfile) — `arrdem/source`,
-  built with r204 (`358afe850`), manifest
-  `sha256:fd73ed6b91b7899ef4a2ef0e1e1c36cb07a4749e13dad5f7fabed7904de234c1`.
-  The standing reviewer handled review, repair, topic rebase and squash into
-  `arrdem/firestorm-review`. That integration branch was deleted after #1074;
-  this is the historical policy, **not** authority to land into trunk.
-- [contact-light.Stormfile](contact-light.Stormfile) — `contact-light/source`,
-  built with r208 (the tree of `942d4902b`), manifest
-  `sha256:d7732bd8aab2a379c7af1f883b00d2269dd3c0b1b9077ba4187dd0690b11784b`.
-  The standing reviewer and the `cl-prime` template are distinct. The
-  `sv-ktf` invocation needs both `mend` and `rebase` attached; check the job's
-  effective settings, not just its template. This baseline uses director
-  landing. It is not evidence of autonomous trunk delivery.
+| File | What it runs |
+| --- | --- |
+| [review.Stormfile](review.Stormfile) | One review watch. An agent reviews each open pull request updated in the last two days (`active_within`) and posts the verdict as a forge review. Nothing is committed, rebased or merged. |
+| [full.Stormfile](full.Stormfile) | Review, rebase, task and watchdog watches, coordinated by a `prime`. Start a storm from the prime with a goal: it splits the goal into tasks, and agents open pull requests, answer review and rebase them. The prime decides when each one merges. |
 
-- [source-working.Stormfile](source-working.Stormfile) — `arrdem/source`,
-  built with r212 (`5867c774f`), manifest
-  `sha256:b854fb1d30e6e1a3815f682ae138716c2092c02dcc95f26fb05b568d98ad355e`.
-  The audit prime delegates delivery to the same standing watch that publishes
-  review and readiness. Only `arrdem/sv-andromalius-97a5-review-logic` is a
-  squash destination. Do not use the repository-default merge style or grant
-  trunk access when adapting this to a different working branch.
+Start with `review.Stormfile`. Move to the full set once you trust its reviews.
 
-Check each file individually with `firestorm-bundle check <file>`. All use
-host credential references, not credential values. The Contact Light mounts
-are specific to this installation. No snapshot auto-activates on checkout.
+## Adapting one
+
+1. Copy it into your repository as `.firestorm/Stormfile` and set the project's
+   Stormfile path to `.firestorm` in the console. Firestorm reads it from the
+   trusted ref, so it takes effect once it is merged there.
+2. Replace the `storm.repo` fields with your forge, repository, clone URL and
+   protected branch. In the full set the repository is `FORGE_REPO`.
+3. Create the forge accounts. The reviewer needs to post reviews. In the full
+   set, the author also needs to push branches and open pull requests. Keep the
+   two separate so no agent reviews its own work.
+4. Put the tokens on the host under the names given to `storm.env_secret`, or
+   switch to `storm.onepassword("op://vault/item/field")`. A bundle stores only
+   the reference. Applying it fails if one doesn't resolve on the host, except
+   the webhook secret, which the console reads when a delivery arrives.
+5. Set each `storm.model` to a model your runners serve.
+6. In the full set, point `DOCS` at a real directory or remove it, change
+   `storm.skill` to a file in your repository, and add a Forgejo repository hook
+   at `/api/webhooks/<owner>/<repo>/forgejo` on the console with the same
+   secret.
+
+Check a file before committing it:
+
+```sh
+bazel run //projects/firestorm:firestorm-bundle -- check "$PWD/.firestorm/Stormfile"
+```
+
+`check` evaluates the file without network access and without reading any
+secret. It lists every problem and exits 1 if it finds any.
+
+## Where the details are
+
+- [docs/storms.md](../docs/storms.md): the Starlark API, every constructor and
+  rule attribute, parameters that can be changed at runtime, and custom review
+  workflows.
+- [docs/watches.md](../docs/watches.md): what each watch does on the forge,
+  turns, holds and landing.
+- [prompts](../src/firestorm/templates/prompts): the packaged templates that
+  `storm.prompt` names. A file at the same path beside your Stormfile takes
+  their place.

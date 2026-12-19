@@ -54,8 +54,8 @@ The [`//projects/firestorm/starlark` Bazel package](../starlark/BUILD.bazel) own
 charts, preludes, and flows. Its `firestorm_starlark/` directory is a Python resource namespace
 shared by Bazel runfiles and the Firestorm wheel. The physical path is not a Stormfile load label:
 continue to use `@firestorm//defs:<file>` or the existing `//projects/firestorm/defs:<file>` alias.
-Installed bundles replay the sources captured in their manifests. The historical deployment
-snapshots in [`storms/`](../storms/) are not inputs to the shipped resource package.
+Installed bundles replay the sources captured in their manifests. The example Stormfiles in
+[`storms/`](../storms/) are not inputs to the shipped resource package; copy one to start.
 See [Testing Firestorm Starlark](../starlark/testing/README.md) for Bazel imports and ordered scenario replay.
 
 ### Evaluation & Content-Addressed Bundles
@@ -119,7 +119,8 @@ value; if trunk relaxes the constraints again, an unexpired override can take ef
 
 ### Four-Section `Stormfile` Layout
 
-Every `Stormfile` reads top-to-bottom in four flat sections:
+Every `Stormfile` reads top-to-bottom in four flat sections. [`storms/full.Stormfile`](../storms/full.Stormfile)
+is a complete example.
 
 ```python
 # 1. Loads (Bazel-style labels: //projects/firestorm/defs:*, //pkg:file, or :file)
@@ -127,22 +128,22 @@ load("//projects/firestorm/defs:minions.star", "mend_minion", "prime", "rebase_m
 
 # 2. Repositories, Mounts & Identities
 REPO = storm.repo(
-    name = "contact-light",
-    forge = "https://git.tirefireind.us",
-    repo = "contact-light/source",
-    clone = "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
-    trusted_ref = "trunk",
+    name = "widget",
+    forge = "https://forge.example.com",
+    repo = "example/widget",
+    clone = "ssh://git@forge.example.com/example/widget.git",
+    trusted_ref = "main",
 )
-DOCS = storm.mount("/home/user/Documents/hobby/contact-light/docs", read_only = True)
+DOCS = storm.mount("/srv/widget/design-docs", read_only = True)
 AUTHOR = storm.identity(
-    login = "claude",
-    token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"),
-    name = "claude",
-    email = "claude@claude.ai",
+    login = "widget-bot",
+    token = storm.env_secret("WIDGET_AUTHOR_TOKEN"),
+    name = "widget-bot",
+    email = "widget-bot@example.com",
 )
 REVIEWER = storm.identity(
-    login = "claude-reviewer",
-    token = storm.env_secret("FIRESTORM_REVIEWER_TOKEN"),
+    login = "widget-reviewer",
+    token = storm.env_secret("WIDGET_REVIEWER_TOKEN"),
 )
 
 # 3. Actor Bundles (Versioned Persona + Model Tier + Secret Env + Budgets)
@@ -151,7 +152,7 @@ critic_bundle = storm.actor(
     role = "critic",
     model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
     template = storm.prompt("prompts/critic.md.j2"),
-    skill = storm.skill(REPO, ".claude/skills/pr-review/SKILL.md"),
+    skill = storm.skill(REPO, "docs/review-checklist.md"),
     budget = storm.budget(elapsed = duration.hours(2)),
     timeouts = {"default": duration.minutes(30), "bash": duration.minutes(15)},
 )
@@ -161,7 +162,7 @@ implementer_bundle = storm.actor(
     role = "mender",
     model = storm.model("openai/gpt-6.1-sol", thinking = "high", tier = "workhorse"),
     template = storm.prompt("prompts/implementer.md.j2"),
-    env = {"EMB_TOKEN": storm.onepassword("op://vault/item/field")},
+    env = {"EMBEDDINGS_TOKEN": storm.onepassword("op://vault/item/field")},
     budget = storm.budget(elapsed = duration.hours(6)),
     timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
 )
@@ -175,28 +176,28 @@ prime_bundle = storm.actor(
 )
 
 # 4. Targets, Triggers & Single Terminal storm.apply([...])
-cl_rebase = rebase_minion(name = "cl-rebase", repo = REPO, identity = AUTHOR, sinbin_ledgers = [])
-cl_review = review_minion(name = "cl-review", repo = REPO, critic = critic_bundle, identity = REVIEWER, mounts = [DOCS])
-cl_tasks = mend_minion(name = "cl-tasks", repo = REPO, mender = implementer_bundle, identity = AUTHOR, review_ref = cl_review, rebase_ref = cl_rebase)
+widget_rebase = rebase_minion(name = "widget-rebase", repo = REPO, identity = AUTHOR, sinbin_ledgers = [])
+widget_review = review_minion(name = "widget-review", repo = REPO, critic = critic_bundle, identity = REVIEWER, mounts = [DOCS])
+widget_tasks = mend_minion(name = "widget-tasks", repo = REPO, mender = implementer_bundle, identity = AUTHOR, review_ref = widget_review, rebase_ref = widget_rebase)
 
-cl_prime = prime(
-    name = "cl-prime",
+widget_prime = prime(
+    name = "widget-prime",
     repo = REPO,
     head = prime_bundle,
-    minion_ref = cl_tasks,
-    review_ref = cl_review,
-    rebase_ref = cl_rebase,
+    minion_ref = widget_tasks,
+    review_ref = widget_review,
+    rebase_ref = widget_rebase,
     mounts = [DOCS],
     allocation = storm.allocation(4, implementer = 4, finisher = 2, prime = 1),
 )
 
 storm.apply([
     storm.flowset(
-        name = "contact-light",
-        flows = [cl_rebase, cl_review, cl_tasks, cl_prime],
+        name = "widget",
+        flows = [widget_rebase, widget_review, widget_tasks, widget_prime],
         triggers = [
             storm.trigger(
-                target = cl_review,
+                target = widget_review,
                 source = source.forgejo_pulls(REPO, REVIEWER, active_within = duration.hours(72)),
                 on = [storm.timer(duration.minutes(5)), storm.webhook(REPO, ["pull_request", "pull_request_sync"])],
             ),
@@ -260,9 +261,8 @@ Load these constructors from `//projects/firestorm/defs:minions.star`.
 #### Visible Forgejo holds for mender follow-ups
 
 The default follow-up lease is local to Firestorm. To require a Forgejo `wip` label
-during Contact Light task follow-ups, add `visible_follow_up_hold = True` to
-the `mend_minion(name = "cl-tasks", ...)` declaration in Contact Light’s
-`Stormfile`. It uses `hold_label` (default `"wip"`), which must already be a
+during task follow-ups, add `visible_follow_up_hold = True` to the
+`mend_minion(...)` declaration. It uses `hold_label` (default `"wip"`), which must already be a
 repository label writable by the minion’s existing identity. No reviewer
 configuration or merge gate changes are needed.
 
@@ -282,7 +282,7 @@ minion’s identity to add an out-of-band hold during acquisition.
 
 #### Auto-merge into integration branches
 
-A review minion can set `auto_merge_bases = ["arrdem/integration"]` to opt in
+A review minion can set `auto_merge_bases = ["integration"]` to opt in
 specific branches. The default is no auto-merge, and `auto_merge_method` defaults
 to `"squash"`. Firestorm refuses `trunk` and the repository's `trusted_ref` even
 if listed explicitly. A separate [protected landing decision](watches.md#operator-only-trunk-squash-handoff)
@@ -302,7 +302,7 @@ conversation if it has no other open PR in the repository.
 
 #### Catching up approved task branches after a trusted-base fix
 
-A prime can opt specific invocations into `catch_up_jobs = ["sv-ktf"]` alongside
+A prime can opt specific invocations into `catch_up_jobs = ["widget-goal"]` alongside
 `rebase_ref`. New jobs on that list attach both mend and rebase. For an existing
 job, verify the actual attachments and use `attach_minion rebase` if missing:
 a template reference alone does not change an existing job's minion set.
@@ -355,7 +355,7 @@ references `catch_up_v2` explicitly.
 
 #### Host auto-rebase into integration branches
 
-Set `auto_rebase_bases = ["arrdem/integration"]` on a review minion to opt in
+Set `auto_rebase_bases = ["integration"]` on a review minion to opt in
 for a subset of its `auto_merge_bases`. The default is off. A clean PR can keep
 its head and follow the normal review, CI, acceptance and merge path when the
 base advances. In particular, opting in does not require a clean PR to be
@@ -488,7 +488,7 @@ receiver history and attempt ceiling before sending a replacement command.
 
 A `review_minion` can use a public Starlark `workflow` function in place of a single critic.
 The admission chart uses the rule's review policy. The workflow selects reviewers, combines
-their results, and decides what to publish. Replace `cl_review` in the example above with these
+their results, and decides what to publish. Replace `widget_review` in the example above with these
 actor and target declarations.
 
 ```python
@@ -506,8 +506,8 @@ schema = storm.actor(
     template = storm.prompt("reviewers/schema.md.j2"),
 )
 
-cl_review = review_minion(
-    name = "cl-review",
+widget_review = review_minion(
+    name = "widget-review",
     repo = REPO,
     identity = REVIEWER,
     workflow = storm.function("//projects/firestorm/defs:review.star", "review_workflow"),
@@ -807,7 +807,7 @@ The external MCP server for Apex agents and human directors is repository-scoped
 | `close_conversation` (also `conversation_close`) | Close an idle conversation started by this Apex. Use `force` to close a busy child; it does not bypass ownership. |
 | `conversation_steer` | Queue a director message or respond to a conversation's consultation. |
 | `storm_inspect` | Full storm dossier: configuration, active sessions, open consultations, 24h `prime_duty`, `hotspots`, and AST-derived `statechart_dot`. |
-| `watches_inspect` | Inspect standing watches (`cl-review`, `cl-mend`, `cl-isolated`, `cl-deliver`), admission queue, or trigger an immediate sweep. |
+| `watches_inspect` | Inspect standing watches and the admission queue, or trigger an immediate sweep. |
 | `instance_policy` | Read or revise the instance-wide `instance.star` capacity/cost/priority policy. |
 | `consultations_list` / `consultation_inspect` | List consultations (filterable by `job_id` and `state`) and read full options, message history, and decisions. |
 | `storm_plan_read` / `storm_plan_write` | Read the Tattle plan graph at its current cursor or append/claim/complete/block/release items idempotently. |

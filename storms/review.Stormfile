@@ -1,0 +1,57 @@
+# The smallest useful storm: one agent reviews every open pull request.
+load("@firestorm//defs:minions.star", "review_minion")
+
+REPO = storm.repo(
+    name = "widget",
+    forge = "https://forge.example.com",
+    repo = "example/widget",
+    clone = "ssh://git@forge.example.com/example/widget.git",
+    trusted_ref = "main",
+)
+
+# The forge account the reviews are posted as. The token is resolved on the host
+# when the bundle is applied; it never appears in the bundle.
+REVIEWER = storm.identity(
+    login = "widget-reviewer",
+    token = storm.env_secret("WIDGET_REVIEWER_TOKEN"),
+)
+
+critic = storm.actor(
+    name = "critic",
+    role = "critic",
+    model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/critic.md.j2"),
+    budget = storm.budget(elapsed = duration.hours(1)),
+    timeouts = {"default": duration.minutes(20), "bash": duration.minutes(15)},
+)
+
+review = review_minion(
+    name = "widget-review",
+    repo = REPO,
+    critic = critic,
+    identity = REVIEWER,
+    # Pull requests carrying one of these labels wait until it is removed.
+    hold_labels = ["wip", "do not merge"],
+    # Reviews running at once, and how long a pull request must sit unpushed first.
+    slots = 2,
+    quiet = duration.minutes(2),
+    # After this many change requests on one pull request, the watch hands it to a person.
+    max_change_requests = 3,
+)
+
+storm.apply([
+    storm.flowset(
+        name = "widget",
+        flows = [review],
+        triggers = [
+            storm.trigger(
+                target = review,
+                source = source.forgejo_pulls(REPO, REVIEWER, active_within = duration.days(2)),
+                on = [
+                    storm.timer(every = duration.minutes(5)),
+                    storm.webhook(REPO, events = ["pull_request", "pull_request_review"]),
+                ],
+            ),
+        ],
+    ),
+])
