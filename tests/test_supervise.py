@@ -278,7 +278,7 @@ def test_the_head_starts_on_its_goal_and_is_woken_never_nudged(tmp_path: Path):
     assert "only when a tracked ledger reaches zero" in prompt
     assert "its implementer claims it in its own name" in prompt and "Do not claim items on their behalf" in prompt
     assert "Name yours under arrdem/sv-netauth-" in prompt
-    assert prompt.index("strategic outcome") < prompt.index("tactical approach") < prompt.index("mechanical step")
+    assert "cold reader" in prompt and "who_acts" in prompt and "false binaries" in prompt
     assert f"{tmp_path / 'watch' / 'sv-netauth' / 'head'} is a checkout of trunk at {TRUNK}" in prompt
     # Settled is waiting: it is never nudged with a continuation nor given up on, however long it waits.
     # Settled with nothing of its own in flight, it is told so once, and only once.
@@ -3300,7 +3300,7 @@ def test_workflow_provisions_only_the_secrets_declared_for_a_role(tmp_path: Path
     }
     prompt = rig.runners.prompts[worker["activation_id"]]
     assert "saved-op-token" not in prompt
-    assert prompt.index("strategic outcome") < prompt.index("tactical approach") < prompt.index("mechanical step")
+    assert "cold reader" in prompt and "comparative tradeoffs" in prompt
 
 
 def _plan(tmp_path: Path, *lines: dict) -> None:

@@ -96,4 +96,4 @@ Finish by calling `firestorm_submit_repair` exactly once with span {{ span }} (y
 
 {% set render_pr = follow_up['pr'] if follow_up else '<pr>' %}If the change requires renders, inspect them before uploading with `fj pr attach {{ render_pr }} <files> --markdown`. Embed the returned Markdown with captions using `fj pr edit {{ render_pr }} --body-file <file>`.
 
-When reporting a blocker or asking for a decision, concisely state the strategic outcome, tactical approach, blocked mechanical step, alternatives considered, and your recommended action.
+When reporting a blocker or asking for a decision, verify your premise against live repo and CI state first, then concisely give a cold reader what is at stake, the concrete evidence, the realistic options with comparative tradeoffs and who acts, and your recommended path.
