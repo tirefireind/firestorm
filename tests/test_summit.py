@@ -622,6 +622,147 @@ def test_finish_refreshes_owned_pr_state_without_a_review_watch(tmp_path: Path, 
     assert rig.web.job(owner)["state"] == "done"
 
 
+def test_bounded_implementer_can_publish_but_has_no_apex_authority(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path)
+    apex = commands.create_agent(rig.web, task="Supervise.", mode="summit")["job_id"]
+    parent = rig.make(apex)
+    rig.tick(0, parent)
+    head = rig.runners.launched[-1]["activation_id"]
+    rig.ask(head, "start_conversation", mode="implementer", task="Fix one adapter.", bounded=True)
+    rig.tick(1, parent)
+    [job] = [c["id"] for c in rig.web.conversations() if c["id"] != apex]
+    assert json.loads(rig.web.q.conversation_launch(job_id=job).launch)["options"]["apex"] is False
+    assert not commands.job_settings(rig.web, job).apex
+    assert job not in rig.web.apex_jobs()
+
+    service = rig.make(job)
+    rig.tick(2, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    assert not rig.runners.launched[-1].get("unsandboxed")
+    prompt = rig.runners.prompts[sid]
+    assert "inspect your own conversation" in prompt
+    assert "steer storms across Firestorm" not in prompt
+    assert 'action="finish"' in prompt
+    with pytest.raises(ValueError, match="director's apex session"):
+        rig.ask(sid, "create_storm", name="unavailable", title="Unavailable", goal="Unavailable")
+    with pytest.raises(ValueError, match="director's apex session"):
+        rig.ask(sid, "start_conversation", mode="implementer", task="Unavailable")
+
+    runtime = app_module.Runtime.__new__(app_module.Runtime)
+    runtime.store = rig.web
+    runtime.driver_path = rig.dispatch_path
+    runtime.runner_root = tmp_path / "bridge"
+    token_path = runtime.runner_root / sid / "activation.token"
+    token_path.parent.mkdir(parents=True)
+    token_path.write_text("test-helper-token")
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    client = TestClient(app_module.app, headers={"Authorization": "Bearer test-helper-token"})
+    response = client.post("/api/agent/look", json={"activation_id": sid, "what": "self"})
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["job_id"] == job
+    for what, args in (("overview", {}), ("storm", {"job_id": "sv-netauth"}), ("sessions", {"job_id": apex})):
+        response = client.post("/api/agent/look", json={"activation_id": sid, "what": what, "arguments": args})
+        assert response.status_code == 403, response.text
+    response = client.post("/api/agent/bundles", json={"activation_id": sid, "action": "revise_capacity"})
+    assert response.status_code == 403
+    assert "capacity revisions require an apex session" in response.json()["error"]
+
+    branch = "arrdem/helper-adapter"
+    component_branch = "arrdem/helper-component"
+    rig.ask(sid, "create_branch", branch=branch)
+    rig.ask(sid, "create_branch", branch=component_branch)
+    rig.ask(sid, "set_title", title="Repair the adapter")
+    rig.tick(3, service)
+    assert rig.forgejo.branch_head(branch)
+    assert rig.web.job(job)["title"] == "Repair the adapter"
+    repo = service.config.repo
+    pr = pull(17, head_ref=branch, head_repo=repo, base_repo=repo)
+    rig.forgejo.pulls[17] = pr
+    rig.forgejo.pulls[18] = replace(pr, number=18, head_ref="arrdem/another-owners-branch")
+    rig.ask(sid, "register_pr", pr=17)
+    rig.ask(sid, "edit_pull", pr=17, title="Fix adapter compatibility")
+    rig.ask(sid, "edit_pull", pr=18, title="Must not edit another owner's PR")
+    rig.tick(4, service)
+    assert rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=17).owner_job_id == job
+    assert rig.forgejo.pulls[17].title == "Fix adapter compatibility"
+    assert rig.forgejo.pulls[18].title == pr.title
+    rig.forgejo.pulls[19] = replace(pr, number=19, base_ref=branch, head_ref=component_branch)
+    other = replace(pr, number=20, base_ref=branch, head_ref="arrdem/other-component")
+    rig.forgejo.pulls[20] = other
+    rig.web.register_pr_ownership(service.config.repo_key, other, "sv-netauth")
+    rig.ask(sid, "close_pull", pr=19, reason="Superseded by the integration PR.")
+    rig.ask(sid, "close_pull", pr=17, reason="Cannot close a trunk PR.")
+    rig.ask(sid, "close_pull", pr=20, reason="Cannot close another job's PR.")
+    rig.tick(5, service)
+    assert rig.forgejo.pulls[19].state == "closed"
+    assert rig.forgejo.pulls[17].state == "open"
+    assert rig.forgejo.pulls[20].state == "open"
+    rig.ask(sid, "finish", summary="Adapter fixed; tracked in #17.")
+    assert any(event["type"] == "conversation_finish_requested" for event in rig.web.events(sid))
+
+
+@pytest.mark.parametrize("mode", ["implementer", "summit"])
+def test_director_conversations_keep_apex(tmp_path: Path, mode: str) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, task="Oversee the project.", mode=mode)["job_id"]
+    assert commands.job_settings(rig.web, job).apex
+    assert job in rig.web.apex_jobs()
+    service = rig.make(job)
+    rig.tick(0, service)
+    assert rig.runners.launched[-1]["unsandboxed"]
+    if mode == "implementer":
+        assert "steer storms across Firestorm" in rig.runners.prompts[rig.runners.launched[-1]["activation_id"]]
+
+
+def test_summit_is_rejected_for_agent_delegation(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, apex=True)
+    head = rig.start()
+    with pytest.raises(ValueError, match="use investigate for read-only research"):
+        rig.ask(head, "start_conversation", mode="summit", task="Review the project.", bounded=True)
+    with pytest.raises(ValueError, match="use investigate for read-only research"):
+        commands.create_agent(rig.web, task="Review the project.", mode="summit", parent_job_id="sv-netauth")
+    assert not rig.web.conversations()
+
+
+@pytest.mark.parametrize(
+    "provenance",
+    [
+        {"started_by": "sv-netauth"},
+        {"parent_job_id": "sv-netauth"},
+        {"bounded": True},
+        {"started_by": commands.EXTERNAL_APEX, "parent_job_id": "sv-netauth"},
+        {"started_by": commands.EXTERNAL_APEX, "bounded": True},
+    ],
+)
+def test_reopening_a_legacy_delegated_conversation_does_not_restore_apex(tmp_path: Path, provenance: dict) -> None:
+    rig = Rig(tmp_path)
+    job = "conv-legacy-helper"
+    goal = "Finish the adapter."
+    options = commands._supervisor_options(
+        job_id=job, title=goal, goal=goal, project=rig.web.project("contact-light/source"),
+        minions=[], interactive=True, apex=True,
+    )
+    rig.web.register_conversation_config(job, goal, "implementer", options=options, defaults={}, **provenance)
+    # Seed the old launch shape directly, bypassing the current registration boundary.
+    launch = json.loads(rig.web.q.conversation_launch(job_id=job).launch)
+    assert launch["options"]["apex"] is False
+    launch["options"]["apex"] = True
+    with rig.web.q.transaction() as tx:
+        tx.update_conversation_launch(id=job, launch=json.dumps(launch))
+        tx.set_job_state(job_id=job, state="done")
+    assert rig.web.reopen_conversation(job)["state"] == "running"
+    assert not commands.job_settings(rig.web, job).apex
+    assert job not in rig.web.apex_jobs()
+    if provenance == {"bounded": True}:
+        with pytest.raises(ValueError, match="without a recorded delegator"):
+            rig.web.promote_conversation(job)
+    else:
+        rig.web.promote_conversation(job)
+        rig.web.demote_storm(job)
+        assert rig.web.conversation_configuration(job)["options"]["apex"] is False
+        assert not commands.job_settings(rig.web, job).apex
+
+
 def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     apex = commands.create_agent(rig.web, task="Supervise.", mode="summit")["job_id"]

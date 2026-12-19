@@ -414,7 +414,7 @@ def flow_rule(
 
     return instantiate
 
-def _flowset(name, flows, triggers, views, pipeline, legacy = False):
+def _assemble_bundle(name, flows, triggers, views, pipeline, legacy = False):
     built = []
     for flow in flows:
         for transform in pipeline:
@@ -427,10 +427,10 @@ def _flowset(name, flows, triggers, views, pipeline, legacy = False):
         for field, value in flow["attr"].items():
             for ref in (value if type(value) == "list" else [value]):
                 if type(ref) == "dict" and "ref" in ref and ref["ref"] not in names:
-                    fail("%s: %s refers to %s, which is not in flowset %s" % (flow["name"], field, ref["ref"], name))
+                    fail("%s: %s refers to %s, which is not in bundle %s" % (flow["name"], field, ref["ref"], name))
     for trigger in triggers:
         if trigger["target"] not in names:
-            fail("a trigger targets %s, which is not in flowset %s" % (trigger["target"], name))
+            fail("a trigger targets %s, which is not in bundle %s" % (trigger["target"], name))
     result = {
         "kind": "flowset",
         "name": name,
@@ -444,7 +444,7 @@ def _flowset(name, flows, triggers, views, pipeline, legacy = False):
 
 def flowset(name, flows, triggers = [], views = [], pipeline = []):
     """The flows applied together, each run through the pipeline's transforms in order."""
-    return _flowset(name, flows, triggers, views, pipeline)
+    return _assemble_bundle(name, flows, triggers, views, pipeline)
 
 def apply(flowsets):
     """What the instance runs: the Stormfile's one terminal declaration."""
@@ -553,4 +553,4 @@ def _legacy_rule(implementation, attrs, resources = {}, inputs = {}, key = None,
     return instantiate
 
 def _legacy_flowset(name, flows, triggers = [], views = [], pipeline = []):
-    return _flowset(name, flows, triggers, views, pipeline, legacy = True)
+    return _assemble_bundle(name, flows, triggers, views, pipeline, legacy = True)

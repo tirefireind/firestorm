@@ -20,7 +20,8 @@ _CONTRACTS = {
         "buckets", "reserved", "restated", "goal", "subgoals",
     }),
     "prime_conversation": ("parts/prime_conversation.md.j2", {
-        "kind", "repo", "checkout", "branch", "goal", "trusted_ref", "trusted_sha", "readable", "suggest_title", "local_only",
+        "kind", "repo", "checkout", "branch", "goal", "trusted_ref", "trusted_sha", "readable", "suggest_title",
+        "local_only", "director_access",
     }),
     "review_report": ("review_protocol.md.j2", set()),
 }

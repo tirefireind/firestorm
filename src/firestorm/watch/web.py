@@ -288,8 +288,10 @@ def watch_routes(
         own_conversation = store.conversation_for_job(own)
         if what == "self" and own_conversation:
             return JSONResponse({"ok": True, "result": {"role": _session["persona"], **own_conversation}})
-        if _session["persona"] == INTERACTIVE_IMPLEMENTER and not commands.job_settings(store, own).apex:
-            scope_error = {"error": "this implementer can only read its own conversation"}
+        if (own_conversation or _session["persona"] == INTERACTIVE_IMPLEMENTER) and not commands.job_settings(
+            store, own
+        ).apex:
+            scope_error = {"error": "this session can only read its own conversation"}
             if what in {
                 "sessions",
                 "ledgers",
@@ -464,6 +466,8 @@ def watch_routes(
         ):
             return JSONResponse({"error": "bundle revisions require a storm or Apex chat session"}, status_code=403)
         settings = commands.job_settings(store, session["job_id"], instance_root=instance)
+        if action == "revise_capacity" and not settings.apex:
+            return JSONResponse({"error": "capacity revisions require an apex session"}, status_code=403)
         found = resolve(
             instance,
             session["job_id"],
@@ -498,8 +502,6 @@ def watch_routes(
                     timeouts=body.get("timeouts"),
                 )
             elif action == "revise_capacity":
-                if not settings.apex:
-                    return JSONResponse({"error": "capacity revisions require an apex session"}, status_code=403)
                 revised = editing.revise_capacity(
                     instance,
                     flowset=body["flowset"],

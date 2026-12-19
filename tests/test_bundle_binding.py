@@ -1751,10 +1751,13 @@ def test_supervisor_and_review_watch_agree_on_carried_approvals(
             return previous_turn
         source = resolve_label(label, *args, **kwargs)
         if label in {"@firestorm//defs:minions.star", "//projects/firestorm/defs:minions.star"}:
-            # The historical chart predates the review_status function and its slot.
+            # Model a bundle pinned before the intake and sweep policy slots existed, not a
+            # newly built bundle mixing current policy modules with the historical turn source.
+            later_slots = ('"review_status":', '"turn_compat":', '"review_sweep":')
             old = tmp_path / "minions.star"
             old.write_text("".join(
-                line for line in source.read_text().splitlines(keepends=True) if '"review_status":' not in line
+                line for line in source.read_text().splitlines(keepends=True)
+                if not any(slot in line for slot in later_slots)
             ))
             return old
         return source

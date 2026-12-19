@@ -48,7 +48,7 @@ from firestorm.schema import prepare, upgrade_repair_dispatch
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
-from firestorm.watch.config import SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
+from firestorm.watch.config import DIRECTOR_MCP_OWNER, SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
 from firestorm.watch.forgejo import PullRequest
 from firestorm.watch.review_subjects import review_subjects
 from firestorm.workflow import OrchestrationWorkflow
@@ -4247,9 +4247,10 @@ class Store:
         return {"revision": expected_revision + 1}
 
     def apex_jobs(self) -> set[str]:
-        """The jobs whose head is an apex session (a storm's or a chat's options set `apex`), for the sidebar's crown."""
+        """The jobs with cross-storm authority, for the sidebar's crown."""
         storms = self.wq.apex_storms().fetchall()
-        return {row.job_id for row in storms} | {row.job_id for row in self.q.apex_conversations().fetchall()}
+        chats = self.q.apex_conversations(mcp_owner=DIRECTOR_MCP_OWNER).fetchall()
+        return {row.job_id for row in storms} | {row.job_id for row in chats}
 
     def storm_configuration(self, job_id: str) -> dict[str, Any] | None:
         row = self.wq.storm_configuration(job_id=job_id)
@@ -4315,13 +4316,16 @@ class Store:
             for key, value in settings.items():
                 if value is None:
                     options.pop(key, None)
+            if launch:
+                launch = {**launch, "options": options}
+                self._scope_conversation_options(launch, tx.job(id=job_id).parent_job_id)
             if options == current:
                 return True
             if launch:
                 validate_source(job_id, launch["kind"], options)
                 tx.update_conversation_launch(
                     id=self.conversation_for_job(job_id)["id"],
-                    launch=json.dumps({**launch, "revision": launch["revision"] + 1, "options": options}),
+                    launch=json.dumps({**launch, "revision": launch["revision"] + 1}),
                 )
                 return True
         self.revise_storm_configuration(
@@ -4329,9 +4333,32 @@ class Store:
         )
         return True
 
+    @staticmethod
+    def _scope_conversation_options(launch: dict[str, Any], parent_job_id: str | None) -> None:
+        if launch.get("started_by") or launch.get("bounded") or parent_job_id:
+            options = launch["options"]
+            options["apex"] = False
+            # An older delegated read-only chat keeps its task but no longer gets the director's prompt.
+            if (initial_prompt := options.pop("initial_prompt", None)) is not None:
+                options["goal"] = initial_prompt
+
     def conversation_configuration(self, job_id: str) -> dict[str, Any] | None:
         row = self.q.conversation_launch(job_id=job_id)
-        return json.loads(row.launch) if row else None
+        if row is None:
+            return None
+        launch = json.loads(row.launch)
+        if (
+            launch["options"].get("apex") is True
+            and launch.get("started_by") == DIRECTOR_MCP_OWNER
+            and launch.get("created_by") is None
+            and not (launch.get("bounded") or row.parent_job_id)
+        ):
+            # The old direct MCP launch used the delegation field to record who could close it.
+            # This actor ID is reserved for the authenticated director tool, never an in-agent caller.
+            launch["created_by"] = launch.pop("started_by")
+        # Enforce the boundary for already-persisted helpers as well as new ones.
+        self._scope_conversation_options(launch, row.parent_job_id)
+        return launch
 
     def fork_metadata(self, job_id: str) -> dict[str, Any]:
         """Durable fork provenance, retained even when a conversation is promoted."""
@@ -4468,6 +4495,7 @@ class Store:
         *,
         options: dict[str, Any],
         defaults: dict[str, Any],
+        created_by: str | None = None,
         started_by: str | None = None,
         bounded: bool = False,
         original_assignment: str | None = None,
@@ -4476,15 +4504,17 @@ class Store:
         imported_session: tuple[str, Path, PiSessionImport] | None = None,
     ) -> None:
         """Register a conversation and any imported history in one console transaction."""
-        config = validate_source(conversation_id, SUPERVISE, options)
         launch = {
             "kind": SUPERVISE,
             "revision": 1,
-            "options": options,
+            "options": dict(options),
             "defaults": defaults,
+            **({"created_by": created_by} if created_by is not None else {}),
             **({"started_by": started_by} if started_by is not None else {}),
             **({"bounded": True} if bounded else {}),
         }
+        self._scope_conversation_options(launch, parent_job_id)
+        config = validate_source(conversation_id, SUPERVISE, launch["options"])
         with self.q.transaction(mode="IMMEDIATE") as tx:
             if self.job(conversation_id):
                 raise ValueError(f"there is already an execution owner {conversation_id}")
@@ -4560,6 +4590,11 @@ class Store:
                 raise ValueError("cannot promote: wait for pending input to reach the conversation, then retry")
             if tx.parked_head_needs_consultation_route(job_id=job_id):
                 raise ValueError("cannot promote while a parked head still needs its consultation reply route")
+            # Older helpers can have a delegator only in the launch, which promotion deletes.
+            if started_by := launch.get("started_by"):
+                tx.set_job_parent(job_id=job_id, parent_job_id=started_by)
+            elif launch.get("bounded") and not tx.job(id=job_id).parent_job_id:
+                raise ValueError("cannot promote a bounded conversation without a recorded delegator")
             tx.set_job_tracker(job_id=job_id, tracker=f"goal:{config.repo}", title=new_title)
             self.q.set_job_project(job_id=job_id, project=config.repo, forge=config.forgejo_url.rstrip("/"))
             self.wq.import_storm_configuration(
@@ -4589,7 +4624,7 @@ class Store:
             raise ValueError("this storm has no structured configuration to demote")
         options = dict(cfg["options"])
         options["interactive"] = True
-        options["apex"] = not bool(self.fork_metadata(job_id))
+        options["apex"] = not (job["parent_job_id"] or self.fork_metadata(job_id))
         options["minions"] = []
         options["allocation"] = {"tokens": 1}
         options.pop("initial_prompt", None)

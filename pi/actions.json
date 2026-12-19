@@ -1495,7 +1495,7 @@
     },
     "mode": {
      "default": "",
-     "doc": "conversation or storm mode",
+     "doc": "conversation or storm mode; use investigate for read-only helpers (summit is director-started only)",
      "kind": "mode",
      "mandatory": true,
      "max_len": null,

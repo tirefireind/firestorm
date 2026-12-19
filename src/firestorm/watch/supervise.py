@@ -1280,10 +1280,12 @@ class Supervising:
             root = self.service.web_store.envelopes.cause(command_cause(command["id"]))
             audited = command["action"].removeprefix(commands.WATCHDOG_PREFIX)
             try:
-                if (conversation := self.service.conversation) and not commands.conversation_allows_action(
-                    conversation["mode"], command["action"]
-                ):
-                    raise ValueError(f"{command['action']} is unavailable in this conversation")
+                if conversation := self.service.conversation:
+                    action = command["action"]
+                    if not commands.conversation_allows_action(conversation["mode"], action):
+                        raise ValueError(f"{action} is unavailable in this conversation")
+                    # Recheck commands that an older console may have admitted under wider permissions.
+                    commands.require_control_authority(action, config)
                 if audited != command["action"]:
                     # The auditor's own action, only as far as the authority its prime's source gave it.
                     said = await Watchdog(self, thresholds=self.config.watchdog_thresholds).act(
@@ -1412,6 +1414,20 @@ class Supervising:
 
     def _own_branches(self) -> set[str]:
         return {row.branch for row in self.records.branches(self.config.id)}
+
+    def _require_chat_pull_owner(self, pr: PullRequest) -> None:
+        """A shared forge login and the PR's target branch do not establish ownership."""
+        if not self.service.conversation:
+            return
+        config, web = self.config, self.service.web_store
+        if (pr.head_repo, pr.base_repo) != (config.repo, config.repo):
+            raise ValueError(f"#{pr.number} must be in this job's repository")
+        owner = web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
+        if owner is not None:
+            if owner.owner_job_id != config.id:
+                raise ValueError(f"#{pr.number} belongs to another job")
+        elif self.service.store.branch_owner(web, config.repo_key, config.repo, pr.head_ref) != config.id:
+            raise ValueError(f"#{pr.number} must be on a branch assigned to this job")
 
     def _branch_namespace(self) -> str:
         prefix = self.config.policy.branch_prefix
@@ -2642,6 +2658,7 @@ class Supervising:
             pr = self.forgejo.pull(payload["pr"])
             if pr.author != config.login:
                 raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
+            self._require_chat_pull_owner(pr)
             self.forgejo.edit_pull(pr.number, title=payload.get("title"), body=payload.get("body"))
             if payload.get("body") is not None and pr.head_ref in own and pr.base_ref not in own:
                 return (
@@ -2661,6 +2678,7 @@ class Supervising:
                 raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
             if pr.base_ref not in own or pr.base_ref == config.trusted_ref:
                 raise ValueError(f"#{pr.number} is into {pr.base_ref}, not one of your branches")
+            self._require_chat_pull_owner(pr)
             if pr.state != "open":
                 raise ValueError(f"#{pr.number} is not open")
             self.forgejo.comment(pr.number, f"Closed by supervisor {config.id}: {payload['reason']}")
@@ -3130,6 +3148,7 @@ class Supervising:
                     "implementer",
                     context,
                     branch=branch,
+                    director_access=config.apex,
                     suggest_title=bool(
                         not heads and conversation and conversation["title"] == config.title
                         and not conversation["title_pinned"]
@@ -3155,7 +3174,7 @@ class Supervising:
         conversation_settings = (self.service.web_store.conversation_configuration(config.id) or {}) if conversation else {}
         if prompt and conversation_settings.get("bounded"):
             prompt += (
-                "\n\nThis is a bounded Apex assignment. When it is done, call firestorm_supervise with "
+                "\n\nThis is a bounded assignment. When it is done, call firestorm_supervise with "
                 'action="finish" and a short summary with results and any PR or branch references. '
                 "Then let the turn settle; don't wait for a reply from the tool. "
                 "If you still need input or need to resume the assignment later, do not call finish."
@@ -3180,8 +3199,8 @@ class Supervising:
             forge=forge,
             now=now,
             role=self._head_role,
-            # Delegated chats can retain Apex tool permissions without inheriting host access.
-            unsandboxed=config.apex and not (fork or conversation_settings.get("started_by")),
+            # Director MCP sessions retain the sandbox even when their tool scope is instance-wide.
+            unsandboxed=config.apex and not (fork or conversation_settings.get("created_by")),
             root_id=root_id,
             actor_override=actor,
             model_override=config.chat_model,

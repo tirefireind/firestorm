@@ -1,3 +1,5 @@
+load("@firestorm//defs:review_turn.star", "ReviewIntake", "uses_custom_reviewer")
+
 # Order read-side effects. A grant may observe but can never replay a branch.
 Sweep = storm.record(
     grant = False,
@@ -68,30 +70,12 @@ ReviewPolicy = storm.record(
     cap_seconds = 21600,
 )
 
-ReviewIntake = storm.record(
-    circuit_paused = False,
-    same_base_repo = False,
-    same_head_repo = False,
-    base_managed = False,
-    author_managed = False,
-    forge_mergeable = None,
-    git_probed = False,
-    git_clean = None,
-    restack_pending = False,
-    owner_can_repair = False,
-    custom_flow = False,
-    checks = None,
-    previous = None,
-    recovering = False,
-    legacy = False,
-)
-
 def scope(pr, policy, intake):
     if intake.circuit_paused:
         return step.escalate("review-repair circuit open; awaiting a human decision")
     if pr.scope_only:
         return step.classical(action = "observe")
-    if intake.custom_flow:
+    if uses_custom_reviewer(intake):
         return step.dispatch(turn = "reviewer", reason = "custom pull flow")
     limit = policy.max_change_requests
     if intake.owner_can_repair:

@@ -44,7 +44,15 @@ from firestorm.runtime.paths import control_cwd, driver_directory
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.titles import normalize_job_title
 from firestorm.watch.cases import read_supervisor_usage
-from firestorm.watch.config import MAX_GOAL, MAX_SUPERVISOR_TITLE, SUPERVISE, TEXT_ONLY_MODE, WatchConfig, validate_source
+from firestorm.watch.config import (
+    DIRECTOR_MCP_OWNER,
+    MAX_GOAL,
+    MAX_SUPERVISOR_TITLE,
+    SUPERVISE,
+    TEXT_ONLY_MODE,
+    WatchConfig,
+    validate_source,
+)
 
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}")
 #: The longest brief a task is handed. A brief names the task's part of the goal; the goal and the
@@ -178,11 +186,24 @@ APEX_ONLY = frozenset(
 CONVERSATION_APEX_ACTIONS = APEX_ONLY - {"spawn_supervisor", "stop_supervisor"}
 
 
+def require_control_authority(action: str, settings: WatchConfig) -> None:
+    if action in APEX_ONLY and not settings.apex:
+        raise ValueError(
+            f"{action} is the director's apex session's: a prime keeps to its own storm, and reaches "
+            "another only through structured requests such as request_review"
+        )
+
+
+def _check_delegated_mode(mode: str) -> None:
+    if AGENT_MODES.get(mode, {}).get("director_only"):
+        raise ValueError(f"{mode} mode is only for director-started sessions; use investigate for read-only research")
+
+
 def conversation_allows_action(mode: str, action: str) -> bool:
     return (
         action == "set_title"
         or mode in {"summit", "implementer"} and action in CONVERSATION_APEX_ACTIONS
-        or mode == "implementer" and action in {"create_branch", "open_pull", "register_pr"}
+        or mode == "implementer" and action in {"create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"}
     )
 
 
@@ -453,13 +474,11 @@ def submit(
     payload = _checked(action, payload, actions)
     if action == "scout":
         scout_input(payload)
-    if action == "dismiss_review" and job_settings(store, job_id).apex:
+    if action == "dismiss_review" and settings.apex:
         raise ValueError("dismiss_review is for the prime that owns the pull request's target branch")
-    if action in APEX_ONLY and not job_settings(store, job_id).apex:
-        raise ValueError(
-            f"{action} is the director's apex session's: a prime keeps to its own storm, and reaches "
-            "another only through structured requests such as request_review"
-        )
+    require_control_authority(action, settings)
+    if action == "start_conversation":
+        _check_delegated_mode(payload["mode"])
     if action == "invoke_minion":
         action, payload = _invocation(store, job_id, payload)
     if action == "attach_minion":
@@ -470,7 +489,7 @@ def submit(
     return result
 
 
-EXTERNAL_APEX = "director:apex-mcp"
+EXTERNAL_APEX = DIRECTOR_MCP_OWNER
 EXTERNAL_TASK_ACTIONS = frozenset(
     {"spawn_task", "stop_task", "close_pull", "dismiss_review", "track_ledger", "untrack_ledger", "exempt_ledger_rows"}
 )
@@ -692,6 +711,7 @@ AGENT_MODES: dict[str, dict[str, Any]] = {
     },
     "summit": {
         "label": "Apex (read-only)",
+        "director_only": True,
         "minions": [],
         "apex": True,
         "subgoals": [],
@@ -924,6 +944,7 @@ def create_agent(
     chat_model: dict[str, str] | None = None,
     compact_at_tokens: int | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    created_by: str | None = None,
     started_by: str | None = None,
     bounded: bool = False,
     parent_job_id: str | None = None,
@@ -937,6 +958,9 @@ def create_agent(
     text_only = mode == TEXT_ONLY_MODE
     if not text_only and mode not in AGENT_MODES:
         raise ValueError(f"mode is one of {', '.join((*AGENT_MODES, TEXT_ONLY_MODE))}")
+    delegated = bool(started_by or parent_job_id or bounded)
+    if delegated:
+        _check_delegated_mode(mode)
     if bounded and (not started_by or mode in {TEXT_ONLY_MODE, "prime"}):
         raise ValueError("bounded completion requires a conversation delegated by Apex")
     if text_only and (readable or template is not None):
@@ -986,7 +1010,6 @@ def create_agent(
 
     shape = {"subgoals": []} if text_only else AGENT_MODES[mode]
     summit = mode == "summit"
-    apex = bool(shape.get("apex"))
     options = _supervisor_options(
         job_id=owner_id,
         title=title,
@@ -996,7 +1019,7 @@ def create_agent(
         minions=[],
         subgoals=shape["subgoals"],
         tokens=shape.get("tokens"),
-        apex=apex,
+        apex=not delegated and bool(shape.get("apex")),
         interactive=bool(shape.get("interactive")),
         initial_prompt=task if summit else None,
         chat_model=chat_model,
@@ -1012,6 +1035,7 @@ def create_agent(
         mode,
         options=options,
         defaults=_default_supervisor_defaults(),
+        created_by=created_by,
         started_by=started_by,
         bounded=bounded,
         original_assignment=task,
@@ -1151,7 +1175,8 @@ async def close_child_conversation(
     job_id = conversation["job_id"]
     if job_id == caller:
         raise ValueError("an Apex cannot close its own conversation")
-    if (store.conversation_configuration(job_id) or {}).get("started_by") != caller:
+    launch = store.conversation_configuration(job_id) or {}
+    if (launch.get("created_by") or launch.get("started_by")) != caller:
         raise ValueError("an Apex can only close a conversation it started")
     if store.conversation_closed(job_id):
         return
