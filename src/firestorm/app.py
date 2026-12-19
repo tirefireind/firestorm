@@ -523,9 +523,8 @@ class Runtime:
             if not isinstance(value, str) or len(value) > maximum:
                 raise ValueError(f"{label} must be text up to {maximum} characters")
             normalized[key] = value.strip()
-        for key in ("decision_needed", "understanding", "unresolved_reason"):
-            if not normalized[key]:
-                raise ValueError(f"{text_fields[key][0]} is required")
+        if not normalized["decision_needed"]:
+            raise ValueError("decision needed is required")
         if not title.strip() or len(title) > 160 or not question.strip() or len(question) > 4000:
             raise ValueError("title and question are required and must fit their length limits")
         options = details.get("options", [])
@@ -554,14 +553,18 @@ class Runtime:
             ):
                 raise ValueError("option labels and consequences are required and bounded")
             option_ids.add(option_id)
-            normalized_options.append(
-                {
-                    "id": option_id,
-                    "label": label.strip(),
-                    "consequence": consequence.strip(),
-                    "recommended": bool(option.get("recommended", False)),
-                }
-            )
+            normalized_option = {
+                "id": option_id,
+                "label": label.strip(),
+                "consequence": consequence.strip(),
+                "recommended": bool(option.get("recommended", False)),
+            }
+            if "who_acts" in option:
+                who_acts = option["who_acts"]
+                if who_acts not in ("agent", "director"):
+                    raise ValueError("option who_acts must be 'agent' or 'director'")
+                normalized_option["who_acts"] = who_acts
+            normalized_options.append(normalized_option)
         if normalized_options and sum(bool(option["recommended"]) for option in normalized_options) != 1:
             raise ValueError("exactly one option must be recommended")
         list_fields = {"evidence_refs": 12, "independent_work": 10, "affected_assignments": 20}
@@ -2457,6 +2460,7 @@ async def _session_pane(
                 "unresolved_reason",
             )
         }
+        | {"evidence_refs": json.loads(focused["evidence_refs"])}
         if focused and focused["session_id"] == session_id
         else None
     )
@@ -2473,6 +2477,7 @@ async def _session_pane(
         {
             **dict(pending_question),
             "options": json.loads(pending_question["options"]),
+            "evidence_refs": json.loads(pending_question["evidence_refs"]),
             "attention_unread": runtime.store.unread_question_notification(
                 pending_question["id"], pending_question["revision"]
             ),
@@ -2757,8 +2762,8 @@ async def agent_consult(request: Request) -> JSONResponse:
         return JSONResponse(
             {"error": "idempotency_key is required and must be at most 128 characters"}, status_code=400
         )
-    # A supervisor's head asks the director the same way, for a decision or at a stop condition.
-    session, error = _agent_session(request, activation_id, set(ALL_ROLES))
+    # A live mender may still have the old tool after a zero-downtime upgrade.
+    session, error = _agent_session(request, activation_id, set(ALL_ROLES) - {"mender"})
     if error:
         return error
     try:
@@ -2812,8 +2817,11 @@ async def agent_signal(request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
     activation_id = body.get("activation_id")
-    roles = ALL_ROLES if operation == "withdraw-consultation" else SOURCE_ROLES
-    _, error = _agent_session(request, activation_id, set(roles))
+    roles = set(ALL_ROLES if operation == "withdraw-consultation" else SOURCE_ROLES)
+    if operation == "notify":
+        # The bridge must deny notifications even if a live mender retains the old tool.
+        roles.discard("mender")
+    _, error = _agent_session(request, activation_id, roles)
     if error:
         return error
     key = body.get("idempotency_key")

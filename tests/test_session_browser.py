@@ -127,6 +127,77 @@ def test_text_attachments_in_shared_pane(browser_runtime, host):
 
 
 @pytest.mark.timeout(25)
+def test_consultation_card_shows_context_choice_and_evidence(browser_runtime):
+    runtime = browser_runtime
+    runtime.store.register_job("browser-job", "Browser test storm", "goal:contact-light/source")
+    runtime.store.register_activation(
+        activation_id="worker", job_id="browser-job", role="implementer", task_ref="test", tasking="Test worker"
+    )
+    asyncio.run(
+        runtime.question(
+            "browser-job",
+            "Adapter delivery",
+            "**Context:** The adapter is ready.\n\n- Existing consumers are unaffected.",
+            details={
+                "decision_needed": "Who should ship the adapter?",
+                "understanding": "The adapter needs no migration.",
+                "unresolved_reason": "The release schedule needs approval.",
+                "options": [
+                    {
+                        "id": "ship",
+                        "label": "Ship now",
+                        "consequence": "Get the adapter to consumers sooner.",
+                        "recommended": True,
+                        "who_acts": "agent",
+                    },
+                    {"id": "wait", "label": "Wait for review", "consequence": "Keep the adapter private longer."},
+                ],
+                "evidence_refs": ["docs/adapter.md", "test:adapter-contract"],
+            },
+        )
+    )
+    response = _get(app.job_view, "/jobs/browser-job", "session=worker", job_id="browser-job")
+    assert response.status_code == 200
+    static = Path(app.__file__).with_name("static")
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == "/jobs/browser-job":
+            route.fulfill(content_type="text/html", body=response.body)
+        elif path.startswith("/app/") and (asset := static / path.removeprefix("/app/")).is_file():
+            route.fulfill(path=asset)
+        else:
+            route.fulfill(json={})
+
+    chromium = shutil.which("chromium")
+    assert chromium, "Install Chromium to run this local browser test"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=chromium)
+        page = browser.new_page()
+        page.route("**/*", serve)
+        page.route_web_socket("**/ws/**", lambda _socket: None)
+        page.goto("http://firestorm.test/jobs/browser-job?session=worker")
+        card = page.locator(".consultation-card").filter(has_text="Adapter delivery")
+        expect(card.locator(".consultation-body strong")).to_have_text("Context:")
+        expect(card.locator(".consultation-option-actor")).to_have_text("Agent acts")
+        expect(card.get_by_role("button", name="Choose: Ship now", exact=True)).to_be_visible()
+        expect(card.get_by_role("button", name="Choose: Wait for review", exact=True)).to_be_visible()
+        expect(card.locator(".consultation-evidence li")).to_have_text(["docs/adapter.md", "test:adapter-contract"])
+        text = card.inner_text()
+        markers = [
+            "Adapter delivery",
+            "Context:",
+            "Who should ship the adapter?",
+            "The adapter needs no migration.",
+            "The release schedule needs approval.",
+            "Ship now",
+            "docs/adapter.md",
+        ]
+        assert [text.index(marker) for marker in markers] == sorted(text.index(marker) for marker in markers)
+        browser.close()
+
+
+@pytest.mark.timeout(25)
 @pytest.mark.parametrize("socket_available", [False, True], ids=["socket-refused", "socket-overlap"])
 def test_inline_transcript_styles_and_worker_archive(browser_runtime, socket_available):
     runtime = browser_runtime
