@@ -14,6 +14,15 @@ CREATE TABLE job (
     state_changed_at TEXT,
     worktree_collected_at TEXT
 );
+-- The models the director has chosen for a chat or a storm's head (at its start, or live since), each once, with when
+-- it was last chosen: the model picker offers the newest first. `turn` orders them (a clock can give two choices the
+-- same instant): each choice takes the next turn.
+CREATE TABLE chat_model_choice (
+    provider TEXT NOT NULL, model TEXT NOT NULL,
+    chosen_at TEXT NOT NULL,
+    turn INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider, model)
+);
 CREATE TABLE conversation (
     id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE,
     project TEXT NOT NULL, forge TEXT NOT NULL, mode TEXT NOT NULL,

@@ -59,10 +59,21 @@
       try {
         const response = await fetch('/api/models', { cache: 'no-store' });
         if (!response.ok) return;
-        const { models } = await response.json();
+        const { models, recent = [] } = await response.json();
         if (!models.length) return;
+        // The models lately chosen come first, newest first, then a divider and everything else by provider.
+        const key = entry => `${entry.provider}/${entry.model}`;
+        const recentKeys = new Set(recent.map(key));
+        const lead = [];
+        if (recent.length) {
+          const group = document.createElement('optgroup');
+          group.label = 'Recently used';
+          for (const entry of recent) group.append(new Option(key(entry), key(entry)));
+          lead.push(group, document.createElement('hr'));
+        }
         const current = model.value, groups = new Map();
         for (const entry of models) {
+          if (recentKeys.has(key(entry))) continue;
           if (!groups.has(entry.provider)) {
             const group = document.createElement('optgroup');
             group.label = entry.provider;
@@ -71,7 +82,7 @@
           groups.get(entry.provider).append(new Option(entry.model, `${entry.provider}/${entry.model}`));
         }
         // A model the session has not reported stays "not reported", rather than the catalog's first.
-        model.replaceChildren(...[...model.options].filter(option => !option.value), ...groups.values());
+        model.replaceChildren(...[...model.options].filter(option => !option.value), ...lead, ...groups.values());
         if (current) pick(model, current);
       } catch {
         // What the page started with stays usable if Pi's catalog cannot be loaded.
@@ -98,6 +109,11 @@
       }
     }
     for (const select of [model, thinking, compact]) select.addEventListener('change', changed);
+    // Each opening reloads the list, so a model chosen since the page loaded (here, by /model, or in another chat)
+    // leads it; not while a change is still being sent.
+    window.addEventListener('firestorm:sheet', event => {
+      if (event.detail?.open === panel && !model.disabled) void refreshModels();
+    });
     void refreshModels();
     show();
     return { choice, show, close: () => sheet.close() };
