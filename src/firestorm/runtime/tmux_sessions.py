@@ -38,7 +38,11 @@ class TmuxSessionManager:
         return f"firestorm-{activation_id}"
 
     def find(self, activation_id: str):
-        return self.server.sessions.get(session_name=self.session_name(activation_id), default=None)
+        name = self.session_name(activation_id)
+        try:
+            return self.server.sessions.get(session_name=name, default=None)
+        except (FileNotFoundError, libtmux.exc.LibTmuxException):
+            return None  # No binary or reachable tmux server.
 
     def launch(
         self,

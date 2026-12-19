@@ -201,6 +201,9 @@ VALUES (
 -- name: watch-jobs-with-pending-triggers
 SELECT DISTINCT watch_id FROM watch_trigger WHERE consumed_at IS NULL;
 
+-- name: pending-watch-trigger-ids
+SELECT watch_id, id FROM watch_trigger WHERE consumed_at IS NULL;
+
 -- name: pending-watch-triggers
 SELECT * FROM watch_trigger
 WHERE watch_id = :watch_id AND consumed_at IS NULL

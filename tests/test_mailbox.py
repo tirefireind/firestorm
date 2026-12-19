@@ -5,8 +5,11 @@ import json
 import sqlite3
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -269,6 +272,53 @@ def host_rig(tmp_path):
     yield host, store, sends
     dispatch.db.close()
     store.db.close()
+
+
+def test_host_waits_for_a_concurrent_dispatch_writer(host_rig, monkeypatch):
+    host, _, _ = host_rig
+    assert host.mailbox.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert host.mailbox.db.execute("PRAGMA busy_timeout").fetchone()[0] > 0
+    post(host.mailbox, "expired", ttl_seconds=1)
+    locked, release, committed = Event(), Event(), Event()
+
+    def worker():
+        with closing(DispatchStore(host.instance_root / "dispatch.sqlite3", migrate=False).db) as db:
+            mailbox = Mailbox(db, migrate=False)
+            with mailbox.transaction(immediate=True):
+                post(mailbox, "worker-message", now=2)
+                locked.set()
+                assert release.wait(5)
+            committed.set()
+
+    def trace(sql):
+        if "BEGIN IMMEDIATE" in sql.upper():
+            release.set()
+
+    pending = host.mailbox.pending
+
+    def read_snapshot():
+        rows = pending()
+        if host.mailbox.db.in_transaction and not release.is_set():
+            # A DEFERRED transaction reaches the read before requesting the
+            # write lock. Commit the competing write while it has that snapshot.
+            release.set()
+            assert committed.wait(5)
+        return rows
+
+    monkeypatch.setattr(host.mailbox, "pending", read_snapshot)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(worker)
+        try:
+            assert locked.wait(5)
+            host.mailbox.db.set_trace_callback(trace)
+            asyncio.run(host.run_once(now=2))
+        finally:
+            host.mailbox.db.set_trace_callback(None)
+            release.set()
+            writer.result(timeout=5)
+
+    assert host.mailbox.get("expired")["state"] == "dead_lettered"
+    assert host.mailbox.get("worker-message")["state"] == "delivered"
 
 
 def test_host_delivery_retries_stable_id_and_ack_from_journal(host_rig):

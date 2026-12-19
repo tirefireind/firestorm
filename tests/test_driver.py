@@ -22,8 +22,10 @@ from firestorm.driver.scheduler import DispatchStore
 from firestorm.driver.watches import WatchDispatch
 from firestorm.store import Store
 from firestorm.watch import commands
-from firestorm.watch.scheduler import Scheduler
+from firestorm.watch.audit import SLOT, ResourceAudit
+from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.service import WatchService
+from firestorm.watch.spare_search import SpareSearches
 
 
 def test_file_wake_during_tick_skips_the_dispatcher_sleep(tmp_path: Path) -> None:
@@ -207,6 +209,157 @@ def test_terminal_watch_drains_evicts_and_is_not_swept_again(tmp_path: Path, sta
                     await rig.finish_pass(job)
                     reopened = await rig.admit(job)
                     assert reopened["job"] == job and reopened["activation_id"] != sid
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_spare_search_does_not_starve_a_storm_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool
+) -> None:
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = commands.create_supervisor(
+            rig.web,
+            name="spare",
+            title="Spare capacity",
+            goal="Test finish",
+            project={"name": "o/r", "forge": "https://forge.example", "clone": str(tmp_path / "project")},
+        )["job_id"]
+        starts = []
+
+        async def defer(_slot, _now):
+            starts.append(job)
+            return {"defer": True, "reason": "waiting for sustained spare capacity"}
+
+        def offer(search, _now):
+            if search.work._heads_running():
+                return Request(job, "spare-search", "new", "search", "look for work", defer, background=True)
+            return None
+
+        monkeypatch.setattr(SpareSearches, "request", offer)
+
+        async def run() -> None:
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                sid = (await rig.admit(job))["activation_id"]
+                rig.web.submit_watch_trigger(job, source="test")
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert (job, "spare-search") in rig.scheduler.waiting
+                if deferred:
+                    await rig.dispatch.grant()
+                    await rig.finish_pass(job)
+                    assert starts == [job]
+                    # No trigger yet: harvest must still give the watch its next sweep.
+                    assert await rig.dispatch.grant() == []
+                    assert rig.dispatch.workers[job].pending is None
+
+                commands.submit(
+                    rig.web,
+                    dispatch_path=rig.dispatch_path,
+                    command_id="finish-prime",
+                    activation_id=sid,
+                    action="finish",
+                    payload={"summary": "All done"},
+                )
+                assert [t["reason"] for t in rig.web.watch_triggers(job)] == ["finish"]
+                # The production tick grants before kicking. Neither a fresh nor a
+                # deferred background offer should get in front of the finish sweep.
+                rig.dispatch.refresh()
+                assert await rig.dispatch.grant() == []
+                assert rig.dispatch.workers[job].pending is None
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert rig.web.job(job)["state"] == "done"
+                assert not rig.web.watch_triggers(job)
+                assert not rig.web.wq.pending_supervisor_commands(job_id=job).fetchone()
+                assert starts == ([job] if deferred else [])
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(run())
+
+
+def test_a_trigger_left_pending_by_a_review_sweep_does_not_block_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.review("review", 10)
+        # Model a reactor that leaves the trigger pending but still offers a review.
+        monkeypatch.setattr(WatchService, "_take_review_triggers", lambda *args: frozenset())
+
+        async def run() -> None:
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert rig.scheduler.waiting
+
+                # A trigger arrives after refresh (for example, from this tick's ingress).
+                trigger = rig.web.submit_watch_trigger(job, source="api")["trigger_id"]
+                assert await rig.dispatch.grant() == []
+                assert rig.dispatch.workers[job].pending is None
+
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert [t["id"] for t in rig.web.watch_triggers(job)] == [trigger]
+                assert (await rig.admit(job))["activation_id"]
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("remaining", ["none", "lease", "session", "case"])
+def test_restart_only_recovers_done_conversations_that_are_not_drained(tmp_path: Path, remaining: str) -> None:
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.conversation()
+
+        async def run() -> None:
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                sid = (await rig.admit(job))["activation_id"]
+            finally:
+                await rig.dispatch.close()
+
+            rig.web.close_conversation(job)
+            rig.web.take_watch_triggers(job)  # The close trigger was already handled before the crash.
+            # Simulate a dispatcher crash at different points in retirement.
+            if remaining != "case":
+                with rig.store.db:
+                    rig.store.watches.q.finish_supervisor_head(
+                        activation_id=sid, state="finished", detail="", finished_at=NOW.isoformat()
+                    )
+            audit = ResourceAudit(rig.store.watches, job)
+            if remaining == "lease":
+                audit.record(sid, SLOT, "1", "acquire", NOW)
+            else:
+                audit.release_all(sid, NOW)
+            if remaining != "session":
+                rig.web.set_session_status(sid, "archived", ended_at=NOW.isoformat())
+            rig.calls.clear()
+            rig.dispatch = WatchDispatch(rig.web, rig.store, Scheduler(), rig.service)
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                if remaining == "none":
+                    assert job not in rig.dispatch.workers
+                    assert not rig.calls
+                else:
+                    assert job in rig.dispatch.workers
+                    await rig.finish_pass(job)
+                    assert rig.calls == [job]
+                    assert sid in rig.runners.stopped
+                    assert not rig.store.watches.q.held_resources(activation_id=sid).fetchall()
             finally:
                 await rig.dispatch.close()
 
@@ -498,6 +651,7 @@ def test_once_awaits_one_sorted_pass_before_ingress(tmp_path: Path, monkeypatch:
         config = tmp_path / "dispatch.json"
         config.write_text(json.dumps({"instance_root": str(tmp_path), "web_state": str(rig.web_path)}))
         order = []
+
         def reconcile(store: Store, root: Path, *, fetch: bool) -> list:
             assert root == tmp_path and fetch
             store.projects()
@@ -529,4 +683,9 @@ def test_once_awaits_one_sorted_pass_before_ingress(tmp_path: Path, monkeypatch:
         monkeypatch.setattr(WatchService, "run_once", fake_sweep)
         monkeypatch.setattr(main.WebhookService, "run_once", ingress)
         assert asyncio.run(main._run(argparse.Namespace(config=config, once=True, interval=5))) == 0
-        assert order == ["reconcile", *((job, event) for job in jobs for event in ("started", "finished")), "ingress", "gc"]
+        assert order == [
+            "reconcile",
+            *((job, event) for job in jobs for event in ("started", "finished")),
+            "ingress",
+            "gc",
+        ]

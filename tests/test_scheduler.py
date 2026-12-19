@@ -283,6 +283,41 @@ def test_a_sweep_replaces_its_jobs_requests_and_keeps_how_long_each_has_waited()
     assert queue.scheduler.waiting == {}
 
 
+def test_background_deferral_survives_a_fresh_offer_until_its_retry_time():
+    queue = Queue(storm=Job("storm", "search"))
+    attempts = []
+
+    async def defer(_slot, now):
+        attempts.append(now)
+        return {"defer": True, "reason": "waiting for spare capacity"}
+
+    def offer(after):
+        queue.scheduler.offer(
+            "storm",
+            [
+                Request(
+                    "storm",
+                    "spare-search",
+                    "new",
+                    "search",
+                    "look for work",
+                    defer,
+                    background=True,
+                    defer_for=timedelta(seconds=5),
+                )
+            ],
+            NOW + timedelta(seconds=after),
+        )
+
+    offer(0)
+    assert queue.grant() == []
+    offer(1)
+    assert queue.grant(1) == []
+    assert attempts == [NOW]
+    assert queue.grant(5) == []
+    assert attempts == [NOW, NOW + timedelta(seconds=5)]
+
+
 def test_a_start_that_fails_leaves_the_rest_of_the_queue_to_run():
     queue = Queue(review=Job("review", "critic"))
     queue.scheduler.offer(

@@ -202,6 +202,9 @@ class SpareSearches:
                 self.start,
                 background=True,
                 capacity_lost=self.reset,
+                # Keep sampling spare capacity without re-running the callback on every wake.
+                # The interval cap preserves the continuity check in start().
+                defer_for=timedelta(seconds=max(1, min(5, self.work.config.interval_seconds))),
             )
         except (OSError, TattleError, ValueError) as exc:
             self.reset()
