@@ -11,9 +11,9 @@ import pytest
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import build_stormfile, read, write
 from firestorm.bundles.runtime import FlowHost, record
+from firestorm.plugins.forgejo import Review, parse_pull
 from firestorm.statechart import StateChart
 from firestorm.watch.efficacy import Activity, Thresholds, scorecard
-from firestorm.watch.forgejo import Review, parse_pull
 from firestorm.watch.policy import Policy, decide, verdicts_at_head
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light" / "Stormfile"

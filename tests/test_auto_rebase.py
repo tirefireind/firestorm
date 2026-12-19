@@ -22,12 +22,12 @@ from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import Bundle, digest, write
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, ForgejoPulls, parse_review
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands
-from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.config import RebasePolicy, WatchConfig
-from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_review
 from firestorm.watch.mend_policy import MendPolicy
 from firestorm.watch.policy import Decision, Policy
 from firestorm.watch.rebase import AutoRebaseResult, GitRebase, Rebasing, TaskCatchUp
@@ -35,7 +35,6 @@ from firestorm.watch.review import READY_CONTEXT, REVIEW_CONTEXT, Reviewing
 from firestorm.watch.review_reactor import ReviewReactor
 from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
-from firestorm.watch.sources import ForgejoPulls
 from firestorm.watch.supervise import Records
 
 BASE, HEAD = "arrdem/integration", "arrdem/topic"
@@ -981,7 +980,7 @@ def test_transient_merge_check_fetch_does_not_strand_same_conflict(tmp_path: Pat
             raise CheckoutError("transient transport failure")
         return fetch(*args)
 
-    monkeypatch.setattr("firestorm.watch.checkout.monotonic", lambda: clock, raising=False)
+    monkeypatch.setattr("firestorm.plugins.git.monotonic", lambda: clock, raising=False)
     monkeypatch.setattr(rig.checkout, "fetch", fail_once)
     rig.sweep()
     clock = 1.0

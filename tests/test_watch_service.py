@@ -31,6 +31,8 @@ from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, r
 from firestorm.bundles.stormfile import DEFS
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest
+from firestorm.plugins.git import CheckoutError, Fetched, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.runner_client import RunnerRejected, RunnerSuspended
 from firestorm.statechart import StateChart
@@ -38,8 +40,6 @@ from firestorm.store import Store
 from firestorm.watch import commands, review_reactor
 from firestorm.watch.audit import PULL_HOLD, pull_resource
 from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
-from firestorm.watch.checkout import CheckoutError, Fetched, ReviewCheckout
-from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_repair import ReviewRepairDelivery, decide_repair
@@ -448,7 +448,7 @@ def test_snapshot_fetches_and_caches_ci_log_tails_without_gating_dispatch(
         assert url.path == "/api/v1/repos/o/r/actions/jobs/43/logs"
         return BytesIO(b"startup noise\n" * 100 + b"the failing assertion\n")
 
-    monkeypatch.setattr("firestorm.watch.forgejo.urllib.request.urlopen", urlopen)
+    monkeypatch.setattr("firestorm.plugins.forgejo.urllib.request.urlopen", urlopen)
     if not available:
 
         def missing_doc(*_args):

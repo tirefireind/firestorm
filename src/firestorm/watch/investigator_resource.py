@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from firestorm.watch.midden import Midden
+from firestorm.plugins.midden import Midden
 
 
 class ResourceProvisionError(ValueError):

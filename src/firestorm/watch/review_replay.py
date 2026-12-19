@@ -15,11 +15,11 @@ from firestorm import storms
 from firestorm.bundles.binding import applied_chart, review_turn_slot, target_scope
 from firestorm.bundles.repair import pinned_bundle
 from firestorm.bundles.runtime import FlowError
+from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest, Review
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
-from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.config import LEDGER, MEND, SUPERVISE, TRACKER_BY_KIND, WatchConfig
-from firestorm.watch.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest, Review
 from firestorm.watch.merge_rejection import verify_merge_conflict
 from firestorm.watch.policy import Decision, scope
 from firestorm.watch.rebase import (

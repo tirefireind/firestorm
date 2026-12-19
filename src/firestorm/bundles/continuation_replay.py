@@ -14,8 +14,8 @@ from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import Bundle, read
 from firestorm.bundles.runtime import FlowError
 from firestorm.connections import read_only
+from firestorm.plugins.forgejo import ci_verdict
 from firestorm.statechart import StateChart
-from firestorm.watch.forgejo import ci_verdict
 from firestorm.watch.review_continuation import (
     CONTINUATION,
     STATUS,

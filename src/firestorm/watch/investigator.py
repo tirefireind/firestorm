@@ -14,10 +14,10 @@ from typing import Any
 from uuid import uuid4
 
 from firestorm.bundles.runtime import FlowHost, record
-from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.forgejo import ForgejoError
+from firestorm.plugins.forgejo import ForgejoError
+from firestorm.plugins.git import CheckoutError
+from firestorm.plugins.midden import Midden, MiddenError
 from firestorm.watch.investigator_resource import ReportingResource, ResourceProvisionError
-from firestorm.watch.midden import Midden, MiddenError
 from firestorm.watch.midden_report import ReportLookupError, lookup_report, report_failure, validate_failure
 from firestorm.watch.trunk_probe import _valid_label
 from firestorm.watch.trunk_probe import run_probe as _probe

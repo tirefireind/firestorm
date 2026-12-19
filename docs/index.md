@@ -27,6 +27,7 @@ Use this index as the entrypoint to Firestorm's documentation. Each page covers 
 ## Operations, Isolation & Subsystems
 
 - **[Operator Guide & Online Restart Contract](operator-guide.md)** — Instance layout, systemd units, SQLite database split, zero-downtime release staging/cutover, trunk auto-deploy, recovery invariants, and landing grant rules.
+- **[Native Plugins](plugins.md)** — Host integration registry, effect signatures, and agent capability profiles.
 - **[Pi Filesystem Boundary](isolation.md)** — Bubblewrap mount/PID namespaces, credential mounts, scratch directories, and same-user boundary limits.
 - **[Owner Notifications & Wakes](notifications.md)** — Consultation inbox, `firestorm_notify`, PR status wakes, scheduled self-wakes, and external notification webhooks.
 - **[Directed Actor Mailboxes](mailboxes.md)** — Delivery/ack/settle contracts, FIFO backpressure, sender-first TTL recovery, topology declarations, and bottleneck observability.

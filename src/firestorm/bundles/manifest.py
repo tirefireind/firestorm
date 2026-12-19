@@ -32,7 +32,6 @@ from starlark import StarlarkError
 
 from firestorm.bundles import params
 from firestorm.bundles.stormfile import (
-    HOST_ONLY_ENV,
     PRELUDE,
     WEBHOOK_SOURCE_KIND,
     Evaluation,
@@ -41,6 +40,9 @@ from firestorm.bundles.stormfile import (
     library_loader,
     model_ref,
 )
+from firestorm.plugins.agent import HOST_ONLY_ENV
+from firestorm.plugins.forgejo import ForgejoPulls
+from firestorm.plugins.saved import target_binding
 
 #: Where a PromptRef that is not beside the Stormfile resolves: Firestorm's packaged prompts. A
 #: Traversable, as every packaged file is read: firestorm is a namespace package.
@@ -297,9 +299,11 @@ def _trigger_problems(flowset: Mapping[str, Any]) -> list[str]:
             except (KeyError, TypeError, ValueError) as exc:
                 problems.append(f"{name}: invalid webhook trigger: {exc}")
             continue
-        pull_source = adapter == "review" or (adapter is None and target.get("implementation") is not None)
-        mend_source = adapter == "mend" and kind in ("midden_flakes", "sinbin_entries")
-        if not ((pull_source and kind == "forgejo_pulls") or mend_source):
+        allowed_sources = target_binding(target, infer=False).standing
+        if adapter is None and target.get("implementation") is not None:
+            allowed_sources = (ForgejoPulls.kind,)
+        pull_source = kind == ForgejoPulls.kind
+        if kind not in allowed_sources:
             problems.append(f"{name}: {kind!r} is not a supported source for this rule")
             continue
         schedules = trigger.get("on")

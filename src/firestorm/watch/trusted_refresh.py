@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from firestorm import storms
-from firestorm.watch.checkout import CheckoutError, legacy_refresh_branch
-from firestorm.watch.forgejo import ForgejoError, PullRequest
+from firestorm.plugins.forgejo import ForgejoError, PullRequest
+from firestorm.plugins.git import CheckoutError, legacy_refresh_branch
 from firestorm.watch.rebase import GitRebase
 
 PENDING = frozenset({"queued", "prepared"})

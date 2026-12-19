@@ -10,10 +10,10 @@ from functools import cache
 
 from firestorm.bundles.manifest import digest
 from firestorm.bundles.stormfile import DEFS
+from firestorm.plugins.forgejo import PullRequest
+from firestorm.plugins.midden import Span
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.ci_triage import TriageResult
-from firestorm.watch.forgejo import PullRequest
-from firestorm.watch.midden import Span
 
 OUT_OF_SCOPE, SETTLING, REVIEW, BURNIN, MENDER, AUTHOR, DIRECTOR = (
     "out_of_scope",

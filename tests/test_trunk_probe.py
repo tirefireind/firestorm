@@ -7,8 +7,8 @@ import subprocess
 
 import pytest
 
+from firestorm.plugins.git import ReviewCheckout
 from firestorm.watch import trunk_probe as probe
-from firestorm.watch.checkout import ReviewCheckout
 
 _LABEL = "//packages/clients/player/game:test_network_walk_smooth"
 _SHA = "a" * 40

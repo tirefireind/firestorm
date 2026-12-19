@@ -15,12 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
+from firestorm.plugins.agent import profile_for
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.paths import driver_directory, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
-from firestorm.runtime.roles import RUNNER_ROLES, TANK_READER, TANK_ROLES, TANK_WRITER
 from firestorm.runtime.suspension import resume_activation, suspend_activation
 from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
 from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
@@ -34,16 +33,6 @@ LEDGER_TOOLS = (
     "ledger_discard,ledger_rows,ledger_read"
 )
 AGENT_WAKE_TOOLS = "firestorm_wake_in,firestorm_cancel_wake"
-ROLE_TOOLS: dict[str, str] = {
-    "critic": "read,bash,grep,find,ls,codemode,firestorm_log,firestorm_submit_review,firestorm_directions",
-    "mender": "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,firestorm_directions",
-    INTERACTIVE_IMPLEMENTER: "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult,firestorm_directions",
-    "supervisor": "read,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult,firestorm_directions",
-    "watchdog": "read,grep,find,ls,firestorm_log,firestorm_look,firestorm_watchdog",
-    SEARCH: "read,grep,find,ls",
-    TANK_READER: "read,grep,find,ls",
-    TANK_WRITER: "read,grep,find,ls,edit,write",
-}
 
 
 def prime_harness_digests(
@@ -285,32 +274,31 @@ class ActivationManager:
         compact_at_tokens: int | None = None,
     ) -> ManagedActivation:
         self.tmux.session_name(activation_id)  # validate before deriving any filesystem path
-        if role not in RUNNER_ROLES:
-            raise ValueError("invalid activation role")
-        if unsandboxed and (role not in {"supervisor", INTERACTIVE_IMPLEMENTER} or local_only or text_only):
+        profile = profile_for(role)
+        if unsandboxed and (not profile.allows("unsandboxed") or local_only or text_only):
             raise ValueError("only a director's head can run unsandboxed")
         if text_only and (
-            role != "supervisor"
+            not profile.allows("text_only")
             or any((readable_paths, forge_file, ledger_home, ci_diagnostics, actions_manifest, skill_paths))
         ):
             raise ValueError("a text-only activation cannot take tools, credentials, or extra paths")
-        if role in TANK_ROLES and readable_paths:
+        if profile.scope == "room" and readable_paths:
             raise ValueError("a tank cannot mount extra readable paths")
-        if bazel_cache_dir is None or (forge_file and role not in SOURCE_ROLES):
+        if bazel_cache_dir is None or (forge_file and not profile.allows("source_credentials")):
             raise ValueError("watch activations require a Bazel cache, and only source roles take a forge credential")
         if local_only and forge_file is not None:
             raise ValueError("local-only fork activations cannot receive forge credentials")
-        if ledger_home is not None and role not in LEDGER_ROLES:
+        if ledger_home is not None and not profile.allows("ledger"):
             raise ValueError("a ledger home is for a supervisor, mender, or interactive chat")
-        if actions_manifest is not None and role not in {"supervisor", INTERACTIVE_IMPLEMENTER}:
+        if actions_manifest is not None and not profile.allows("action_manifest"):
             raise ValueError("an actions manifest is for a supervisor or interactive chat")
-        if system_prompt is not None and role not in {"critic", "supervisor", INTERACTIVE_IMPLEMENTER, *TANK_ROLES}:
+        if system_prompt is not None and not profile.allows("system_prompt"):
             raise ValueError("an appended system prompt is for a critic, supervisor, or interactive room")
         if worker_session_root is not None:
             # A mender resumes the repair it opened a pull request for;
             # a supervisor's head, lost with its runner, resumes itself.
             if (
-                role not in {"mender", "supervisor", INTERACTIVE_IMPLEMENTER}
+                not profile.allows("continue_session")
                 or worker_session_root == activation_id
                 or not valid_pi_session_id(worker_pi_session_id)
             ):
@@ -431,7 +419,7 @@ class ActivationManager:
         if text_only:
             # Untrusted findings go to the model with an empty toolset, even on resume.
             command.extend(["--pi-arg=--no-tools", "--pi-arg=--no-context-files"])
-        elif role in TANK_ROLES:
+        elif profile.scope == "room":
             # A cold tmux server can inherit the dispatcher's Bazel runfiles.
             # The independently built runner must resolve its own runfiles.
             command[:0] = ["/usr/bin/env", "-u", "RUNFILES_DIR", "-u", "RUNFILES_MANIFEST_FILE"]
@@ -449,7 +437,7 @@ class ActivationManager:
             )
         else:
             command.extend(["--pi-arg=--extension", "--pi-arg=" + str(PI_EXTENSION)])
-        if not text_only and role in SOURCE_ROLES:
+        if not text_only and profile.allows("codemode"):
             command.extend(
                 [
                     "--pi-arg=--extension",
@@ -462,23 +450,23 @@ class ActivationManager:
             validate_command_guard(json.loads(guard_json))
             command.extend(["--command-guard", guard_json])
         if ship_when_green:
-            if role != "mender":
+            if not profile.allows("worker_checks"):
                 raise ValueError("only an implementer is governed to ship when green")
             checks_json = checks_json or default_ship_when_green_packet()
         if checks_json is not None:
-            if role != "mender":
+            if not profile.allows("worker_checks"):
                 raise ValueError("worker checks require a mender")
             check_packet(json.loads(checks_json))
             command.extend(["--worker-checks", checks_json])
         if test_policy is not None:
-            if role != "mender" or test_base is None:
+            if not profile.allows("worker_checks") or test_base is None:
                 raise ValueError("a test policy requires a mender and its pinned Git base")
             command.extend(["--test-policy", test_policy, "--test-base", test_base])
             if test_target is not None:
                 command.extend(["--test-target", test_target])
         for skill_path in skill_paths:
             local_skill = (cwd / skill_path).resolve()
-            if role != "mender" or skill_path.is_absolute() or not local_skill.is_relative_to(cwd.resolve()):
+            if not profile.allows("explicit_skills") or skill_path.is_absolute() or not local_skill.is_relative_to(cwd.resolve()):
                 raise ValueError("an explicit mender skill must be inside its checkout")
             command.extend(["--pi-arg=--skill", f"--pi-arg={local_skill}"])
         if resume_runner:
@@ -488,26 +476,20 @@ class ActivationManager:
         if unsandboxed:
             command.append("--unsandboxed")
         if not text_only:
-            tools = ROLE_TOOLS[role]
-            if unsandboxed and role == "supervisor":
-                tools += ",bash"
-            if role in {"critic", "supervisor", "mender", INTERACTIVE_IMPLEMENTER}:
-                tools += ",checkpoint,rewind"
-            if role in {"critic", "mender", INTERACTIVE_IMPLEMENTER}:
-                tools += ",ast_grep"
-            if role in {"mender", INTERACTIVE_IMPLEMENTER}:
-                tools += ",ast_edit,lsp"
+            tools = list(profile.tools)
+            if unsandboxed and profile.allows("unsandboxed_shell"):
+                tools.append("bash")
             if ledger_home is not None:
-                tools = f"{tools},{LEDGER_TOOLS}"
+                tools.extend(LEDGER_TOOLS.split(","))
                 command.extend(["--ledger-home", str(ledger_home)])
-            if ci_diagnostics and role in SOURCE_ROLES:
-                tools += ",firestorm_ci_diagnostics"
+            if ci_diagnostics and profile.allows("ci_diagnostics"):
+                tools.append("firestorm_ci_diagnostics")
                 command.append("--ci-diagnostics")
-            if role in SOURCE_ROLES:
-                tools = f"{tools},{AGENT_WAKE_TOOLS}"
-                if role != "mender":
-                    tools += ",firestorm_notify"
-            command.extend(["--pi-arg=--tools", f"--pi-arg={tools}"])
+            if profile.allows("wake"):
+                tools.extend(AGENT_WAKE_TOOLS.split(","))
+            if profile.allows("notify"):
+                tools.append("firestorm_notify")
+            command.extend(["--pi-arg=--tools", "--pi-arg=" + ",".join(tools)])
         command.extend(["--bazel-cache-dir", str(bazel_cache_dir)])
         for path in readable_paths:
             command.extend(["--readable-path", str(path)])

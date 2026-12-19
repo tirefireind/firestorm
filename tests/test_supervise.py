@@ -30,13 +30,13 @@ from firestorm.bundles.manifest import build_stormfile, digest, install
 from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _config
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, parse_pull
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
 from firestorm.runtime.journal import EventJournal
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
-from firestorm.watch.checkout import CheckoutError, ReviewCheckout
 from firestorm.watch.config import TEXT_ONLY_MODE
-from firestorm.watch.forgejo import Forgejo, ForgejoError, parse_pull
 from firestorm.watch.lifecycle import collect_worktrees
 from firestorm.watch.rebase import GitRebase
 from firestorm.watch.scheduler import Scheduler

@@ -14,11 +14,11 @@ from typing import Any
 
 from firestorm import storms
 from firestorm.bundles.personas import SEARCH
+from firestorm.plugins.forgejo import ForgejoError
+from firestorm.plugins.git import CheckoutError
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.trackers.tattle import TattleError
 from firestorm.watch.commands import scout_input
-from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.scheduler import Request
 from firestorm.watch.worklist import WorklistItem, row_covered, uncovered_rows
 

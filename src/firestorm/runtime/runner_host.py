@@ -21,9 +21,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
 from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
 from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
+from firestorm.plugins.agent import PROFILES, profile_for
 from firestorm.runtime.attachments import (
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
@@ -47,7 +47,6 @@ from firestorm.runtime.control_sandbox import (
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.paths import worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
-from firestorm.runtime.roles import RUNNER_ROLES, TANK_READER, TANK_ROLES
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
 
@@ -155,15 +154,11 @@ def firestorm_extension(pi_args: list[str]) -> Path | None:
 
 
 def sandbox_kind(role: str) -> str | None:
-    """Which sandbox a runner starts Pi in: supervisor/daemon read-only or source worktree."""
-    if role in TANK_ROLES:
-        return "tank"
-    if role in ("supervisor", "watchdog", SEARCH):
-        # A prime's auditor reads what the prime reads, and writes nothing of the repository's.
-        return "supervisor"
-    if role in SOURCE_ROLES:
-        return "source"
-    return None
+    """Runner sandbox family; retain the existing names for callers and recovery."""
+    profile = PROFILES.get(role)
+    if profile is None:
+        return None
+    return {"room": "tank", "host": "supervisor", "source": "source"}[profile.filesystem_family]
 
 
 def _rebind_transcript_cwd(transcript: Path, session_id: str, cwd: Path) -> None:
@@ -261,9 +256,8 @@ class RunnerHost:
             raise ValueError("invalid activation budget")
         explicit_role = role is not None
         role = role or "supervisor"
-        if role not in RUNNER_ROLES:
-            raise ValueError("invalid activation role")
-        if unsandboxed and (role not in {"supervisor", INTERACTIVE_IMPLEMENTER} or local_only):
+        profile = profile_for(role)
+        if unsandboxed and (not profile.allows("unsandboxed") or local_only):
             raise ValueError("only a director's head can run unsandboxed")
         self.unsandboxed = unsandboxed
         if bazel_cache_dir is None:
@@ -273,24 +267,24 @@ class RunnerHost:
         self.bazel_cache_dir = bazel_cache_dir
         self.cache_root = cache_root
         self.readable_paths = tuple(readable_paths)
-        if ledger_home is not None and role not in LEDGER_ROLES:
+        if ledger_home is not None and not profile.allows("ledger"):
             raise ValueError("a ledger home is for a supervisor and its menders")
         self.ledger_home = ledger_home
-        self.ci_diagnostics = ci_diagnostics and role in SOURCE_ROLES
+        self.ci_diagnostics = ci_diagnostics and profile.allows("ci_diagnostics")
         self.guard_json = json.dumps(validate_command_guard(json.loads(guard_json))) if guard_json is not None else None
         if ship_when_green and checks_json is None:
-            if role != "mender":
+            if not profile.allows("worker_checks"):
                 raise ValueError("only an implementer is governed to ship when green")
             checks_json = default_ship_when_green_packet()
         if checks_json is not None:
-            if role != "mender":
+            if not profile.allows("worker_checks"):
                 raise ValueError("worker checks require a mender")
             check_packet(json.loads(checks_json))
         self.checks_json = checks_json
         if test_policy is not None or test_base is not None or test_target is not None:
             sha = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
             if (
-                role != "mender"
+                not profile.allows("worker_checks")
                 or test_policy not in {"existing_first", "open"}
                 or not sha.fullmatch(test_base or "")
                 or test_target is not None
@@ -298,7 +292,7 @@ class RunnerHost:
             ):
                 raise ValueError("a mender test policy requires pinned Git objects")
         self.test_policy, self.test_base, self.test_target = test_policy, test_base, test_target
-        if actions_manifest is not None and role != "supervisor":
+        if actions_manifest is not None and not profile.allows("consume_action_manifest"):
             raise ValueError("an actions manifest is for a supervisor's head")
         # Read now, outside the sandbox, and handed to the tool whole: Pi need not be able to read the path.
         self.actions_json = actions_manifest.read_text() if actions_manifest is not None else None
@@ -307,22 +301,23 @@ class RunnerHost:
         # earlier or chosen by the agent, is kept. Tattle and anything else in Pi read it from there.
         self.assigned_name = agent_id or (
             f"head:{task_ref.split(':', 1)[1]}"
-            if role == "supervisor" and task_ref and task_ref.startswith("goal:")
+            if profile.allows("stable_head") and task_ref and task_ref.startswith("goal:")
             else activation_id
         )
         self.local_only = local_only
         if local_only and forge_file is not None:
             raise ValueError("local-only fork runners cannot receive forge credentials")
-        if forge_file is not None and role not in SOURCE_ROLES:
+        if forge_file is not None and not profile.allows("source_credentials"):
             raise ValueError("credentials are handed only to a source's agent")
         # Read now and kept in memory: the watch removes the file when the activation ends.
         forge = json.loads(forge_file.read_text()) if forge_file is not None else {}
         secrets = forge.pop("secrets", {})
-        worktree = cwd if role in {"mender", INTERACTIVE_IMPLEMENTER} else None
+        worktree = cwd if profile.allows("checkout_credentials") else None
         self.credential_env = {**secrets, **forge_environment(forge, worktree=worktree)}
-        if start_idle and role not in {"supervisor", INTERACTIVE_IMPLEMENTER}:
+        if start_idle and profile.lifecycle != "conversation":
             raise ValueError("only conversation runners can start idle")
         self.role = role
+        self.profile = profile
         self.allow_restart = allow_restart
         self.start_idle = start_idle
         self.task_ref = task_ref
@@ -594,7 +589,7 @@ class RunnerHost:
 
     def pi_environment(self) -> dict[str, str]:
         """What Firestorm's extension in Pi reads: who it is, how to reach the bridge, its limits."""
-        if self.role in TANK_ROLES:
+        if self.profile.scope == "room":
             return {}  # No bridge credentials or tools in a tank.
         return {
             "FIRESTORM_ACTIVATION_ID": self.activation_id,
@@ -667,7 +662,7 @@ class RunnerHost:
         extension_path = firestorm_extension(self.extra_args)
         kind = None if self.unsandboxed else sandbox_kind(self.role)
         if kind == "tank":
-            writable = self.role != TANK_READER
+            writable = self.profile.filesystem == "room_writable"
             sandbox = prepare_control_sandbox(
                 self.session_dir,
                 self.executable,
@@ -691,7 +686,7 @@ class RunnerHost:
             artifact_dir = self.artifact_root / hashlib.sha256(self.activation_id.encode()).hexdigest()[:16]
             prepare = (
                 prepare_critic_sandbox
-                if self.role == "critic"
+                if self.profile.filesystem == "source_read_only"
                 else functools.partial(prepare_mender_sandbox, ledger_home=self.ledger_home)
             )
             sandbox = prepare(
@@ -1518,7 +1513,7 @@ class RunnerHost:
         session."""
         if not self.rpc or self._phase != "running":
             raise RuntimeError("activation runner is not running")
-        if self.role in TANK_ROLES:
+        if self.profile.scope == "room":
             raise ValueError("a tank's model is fixed")
         model, thinking = request.get("model"), request.get("thinking")
         if model is not None and (

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlencode, urlparse
 
-from firestorm.watch.forgejo import Forgejo
+from firestorm.plugins.forgejo import Forgejo
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _ACCEPTED = re.compile(r'^([\d:T.+Z-]{20,40}) time="[^"]+" level=info msg="task (\d{1,19}) repo is ([^ ]+) ')

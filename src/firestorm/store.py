@@ -40,6 +40,7 @@ from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field
 from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
 from firestorm.pi_session_import import PiSessionImport
+from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
 from firestorm.projects import describe
@@ -49,7 +50,6 @@ from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
 from firestorm.watch.config import DIRECTOR_MCP_OWNER, SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
-from firestorm.watch.forgejo import PullRequest
 from firestorm.watch.review_subjects import review_subjects
 from firestorm.workflow import OrchestrationWorkflow
 

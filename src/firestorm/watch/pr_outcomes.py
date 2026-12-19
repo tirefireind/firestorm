@@ -5,15 +5,15 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from firestorm.plugins.forgejo import ForgejoError
 from firestorm.pr_events import exact_sha
-from firestorm.watch.forgejo import ForgejoError
 
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from firestorm.plugins.forgejo import Forgejo, PullRequest
     from firestorm.topics import TopicStore
     from firestorm.watch.config import WatchConfig
-    from firestorm.watch.forgejo import Forgejo, PullRequest
 
 log = logging.getLogger(__name__)
 
