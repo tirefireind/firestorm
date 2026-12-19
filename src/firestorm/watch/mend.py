@@ -25,10 +25,8 @@ from firestorm.watch.config import MEND, SUPERVISE, WatchConfig, resolve_credent
 from firestorm.watch.forgejo import ANNOTATIONS, ForgejoError, PullRequest, Review, failed_action_runs
 from firestorm.watch.ledger import LedgerItems
 from firestorm.watch.mend_policy import (
-    CONFLICT,
     FAILING,
     REBASE,
-    SETTLING,
     MendDecision,
     MendView,
     RepairPull,
@@ -36,6 +34,7 @@ from firestorm.watch.mend_policy import (
     branch,
     claims,
     decide,
+    execution_decision,
     holds_pull,
     scope,
 )
@@ -289,76 +288,108 @@ class Mending:
         except (MiddenError, ValueError):
             return triage  # An absent resource or missing measurement supplies no evidence.
 
+    def _record_effect(self, span: int, head: str, phase: str, decision: MendDecision, now: datetime) -> None:
+        target = getattr(self.service.bound, "target", None)
+        self.service.store.record_decision(
+            self.config.id, f"span:{span}", head, decision.trace, now, phase=phase,
+            invoked_from=(target or {}).get("invoked_from"), target_scope=target_scope(target),
+        )
+
+    def _execute(self, entry: str, span: int, now: datetime, **facts: Any) -> MendDecision:
+        decision = execution_decision(entry, facts, policy=self.config.policy, chart=self.service.bound.turn_chart)
+        self._record_effect(span, decision.head_sha, entry, decision, now)
+        return decision
+
     def _turn(self, span: Span, pulls: list[RepairPull], cases: list[MendView], now: datetime) -> MendDecision:
         config = self.config
         chart = self.service.bound.turn_chart
         pending = self.rebases.queued(span.id, pulls, now)
+        applied = set()
+        while True:
+            decision = decide(span, pulls, cases, now=now, policy=config.policy, pending_rebase=pending, chart=chart)
+            if decision.action not in {"inspect_ci", "rerun_ci"}:
+                return decision
+            for i, pr in enumerate(pulls):
+                if pr.number == decision.pr and pr.state == "open":
+                    break
+            else:
+                raise ValueError("mend decision requested CI for a pull that is not open")
+            key = (pr.number, pr.head_sha)
+            if not pr.ci_logs or key not in self._failed_ci or (decision.action, key) in applied:
+                raise ValueError("mend decision requested unavailable or repeated CI effects")
+            applied.add((decision.action, key))
+            self._record_effect(span.id, pr.head_sha, "inspect" if decision.action == "inspect_ci" else "rerun", decision, now)
+            snapshot, contexts, run_ids = self._failed_ci[key]
+            if decision.action == "inspect_ci":
+                triage = classify_ci_failure(contexts, self.forgejo.failed_job_logs(pr.head_sha, run_ids))
+                # A failing check without its own repo-local Actions link is not explained by the other logs.
+                if any(
+                    ctx.get("status") in FAILING
+                    and not failed_action_runs(config.forgejo_url, config.repo, [ctx], states=FAILING)
+                    for ctx in contexts
+                ):
+                    triage = replace(triage, target_failures_only=False)
+                triage = self._attribute_ci(snapshot, triage)
+                self._ci_triage[key] = triage
+                reran = self.service.store.q.supervisor_ci_rerun(
+                    watch_id=config.id, pr=pr.number, head_sha=pr.head_sha,
+                ) is not None
+                pulls[i] = replace(pr, ci=triage, ci_rerun=reran)
+                continue
 
-        def evaluate() -> MendDecision:
-            return decide(span, pulls, cases, now=now, policy=config.policy, pending_rebase=pending, chart=chart)
+            outcome, sent = self._rerun_ci(pr, run_ids, decision.reason, now)
+            continuation = self._execute(
+                "after_ci_rerun", span.id, now,
+                pr=pr.number, head_sha=pr.head_sha, outcome=outcome, sent=sent, runs=len(run_ids),
+            )
+            if outcome == "attempted":
+                self.service.store.record_transition(
+                    config.id, "mend_turn", f"span:{span.id}", continuation.turn, "ci_triage_rerun", now, tier="classical",
+                )
+            if continuation.action != "reobserve_turn":
+                # _execute already recorded this decision; the sweep only needs its status and intent.
+                return replace(continuation, trace=None)
+            pulls[i] = replace(pr, ci_rerun=outcome in {"already_reserved", "attempted"})
 
-        decision = evaluate()
-        if decision.action != "inspect_ci":
-            return decision
-        for i, pr in enumerate(pulls):
-            if pr.number == decision.pr and pr.state == "open":
-                break
-        else:
-            raise ValueError("mend decision requested CI for a pull that is not open")
-        self.service.store.record_decision(
-            config.id, f"span:{span.id}", pr.head_sha, decision.trace, now, phase="inspect",
-            invoked_from=(getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
-            target_scope=target_scope(getattr(self.service.bound, "target", None)),
-        )
-
-        snapshot, contexts, run_ids = self._failed_ci[(pr.number, pr.head_sha)]
-        triage = classify_ci_failure(contexts, self.forgejo.failed_job_logs(pr.head_sha, run_ids))
-        # A failing check without its own repo-local Actions link is not explained by the other logs.
-        if any(
-            ctx.get("status") in FAILING
-            and not failed_action_runs(config.forgejo_url, config.repo, [ctx], states=FAILING)
-            for ctx in contexts
-        ):
-            triage = replace(triage, target_failures_only=False)
-        triage = self._attribute_ci(snapshot, triage)
-        self._ci_triage[(pr.number, pr.head_sha)] = triage
-        q = self.service.store.q
-        reran = q.supervisor_ci_rerun(watch_id=config.id, pr=pr.number, head_sha=pr.head_sha) is not None
-        pulls[i] = replace(pr, ci=triage, ci_rerun=reran)
-        decision = evaluate()
-        if decision.action != "rerun_ci":
-            return decision
-
-        live = self.forgejo.pull(pr.number)
+    def _rerun_ci(
+        self, pr: RepairPull, run_ids: list[int], reason: str, now: datetime,
+    ) -> tuple[str, int]:
+        config = self.config
+        try:
+            live = self.forgejo.pull(pr.number)
+        except ForgejoError:
+            return "forge_unavailable", 0
         if (
             self.service.store.pull_held(config.repo_key, pr.number)
+            or live.number != pr.number
             or live.state != "open"
             or live.merged
             or live.head_sha != pr.head_sha
+            or live.author != config.login
+            or live.head_repo != config.repo
+            or live.base_repo != config.repo
             or holds_pull(live, now=now, policy=config.policy)
         ):
-            return replace(decision, reason="CI rerun deferred after the pull changed or was held", action="")
+            return "stale_or_held", 0
         with self.service.store.db:
-            reserved = q.reserve_supervisor_ci_rerun(
+            reserved = self.service.store.q.reserve_supervisor_ci_rerun(
                 watch_id=config.id,
                 pr=pr.number,
                 head_sha=pr.head_sha,
                 run_ids=json.dumps(run_ids),
-                reason=triage.summary[:300],
+                reason=(pr.ci.summary if pr.ci else reason)[:300],
                 created_at=now.astimezone(UTC).isoformat(),
             )
         if not reserved:
-            pulls[i] = replace(pulls[i], ci_rerun=True)
-            return evaluate()
+            return "already_reserved", 0
+        sent = 0
         for run_id in run_ids:
             try:
                 self.forgejo.rerun_action_run(run_id)
             except ForgejoError:
-                pass
-        self.service.store.record_transition(
-            config.id, "mend_turn", f"span:{span.id}", SETTLING, "ci_triage_rerun", now, tier="classical"
-        )
-        return decision
+                continue
+            sent += 1
+        return "attempted", sent
 
     async def sweep(
         self, now: datetime, summary: dict[str, Any], *, poll: SnapshotPoll[Span] | None = None
@@ -401,7 +432,7 @@ class Mending:
                     "trace": None if scope_gate else decision.trace,
                     "invoked_from": (getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
                     "target_scope": target_scope(getattr(self.service.bound, "target", None)),
-                    "decision_revision": next(
+                    "decision_revision": decision.head_sha or next(
                         (pr.head_sha for pr in reversed(pulls) if pr.state == "open"), span.open_sha
                     ),
                 }
@@ -610,6 +641,15 @@ class Mending:
         pr = self.forgejo.pull(decision.pr)
         if pr.state != "open" or pr.merged:
             return {"activation_id": None, "reason": "pull request closed during the sweep"}
+        if pr.number != decision.pr or pr.head_sha != decision.head_sha:
+            return {"activation_id": None, "reason": "head moved during the sweep"}
+        if (
+            not self._is_repair(pr, {self.base(span)})
+            or pr.head_repo != config.repo
+            or pr.base_repo != config.repo
+            or pr.head_ref in {pr.base_ref, config.trusted_ref}
+        ):
+            return {"activation_id": None, "reason": "pull request is outside this mender's write scope"}
         if holds_pull(pr, now=now, policy=config.policy):
             return {"activation_id": None, "reason": "pull request held in the forge"}
         reviews = self.forgejo.reviews(pr.number)
@@ -627,15 +667,39 @@ class Mending:
         fetched = self.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
         if fetched.head_sha != pr.head_sha or (review_triggered and fetched.base_sha != pr.base_sha):
             return {"activation_id": None, "reason": "head or reviewed base moved during the sweep"}
-        restack = REBASE in decision.needs
-        if restack or (config.rebase and config.rebase.automatic and CONFLICT in decision.needs):
+        # An execution pin can decline a restack, not create the authority to do one.
+        automatic = bool(config.rebase and config.rebase.automatic)
+        admitted = (
+            config.rebase is not None
+            and (automatic or decision.requested_rebase)
+            and fetched.base_sha == pr.base_sha
+            and self.rebases.allowed(pr)
+        )
+
+        def route(*, restack_unavailable: bool = False) -> MendDecision:
+            return self._execute(
+                "execute_follow_up", span.id, now,
+                needs=list(decision.needs), requested=decision.requested_rebase,
+                admitted=admitted, automatic=automatic, restack_unavailable=restack_unavailable,
+                pr=pr.number, head_sha=pr.head_sha, base_sha=fetched.base_sha, reason=decision.reason,
+            )
+
+        effect = route()
+        if self.service.store.pull_held(config.repo_key, pr.number):
+            return {"activation_id": None, "reason": "pull request held by another activation"}
+        if effect.action == "start_restack":
+            if not admitted:
+                return {"activation_id": None, "reason": "rebase request is stale, deferred, or already handled"}
             if config.kind == SUPERVISE:
                 fetched = self.rebases.with_fork(pr, fetched, now)
             result = await self.rebases.start(span, pr, fetched, slot, now, explicit=decision.requested_rebase)
             if result is not None:
                 return result
-            if restack:
-                return {"activation_id": None, "reason": "rebase request is stale or already handled"}
+            effect = route(restack_unavailable=True)
+        if effect.action != "start_follow_up":
+            return {"activation_id": None, "reason": effect.reason}
+        if self.service.store.pull_held(config.repo_key, pr.number):
+            return {"activation_id": None, "reason": "pull request held by another activation"}
         self.service.workspace(slot, pr.head_sha, role=self.role, branch=pr.head_ref)
         worktree = self.checkout.prepare_slot(slot, pr.head_sha)
         self.checkout.drop_branch(pr.head_ref)
@@ -651,7 +715,7 @@ class Mending:
             resumed=bool(saved),
             follow_up={
                 "pr": pr.number,
-                "visible_hold": config.policy.visible_follow_up_hold,
+                "visible_hold": effect.visible_hold,
                 "url": pr.html_url,
                 "title": pr.title,
                 "head_sha": pr.head_sha,
@@ -692,7 +756,7 @@ class Mending:
             now=now,
             resume=(root, saved) if saved else None,
             hold_pull=pr.number,
-            visible_hold=pr if config.policy.visible_follow_up_hold else None,
+            visible_hold=pr if effect.visible_hold else None,
             record=lambda **packet: self.cases.start_case(
                 activation_id=activation_id,
                 watch_id=config.id,
@@ -733,7 +797,7 @@ class Mending:
         if case.kind == REBASE:
             return await self.rebases.collect(case, repair, repair["summary"], now)
         if case.kind == "follow_up":
-            return await self._delivered_follow_up(case, repair, now)
+            return await self._collect_follow_up(case, repair, repair["summary"], now)
         if repair["outcome"] == "no_fix":
             return await self.service.close(case.activation_id, "no_fix", now, detail=repair["summary"])
         try:
@@ -773,45 +837,38 @@ class Mending:
         lookup = getattr(self.items, "base_of", None)
         return (lookup(case.span) if lookup else None) or self.config.trusted_ref
 
-    async def _delivered_follow_up(self, case: Any, repair: dict[str, Any], now: datetime) -> dict[str, Any]:
-        """Whatever the mender says, the pull request's head says whether it pushed."""
-        if repair["outcome"] == "pull_request" and repair["pr"] != case.pr:
+    async def _collect_follow_up(
+        self, case: Any, repair: dict[str, Any] | None, detail: str, now: datetime,
+    ) -> dict[str, Any]:
+        outcome = repair["outcome"] if repair is not None else None
+        # A follow-up has no authority to report a different pull request.
+        if outcome == "pull_request" and repair["pr"] != case.pr:
             return await self.service.close(
                 case.activation_id, "failed", now, detail=f"a follow-up on #{case.pr} reported #{repair['pr']}"
             )
+        pr, forge_error = None, ""
         try:
             pr = self.forgejo.pull(case.pr)
         except ForgejoError as exc:
-            return {"activation_id": case.activation_id, "state": "running", "detail": str(exc)[:300]}
-        moved = pr.head_sha != case.head_sha
-        if moved and pr.state == "open":
-            return await self.service.close(case.activation_id, "updated", now, detail=repair["summary"])
-        if repair["outcome"] == "no_fix" and not moved:
-            return await self.service.close(case.activation_id, "no_change", now, detail=repair["summary"])
-        return await self.service.close(
-            case.activation_id,
-            "failed",
-            now,
-            detail=(
-                f"#{case.pr} is {'merged' if pr.merged else pr.state}"
-                if pr.state != "open"
-                else f"reported a push, but #{case.pr} is still at {case.head_sha[:10]}"
-            ),
+            forge_error = str(exc)[:300]
+        effect = self._execute(
+            "follow_up_result", case.span, now,
+            pr=case.pr, head_sha=case.head_sha, outcome=outcome, abandoned=repair is None, summary=detail,
+            forge_error=forge_error,
+            pull={"state": pr.state, "merged": pr.merged, "head_sha": pr.head_sha} if pr is not None else None,
         )
+        if not effect.action:
+            return {"activation_id": case.activation_id, "state": "running", "detail": effect.reason}
+        return await self.service.close(case.activation_id, effect.turn, now, detail=effect.reason)
 
     async def abandoned(self, case: Any, now: datetime, detail: str) -> dict[str, Any]:
         """A mender that stopped without an outcome may still have done the work: the
         forge says whether a pull request stands on its branch, or moved."""
         if case.kind == REBASE:
             return await self.rebases.collect(case, None, detail, now)
+        if case.kind == "follow_up":
+            return await self._collect_follow_up(case, None, detail, now)
         try:
-            if case.kind == "follow_up":
-                pr = self.forgejo.pull(case.pr)
-                if pr.state == "open" and pr.head_sha != case.head_sha:
-                    return await self.service.close(
-                        case.activation_id, "updated", now, detail=f"#{case.pr} moved on the forge; {detail}"
-                    )
-                return await self.service.close(case.activation_id, "failed", now, detail=detail)
             found = [
                 pr
                 for pr in self.forgejo.open_pulls()

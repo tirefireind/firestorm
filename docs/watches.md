@@ -465,7 +465,9 @@ The unrelated-CI decision uses failed job logs at the observed head and packages
 
 A follow-up continues the Pi session of the repair that opened the pull request, so the mender comes back with everything it learned; when that session is gone it starts afresh with the pull request and the records. It runs in a slot put at the pull request's head, told what is outstanding: the reviews, the failing CI checks, the conflict. It answers each blocking finding by changing it or by saying with evidence why not, pushes to the same branch (with `--force-with-lease` after a rebase), replies once on the pull request, and reports `pull_request` or `no_fix`.
 
-While it works the watch labels the pull request `follow_up.hold_label` (`wip`), so a review watch that holds on that label waits for the push instead of reviewing half of it, and removes the label when the follow-up ends, however it ends. The forge decides what happened: if the head moved, the follow-up `updated` the pull request, whatever the mender said; if it did not, `no_fix` is `no_change` and a claimed push is a failure. The next review then starts on the new head.
+The applied `mend_turn` pin chooses what follows a CI rerun, whether to restack or start a mender, whether the follow-up needs a visible hold label, and when to settle it. Older pins without these entries use a frozen compatibility chart. `firestorm-bundle replay` compares those choices against recorded pull and head observations without rerunning CI, claiming holds, or starting actors.
+
+Every follow-up takes an internal pull lease. When policy also selects a visible hold, the watch adds `follow_up.hold_label` (`wip`) so a review watch can wait, and releases the hold when the follow-up ends. Firestorm requires a new, open forge head to settle as `updated`; a report alone is not evidence of a push. By default an unchanged head with `no_fix` settles as `no_change`, and an unchanged head with a claimed push fails.
 
 A follow-up runs ahead of new repairs: finishing a repair that is already in review is worth more than starting another. Queueing an approved repair for merge stays with the director.
 
