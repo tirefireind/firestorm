@@ -27,8 +27,6 @@ from firestorm.statechart import DecisionTrace
 from firestorm.watch import commands
 from firestorm.watch.checkout import CheckoutError, Fetched
 from firestorm.watch.config import (
-    LEDGER,
-    MEND,
     SUPERVISE,
     TRACKER_BY_KIND,
     WatchConfig,
@@ -63,7 +61,7 @@ from firestorm.watch.policy import (
     unavailable_offer_trace,
 )
 from firestorm.watch.pr_outcomes import record_host_merge
-from firestorm.watch.rebase import SHA, HostAutoRebase, supervisor_rebase_allowed
+from firestorm.watch.rebase import HostAutoRebase
 from firestorm.watch.review_continuation import (
     Continuation,
     MergeOutcome,
@@ -81,7 +79,7 @@ from firestorm.watch.review_publication import (
 )
 from firestorm.watch.review_publication import load as load_publication
 from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs
-from firestorm.watch.review_replay import ReplaySweep
+from firestorm.watch.review_replay import ReplayObservations, ReplaySweep
 from firestorm.watch.review_snapshot import (
     legacy_base_matches,
     patch_endpoint_matches,
@@ -115,7 +113,7 @@ def _excerpt(text: str, *, max_bytes: int, max_lines: int | None = None) -> str:
     return prefix.rstrip("\n")
 
 
-class Reviewing:
+class Reviewing(ReplayObservations):
     owed = "a verdict"
 
     def __init__(self, service: Any, config: WatchConfig) -> None:
@@ -137,10 +135,6 @@ class Reviewing:
         self._host_merges: dict[int, PullRequest] = {}
         self._observed_pulls: dict[int, PullRequest] = {}
         self._log_tails: dict[tuple[str, tuple[int, ...]], tuple[float, list[dict[str, Any]]]] = {}
-
-    @property
-    def config(self) -> WatchConfig:
-        return self.service.config
 
     def running(self) -> list[Any]:
         return self.cases.running(self.config.id)
@@ -202,97 +196,6 @@ class Reviewing:
         return await self._preempt(case, now, reason="flow actor deadline elapsed", state="expired")
 
     # -- sweeping -----------------------------------------------------------
-
-    def _managed_scope(self) -> tuple[set[str], set[str], list[WatchConfig]]:
-        authors, branches, restacks = set(), set(), []
-        managed = {f"{TRACKER_BY_KIND[kind]}:{self.config.repo}" for kind in (LEDGER, MEND, SUPERVISE)}
-        web = self.service.web_store
-        for job in web.jobs():
-            if job["tracker"] not in managed:
-                continue
-            try:
-                settings = commands.job_settings(web, job["id"], instance_root=self.service.instance_root)
-            except ValueError:
-                continue
-            if settings.repo_key != self.config.repo_key or not settings.enabled:
-                continue
-            authors.add(settings.login)
-            if settings.kind == SUPERVISE:
-                branches.update(row.branch for row in self.cases.q.supervisor_branches(watch_id=job["id"]))
-                if settings.rebase and "mend" in settings.minions and job["state"] not in (*storms.HELD, storms.DONE):
-                    restacks.append(settings)
-        branches.discard(self.config.trusted_ref)
-        return authors, branches, restacks
-
-    def _awaiting_rebase(self, pr: PullRequest, restacks: list[WatchConfig], *, managed: bool) -> bool:
-        if managed and not pr.mergeable and self.checkout.pull_merges_cleanly(pr, self.config.trusted_ref) is False:
-            return True
-        queued, tips = self._restack_facts(pr, restacks)
-        return queued or self._probe_restack(pr, tips)
-
-    def _restack_facts(self, pr: PullRequest, restacks: list[WatchConfig]) -> tuple[bool, set[str]]:
-        if (
-            pr.head_repo != self.config.repo
-            or pr.base_repo != self.config.repo
-            or not SHA.fullmatch(pr.head_sha)
-            or not SHA.fullmatch(pr.base_sha)
-        ):
-            return False, set()
-        tips = set()
-        for storm in restacks:
-            if storm.login != pr.author:
-                continue
-            key = dict(watch_id=storm.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha)
-            row = self.cases.q.rebase_at_head(**key)
-            if row and (row.state == "running" or (row.state == "pending" and self.cases.q.rebase_requested(**key))):
-                return True, set()
-            if not storm.rebase.automatic or not self.cases.q.assigned_supervisor_pull(
-                watch_id=storm.id, pr=pr.number, base=pr.base_ref
-            ):
-                continue
-            tips.update(
-                row.sha
-                for row in self.cases.q.known_branch_tips(
-                    repo_key=storm.repo_key, watch_id=storm.id, branch=pr.base_ref, pr=pr.number
-                ).fetchall()
-                if SHA.fullmatch(row.sha) and row.sha != pr.base_sha
-            )
-        return False, tips
-
-    def _probe_restack(self, pr: PullRequest, tips: set[str]) -> bool:
-        if not tips:
-            return False
-        key = (pr.head_sha, pr.base_ref, pr.base_sha, frozenset(tips))
-        cached = self._restack_cache.get(pr.number)
-        if cached and cached[0] == key:
-            return cached[1]
-        try:
-            fetched = self.checkout.local_pull(pr.head_sha, pr.base_sha) or self.checkout.fetch(
-                pr.number, pr.base_ref, self.config.trusted_ref
-            )
-            if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
-                return False
-            fork = self.checkout.fork_point(fetched, tips)
-            rewritten = fork != fetched.merge_base and self.checkout.merge_base(fork, fetched.base_sha) != fork
-        except CheckoutError:
-            return False
-        self._restack_cache[pr.number] = (key, rewritten)
-        return rewritten
-
-    def _restack_queues(self, pr: PullRequest, restacks: list[WatchConfig]) -> list[dict]:
-        """Read pending rows and assignments for supervisors authorized on these refs."""
-        queues = []
-        for storm in restacks:
-            if not storm.rebase.automatic or not supervisor_rebase_allowed(storm, pr):
-                continue
-            row = self.cases.q.rebase_at_head(watch_id=storm.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha)
-            queues.append({
-                "state": row.state if row else None,
-                "same_base": bool(row and row.base_ref == pr.base_ref),
-                "legacy": bool(row and row.base_ref is None),
-                "assigned": bool(self.cases.q.assigned_supervisor_pull(watch_id=storm.id, pr=pr.number, base=pr.base_ref)),
-            })
-        return queues
 
     def _carried_approval_applies(self, pr: PullRequest, equivalent_heads: set[str], review: Review) -> bool:
         config = self.config

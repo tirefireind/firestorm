@@ -5,24 +5,41 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from starlark import StarlarkError
 
-from firestorm.bundles.binding import target_scope
+from firestorm import storms
+from firestorm.bundles.binding import applied_chart, review_turn_slot, target_scope
+from firestorm.bundles.repair import pinned_bundle
 from firestorm.bundles.runtime import FlowError
 from firestorm.statechart import StateChart
-from firestorm.watch.config import WatchConfig
+from firestorm.watch import commands
+from firestorm.watch.checkout import CheckoutError, ReviewCheckout
+from firestorm.watch.config import LEDGER, MEND, SUPERVISE, TRACKER_BY_KIND, WatchConfig
 from firestorm.watch.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest, Review
 from firestorm.watch.merge_rejection import verify_merge_conflict
-from firestorm.watch.policy import Decision
-from firestorm.watch.rebase import ReplayPublicationDeferred, _pins, shares_open_branch
-from firestorm.watch.review_repair import conflict_approval
+from firestorm.watch.policy import Decision, scope
+from firestorm.watch.rebase import (
+    SHA,
+    HostAutoRebase,
+    ReplayPublicationDeferred,
+    _pins,
+    shares_open_branch,
+    supervisor_rebase_allowed,
+)
+from firestorm.watch.review_repair import CONFLICT_SELECTING_CHART, conflict_approval
 
 if TYPE_CHECKING:
+    from firestorm.store import Store
+    from firestorm.watch.cases import WatchStore
     from firestorm.watch.review import Reviewing
 
 SLOT = "auto_rebase"
+PICKUP = "conflict_pickup"
+CONFLICT_WITNESSES = {"observe_git", "verify_merge_conflict", "replay"}
 READS = {"observe_restack", "observe_restack_queue", "observe_git", "observe_approval", "verify_merge_conflict"}
 PHASE_EFFECTS = {
     "before_review": READS - {"verify_merge_conflict"} | {"replay", "route_conflict", "notify"},
@@ -41,8 +58,10 @@ def _path(
     facts: dict,
     perform: Callable[[dict], dict],
     steps: list[dict],
+    *,
+    pickup: bool = False,
 ) -> dict:
-    """No effect can repeat on a snapshot. Publication may observe, but cannot write."""
+    """No effect can repeat. Publication and pickup cannot execute writes."""
     effects: dict[str, dict] = {}
     phase, publication = facts["phase"], facts["publication"]
     prior = facts["prior_attempt"]
@@ -65,6 +84,14 @@ def _path(
                 and effects.get("observe_handoff", {}).get("proof")
             ):
                 return {"action": "adopt_handoff", "reason": result["reason"]}
+            if pickup and action == "route_conflict" and action in PHASE_EFFECTS[phase]:
+                # Terminal intent, not a route or a claim. The live host checks
+                # exact approval, the route's authority, and the pickup lease.
+                return {
+                    "action": action,
+                    "approval": result.get("approval"),
+                    "valid": result.get("_exit") == "active" and result.get("dispatch") is False,
+                }
             if (
                 not isinstance(action, str)
                 or action not in PHASE_EFFECTS[phase]
@@ -83,6 +110,8 @@ def _path(
             if action == "route_conflict":
                 request["approval"] = result.get("approval")
             if action == "notify":
+                if pickup:
+                    return {"action": "stop", "cause": "pickup_cannot_notify"}
                 request["code"] = result.get("code")
             try:
                 receipt = perform(request)
@@ -93,6 +122,8 @@ def _path(
             )
             if receipt.get("outcome") == "invalid":
                 return {"action": "stop", "cause": "policy_refused"}
+            if pickup and receipt.get("outcome") == "witness_unavailable":
+                return {"action": "stop", "cause": "witness_unavailable"}
             effects[action] = {key: value for key, value in receipt.items() if key != "publication"}
             # These are host stops, not another chance for policy to act on a
             # replaced, unconfirmed, or handed-off snapshot.
@@ -128,11 +159,113 @@ def shadow_replay(chart: StateChart, path: dict, *, require_complete: bool = Fal
                 raise MissingReplayEvidence("candidate changed prepared replay reauthorization")
         return receipt
 
-    after = _path(chart, path["initial"], perform, [])
+    after = _path(chart, path["initial"], perform, [], pickup=path.get("pickup", False))
     if (require_complete or after == path["outcome"]) and next(recorded, None) is not None:
         raise MissingReplayEvidence("candidate skipped recorded integration replay effects")
     return after
 
+
+class ReplayObservations:
+    """Read-side scope and restack observations shared by sweep and pickup."""
+
+    @property
+    def config(self) -> WatchConfig:
+        return self.service.config
+
+    def _managed_scope(self) -> tuple[set[str], set[str], list[WatchConfig]]:
+        authors, branches, restacks = set(), set(), []
+        managed = {f"{TRACKER_BY_KIND[kind]}:{self.config.repo}" for kind in (LEDGER, MEND, SUPERVISE)}
+        web = self.service.web_store
+        for job in web.jobs():
+            if job["tracker"] not in managed:
+                continue
+            try:
+                settings = commands.job_settings(web, job["id"], instance_root=self.service.instance_root)
+            except ValueError:
+                continue
+            if settings.repo_key != self.config.repo_key or not settings.enabled:
+                continue
+            authors.add(settings.login)
+            if settings.kind == SUPERVISE:
+                branches.update(row.branch for row in self.cases.q.supervisor_branches(watch_id=job["id"]))
+                if settings.rebase and "mend" in settings.minions and job["state"] not in (*storms.HELD, storms.DONE):
+                    restacks.append(settings)
+        branches.discard(self.config.trusted_ref)
+        return authors, branches, restacks
+
+    def _awaiting_rebase(self, pr: PullRequest, restacks: list[WatchConfig], *, managed: bool) -> bool:
+        if managed and not pr.mergeable and self.checkout.pull_merges_cleanly(pr, self.config.trusted_ref) is False:
+            return True
+        queued, tips = self._restack_facts(pr, restacks)
+        return queued or self._probe_restack(pr, tips)
+
+    def _restack_facts(self, pr: PullRequest, restacks: list[WatchConfig]) -> tuple[bool, set[str]]:
+        if (
+            pr.head_repo != self.config.repo
+            or pr.base_repo != self.config.repo
+            or not SHA.fullmatch(pr.head_sha)
+            or not SHA.fullmatch(pr.base_sha)
+        ):
+            return False, set()
+        tips = set()
+        for storm in restacks:
+            if storm.login != pr.author:
+                continue
+            key = dict(watch_id=storm.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha)
+            row = self.cases.q.rebase_at_head(**key)
+            if row and (row.state == "running" or (row.state == "pending" and self.cases.q.rebase_requested(**key))):
+                return True, set()
+            if not storm.rebase.automatic or not self.cases.q.assigned_supervisor_pull(
+                watch_id=storm.id, pr=pr.number, base=pr.base_ref
+            ):
+                continue
+            tips.update(
+                row.sha
+                for row in self.cases.q.known_branch_tips(
+                    repo_key=storm.repo_key, watch_id=storm.id, branch=pr.base_ref, pr=pr.number
+                ).fetchall()
+                if SHA.fullmatch(row.sha) and row.sha != pr.base_sha
+            )
+        return False, tips
+
+    def _probe_restack(self, pr: PullRequest, tips: set[str], *, local_only: bool = False) -> bool:
+        if not tips:
+            return False
+        key = (pr.head_sha, pr.base_ref, pr.base_sha, frozenset(tips))
+        cached = self._restack_cache.get(pr.number)
+        if cached and cached[0] == key:
+            return cached[1]
+        try:
+            fetched = self.checkout.local_pull(pr.head_sha, pr.base_sha)
+            if fetched is None:
+                if local_only:
+                    raise CheckoutError("restack evidence is not available locally at pickup")
+                fetched = self.checkout.fetch(pr.number, pr.base_ref, self.config.trusted_ref)
+            if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
+                return False
+            fork = self.checkout.fork_point(fetched, tips)
+            rewritten = fork != fetched.merge_base and self.checkout.merge_base(fork, fetched.base_sha) != fork
+        except CheckoutError:
+            if local_only:
+                raise
+            return False
+        self._restack_cache[pr.number] = (key, rewritten)
+        return rewritten
+
+    def _restack_queues(self, pr: PullRequest, restacks: list[WatchConfig]) -> list[dict]:
+        """Read pending rows and assignments for supervisors authorized on these refs."""
+        queues = []
+        for storm in restacks:
+            if not storm.rebase.automatic or not supervisor_rebase_allowed(storm, pr):
+                continue
+            row = self.cases.q.rebase_at_head(watch_id=storm.id, pr=pr.number, head_sha=pr.head_sha, base_sha=pr.base_sha)
+            queues.append({
+                "state": row.state if row else None,
+                "same_base": bool(row and row.base_ref == pr.base_ref),
+                "legacy": bool(row and row.base_ref is None),
+                "assigned": bool(self.cases.q.assigned_supervisor_pull(watch_id=storm.id, pr=pr.number, base=pr.base_ref)),
+            })
+        return queues
 
 @dataclass
 class ReplaySweep:
@@ -290,6 +423,15 @@ class ReplaySweep:
                         and self._route(
                             request.get("approval"),
                             rejection,
+                            phase=phase,
+                            prior=prior,
+                            witnesses=[
+                                {
+                                    "request": step["request"],
+                                    "receipt": {k: v for k, v in step["receipt"].items() if k != "publication"},
+                                }
+                                for step in steps if step["request"]["action"] in CONFLICT_WITNESSES
+                            ],
                         )
                     )
                     receipt = {"outcome": "queued" if queued else "refused"}
@@ -379,35 +521,31 @@ class ReplaySweep:
         reviews = forge.reviews(pr.number)
         ci_state, checks = forge.ci(pr.head_sha)
         self.reviews, self.ci_state, self.checks = reviews, ci_state, checks
-        return {
-            "outcome": "observed",
-            "ci": ci_state,
-            "reviews": [
-                {
-                    "id": r.id,
-                    "user": r.user,
-                    "state": r.state,
-                    "commit_id": r.commit_id,
-                    "dismissed": r.dismissed,
-                    "stale": r.stale,
-                }
-                for r in sorted(reviews, key=lambda r: (r.submitted_at, r.id))
-            ],
-            "checks": [
-                {
-                    "id": c.get("id"),
-                    "context": c["context"],
-                    "status": c["status"],
-                    "target_url": c.get("target_url"),
-                    "handoff_projection": (c.get("description") or "").startswith("Approval #"),
-                }
-                for c in sorted(checks, key=lambda c: c["context"])
-            ],
-        }
+        return approval_evidence(reviews, ci_state, checks)
 
-    def _route(self, approval: str | None, rejection: ForgejoMergeRebaseConflict | None) -> bool:
+    def _route(
+        self, approval: str | None, rejection: ForgejoMergeRebaseConflict | None, *,
+        phase: str, prior: dict | None, witnesses: list[dict],
+    ) -> bool:
         watch, pr, now = self.watch, self.pr, self.now
         config, forge, web = watch.config, watch.forgejo, watch.service.web_store
+        bound = watch.service.bound
+        target = bound.target or {}
+        decisions = target.get("decisions", {})
+        if not (bound.manifest_id and decisions.get(SLOT)):
+            return False  # Never queue consent that dispatch cannot reconstruct.
+        selection = {
+            "kind": CONFLICT_SELECTING_CHART,
+            "revision": bound.manifest_id,
+            "reference": decisions[SLOT],
+            "scope_reference": decisions.get(review_turn_slot("scope", bound.turn_chart, bound.turn_baseline_chart)),
+            "compat_reference": decisions.get("turn_compat"),
+            "phase": phase,
+            "prior_attempt": prior,
+            "invoked_from": target.get("invoked_from"),
+            "target_scope": target_scope(target),
+            "witnesses": witnesses,
+        }
         if not self.owner or approval not in ("review", "status") or not web.is_pr_repair_owner(self.owner):
             return False
         try:
@@ -448,4 +586,111 @@ class ReplaySweep:
                     detail=f"Git confirmed the Forgejo merge rebase conflict at {rejection.commit_sha}",
                 ):
                     return False
-        return watch.repairs.route_conflict(live, self.owner, approval)
+        return watch.repairs.route_conflict(live, self.owner, approval, selection)
+
+
+def conflict_pickup_refusal(
+    instance: Path, web: Store, cases: WatchStore, config: WatchConfig, pr: PullRequest, pulls: list[PullRequest],
+    owner: str, approval: str | None, observed: dict, selection: dict, now: datetime, *, delivery_id: str,
+) -> str | None:
+    """Re-run the selecting chart with fresh observations and no write adapters."""
+    bundle = pinned_bundle(instance, selection["revision"])
+    chart = applied_chart(bundle, selection["reference"])
+    turn = applied_chart(bundle, ref) if (ref := selection["scope_reference"]) else None
+    compat = applied_chart(bundle, ref) if (ref := selection["compat_reference"]) else None
+    adapter = ReplayObservations()
+    adapter.service = SimpleNamespace(config=config, web_store=web, instance_root=instance)
+    adapter.cases = cases
+    adapter.checkout = ReviewCheckout(instance / "watch" / config.id, config.clone_url, timeout=3)
+    adapter._restack_cache = {}
+    adapter.auto_rebase = HostAutoRebase(adapter)
+    _, protected, restacks = adapter._managed_scope()
+    sweep = ReplaySweep(adapter, pr, pulls, protected, restacks, owner, now)
+    facts = sweep._facts(selection["phase"], prior=selection["prior_attempt"], publication=False)
+    # Scope is the pinned intake gate. The repair circuit is checked separately
+    # under the claim lock, which also reconciles an unclaimed lease.
+    if scope(
+        pr, now=now, policy=config.policy, chart=turn, compat=compat, intake={"circuit_paused": False},
+        active_hold=cases.pull_held(config.repo_key, pr.number),
+    ) is not None:
+        facts["authority_refusal"] = "The pull is outside the selecting review scope"
+
+    def perform(request: dict) -> dict:
+        match request["action"]:
+            case "observe_approval":
+                return observed
+            case "observe_restack":
+                try:
+                    queued, tips = adapter._restack_facts(pr, restacks)
+                    return {"awaiting": queued or adapter._probe_restack(pr, tips, local_only=True)}
+                except CheckoutError:
+                    return {"outcome": "witness_unavailable"}
+            case "observe_restack_queue":
+                return {"queues": adapter._restack_queues(pr, restacks)}
+            case action if action in CONFLICT_WITNESSES:
+                # Same PR/head/base as the selecting turn. In particular, a
+                # request to replay consumes its recorded result, never a push.
+                return next(
+                    (step["receipt"] for step in selection["witnesses"] if step["request"] == request),
+                    {"outcome": "witness_unavailable"},
+                )
+            case _:
+                raise FlowError("effect is not available at owner pickup")
+
+    steps: list[dict] = []
+    outcome = _path(chart, facts, perform, steps, pickup=True)
+    refusal = "conflict_not_reauthorized"
+    if approval is None:
+        refusal = "conflict_approval_changed"
+    elif (
+        outcome == {"action": "route_conflict", "approval": approval, "valid": True}
+        and facts["authority_refusal"] is None
+        and not facts["branch_users"]
+        and facts["owner_can_repair"]
+        and any(step["request"]["action"] == "observe_approval" for step in steps)
+        # The host also checks restack when a custom chart skips that read.
+        and perform({"action": "observe_restack"}) == {"awaiting": False}
+    ):
+        refusal = None
+    trace = chart.trace_attempt(facts, disposition=refusal or "reauthorized").with_evidence(
+        integration_replay={"initial": facts, "steps": steps, "outcome": outcome, "pickup": True},
+        outcome=outcome,
+        policy={"manifest_id": selection["revision"], "ref": selection["reference"]},
+        delivery_id=delivery_id,
+        required_approval=approval,
+        host_disposition=refusal or "reauthorized",
+    )
+    declared = selection["target_scope"]
+    cases.record_decision(
+        config.id, f"pr:{pr.number}", pr.head_sha, trace, now, phase=PICKUP, decision_slot=SLOT,
+        invoked_from=selection["invoked_from"], target_scope=tuple(declared) if declared is not None else None,
+    )
+    return refusal
+
+
+def approval_evidence(reviews: list[Review], ci_state: str, checks: list[dict[str, Any]]) -> dict:
+    return {
+        "outcome": "observed",
+        "ci": ci_state,
+        "reviews": [
+            {
+                "id": r.id,
+                "user": r.user,
+                "state": r.state,
+                "commit_id": r.commit_id,
+                "dismissed": r.dismissed,
+                "stale": r.stale,
+            }
+            for r in sorted(reviews, key=lambda r: (r.submitted_at, r.id))
+        ],
+        "checks": [
+            {
+                "id": c.get("id"),
+                "context": c["context"],
+                "status": c["status"],
+                "target_url": c.get("target_url"),
+                "handoff_projection": (c.get("description") or "").startswith("Approval #"),
+            }
+            for c in sorted(checks, key=lambda c: c["context"])
+        ],
+    }

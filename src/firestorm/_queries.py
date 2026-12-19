@@ -3098,7 +3098,7 @@ because a claimed command can briefly return to that state."""
         return UnsentLegacyConflictRepairRow(message_key=_row["message_key"]) if _row is not None else None
 
     def replace_legacy_conflict_decision(self, *, watch_id: str, requires_standing_target: int, policy_revision: str, facts: str, decision: str, repo: str, publication: str) -> int:
-        _cur = self.__named_query(self._conn, "replace_legacy_conflict_decision", "execute", "UPDATE pr_repair_decision SET watch_id = :watch_id, requires_standing_target = :requires_standing_target, policy_revision = :policy_revision, facts = :facts, decision = :decision WHERE repo = :repo AND publication = :publication AND json_extract(facts, '$.conflict_selection') IS NULL;", {"watch_id": watch_id, "requires_standing_target": requires_standing_target, "policy_revision": policy_revision, "facts": facts, "decision": decision, "repo": repo, "publication": publication})
+        _cur = self.__named_query(self._conn, "replace_legacy_conflict_decision", "execute", "UPDATE pr_repair_decision SET watch_id = :watch_id, requires_standing_target = :requires_standing_target, policy_revision = :policy_revision, facts = :facts, decision = :decision WHERE repo = :repo AND publication = :publication AND (json_extract(facts, '$.conflict_selection.kind') IS NULL OR json_extract(facts, '$.conflict_selection.kind') = 'review_repair_v1');", {"watch_id": watch_id, "requires_standing_target": requires_standing_target, "policy_revision": policy_revision, "facts": facts, "decision": decision, "repo": repo, "publication": publication})
         return _cur.rowcount
 
     def pending_review_routes(self, *, repo: str, watch_id: str, trigger_bound: Any) -> Result[PrRepairDecision]:
@@ -4661,7 +4661,7 @@ because a claimed command can briefly return to that state."""
         return UnsentLegacyConflictRepairRow(message_key=_row["message_key"]) if _row is not None else None
 
     async def replace_legacy_conflict_decision(self, *, watch_id: str, requires_standing_target: int, policy_revision: str, facts: str, decision: str, repo: str, publication: str) -> int:
-        _cur = await self._conn.execute("UPDATE pr_repair_decision SET watch_id = :watch_id, requires_standing_target = :requires_standing_target, policy_revision = :policy_revision, facts = :facts, decision = :decision WHERE repo = :repo AND publication = :publication AND json_extract(facts, '$.conflict_selection') IS NULL;", {"watch_id": watch_id, "requires_standing_target": requires_standing_target, "policy_revision": policy_revision, "facts": facts, "decision": decision, "repo": repo, "publication": publication})
+        _cur = await self._conn.execute("UPDATE pr_repair_decision SET watch_id = :watch_id, requires_standing_target = :requires_standing_target, policy_revision = :policy_revision, facts = :facts, decision = :decision WHERE repo = :repo AND publication = :publication AND (json_extract(facts, '$.conflict_selection.kind') IS NULL OR json_extract(facts, '$.conflict_selection.kind') = 'review_repair_v1');", {"watch_id": watch_id, "requires_standing_target": requires_standing_target, "policy_revision": policy_revision, "facts": facts, "decision": decision, "repo": repo, "publication": publication})
         return _cur.rowcount
 
     def pending_review_routes(self, *, repo: str, watch_id: str, trigger_bound: Any) -> AsyncResult[PrRepairDecision]:
