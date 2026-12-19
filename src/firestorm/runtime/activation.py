@@ -176,13 +176,14 @@ class ActivationManager:
         """Stop a finished watch activation when its driver socket no longer answers."""
         self.tmux.session_name(activation_id)
         runner_root = self.instance_root / "activations" / activation_id
-        marker = read_birth_marker(driver_directory(runner_root.parent, activation_id) / "birth.json", activation_id)
-        if marker and marker["boot_id"] == current_boot_id():
-            stopped = self._stop_bound_process(activation_id, runner_root, marker["runner_pid"])
-            if stopped is not None:
-                return stopped
+        driver_root = driver_directory(runner_root.parent, activation_id)
+        marker = read_birth_marker(driver_root / "birth.json", activation_id)
+        if marker is not None and marker["boot_id"] != current_boot_id():
+            marker = None
+        if marker is not None and self._stop_bound_process(activation_id, runner_root, marker["runner_pid"]) is False:
+            return False
 
-        # A surviving legacy control socket can identify its peer even if its birth marker is absent.
+        # Check for a surviving peer even if the recorded PID exited or was recycled.
         control = runner_root / "control.sock"
         if control.is_socket():
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -195,16 +196,33 @@ class ActivationManager:
                     pid, uid, _gid = struct.unpack(
                         "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                     )
-                    return bool(
-                        uid == os.geteuid() and pid > 0 and self._stop_bound_process(activation_id, runner_root, pid)
-                    )
+                    if uid != os.geteuid() or pid <= 0:
+                        return False  # Cannot verify this peer.
+                    if self._stop_bound_process(activation_id, runner_root, pid) is False:
+                        return False
 
-        # Before the runner has written its birth marker, tmux is the remaining ownership record.
-        if (runner_root / "activation.token").is_file():
-            session = self.tmux.find(activation_id)
-            pane = session.active_window.active_pane if session and session.active_window else None
-            if pane is not None and str(pane.pane_dead).lower() not in {"1", "true", "yes"}:
-                return bool(self._stop_bound_process(activation_id, runner_root, int(pane.pane_pid)))
+        if marker is None:
+            try:
+                receipt = json.loads((driver_root / "exit.json").read_text())
+            except (FileNotFoundError, ValueError):
+                receipt = None
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("activation_id") == activation_id
+                and isinstance(receipt.get("stop_command_id"), str)
+                and receipt["stop_command_id"]
+                and type(receipt.get("runner_pid")) is int
+                and receipt["runner_pid"] > 0
+            ):
+                if self._stop_bound_process(activation_id, runner_root, receipt["runner_pid"]) is False:
+                    return False
+            # Without a birth or exit record, tmux may still own a starting runner.
+            elif (runner_root / "activation.token").is_file():
+                session = self.tmux.find(activation_id)
+                pane = session.active_window.active_pane if session and session.active_window else None
+                if pane is not None and str(pane.pane_dead).lower() not in {"1", "true", "yes"}:
+                    return bool(self._stop_bound_process(activation_id, runner_root, int(pane.pane_pid)))
+
         self._orphan_stops.pop(activation_id, None)
         return True
 

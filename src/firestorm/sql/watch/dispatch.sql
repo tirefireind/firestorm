@@ -313,6 +313,18 @@ ON CONFLICT (watch_id, pr, head_sha) DO NOTHING;
 -- name: registered-watches
 SELECT id FROM watch;
 
+-- name: watches-needing-recovery
+-- Running cases may precede console session registration. Conversely, a finished
+-- case (even with an archived console session) can still own a runner's leases.
+SELECT watch_id FROM watch_activation WHERE state = 'running'
+UNION
+SELECT e.watch_id FROM resource_event AS e
+WHERE e.action = 'acquire' AND NOT EXISTS (
+    SELECT 1 FROM resource_event AS r
+    WHERE r.activation_id = e.activation_id AND r.kind = e.kind
+        AND r.resource = e.resource AND r.action = 'release' AND r.seq > e.seq
+);
+
 -- name: running-cases
 SELECT * FROM watch_case
 WHERE watch_id = :watch_id AND state = 'running'
@@ -635,41 +647,8 @@ WHERE activation_id = :activation_id;
 
 -- name: finished-activations
 -- Every activation a watch has finished with, whatever kind: the runners it may still have to stop.
-SELECT
-    activation_id,
-    finished_at
-FROM watch_case
-WHERE watch_id = :watch_id AND state <> 'running'
-UNION ALL
-SELECT
-    activation_id,
-    finished_at
-FROM mend_case
-WHERE watch_id = :watch_id AND state <> 'running'
-UNION ALL
-SELECT
-    activation_id,
-    finished_at
-FROM supervisor_head
-WHERE watch_id = :watch_id AND state NOT IN ('running', 'hibernated')
-UNION ALL
-SELECT
-    activation_id,
-    finished_at
-FROM watchdog_audit
-WHERE watch_id = :watch_id AND state <> 'running'
-UNION ALL
-SELECT
-    activation_id,
-    finished_at
-FROM spare_search
-WHERE watch_id = :watch_id AND outcome <> 'running'
-UNION ALL
-SELECT
-    activation_id,
-    retired_at AS finished_at
-FROM trusted_refresh
-WHERE watch_id = :watch_id AND activation_id IS NOT NULL AND retired_at IS NOT NULL;
+SELECT activation_id, finished_at FROM watch_activation
+WHERE watch_id = :watch_id AND state <> 'running';
 
 -- name: set-observation-reason!
 UPDATE watch_observation SET reason = :reason
@@ -2151,3 +2130,21 @@ UPDATE auto_rebase SET push_started = 1 WHERE id = :id;
 SELECT finished_at FROM auto_rebase
 WHERE repo = :repo AND pr = :pr AND head_sha = :head_sha AND push_started = 1
 ORDER BY finished_at LIMIT 1;
+
+-- name: migration_0054_watch_activation#
+-- Keep recovery discovery and runner reaping on the same set of activation kinds.
+CREATE VIEW watch_activation (activation_id, watch_id, state, finished_at) AS
+SELECT activation_id, watch_id, state, finished_at FROM watch_case
+UNION ALL
+SELECT activation_id, watch_id, state, finished_at FROM mend_case
+UNION ALL
+SELECT activation_id, watch_id, state, finished_at FROM supervisor_head WHERE state <> 'hibernated'
+UNION ALL
+SELECT activation_id, watch_id, state, finished_at FROM watchdog_audit
+UNION ALL
+SELECT activation_id, watch_id, outcome, finished_at FROM spare_search
+UNION ALL
+SELECT activation_id, watch_id, outcome, finished_at FROM scout_request WHERE activation_id IS NOT NULL
+UNION ALL
+SELECT activation_id, watch_id, CASE WHEN retired_at IS NULL THEN 'running' ELSE 'retired' END, retired_at
+FROM trusted_refresh WHERE activation_id IS NOT NULL AND (state = 'resolving' OR retired_at IS NOT NULL);

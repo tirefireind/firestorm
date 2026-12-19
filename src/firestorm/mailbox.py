@@ -56,7 +56,9 @@ class Mailbox:
             self.q.migration_mailbox(db)
 
     @contextmanager
-    def transaction(self, *, immediate: bool = False) -> Iterator[None]:
+    def transaction(self, *, immediate: bool = True) -> Iterator[None]:
+        # Acquire the writer before any reads so concurrent WAL writers wait for
+        # busy_timeout instead of failing on a stale read-to-write upgrade.
         # Do not commit another dispatch operation's transaction. Nested operations are
         # synchronous and run on the sole writer, so they share its existing transaction.
         nested = self.db.in_transaction
