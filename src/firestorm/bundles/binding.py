@@ -71,7 +71,10 @@ def active_bundles(instance: Path) -> list[Bundle]:
     store = instance / "bundles"
     bundles, seen = [], set()
     for pointer in sorted((store / "active").glob("*.json")):
-        manifest_id = json.loads(pointer.read_text())["manifest_id"]
+        try:
+            manifest_id = json.loads(pointer.read_text())["manifest_id"]
+        except FileNotFoundError:
+            continue  # Reconciliation can retire a pointer after the glob.
         if manifest_id not in seen:
             seen.add(manifest_id)
             try:
@@ -794,5 +797,10 @@ def review_turn_slot(phase: str, turn: StateChart | None, baseline: StateChart |
 
 def active_manifest(instance: Path) -> str | None:
     """Which bundles the instance points at now: what a bound job compares to notice a new revision."""
-    pointers = sorted((instance / "bundles" / "active").glob("*.json"))
-    return ",".join(f"{pointer.name}:{pointer.read_text().strip()}" for pointer in pointers) or None
+    pointers = []
+    for pointer in sorted((instance / "bundles" / "active").glob("*.json")):
+        try:
+            pointers.append(f"{pointer.name}:{pointer.read_text().strip()}")
+        except FileNotFoundError:
+            continue  # Reconciliation can retire a pointer after the glob.
+    return ",".join(pointers) or None

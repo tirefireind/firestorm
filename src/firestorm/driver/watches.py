@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -44,7 +44,7 @@ def needs_watch(job: Any, triggered: set[str]) -> bool:
     )
 
 
-async def sweep(service: WatchService) -> bool:
+async def sweep(service: WatchService) -> dict[str, Any] | None:
     """The same logging and error containment in continuous and single-pass mode."""
     try:
         result = await service.run_once()
@@ -52,8 +52,8 @@ async def sweep(service: WatchService) -> bool:
             print(json.dumps({"watch": service.job_id, **result}), flush=True)
     except Exception as exc:  # noqa: BLE001 -- source failures must not stop other watches
         print(json.dumps({"watch": service.job_id, "error": str(exc)}), file=sys.stderr, flush=True)
-        return False
-    return True
+        return None
+    return result
 
 
 @dataclass(frozen=True)
@@ -122,6 +122,7 @@ class _Update:
     offers: tuple[Request, ...] | None
     observed_at: datetime
     cleaned: tuple[str, str | None] | None
+    wake: bool
 
 
 @dataclass(frozen=True)
@@ -144,9 +145,11 @@ class _Worker:
         make_service: Callable[[str, Scheduler, ExitStack], WatchService],
         web: Store,
         dispatch: DispatchStore,
+        wake: Callable[[], None] | None,
     ) -> None:
         self.job_id = job_id
         self.make_service = make_service
+        self.wake = wake
         self.admission_web, self.admission_store = web, dispatch.watches  # Dispatcher-owned connections.
         self.snapshot = _Snapshot()
         self.state: str | None = None
@@ -183,9 +186,16 @@ class _Worker:
         assert self.pending is None
         self.failed_yields.clear()
         feedback, self.feedback = self.feedback, []
-        self.pending = asyncio.run_coroutine_threadsafe(self._sweep(keys, feedback, now), self.loop)
+        self._queue(self._sweep(keys, feedback, now, self.snapshot, self.cleaned))
 
-    async def _sweep(self, keys: set[str], feedback: list[Callable[[], None]], now: datetime) -> _Update:
+    async def _sweep(
+        self,
+        keys: set[str],
+        feedback: list[Callable[[], None]],
+        now: datetime,
+        previous: _Snapshot,
+        previous_cleaned: tuple[str, str | None] | None,
+    ) -> _Update:
         if self.service is None:
             with ExitStack() as opening:
                 self.service = self.make_service(self.job_id, self.local, opening)
@@ -196,7 +206,8 @@ class _Worker:
         self.local.waiting = {key: req for key, req in self.local.waiting.items() if req.key in keys}
         before = tuple(self.local.waiting.values())
         job = service.web_store.job(self.job_id) or {}
-        ok = await sweep(service)
+        result = await sweep(service)
+        ok = result is not None
         snapshot = _Snapshot.read(service)
         after = tuple(self.local.waiting.values())
         state = job.get("state")
@@ -206,7 +217,33 @@ class _Worker:
         # A failed sweep may have rebound the source. Do not grant its old callbacks.
         changed = len(before) != len(after) or any(a is not b for a, b in zip(before, after, strict=False))
         offers = (after if changed else None) if ok else ()
-        return _Update(snapshot, offers, now, cleaned)
+        # Replacing a still-queued offer with a fresh callback isn't new demand.
+        # Waking for every refresh (or failure) would turn polling into a hot loop.
+        wake = (
+            offers is not None and {request.key for request in offers} != keys
+            or snapshot != previous
+            or cleaned != previous_cleaned
+            or bool(result and result.get("agent_wakes_fired"))
+        )
+        return _Update(snapshot, offers, now, cleaned, wake)
+
+    def _queue(self, call: Coroutine[Any, Any, _Update | _Admission]) -> None:
+        self.pending = asyncio.run_coroutine_threadsafe(call, self.loop)
+        if self.wake is not None:
+            self.pending.add_done_callback(self._wake_on_progress)
+
+    def _wake_on_progress(self, pending: Future[_Update | _Admission]) -> None:
+        # Future callbacks run only after the result is harvestable, and can run
+        # on either thread. Failures and deferred starts retry on the normal poll.
+        if pending.cancelled() or pending.exception() is not None:
+            return
+        update = pending.result()
+        if isinstance(update, _Update):
+            ready = update.wake
+        else:
+            ready = update.result is True or isinstance(update.result, dict) and update.result.get("activation_id")
+        if ready and self.wake is not None:
+            self.wake()
 
     def harvest(self, scheduler: Scheduler) -> dict[str, Any] | None:
         if self.pending is None or not self.pending.done():
@@ -246,7 +283,7 @@ class _Worker:
                 result = {"activation_id": None, "reason": f"could not run admission callback: {exc}"[:300]}
             return _Admission(_Snapshot.read(self.service), result)
 
-        self.pending = asyncio.run_coroutine_threadsafe(invoke(), self.loop)
+        self._queue(invoke())
 
     def _proxy(self, request: Request) -> Request:
         async def start(slot: int, now: datetime) -> None:
@@ -318,9 +355,13 @@ class WatchDispatch:
         dispatch: DispatchStore,
         scheduler: Scheduler,
         make_service: Callable[[str, Scheduler, ExitStack], WatchService],
+        *,
+        wake: Callable[[], None] | None = None,
     ) -> None:
         self.web, self.dispatch, self.scheduler = web, dispatch, scheduler
         self.make_service = make_service
+        # May be called from a worker thread; the caller owns the dispatch loop.
+        self.wake = wake
         self.workers: dict[str, _Worker] = {}
         self.cleaned: dict[str, tuple[str, str | None]] = {}
         self.retiring: dict[asyncio.Task[None], str] = {}
@@ -364,7 +405,7 @@ class WatchDispatch:
                     continue
                 recovery_budget -= 1
             if worker is None:
-                worker = self.workers[job_id] = _Worker(job_id, self.make_service, self.web, self.dispatch)
+                worker = self.workers[job_id] = _Worker(job_id, self.make_service, self.web, self.dispatch, self.wake)
             worker.state = job.state
 
     def kick(self, now: datetime) -> None:

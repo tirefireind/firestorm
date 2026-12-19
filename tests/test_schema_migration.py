@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -92,3 +93,52 @@ def test_managed_services_open_a_newer_schema(tmp_path: Path) -> None:
     finally:
         dispatch.db.close()
     migrate_databases(instance_root, web_state)
+
+
+def test_worktree_gc_indexes_on_existing_database_preserve_retention(tmp_path: Path) -> None:
+    web_state = tmp_path / "state.sqlite3"
+    web = Store(web_state)
+    with closing(web.db):
+        # Simulate the previous schema on a connection that stays open during upgrade.
+        web.db.execute("DROP INDEX event_conversation_retention")
+        web.db.execute("DROP INDEX agent_session_by_job_status")
+        for job, state, status, kind in (
+            ("closed", "done", "hibernated", "conversation_auto_closed"),
+            ("retired", "stopped", "hibernated", "conversation_legacy_retired"),
+            ("archived", "archived", "archived", "conversation_auto_closed"),
+            ("ordinary", "done", "hibernated", "runner_ready"),
+            ("running", "stopped", "running", None),
+            ("unknown", "archived", "unknown", None),
+            ("hibernating", "done", "hibernating", None),
+        ):
+            add_job(web, job, job, "forgejo:owner/repo")
+            web.q.insert_conversation(
+                id=job, job_id=job, project="owner/repo", forge="", mode="implementer", launch=None
+            )
+            web.q.register_session(
+                id=job, job_id=job, persona="implementer", daemon="pi", tasking="", task_ref="", status=status
+            )
+            web.set_job_state(job, state)
+            if kind:
+                web.append(job, job, kind, {})
+        # A retention event must belong to a session of the same job.
+        web.append("retired", "ordinary", "conversation_legacy_retired", {})
+        web.db.commit()
+
+        migrate_databases(tmp_path, web_state)
+        migrate_databases(tmp_path, web_state)
+        statements: list[str] = []
+        web.db.set_trace_callback(statements.append)
+        try:
+            rows = web.q.worktree_gc_candidates(cutoff=10**12, job_id=None).fetchall()
+        finally:
+            web.db.set_trace_callback(None)
+        assert [row.id for row in rows] == ["archived", "ordinary"]
+        assert not web.q.worktree_gc_candidates(cutoff=10**12, job_id="closed").fetchall()
+        assert [row.id for row in web.q.worktree_gc_candidates(cutoff=0, job_id=None).fetchall()] == ["archived"]
+
+        (sql,) = statements
+        plan = [row[3] for row in web.db.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert any(line.startswith("SEARCH e ") and "event_conversation_retention" in line for line in plan), plan
+        assert any(line.startswith("SEARCH s ") and "agent_session_by_job_status" in line for line in plan), plan
+        assert not any(line.startswith(("SCAN e ", "SCAN s ")) or line in ("SCAN e", "SCAN s") for line in plan), plan
