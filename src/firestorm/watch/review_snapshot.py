@@ -6,8 +6,8 @@ import json
 import re
 from typing import Any
 
-from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
+from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
+from firestorm.plugins.git import CheckoutError
 
 _PUBLICATION = re.compile(r"^<!-- firestorm-workflow:([a-f0-9]{32}|[a-f0-9]{64}) -->$", re.MULTILINE)
 

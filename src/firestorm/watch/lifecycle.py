@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from firestorm.watch.checkout import CheckoutError, ReviewCheckout
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
 
 log = logging.getLogger(__name__)
 

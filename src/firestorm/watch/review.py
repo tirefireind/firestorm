@@ -22,21 +22,7 @@ from firestorm.bundles.manifest import digest
 from firestorm.bundles.prompt_fragments import director_context
 from firestorm.bundles.runtime import FlowError
 from firestorm.envelopes import pull_cause
-from firestorm.pr_events import location, revision
-from firestorm.pr_events import reason as event_reason
-from firestorm.statechart import DecisionTrace
-from firestorm.watch import commands
-from firestorm.watch.checkout import CheckoutError, Fetched
-from firestorm.watch.config import (
-    SUPERVISE,
-    TRACKER_BY_KIND,
-    WatchConfig,
-    human_gated_ref,
-    resolve_credential,
-    validate_auto_merge_bases,
-)
-from firestorm.watch.finding_similarity import FindingEmbeddings, extract_findings
-from firestorm.watch.forgejo import (
+from firestorm.plugins.forgejo import (
     ANNOTATIONS,
     STATUS_DESCRIPTION_LIMIT,
     ForgejoError,
@@ -47,6 +33,22 @@ from firestorm.watch.forgejo import (
     ci_verdict,
     failed_action_runs,
 )
+from firestorm.plugins.git import CheckoutError, Fetched
+from firestorm.plugins.protocol import HostAccess
+from firestorm.plugins.registry import PLUGINS
+from firestorm.pr_events import location, revision
+from firestorm.pr_events import reason as event_reason
+from firestorm.statechart import DecisionTrace
+from firestorm.watch import commands
+from firestorm.watch.config import (
+    SUPERVISE,
+    TRACKER_BY_KIND,
+    WatchConfig,
+    human_gated_ref,
+    resolve_credential,
+    validate_auto_merge_bases,
+)
+from firestorm.watch.finding_similarity import FindingEmbeddings, extract_findings
 from firestorm.watch.landing import ProtectedLanding
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
 from firestorm.watch.owner_ci_wake import compatibility_policy as compatibility_owner_ci_wake
@@ -1237,8 +1239,17 @@ class Reviewing(ReplayObservations):
         if system_prompt:
             context = {**context, "trusted_docs_in_system": True}
         prompt = render_actor(template, context, inputs or {}, report_protocol) if template is not None else None
-        self.service.workspace(slot, pr.head_sha)
-        worktree = self.checkout.prepare_slot(slot, pr.head_sha)
+        workspace = self.service.workspace(slot, pr.head_sha)
+        worktree = PLUGINS.effects["checkout_slot"].run(
+            HostAccess(
+                frozenset({"prepare_checkout"}),
+                lambda lease: lease == "slot" and workspace["slot"] == slot and workspace["commit"] == pr.head_sha,
+                "host_workspace",
+            ),
+            self.checkout,
+            slot,
+            pr.head_sha,
+        )
         reason = await self.service.launch(
             activation_id=activation_id,
             task_ref=f"pr:{pr.number}@{pr.head_sha}",
@@ -2293,7 +2304,14 @@ class Reviewing(ReplayObservations):
                 body += f"\n\n<sub>firestorm {config.id} · {case.activation_id}{launched}</sub>"
             journal(trace, "write")
             try:
-                posted = self.forgejo.post_review(case.pr, event=event, commit_id=case.head_sha, body=body)
+                posted = PLUGINS.effects["post"].run(
+                    HostAccess(frozenset({"publish_review"}), lambda lease: lease == "review_head" and writable),
+                    self.forgejo,
+                    case.pr,
+                    event=event,
+                    commit_id=case.head_sha,
+                    body=body,
+                )
             except ForgejoError as exc:
                 # Forgejo authorization and rate-limit responses reject the request before a write.
                 # A timeout, 5xx, or unrecognized response leaves the intent ambiguous.

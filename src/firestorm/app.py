@@ -42,7 +42,7 @@ from firestorm.bundles import editing, params
 from firestorm.bundles.binding import applied_job_settings, available_templates, resolve
 from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror
-from firestorm.bundles.personas import ALL_ROLES, SOURCE_ROLES
+from firestorm.bundles.personas import ALL_ROLES
 from firestorm.bundles.reconcile import reconcile_projects, reconcile_status
 from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
 from firestorm.commands_catalog import Command, console_commands, slash_command
@@ -60,6 +60,7 @@ from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.navigation import CONVERSATION_END_STATES, COORDINATORS, ROLE_NAMES, navigation, project_home_url
 from firestorm.overview import render_task_graph, sparkline
 from firestorm.overview import task_queue as build_task_queue
+from firestorm.plugins.agent import session_allows
 from firestorm.runtime.attachments import (
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
@@ -2733,7 +2734,7 @@ async def ask(request: Request) -> JSONResponse:
 
 
 def _agent_session(
-    request: Request, activation_id: Any, roles: set[str]
+    request: Request, activation_id: Any, grant: str
 ) -> tuple[sqlite3.Row | None, JSONResponse | None]:
     """Resolve an activation-scoped Pi bridge token to its live registered session."""
     auth = request.headers.get("authorization", "")
@@ -2749,7 +2750,7 @@ def _agent_session(
     if not expected or not supplied or not hmac.compare_digest(supplied, expected):
         return None, JSONResponse({"error": "activation credentials rejected"}, status_code=401)
     session = runtime.store.session(activation_id)
-    if not session or session["status"] != "running" or session["persona"] not in roles:
+    if not session or not session_allows(session["persona"], session["status"], grant):
         return None, JSONResponse({"error": "activation is not a live permitted agent session"}, status_code=409)
     return session, None
 
@@ -2763,8 +2764,7 @@ async def agent_consult(request: Request) -> JSONResponse:
         return JSONResponse(
             {"error": "idempotency_key is required and must be at most 128 characters"}, status_code=400
         )
-    # A live mender may still have the old tool after a zero-downtime upgrade.
-    session, error = _agent_session(request, activation_id, set(ALL_ROLES) - {"mender"})
+    session, error = _agent_session(request, activation_id, "consult")
     if error:
         return error
     try:
@@ -2809,7 +2809,13 @@ async def agent_consult(request: Request) -> JSONResponse:
 async def agent_signal(request: Request) -> JSONResponse:
     """Activation-scoped timers and notifications; no owner decision or scheduler round trip."""
     operation = request.path_params["operation"]
-    if operation not in {"wake-in", "cancel-wake", "notify", "withdraw-consultation"}:
+    grant = {
+        "wake-in": "wake",
+        "cancel-wake": "wake",
+        "notify": "notify",
+        "withdraw-consultation": "withdraw_consultation",
+    }.get(operation)
+    if grant is None:
         return JSONResponse({"error": "Unknown agent signal"}, status_code=404)
     try:
         body = await request.json()
@@ -2818,11 +2824,7 @@ async def agent_signal(request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
     activation_id = body.get("activation_id")
-    roles = set(ALL_ROLES if operation == "withdraw-consultation" else SOURCE_ROLES)
-    if operation == "notify":
-        # The bridge must deny notifications even if a live mender retains the old tool.
-        roles.discard("mender")
-    _, error = _agent_session(request, activation_id, roles)
+    _, error = _agent_session(request, activation_id, grant)
     if error:
         return error
     key = body.get("idempotency_key")

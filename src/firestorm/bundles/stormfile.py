@@ -1,10 +1,10 @@
 """Evaluating a Stormfile: the project's flows, read top to bottom, down to plain data.
 
 A Stormfile and every rule library it loads are evaluated with the prelude first (`prelude.star`:
-`attr`, `flow_rule`, `flowset`, `apply`) and the constructors below. Every constructor is pure: it
+`attr`, `storm.rule`, `apply`) and the constructors below. Every constructor is pure: it
 returns data stamped with a `kind`, and nothing is resolved here. A secret is a reference to one,
 a prompt a path to one. A Stormfile holds no goal: that is what a job invoking one of its templates
-brings. The Stormfile's single `apply([...])` hands back the bundles.
+brings. The Stormfile's single `apply([...])` returns the storm declarations.
 
 A directory of Stormfiles is evaluated in filename order with a shared loader. Each entrypoint
 calls apply() independently; the resulting flowsets are bundled together.
@@ -28,7 +28,11 @@ from typing import Any
 import starlark as sl
 
 from firestorm.bundles import params
-from firestorm.bundles.personas import PARAMETER_BOUNDS
+from firestorm.plugins.agent import MODEL_TIERS as MODEL_TIERS
+from firestorm.plugins.agent import actor_bundle as actor_bundle
+from firestorm.plugins.agent import model_ref as model_ref
+from firestorm.plugins.registry import PLUGINS
+from firestorm.plugins.values import require, source_repo, valid_key
 from firestorm.watch.timer import TimerSource
 
 #: Firestorm's rule library has one canonical spelling; old pins retain their recorded labels.
@@ -38,9 +42,7 @@ DEFS = files("firestorm_starlark").joinpath("defs")
 PRELUDE = files("firestorm_starlark").joinpath("bundles", "prelude.star").read_text()
 STARLARK_DIALECT = sl.Dialect.extended()
 STARLARK_GLOBALS = sl.Globals.extended_by([sl.LibraryExtension.StructType, sl.LibraryExtension.Json])
-_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 _SYMBOL = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
-HOST_ONLY_ENV = frozenset({"OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "FIRESTORM_LANDING_TOKEN"})
 WEBHOOK_SOURCE_KIND = "ingress_webhook"
 
 
@@ -68,74 +70,8 @@ def _secret(source: str):
     return secret
 
 
-def _require(value: Any, kind: str, what: str) -> Any:
-    if not (isinstance(value, dict) and value.get("kind") == kind):
-        raise ValueError(f"{what} must be a {kind}")
-    return value
-
-
 def _secret_or_none(value: Any, what: str) -> Any:
-    return None if value is None else _require(value, "secret", what)
-
-
-def git_repo(name: str, forge: str, repo: str, clone: str, trusted_ref: str = "trunk") -> dict[str, Any]:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-        raise ValueError(f"git_repo {name}: repo is owner/name")
-    return {
-        "kind": "git_repo",
-        "name": name,
-        "forge": forge.rstrip("/"),
-        "repo": repo,
-        "clone": clone,
-        "trusted_ref": trusted_ref,
-    }
-
-
-def host_mount(path: str, read_only: bool = True) -> dict[str, Any]:
-    if not Path(path).is_absolute():
-        raise ValueError(f"host_mount {path}: the path is absolute on the host")
-    return {"kind": "host_mount", "path": path, "read_only": read_only}
-
-
-def forge_identity(login: str, token: Any, name: str | None = None, email: str | None = None) -> dict[str, Any]:
-    return {
-        "kind": "forge_identity",
-        "login": login,
-        "token": _require(token, "secret", "a forge token"),
-        "name": name,
-        "email": email,
-    }
-
-
-MODEL_TIERS = ("classical", "fast", "workhorse", "apex")
-
-
-def model_ref(
-    ref: str,
-    thinking: str | None = None,
-    parameters: dict[str, Any] | None = None,
-    tier: str | None = None,
-) -> dict[str, Any]:
-    if "/" not in ref:
-        raise ValueError(f"ModelRef {ref}: name the provider and the model, provider/model")
-    if tier is not None and tier not in MODEL_TIERS:
-        raise ValueError(f"ModelRef {ref}: tier must be one of {MODEL_TIERS}")
-    if parameters is not None:
-        if not isinstance(parameters, dict):
-            raise ValueError(f"ModelRef {ref}: provider request parameters must be a dictionary")
-        unsupported = parameters.keys() - PARAMETER_BOUNDS.keys()
-        if unsupported:
-            names = ", ".join(sorted(map(repr, unsupported)))
-            raise ValueError(f"ModelRef {ref}: unsupported provider request parameter(s): {names}")
-    provider, model = ref.split("/", 1)
-    return {
-        "kind": "model",
-        "provider": provider,
-        "model": model,
-        "thinking": thinking,
-        "parameters": dict(parameters or {}),
-        **({"tier": tier} if tier is not None else {}),
-    }
+    return None if value is None else require(value, "secret", what)
 
 
 def param(
@@ -147,67 +83,8 @@ def param(
     return {"kind": params.MARKER, "schema": schema, "default": default if kind == "model" else schema["default"]}
 
 
-def actor_bundle(
-    name: str,
-    role: str,
-    model: Any,
-    template: Any,
-    skill: Any = None,
-    env: dict[str, Any] | None = None,
-    budget: Any = None,
-    timeouts: dict[str, Any] | None = None,
-    skills: list[Any] | None = None,
-    accepts: list[str] | None = None,
-    send_to: list[str] | None = None,
-    max_queue_depth: int = 16,
-    max_outbound_parked: int = 16,
-) -> dict[str, Any]:
-    for field, edges in (("accepts", accepts), ("send_to", send_to)):
-        if edges is not None and (
-            not isinstance(edges, list) or any(not valid_key(edge) for edge in edges) or len(set(edges)) != len(edges)
-        ):
-            raise ValueError(f"actor_bundle {name}: {field} must list unique explicit actor names")
-    for field, cap in (("max_queue_depth", max_queue_depth), ("max_outbound_parked", max_outbound_parked)):
-        if type(cap) is not int or cap < 1:
-            raise ValueError(f"actor_bundle {name}: {field} must be a positive integer")
-    if skills is not None and not isinstance(skills, list):
-        raise ValueError(f"actor_bundle {name}: skills must be a list of SkillRef values")
-    explicit = [_require(value, "skill", "an explicit skill") for value in skills or []]
-    for value in explicit:
-        path = Path(value["path"])
-        if not path.parts or path.is_absolute() or ".." in path.parts:
-            raise ValueError(f"actor_bundle {name}: a skill path must be relative to its repository")
-    environment = {key: _require(value, "secret", f"env {key}") for key, value in (env or {}).items()}
-    for key, secret in environment.items():
-        if key in HOST_ONLY_ENV or (secret["source"] == "env" and secret["ref"] in HOST_ONLY_ENV):
-            raise ValueError(f"actor_bundle {name}: {key} would forward host-only credentials")
-    return {
-        "kind": "actor_bundle",
-        "name": name,
-        "role": role,
-        "model": model
-        if isinstance(model, dict) and model.get("kind") == params.MARKER and model["schema"]["kind"] == "model"
-        else _require(model, "model", "a model"),
-        "template": _require(template, "prompt", "a template"),
-        "skill": None if skill is None else _require(skill, "skill", "a skill"),
-        "env": environment,
-        "budget": budget,
-        "timeouts": dict(timeouts or {}),
-        **({"skills": explicit} if explicit else {}),
-        **({"accepts": accepts} if accepts is not None else {}),
-        **({"send_to": send_to} if send_to is not None else {}),
-        "max_queue_depth": max_queue_depth,
-        "max_outbound_parked": max_outbound_parked,
-    }
-
-
 def _target_name(target: Any) -> str:
-    return _require(target, "flow", "a trigger's target")["name"]
-
-
-def _source_repo(repo: Any) -> dict[str, str]:
-    repo = _require(repo, "git_repo", "a source repository")
-    return {"repo": repo["name"], "project": repo["repo"], "forge": repo["forge"]}
+    return require(target, "flow", "a trigger's target")["name"]
 
 
 def _webhook_source(name: str, path: str, secret_ref: Any, verify: str) -> dict[str, Any]:
@@ -225,12 +102,8 @@ def _webhook_source(name: str, path: str, secret_ref: Any, verify: str) -> dict[
         "name": name,
         "path": path,
         "verify": verify,
-        "secret_ref": _require(secret_ref, "secret", "a webhook credential"),
+        "secret_ref": require(secret_ref, "secret", "a webhook credential"),
     }
-
-
-def valid_key(value: Any) -> bool:
-    return isinstance(value, str) and _KEY.fullmatch(value) is not None
 
 
 def prompt_ref(path: str) -> dict[str, Any]:
@@ -264,7 +137,7 @@ def _reference(kind: str):
 
 
 def _timer_source(name: str, every: Any, payload: Any, policy: str = "coalesce", max_catch_up: int = 10) -> dict[str, Any]:
-    duration = _require(every, "duration", "a timer source's interval")
+    duration = require(every, "duration", "a timer source's interval")
     timer = TimerSource(name, duration.get("seconds"), payload, policy, max_catch_up)
     return {
         "kind": TimerSource.kind,
@@ -283,26 +156,18 @@ BUILTINS: dict[str, Any] = {
     "days": _duration(86400),
     "env_secret": _secret("env"),
     "onepassword": _secret("1password"),
-    "git_repo": git_repo,
-    "host_mount": host_mount,
-    "forge_identity": forge_identity,
-    "ModelRef": model_ref,
+    **PLUGINS.facts,
     "PromptRef": prompt_ref,
     "FunctionRef": _reference("function"),
     "MachineRef": _reference("machine_ref"),
     "valid_key": valid_key,
     "SkillRef": lambda repo, path: {
         "kind": "skill",
-        "repo": _require(repo, "git_repo", "a skill's repo")["name"],
+        "repo": require(repo, "git_repo", "a skill's repo")["name"],
         "path": path,
     },
     "budget": lambda elapsed=None: {"kind": "budget", "elapsed": elapsed},
     "allocation": lambda tokens, **buckets: {"kind": "allocation", "tokens": tokens, "buckets": buckets},
-    "actor_bundle": actor_bundle,
-    # Constructors for data returned by resource functions.
-    "checkout": lambda **spec: {"kind": "checkout", **spec},
-    "tempdir": lambda: {"kind": "tempdir"},
-    "ledger_home": lambda name: {"kind": "ledger_home", "name": name},
     "trigger": lambda target, source, on=None: {
         "kind": "trigger",
         "target": _target_name(target),
@@ -310,29 +175,8 @@ BUILTINS: dict[str, Any] = {
         "on": [] if on is None else on if isinstance(on, list) else [on],
     },
     "_timer_source": _timer_source,
-    "timer": lambda every: {"kind": "timer", "every": _require(every, "duration", "a timer's interval")},
-    "webhook": lambda repo, events: {"kind": "webhook", **_source_repo(repo), "events": list(events)},
-    "forgejo_pulls": lambda repo, identity, active_within=None, exclude_labels=(): {
-        "kind": "forgejo_pulls",
-        **_source_repo(repo),
-        "identity": _require(identity, "forge_identity", "a source identity")["login"],
-        "credential": identity["token"],
-        "active_within": active_within,
-        "exclude_labels": list(exclude_labels),
-    },
-    "midden_flakes": lambda repo, url, token: {
-        "kind": "midden_flakes",
-        **_source_repo(repo),
-        "url": url,
-        "token": _require(token, "secret", "a midden token"),
-    },
-    "sinbin_entries": lambda repo, path: {"kind": "sinbin_entries", **_source_repo(repo), "path": path},
-    "chit_frontier": lambda mount: {"kind": "chit_frontier", "mount": _require(mount, "host_mount", "a chit tree")},
-    "tattle_plan": lambda path, mount=None: {
-        "kind": "tattle_plan",
-        "path": path,
-        **({"mount": _require(mount, "host_mount", "a tattle plan mount")} if mount is not None else {}),
-    },
+    "timer": lambda every: {"kind": "timer", "every": require(every, "duration", "a timer's interval")},
+    "webhook": lambda repo, events: {"kind": "webhook", **source_repo(repo), "events": list(events)},
     "webhook_source": _webhook_source,
     "view": lambda name, source, every, doc="": {
         "kind": "view",

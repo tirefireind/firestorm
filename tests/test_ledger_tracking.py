@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from firestorm.plugins.git import ReviewCheckout
 from firestorm.watch.cases import WatchStore
-from firestorm.watch.checkout import ReviewCheckout
 from firestorm.watch.ledger_tracking import LedgerTracking
 
 T0 = datetime(2026, 11, 28, 22, 0, tzinfo=timezone.utc)

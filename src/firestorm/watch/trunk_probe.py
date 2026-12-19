@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import BinaryIO
 
-from firestorm.watch.checkout import ReviewCheckout
+from firestorm.plugins.git import ReviewCheckout
 
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 # Deliberately narrower than Bazel's general label grammar. In particular, no

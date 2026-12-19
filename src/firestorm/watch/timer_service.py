@@ -10,7 +10,7 @@ from typing import Any
 
 from firestorm._watch_queries import Queries
 
-from firestorm.bundles.binding import active_flowsets
+from firestorm.bundles.binding import active_storms
 from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.watch.sources import EventRecord
 from firestorm.watch.timer import TimerSource, bind_timer, encode_json
@@ -60,7 +60,7 @@ class TimerService:
     def refresh(self) -> None:
         """Rebind trusted policy on pointer changes, not on every poll."""
         bindings = {}
-        for bundle, flowset in active_flowsets(self.instance):
+        for bundle, flowset in active_storms(self.instance):
             targets = {target["name"]: target for target in flowset["flows"]}
             for trigger in flowset.get("triggers", ()):
                 if trigger["source"]["kind"] != TimerSource.kind:

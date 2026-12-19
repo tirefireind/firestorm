@@ -6,8 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest
+from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest
+from firestorm.plugins.git import CheckoutError
 from firestorm.watch.rebase import GitRebase
 
 if TYPE_CHECKING:

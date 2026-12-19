@@ -8,7 +8,7 @@ from typing import Literal
 
 from firestorm._queries import Queries
 
-from firestorm.watch.forgejo import PullRequest
+from firestorm.plugins.forgejo import PullRequest
 
 
 @dataclass(frozen=True)

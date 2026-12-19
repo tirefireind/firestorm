@@ -9,8 +9,8 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
 
-from firestorm.watch.checkout import CheckoutError, Fetched, ResumeCheckout
-from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
+from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
+from firestorm.plugins.git import CheckoutError, Fetched, ResumeCheckout
 
 NOW = datetime(2026, 11, 22, 12, tzinfo=timezone.utc)
 TRUNK = "f" * 40

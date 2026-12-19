@@ -13,10 +13,10 @@ from starlark import StarlarkError
 
 from firestorm import storms
 from firestorm.bundles.binding import active_manifest, resolve, target_scope
+from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict, ci_verdict
+from firestorm.plugins.git import CheckoutError
 from firestorm.watch import commands
-from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.config import LANDING_TOKEN_ENV, SUPERVISE
-from firestorm.watch.forgejo import ForgejoError, ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict, ci_verdict
 from firestorm.watch.policy import scope
 from firestorm.watch.rebase import SHA, shares_open_branch
 from firestorm.watch.review_continuation import MergeOutcome, MergeReceipt, Readiness, checked_ci
@@ -25,8 +25,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import datetime
 
+    from firestorm.plugins.forgejo import PullRequest
     from firestorm.statechart import StateChart
-    from firestorm.watch.forgejo import PullRequest
     from firestorm.watch.review import Reviewing
 
 log = logging.getLogger(__name__)

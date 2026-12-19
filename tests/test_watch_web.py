@@ -24,6 +24,7 @@ from starlette.routing import Route
 from firestorm import mailbox_view
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox import Mailbox
+from firestorm.plugins.agent import session_allows
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
@@ -75,9 +76,9 @@ def console(tmp_path: Path):
     async def emit(session_id: str, kind: str, **payload) -> None:
         emitted.append((session_id, kind, payload))
 
-    def agent_session(_request, activation_id, roles):
+    def agent_session(_request, activation_id, grant):
         session = web.session(activation_id)
-        if not session or session["persona"] not in roles:
+        if not session or not session_allows(session["persona"], session["status"], grant):
             return None, JSONResponse({"error": "activation is not a live permitted agent session"}, status_code=409)
         return session, None
 

@@ -12,10 +12,10 @@ from typing import Any
 from firestorm.bundles import params
 from firestorm.bundles.manifest import Bundle, BundleError, read
 from firestorm.bundles.stormfile import PRELUDE, function_parts
+from firestorm.plugins.saved import actor_paths, source_sessions, target_binding
+from firestorm.plugins.saved import adapter as adapter
 from firestorm.statechart import StateChart
-from firestorm.watch.chit import ChitFrontier
 from firestorm.watch.config import (
-    CHIT,
     LEDGER,
     MEND,
     REVIEW,
@@ -27,43 +27,15 @@ from firestorm.watch.config import (
 )
 from firestorm.watch.efficacy import Thresholds
 from firestorm.watch.mend_policy import MEND_BRANCH_PREFIX
-from firestorm.watch.sources import EventSource, ForgejoPulls, MiddenFlakes, SinbinEntries
-
-#: Each rule's roles, and where in its target each role's actor bundle is: an attr, or a Ref'd target's attr.
-_LEGACY_ROLES: dict[str, dict[str, tuple[str, ...]]] = {
-    "prime": {
-        "supervisor": ("head",),
-        "mender": ("minion_ref", "mender"),
-        "watchdog": ("watchdog_ref", "auditor"),
-        "resolver": ("rebase_ref", "resolver"),
-    },
-    "review_minion": {"critic": ("critic",)},
-    "mend_minion": {"mender": ("mender",)},
-    "rebase_minion": {"resolver": ("resolver",)},
-    "watchdog_minion": {"watchdog": ("auditor",)},
-}
-#: A prime's Ref attrs, and the minion a storm must have attached for each to stand.
-_LEGACY_ATTACHMENTS = {"minion_ref": "mend", "rebase_ref": "rebase"}
+from firestorm.watch.source_binding import SOURCE_BY_TRIGGER
+from firestorm.watch.source_binding import bind_event_source as bind_event_source
 
 # This reserved machine name opts the catch_up slot into the phased host protocol.
 CATCH_UP_V2 = "catch_up_v2"
 
 
-def adapter(target: dict[str, Any]) -> str | None:
-    """The host capability selected by a rule. Read manifests written before capability declarations."""
-    if "adapter" in target or "roles" in target:
-        return target.get("adapter")
-    return {
-        "review_minion": "review",
-        "mend_minion": "mend",
-        "rebase_minion": "rebase",
-        "watchdog_minion": "watchdog",
-        "prime": "prime",
-    }.get(target["rule"])
-
-
 def is_template(target: dict[str, Any]) -> bool:
-    return target.get("template", adapter(target) == "prime")
+    return target.get("template", target_binding(target).template)
 
 
 def active_bundles(instance: Path) -> list[Bundle]:
@@ -84,8 +56,8 @@ def active_bundles(instance: Path) -> list[Bundle]:
     return bundles
 
 
-def active_flowsets(instance: Path) -> Iterator[tuple[Bundle, dict[str, Any]]]:
-    """Yield only each pointer's own flowset, not siblings pinned incidentally by its bundle."""
+def active_storms(instance: Path) -> Iterator[tuple[Bundle, dict[str, Any]]]:
+    """Yield only each pointer's own storm, not siblings pinned incidentally by its bundle."""
     store = instance / "bundles"
     loaded: dict[str, Bundle | None] = {}
     for pointer in sorted((store / "active").glob("*.json")):
@@ -101,9 +73,9 @@ def active_flowsets(instance: Path) -> Iterator[tuple[Bundle, dict[str, Any]]]:
             except (BundleError, OSError, KeyError, ValueError):
                 loaded[manifest_id] = None
         if (bundle := loaded[manifest_id]) is not None and bundle.manifest_id == manifest_id:
-            for flowset in bundle.manifest["flowsets"]:
-                if flowset["name"] == pointer.stem:
-                    yield bundle, flowset
+            for storm in bundle.manifest["flowsets"]:
+                if storm["name"] == pointer.stem:
+                    yield bundle, storm
                     break
 
 
@@ -153,11 +125,14 @@ class Resolved:
         if config.interactive:
             return None
         holder = self.target
-        if config.kind == SUPERVISE and adapter(holder) == "prime":
-            ref = (holder["attr"].get("minion_ref") or {}).get("ref")
-            holder = self.targets.get(ref)
-        elif (config.kind, adapter(holder)) not in {(REVIEW, "review"), (MEND, "mend"), (LEDGER, "mend")}:
+        declaration = target_binding(holder)
+        if config.kind not in declaration.source_kinds:
             return None
+        for reference in declaration.slot_path:
+            ref = (holder["attr"].get(reference) or {}).get("ref")
+            holder = self.targets.get(ref)
+            if holder is None:
+                return None
         if holder is None or holder["attr"].get("slots") != config.slots:
             return None
         manifest = self.bundle.manifest
@@ -250,7 +225,7 @@ def _instantiate(
         capacity = manifest.get("invocations", {}).get(job_id, {})
         if "allocation" in capacity:
             storm["attr"]["allocation"] = capacity["allocation"]
-        attachments = storm.get("attachments", _LEGACY_ATTACHMENTS if adapter(storm) == "prime" else {})
+        attachments = storm.get("attachments", target_binding(storm).attachments)
         for attachment, minion in attachments.items():
             if minions is not None and minion not in minions:
                 storm["attr"][attachment] = None
@@ -429,7 +404,7 @@ def available_templates(instance: Path, *, repository: tuple[str, str] | None = 
     for bundle in active_bundles(instance):
         targets, _ = _targets(bundle)
         for flow in targets.values():
-            if not is_template(flow) or adapter(flow) != "prime":
+            if not is_template(flow) or not target_binding(flow).template:
                 continue
             target_repo = _target_repo_key(flow)
             if target_repo is not None:
@@ -478,7 +453,7 @@ def job_binding(
     if found is None:
         return None
     bound: dict[str, dict[str, Any]] = {}
-    bindings = found.target.get("roles", _LEGACY_ROLES.get(found.target["rule"], {}))
+    bindings = actor_paths(found.target)
     for role, where in bindings.items():
         if role not in roles:
             continue
@@ -557,36 +532,31 @@ def _mend_settings(config: WatchConfig, attributes: dict[str, Any]) -> WatchConf
     )
 
 
-def applied_config(config: WatchConfig, found: Resolved) -> WatchConfig:
-    """Overlay the applied target on settings for this invocation or standing source."""
-    capability, attributes = adapter(found.target), found.target["attr"]
+def _overlay_pulls(config: WatchConfig, attributes: dict[str, Any], linked: Any) -> WatchConfig:
+    return replace(
+        config,
+        slots=attributes["slots"],
+        dry_run=attributes.get("dry_run", config.dry_run) or config.dry_run,
+        sign_reviews=attributes["sign"],
+        max_repairs=attributes.get("max_repairs"),
+        auto_merge_bases=tuple(attributes.get("auto_merge_bases", config.auto_merge_bases)),
+        auto_rebase_bases=tuple(attributes.get("auto_rebase_bases", config.auto_rebase_bases)),
+        auto_merge_method=attributes.get("auto_merge_method", config.auto_merge_method),
+        policy=replace(
+            config.policy,
+            debounce_seconds=attributes["quiet"]["seconds"],
+            hold_labels=tuple(attributes["hold_labels"]),
+            hold_expires_seconds=attributes["hold_lease"]["seconds"],
+            max_change_requests=attributes["max_change_requests"],
+        ),
+    )
 
-    def linked(field: str) -> dict[str, Any]:
-        ref = (attributes.get(field) or {}).get("ref")
-        return found.targets.get(ref, {}).get("attr", {})
 
-    if config.kind == REVIEW and capability == "review":
-        return replace(
-            config,
-            slots=attributes["slots"],
-            dry_run=attributes.get("dry_run", config.dry_run) or config.dry_run,
-            sign_reviews=attributes["sign"],
-            max_repairs=attributes.get("max_repairs"),
-            auto_merge_bases=tuple(attributes.get("auto_merge_bases", config.auto_merge_bases)),
-            auto_rebase_bases=tuple(attributes.get("auto_rebase_bases", config.auto_rebase_bases)),
-            auto_merge_method=attributes.get("auto_merge_method", config.auto_merge_method),
-            policy=replace(
-                config.policy,
-                debounce_seconds=attributes["quiet"]["seconds"],
-                hold_labels=tuple(attributes["hold_labels"]),
-                hold_expires_seconds=attributes["hold_lease"]["seconds"],
-                max_change_requests=attributes["max_change_requests"],
-            ),
-        )
-    if config.kind in (MEND, LEDGER) and capability == "mend":
-        return replace(_mend_settings(config, attributes), rebase=_rebase_settings(linked("rebase_ref")))
-    if config.kind != SUPERVISE or capability != "prime":
-        return config
+def _overlay_repair(config: WatchConfig, attributes: dict[str, Any], linked: Any) -> WatchConfig:
+    return replace(_mend_settings(config, attributes), rebase=_rebase_settings(linked("rebase_ref")))
+
+
+def _overlay_coordinate(config: WatchConfig, attributes: dict[str, Any], linked: Any) -> WatchConfig:
     tasks, watchdog = linked("minion_ref"), linked("watchdog_ref")
     config = _mend_settings(config, tasks)
     allocation = attributes["allocation"]
@@ -605,6 +575,23 @@ def applied_config(config: WatchConfig, found: Resolved) -> WatchConfig:
             }
         ),
     )
+
+
+_OVERLAYS = {"pulls": _overlay_pulls, "repair": _overlay_repair, "coordinate": _overlay_coordinate}
+
+
+def applied_config(config: WatchConfig, found: Resolved) -> WatchConfig:
+    """Overlay the host settings declared by the target binding for this source."""
+    declaration = target_binding(found.target)
+    if config.kind not in declaration.source_kinds:
+        return config
+    attributes = found.target["attr"]
+
+    def linked(field: str) -> dict[str, Any]:
+        ref = (attributes.get(field) or {}).get("ref")
+        return found.targets.get(ref, {}).get("attr", {})
+
+    return _OVERLAYS[declaration.overlay](config, attributes, linked)
 
 
 def applied_job_settings(
@@ -626,23 +613,6 @@ def applied_job_settings(
     return applied_config(config, found) if found else config
 
 
-# Chit remains a read-only source job, not a standing Stormfile trigger.
-_TRIGGER_KINDS = {ForgejoPulls.kind: REVIEW, MiddenFlakes.kind: MEND, SinbinEntries.kind: LEDGER}
-
-
-def bind_event_source(kind: str, work: Any) -> EventSource[Any] | None:
-    """Adapt the job's already-bound clients; poll arguments follow the latest settings."""
-    if kind == REVIEW:
-        return ForgejoPulls(work.forgejo)
-    if kind == MEND:
-        return MiddenFlakes(work.items, lambda: work.config.trusted_ref)
-    if kind == LEDGER:
-        return SinbinEntries(work.items, lambda: work.config.trusted_ref)
-    if kind == CHIT:
-        return ChitFrontier(work.chit, lambda: work.config)
-    return None
-
-
 def trigger_config(target: dict[str, Any], trigger: dict[str, Any]) -> WatchConfig:
     """Resolve a source declaration into transport settings for a standing target."""
     attributes, source = target["attr"], trigger["source"]
@@ -650,7 +620,8 @@ def trigger_config(target: dict[str, Any], trigger: dict[str, Any]) -> WatchConf
     identity = attributes["identity"]
     if source["repo"] != repo["name"] or source.get("identity", identity["login"]) != identity["login"]:
         raise BundleError([f"{target['name']}: target and trigger must use the same repository and identity"])
-    kind = _TRIGGER_KINDS[source["kind"]]
+    source_binding = SOURCE_BY_TRIGGER[source["kind"]]
+    kind = source_binding.source_kind
     every = min((event["every"]["seconds"] for event in trigger["on"] if event["kind"] == "timer"), default=0)
     options = {
         "forge": repo["forge"],
@@ -659,7 +630,7 @@ def trigger_config(target: dict[str, Any], trigger: dict[str, Any]) -> WatchConf
         "trusted_ref": repo["trusted_ref"],
         "login": identity["login"],
         "credential": credential_reference(identity["token"]),
-        "role": "critic" if kind == REVIEW else "mender",
+        "role": source_sessions(kind)[0],
     }
     if kind == MEND:
         options.update(midden=source["url"], midden_credential=credential_reference(source["token"]))
@@ -699,8 +670,8 @@ def standing_targets(
             target = targets[name]
             if "adapter" not in target and "roles" not in target:
                 continue
-            if trigger["source"]["kind"] not in _TRIGGER_KINDS or not (
-                adapter(target) in {"review", "mend"} or target.get("implementation")
+            if trigger["source"]["kind"] not in SOURCE_BY_TRIGGER or not (
+                target_binding(target).standing or target.get("implementation")
             ):
                 continue
             config = trigger_config(target, trigger)

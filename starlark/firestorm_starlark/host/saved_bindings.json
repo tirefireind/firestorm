@@ -1,0 +1,23 @@
+{
+  "targets": {
+    "review": {"overlay": "pulls", "source_kinds": ["forgejo_pull_requests"], "standing": ["forgejo_pulls"], "slot_path": []},
+    "mend": {"overlay": "repair", "source_kinds": ["midden_flake_spans", "sinbin_ledger"], "standing": ["midden_flakes", "sinbin_entries"], "slot_path": []},
+    "prime": {"overlay": "coordinate", "source_kinds": ["supervisor"], "template": true, "slot_path": ["minion_ref"], "attachments": {"minion_ref": "mend", "rebase_ref": "rebase"}},
+    "rebase": {},
+    "watchdog": {}
+  },
+  "rules": {
+    "prime": {"adapter": "prime", "roles": {"supervisor": ["head"], "mender": ["minion_ref", "mender"], "watchdog": ["watchdog_ref", "auditor"], "resolver": ["rebase_ref", "resolver"]}},
+    "review_minion": {"adapter": "review", "roles": {"critic": ["critic"]}},
+    "mend_minion": {"adapter": "mend", "roles": {"mender": ["mender"]}},
+    "rebase_minion": {"adapter": "rebase", "roles": {"resolver": ["resolver"]}},
+    "watchdog_minion": {"adapter": "watchdog", "roles": {"watchdog": ["auditor"]}}
+  },
+  "sources": {
+    "forgejo_pull_requests": ["critic"],
+    "midden_flake_spans": ["mender"],
+    "sinbin_ledger": ["mender"],
+    "chit_frontier": [],
+    "supervisor": ["supervisor", "mender"]
+  }
+}

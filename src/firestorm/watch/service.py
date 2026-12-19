@@ -37,9 +37,16 @@ from firestorm.bundles.binding import (
     target_scope,
 )
 from firestorm.bundles.follow import conflict_phase
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES, WATCH_ROLES
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
 from firestorm.bundles.repair import DEFAULT_VERDICT, bind_step
 from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.plugins.agent import profile_for
+from firestorm.plugins.chit import ChitCli, ChitError
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
+from firestorm.plugins.midden import Midden, MiddenError
+from firestorm.plugins.protocol import HostAccess
+from firestorm.plugins.registry import PLUGINS
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import DriverClient, RunnerClient
@@ -59,8 +66,7 @@ from firestorm.watch.audit import (
     pull_resource,
 )
 from firestorm.watch.cases import ADMISSION_FAILED, WatchStore
-from firestorm.watch.checkout import CheckoutError, ReviewCheckout
-from firestorm.watch.chit import ChitCli, ChitError, Frontier
+from firestorm.watch.chit import Frontier
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
 from firestorm.watch.config import (
     CHIT,
@@ -75,10 +81,8 @@ from firestorm.watch.config import (
     validate_source,
 )
 from firestorm.watch.duty_records import observe_decision, project
-from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
 from firestorm.watch.lifecycle import seconds
 from firestorm.watch.mend import Mending
-from firestorm.watch.midden import Midden, MiddenError
 from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
@@ -1117,7 +1121,7 @@ class WatchService:
         if role == SEARCH:
             return ()
         readable = self.config.readable_paths
-        if role == "critic" or role not in WATCH_ROLES or not self.config.repo:
+        if not profile_for(role).allows("readable_mounts") or not self.config.repo:
             return readable
         project = self.web_store.project(self.config.repo)
         if (
@@ -1192,6 +1196,7 @@ class WatchService:
         continues, and that session's id. `start_idle` continues a conversation without a new turn."""
         bound = self.bound
         role = role or self.config.role
+        profile = profile_for(role)
         # Persisted forks must not inspect or inherit the project scratch/readable mounts.
         local_only = bool(self.web_store.fork_metadata(self.config.id))
         text_only = self.config.text_only
@@ -1207,8 +1212,8 @@ class WatchService:
                 else bound.templates[role].render(**{name: context[name] for name in bound.inputs[role]})
             )
         actor = actor_override if actor_override is not None else bound.actors[role]
-        if role == "critic" and "max_elapsed_seconds" not in actor["budget"]:
-            actor = {**actor, "budget": {**actor["budget"], "max_elapsed_seconds": 3600}}
+        if profile.default_elapsed_seconds is not None and "max_elapsed_seconds" not in actor["budget"]:
+            actor = {**actor, "budget": {**actor["budget"], "max_elapsed_seconds": profile.default_elapsed_seconds}}
         if model_override is not None:
             same_model = all(actor[key] == model_override[key] for key in ("provider", "model"))
             actor = {**actor, **model_override, "parameters": actor["parameters"] if same_model else {}}
@@ -1217,7 +1222,7 @@ class WatchService:
                 **actor,
                 "budget": {key: limit for key, limit in actor["budget"].items() if key != "max_elapsed_seconds"},
             }
-        if skill_paths is None and role == "mender":
+        if skill_paths is None and profile.allows("explicit_skills"):
             skill_paths = bound.skills.get(role)
         # Recorded before launch, with exactly what it is launched with: a crash from here
         # on leaves a case the next tick collects.
@@ -1232,7 +1237,7 @@ class WatchService:
         agent = agent_id(self.config.id, self.config.kind, role, task_ref, activation_id)
         self.audit.bind(agent, role, activation_id, now)
         # Mutable actor options must not restore a fork's ambient remote authority.
-        if local_only or text_only or role == SEARCH:
+        if local_only or text_only or not profile.allows("actor_environment"):
             forge = None
         failure_state = ADMISSION_FAILED if visible_hold is not None else "failed"
         try:
@@ -1248,15 +1253,15 @@ class WatchService:
             )
             secrets = (
                 {}
-                if local_only or text_only or role == SEARCH
+                if local_only or text_only or not profile.allows("actor_environment")
                 else self._runner_secrets("mender")
-                if role == INTERACTIVE_IMPLEMENTER
+                if profile.allows("implementation_secrets")
                 else self._runner_secrets(role)
                 if actor_override is None
                 else {}
             )
             for variable, marker in (
-                {} if local_only or text_only or role == SEARCH else actor.get("secret_env", {})
+                {} if local_only or text_only or not profile.allows("actor_environment") else actor.get("secret_env", {})
             ).items():
                 reference = credential_reference(marker)
                 privileged = {"OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "OP_CONNECT_HOST"}
@@ -1269,7 +1274,7 @@ class WatchService:
             credential = self._credential_file(activation_id, forge, secrets) if forge or secrets else None
             ledger_home = (
                 self.ledger_home()
-                if not text_only and role in LEDGER_ROLES and (not self.conversation or role == INTERACTIVE_IMPLEMENTER)
+                if not text_only and profile.allows("ledger") and (not self.conversation or profile.allows("conversation_ledger"))
                 else None
             )
             self.audit.record(activation_id, WORKSPACE, str(worktree), "acquire", now)
@@ -1298,12 +1303,21 @@ class WatchService:
             use_ship = (
                 ship_when_green
                 if ship_when_green is not None
-                else self.config.kind == SUPERVISE and role == "mender" and not task_ref.startswith("trusted-refresh:")
+                else self.config.kind == SUPERVISE and profile.allows("worker_checks") and not task_ref.startswith("trusted-refresh:")
             )
-            ci_diagnostics = not text_only and role in SOURCE_ROLES and RunnerDiagnostics.configured_for(
+            ci_diagnostics = not text_only and profile.allows("ci_diagnostics") and RunnerDiagnostics.configured_for(
                 self.environ, self.config.forgejo_url, self.config.repo
             )
-            activation = self.manager.launch(
+            activation = PLUGINS.effects["spawn_actor"].run(
+                HostAccess(
+                    frozenset({"launch_session"}),
+                    lambda kind: any(
+                        row.kind == kind and row.resource == str(worktree)
+                        for row in self.store.q.held_resources(activation_id=activation_id).fetchall()
+                    ),
+                    profile.filesystem,
+                ),
+                self.manager,
                 campaign_id=self.config.id,
                 activation_id=activation_id,
                 cwd=worktree,
@@ -1326,7 +1340,7 @@ class WatchService:
                 **({"ledger_home": ledger_home} if ledger_home else {}),
                 **(
                     {"actions_manifest": bound.actions_manifest}
-                    if not text_only and role in {"supervisor", INTERACTIVE_IMPLEMENTER} and bound.actions_manifest
+                    if not text_only and profile.allows("action_manifest") and bound.actions_manifest
                     else {}
                 ),
                 **({"ship_when_green": True} if use_ship else {}),

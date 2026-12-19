@@ -27,10 +27,10 @@ from firestorm.bundles.binding import target_scope
 from firestorm.bundles.follow import SupervisorFollow
 from firestorm.bundles.runtime import FlowError
 from firestorm.envelopes import pull_cause
+from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
+from firestorm.plugins.git import CheckoutError, Fetched, legacy_refresh_branch, patch_id
 from firestorm.runtime.control_sandbox import forge_environment, shared_tool_cache
-from firestorm.watch.checkout import CheckoutError, Fetched, legacy_refresh_branch, patch_id
 from firestorm.watch.config import WatchConfig, human_gated_ref
-from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
 from firestorm.watch.mend_policy import REBASE, PendingRebase
 from firestorm.watch.policy import hold, scope
 

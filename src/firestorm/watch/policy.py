@@ -12,8 +12,8 @@ import starlark
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, REPOSITORY_DEFS_LABEL
+from firestorm.plugins.forgejo import VERDICT_STATES, PullRequest, Review
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
-from firestorm.watch.forgejo import VERDICT_STATES, PullRequest, Review
 
 OUT_OF_SCOPE, AUTHOR, SETTLING, REVIEWER, DIRECTOR = ("out_of_scope", "author", "settling", "reviewer", "director")
 REVIEW_SWEEP_RECEIPT_VERSION = 5  # Selection records the whole pre-admission continuation.

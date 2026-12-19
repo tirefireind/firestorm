@@ -20,7 +20,8 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any
 
-from firestorm.watch.forgejo import PullRequest
+from firestorm.plugins.forgejo import PullRequest
+from firestorm.plugins.protocol import Effect, EffectSignature, NativePlugin
 
 _COMMIT_ID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _MERGE_CACHE_SIZE = 512
@@ -406,7 +407,7 @@ class ReviewCheckout:
         if missing:
             self._git("fetch", "--atomic", "--no-tags", "--no-write-fetch-head", "--", str(source), *missing)
         # Retry a failed import on the next sweep. Once done, don't resurrect refs
-        # that the menders subsequently clear, even if the dispatcher restarts.
+        # that workers subsequently clear, even if the dispatcher restarts.
         try:
             receipt.touch()
         except OSError as exc:
@@ -604,3 +605,36 @@ class ReviewCheckout:
         if self._git("rev-parse", "HEAD", cwd=path) != sha:
             raise CheckoutError("worktree did not reach the requested commit")
         return path
+
+
+def git_repo(name: str, forge: str, repo: str, clone: str, trusted_ref: str = "trunk") -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError(f"git_repo {name}: repo is owner/name")
+    return {
+        "kind": "git_repo",
+        "name": name,
+        "forge": forge.rstrip("/"),
+        "repo": repo,
+        "clone": clone,
+        "trusted_ref": trusted_ref,
+    }
+
+
+def host_mount(path: str, read_only: bool = True) -> dict[str, Any]:
+    if not Path(path).is_absolute():
+        raise ValueError(f"host_mount {path}: the path is absolute on the host")
+    return {"kind": "host_mount", "path": path, "read_only": read_only}
+
+
+
+PLUGIN = NativePlugin("git", facts={
+    "git_repo": git_repo,
+    "host_mount": host_mount,
+    "checkout": lambda **spec: {"kind": "checkout", **spec},
+    "tempdir": lambda: {"kind": "tempdir"},
+}, effects={
+    "checkout_slot": Effect(
+        EffectSignature(("slot", "commit"), "workspace", "prepare_checkout", "slot", frozenset({"host_workspace"})),
+        lambda checkout, slot, commit: checkout.prepare_slot(slot, commit),
+    ),
+})

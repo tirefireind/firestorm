@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from firestorm.plugins.forgejo import Forgejo, PullRequest, Review, parse_pull, parse_review
 from firestorm.statechart import StateChart
-from firestorm.watch.forgejo import Forgejo, PullRequest, Review, parse_pull, parse_review
 from firestorm.watch.policy import (
     AUTHOR,
     DIRECTOR,

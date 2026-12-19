@@ -14,12 +14,12 @@ import pytest
 from firestorm.bundles.actions import target_actions
 from firestorm.bundles.manifest import build_stormfile, read, write
 from firestorm.bundles.runtime import FlowHost, record
+from firestorm.plugins.forgejo import Forgejo, ForgejoError
+from firestorm.plugins.git import ReviewCheckout
+from firestorm.plugins.midden import Midden, MiddenError
 from firestorm.watch import investigator, investigator_resource, supervise, trunk_probe
-from firestorm.watch.checkout import ReviewCheckout
-from firestorm.watch.forgejo import Forgejo, ForgejoError
 from firestorm.watch.investigator import Investigators
 from firestorm.watch.investigator_resource import ReportingResource
-from firestorm.watch.midden import Midden, MiddenError
 from firestorm.watch.supervise import Supervising
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light" / "Stormfile"

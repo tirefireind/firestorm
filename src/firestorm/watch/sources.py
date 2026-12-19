@@ -5,10 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, ClassVar, Protocol
-
-from firestorm.watch.forgejo import Forgejo, PullRequest
-from firestorm.watch.midden import Span
+from typing import Any, Protocol
 
 
 @dataclass(frozen=True)
@@ -62,38 +59,3 @@ def read_snapshot[T](poll: SnapshotPoll[T]) -> tuple[str, list[T]]:
             raise ValueError("source poll contained a non-item before the snapshot marker")
         items.append(record.payload)
     return marker.revision, items
-
-
-@dataclass(frozen=True)
-class ForgejoPulls:
-    kind = "forgejo_pulls"
-
-    forgejo: Forgejo
-
-    def poll(self, cursor: str | None, now: datetime) -> list[EventRecord[PullRequest | SnapshotComplete]]:
-        pulls = sorted(self.forgejo.open_pulls(), key=lambda pr: pr.number)
-        return snapshot_records(self.kind, now, pulls, key=lambda pr: str(pr.number))
-
-
-class SpanReader(Protocol):
-    def open_spans(self, ref: str, /) -> tuple[str, list[Span]]: ...
-
-
-@dataclass(frozen=True)
-class _SpanSource:
-    kind: ClassVar[str]
-
-    items: SpanReader
-    trusted_ref: Callable[[], str]
-
-    def poll(self, cursor: str | None, now: datetime) -> list[EventRecord[Span | SnapshotComplete]]:
-        revision, spans = self.items.open_spans(self.trusted_ref())
-        return snapshot_records(self.kind, now, spans, key=lambda span: str(span.id), revision=revision)
-
-
-class MiddenFlakes(_SpanSource):
-    kind = "midden_flakes"
-
-
-class SinbinEntries(_SpanSource):
-    kind = "sinbin_entries"

@@ -32,15 +32,15 @@ from firestorm.bundles.repair import (
     step,
 )
 from firestorm.bundles.runtime import FlowError, FlowHost, record
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest, Review
+from firestorm.plugins.git import CheckoutError
 from firestorm.pr_events import location, revision
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.store import CONFLICT_REBASE_PREFIX, Store
 from firestorm.watch import commands
 from firestorm.watch.cases import WatchStore
-from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.config import WatchConfig, resolve_credential
-from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest, Review
 from firestorm.watch.policy import hold, verdicts_at_head
 from firestorm.watch.rebase import shares_open_branch
 from firestorm.watch.review_snapshot import base_advance_matches

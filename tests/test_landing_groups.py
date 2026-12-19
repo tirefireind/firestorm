@@ -9,8 +9,8 @@ from threading import Barrier
 import pytest
 
 from firestorm.landing_groups import LandingGroup, LandingGroups, LandingTarget
+from firestorm.plugins.forgejo import PullRequest, parse_pull
 from firestorm.store import Store
-from firestorm.watch.forgejo import PullRequest, parse_pull
 
 FORGE = "https://git.example.org"
 REPO = "owner/repo"

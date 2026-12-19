@@ -20,9 +20,9 @@ from firestorm.bundles.manifest import Bundle, BundleError, read
 from firestorm.bundles.prompt_fragments import packaged_fragments
 from firestorm.bundles.review_report import ACCEPTANCE_ACTOR, validate_acceptance_report
 from firestorm.bundles.runtime import FlowError, FlowHost, record
+from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
+from firestorm.plugins.git import CheckoutError
 from firestorm.pr_events import revision
-from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
 from firestorm.watch.review_publication import PublicationPolicy, compatibility_policy
 from firestorm.watch.review_publication import bind as bind_publication
 from firestorm.watch.review_snapshot import base_advance_matches, reviewed_patch_changed, workflow_publication_id

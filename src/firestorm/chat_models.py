@@ -101,3 +101,16 @@ class PiModelCatalog:
                 self._models = listed
             self._refresh_at = time.monotonic() + (60 if listed else 10)
             return self._models
+
+
+# The keys match the worker Pi extension's provider request allowlist.
+PARAMETER_BOUNDS = {
+    "temperature": (0, 2),
+    "top_p": (0, 1),
+    "top_k": (1, 1000),
+    "max_tokens": (1, 131072),
+    "max_output_tokens": (1, 131072),
+    "presence_penalty": (-2, 2),
+    "frequency_penalty": (-2, 2),
+    "seed": (0, 2147483647),
+}

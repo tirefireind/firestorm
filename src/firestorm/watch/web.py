@@ -21,16 +21,17 @@ from firestorm.bundles import editing
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror, mirror_text
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SOURCE_ROLES
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.bundles.reconcile import project_direction_source
 from firestorm.chat_models import validate_chat_model
 from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
+from firestorm.plugins.agent import profile_for
+from firestorm.plugins.forgejo import ForgejoError
 from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
 from firestorm.watch.cases import read_agent_audit, read_watch_status
 from firestorm.watch.config import SUPERVISE
-from firestorm.watch.forgejo import ForgejoError
 
 #: What a supervisor's head may read through `firestorm_look`: the MCP's read tools.
 LOOKS = (
@@ -86,7 +87,7 @@ def watch_routes(
         """Save a critic's verdict for its assigned head; the watch decides whether to post it."""
         body = await request.json()
         activation_id = body.get("activation_id")
-        _session, error = agent_session(request, activation_id, {"critic"})
+        _session, error = agent_session(request, activation_id, "review_result")
         if error:
             return error
         try:
@@ -123,7 +124,7 @@ def watch_routes(
         """Save a mender's account of its flake span; the watch checks it against the forge."""
         body = await request.json()
         activation_id = body.get("activation_id")
-        _session, error = agent_session(request, activation_id, {"mender"})
+        _session, error = agent_session(request, activation_id, "repair_result")
         if error:
             return error
         try:
@@ -155,7 +156,7 @@ def watch_routes(
         """Queue what a supervisor's head asked for; the dispatcher carries it out and tells it."""
         body = await request.json()
         activation_id = body.get("activation_id")
-        _session, error = agent_session(request, activation_id, {"supervisor", INTERACTIVE_IMPLEMENTER})
+        _session, error = agent_session(request, activation_id, "supervise")
         if error:
             return error
         payload = {
@@ -182,7 +183,7 @@ def watch_routes(
         """A prime's goal and subgoals as its workflow states them: read-only, for its /goal and /subgoal.
         Only the director restates them, in the console; a prime never rewrites its own objective."""
         body = await request.json()
-        session, error = agent_session(request, body.get("activation_id"), {"supervisor"})
+        session, error = agent_session(request, body.get("activation_id"), "tune")
         if error:
             return error
         store = runtime().store
@@ -199,7 +200,7 @@ def watch_routes(
         auditor's authority and tells it."""
         body = await request.json()
         activation_id = body.get("activation_id")
-        _session, error = agent_session(request, activation_id, {"watchdog"})
+        _session, error = agent_session(request, activation_id, "watchdog_report")
         if error:
             return error
         payload = {
@@ -243,7 +244,7 @@ def watch_routes(
             body = None
         if not isinstance(body, dict):
             return JSONResponse({"error": "expected an object"}, status_code=400)
-        session, error = agent_session(request, body.get("activation_id"), set(SOURCE_ROLES))
+        session, error = agent_session(request, body.get("activation_id"), "directions")
         if error:
             return error
         topic, text, limit = body.get("topic"), body.get("text", ""), body.get("limit", 5)
@@ -276,9 +277,7 @@ def watch_routes(
     async def agent_look(request: Request) -> JSONResponse:
         """Read Firestorm's state with the permissions of the live session."""
         body = await request.json()
-        _session, error = agent_session(
-            request, body.get("activation_id"), {"supervisor", "watchdog", INTERACTIVE_IMPLEMENTER}
-        )
+        _session, error = agent_session(request, body.get("activation_id"), "look")
         if error:
             return error
         what, arguments = body.get("what"), body.get("arguments") or {}
@@ -286,11 +285,10 @@ def watch_routes(
             return JSONResponse({"error": "arguments must be an object"}, status_code=409)
         store, own = runtime().store, _session["job_id"]
         own_conversation = store.conversation_for_job(own)
+        profile = profile_for(_session["persona"])
         if what == "self" and own_conversation:
             return JSONResponse({"ok": True, "result": {"role": _session["persona"], **own_conversation}})
-        if (own_conversation or _session["persona"] == INTERACTIVE_IMPLEMENTER) and not commands.job_settings(
-            store, own
-        ).apex:
+        if (own_conversation or profile.scope == "conversation") and not commands.job_settings(store, own).apex:
             scope_error = {"error": "this session can only read its own conversation"}
             if what in {
                 "sessions",
@@ -334,7 +332,7 @@ def watch_routes(
             if seen is None:
                 return JSONResponse({"error": "no applied bundle names this job as a prime"}, status_code=404)
             result = {"text": mirror_text(seen), **seen}
-            if _session["persona"] == "supervisor":
+            if profile.allows("project_topics"):
                 result["project_topics"] = store.topics.digest(own, datetime.now(UTC))
             return JSONResponse({"ok": True, "result": result})
         if what == "ledgers":
@@ -383,14 +381,14 @@ def watch_routes(
             target = str(arguments.get("job_id") or own)
             if (
                 target != own
-                and _session["persona"] == "supervisor"
+                and profile.scope == "coordination"
                 and not commands.job_settings(runtime().store, own).apex
             ):
                 return JSONResponse(
                     {"error": "only the director's apex session reads into another storm"}, status_code=403
                 )
             arguments["job_id"] = target
-        elif what == "consultation" and _session["persona"] == "supervisor":
+        elif what == "consultation" and profile.scope == "coordination":
             own = _session["job_id"]
             found_c = runtime().store.consultation_by_id(str(arguments.get("consultation_id") or ""))
             if found_c and found_c["job_id"] != own and not commands.job_settings(runtime().store, own).apex:
@@ -445,7 +443,7 @@ def watch_routes(
         declared by (as a target, or a storm invoked from its prime template), and in no other. Its goal is
         its own, never the bundle's."""
         body = await request.json()
-        session, error = agent_session(request, body.get("activation_id"), {"supervisor", INTERACTIVE_IMPLEMENTER})
+        session, error = agent_session(request, body.get("activation_id"), "bundles")
         if error:
             return error
         driver = runtime().driver_path
@@ -522,7 +520,7 @@ def watch_routes(
         body = await request.json()
         if not isinstance(body, dict) or set(body) != {"activation_id", "run"}:
             return JSONResponse({"error": "CI diagnostics takes only an activation ID and run number"}, status_code=400)
-        session, error = agent_session(request, body.get("activation_id"), set(SOURCE_ROLES))
+        session, error = agent_session(request, body.get("activation_id"), "ci_diagnostics")
         if error:
             return error
         app = runtime()

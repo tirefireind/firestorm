@@ -31,8 +31,9 @@ from firestorm.bundles.manifest import digest
 from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
 from firestorm.bundles.runtime import FlowError
+from firestorm.plugins.agent import session_allows
+from firestorm.plugins.forgejo import ForgejoError
 from firestorm.watch import commands
-from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.web import watch_routes
 
 _REPO = "https://git.tirefireind.us/contact-light/source"
@@ -244,9 +245,9 @@ def _submit_acceptance_tool(rig, activation, pr, report):
         incomplete = {key: value for key, value in report.items() if key != field}
         assert not validator.is_valid({**params, "report": incomplete})
 
-    def agent_session(request, activation_id, roles):
+    def agent_session(request, activation_id, grant):
         session = rig.web.session(activation_id)
-        assert session["persona"] in roles
+        assert session_allows(session["persona"], session["status"], grant)
         assert request.headers["authorization"] == "Bearer test-token"
         return session, None
 

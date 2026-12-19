@@ -13,7 +13,10 @@ from typing import Any
 from firestorm.bundles.binding import target_scope
 from firestorm.bundles.prompt_fragments import director_context, fragment
 from firestorm.envelopes import branch_cause, pull_cause
-from firestorm.watch.checkout import CheckoutError
+from firestorm.plugins.forgejo import ANNOTATIONS, ForgejoError, PullRequest, Review, failed_action_runs
+from firestorm.plugins.git import CheckoutError
+from firestorm.plugins.ledger import LedgerItems
+from firestorm.plugins.midden import Midden, MiddenError, Span
 from firestorm.watch.ci_triage import (
     TriageResult,
     attribute_targets,
@@ -22,8 +25,6 @@ from firestorm.watch.ci_triage import (
     compare_ci_samples,
 )
 from firestorm.watch.config import MEND, SUPERVISE, WatchConfig, resolve_credential
-from firestorm.watch.forgejo import ANNOTATIONS, ForgejoError, PullRequest, Review, failed_action_runs
-from firestorm.watch.ledger import LedgerItems
 from firestorm.watch.mend_policy import (
     FAILING,
     REBASE,
@@ -39,7 +40,6 @@ from firestorm.watch.mend_policy import (
     holds_pull,
     scope,
 )
-from firestorm.watch.midden import Midden, MiddenError, Span
 from firestorm.watch.policy import verdicts_at_head
 from firestorm.watch.rebase import Rebasing
 from firestorm.watch.review_snapshot import review_base_matches

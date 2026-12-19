@@ -9,8 +9,8 @@ from typing import Any, Protocol
 
 from firestorm.burndown_list import label as list_label
 from firestorm.burndown_list import target as list_target
+from firestorm.plugins.chit import TURNS, ChitCli, Ticket, parse_frontier
 from firestorm.trackers.tattle import packaged_tracker
-from firestorm.watch.chit import TURNS, ChitCli, Ticket, parse_frontier
 
 
 @dataclass(frozen=True)

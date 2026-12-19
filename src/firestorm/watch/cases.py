@@ -15,12 +15,12 @@ from firestorm._watch_queries import MendCase, PrStatusProjection, Queries, Watc
 from firestorm.connections import read_only
 from firestorm.flows.ledgers import delta
 from firestorm.mailbox import Mailbox
+from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import exact_sha, location, revision
 from firestorm.statechart import DecisionTrace
 from firestorm.watch.audit import ResourceAudit, pull_resource
 from firestorm.watch.config import SUPERVISOR_BUCKETS
 from firestorm.watch.finding_similarity import Finding, FindingMatch, PriorFinding
-from firestorm.watch.forgejo import PullRequest
 from firestorm.watch.ledger_tracking import LedgerTracking
 from firestorm.watch.mend_policy import MendView
 from firestorm.watch.policy import REVIEWER, SETTLING, CaseView

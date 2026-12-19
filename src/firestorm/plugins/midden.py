@@ -12,9 +12,14 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, ClassVar, Protocol
+
+from firestorm.plugins.protocol import Effect, EffectSignature, NativePlugin
+from firestorm.plugins.values import require, source_repo
+from firestorm.watch.sources import EventRecord, SnapshotComplete, snapshot_records
 
 FLAKE, SIGNAL = "ci/flake", "ci/flake-signal"
 
@@ -56,7 +61,7 @@ class Span:
     #: the commit, Bazel's status and the CI run.
     absorbed: dict[str, str] | None = None
     #: The branch a repair of this item is cut from and opened against; the source's
-    #: trusted branch when empty. A supervisor's tasks name their own.
+    #: trusted branch when empty. Assigned tasks may name their own.
     base: str = ""
     #: An open pull request handed to this item to finish, rather than one it opens itself.
     pr: int | None = None
@@ -201,3 +206,34 @@ class Midden:
     def commit_url(self, sha: str) -> str:
         """Where a person reads this commit's recorded runs."""
         return f"{self.root}/ui/{self.forge}/{self.repo}/commits/{sha}"
+
+
+class SpanReader(Protocol):
+    def open_spans(self, ref: str, /) -> tuple[str, list[Span]]: ...
+
+
+@dataclass(frozen=True)
+class SpanSource:
+    kind: ClassVar[str]
+
+    items: SpanReader
+    trusted_ref: Callable[[], str]
+
+    def poll(self, cursor: str | None, now: datetime) -> list[EventRecord[Span | SnapshotComplete]]:
+        revision, spans = self.items.open_spans(self.trusted_ref())
+        return snapshot_records(self.kind, now, spans, key=lambda span: str(span.id), revision=revision)
+
+
+class MiddenFlakes(SpanSource):
+    kind = "midden_flakes"
+
+
+
+
+def midden_flakes(repo: Any, url: str, token: Any) -> dict[str, Any]:
+    return {"kind": MiddenFlakes.kind, **source_repo(repo), "url": url, "token": require(token, "secret", "a midden token")}
+
+
+PLUGIN = NativePlugin("midden", facts={"midden_flakes": midden_flakes}, effects={
+    "observe_flakes": Effect(EffectSignature(("cursor", "now"), "flake_snapshot", "read_flakes"), MiddenFlakes.poll),
+})

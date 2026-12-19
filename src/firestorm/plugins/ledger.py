@@ -14,8 +14,10 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.midden import Span
+from firestorm.plugins.git import CheckoutError
+from firestorm.plugins.midden import Span, SpanSource
+from firestorm.plugins.protocol import Effect, EffectSignature, NativePlugin
+from firestorm.plugins.values import require, source_repo
 
 
 def item_id(key: str) -> int:
@@ -69,3 +71,19 @@ class LedgerItems:
     def commit_url(self, sha: str) -> str:
         """The ledger as it stood when the item was read."""
         return f"{self.web}/src/commit/{sha}/{self.path}"
+
+
+class SinbinEntries(SpanSource):
+    kind = "sinbin_entries"
+
+
+PLUGIN = NativePlugin("ledger", facts={
+    "sinbin_entries": lambda repo, path: {"kind": SinbinEntries.kind, **source_repo(repo), "path": path},
+    "ledger_home": lambda name: {"kind": "ledger_home", "name": name},
+    "tattle_plan": lambda path, mount=None: {
+        "kind": "tattle_plan", "path": path,
+        **({"mount": require(mount, "host_mount", "a tattle plan mount")} if mount is not None else {}),
+    },
+}, effects={
+    "observe_entries": Effect(EffectSignature(("cursor", "now"), "ledger_snapshot", "read_entries"), SinbinEntries.poll),
+})

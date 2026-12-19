@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from firestorm.plugins.midden import Span, parse_span
 from firestorm.watch.mend_policy import MendPolicy, MendView, RepairPull, Verdict, branch, claims, decide
-from firestorm.watch.midden import Span, parse_span
 
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
 POLICY = MendPolicy(author_login="claude")

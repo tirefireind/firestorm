@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.forgejo import parse_pull
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.control_sandbox import (
     forge_environment,
@@ -26,8 +28,6 @@ from firestorm.runtime.control_sandbox import (
 from firestorm.runtime.pi_rpc import PiRpcProcess
 from firestorm.runtime.runner_host import RunnerHost, firestorm_extension
 from firestorm.store import Store
-from firestorm.watch.checkout import CheckoutError, ReviewCheckout
-from firestorm.watch.forgejo import parse_pull
 
 # Reads the monorepo itself through Bazel's runfiles, so it has nothing to check
 # in Firestorm's exported repo.

@@ -14,8 +14,8 @@ from job_fixtures import frontier_graph, seed_graph_job
 from watch_rig import NOW, TRUNK, Runners
 
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.chit import ChitCli, ChitError, parse_frontier
 from firestorm.store import Store
-from firestorm.watch.chit import ChitCli, ChitError, parse_frontier
 from firestorm.watch.config import validate_source
 from firestorm.watch.service import WatchService
 from firestorm.workflow import OrchestrationWorkflow

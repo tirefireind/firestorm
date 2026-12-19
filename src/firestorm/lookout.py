@@ -38,12 +38,12 @@ from firestorm import storms
 from firestorm.connections import read_only
 from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.mailbox_view import snapshots as mailbox_snapshots
+from firestorm.plugins.forgejo import Forgejo, ForgejoError
 from firestorm.statechart import StateChart
 from firestorm.store import watched
 from firestorm.watch import commands, duty_records
 from firestorm.watch.cases import read_agent_audit, read_efficacy, read_packet, read_queue, read_watch_status
 from firestorm.watch.config import WatchConfig, resolve_credential
-from firestorm.watch.forgejo import Forgejo, ForgejoError
 from firestorm.watch.hotspots import read_hotspots
 from firestorm.watch.telemetry import read_telemetry
 

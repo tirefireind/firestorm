@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from firestorm.chat_models import validate_chat_model
+from firestorm.plugins.saved import source_kinds, source_sessions
 from firestorm.runtime.attachments import attachment_refs
 from firestorm.titles import MAX_JOB_TITLE
 from firestorm.watch.efficacy import Thresholds
@@ -60,10 +61,6 @@ def validate_auto_rebase_bases(bases: list[str] | tuple[str, ...], merge_bases: 
         raise ValueError("auto_rebase_bases must be a subset of auto_merge_bases")
 
 
-#: The persona each kind of source starts first, if any, and the tracker prefix of a job it drives.
-ROLE_BY_KIND = {REVIEW: "critic", MEND: "mender", LEDGER: "mender", CHIT: None, SUPERVISE: "supervisor"}
-#: The roles each kind starts besides its first: a supervisor's implementers are menders on its tasks.
-OTHER_ROLES_BY_KIND = {SUPERVISE: ("mender",)}
 TRACKER_BY_KIND = {REVIEW: "forgejo", MEND: "midden", LEDGER: "sinbin", CHIT: "chit", SUPERVISE: "goal"}
 INGRESS_TRIGGER_PREFIX = "ingress:"
 SKILL_BY_KIND = {
@@ -350,7 +347,7 @@ def _numbers(value: Any, where: str, what: str) -> tuple[int, ...]:
 
 
 def _runner_secrets(value: Any, kind: str, where: str) -> dict[str, dict[str, str]]:
-    roles = (ROLE_BY_KIND[kind], *OTHER_ROLES_BY_KIND.get(kind, ()))
+    roles = source_sessions(kind)
     if not isinstance(value, dict) or set(value) - set(roles):
         raise ValueError(f"{where}runner_secrets takes only these roles: {', '.join(roles)}")
     for secrets in value.values():
@@ -368,9 +365,10 @@ def _runner_secrets(value: Any, kind: str, where: str) -> dict[str, dict[str, st
 def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchConfig:
     """Check one `source(...)` declaration. Raises ValueError naming what is wrong."""
     where = f"source {name}: "
-    if kind not in ROLE_BY_KIND:
-        raise ValueError(f"{where}unknown kind {kind!r}; the kinds are {sorted(ROLE_BY_KIND)}")
-    if kind == CHIT and "role" in options:
+    if kind not in source_kinds():
+        raise ValueError(f"{where}unknown kind {kind!r}; the kinds are {sorted(source_kinds())}")
+    sessions = source_sessions(kind)
+    if not sessions and "role" in options:
         raise ValueError(f"{where}a {kind} source starts no agent, so it names no role")
     optional = (
         _CHIT_OPTIONAL
@@ -383,8 +381,8 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
     for key in _REQUIRED[kind]:
         if not isinstance(options.get(key), str) or not options[key]:
             raise ValueError(f"{where}{key} is required")
-    if kind != CHIT and options["role"] != ROLE_BY_KIND[kind]:
-        raise ValueError(f"{where}a {kind} source feeds the {ROLE_BY_KIND[kind]} role")
+    if sessions and options["role"] != sessions[0]:
+        raise ValueError(f"{where}a {kind} source feeds the {sessions[0]} role")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", options["repo"]):
         raise ValueError(f"{where}repo must be owner/name")
     for key in ("credential", "midden_credential"):
@@ -610,7 +608,7 @@ def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, 
         chat_model=validate_chat_model(options["chat_model"]) if "chat_model" in options else None,
         compact_at_tokens=_compact_at(options.get("compact_at_tokens"), where),
         attachments=tuple(attachment_refs(options.get("attachments", []))),
-        other_roles=OTHER_ROLES_BY_KIND[SUPERVISE],
+        other_roles=source_sessions(SUPERVISE)[1:],
         allocation=supervisor_allocation(allocation, slots, where=f"{where}allocation."),
     )
 

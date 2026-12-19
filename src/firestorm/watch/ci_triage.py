@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any
 
-from firestorm.watch.forgejo import ANNOTATIONS
+from firestorm.plugins.forgejo import ANNOTATIONS
 
 INFRA_TRANSIENT, REAL_BAZEL_TEST_FAILURE, FORGIVEN, UNKNOWN = (
     "infra_transient",
