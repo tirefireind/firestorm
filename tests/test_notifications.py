@@ -604,3 +604,33 @@ def test_webhook_refuses_redirect_of_question_payload(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_notifications_ws_projects_action_needed(runtime):
+    _register_demo_job(runtime.store)
+    with_action = runtime.store.post_agent_notification(
+        "buer-001",
+        "ws-action",
+        "bazel-warm stalled",
+        "Queue wedged for 20 minutes.",
+        "warning",
+        action_needed="Restart bazel-warm runner",
+    )["notification_id"]
+    without_action = runtime.store.post_agent_notification(
+        "buer-001",
+        "ws-plain",
+        "Legacy alert",
+        "No action field supplied.",
+        "info",
+    )["notification_id"]
+
+    async def read_initial_frame():
+        async with _notifications_socket() as receive:
+            return await receive()
+
+    frame = asyncio.run(read_initial_frame())
+    assert frame["type"] == "notifications"
+    by_id = {item["id"]: item for item in frame["items"]}
+    assert by_id[with_action]["action_needed"] == "Restart bazel-warm runner"
+    assert by_id[with_action]["severity"] == "warning"
+    assert "action_needed" not in by_id[without_action]

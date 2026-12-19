@@ -39,6 +39,12 @@ CREATE INDEX unread_agent_notifications ON agent_notification (created_at) WHERE
 -- name: migration_0026_pr_status_wakes#
 ALTER TABLE agent_wake ADD COLUMN pr_status TEXT;
 
+-- name: migration_0027_agent_notification_action_dedupe#
+ALTER TABLE agent_notification ADD COLUMN action_needed TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_notification ADD COLUMN dedupe_key TEXT;
+CREATE UNIQUE INDEX unread_agent_notification_dedupe
+ON agent_notification (dedupe_key) WHERE dedupe_key IS NOT NULL AND read_at IS NULL;
+
 -- name: insert-pr-status-wake!
 INSERT INTO agent_wake (id, job_id, conversation_id, session_id, wake_key, wake_at, reason, state, pr_status)
 SELECT :id, c.job_id, c.id, s.id, :id, :wake_at, :reason, 'pending', :pr_status
@@ -169,13 +175,18 @@ UPDATE session_message SET status = CASE WHEN status = 'queued' THEN 'rejected' 
 WHERE status IN ('queued', 'sending', 'uncertain') AND idempotency_key GLOB 'agent-wake:*'
     AND session_id IN (SELECT id FROM agent_session WHERE job_id = :job_id);
 
+-- name: unread-agent-notification-by-dedupe^
+SELECT id FROM agent_notification
+WHERE dedupe_key = :dedupe_key AND read_at IS NULL
+LIMIT 1;
+
 -- name: insert-agent-notification!
-INSERT INTO agent_notification (id, job_id, conversation_id, session_id, title, body, severity)
-VALUES (:id, :job_id, :conversation_id, :session_id, :title, :body, :severity)
+INSERT INTO agent_notification (id, job_id, conversation_id, session_id, title, body, severity, action_needed, dedupe_key)
+VALUES (:id, :job_id, :conversation_id, :session_id, :title, :body, :severity, :action_needed, :dedupe_key)
 ON CONFLICT (id) DO NOTHING;
 
 -- name: unread-agent-notifications
-SELECT id, job_id, session_id, title, body AS question, severity, created_at
+SELECT id, job_id, session_id, title, body AS question, action_needed, dedupe_key, severity, created_at
 FROM agent_notification WHERE read_at IS NULL ORDER BY created_at DESC, id;
 
 -- name: read-agent-notification!

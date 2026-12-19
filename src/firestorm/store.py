@@ -3505,28 +3505,50 @@ class Store:
     @staticmethod
     def _write_agent_notification(
         tx: Queries, nid: str, job_id: str, session_id: str, conversation_id: str | None,
-        title: str, body: str, severity: str, **detail: Any,
+        title: str, body: str, severity: str, *, action_needed: str = "", dedupe_key: str | None = None,
+        **detail: Any,
     ) -> None:
-        fields = {"conversation_id": conversation_id, "title": title, "body": body, "severity": severity}
+        fields = {
+            "conversation_id": conversation_id,
+            "title": title,
+            "body": body,
+            "severity": severity,
+            "action_needed": action_needed,
+            "dedupe_key": dedupe_key,
+        }
         if tx.insert_agent_notification(id=nid, job_id=job_id, session_id=session_id, **fields):
+            event_detail = {k: v for k, v in fields.items() if k != "dedupe_key" or v is not None}
             tx.insert_event(job_id=job_id, session_id=session_id, kind="agent_notification", body=json.dumps({
-                "type": "agent_notification", "notification_id": nid, **fields, **detail,
+                "type": "agent_notification", "notification_id": nid, **event_detail, **detail,
             }))
 
     def post_agent_notification(
         self, session_id: str, request_id: str, title: str, body: str, severity: str = "info",
-    ) -> dict[str, str]:
+        *, action_needed: str = "", dedupe_key: str | None = None,
+    ) -> dict[str, Any]:
         title = self._agent_text(title, "title", 160)
         body = self._agent_text(body, "body", 4000)
+        if not isinstance(action_needed, str) or len(action_needed.strip()) > 500:
+            raise ValueError("action_needed must be text up to 500 characters")
+        action_needed = action_needed.strip()
+        if dedupe_key is not None:
+            if not isinstance(dedupe_key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.:/-]{0,127}", dedupe_key.strip()):
+                raise ValueError("dedupe_key must be a stable lowercase key up to 128 characters")
+            dedupe_key = dedupe_key.strip()
         if severity not in ("info", "warning", "error"):
             raise ValueError("severity must be info, warning, or error")
         nid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:notification:{session_id}:{request_id}"))
         with self.q.transaction(mode="IMMEDIATE") as tx:
             session = self._signal_owner(session_id)
+            if dedupe_key is not None:
+                existing = tx.unread_agent_notification_by_dedupe(dedupe_key=dedupe_key).fetchone()
+                if existing is not None and existing.id != nid:
+                    return {"notification_id": existing.id, "deduped": True}
             job_id = session["job_id"]
             conversation = self.conversation_for_job(job_id)
             self._write_agent_notification(
-                tx, nid, job_id, session_id, conversation["id"] if conversation else None, title, body, severity,
+                tx, nid, job_id, session_id, conversation["id"] if conversation else None,
+                title, body, severity, action_needed=action_needed, dedupe_key=dedupe_key,
             )
         return {"notification_id": nid}
 

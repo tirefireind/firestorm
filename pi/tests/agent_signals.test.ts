@@ -23,8 +23,14 @@ test("wake and notify tools return their activation bridge receipts", async t =>
 	const cases = [
 		["firestorm_wake_in", "wake-in", { seconds: 120, reason: "Check PR", key: "pr" }, { wake_id: "123", wake_at: "then", key: "pr" }],
 		["firestorm_cancel_wake", "cancel-wake", { key: "pr" }, { key: "pr", cancelled: true }],
-		["firestorm_notify", "notify", { title: "Ready", body: "Build passed" }, { notification_id: "456" }],
+		[
+			"firestorm_notify",
+			"notify",
+			{ title: "CI pool wedged", body: "bazel-warm queue stalled for 20m.", action_needed: "Restart bazel-warm runner", dedupe_key: "infra:bazel-warm" },
+			{ notification_id: "456" },
+		],
 	] as const;
+	assert.deepEqual(tools.get("firestorm_notify").parameters.required, ["title", "body", "action_needed"]);
 	for (const [name, operation, params, receipt] of cases) {
 		let requests = 0;
 		globalThis.fetch = async (url, options) => {
