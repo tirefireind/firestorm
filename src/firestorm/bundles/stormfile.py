@@ -4,7 +4,7 @@ A Stormfile and every rule library it loads are evaluated with the prelude first
 `attr`, `flow_rule`, `flowset`, `apply`) and the constructors below. Every constructor is pure: it
 returns data stamped with a `kind`, and nothing is resolved here. A secret is a reference to one,
 a prompt a path to one. A Stormfile holds no goal: that is what a job invoking one of its templates
-brings. The Stormfile's single `apply([...])` hands back the flowsets.
+brings. The Stormfile's single `apply([...])` hands back the bundles.
 
 A directory of Stormfiles is evaluated in filename order with a shared loader. Each entrypoint
 calls apply() independently; the resulting flowsets are bundled together.

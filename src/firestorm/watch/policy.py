@@ -11,7 +11,7 @@ import starlark
 
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
+from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, REPOSITORY_DEFS_LABEL
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.forgejo import VERDICT_STATES, PullRequest, Review
 
@@ -120,7 +120,14 @@ def hold(pr: PullRequest, *, now: datetime, policy: Policy) -> tuple[str | None,
 
 @cache
 def legacy_review_admission() -> StateChart:
-    return StateChart.from_defs("review_sweep.star", "review_intake_compat")
+    filename = "review_sweep.star"
+    contract = "review_turn.star"
+    return StateChart.from_source(
+        DEFS.joinpath(filename).read_text(),
+        "review_intake_compat",
+        filename=f"defs/{filename}",
+        modules={f"{DEFS_LABEL}:{contract}": DEFS.joinpath(contract).read_text()},
+    )
 
 
 def _intake_chart(chart: StateChart | None, compat: StateChart | None = None) -> StateChart:
