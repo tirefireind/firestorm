@@ -4,6 +4,23 @@
 
 Firestorm is TireFire's watch-driven orchestration runtime and web console for autonomous and interactive Pi agent sessions.
 
+## Outside the monorepo
+
+Firestorm is developed in the `arrdem/source` monorepo. Every change there is
+exported to [github.com/tirefireind/firestorm](https://github.com/tirefireind/firestorm),
+along with the query modules and chart bundle that Bazel generates. The
+`bazel run` commands below work only in the monorepo. Firestorm runs from a
+checkout and expects [tattle](https://github.com/tirefireind/tattle) checked out
+beside it. It also needs Node on `PATH`:
+
+```sh
+git clone https://github.com/tirefireind/firestorm
+git clone https://github.com/tirefireind/tattle
+cd firestorm
+uv venv && uv pip install -e . pytest pytest-asyncio pytest-timeout httpx
+uv run pytest tests --ignore=tests/test_session_browser.py  # that one also needs Playwright
+```
+
 ## Architecture
 
 - **Design Principles.** See [`docs/principles.md`](docs/principles.md) for Firestorm's five core invariants (classical-first reflexes, unified directed-actor autonomy dial, explicit capability sandboxing, GitOps skeleton + dynamic tunables, inspectable replay).
