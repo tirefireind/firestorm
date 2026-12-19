@@ -186,8 +186,8 @@ class WatchService:
         self.idle_hibernate_seconds = seconds(self.environ, "FIRESTORM_IDLE_HIBERNATE_SECONDS", 900)
         self._idle_heads: dict[str, tuple[int, datetime]] = {}
         self._parking_missing_since: dict[str, datetime] = {}
-        #: Admits what the sweeps offer. The dispatcher shares one across every job and
-        #: admits after all of them have ticked; a service on its own admits for itself.
+        #: Continuous dispatch collects offers here and forwards them to the instance
+        #: scheduler. A standalone service admits for itself.
         self.scheduler = scheduler or Scheduler()
         self.own_scheduler = scheduler is None
         self.bound: Bound | None = None
@@ -213,6 +213,19 @@ class WatchService:
     def backlog(self) -> bool:
         """Whether some of what this job's last sweep offered has not started."""
         return any(key[0] == self.job_id for key in self.scheduler.waiting)
+
+    def drained(self, state: str) -> bool:
+        """Whether a successful terminal pass has finished its local cleanup."""
+        if self.stopping or self.unreleased or self._finished_sessions or self.backlog:
+            return False
+        if self.work is None:
+            return not self.fault
+        investigation = getattr(getattr(self.work, "investigators", None), "future", None)
+        return (
+            not self.admission_cases()
+            and (investigation is None or investigation.done())
+            and (state == DONE or getattr(self, "_shut", False))
+        )
 
     def offer(self, requests: list[Request], now: datetime) -> None:
         self.scheduler.offer(self.job_id, requests, now)
@@ -769,13 +782,19 @@ class WatchService:
             )
         return cases
 
-    def admission_phase(self, case: Any) -> str:
+    def admission_fence(self, case: Any) -> str | None:
+        """Watch-owned overrides to the durable runner activity used for admission."""
         if isinstance(self.work, Reviewing) and case.activation_id in self.stopping:
             return "starting"  # Conservatively charge compute until the runner stop is confirmed.
         if case.activation_id in self._suspended:
             return "paused"
+        return None
+
+    def admission_phase(self, case: Any) -> str:
         # A dispatch case exists before the runner may have published its first event.
-        return self.web_store.session_activity(case.activation_id, "running", include_since=False)["phase"]
+        return self.admission_fence(case) or self.web_store.session_activity(
+            case.activation_id, "running", include_since=False
+        )["phase"]
 
     async def yield_search(self, case: Any, now: datetime) -> bool:
         state = (self.web_store.job(self.job_id) or {}).get("state")
