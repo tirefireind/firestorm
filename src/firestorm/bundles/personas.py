@@ -8,6 +8,8 @@ from typing import Any
 
 import jinja2
 
+from firestorm.chat_models import PARAMETER_BOUNDS
+
 #: The roles a workflow's `source(...)` may hand its items to.
 INTERACTIVE_IMPLEMENTER = "implementer"
 SOURCE_ROLES = ("critic", "mender", "supervisor", INTERACTIVE_IMPLEMENTER)
@@ -51,17 +53,7 @@ _LEGACY_PERSONAS: dict[str, dict[str, Any]] = {
     },
 }
 _LEGACY_PERSONAS[INTERACTIVE_IMPLEMENTER] = _LEGACY_PERSONAS["mender"]
-# The keys match the worker Pi extension's provider request allowlist.
-PARAMETER_BOUNDS = {
-    "temperature": (0, 2),
-    "top_p": (0, 1),
-    "top_k": (1, 1000),
-    "max_tokens": (1, 131072),
-    "max_output_tokens": (1, 131072),
-    "presence_penalty": (-2, 2),
-    "frequency_penalty": (-2, 2),
-    "seed": (0, 2147483647),
-}
+
 BUDGET_KEYS = {"max_input_tokens", "max_output_tokens", "max_elapsed_seconds", "max_prompt_chars"}
 
 

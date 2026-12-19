@@ -13,8 +13,8 @@ from test_watch_service import Rig, apply_standing_review, register_chat
 from watch_rig import NOW, pull, sha
 
 from firestorm.bundles.replay import replay_bundle
+from firestorm.plugins.forgejo import ForgejoError
 from firestorm.watch import finding_similarity as similarity
-from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.review_publication import PUBLICATION, compatibility_policy
 from firestorm.watch.review_publication import load as load_publication
 

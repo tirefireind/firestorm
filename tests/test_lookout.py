@@ -20,10 +20,10 @@ from firestorm import lookout as lookout_module
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.lookout import Lookout
 from firestorm.mcp import build_apex
+from firestorm.plugins.chit import Ticket
+from firestorm.plugins.forgejo import ForgejoError, Review, parse_pull
 from firestorm.store import Store
 from firestorm.watch import commands
-from firestorm.watch.chit import Ticket
-from firestorm.watch.forgejo import ForgejoError, Review, parse_pull
 
 NOW = datetime(2026, 11, 22, 22, 40, tzinfo=timezone.utc)
 OLD, HEAD = "8" * 40, "2" * 40

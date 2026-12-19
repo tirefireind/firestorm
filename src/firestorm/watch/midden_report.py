@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
-from firestorm.watch.midden import FLAKE, Midden, MiddenError
+from firestorm.plugins.midden import FLAKE, Midden, MiddenError
 
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SHA256 = re.compile(r"[0-9a-f]{64}")

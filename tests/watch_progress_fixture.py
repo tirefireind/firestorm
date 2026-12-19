@@ -6,10 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.forgejo import parse_pull
 from firestorm.pr_events import location, revision
 from firestorm.store import Store
 from firestorm.watch.briefings import BriefingQuery, read_briefing
-from firestorm.watch.forgejo import parse_pull
 
 PROJECT = "arrdem/source"
 FORGE = "https://forge.test"

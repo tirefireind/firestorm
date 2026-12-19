@@ -37,6 +37,7 @@ from firestorm.bundles.manifest import Bundle, build_stormfile
 from firestorm.bundles.repair import bind_step, pinned_bundle
 from firestorm.bundles.runtime import record
 from firestorm.connections import read_only
+from firestorm.plugins.forgejo import ForgejoPulls
 from firestorm.projects import describe
 from firestorm.statechart import StateChart, validate_turn_result
 from firestorm.watch.commands import _project_repo_spec
@@ -63,7 +64,6 @@ from firestorm.watch.review_reactor import REACTOR, ReviewReactor
 from firestorm.watch.review_replay import PICKUP, MissingReplayEvidence, shadow_replay
 from firestorm.watch.review_replay import SLOT as INTEGRATION_REPLAY
 from firestorm.watch.review_retention import RETENTION, RetentionPolicy
-from firestorm.watch.sources import ForgejoPulls
 
 CATEGORIES = ("unchanged", "newly_dispatched", "newly_suppressed", "outcome_changed")
 SAMPLE_LIMIT = 10

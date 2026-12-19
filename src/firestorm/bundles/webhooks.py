@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.manifest import Bundle, BundleError, read
-from firestorm.bundles.stormfile import HOST_ONLY_ENV, WEBHOOK_SOURCE_KIND, valid_key
+from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, valid_key
+from firestorm.plugins.agent import HOST_ONLY_ENV
 
 _SECRET = re.compile(r"<SECRET:(env:[A-Za-z_][A-Za-z0-9_]*|1password:op://[^>\r\n]+)>")
 

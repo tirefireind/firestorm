@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from firestorm.watch.midden import Midden, MiddenError
+from firestorm.plugins.midden import Midden, MiddenError
 from firestorm.watch.midden_report import ReportLookupError, lookup_report, report_failure
 
 SHA = "a" * 40

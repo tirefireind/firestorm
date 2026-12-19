@@ -12,11 +12,11 @@ from watch_progress_fixture import response_tape
 
 from firestorm import app as console
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import location
 from firestorm.store import Store
 from firestorm.watch.briefings import BriefingQuery, read_briefing
 from firestorm.watch.cases import MendCases
-from firestorm.watch.forgejo import PullRequest
 
 NOW = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
 FORGE = "https://forge.test"

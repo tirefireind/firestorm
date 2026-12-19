@@ -20,13 +20,13 @@ from firestorm.bundles.binding import available_templates, resolve
 from firestorm.bundles.cli import main as bundle_cli
 from firestorm.bundles.manifest import BundleError, build_stormfile, install, read
 from firestorm.bundles.reconcile import reconcile_project_stormfile, reconcile_status
-from firestorm.projects import describe
-
-
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.agent import session_allows
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
+from firestorm.projects import describe
 from firestorm.store import Store
 from firestorm.watch import commands
-from firestorm.watch.checkout import CheckoutError, ReviewCheckout
+from firestorm.watch.audit import ResourceAudit
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records, Supervising
 
@@ -954,8 +954,8 @@ def test_fork_live_non_apex_session_cannot_read_parent_or_revise_other_flowsets(
     assert "non-Apex, local-only fork" in prompt and "do not publish" in prompt
     runtime = SimpleNamespace(store=p.store, driver_path=p.instance / "dispatch.sqlite3")
 
-    def authenticate(request, activation_id, roles):
-        assert activation_id == activation and session["persona"] in roles and session["status"] == "running"
+    def authenticate(request, activation_id, grant):
+        assert activation_id == activation and session_allows(session["persona"], session["status"], grant)
         return session, None
 
     routes = {route.path: route for route in watch_routes(lambda: runtime, authenticate, None)}
@@ -1018,6 +1018,7 @@ def test_fork_queued_inputs_and_usage_are_not_replayed(fork_parent) -> None:
 @pytest.mark.parametrize("entrypoint", ["store", "command", "http"])
 def test_local_only_fork_cannot_be_promoted(fork_parent, monkeypatch, entrypoint) -> None:
     from starlette.requests import Request
+
     from firestorm.watch.web import watch_routes
 
     p = fork_parent
@@ -1100,6 +1101,7 @@ def test_fork_origin_does_not_inherit_embedded_writer_credentials(fork_parent):
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_fork_saved_owner_through_endpoint(fork_parent, request, cleanup, checkpoint) -> None:
     from starlette.requests import Request
+
     from firestorm.watch.web import watch_routes
 
     p = fork_parent
@@ -1279,6 +1281,7 @@ def test_fork_source_git_requires_matching_activation_provenance(tmp_path, case)
 @pytest.mark.parametrize("registry", ["state.sqlite3", "custom/console.sqlite3"], ids=["standard-state", "explicit-override"])
 def test_project_stormfile_replay_cli_and_http_are_read_only(tmp_path, monkeypatch, capsys, registry):
     from starlette.requests import Request
+
     from firestorm.statechart import StateChart
     from firestorm.watch.web import watch_routes
 
@@ -1562,7 +1565,7 @@ def test_fork_next_normal_implementer_activation_resumes_independent_snapshot(fo
         pi="fake-pi",
         work=SimpleNamespace(running=list),
         manager=SimpleNamespace(launch=spawn),
-        audit=SimpleNamespace(bind=lambda *a, **k: None, record=lambda *a, **k: None),
+        audit=ResourceAudit(p.dispatch.watches, fork_id),
         driver=lambda _: SimpleNamespace(summary=summary, start_activation=start_activation),
         runner_ready_timeout=1,
     )

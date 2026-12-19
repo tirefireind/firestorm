@@ -1,0 +1,57 @@
+"""Interpret saved bundle and source IDs without rewriting their immutable manifests."""
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from importlib.resources import files
+from types import MappingProxyType
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SavedTarget:
+    overlay: str = ""
+    source_kinds: tuple[str, ...] = ()
+    standing: tuple[str, ...] = ()
+    template: bool = False
+    slot_path: tuple[str, ...] = ()
+    attachments: Mapping[str, str] = field(default_factory=dict)
+
+
+_DATA = json.loads(files("firestorm_starlark").joinpath("host/saved_bindings.json").read_text())
+_TARGETS = {
+    key: SavedTarget(
+        overlay=value.get("overlay", ""),
+        source_kinds=tuple(value.get("source_kinds", ())),
+        standing=tuple(value.get("standing", ())),
+        template=value.get("template", False),
+        slot_path=tuple(value.get("slot_path", ())),
+        attachments=MappingProxyType(value.get("attachments", {})),
+    )
+    for key, value in _DATA["targets"].items()
+}
+_SOURCE_SESSIONS = MappingProxyType({kind: tuple(sessions) for kind, sessions in _DATA["sources"].items()})
+
+
+def source_sessions(kind: str) -> tuple[str, ...]:
+    return _SOURCE_SESSIONS[kind]
+
+
+def source_kinds() -> tuple[str, ...]:
+    return tuple(_SOURCE_SESSIONS)
+
+
+def adapter(target: Mapping[str, Any]) -> str | None:
+    """The historical selector, including inference for pre-declaration bundles."""
+    if "adapter" in target or "roles" in target:
+        return target.get("adapter")
+    return _DATA["rules"].get(target.get("rule"), {}).get("adapter")
+
+
+def target_binding(target: Mapping[str, Any], *, infer: bool = True) -> SavedTarget:
+    selector = adapter(target) if infer else target.get("adapter")
+    return _TARGETS.get(selector, SavedTarget())
+
+
+def actor_paths(target: Mapping[str, Any]) -> Mapping[str, list[str]]:
+    return target.get("roles", _DATA["rules"].get(target["rule"], {}).get("roles", {}))

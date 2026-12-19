@@ -5,13 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from starlette.testclient import TestClient
 
 from firestorm import app as console
+from firestorm.plugins import agent
+from firestorm.runtime import runner_host, runner_main
+from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.journal import EventJournal
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
@@ -220,6 +225,114 @@ def test_resident_mender_can_schedule_and_cancel_wake_through_bridge(rig, reside
     assert cancel.status_code == 200, cancel.text
     assert cancel.json()["cancelled"] is True
     assert runtime.store.q.agent_wake(id=wake_id).state == "cancelled"
+
+
+CONSULT_REQUEST = {
+    "title": "Scope",
+    "question": "Which checks should we run?",
+    "decision_needed": "Choose a scope.",
+    "options": [
+        {"id": "all", "label": "Run all", "consequence": "Run the complete suite.", "recommended": True},
+        {"id": "one", "label": "Run one", "consequence": "Run the targeted check."},
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "grant", "payload"),
+    [
+        ("signals/wake-in", "wake", {"seconds": 10, "reason": "Check status"}),
+        ("signals/cancel-wake", "wake", {"key": "status"}),
+        ("signals/notify", "notify", {"title": "Status", "body": "Checks passed."}),
+        ("consult", "consult", CONSULT_REQUEST),
+        ("signals/withdraw-consultation", "withdraw_consultation", {"reason": "Obsolete"}),
+        ("watchdog", "watchdog_report", {"action": "report_finding", "severity": "info", "summary": "All clear"}),
+    ],
+)
+def test_authenticated_bridge_honors_revoked_grants(rig, monkeypatch, path, grant, payload):
+    runtime, client, _ = rig
+    activation = ORIGIN
+    if grant == "watchdog_report":
+        activation = "audit-session"
+        runtime.store.register_activation(
+            activation_id=activation, job_id=JOB, role="watchdog", task_ref="audit:1", tasking="Audit"
+        )
+        token = runtime.runner_root / activation / "activation.token"
+        token.parent.mkdir()
+        token.write_text("activation-secret")
+    if grant == "withdraw_consultation":
+        ask = client.post(
+            "/api/agent/consult", json={"activation_id": activation, "idempotency_key": "ask", **CONSULT_REQUEST}
+        )
+        assert ask.status_code == 200, ask.text
+        question = ask.json()
+        payload = payload | {"consultation_id": question["consultation_id"], "expected_revision": question["revision"]}
+    data = {"activation_id": activation, "idempotency_key": "before-revocation", **payload}
+    url = f"/api/agent/{path}"
+    allowed = client.post(url, json=data)
+    assert allowed.status_code == 200, allowed.text
+
+    # Change only the installed host policy, keeping the registered session and its token.
+    session_class = runtime.store.session(activation)["persona"]
+    profile = agent.PROFILES[session_class]
+    monkeypatch.setattr(
+        agent, "PROFILES", {**agent.PROFILES, session_class: replace(profile, grants=profile.grants - {grant})}
+    )
+    denied = client.post(url, json=data | {"idempotency_key": "after-revocation"})
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"] == "activation is not a live permitted agent session"
+
+
+def test_display_label_cannot_confer_tools_sandbox_or_bridge_grants(rig, tmp_path, monkeypatch):
+    runtime, client, _ = rig
+    # Install the reviewer under its scheduler class, but with a writable worker's display label.
+    profiles = {**agent.PROFILES, "critic": replace(agent.PROFILES["critic"], label=agent.PROFILES["mender"].label)}
+    monkeypatch.setattr(agent, "PROFILES", profiles)
+    monkeypatch.setattr(runner_host, "PROFILES", profiles)
+
+    # Capture the runner command without starting tmux. Relative paths keep the socket names short.
+    monkeypatch.chdir(tmp_path)
+    manager = ActivationManager(instance_root=Path("."), runner_command=["runner"])
+    launched = {}
+    monkeypatch.setattr(manager.tmux, "launch", lambda **kwargs: launched.update(kwargs))
+    activation = manager.launch(
+        activation_id="review", role="critic", cwd=tmp_path, bazel_cache_dir=tmp_path / "cache"
+    )
+    args = runner_main._parser().parse_args(launched["command"][1:])
+    tools = set(args.pi_arg[args.pi_arg.index("--tools") + 1].split(","))
+    assert "firestorm_submit_review" in tools
+    assert not tools & {"edit", "write", "ast_edit", "firestorm_submit_repair"}
+
+    # Run the production sandbox selection, stopping before bwrap or Pi starts.
+    class ReadOnlySandboxSelected(Exception):
+        pass
+
+    def read_only_checkout(*_args, **kwargs):
+        assert kwargs["worktree"] == tmp_path
+        raise ReadOnlySandboxSelected
+
+    monkeypatch.setattr(runner_host, "prepare_critic_sandbox", read_only_checkout)
+    monkeypatch.setattr(runner_main, "run_host", runner_host.RunnerHost.start)
+    with pytest.raises(ReadOnlySandboxSelected):
+        asyncio.run(runner_main._run(args))
+
+    runtime.store.register_activation(
+        activation_id=activation.activation_id, job_id=JOB, role="critic", task_ref="pr:1@" + "a" * 40, tasking="Review"
+    )
+    response = client.post(
+        "/api/agent/repair",
+        headers={"Authorization": "Bearer " + activation.token_file.read_text().strip()},
+        json={
+            "activation_id": activation.activation_id,
+            "idempotency_key": "repair-with-review-token",
+            "span": 1,
+            "outcome": "no_fix",
+            "summary": "No change.",
+            "root_cause": "No repair needed.",
+        },
+    )
+    assert response.status_code == 409, response.text
+    assert response.json() == {"error": "activation is not a live permitted agent session"}
 
 
 def test_credential_and_job_ownership_are_enforced(rig):

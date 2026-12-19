@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 from typing import Any
 
-from firestorm.watch.forgejo import ForgejoError
+from firestorm.plugins.forgejo import ForgejoError
 
 
 class ExternalIncidents:

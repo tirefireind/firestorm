@@ -13,7 +13,7 @@ from firestorm.pr_events import exact_sha, location, revision
 if TYPE_CHECKING:
     from firestorm._queries import Queries, SiblingTopicEventsRow
 
-    from firestorm.watch.forgejo import PullRequest
+    from firestorm.plugins.forgejo import PullRequest
 
 
 DIGEST_LIMIT = 8

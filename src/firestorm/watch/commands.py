@@ -32,14 +32,15 @@ from firestorm.bundles.binding import (
     applied_job_settings,
     resolve,
     standing_job_settings,
-    standing_targets,
     standing_target_for_job,
+    standing_targets,
 )
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.chat_models import validate_chat_model
-from firestorm.pi_session_import import parse_pi_session
-from firestorm.runtime.attachments import attachment_refs
 from firestorm.envelopes import command_cause
+from firestorm.pi_session_import import parse_pi_session
+from firestorm.plugins.agent import session_allows
+from firestorm.runtime.attachments import attachment_refs
 from firestorm.runtime.paths import control_cwd, driver_directory
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.titles import normalize_job_title
@@ -139,7 +140,7 @@ def submit_watchdog(store: Any, *, command_id: str, activation_id: str, action: 
     if not isinstance(payload, dict) or len(json.dumps(payload)) > 20000:
         raise ValueError(f"{action} takes a bounded object")
     session = store.session(activation_id)
-    if not session or session["persona"] != "watchdog" or session["status"] != "running":
+    if not session or not session_allows(session["persona"], session["status"], "watchdog_report"):
         raise ValueError("this is not a live watchdog activation")
     action = WATCHDOG_PREFIX + action
     digest = hashlib.sha256(json.dumps([action, payload], sort_keys=True).encode()).hexdigest()

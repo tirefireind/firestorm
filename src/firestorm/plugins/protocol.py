@@ -1,0 +1,89 @@
+"""Metadata available to rule evaluation without importing a host or opening a client."""
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class EffectSignature:
+    """A conservative contract for abstract interpretation, not a grant."""
+
+    inputs: tuple[str, ...]
+    result: str
+    grant: str
+    lease: str | None = None
+    filesystems: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class HostAccess:
+    """Only the host supplies this context, after binding the job and its resources."""
+
+    grants: frozenset[str]
+    holds: Callable[[str], bool]
+    filesystem: str = "none"
+
+
+@dataclass(frozen=True)
+class Effect:
+    signature: EffectSignature
+    invoke: Callable[..., Any]
+    # A pinned rule coroutine's constructor; it collects data, never invokes the executor.
+    starlark: str = ""
+
+    def run(self, access: HostAccess, /, *args: Any, **kwargs: Any) -> Any:
+        spec = self.signature
+        if spec.grant not in access.grants:
+            raise PermissionError(f"effect requires {spec.grant}")
+        if spec.lease is not None and not access.holds(spec.lease):
+            raise PermissionError(f"effect requires a live {spec.lease} lease")
+        if spec.filesystems and access.filesystem not in spec.filesystems:
+            raise PermissionError("effect is not permitted in this filesystem sandbox")
+        return self.invoke(*args, **kwargs)
+
+
+class Plugin(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def facts(self) -> Mapping[str, Callable[..., Any]]: ...
+
+    @property
+    def effects(self) -> Mapping[str, Effect]: ...
+
+
+@dataclass(frozen=True)
+class NativePlugin:
+    name: str
+    facts: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
+    effects: Mapping[str, Effect] = field(default_factory=dict)
+
+
+def _register[T](bindings: dict[str, T], incoming: Mapping[str, T]) -> None:
+    if overlap := bindings.keys() & incoming.keys():
+        raise ValueError(f"duplicate plugin binding: {', '.join(sorted(overlap))}")
+    bindings.update(incoming)
+
+
+class PluginRegistry:
+    """Trusted startup registration. Never hand this object or an executor to Starlark."""
+
+    def __init__(self, plugins: Iterable[Plugin]) -> None:
+        names: set[str] = set()
+        facts: dict[str, Callable[..., Any]] = {}
+        effects: dict[str, Effect] = {}
+        owners: dict[str, str] = {}
+        for plugin in plugins:
+            if plugin.name in names:
+                raise ValueError(f"duplicate plugin {plugin.name}")
+            names.add(plugin.name)
+            _register(facts, plugin.facts)
+            _register(effects, plugin.effects)
+            owners.update(dict.fromkeys(plugin.effects, plugin.name))
+        self.facts = MappingProxyType(facts)
+        self.effects = MappingProxyType(effects)
+        self.effect_plugins = MappingProxyType(owners)
+        self.signatures = MappingProxyType({name: effect.signature for name, effect in effects.items()})

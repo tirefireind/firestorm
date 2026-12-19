@@ -6,7 +6,7 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
-from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest
 
 
 @dataclass(frozen=True)

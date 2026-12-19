@@ -22,9 +22,9 @@ from firestorm import app as app_module
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox_host import MailboxHost
+from firestorm.plugins.forgejo import ForgejoError
 from firestorm.store import Store
 from firestorm.watch import commands
-from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.legacy_retirement import legacy_retirement
 
 

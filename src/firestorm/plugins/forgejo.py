@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from firestorm.plugins.protocol import Effect, EffectSignature, NativePlugin
+from firestorm.plugins.values import require, source_repo
+from firestorm.watch.sources import EventRecord, SnapshotComplete, snapshot_records
+
 VERDICT_STATES = ("APPROVED", "REQUEST_CHANGES")
 GREEN = ("success", "warning")
 _MAX_ERROR_JSON_BYTES = 65_536
@@ -562,3 +566,48 @@ class Forgejo:
         if review is None:
             raise ForgejoError("review response named no reviewer")
         return review
+
+
+def forge_identity(login: str, token: Any, name: str | None = None, email: str | None = None) -> dict[str, Any]:
+    return {
+        "kind": "forge_identity",
+        "login": login,
+        "token": require(token, "secret", "a forge token"),
+        "name": name,
+        "email": email,
+    }
+
+
+@dataclass(frozen=True)
+class ForgejoPulls:
+    kind = "forgejo_pulls"
+
+    forgejo: Forgejo
+
+    def poll(self, cursor: str | None, now: datetime) -> list[EventRecord[PullRequest | SnapshotComplete]]:
+        pulls = sorted(self.forgejo.open_pulls(), key=lambda pr: pr.number)
+        return snapshot_records(self.kind, now, pulls, key=lambda pr: str(pr.number))
+
+
+
+def forgejo_pulls(repo: Any, identity: Any, active_within: Any = None, exclude_labels: Any = ()) -> dict[str, Any]:
+    return {
+        "kind": ForgejoPulls.kind,
+        **source_repo(repo),
+        "identity": require(identity, "forge_identity", "a source identity")["login"],
+        "credential": identity["token"],
+        "active_within": active_within,
+        "exclude_labels": list(exclude_labels),
+    }
+
+
+PLUGIN = NativePlugin("forgejo", facts={"forge_identity": forge_identity, "forgejo_pulls": forgejo_pulls}, effects={
+    "observe_pulls": Effect(EffectSignature(("cursor", "now"), "pull_snapshot", "read_pulls"), ForgejoPulls.poll),
+    "post": Effect(
+        EffectSignature(("result", "publish", "max_body_chars"), "review_receipt", "publish_review", "review_head"),
+        lambda forge, *args, **kwargs: forge.post_review(*args, **kwargs),
+        """    def post(result, publish = None, max_body_chars = None):
+        publications.append({"result": result, "publish": publish, "max_body_chars": max_body_chars})
+""",
+    ),
+})

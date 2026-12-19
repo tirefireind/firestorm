@@ -18,13 +18,13 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 from firestorm.bundles.personas import default_persona
 from firestorm.driver.main import _source_jobs
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.forgejo import ForgejoError
+from firestorm.plugins.git import CheckoutError, Fetched, ReviewCheckout
+from firestorm.plugins.midden import MiddenError, Span
 from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.cases import read_packet, read_watch_status
-from firestorm.watch.checkout import CheckoutError, Fetched, ReviewCheckout
-from firestorm.watch.forgejo import ForgejoError
-from firestorm.watch.midden import MiddenError, Span
 from firestorm.watch.rebase import GitRebase, merge_sinbin
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService

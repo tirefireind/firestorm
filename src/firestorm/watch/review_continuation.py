@@ -13,8 +13,8 @@ from firestorm.bundles.binding import target_scope
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
+from firestorm.plugins.forgejo import ANNOTATIONS
 from firestorm.statechart import DecisionTrace, StateChart
-from firestorm.watch.forgejo import ANNOTATIONS
 from firestorm.watch.policy import (
     evaluate_review_status,
     evaluate_verdict_selection,
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime
 
-    from firestorm.watch.forgejo import ForgejoMergeRebaseConflict, PullRequest, Review
+    from firestorm.plugins.forgejo import ForgejoMergeRebaseConflict, PullRequest, Review
     from firestorm.watch.review import Reviewing
 
 CONTINUATION = "review_continuation"

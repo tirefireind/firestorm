@@ -7,9 +7,9 @@ import pytest
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, pull
 
 from firestorm.bundles.binding import bind_event_source
+from firestorm.plugins.ledger import LedgerItems, item_id
+from firestorm.plugins.midden import Span
 from firestorm.watch.config import CHIT, LEDGER, MEND, REVIEW, SUPERVISE
-from firestorm.watch.ledger import LedgerItems, item_id
-from firestorm.watch.midden import Span
 from firestorm.watch.sources import EventRecord, SnapshotComplete, read_snapshot
 
 

@@ -22,9 +22,9 @@ from typing import Any, Callable
 
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.runtime import FlowHost
+from firestorm.plugins.forgejo import GREEN
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch.efficacy import Activity, Held, PlanEvent, Scorecard, Thresholds, packaged_decision, scorecard
-from firestorm.watch.forgejo import GREEN
 from firestorm.watch.mend_policy import MENDER
 
 AUTHORITY = {

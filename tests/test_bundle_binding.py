@@ -30,11 +30,11 @@ from firestorm.bundles.mirror import mirror, mirror_text, self_graph
 from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate
+from firestorm.plugins.git import CheckoutError
+from firestorm.plugins.midden import Span
 from firestorm.store import Store
 from firestorm.watch import commands
-from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate
-from firestorm.watch.midden import Span
 from firestorm.watch.rebase import AutoRebaseResult, GitRebase, TaskCatchUp
 from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.service import WatchService

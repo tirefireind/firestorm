@@ -15,11 +15,11 @@ from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.replay import replay_bundle, replay_stormfile
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
+from firestorm.plugins.git import Fetched, ReviewCheckout
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
-from firestorm.watch.checkout import Fetched, ReviewCheckout
 from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
-from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
 from firestorm.watch.landing import GRANT_ENV, LandingGrant, ProtectedLanding, _stack_parents
 from firestorm.watch.review_continuation import CONTINUATION, VERDICTS
 from firestorm.watch.supervise import Records

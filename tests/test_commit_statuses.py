@@ -12,8 +12,8 @@ from firestorm.bundles import stormfile
 from firestorm.bundles.continuation_replay import replay_review_continuation, replay_review_intent
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.replay import replay_bundle, replay_stormfile
+from firestorm.plugins.forgejo import Forgejo, ForgejoError, ci_verdict
 from firestorm.watch import policy
-from firestorm.watch.forgejo import Forgejo, ForgejoError, ci_verdict
 from firestorm.watch.review_continuation import CONTINUATION, STATUS, ContinuationPolicy, compatibility_policy
 from firestorm.watch.review_publication import PUBLICATION
 

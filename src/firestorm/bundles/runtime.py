@@ -11,6 +11,7 @@ import starlark as sl
 
 from firestorm.bundles.manifest import Bundle, bundle_loader
 from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts
+from firestorm.plugins.registry import PLUGINS
 
 _KEY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}")
 
@@ -36,16 +37,7 @@ def replay(values, paths, results, legacy, webhook):
     completions = []
     webhook_effects = []
 
-    def spawn_actor(key, actor, inputs = {}, deadline = None, retry = None):
-        if key in actors:
-            fail("duplicate actor future: %s" % key)
-        if deadline == None and legacy:
-            deadline = 7200
-        if deadline == None:
-            fail("spawn_actor requires a deadline")
-        actors[key] = {"actor": actor, "inputs": inputs, "deadline": deadline, "retry": retry}
-        return key
-
+""" + PLUGINS.effects["spawn_actor"].starlark + """
     def await_all(futures):
         if [key for key in futures if key not in actors]:
             fail("await_all requires futures from spawn_actor")
@@ -53,9 +45,7 @@ def replay(values, paths, results, legacy, webhook):
             _suspend({"actors": actors, "publications": publications, "completions": completions})
         return [results[key] for key in futures]
 
-    def post(result, publish = None, max_body_chars = None):
-        publications.append({"result": result, "publish": publish, "max_body_chars": max_body_chars})
-
+""" + PLUGINS.effects["post"].starlark + """
     def done(result):
         completions.append(result)
 
