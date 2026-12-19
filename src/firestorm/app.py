@@ -22,9 +22,10 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 from urllib.parse import parse_qs, quote, urlencode
 
+import anyio
 import jinja2
 import uvicorn
 from starlette.applications import Starlette
@@ -72,6 +73,7 @@ from firestorm.runtime.attachments import (
     TEXT_SUFFIXES,
     decode_text,
 )
+from firestorm.runtime.journal import last_complete_line
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
@@ -311,10 +313,25 @@ class Runtime:
             if self.journal_stamps.get(session_id) == stamp:
                 return
             with path.open("rb") as stream:
+                tail = last_complete_line(stream, stat.st_size)
+                if tail is None:
+                    self.journal_stamps[session_id] = stamp
+                    return
+                try:
+                    caught_up = int(json.loads(tail)["sequence"]) <= cursor
+                except (KeyError, TypeError, ValueError):
+                    # Retain forward recovery of valid records preceding a corrupt tail.
+                    caught_up = False
+                if caught_up:
+                    self.journal_stamps[session_id] = stamp
+                    return
+                stream.seek(0)
                 for line in stream:
                     if not line.endswith(b"\n"):
                         break  # An active runner may still be appending this record.
                     event = json.loads(line)
+                    if not isinstance(event, dict):
+                        break
                     if int(event.get("sequence", 0)) > cursor:
                         self.store.append_runner_event(session_id, event)
             self.journal_stamps[session_id] = (
@@ -1195,6 +1212,22 @@ ASKS = (
 )
 
 
+_ReadResult = TypeVar("_ReadResult")
+
+
+async def _read_in_worker(read: Callable[[Store, Path | None], _ReadResult]) -> _ReadResult:
+    state_path, driver_path = runtime.store.path, runtime.driver_path
+
+    def run() -> _ReadResult:
+        store = Store.open_read_only(state_path)
+        try:
+            return read(store, driver_path)
+        finally:
+            store.db.close()
+
+    return await anyio.to_thread.run_sync(run)
+
+
 async def events_api(request: Request) -> JSONResponse:
     try:
         filters = EventFilters.parse(request.query_params)
@@ -1203,16 +1236,15 @@ async def events_api(request: Request) -> JSONResponse:
     health = request.query_params.get("graph") == "1"
     graph = _self_graph(filters.job_id, draw=False) if filters.job_id and (filters.node or health) else None
     return JSONResponse(
-        read_events(runtime.store, runtime.driver_path, filters, graph=graph, health=health),
+        await _read_in_worker(lambda store, path: read_events(store, path, filters, graph=graph, health=health)),
         headers={"Cache-Control": "no-store"},
     )
 
 
 async def scoreboard_view(request: Request) -> HTMLResponse:
     """How changes are landing: open pull requests by whose turn it is, and the window's landed figures."""
-    board = read_scoreboard(
-        runtime.driver_path, runtime.store, window=request.query_params.get("window", DEFAULT_WINDOW)
-    )
+    window = request.query_params.get("window", DEFAULT_WINDOW)
+    board = await _read_in_worker(lambda store, path: read_scoreboard(path, store, window=window))
     return render("scoreboard.html", nav=navigation(runtime.store), board=board)
 
 
@@ -1224,9 +1256,8 @@ async def archive_view(request: Request) -> HTMLResponse:
 
 async def scoreboard_json(request: Request) -> JSONResponse:
     """The scoreboard's figures and rows, for agents and scripts."""
-    board = read_scoreboard(
-        runtime.driver_path, runtime.store, window=request.query_params.get("window", DEFAULT_WINDOW)
-    )
+    window = request.query_params.get("window", DEFAULT_WINDOW)
+    board = await _read_in_worker(lambda store, path: read_scoreboard(path, store, window=window))
     return JSONResponse(
         {**board, "live": [asdict(tile) for tile in board["live"]], "windowed": [asdict(t) for t in board["windowed"]]}
     )
@@ -1250,7 +1281,11 @@ async def events_page(request: Request) -> HTMLResponse:
     except ValueError as exc:
         error, filters = str(exc), EventFilters()
     graph = _self_graph(filters.job_id, draw=False) if filters.job_id and filters.node else None
-    feed = read_events(runtime.store, runtime.driver_path, filters, graph=graph) if error is None else {"events": []}
+    feed = (
+        await _read_in_worker(lambda store, path: read_events(store, path, filters, graph=graph))
+        if error is None
+        else {"events": []}
+    )
     query = {k: v for k, v in asdict(filters).items() if v and k not in {"kind", "include_noop"}}
     if filters.include_noop:
         query["include_noop"] = "1"
@@ -1766,7 +1801,7 @@ async def project_home_view(request: Request) -> HTMLResponse:
     if current_filter not in project_home.EVENT_FILTERS:
         current_filter = "all"
     filters = project_home.event_filters(name, current_filter)
-    feed = read_events(store, runtime.driver_path, filters, job_ids=owners.keys())
+    feed = await _read_in_worker(lambda reader, path: read_events(reader, path, filters, job_ids=owners.keys()))
     event_query = {"project": name}
     if filters.kind:
         event_query["kind"] = filters.kind

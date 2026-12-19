@@ -60,6 +60,8 @@ bazel run //projects/firestorm:online_restart -- \
   --url http://127.0.0.1:8766/ --component both
 ```
 
+The restart verifier and managed `migrate` command check schema readability by default. Pass `--quick-check` when explicitly checking database integrity; it scans both databases and can take substantially longer.
+
 ## Trunk auto-deploy
 
 `firestorm-autodeploy@<instance>.service` polls `trunk` every minute, builds the release targets in its own output base, hashes launchers + runfiles by logical path and content, and stages/activates `<instance-root>/releases/auto-<UTC>-<commit>` only when the hash changes:

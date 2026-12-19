@@ -22,6 +22,11 @@ if TYPE_CHECKING:
 # --- projection structs -----------------------------------------------------
 
 @dataclass(slots=True)
+class SchemaVersionRow:
+    schema_version: Any
+
+
+@dataclass(slots=True)
 class QuickCheckRow:
     quick_check: Any
 
@@ -36,6 +41,11 @@ class Queries:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+
+    def schema_version(self) -> SchemaVersionRow | None:
+        _cur = self.__named_query(self._conn, "schema_version", "execute", "SELECT schema_version FROM pragma_schema_version;")
+        _row = _cur.fetchone()
+        return SchemaVersionRow(*_row) if _row is not None else None
 
     def quick_check(self) -> QuickCheckRow | None:
         _cur = self.__named_query(self._conn, "quick_check", "execute", "SELECT quick_check FROM pragma_quick_check;")
@@ -72,6 +82,11 @@ class AsyncQueries:
 
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self._conn = conn
+
+    async def schema_version(self) -> SchemaVersionRow | None:
+        _cur = await self._conn.execute("SELECT schema_version FROM pragma_schema_version;")
+        _row = await _cur.fetchone()
+        return SchemaVersionRow(*_row) if _row is not None else None
 
     async def quick_check(self) -> QuickCheckRow | None:
         _cur = await self._conn.execute("SELECT quick_check FROM pragma_quick_check;")

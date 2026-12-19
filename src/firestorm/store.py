@@ -32,7 +32,7 @@ from firestorm.bundles.repair import RepairPolicy, pickup_intent
 from firestorm.bundles.repair import step as repair_step
 from firestorm.bundles.review_report import validate_report
 from firestorm.chat_models import validate_chat_model
-from firestorm.connections import writable
+from firestorm.connections import read_only, writable
 from firestorm.directions import DirectionStore
 from firestorm.envelopes import PlanEnvelopes, activation_dispatch, input_cause, job_cause, pull_cause, timestamp
 from firestorm.instance import load_policy, packaged_policy
@@ -159,21 +159,12 @@ def display_name(session: dict[str, Any]) -> str:
 class Store:
     def __init__(self, path: Path, *, seed_demo: bool = False, migrate: bool = True) -> None:
         del seed_demo
-        self.path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path = path.resolve()
-        self.db = writable(path, database="web", check_same_thread=False)
+        db = writable(path, database="web", check_same_thread=False)
         # The store is written for sqlite3's implicit transactions (`with self.db:` and commit).
-        self.db.isolation_level = ""
-        self.db.row_factory = sqlite3.Row
-        self.q = Queries(self.db)
-        self.directions = DirectionStore(self.q)
-        self.topics = TopicStore(self.q)
-        self.uq = UsageQueries(self.db)
-        self.envelopes = PlanEnvelopes(self.uq)
-        self.wq = WatchWebQueries(self.db)
-        self.landing_groups = LandingGroups(self.q)
-        self.artifact_root = path.parent / "artifacts"
+        db.isolation_level = ""
+        db.row_factory = sqlite3.Row
+        self._bind(path, db)
         self.artifact_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             if migrate:
@@ -191,6 +182,25 @@ class Store:
                 with self.q.transaction(mode="IMMEDIATE") as tx:
                     for row in parents:
                         tx.set_job_parent(job_id=row.job_id, parent_job_id=row.parent_job_id)
+
+    @classmethod
+    def open_read_only(cls, path: Path) -> Store:
+        """Open a thread-local reader without migrations or other filesystem writes."""
+        store = cls.__new__(cls)
+        store._bind(path, read_only(path.resolve(), database="web"))
+        return store
+
+    def _bind(self, path: Path, db: sqlite3.Connection) -> None:
+        self.path = self.state_path = path.resolve()
+        self.db = db
+        self.q = Queries(db)
+        self.directions = DirectionStore(self.q)
+        self.topics = TopicStore(self.q)
+        self.uq = UsageQueries(db)
+        self.envelopes = PlanEnvelopes(self.uq)
+        self.wq = WatchWebQueries(db)
+        self.landing_groups = LandingGroups(self.q)
+        self.artifact_root = path.parent / "artifacts"
 
     def record_ingress_event(
         self, *, project: str, forge: str, source: str, manifest_id: str, payload: bytes,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -10,8 +11,26 @@ from job_fixtures import add_job
 
 from firestorm import _watch_queries
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.ops import migrate
 from firestorm.ops.migrate import migrate_databases
 from firestorm.store import Store
+
+
+@pytest.mark.parametrize("quick_check", [False, True])
+def test_migrate_cli_checks_schema_and_only_scans_on_request(tmp_path, monkeypatch, quick_check):
+    statements = []
+    original_health = migrate.HealthQueries
+
+    def traced_health(db):
+        db.set_trace_callback(statements.append)
+        return original_health(db)
+
+    monkeypatch.setattr(migrate, "HealthQueries", traced_health)
+    args = ["migrate", "--instance-root", str(tmp_path), "--web-state", str(tmp_path / "state.sqlite3")]
+    monkeypatch.setattr(sys, "argv", args + (["--quick-check"] if quick_check else []))
+    assert migrate.main() == 0
+    assert sum("pragma_schema_version" in query for query in statements) == 2
+    assert sum("pragma_quick_check" in query for query in statements) == (2 if quick_check else 0)
 
 
 def test_managed_services_require_prepared_schemas(tmp_path: Path) -> None:
