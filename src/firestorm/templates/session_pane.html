@@ -5,7 +5,6 @@
   <div id="events" class="chat-log" aria-label="Conversation" aria-live="polite">
     <button id="load-earlier" type="button" {% if not session_pane.has_earlier %}hidden{% endif %}>↑ Load earlier events</button>
     <details id="tool-count" class="log-summary tool-count" hidden></details>
-    <div id="pending-tools" aria-label="Pending tool calls" hidden></div>
     {# Your messages Pi has not logged yet, ghosted; then the composer's other notices. Both stay in the log, never in the box, where they would move its buttons. #}
     <div id="pending-sends" aria-label="Messages not yet logged"></div>
     <p id="composer-status" class="send-status" role="status" aria-live="polite"></p>
@@ -323,7 +322,7 @@ function clearLiveBubble(){if(!liveBubble)return;liveBubble.remove();liveBubble=
 function updateJump(){jump.hidden=nearBottom()}
 function scrollBottom(){box.scrollTop=box.scrollHeight;updateJump()}
 jump?.addEventListener('click',()=>{holdFocus=false;scrollBottom()});
-const toolsMode=document.querySelector('#tools-mode'),toolCount=pane.querySelector('#tool-count'),pendingTools=pane.querySelector('#pending-tools');
+const toolsMode=document.querySelector('#tools-mode'),toolCount=pane.querySelector('#tool-count');
 const toolsPreference='firestorm.toolsMode';
 // The modes are a row of buttons (session_tools.html), read and set like a select: its value is the
 // pressed button's mode, and pressing another one changes it.
@@ -349,6 +348,8 @@ const initialToolActivity=JSON.parse(pane.querySelector('#tool-activity').textCo
 const toolCancelAvailable={{ session_pane.tool_cancel_available|tojson }};
 const toolTimeouts={{ session_pane.tool_timeouts|tojson }};
 let trailingToolCalls=0,trailingFailed=0;
+// The calls running now, by id: each is a row flashing the status dot at the foot of the run going on (#tool-count).
+const pendingToolCalls=new Map(initialToolActivity.pending.filter(item=>item.id).map(item=>[item.id,{name:item.name||'Tool',started:item.started_epoch*1000,seq:item.seq}]));
 // A compact, expandable line in the log, the same for a run of tool calls and for Firestorm's updates:
 // "Ran 4 commands (1 failed) ›", opening to a rounded box of rows. Rows are drawn on first opening.
 function logSummary(className,label,fill){
@@ -357,13 +358,14 @@ function logSummary(className,label,fill){
  let filled=false;
  node.addEventListener('toggle',()=>{if(!node.open||filled)return;filled=true;const list=document.createElement('div');list.className='log-summary-list';fill(list);node.append(list)});
  return node}
-function summaryRow(list,label,detail){
+function summaryRow(list,label,detail,before=null){
  const row=document.createElement(detail?'details':'div');row.className='log-summary-row';
  if(detail){const summary=document.createElement('summary');summary.textContent=label;const pre=document.createElement('pre');pre.textContent=detail;row.append(summary,pre)}
  else row.textContent=label;
- list.append(row);return row}
+ list.insertBefore(row,before);return row}
 const runLabel=(calls,failed)=>`Ran ${calls} command${calls===1?'':'s'}${failed?` (${failed} failed)`:''}`;
-// The run still going is the same line, at the foot over its running commands; opened, its rows follow it.
+// The run still going is the same line, at the foot of the log. Opened, it lists the run's finished calls, then the calls
+// still running, each flashing the status dot: a call that starts joins the foot, and one that ends moves up among the finished.
 const toolCountLabel=document.createElement('summary');toolCount.append(toolCountLabel);
 // Its rows are kept, not redrawn: a new call adds a row, and an open row stays open as its count or outcome changes.
 // Closing the line only hides its list, so reopening shows the same rows; the rows are let go (unregistered from
@@ -371,29 +373,89 @@ const toolCountLabel=document.createElement('summary');toolCount.append(toolCoun
 let trailingList=null,trailingListed=new Set(),trailingEntries=[];
 function dropTrailingRows(){
  for(const [id,entry] of trailingEntries){const rows=callRows.get(id);rows?.delete(entry);if(rows&&!rows.size)callRows.delete(id)}
- trailingEntries=[];trailingListed=new Set();trailingList?.replaceChildren()
+ trailingEntries=[];trailingListed=new Set();retiredCalls.clear();heldRows.clear();
+ // The running rows stay put (a focused Cancel keeps its focus); those no longer running go as the list is redrawn.
+ for(const row of [...(trailingList?.children??[])])if(!row.classList.contains('live-call'))row.remove()
 }
+// Calls that ended while their live row was drawn, by id: the row itself becomes the finished one, open if it was.
+const retiredCalls=new Map();
+// Rows of calls that ended after an entry (a reply, a card) closed the run they started in: their start is in that
+// run, above the entry, but the row was open here, so here it takes the result and stays until the line is closed.
+const heldRows=new Map();  // call id -> row
+// Finished rows go above the running ones, which are never moved once drawn: moving one would take the focus off its
+// Cancel button.
+const firstLiveRow=()=>trailingList?.querySelector('.live-call')??null;
+function retirePending(id){const item=pendingToolCalls.get(id);if(item?.line)retiredCalls.set(id,item);pendingToolCalls.delete(id)}
+function retireRow(item,call){
+ item.retired=true;
+ if(!call.args&&item.args)call={...call,args:item.args};
+ const outcome=call.id?toolOutcomes.get(call.id):null,[label,detail]=item.fold.children;
+ item.fold.className='log-summary-row';label.textContent=callLabel(call,outcome);detail.textContent=callDetail(call,outcome);
+ trailingList.insertBefore(item.fold,firstLiveRow());item.line.remove();
+ const entry={row:item.fold,call};if(!callRows.has(call.id))callRows.set(call.id,new Set());callRows.get(call.id).add(entry);
+ return [call.id,entry]
+}
+const runningCalls=()=>toolsMode.value==='hidden'?[]:[...pendingToolCalls].sort(([,a],[,b])=>a.started-b.started||(a.seq??0)-(b.seq??0));
 function fillTrailingRun(){
  if(!toolCount.open)return;
- const run=trailingRun();
  if(!trailingList){trailingList=document.createElement('div');trailingList.className='log-summary-list';toolCount.append(trailingList)}
- // A new run has begun (an entry ended the last one): start its list afresh.
- if([...trailingListed].some(start=>!run.includes(start)))dropTrailingRows();
- const fresh=run.filter(node=>node.dataset.toolStart!==undefined&&!trailingListed.has(node));
- for(const node of fresh)trailingListed.add(node);
- trailingEntries.push(...fillRun(trailingList,fresh))
+ // Count mode lists the finished calls; Shown has them inline in the log, so its line holds only the running ones.
+ if(toolsMode.value==='count'){
+  const run=trailingRun();
+  // A new run has begun (an entry ended the last one): start its list afresh.
+  if([...trailingListed].some(start=>!run.includes(start)))dropTrailingRows();
+  // A call still running is drawn below, among the live rows; it is listed here once it ends.
+  const fresh=run.filter(node=>node.dataset.toolStart!==undefined&&!trailingListed.has(node)&&!pendingToolCalls.has(toolCalls.get(node)?.id));
+  for(const node of fresh){
+   trailingListed.add(node);
+   const call=toolCalls.get(node)||{},retired=call.id&&retiredCalls.get(call.id);
+   if(retired){retiredCalls.delete(call.id);trailingEntries.push(retireRow(retired,call))}
+   else trailingEntries.push(...fillRun(trailingList,[node],firstLiveRow()));
+  }
+ }
+ // The live rows go last, oldest first: a call that starts is the newest, so it joins at the end, and those already
+ // drawn stay where they are.
+ const running=runningCalls();
+ for(const row of trailingList.querySelectorAll('.live-call'))if(!running.some(([,item])=>item.line===row))row.remove();
+ for(const [id,item] of running){if(!item.line)pendingToolRow(id,item);if(item.line.parentNode!==trailingList)trailingList.append(item.line)}
 }
-toolCount.addEventListener('toggle',fillTrailingRun);
+// A call that ended with its live row drawn: the row becomes its finished row where it is, whichever run its start
+// is in now.
+function retireInPlace(){
+ if(toolsMode.value!=='count'||!trailingList)return;
+ const run=trailingRun();
+ for(const [id,item] of [...retiredCalls]){
+  if(item.line.parentNode!==trailingList)continue;  // not drawn here: listed when the line opens, if its start is in the run
+  const node=callStarts.get(id),call=(node&&toolCalls.get(node))||{id,name:item.name};
+  retiredCalls.delete(id);trailingEntries.push(retireRow(item,call));
+  if(node&&run.includes(node))trailingListed.add(node);else heldRows.set(id,item.fold);
+ }
+}
+toolCount.addEventListener('toggle',()=>{if(toolCount.open)fillTrailingRun();else if(heldRows.size)renderToolCount()});
+// "Ran 3 commands (1 failed)", and while calls run, the oldest of them and how long it has run:
+// "Ran 3 commands · running bash 4m 22s", or with nothing finished yet, "Running bash +1 · 12s".
+function toolCountText(){
+ const running=runningCalls(),held=[...heldRows.keys()];
+ const finished=(toolsMode.value==='count'?trailingRun().filter(node=>node.dataset.toolStart!==undefined&&!pendingToolCalls.has(toolCalls.get(node)?.id)).length:0)+held.length;
+ const ran=finished?runLabel(finished,trailingFailed+held.filter(id=>toolOutcomes.get(id)?.error).length):'';
+ if(!running.length)return ran;
+ const [,oldest]=running[0],more=running.length>1?` +${running.length-1}`:'';
+ return ran?`${ran} · running ${oldest.name}${more} ${toolDuration(oldest.started)}`:`Running ${oldest.name}${more} · ${toolDuration(oldest.started)}`
+}
 function renderToolCount(){
- // A run that ended is a finished run's line now: the foot's line closes and lets its rows go; the next run's starts
- // closed.
- if(trailingToolCalls===0&&trailingList){toolCount.open=false;dropTrailingRows();trailingList.remove();trailingList=null}
- toolCount.hidden=toolsMode.value!=='count'||trailingToolCalls===0;
- const label=trailingToolCalls?runLabel(trailingToolCalls,trailingFailed):'';
- if(toolCountLabel.textContent!==label){toolCountLabel.textContent=label;if(toolCount.open)fillTrailingRun()}
+ retireInPlace();
+ const live=runningCalls().length>0,mode=toolsMode.value,held=toolCount.open&&heldRows.size>0;
+ // A run that ended, with nothing left running or held open, is a finished run's line now: the foot's line closes
+ // and lets its rows go; the next run's starts closed.
+ if(trailingToolCalls===0&&!live&&!held){retiredCalls.clear();if(trailingList){toolCount.open=false;dropTrailingRows();trailingList.remove();trailingList=null}}
+ toolCount.hidden=!(live||held||(mode==='count'&&trailingToolCalls>0));
+ toolCount.classList.toggle('live',live);
+ const label=toolCountText();
+ if(toolCountLabel.textContent!==label)toolCountLabel.textContent=label;
+ fillTrailingRun()
 }
 // What each tool call was, for its row: its start's name and arguments, and its output, by call id.
-const toolCalls=new WeakMap(),toolOutcomes=new Map();
+const toolCalls=new WeakMap(),toolOutcomes=new Map(),callStarts=new Map();  // callStarts: call id -> its start
 // A call's outcome, from its end event or its result message, whichever carries more: its text and whether it failed.
 function noteOutcome(id,text,error){if(!id)return;const prior=toolOutcomes.get(id)||{};const outcome={text:text||prior.text||'',error:!!(error||prior.error)};toolOutcomes.set(id,outcome);refreshCallRows(id,outcome)}
 // A call's row: its tool's name (and whether it failed), opening to its arguments and output.
@@ -414,11 +476,11 @@ const failedCalls=nodes=>nodes.filter(node=>node.dataset.toolStart!==undefined&&
 // still going is #tool-count, at the foot. The same technical entries are hidden in both Count and
 // Hidden. Keep counting in every mode so switching back to Count needs no replay.
 // A row per call in a run: the tool's name (and whether it failed), opening to its arguments and output.
-function fillRun(list,nodes){
+function fillRun(list,nodes,before=null){
  const entries=[];  // [call id, its row's entry in callRows], for a caller that lets the rows go
  for(const start of nodes.filter(node=>node.dataset.toolStart!==undefined)){
   const call=toolCalls.get(start)||{},outcome=call.id?toolOutcomes.get(call.id):null;
-  const row=summaryRow(list,callLabel(call,outcome),callDetail(call,outcome));
+  const row=summaryRow(list,callLabel(call,outcome),callDetail(call,outcome),before);
   if(call.id){const entry={row,call};if(!callRows.has(call.id))callRows.set(call.id,new Set());callRows.get(call.id).add(entry);entries.push([call.id,entry])}
  }
  return entries
@@ -460,27 +522,28 @@ function recountToolCalls(){
  trailingFailed=failedCalls(run);
  renderToolCount()
 }
-const pendingToolCalls=new Map(initialToolActivity.pending.filter(item=>item.id).map(item=>[item.id,{name:item.name||'Tool',started:item.started_epoch*1000,seq:item.seq}]));
 function formatToolDuration(seconds){seconds=Math.max(0,Math.floor(seconds));return seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${String(seconds%60).padStart(2,'0')}s`}
 function toolDuration(started){return formatToolDuration((Date.now()-started)/1000)}
 function pendingToolLabel(item){const elapsed=toolDuration(item.started),limit=toolTimeouts[item.name]??toolTimeouts.default;if(!limit)return `${item.name} · running ${elapsed} · no timeout`;const remaining=(item.started+limit*1000-Date.now())/1000;return `${item.name} · running ${elapsed} / ${formatToolDuration(limit)}${remaining>0?'':' · overdue'}`}
-async function cancelPendingTool(id){const item=pendingToolCalls.get(id);if(!item||item.cancelling)return;item.cancelling=true;withLogScroll(renderToolActivity);try{const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/tools/cancel`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({idempotency_key:crypto.getRandomValues(new Uint32Array(4)).join('-'),tool_call_id:id})});const result=await response.json();if(!response.ok)throw new Error(result.error||'cancel failed');if(result.status==='confirmed'||result.status==='already_finished')pendingToolCalls.delete(id);else item.cancelError='Cancellation uncertain; inspect the session before retrying'}catch(error){item.cancelError=error.message}finally{item.cancelling=false;withLogScroll(renderToolActivity)}}
+async function cancelPendingTool(id){const item=pendingToolCalls.get(id);if(!item||item.cancelling)return;item.cancelling=true;withLogScroll(renderToolActivity);try{const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/tools/cancel`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({idempotency_key:crypto.getRandomValues(new Uint32Array(4)).join('-'),tool_call_id:id})});const result=await response.json();if(!response.ok)throw new Error(result.error||'cancel failed');if(result.status==='confirmed'||result.status==='already_finished')retirePending(id);else item.cancelError='Cancellation uncertain; inspect the session before retrying'}catch(error){item.cancelError=error.message}finally{item.cancelling=false;withLogScroll(renderToolActivity)}}
+// A running call's row: the status dot and how long it has run, opening to its arguments, and its Cancel button.
 function pendingToolRow(id,item){
- const line=document.createElement('div');line.className='pending-tool';line.dataset.toolCallId=id;
- const fold=collapsedEvent(pendingToolLabel(item),'Loading arguments…');fold.className='tool-event';
+ const line=document.createElement('div');line.className='log-summary-row live-call';line.dataset.toolCallId=id;
+ const fold=collapsedEvent(pendingToolLabel(item),'Loading arguments…');fold.className='live-call-fold';
  const [label,output]=fold.children;
  let loading=false,loaded=false;
  // Point-read the start on demand: it can predate this transcript page or exceed the feed's size limit.
  fold.addEventListener('toggle',async()=>{
-   if(!fold.open||loaded||loading)return;
+   if(!fold.open||loaded||loading||item.retired)return;
    loading=true;output.textContent='Loading arguments…';
    try{
      const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events/${item.seq}`);
      if(!response.ok)throw new Error('event unavailable');
      const event=await response.json();
-     output.textContent=JSON.stringify(event.args??event.arguments??{},null,2);
+     item.args=JSON.stringify(event.args??event.arguments??{},null,2);
+     if(!item.retired)output.textContent=item.args;
      loaded=true;
-   }catch{output.textContent='Could not load arguments. Close and reopen to retry.'}
+   }catch{if(!item.retired)output.textContent='Could not load arguments. Close and reopen to retry.'}
    finally{loading=false}
  });
  line.append(fold);
@@ -489,11 +552,9 @@ function pendingToolRow(id,item){
    button=document.createElement('button');button.type='button';
    button.addEventListener('click',()=>cancelPendingTool(id));line.append(button);
  }
- pendingTools.append(line);
- Object.assign(item,{line,label,button});
+ Object.assign(item,{line,fold,label,button});
 }
 function renderToolActivity(){
- for(const line of [...pendingTools.children])if(pendingToolCalls.get(line.dataset.toolCallId)?.line!==line)line.remove();
  for(const [id,item] of pendingToolCalls){
    if(!item.line)pendingToolRow(id,item);
    if(item.button){
@@ -502,7 +563,7 @@ function renderToolActivity(){
      item.button.title=item.cancelError||'Abort the current Pi turn; concurrent tools will also stop.';
    }
  }
- pendingTools.hidden=toolsMode.value==='hidden'||pendingToolCalls.size===0
+ renderToolCount()
 }
 function observeToolEvent(event){
  if(archived||event.seq<=initialToolActivity.cursor)return;
@@ -510,16 +571,17 @@ function observeToolEvent(event){
  if(kind==='tool_execution_start'){
    if(id)pendingToolCalls.set(id,{name:event.toolName||'Tool',started:Date.parse(event.recorded_at)||Date.now(),seq:event.seq})
  }else if((kind==='tool_execution_end'||kind==='tool_cancel_confirmed')&&id){
-   pendingToolCalls.delete(id)
+   retirePending(id)
  }else if(kind==='agent_settled'||kind==='pi_process_exited'){
-   pendingToolCalls.clear()
+   for(const id of [...pendingToolCalls.keys()])retirePending(id)
  }else return;
  renderToolActivity()
 }
 function renderToolsMode(){
  box.classList.toggle('show-technical',toolsMode.value==='shown');
  box.classList.toggle('count-tools',toolsMode.value==='count');
- renderToolCount();renderToolActivity()
+ // Each mode lists different rows on the foot's line: draw them afresh.
+ dropTrailingRows();renderToolActivity()
 }
 toolsMode.addEventListener('change',()=>{
  try { localStorage.setItem(toolsPreference,toolsMode.value) } catch {}
@@ -527,11 +589,12 @@ toolsMode.addEventListener('change',()=>{
 });
 renderToolsMode();
 setInterval(()=>{
- if(pendingTools.hidden)return;
- // Update only the summary: preserve the fold, focus, and scroll position.
+ if(toolCount.hidden||!pendingToolCalls.size)return;
+ // Update only the labels: preserve the folds, focus, and scroll position.
+ const label=toolCountText();if(toolCountLabel.textContent!==label)toolCountLabel.textContent=label;
  for(const item of pendingToolCalls.values()){
    const text=pendingToolLabel(item);
-   if(item.label.textContent!==text)item.label.textContent=text
+   if(item.label&&item.label.textContent!==text)item.label.textContent=text
  }
 },1000);
 // What the director typed is just their Markdown: a raw `<proxy>` in it is shown as typed, its angle brackets escaped,
@@ -682,7 +745,7 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
  else if(e.type==='large_event'){node=collapsedEvent(`${e.original_type||'event'} · ${(e.body_bytes/1024).toFixed(1)} KiB`,e.preview+'…');const link=document.createElement('a');link.href=e.url;link.textContent='Open full event →';link.target='_blank';link.rel='noreferrer';node.append(link)}
  else {node=document.createElement('details');node.className='event-status';const summary=document.createElement('summary');summary.textContent=`${e.type||'event'}${e.toolName?' · '+e.toolName:''}`;const detail=document.createElement('pre');detail.textContent=JSON.stringify(e,null,2);node.append(summary,detail)}
  if((e.original_type||e.type)==='tool_execution_end')noteOutcome(e.toolCallId,e.type==='large_event'?`${e.preview||''}…`:messageText(e.result),e.isError);
- if(node&&(e.original_type||e.type)==='tool_execution_start')toolCalls.set(node,{id:e.toolCallId,name:e.toolName,args:e.args??e.arguments?JSON.stringify(e.args??e.arguments,null,2):''});
+ if(node&&(e.original_type||e.type)==='tool_execution_start'){toolCalls.set(node,{id:e.toolCallId,name:e.toolName,args:e.args??e.arguments?JSON.stringify(e.args??e.arguments,null,2):''});if(e.toolCallId)callStarts.set(e.toolCallId,node)}
  if(node){if(e.seq)node.id=`event-${e.seq}`;insertLogEntry(node,before,(e.original_type||e.type)==='tool_execution_start')}}
 const initialEvents=JSON.parse(pane.querySelector('#initial-events').textContent);
 initialEvents.forEach(e=>appendEvent(e));initializing=false;

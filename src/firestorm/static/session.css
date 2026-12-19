@@ -204,21 +204,21 @@ body.standalone-session {
 .session-pane .tool-event pre { max-height: 40vh; overflow: auto; }
 /* One compact line for a run of tool calls and for what Firestorm sent the agent (an exogenous result): muted text
    and a chevron, "Ran 4 commands (1 failed) ›", opening to a rounded box with a row per call or update, each row
-   opening to its detail. The run still going is #tool-count over its running commands (#pending-tools), in the same
-   box. */
+   opening to its detail. The run still going is #tool-count, at the foot: its finished calls, then its running ones,
+   each flashing the status dot, as does the line itself while any runs. */
 .session-pane .log-summary { align-self: stretch; margin: .1rem 0 .55rem; color: var(--tfi-dark-grey); font-size: .85rem; }
 .session-pane :is(.log-summary, .log-summary-row) > summary { width: max-content; max-width: 100%; cursor: pointer; list-style: none; }
 .session-pane :is(.log-summary, .log-summary-row) > summary::-webkit-details-marker { display: none; }
 .session-pane :is(.log-summary, .log-summary-row) > summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
 .session-pane :is(.log-summary, .log-summary-row)[open] > summary::after { transform: rotate(90deg); }
-.session-pane :is(.log-summary-list, #pending-tools:not([hidden])) {
+.session-pane .log-summary-list {
   margin-top: .45rem;
   border: 1px solid var(--tfi-light-grey);
   border-radius: 10px;
   overflow: hidden;
 }
-.session-pane :is(.log-summary-row, .pending-tool) { padding: .45rem .75rem; overflow-wrap: anywhere; }
-.session-pane :is(.log-summary-row, .pending-tool) + :is(.log-summary-row, .pending-tool) { border-top: 1px solid var(--tfi-light-grey); }
+.session-pane .log-summary-row { padding: .45rem .75rem; overflow-wrap: anywhere; }
+.session-pane .log-summary-row + .log-summary-row { border-top: 1px solid var(--tfi-light-grey); }
 .session-pane .log-summary-row pre {
   margin: .4rem 0 .1rem;
   max-height: 40vh;
@@ -346,20 +346,33 @@ body.standalone-session {
 .session-pane .send-status:empty { display: none; }
 .session-pane .suggestion-summary { font-weight: 600; }
 .session-pane .suggestion-summary.recommended { color: var(--tfi-orange-dark); font-weight: 700; }
-.session-pane #tool-count, .session-pane #pending-tools { font-size: .85rem; color: var(--tfi-dark-grey); }
-.session-pane #tool-count[hidden], .session-pane #pending-tools[hidden] { display: none; }
-.session-pane #tool-count { margin: .1rem 0 0; }
+.session-pane #tool-count { font-size: .85rem; color: var(--tfi-dark-grey); margin: .1rem 0 0; }
+.session-pane #tool-count[hidden] { display: none; }
 /* A finished run of tool calls, where it ran; only Count mode shows them (Shown shows the calls themselves). */
 .session-pane .chat-log:not(.count-tools) .tool-run { display: none; }
-.session-pane #pending-tools { flex: none; align-self: stretch; margin: .45rem 0 .55rem; }
-/* A running command: its name and time, opening to its arguments, with Cancel. */
-.session-pane .pending-tool { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .55rem; }
-.session-pane .pending-tool summary { cursor: pointer; list-style: none; }
-.session-pane .pending-tool summary::-webkit-details-marker { display: none; }
-.session-pane .pending-tool summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
-.session-pane .pending-tool details[open] > summary::after { transform: rotate(90deg); }
-.session-pane .pending-tool pre { max-height: 8rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
-.session-pane .pending-tool button { font: inherit; padding: .1rem .5rem; border: 1px solid var(--tfi-light-grey); border-radius: 6px; background: transparent; color: var(--tfi-dark-grey); }
+/* A running command: the status flasher (layout.css's .live-indicator in its tool phase: a pulsing dot), its name and
+   time, opening to its arguments, with Cancel. The run's line flashes too while any of its commands runs. */
+.session-pane :is(#tool-count.live > summary, .live-call-fold > summary)::before {
+  content: "";
+  display: inline-block;
+  width: .55rem;
+  height: .55rem;
+  margin-right: .45em;
+  vertical-align: .05em;
+  border-radius: 50%;
+  background: var(--tfi-blue, #2563eb);
+  animation: live-indicator-pulse 1.25s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-pane :is(#tool-count.live > summary, .live-call-fold > summary)::before { animation: none; }
+}
+.session-pane .live-call { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .55rem; }
+.session-pane .live-call-fold > summary { width: max-content; max-width: 100%; cursor: pointer; list-style: none; }
+.session-pane .live-call-fold > summary::-webkit-details-marker { display: none; }
+.session-pane .live-call-fold > summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
+.session-pane .live-call-fold[open] > summary::after { transform: rotate(90deg); }
+.session-pane .live-call pre { max-height: 8rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
+.session-pane .live-call button { font: inherit; padding: .1rem .5rem; border: 1px solid var(--tfi-light-grey); border-radius: 6px; background: transparent; color: var(--tfi-dark-grey); }
 
 @media (max-width: 760px) {
   /* Keep the state text accessible while showing only its dot in the phone toolbar. */

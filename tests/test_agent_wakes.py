@@ -576,7 +576,7 @@ def test_waits_api_and_conversation_page_show_only_current_waits(rig):
     log, _ = rendered.split('<button id="jump-bottom"', 1)
     log = log.split('<div id="events" class="chat-log"', 1)[1]
     tools, panel = log.split('id="conversation-waits">', 1)
-    assert 'id="pending-tools"' in tools
+    assert 'id="tool-count"' in tools
     assert panel.rsplit("</details>", 1)[1].strip() == "</div>"
     assert "Waiting on…" in panel
     assert 'href="/conversations/child"' in panel and "Recheck deployment" in panel
