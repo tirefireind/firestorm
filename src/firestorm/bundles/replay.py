@@ -61,6 +61,7 @@ from firestorm.watch.review_publication import bind as bind_publication
 from firestorm.watch.review_reactor import REACTOR, ReviewReactor
 from firestorm.watch.review_replay import PICKUP, MissingReplayEvidence, shadow_replay
 from firestorm.watch.review_replay import SLOT as INTEGRATION_REPLAY
+from firestorm.watch.review_retention import RETENTION, RetentionPolicy
 from firestorm.watch.sources import ForgejoPulls
 
 CATEGORIES = ("unchanged", "newly_dispatched", "newly_suppressed", "outcome_changed")
@@ -100,6 +101,7 @@ _Decision = (
     | StatusPolicy
     | VerdictPolicy
     | OwnerCIWakePolicy
+    | RetentionPolicy
 )
 _DecisionKey = tuple[tuple[str, str] | None, str, str]
 
@@ -145,6 +147,7 @@ def _decisions(
             )
         if capability == "review" or (name in review_sources and target.get("implementation")):
             by_target[scope, name, OWNER_CI_WAKE] = OwnerCIWakePolicy.bind(bundle, target)
+            by_target[scope, name, RETENTION] = RetentionPolicy.bind(bundle, target)
             by_target[scope, name, REACTOR] = ReviewReactor.bind(bundle, target)
             publication = bind_publication(bundle, target)
             by_target[scope, name, PUBLICATION] = publication
@@ -447,7 +450,7 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     slot = observation.get("decision_slot", "turn")
                     if not isinstance(slot, str) or not slot:
                         raise ValueError("invalid recorded decision slot")
-                    function = slot in (CONTINUATION, PUBLICATION, OWNER_CI_WAKE)
+                    function = slot in (CONTINUATION, PUBLICATION, OWNER_CI_WAKE, RETENTION)
                     if function:
                         args, start, before = [], None, observation["outcome"]
                     else:
@@ -515,6 +518,11 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         after = policy.evaluate(observation["facts"])
                         key.update(before_policy=observation["policy"], after_policy=policy.definition,
                                    recorded_receipt=observation["receipt"])
+                    elif isinstance(policy, RetentionPolicy):
+                        if observation.get("version") != 1:
+                            raise _UnavailableObservation("missing review retention facts")
+                        after = policy.evaluate(observation["facts"])
+                        key.update(before_policy=observation["policy"], after_policy=policy.definition)
                     elif isinstance(policy, (PublicationPolicy, ContinuationPolicy, StatusPolicy, VerdictPolicy)):
                         if not function:
                             raise _UnavailableObservation("candidate requires a review function receipt")

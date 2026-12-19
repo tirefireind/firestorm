@@ -267,8 +267,6 @@ class ReviewWorkflow:
                 patch = event.get("change", {}).get("patch") or {}
                 if event.get("acceptance_required") and pr.base_sha != run.base_sha:
                     reason = "acceptance_base_changed"
-                elif run.pr in blocked:
-                    reason = "review_repair_circuit_open"
                 elif not self._matches(pr, run):
                     reason = "workflow_identity_changed"
                 elif reviewed_patch_changed(
@@ -279,6 +277,11 @@ class ReviewWorkflow:
                     self.review.config.trusted_ref,
                 ):
                     reason = "patch_changed"
+                else:
+                    reason = self.review.retention_reason(
+                        pr, now, kind="panel", circuit_paused=run.pr in blocked,
+                        run_id=run.id, manifest_id=run.manifest_id,
+                    )
             if reason:
                 result = {"cancellation_reason": reason}
                 stale = self.review.stale_detail(run, pr or closed.get(run.pr))

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from jsonschema import Draft202012Validator
 from starlette.testclient import TestClient
-from test_review_panel import _bundle, _finding, _installed_review, _patch, _report
+from test_review_panel import _RETAIN_DEFERRED, _bundle, _finding, _installed_review, _patch, _report, _write_retain_deferred
 from test_supervise import DEFAULT_PROJECT, Rig
 from test_watch_web import call
 from watch_rig import NOW, pull
@@ -724,7 +724,9 @@ def test_acceptance_alone_does_not_approve_and_cannot_follow_a_moved_base(tmp_pa
 
 def test_running_acceptance_panel_restarts_on_an_equivalent_technical_patch(tmp_path):
     rig = Rig(tmp_path)
-    watch, candidate = _installed_review(rig, _panel(tmp_path, tech=True), _patch("worker.py"))
+    _write_retain_deferred(tmp_path)
+    bundle = _panel(tmp_path, tech=True, options=_RETAIN_DEFERRED)
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
     pr = _integration_pr(rig, candidate)
     rig.runners.refuse_until_settled = True
     _tick(rig, watch, 0)
@@ -732,12 +734,21 @@ def test_running_acceptance_panel_restarts_on_an_equivalent_technical_patch(tmp_
     old = [row["activation_id"] for row in rig.runners.launched]
     assert len(old) == 2 and all(rig.runners.summaries[sid]["is_streaming"] for sid in old)
 
-    moved = replace(pr, base_sha="b" * 40)
+    draft = replace(pr, draft=True)
+    rig.forgejo.pulls[pr.number] = draft
+    _tick(rig, watch, 6)
+    assert watch.work.workflows.run(draft).id == run.id and not rig.runners.interrupted
+
+    moved = replace(draft, base_sha="b" * 40)
     rig.checkout.descends.add((pr.base_sha, moved.base_sha))
     rig.forgejo.pulls[pr.number] = moved
-    _tick(rig, watch, 6)
+    _tick(rig, watch, 12)
     assert set(rig.runners.interrupted) == set(rig.runners.stopped) == set(old)
     assert not rig.forgejo.posted
+    assert rig.dispatch.watches.q.workflow_run_by_id(id=run.id).state == "stale"
+
+    rig.forgejo.pulls[pr.number] = replace(moved, draft=False)
+    _tick(rig, watch, 18)
     fresh = watch.work.workflows.run(moved)
     assert fresh.id != run.id and fresh.base_sha == moved.base_sha
     assert len(rig.runners.launched) == 4

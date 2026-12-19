@@ -10,11 +10,13 @@ from test_supervise import Rig
 from watch_rig import NOW, TRUNK, pull
 
 from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
 from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _register_applied_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.statechart import DEFS
+from firestorm.watch.review_retention import RETENTION
 
 _ALWAYS = ["correctness_and_races", "reward_hack_and_tests"]
 _STORMFILE = """
@@ -304,6 +306,107 @@ def test_watch_collects_reports_in_parallel_and_posts_once(tmp_path: Path, matri
         assert posted["body"].startswith("Standalone approval.")
 
 
+_RETAIN_DEFERRED = 'review_retention = storm.function(":retention.star", "retain_deferred")'
+
+
+def _write_retain_deferred(tmp_path):
+    (tmp_path / "retention.star").write_text('''
+def retain_deferred(facts):
+    return {"action": "retain", "reason": "keep the in-flight review"}
+''')
+
+
+@pytest.mark.parametrize("panel", [False, True], ids=["critic", "panel"])
+@pytest.mark.parametrize("defer", ["draft", "hold", "circuit"])
+@pytest.mark.parametrize("retain", [False, True], ids=["stock-pin", "retain-pin"])
+def test_review_retention_replays_the_admission_pin_after_rebind(tmp_path, monkeypatch, panel, defer, retain):
+    rig = Rig(tmp_path)
+    options = 'lenses = [review_lens("logic", "Check logic", critic)]' if panel else "critic = critic"
+    target = "review_panel" if panel else "review_minion"
+    _write_retain_deferred(tmp_path)
+    stock = _bundle(tmp_path, target=target, options=options)
+    alternate = _bundle(tmp_path, target=target, options=f"{options}, {_RETAIN_DEFERRED}")
+    admitted, rebound = (alternate, stock) if retain else (stock, alternate)
+    watch, pr = _installed_review(rig, admitted, _patch("worker.py"))
+    rig.runners.refuse_until_settled = True
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    activation = launch["activation_id"]
+    run = watch.work.workflows.run(pr) if panel else None
+
+    install(rebound, rig.runners.root, environ={"FIRESTORM_AUTHOR_TOKEN": "author-secret"})
+    _register_applied_jobs(rig.web, rig.runners.root)
+    watch = rig.make("matrix")
+    if defer == "circuit":
+        repo = f"https://git.tirefireind.us/{pr.base_repo}"
+        rig.web.register_pr_ownership(repo, pr, "sv-netauth")
+        with rig.web.db:
+            rig.web.q.trip_pr_repair_circuit(
+                repo=repo, pr_number=pr.number, consultation_id="open-circuit", repair="{}",
+            )
+        reason = "review_repair_circuit_open"
+        if not retain:
+            client = type(rig.runners.driver(tmp_path / "driver.sock"))
+            interrupt = client.interrupt_activation
+
+            async def report_during_interrupt(client, **kwargs):
+                assert rig.dispatch.watches.case(activation).state == "held"
+                if run:
+                    assert rig.dispatch.watches.q.workflow_run_by_id(id=run.id).state == "stale"
+                rig.web.record_pr_review(
+                    command_id="late-review", activation_id=activation, pr=pr.number, head_sha=pr.head_sha,
+                    verdict="approve", body="Looks good", summary="Looks good", checks=[],
+                    report=_report("logic") if panel else None,
+                )
+                # The operator resolves the circuit before the held-verdict sweep.
+                with rig.web.db:
+                    rig.web.q.extend_pr_repair_circuit(consultation_id="open-circuit", extra_rounds=1)
+                return await interrupt(client, **kwargs)
+
+            monkeypatch.setattr(client, "interrupt_activation", report_during_interrupt)
+    else:
+        changes = {"draft": True} if defer == "draft" else {"labels": ("wip",)}
+        rig.forgejo.pulls[pr.number] = replace(pr, updated_at=NOW, **changes)
+        reason = "review_no_longer_eligible" if defer == "draft" else "publication_held"
+    tick = rig.tick(6, watch)
+    assert not tick.get("fault") and tick["sweep"]["error"] is None, tick
+    assert watch.bound.manifest_id == rebound.manifest_id
+    assert rig.dispatch.watches.case(activation).state == (
+        "running" if retain else "failed" if defer == "circuit" else "stale"
+    )
+    assert rig.runners.interrupted == ([] if retain else [activation])
+    if run:
+        current_run = rig.dispatch.watches.q.workflow_run_by_id(id=run.id)
+        assert current_run.state == ("stale" if defer == "circuit" and not retain else "running")
+        if current_run.state == "stale":
+            assert json.loads(current_run.result_json)["cancellation_reason"] == reason
+    entity = f"retention:{run.id if panel and defer == 'circuit' else activation}"
+    trace = rig.dispatch.watches.q.latest_decision_trace(
+        watch_id="matrix", chart=RETENTION, entity_key=entity, phase=RETENTION,
+    )
+    assert trace.revision == admitted.manifest_id
+    observed = json.loads(trace.observation_json)
+    expected = {"action": "retain", "reason": "keep the in-flight review"} if retain else {
+        "action": "retire", "reason": reason,
+    }
+    assert observed["outcome"] == expected
+    assert observed["policy"]["manifest_id"] == admitted.manifest_id
+
+    since = (NOW + timedelta(seconds=6)).isoformat()
+    same = replay_bundle(admitted, tmp_path, since=since)
+    compared = replay_bundle(rebound, tmp_path, since=since)
+    [same_row, *_] = [row for row in same["samples"]["unchanged"] if row["entity_key"] == entity]
+    [changed_row, *_] = [row for row in compared["samples"]["outcome_changed"] if row["entity_key"] == entity]
+    assert same_row["before"] == same_row["after"] == changed_row["before"] == expected
+    assert same_row["before_policy"] == same_row["after_policy"] == observed["policy"]
+    assert changed_row["after"]["action"] == ("retire" if retain else "retain")
+    assert json.loads(rig.dispatch.watches.q.latest_decision_trace(
+        watch_id="matrix", chart=RETENTION, entity_key=entity, phase=RETENTION,
+    ).observation_json) == observed
+    # Neither a retired activation's raced report nor a shadow decision can publish.
+    assert not rig.forgejo.posted
+
+
 def test_panel_keeps_its_run_and_publication_when_only_the_base_moves(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     bundle = _bundle(tmp_path, options='lenses = [review_lens("logic", "Check logic", critic)]')
@@ -349,10 +452,17 @@ def test_panel_keeps_its_run_and_publication_when_only_the_base_moves(tmp_path: 
     assert fresh.id != original.id and len(rig.runners.launched) == 2
 
 
-@pytest.mark.parametrize(("change", "restart"), [("head", False), ("head", True), ("patch", False), ("closed", False)])
+@pytest.mark.parametrize(
+    ("change", "restart"),
+    [("head", False), ("head", True), ("target", False), ("patch", False), ("draft_and_patch", False), ("closed", False)],
+)
 def test_running_panel_is_fenced_and_aborted_on_supersession(tmp_path: Path, monkeypatch, change, restart) -> None:
     rig = Rig(tmp_path)
-    bundle = _bundle(tmp_path, options='slots = 1, lenses = [review_lens("logic", "Check logic", critic)]')
+    _write_retain_deferred(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        options=f'slots = 1, lenses = [review_lens("logic", "Check logic", critic)], {_RETAIN_DEFERRED}',
+    )
     watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
     rig.runners.refuse_until_settled = True
     rig.tick(0, watch)
@@ -365,8 +475,11 @@ def test_running_panel_is_fenced_and_aborted_on_supersession(tmp_path: Path, mon
     if change == "head":
         moved = replace(pr, head_sha="b" * 40)
         reason = "head_moved"
-    elif change == "patch":
-        moved = replace(pr, base_sha="d" * 40)
+    elif change == "target":
+        moved = replace(pr, base_ref="other-target")
+        reason = "base_retargeted"
+    elif change in ("patch", "draft_and_patch"):
+        moved = replace(pr, base_sha="d" * 40, draft=change == "draft_and_patch")
         rig.checkout.descends.update({(pr.base_sha, moved.base_sha), (moved.base_sha, moved.head_sha)})
         reason = "patch_changed"
     else:
@@ -391,7 +504,7 @@ def test_running_panel_is_fenced_and_aborted_on_supersession(tmp_path: Path, mon
             report=_report("logic", _finding()),
         )
 
-    if change == "patch":
+    if change in ("patch", "draft_and_patch"):
         report()  # Already waiting in the inbox when the superseding snapshot is observed.
 
     async def race_report(client, **kwargs):
@@ -403,7 +516,7 @@ def test_running_panel_is_fenced_and_aborted_on_supersession(tmp_path: Path, mon
         # Before binding after restart, the durable lease is still the source of truth.
         assert any(row.kind == "slot" for row in rig.dispatch.watches.q.held_resources(activation_id=activation))
         if len(attempts) == 1:
-            if change != "patch":
+            if change not in ("patch", "draft_and_patch"):
                 report()  # Arrives during cancellation, before the runtime acknowledges it.
             if restart:
                 raise TimeoutError
@@ -424,7 +537,7 @@ def test_running_panel_is_fenced_and_aborted_on_supersession(tmp_path: Path, mon
     assert rig.runners.interrupted == [activation] and rig.runners.stopped == [activation]
     assert activation not in rig.runners.summaries and not rig.forgejo.posted
     assert rig.web.pr_review_for_activation(activation)  # The racing response was stored, but never published.
-    if change == "closed":
+    if change in ("closed", "draft_and_patch"):
         assert rig.runners.launched == [launch] and watch.free_slots() == [0]
     else:
         [_, replacement] = rig.runners.launched

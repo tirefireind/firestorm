@@ -574,6 +574,20 @@ The Forgejo adapter checks the PR snapshot and posts at most one review per run.
 of the base preserves in-flight reviewers when its merge base stays the same. A rewritten base
 fences their results.
 
+#### Retention of deferred reviews
+
+`review_minion` and `review_panel` accept `review_retention = storm.function(label, symbol)`.
+The callback comes from the bundle that admitted the critic or panel, not the latest applied bundle.
+On a draft, human label hold, or repair-circuit pause it receives `kind` (`critic`, `panel`, or `lens`)
+and the booleans `wip`, `human_hold`, and `circuit_paused`. It returns `{"action": "retain", "reason": "..."}`,
+or `{"action": "retire", "reason": code}` for an observed deferral: `review_no_longer_eligible`,
+`publication_held`, or `review_repair_circuit_open`, respectively.
+
+The default retires running critics and lenses on those deferrals, but keeps the panel itself live
+on drafts and human holds so it can replay settled lenses. Retention never grants publication or
+opts out of snapshot invalidation. `firestorm-bundle replay` compares decisions on the recorded
+facts without retiring or resuming any review.
+
 #### Matrix reviews
 
 Use `review_panel` in place of `review_minion` to opt in. It returns the same target type, so
