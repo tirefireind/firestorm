@@ -40,7 +40,7 @@ from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field
 from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
 from firestorm.pi_session_import import PiSessionImport
-from firestorm.pr_events import location
+from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
 from firestorm.projects import describe
 from firestorm.runtime.journal import retired_command_outcomes
@@ -191,7 +191,8 @@ class Store:
                         tx.set_job_parent(job_id=row.job_id, parent_job_id=row.parent_job_id)
 
     def record_ingress_event(
-        self, *, project: str, forge: str, source: str, manifest_id: str, payload: bytes
+        self, *, project: str, forge: str, source: str, manifest_id: str, payload: bytes,
+        headers: dict[str, str] | None = None,
     ) -> int:
         """Commit an authenticated request before returning its durable event cursor."""
         with self.db:
@@ -202,6 +203,7 @@ class Store:
                 manifest_id=manifest_id,
                 received_at=datetime.now(UTC).isoformat(),
                 payload=payload,
+                headers_json=json.dumps(headers or {}),
             )
     def add_label(
         self,
@@ -2516,6 +2518,7 @@ class Store:
                 pr_number=pr.number,
                 head_ref=pr.head_ref,
                 base_ref=pr.base_ref,
+                head_sha=pr.head_sha,
                 state=self._pr_state(pr),
             )
         return owner_job_id
@@ -2524,15 +2527,124 @@ class Store:
     def _pr_state(pr: PullRequest) -> str:
         return "merged" if pr.merged else "open" if pr.state == "open" else "closed"
 
-    def observe_owned_pr(self, repo: str, pr: PullRequest) -> None:
-        with self.db:
-            self.q.update_owned_pr(
+    def observe_owned_pr(
+        self,
+        repo: str,
+        pr: PullRequest,
+        *,
+        watch_id: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Persist ownership state and a terminal notice together, before auto-close can run."""
+        state = self._pr_state(pr)
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            owner = tx.pr_owner(repo=repo, pr_number=pr.number)
+            if not owner:
+                return False
+            tx.update_owned_pr(
                 repo=repo,
                 pr_number=pr.number,
                 head_ref=pr.head_ref,
                 base_ref=pr.base_ref,
-                state=self._pr_state(pr),
+                head_sha=pr.head_sha,
+                state=state,
             )
+            terminal = watch_id is not None and now is not None and state != "open"
+            conversation = tx.conversation_for_job(job_id=owner.owner_job_id) if terminal else None
+            # A closure receipt subsumes outstanding notices if the conversation is ready
+            # to close. Otherwise a bounded helper needs the outcome to decide when to finish.
+            auto_close = False
+            if conversation and not tx.conversation_has_unfinished_pulls(job_id=owner.owner_job_id):
+                if (self.conversation_configuration(owner.owner_job_id) or {}).get("bounded"):
+                    parked = tx.hibernated_conversation_head(job_id=owner.owner_job_id)
+                    auto_close = bool(parked and tx.conversation_finish_request(session_id=parked.id, parked=True))
+                else:
+                    auto_close = conversation.mode == "implementer"
+            if auto_close or (owner.state, owner.head_sha) != (state, pr.head_sha):
+                for wake in tx.superseded_pr_wakes(
+                    job_id=owner.owner_job_id,
+                    repo=repo,
+                    pr=pr.number,
+                    state=state,
+                    head_sha=pr.head_sha,
+                    auto_close=int(auto_close),
+                ).fetchall():
+                    tx.cancel_retired_agent_wake(id=wake.id)
+                    tx.reject_unclaimed_pr_wake(idempotency_key=AGENT_WAKE_MESSAGE_PREFIX + wake.id)
+            if (
+                conversation
+                and not auto_close
+                and watch_id is not None
+                and now is not None
+                and (not owner.merge_acknowledged or owner.state != state)
+            ):
+                verb = f"merged into {pr.base_ref}" if state == "merged" else "closed without merging"
+                return self._insert_pr_status_wake(
+                    tx,
+                    repo,
+                    pr,
+                    owner.owner_job_id,
+                    state,
+                    f"{repo} PR #{pr.number} was {verb}.",
+                    watch_id,
+                    now,
+                )
+        return False
+
+    @staticmethod
+    def _pr_status_wake_id(repo: str, pr: PullRequest, event_kind: str) -> str:
+        identity = json.dumps([repo, pr.number, pr.head_sha, event_kind])
+        return "pr-status:" + str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+
+    def has_pr_ci_wake(self, repo: str, pr: PullRequest) -> bool:
+        return self.q.agent_wake(id=self._pr_status_wake_id(repo, pr, "ci_failure")) is not None
+
+    def record_pr_ci_wake(self, repo: str, pr: PullRequest, summary: str, *, watch_id: str, now: datetime) -> bool:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            owner = tx.pr_owner(repo=repo, pr_number=pr.number)
+            if not owner or owner.state != "open" or owner.head_sha != pr.head_sha or self._pr_state(pr) != "open":
+                return False
+            return self._insert_pr_status_wake(
+                tx,
+                repo,
+                pr,
+                owner.owner_job_id,
+                "ci_failure",
+                summary,
+                watch_id,
+                now,
+            )
+
+    def _insert_pr_status_wake(
+        self,
+        tx: Queries,
+        repo: str,
+        pr: PullRequest,
+        job_id: str,
+        event_kind: str,
+        reason: str,
+        watch_id: str,
+        now: datetime,
+    ) -> bool:
+        forge = repo.removesuffix(f"/{pr.base_repo}")
+        if not pr.head_sha or pr.head_repo != pr.base_repo or forge == repo:
+            return False
+        detail = {
+            **location(forge, pr.base_repo, pr.number),
+            **revision(pr),
+            "watch_id": watch_id,
+            "owner_job_id": job_id,
+            "event_kind": event_kind,
+        }
+        return bool(
+            tx.insert_pr_status_wake(
+                id=self._pr_status_wake_id(repo, pr, event_kind),
+                job_id=job_id,
+                wake_at=now.astimezone(UTC).isoformat(),
+                reason=reason,
+                pr_status=json.dumps(detail),
+            )
+        )
 
     def record_pr_review_route(
         self,
@@ -3166,16 +3278,31 @@ class Store:
                 if wake.state == "fired":
                     tx.move_queued_agent_wake_message(idempotency_key=message_key, session_id=wake.receiver)
                     continue
+                label = "Forgejo PR update" if wake.pr_status else "Scheduled wake"
                 tx.insert_session_message(
                     idempotency_key=message_key, session_id=wake.receiver,
-                    message=f"[Scheduled wake] {wake.reason}", status="queued", attachments="[]",
+                    message=f"[{label}] {wake.reason}",
+                    status="queued",
+                    attachments="[]",
                 )
                 tx.mark_agent_wake_fired(id=wake.id, now=stamp)
-                tx.insert_event(job_id=job_id, session_id=wake.receiver, kind="agent_wake_fired", body=json.dumps({
-                    "type": "agent_wake_fired", "wake_id": wake.id, "key": wake.wake_key,
-                    "wake_at": wake.wake_at, "fired_at": stamp, "reason": wake.reason,
-                    "conversation_id": wake.conversation_id,
-                }))
+                if wake.pr_status is None:
+                    tx.insert_event(
+                        job_id=job_id,
+                        session_id=wake.receiver,
+                        kind="agent_wake_fired",
+                        body=json.dumps(
+                            {
+                                "type": "agent_wake_fired",
+                                "wake_id": wake.id,
+                                "key": wake.wake_key,
+                                "wake_at": wake.wake_at,
+                                "fired_at": stamp,
+                                "reason": wake.reason,
+                                "conversation_id": wake.conversation_id,
+                            }
+                        ),
+                    )
                 fired += 1
             if needs_head and state == DONE:
                 tx.set_job_state(job_id=job_id, state="running")
@@ -3440,6 +3567,16 @@ class Store:
             raise ValueError("invalid session message status")
         if idempotency_key.startswith(AGENT_WAKE_MESSAGE_PREFIX) and session_id is None:
             raise ValueError("wake delivery must identify the receiving session")
+        if status == "accepted" and idempotency_key.startswith(AGENT_WAKE_MESSAGE_PREFIX):
+            wake = self.q.agent_wake(id=idempotency_key.removeprefix(AGENT_WAKE_MESSAGE_PREFIX))
+            if wake and wake.pr_status is not None:
+                return self.finish_pr_owner_wake(
+                    idempotency_key,
+                    status,
+                    session_id=session_id,
+                    job_id=wake.job_id,
+                    detail={**json.loads(wake.pr_status), "delivery_id": idempotency_key},
+                )
         with self.db:
             return bool(self.q.finish_session_message_delivery(
                 idempotency_key=idempotency_key, session_id=session_id, status=status,
@@ -3447,18 +3584,23 @@ class Store:
 
     def finish_pr_owner_wake(
         self, message_key: str, status: str, *, session_id: str, job_id: str, detail: dict[str, Any],
-    ) -> None:
-        """Record a wake only when the runner accepted the exact PR repair prompt."""
+    ) -> bool:
+        """Record a wake only when the runner accepted the exact PR prompt or notice."""
         if status != "accepted":
-            self.finish_session_message_delivery(message_key, status, session_id=session_id)
-            return
+            return self.finish_session_message_delivery(message_key, status, session_id=session_id)
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            if tx.finish_session_message_delivery(idempotency_key=message_key, session_id=session_id, status=status):
-                kind = "pr_owner_wake"
-                tx.insert_event(
-                    job_id=job_id, session_id=session_id, kind=kind,
-                    body=json.dumps({**detail, "type": kind, "outcome": "owner_woken", "action_required": False}),
-                )
+            if not tx.finish_session_message_delivery(
+                idempotency_key=message_key, session_id=session_id, status=status
+            ):
+                return False
+            kind = "pr_owner_wake"
+            tx.insert_event(
+                job_id=job_id,
+                session_id=session_id,
+                kind=kind,
+                body=json.dumps({**detail, "type": kind, "outcome": "owner_woken", "action_required": False}),
+            )
+            return True
 
     def continuation_current(self, session_id: str, settled_sequence: int, runner_last_sequence: int) -> str:
         session = self.session(session_id)

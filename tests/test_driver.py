@@ -24,6 +24,18 @@ from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
 
 
+def test_wake_during_tick_skips_the_dispatcher_sleep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wake = tmp_path / "dispatch.wake"
+    before = main._wake_version(wake)
+    commands.wake_dispatcher(tmp_path)
+
+    async def unexpected_sleep(_: float) -> None:
+        pytest.fail("dispatcher slept through a pending signal")
+
+    monkeypatch.setattr(main.asyncio, "sleep", unexpected_sleep)
+    asyncio.run(main._sleep_or_wake(wake, 5, before))
+
+
 class Rig:
     def __init__(self, root: Path, stack: ExitStack) -> None:
         self.root = root

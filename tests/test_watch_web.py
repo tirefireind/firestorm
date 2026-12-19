@@ -293,11 +293,15 @@ def test_a_trigger_is_accepted_for_a_watch_only_and_coalesces(console) -> None:
         headers={"X-Forgejo-Event": "pull_request"},
     )
     assert (status, first["coalesced"]) == (202, False)
+    wake = console.tmp_path / "dispatch.wake"
+    assert wake.is_file()
+    wake.unlink()
     assert call(route, path_params={"watch_id": "cl-review"})[1] == {
         "ok": True,
         "trigger_id": first["trigger_id"],
         "coalesced": True,
     }
+    assert wake.is_file()  # Even a coalesced trigger signals the dispatcher.
     assert call(route, path_params={"watch_id": "pr1089"})[0] == 404
     assert call(route, path_params={"watch_id": "missing"})[0] == 404
     [taken] = console.web.take_watch_triggers("cl-review")

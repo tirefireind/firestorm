@@ -7,8 +7,8 @@ and cache. Every actor bundle's prompt is checked against the inputs its rule de
 The manifest's id is the SHA-256 of its canonical bytes: the same Stormfile and prompts
 always build the same id.
 
-Installing writes a bundle into an instance's store and points its flowsets at it, once every
-secret it names resolves on this host. No secret's value is ever written.
+Installing writes a bundle into an instance's store and points its flowsets at it after checking
+its launch credentials. Ingress-only secrets are resolved at receipt time; no value is ever written.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -560,11 +561,24 @@ def install(
     publish_flowsets: set[str] | None = None,
 ) -> Path:
     """Store a bundle and publish the selected flowsets (all by default) after checking secrets.
-    Secrets must resolve on the host or be provisioned for its services.
+    Secrets used outside ingress must resolve on the host or be provisioned for its services.
     `read_1password=None` leaves 1Password references unchecked."""
     problems = []
     provisioned = provisioned_secrets(instance)
+    # A webhook-only credential belongs to the web service. Reconciliation can
+    # install its policy before provisioning; receive() still fails closed.
+    references = Counter(_strings(bundle.manifest["flowsets"]))
+    ingress = set()
+    for flowset in bundle.manifest["flowsets"]:
+        for trigger in flowset["triggers"]:
+            source = trigger["source"]
+            if source.get("kind") == WEBHOOK_SOURCE_KIND:
+                secret = source["secret_ref"]
+                references[secret] -= 1
+                ingress.add(secret)
     for text in bundle.manifest["secrets"]:
+        if text in ingress and references[text] == 0:
+            continue
         source, ref = text.removeprefix("<SECRET:").removesuffix(">").split(":", 1)
         if source == "env" and not environ.get(ref) and ref not in provisioned:
             problems.append(f"{text} does not resolve: no {ref} in the host's environment")

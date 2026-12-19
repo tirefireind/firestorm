@@ -67,6 +67,9 @@ CREATE TABLE pr_repair_circuit (
 -- name: migration-pr-ownership-merge-ack#
 ALTER TABLE pr_ownership ADD COLUMN merge_acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (merge_acknowledged IN (0, 1));
 
+-- name: migration-pr-ownership-head-sha#
+ALTER TABLE pr_ownership ADD COLUMN head_sha TEXT NOT NULL DEFAULT '';
+
 -- name: pr-owner?
 SELECT * FROM pr_ownership WHERE repo = :repo AND pr_number = :pr_number;
 
@@ -123,10 +126,10 @@ ON CONFLICT (repo, pr_number) DO NOTHING;
 
 -- name: update-owned-pr!
 UPDATE pr_ownership
-SET head_ref = :head_ref, base_ref = :base_ref, state = :state, updated_at = CURRENT_TIMESTAMP,
+SET head_ref = :head_ref, base_ref = :base_ref, head_sha = :head_sha, state = :state, updated_at = CURRENT_TIMESTAMP,
     merge_acknowledged = CASE WHEN state != :state THEN 0 ELSE merge_acknowledged END
 WHERE repo = :repo AND pr_number = :pr_number
-    AND (head_ref != :head_ref OR base_ref != :base_ref OR state != :state);
+    AND (head_ref != :head_ref OR base_ref != :base_ref OR head_sha != :head_sha OR state != :state);
 
 -- name: repair-attempts?
 -- Include prompt pickups from before the dispatch ledger existed, but not conflict rebases.

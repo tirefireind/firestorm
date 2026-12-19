@@ -4,6 +4,10 @@ Firestorm stores one in-app notification for each agent question revision before
 
 An agent can also call `firestorm_notify(title, body, severity="info")` using `info`, `warning`, or `error`. It records an inbox item and an `agent_notification` event and returns the notification ID without parking the agent or creating a consultation. These messages are in-app only; use `firestorm_consult` for a decision.
 
+## Pull request wakes
+
+Once a conversation opens or registers its PR with Firestorm, it can settle without setting a polling timer. The review watch observes failing checks on the current head, review findings, verified merge conflicts, and terminal PR status. A CI failure or terminal notice is queued at most once per repository, PR, head and event kind. Passing checks do not wake the owner. When all of an ordinary implementer's PRs are terminal, Firestorm closes the idle conversation with a durable completion record; bounded helpers receive a terminal notice and finish their assignment explicitly. Timers for unrelated work are unchanged.
+
 ## Scheduled wakes
 
 `firestorm_wake_in(seconds, reason, key?)` records a self-wake in SQLite and returns its ID, key, and UTC due time. Delays are clamped to 10 seconds–24 hours. Reusing a key in the same job replaces the pending wake; `firestorm_cancel_wake(key)` accepts either the key or the returned ID. A replacement has its own ID, so cancelling an old ID does not cancel the replacement.

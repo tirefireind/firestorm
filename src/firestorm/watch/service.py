@@ -58,6 +58,7 @@ from firestorm.watch.chit import ChitCli, ChitError, Frontier
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
 from firestorm.watch.config import (
     CHIT,
+    INGRESS_TRIGGER_PREFIX,
     LEDGER,
     MEND,
     REVIEW,
@@ -575,15 +576,17 @@ class WatchService:
             return result
         self._settled_primes.clear()
         reviewing = isinstance(self.work, Reviewing)
-        reason, triggers = None, ()
+        reason, triggers, webhook_pulls = None, (), frozenset()
         pulls, observation_error = None, None
         if reviewing:
             # On an already-due sweep, fence the observed revision before even reading a report
             # or deciding that the old reviewer has timed out. Reuse this poll for scheduling.
-            reason, triggers = await self._due(now, freed=bool(stopped))
+            reason, triggers, webhook_pulls = await self._due(now, freed=bool(stopped))
             if reason or self.bound.manifest_id != old_manifest:
                 try:
-                    pulls, result["collected"] = await self.work.observe(now, partial(self.source.poll, None, now))
+                    pulls, result["collected"] = await self.work.observe(
+                        now, partial(self.source.poll, None, now), hinted_pulls=webhook_pulls,
+                    )
                 except (ForgejoError, CheckoutError) as exc:
                     observation_error = exc
         result["collected"] += await self._collect(now)
@@ -594,7 +597,7 @@ class WatchService:
             result["agent_wakes_fired"] = fired
         self._observe_prime_duty(now, "unknown")
         if reason is None and (not reviewing or result["collected"]):
-            reason, triggers = await self._due(now, freed=bool(result["collected"]))
+            reason, triggers, webhook_pulls = await self._due(now, freed=bool(result["collected"]))
         if reason is None and needs_head and (self.job_id, "head") not in self.scheduler.waiting:
             reason = "scheduled_wake"
         if reason is None and stopped and self.conversation and state != DONE:
@@ -611,7 +614,9 @@ class WatchService:
                 if observation_error:
                     raise observation_error
                 if reviewing and pulls is None:
-                    pulls, retired = await self.work.observe(now, partial(self.source.poll, None, now))
+                    pulls, retired = await self.work.observe(
+                        now, partial(self.source.poll, None, now), hinted_pulls=webhook_pulls,
+                    )
                     result["collected"] += retired
                 # Before the sweep, so it reads the turn a release just changed.
                 released = self.work.release(now)
@@ -733,7 +738,7 @@ class WatchService:
             max_gap_s=45,
         )
 
-    async def _due(self, now: datetime, *, freed: bool) -> tuple[str | None, tuple[str, ...]]:
+    async def _due(self, now: datetime, *, freed: bool) -> tuple[str | None, tuple[str, ...], frozenset[int]]:
         triggers = self.web_store.take_watch_triggers(self.config.id)
         if self.config.trigger_bound:
             triggers = [
@@ -747,29 +752,41 @@ class WatchService:
                 detach = getattr(self.work, "compact_detached_head", None)
                 if self.conversation and detach:
                     await detach()
-            for item in sorted({item for trigger in triggers for item in trigger["retry"]}):
+            # A native hook's retry is a PR scope hint, not an operator request to
+            # retire the existing review case or to repeat a failed review.
+            for item in sorted(
+                {
+                    item
+                    for trigger in triggers
+                    if not trigger["source"].startswith(INGRESS_TRIGGER_PREFIX)
+                    for item in trigger["retry"]
+                }
+            ):
                 self.work.retire(item)
-            return "trigger:" + ",".join(sorted({trigger["source"] for trigger in triggers})), tuple(
-                trigger["id"] for trigger in triggers
+            source = "trigger:" + ",".join(sorted({trigger["source"] for trigger in triggers}))
+            hinted_pulls = frozenset(
+                item for trigger in triggers if trigger["source"].startswith(INGRESS_TRIGGER_PREFIX)
+                for item in trigger["retry"]
             )
+            return source, tuple(trigger["id"] for trigger in triggers), hinted_pulls
         if (
             self.conversation
             and not self.work.running()
             and self.web_store.conversation_wake_pending(self.job_id)
         ):
-            return "conversation_wake", ()
+            return "conversation_wake", (), frozenset()
         last = self.store.last_sweep(self.config.id)
         if last is None:
-            return "startup", ()
+            return "startup", (), frozenset()
         if self.config.interval_seconds and now - last >= timedelta(seconds=self.config.interval_seconds):
-            return "interval", ()
+            return "interval", (), frozenset()
         wants_replay = getattr(self.work, "wants_replay", None)
         if wants_replay and wants_replay(now, freed=freed):
-            return "flow_replay", ()
+            return "flow_replay", (), frozenset()
         # A slot freed while this job had work waiting: read the forge again before it starts.
         if self.backlog and freed:
-            return "slot_freed", ()
-        return None, ()
+            return "slot_freed", (), frozenset()
+        return None, (), frozenset()
 
     # -- starting an activation ---------------------------------------------
 

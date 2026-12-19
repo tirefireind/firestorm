@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import os
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -18,9 +19,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from firestorm.bundles.manifest import BundleError, build_stormfile
+from firestorm.bundles.manifest import BundleError, build_stormfile, install
 from firestorm.bundles.reconcile import reconcile_project_stormfile, reconcile_projects
-from firestorm.bundles.webhooks import WebhookBinding
+from firestorm.bundles.webhooks import WebhookBinding, find_webhook
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.store import Store
 from firestorm.watch import commands, webhook
@@ -167,6 +168,101 @@ def test_native_forgejo_signatures_commit_one_receipt(tmp_path: Path, monkeypatc
         with closing((reader := Store(tmp_path / "web.sqlite3", migrate=False)).db):
             [receipt] = _events(reader, "acme/repo")
             assert (receipt.id, receipt.payload) == (accepted.json()["event_id"], body)
+
+
+def test_source_stormfile_binds_forgejo_without_provisioning_the_web_secret(tmp_path: Path) -> None:
+    root = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
+    bundle = build_stormfile(root / ".firestorm" / "Stormfile")
+    bound, _ = find_webhook(bundle, project="arrdem/source", forge="https://git.tirefireind.us", name="forgejo")
+    assert (bound.verify, bound.credential) == ("hmac_sha256", "env:FIRESTORM_FORGEJO_WEBHOOK_SECRET")
+    with pytest.raises(BundleError, match="no FIRESTORM_AUTHOR_TOKEN"):
+        install(bundle, tmp_path, environ={})
+    assert install(bundle, tmp_path, environ={"FIRESTORM_AUTHOR_TOKEN": "author", "FIRESTORM_REVIEWER_TOKEN": "review"})
+
+
+@pytest.mark.parametrize(
+    ("event", "data", "pr", "wake_kind"),
+    [
+        ("pull_request_approved", {"number": 17}, 17, None),
+        ("pull_request_rejected", {"number": 17}, 17, "changes_requested"),
+        ("pull_request", {"number": 17, "action": "closed", "pull_request": {"merged": True}}, 17, "merged"),
+        ("pull_request", {"number": 17, "action": "closed", "pull_request": {"merged": False}}, 17, "closed"),
+        ("workflow_job_failure", {"run": {"event": "pull_request", "prettyref": "#17"}}, 17, "ci_failure"),
+        ("workflow_run_failure", {"run": {"event": "pull_request", "prettyref": "#17"}}, 17, "ci_failure"),
+        ("action_run_failure", {"run": {"event": "pull_request", "prettyref": "#17"}}, 17, "ci_failure"),
+        ("workflow_run_success", {"run": {"event": "push", "prettyref": "#17"}}, None, None),
+        ("status", {"context": "actions/test", "state": "failure"}, None, "ci_failure"),
+        ("status", {"context": "firestorm/ready", "state": "failure"}, None, "ignore"),
+        ("push", {"repository": {"full_name": "wrong/repo", "html_url": FORGE + "/wrong/repo"}}, None, "ignore"),
+    ],
+)
+def test_pinned_forgejo_policy_uses_native_wire_events(tmp_path, monkeypatch, event, data, pr, wake_kind):
+    project, instance = "acme/repo", tmp_path / "instance"
+    repo = {"full_name": project, "html_url": f"{FORGE}/{project}"}
+    raw = {**data, "run": {**data["run"], "repository": repo}} if "run" in data else {"repository": repo, **data}
+    stormfile = _stormfile(project, "hmac_sha256", "HOOK").replace(
+        'storm.function(":receive.star", "receive")',
+        'storm.function("//projects/firestorm/defs:forgejo_webhook.star", "receive_forgejo")',
+    ).replace('"repo": attr.repo()', '"repo": attr.repo(), "watch": attr.string()').replace(
+        'repo = repo)', 'repo = repo, watch = "review")',
+    )
+    root = tmp_path / "checkout"
+    _commit_project(root, f"{FORGE}/{project}.git", stormfile)
+    monkeypatch.delenv("HOOK", raising=False)
+    with closing((store := Store(tmp_path / "web.sqlite3")).db):
+        registered = store.add_project(path=str(root), stormfile_path="Stormfile")
+        # Reconciliation pins a reference, even before the operator provisions its secret.
+        outcome = reconcile_project_stormfile(registered, instance, web_store=store, environ={})
+        assert outcome["status"] == "installed", outcome.get("error")
+        store.register_bundle_job("review", "Review", f"forgejo:{project}", project=project, forge=FORGE)
+        body = json.dumps(raw).encode()
+        headers = {"X-Gitea-Event": event, "X-Gitea-Signature": hmac.new(b"secret", body, hashlib.sha256).hexdigest()}
+        with _console(instance, store) as client:
+            path = f"/api/webhooks/{project}/notice"
+            assert client.post(path, content=body, headers=headers).status_code == 503
+            monkeypatch.setenv("HOOK", "secret")
+            assert client.post(path, content=body, headers={"X-Gitea-Event": event}).status_code == 401
+            assert client.post(path, content=body, headers=headers).status_code == 202
+        [receipt] = _events(store, project)
+        assert json.loads(receipt.headers_json) == {"x-gitea-event": event}
+        assert (instance / "dispatch.wake").is_file()
+        assert not store.take_watch_triggers("review")  # Neither policy nor dispatch runs in HTTP ingress.
+        (instance / "dispatch.wake").unlink()
+        service = WebhookService(store, instance)
+        assert service.run_once() == [{"ingress_event": receipt.id, "status": "completed"}]
+        completion = json.loads(_events(store, project)[0].result_json)
+        if wake_kind == "ignore":
+            assert completion.get("ignored") and not store.take_watch_triggers("review")
+            assert not (instance / "dispatch.wake").exists()
+        else:
+            [trigger] = store.take_watch_triggers("review")
+            assert (trigger["source"], trigger["retry"]) == ("ingress:notice", [pr] if pr else [])
+            assert completion["wake"] == wake_kind
+            assert trigger["reason"] == (f"Verify PR status: {wake_kind}" if wake_kind else "Project webhook")
+            assert (instance / "dispatch.wake").is_file()
+        assert service.run_once() == []
+
+
+def test_webhook_effects_cannot_escape_project_or_partially_commit(tmp_path, monkeypatch):
+    instance = tmp_path / "instance"
+    monkeypatch.setenv("HOOK", "secret")
+    project = "acme/repo"
+    flow = '''
+def receive(ctx):
+    ctx.actions.trigger_watch("same-repo")
+    ctx.actions.wake_pr_owner("other-forge", "ci_failure", pr = 17)
+    ctx.actions.done({})
+'''
+    with closing((store := Store(tmp_path / "web.sqlite3")).db):
+        _install(tmp_path / "checkout", instance, store, project, "bearer", "HOOK", "secret", implementation=flow)
+        for name, forge in (("same-repo", FORGE), ("other-forge", "https://another.test")):
+            store.register_bundle_job(name, name, f"forgejo:{project}", project=project, forge=forge)
+        with _console(instance, store) as client:
+            response = client.post(f"/api/webhooks/{project}/notice", headers={"Authorization": "Bearer secret"})
+        assert response.status_code == 202
+        assert WebhookService(store, instance).run_once()[0]["status"] == "failed"
+        assert "bound project and forge" in _events(store, project)[0].failure
+        assert not store.take_watch_triggers("same-repo") and not store.take_watch_triggers("other-forge")
 
 
 @pytest.mark.parametrize(

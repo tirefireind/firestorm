@@ -813,16 +813,20 @@ def watch_routes(
         except ValueError:
             payload = {}
         event = request.headers.get("x-forgejo-event") or request.headers.get("x-gitea-event")
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "invalid watch trigger"}, status_code=400)
         source = f"webhook:{event}"[:64] if event else str(payload.get("source") or "api")[:64]
         reason = str(payload.get("reason") or "")[:300] if isinstance(payload, dict) else ""
         # A forge webhook has no `retry`; only a deliberate caller sends one.
         retry = payload.get("retry") if isinstance(payload, dict) and not event else None
+        current = runtime()
         try:
-            result = runtime().store.submit_watch_trigger(
+            result = current.store.submit_watch_trigger(
                 request.path_params["watch_id"], source=source, reason=reason, retry=retry
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400 if str(exc) == "invalid watch trigger" else 404)
+        commands.wake_dispatcher(current.driver_path.parent if current.driver_path else None)
         return JSONResponse({"ok": True, **result}, status_code=202)
 
     def status(watch_id: str) -> dict[str, Any] | None:

@@ -355,7 +355,7 @@ on the server. After landing, perform these steps on the director host:
 curl -X POST http://<console>/api/watches/<id>/trigger -d '{"source":"cli","reason":"marge merged #1201"}'
 ```
 
-The dispatcher sweeps on its next tick. Requests that arrive before it does coalesce into one sweep. The endpoint also accepts a Forgejo webhook delivery as is; point a repository webhook at it to review on push instead of on the next interval.
+A successful trigger wakes the dispatcher immediately. Requests that arrive before the sweep are handled together. Existing hooks pointed at a single watch still work; use the repository-level endpoint below for new Forgejo hooks.
 
 Set `FIRESTORM_WATCH_SECRET` in the web console's environment to require either `Authorization: Bearer <secret>` or a webhook HMAC (`X-Forgejo-Signature` / `X-Gitea-Signature`). The console's "Sweep now" button sends neither, so it stops working once a secret is set.
 
@@ -367,9 +367,15 @@ curl -X POST http://<console>/api/watches/<id>/trigger -d '{"source":"cli","retr
 
 The given-up attempts stay on record as `retired` and stop counting against the head. A posted verdict is never retried, and a webhook delivery cannot carry `retry`.
 
+### Native Forgejo hooks
+
+For `arrdem/source`, `.firestorm/Stormfile` binds `POST /api/webhooks/arrdem/source/forgejo` to the packaged Forgejo Starlark flow. Set `FIRESTORM_FORGEJO_WEBHOOK_SECRET` in the web console's environment (for the review instance, `~/.config/firestorm/firestorm-review.env`). Deploy the console and reload the proxy; this exact POST uses HMAC rather than browser SSO. In Forgejo, configure a **Forgejo** JSON repository hook at `https://firestorm.tirefireind.us/api/webhooks/arrdem/source/forgejo` with the same secret. Select pull requests, PR reviews and comments, commit statuses, Actions job/run events where offered, and pushes.
+
+The Starlark flow matches the signed repository (under `run` for native Forgejo Actions deliveries) to the bound project and requests a review sweep. A PR number scopes the request without retiring a review case. The review watch verifies CI, review and terminal status against Forgejo before waking an owner; repeated deliveries do not repeat a wake. The scheduled sweep remains a fallback for missed deliveries.
+
 ### Project webhook sources
 
-To receive a delivery as an event instead of requesting a watch sweep, declare a webhook trigger on a completion-only Starlark target with a concrete `repo`:
+To receive a delivery as an event, declare a webhook trigger on a completion-only Starlark target with a concrete `repo`:
 
 ```starlark
 hook = source.webhook(
@@ -387,7 +393,11 @@ The path must name the target's repository and the source. Only the registered p
 - `hmac_sha256`: send `X-Hub-Signature-256: sha256=<hex>` or the raw hex in `X-Forgejo-Signature` / `X-Gitea-Signature`. Sign the exact request bytes. Native Forgejo deliveries can send all three headers together; every supplied alias must verify.
 - `bearer`: send `Authorization: Bearer <secret>`.
 
-`202` returns an `event_id` only after the raw body (at most 1 MiB) is committed. The dispatcher picks up pending receipts even after restart, using the bundle pinned at acceptance. In Starlark, `ctx.event` includes `kind = "webhook"`, `source`, `key` (the event ID as a string), `observed_at`, `manifest_id`, and `payload`. `payload_encoding` is `json` for decoded JSON or `base64` for other bodies. The flow may call only `ctx.actions.done` once; success or failure is recorded on the ingress row. A new authenticated POST, including a caller retry, is a new receipt.
+Webhook-only secrets are resolved by the console on receipt, not at reconciliation. An unset secret does not block installation; the endpoint returns `503` until provisioned.
+
+`202` returns an `event_id` only after the raw body (at most 1 MiB) is committed. Dispatch evaluates the receipt using the bundle pinned at acceptance. In Starlark, `ctx.event` includes `kind = "webhook"`, `project`, `forge`, `source`, `key` (the event ID as a string), `observed_at`, `manifest_id`, `payload`, and `headers` (bounded event-type headers only, not credentials). `payload_encoding` is `json` for decoded JSON or `base64` for other bodies.
+
+An ingress flow calls `ctx.actions.done` once and cannot start actors or publish. It can request `ctx.actions.trigger_watch(watch, retry=[])` for a watch in its project, or `ctx.actions.wake_pr_owner(watch, event_kind, pr=None)` through a review watch in its project. The latter asks the watch to verify the PR outcome, not to deliver a message from webhook data. Scoped requests are committed together with the completion; owner notices are deduplicated after live verification. A new authenticated POST, including a caller retry, is a new receipt.
 
 ### From another agent
 

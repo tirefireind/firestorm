@@ -71,6 +71,7 @@ ROLE_BY_KIND = {REVIEW: "critic", MEND: "mender", LEDGER: "mender", CHIT: None, 
 #: The roles each kind starts besides its first: a supervisor's implementers are menders on its tasks.
 OTHER_ROLES_BY_KIND = {SUPERVISE: ("mender",)}
 TRACKER_BY_KIND = {REVIEW: "forgejo", MEND: "midden", LEDGER: "sinbin", CHIT: "chit", SUPERVISE: "goal"}
+INGRESS_TRIGGER_PREFIX = "ingress:"
 SKILL_BY_KIND = {
     REVIEW: ".claude/skills/pr-review/SKILL.md",
     MEND: ".claude/skills/test-repair/SKILL.md",

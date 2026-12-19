@@ -276,7 +276,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		{
 			name: "firestorm_wake_in", operation: "wake-in", label: "Schedule a wake",
-			description: "Schedule a durable follow-up to this agent in 10 seconds to 24 hours. Returns immediately; settle normally while waiting. Reuse a key to replace its pending timer in this job.",
+			description: "Schedule a durable follow-up in 10 seconds to 24 hours; reuse a key to replace its timer. Do not poll a registered PR with this tool: Firestorm follows CI failures, review findings, conflicts, and merge/close. Settle normally while waiting.",
 			properties: { seconds: { type: "number", description: "Delay in seconds (clamped to 10–86400)" },
 				reason: stringField("What to follow up on when woken"), key: stringField("Optional replacement key") },
 			required: ["seconds", "reason"],

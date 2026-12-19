@@ -36,6 +36,7 @@ from firestorm.watch.config import (
 )
 from firestorm.watch.finding_similarity import FindingEmbeddings, extract_findings
 from firestorm.watch.forgejo import (
+    ANNOTATIONS,
     STATUS_DESCRIPTION_LIMIT,
     ForgejoError,
     ForgejoMergeNeedsUpdate,
@@ -274,12 +275,12 @@ class Reviewing:
             return False  # Without proof, this head still needs review.
 
     async def observe(
-        self, now: datetime, poll: SnapshotPoll[PullRequest],
+        self, now: datetime, poll: SnapshotPoll[PullRequest], *, hinted_pulls: frozenset[int] = frozenset(),
     ) -> tuple[list[PullRequest], list[dict[str, Any]]]:
         _, pulls = read_snapshot(poll)
         self.cases.observe_pr_heads(self.config.id, self.config.forgejo_url, self.config.repo, pulls, now)
         opened = {pr.number: pr for pr in pulls}
-        closed = self._observe_closed_pulls(opened, now)
+        closed = self._observe_closed_pulls(opened, now, hinted_pulls=hinted_pulls)
         return pulls, await self._reconcile_reviews(opened, now, closed=closed)
 
     async def _reconcile_reviews(
@@ -495,6 +496,8 @@ class Reviewing:
             )
             if pr.number in rebased:
                 continue  # Do not review, merge or recover publication for the head we just replaced.
+            if pr.number not in changed:
+                self._observe_owner_ci(pr, now, contexts if raw_reviews is not None else None)
             recovering = run and run.state == "running" and self.workflows.publication(run, reviews)
             ready_state = None
             if not recovering and not self.config.dry_run and pr.head_sha:
@@ -1221,13 +1224,62 @@ class Reviewing:
         self._record_auto_merge(live, now, method=config.auto_merge_method)
         return True
 
+    def _observe_owner_ci(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        contexts: list[dict[str, str]] | None,
+    ) -> None:
+        config, web = self.config, self.service.web_store
+        if config.dry_run or not pr.head_sha or pr.base_repo != config.repo or pr.head_repo != config.repo:
+            return
+        owner = web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
+        conversation = web.conversation_for_job(owner.owner_job_id) if owner else None
+        if not conversation or conversation["state"] not in ("running", storms.PAUSED, "needs_owner"):
+            return
+        if web.has_pr_ci_wake(config.repo_key, pr):
+            return
+        try:
+            if contexts is None:
+                _, contexts = self.forgejo.ci(pr.head_sha)
+            failed = [
+                row
+                for row in contexts
+                if (
+                    row["status"] in ("failure", "error")
+                    and not row["context"].startswith("firestorm/")
+                    and row["context"] not in ANNOTATIONS
+                )
+            ]
+            if not failed:
+                return
+            # A delayed hook or an in-flight sweep must not wake someone for a replaced head.
+            live = self.forgejo.pull(pr.number)
+        except ForgejoError:
+            log.warning("%s could not verify CI for owned PR #%s", config.id, pr.number)
+            return
+        if live.state != "open" or live.merged or live.head_sha != pr.head_sha:
+            return
+        self.repairs.observe_owner(live)
+        checks = ", ".join(
+            f"{' '.join(row['context'].split())[:120] or '(unnamed check)'} ({row['status']})" for row in failed[:5]
+        )
+        if len(failed) > 5:
+            checks += f", +{len(failed) - 5} more"
+        runs = failed_action_runs(config.forgejo_url, config.repo, failed, states=("failure", "error"))
+        if runs:
+            checks += "; Forgejo Actions runs: " + ", ".join(f"#{run}" for run in runs[:5])
+        summary = f"CI failed on {config.repo} PR #{pr.number} at {pr.head_sha[:12]}: {checks}."
+        if web.record_pr_ci_wake(config.repo_key, live, summary, watch_id=config.id, now=now):
+            commands.wake_dispatcher(self.service.instance_root)
+
     def _record_auto_merge(self, pr: PullRequest, now: datetime, *, method: str) -> None:
         config = self.config
         record_host_merge(self.service.web_store.topics, config, self.forgejo, pr, now, method=method)
         self.cases.record_review_merge(config.id, pr, now, method=method)
         self._host_merges[pr.number] = pr
         self.service.notify_review_merge(pr)
-        self.repairs.observe_owner(replace(pr, state="closed", merged=True))
+        self.repairs.observe_owner(replace(pr, state="closed", merged=True), now=now)
 
     def _apply_host_merges(self, opened: dict[int, PullRequest]) -> set[int]:
         """Overlay confirmed local landings only; don't use them to admit actors."""
@@ -1263,13 +1315,16 @@ class Reviewing:
                     changed.add(pr.number)
         return changed
 
-    def _observe_closed_pulls(self, opened: dict[int, PullRequest], now: datetime) -> dict[int, PullRequest]:
+    def _observe_closed_pulls(
+        self, opened: dict[int, PullRequest], now: datetime, *, hinted_pulls: frozenset[int],
+    ) -> dict[int, PullRequest]:
         config = self.config
         watch_id, topics = config.id, self.service.web_store.topics
         previous = {row.pr for row in self.cases.q.observations(watch_id=watch_id)}
         pending = topics.pending_pr_merges(config.forgejo_url, config.repo)
         closed = {}
-        for number in sorted((previous | pending) - opened.keys()):
+        owned = {row.pr_number for row in self.service.web_store.q.open_owned_prs(repo=config.repo_key)}
+        for number in sorted((previous | pending | owned | hinted_pulls) - opened.keys()):
             try:
                 pr = self.forgejo.pull(number)
             except ForgejoError as exc:
@@ -1278,7 +1333,7 @@ class Reviewing:
                 continue
             if pr.state != "open" or pr.merged:
                 closed[number] = pr
-            self.repairs.observe_owner(pr)
+            self.repairs.observe_owner(pr, now=now)
             if pr.merged:
                 topics.pr_merged(config.forgejo_url, config.repo, pr, now, watch_id=watch_id)
                 self.cases.record_review_merge(watch_id, pr, now)
