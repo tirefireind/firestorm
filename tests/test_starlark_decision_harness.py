@@ -29,11 +29,12 @@ def applied(tmp_path_factory):
             # The three mend targets share an adapter and should point to the same hook.
             key = (target["adapter"], name)
             assert hooks.setdefault(key, reference) == reference
-    assert hooks.keys() == {
+    assert set(hooks) == {
         ("review", "turn"),
         ("review", "turn_baseline"),
         ("review", "turn_compat"),
         ("review", "review_sweep"),
+        ("review", "review_continuation"),
         ("review", "landing"),
         ("review", "review_status"),
         ("review", "verdicts_at_head"),

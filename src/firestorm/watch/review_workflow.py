@@ -233,14 +233,17 @@ class ReviewWorkflow:
             if (not required or json.loads(row.event_json).get("acceptance_required")) and self._matches(pr, row)
         ), None)
 
-    def acceptance_state(self, pr: PullRequest) -> str:
+    def acceptance_verdict(self, pr: PullRequest) -> str | None:
         run = self.run(pr)
         if run and run.base_sha == pr.base_sha:
             result = json.loads(run.result_json or "{}")
             if result.get("acceptance_live"):
-                verdict = (result.get("acceptance") or {}).get("acceptance_verdict")
-                return {"accepted": "success", "rejected": "failure"}.get(verdict, "pending")
-        return "pending"
+                return (result.get("acceptance") or {}).get("acceptance_verdict")
+        return None
+
+    def acceptance_state(self, pr: PullRequest) -> str:
+        # Compatibility view for the protected-landing chart ABI.
+        return {"accepted": "success", "rejected": "failure"}.get(self.acceptance_verdict(pr), "pending")
 
     def begin_sweep(self, now: datetime) -> None:
         cases = self.review.cases

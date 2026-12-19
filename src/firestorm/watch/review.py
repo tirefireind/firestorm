@@ -57,17 +57,29 @@ from firestorm.watch.policy import (
     decide,
     hold,
     observe_review,
-    review_status,
     review_sweep_observation,
     review_sweep_path,
     scope,
     sweep_effect,
     unavailable_offer_trace,
-    verdicts_at_head,
 )
 from firestorm.watch.pr_outcomes import record_host_merge
 from firestorm.watch.rebase import SHA, HostAutoRebase, shares_open_branch, supervisor_rebase_allowed
-from firestorm.watch.review_publication import FINISH_STATES, PUBLICATION, PublicationPolicy, compatibility_policy
+from firestorm.watch.review_continuation import (
+    Continuation,
+    MergeOutcome,
+    MergeReceipt,
+    Readiness,
+    checked_ci,
+)
+from firestorm.watch.review_continuation import compatibility_policy as compatibility_continuation
+from firestorm.watch.review_publication import (
+    FINISH_STATES,
+    PUBLICATION,
+    PublicationPolicy,
+    compatibility_policy,
+    settlement_fault,
+)
 from firestorm.watch.review_publication import load as load_publication
 from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs, conflict_approval, recorded_rebase_conflict
 from firestorm.watch.review_snapshot import (
@@ -383,12 +395,26 @@ class Reviewing:
             getattr(bound, "turn_baseline_chart", None),
         )
 
-    def _turn_trace(self, pr: PullRequest | None, now: datetime, phase: str) -> Callable[[DecisionTrace], None]:
+    @staticmethod
+    def _capture_selection_turn(receipts: list[dict], phase: str, trace: DecisionTrace) -> None:
+        if trace.observation_json is not None:
+            receipts.append({"phase": phase, "decision": json.loads(trace.observation_json)})
+
+    def _turn_trace(
+        self,
+        pr: PullRequest | None,
+        now: datetime,
+        phase: str,
+        *,
+        selection_turns: list[dict] | None = None,
+    ) -> Callable[[DecisionTrace], None]:
         target = self.service.bound.target or {}
         chart = self.service.bound.turn_chart
         manifest_id = getattr(self.service.bound, "manifest_id", None)
 
         def record(trace: DecisionTrace) -> None:
+            if selection_turns is not None:
+                self._capture_selection_turn(selection_turns, phase, trace)
             slot = (
                 "review_sweep"
                 if phase in {"review_sweep", "review_sweep_grant", "review_select"}
@@ -410,7 +436,14 @@ class Reviewing:
 
         return record
 
-    def _review_scope(self, pr: PullRequest, now: datetime, *, phase: str) -> Decision | None:
+    def _review_scope(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        *,
+        phase: str,
+        selection_turns: list[dict] | None = None,
+    ) -> Decision | None:
         return scope(
             pr,
             now=now,
@@ -419,7 +452,7 @@ class Reviewing:
             active_hold=self.cases.pull_held(self.config.repo_key, pr.number),
             intake={"circuit_paused": self.repairs.circuit_open(pr)},
             compat=getattr(self.service.bound, "turn_compat_chart", None),
-            observe=self._turn_trace(pr, now, phase),
+            observe=self._turn_trace(pr, now, phase, selection_turns=selection_turns),
         )
 
     def _admit_review_offer(
@@ -523,6 +556,7 @@ class Reviewing:
         grant: bool = False,
         read: Callable[..., Any] | None = None,
         sweep_paths: dict[int, dict] | None = None,
+        selection_turns: list[dict] | None = None,
     ) -> tuple[Decision, list[Review] | None, dict[str, Any]]:
         """Run the pinned read effects on one immutable head/base observation."""
         pr, now = replay.pr, replay.now
@@ -605,7 +639,12 @@ class Reviewing:
             owner_can_repair=bool(replay.owner and self.service.web_store.is_pr_repair_owner(replay.owner)),
             **continuation,
         )
-        record = self._turn_trace(pr, now, "review_observe_grant" if grant else "review_observe")
+        record = self._turn_trace(
+            pr,
+            now,
+            "review_observe_grant" if grant else "review_observe",
+            selection_turns=selection_turns,
+        )
         while True:
             action, gate, managed = observe_review(
                 pr,
@@ -640,6 +679,9 @@ class Reviewing:
             for child in replay.pulls
         ) if integration_branch else 0
         requested = any(row.pr == pr.number for row in self.cases.open_review_requests(self.config.id))
+        observe_turn = self._turn_trace(pr, now, "review_turn_grant") if grant else None
+        if selection_turns is not None:
+            observe_turn = partial(self._capture_selection_turn, selection_turns, "turn")
         decision = decide(
             pr,
             reviews,
@@ -657,12 +699,19 @@ class Reviewing:
             chart=chart,
             intake=intake,
             compat=compat,
-            observe=self._turn_trace(pr, now, "review_turn_grant") if grant else None,
+            observe=observe_turn,
         )
         return decision, reviews, intake
 
     def _select_review_offers(
-        self, offers: list[Request], now: datetime, *, sweep_paths: dict, offer_pulls: dict,
+        self,
+        offers: list[Request],
+        now: datetime,
+        *,
+        sweep_paths: dict,
+        offer_pulls: dict,
+        admissions: dict,
+        selection_turns: dict,
     ) -> list[Request]:
         chart = getattr(self.service.bound, "review_sweep_chart", None)
         if chart is None or not (offers or sweep_paths):
@@ -673,9 +722,15 @@ class Reviewing:
             result = sweep_effect(
                 chart, "select_review",
                 {"candidates": [{"key": item.key, "requested": item.requested} for item in offers]},
-                lambda trace: record(trace.with_evidence(
-                    sweep_receipt_version=REVIEW_SWEEP_RECEIPT_VERSION, sweep_paths=sweep_paths, offer_pulls=offer_pulls,
-                )),
+                lambda trace: record(
+                    trace.with_evidence(
+                        sweep_receipt_version=REVIEW_SWEEP_RECEIPT_VERSION,
+                        sweep_paths=sweep_paths,
+                        offer_pulls=offer_pulls,
+                        admissions=admissions,
+                        selection_turns=selection_turns,
+                    )
+                ),
             )
         except Exception:
             # A same-head offer from the previous sweep is no longer authorized.
@@ -706,31 +761,47 @@ class Reviewing:
         rebased, approved_conflicts = set(), set()
         acceptance_required = self.workflows.requires_acceptance()
         sweep_paths: dict[int, dict] = {}
+        admissions: dict[int, dict] = {}
+        selection_turns: dict[int, list[dict]] = {}
+        capture_turns = getattr(self.service.bound, "review_sweep_chart", None) is not None
         for pr in pulls:
-            gate = self._review_scope(pr, now, phase="scope")
+            upstream = selection_turns.setdefault(pr.number, []) if capture_turns else None
+            gate = self._review_scope(pr, now, phase="scope", selection_turns=upstream)
             owner = self.repairs.observe_owner(pr) if gate is None else None
             replay = _ReviewEvidence(self, pr, pulls, branches, restacks, owner, now)
-            decision, current_reviews, intake = self._review_evidence(replay, authors, gate, sweep_paths=sweep_paths)
+            decision, current_reviews, intake = self._review_evidence(
+                replay,
+                authors,
+                gate,
+                sweep_paths=sweep_paths,
+                selection_turns=upstream,
+            )
             observed = current_reviews is not None
             reviews, ci_state, contexts = current_reviews or [], replay.ci_state, replay.checks or []
             if replay.rebased:
                 rebased.add(pr.number)
             if replay.repair_queued:
                 approved_conflicts.add(pr.number)
-            run = None if replay.rebased else self.workflows.run(pr)
-            state = self._observed_review_state(pr, reviews, run) if observed else None
+            run = None if pr.number in rebased else self.workflows.run(pr)
+            offer_inputs: dict[str, Any] = {"steps": []}
+            continuation = self._continuation(pr, now, "sweep", offer_inputs=offer_inputs if capture_turns else None)
+            state = self._observed_review_state(continuation, reviews, run, stage="sweep") if observed else None
             handoff = None
             if observed and state is None and not run and decision.dispatch:
+                # Only the established host handoff can supply this approval.
+                offer_inputs["handoff_policy"] = None
                 handoff = self.auto_rebase.carried_approval(pr, branches, now)
                 if handoff:
                     state = "success"
                     decision = Decision("director", handoff)
-            if (
-                acceptance_required
-                and state == "success"
-                and decision.turn == "director"
-                and (not run or run.state in ("running", "held"))
-            ):
+            acceptance_turn = continuation.decide(
+                "acceptance_turn",
+                required=acceptance_required,
+                review=state,
+                turn=decision.turn,
+                run=run.state if run else None,
+            )
+            if acceptance_turn == "offer_acceptance":
                 decision = Decision("reviewer", "technical approval is awaiting acceptance", dispatch=True)
             observations.append(
                 {
@@ -745,70 +816,81 @@ class Reviewing:
                     "target_scope": target_scope(getattr(self.service.bound, "target", None)),
                 }
             )
+            recovering = run and run.state == "running" and self.workflows.publication(run, reviews)
+            entry = continuation.decide(
+                "entry",
+                observed=observed,
+                recovering=bool(recovering),
+                rebased=pr.number in rebased,
+                has_review_evidence=bool(
+                    state or reviews or acceptance_required or self._projected(pr, REVIEW_CONTEXT)
+                ),
+                previous_ready=bool(self._projected(pr, READY_CONTEXT)),
+            )
             if pr.number in rebased:
-                continue  # Do not review, merge or recover publication for the head we just replaced.
+                continue  # This head no longer has effect authority, regardless of the pin.
             if pr.number not in changed:
                 self._observe_owner_ci(pr, now, replay.checks)
-            recovering = run and run.state == "running" and self.workflows.publication(run, reviews)
-            ready_state = None
-            if not recovering and not self.config.dry_run and pr.head_sha:
-                if observed:
-                    if state or reviews or acceptance_required or self._projected(pr, REVIEW_CONTEXT):
-                        ready_state = self._project_readiness(
-                            pr, now, state or "pending", contexts, handoff=handoff, reviews=reviews
-                        )
-                elif self._projected(pr, READY_CONTEXT):
-                    # Holds stop work, not revocation of a previously published green status.
-                    self._project_readiness(pr, now, "pending", None)
-            merged = False
-            landing = self.service.bound.landing_chart if self.config.trigger_bound else None
-            if pr.base_ref in ("trunk", self.config.trusted_ref) and landing is not None:
-                landed = self.landing.consider(
+            readiness = Readiness()
+            if entry == "project" and observed and not recovering:
+                readiness = self._project_readiness(
                     pr,
-                    landing,
                     now,
-                    handoff=handoff is not None or bool(recovering),
-                    opened=pulls,
+                    state or "pending",
+                    contexts,
+                    handoff=handoff,
+                    reviews=reviews,
+                    continuation=continuation,
                 )
-                if landed is not None:
-                    self._record_auto_merge(landed, now, method="squash")
-                    merged = True
-            elif ready_state == "success":
-                try:
-                    merged = self._maybe_auto_merge(pr, now, ready=ready_state, handoff=handoff)
-                except ForgejoMergeNeedsUpdate:
-                    shared_branch = shares_open_branch(pr, pulls)
-                    replay_eligible = (gate is None and self.auto_rebase.eligible(pr, branches, now)
-                                       and not self._awaiting_rebase(pr, restacks, managed=False))
-                    can_rebase = replay_eligible and not shared_branch
-                    # This is evidence from the ordinary, fenced merge attempt,
-                    # not a guess based on CI or the base advancing.
-                    if can_rebase and self.auto_rebase.attempt(pr, branches, now):
-                        rebased.add(pr.number)
-                        observations[-1].update(
-                            turn="author", reason="Forgejo required an update; waiting for the rebased head",
-                            trace=None,
-                        )
-                        continue
-                    if (
-                        replay_eligible and shared_branch
-                        and not self._automatic_restack_available(pr, restacks, git_conflict=False)
-                    ):
-                        self._record_rebase_blocker(pr, pulls, shared_branch=True, owner=owner, now=now)
-                except ForgejoMergeRebaseConflict as exc:
-                    can_rebase = (
-                        gate is None and not shares_open_branch(pr, pulls)
-                        and self.auto_rebase.eligible(pr, branches, now)
-                        and not self._awaiting_rebase(pr, restacks, managed=False)
+            elif entry == "revoke" and not recovering:
+                readiness = self._project_readiness(pr, now, "pending", None, continuation=continuation)
+            merged, rejection_phase, rejection = self._continue_landing(
+                continuation,
+                readiness,
+                handoff=handoff,
+                recovering=bool(recovering),
+                opened=pulls,
+            )
+            if rejection_phase == "needs_update":
+                shared_branch = shares_open_branch(pr, pulls)
+                replay_eligible = (
+                    gate is None
+                    and self.auto_rebase.eligible(pr, branches, now)
+                    and not self._awaiting_rebase(pr, restacks, managed=False)
+                )
+                can_rebase = replay_eligible and not shared_branch
+                # This is evidence from the ordinary, fenced merge attempt,
+                # not a guess based on CI or the base advancing.
+                if can_rebase and self.auto_rebase.attempt(pr, branches, now):
+                    rebased.add(pr.number)
+                    observations[-1].update(
+                        turn="author",
+                        reason="Forgejo required an update; waiting for the rebased head",
+                        trace=None,
                     )
-                    if can_rebase and owner and route_verified_merge_conflict(self, pr, exc, owner, branches, now):
-                        approved_conflicts.add(pr.number)
-                        observations[-1].update(
-                            turn="author", reason="Approved pull request conflicts with its integration base; needs rebase",
-                            trace=None,
-                        )
-                        continue
-                    log.warning("%s could not auto-merge #%s into %s: %s", watch_id, pr.number, pr.base_ref, exc)
+                    continue
+                if (
+                    replay_eligible
+                    and shared_branch
+                    and not self._automatic_restack_available(pr, restacks, git_conflict=False)
+                ):
+                    self._record_rebase_blocker(pr, pulls, shared_branch=True, owner=owner, now=now)
+            elif rejection_phase == "merge_conflict" and rejection is not None:
+                can_rebase = (
+                    gate is None
+                    and not shares_open_branch(pr, pulls)
+                    and self.auto_rebase.eligible(pr, branches, now)
+                    and not self._awaiting_rebase(pr, restacks, managed=False)
+                )
+                if can_rebase and owner and route_verified_merge_conflict(self, pr, rejection, owner, branches, now):
+                    approved_conflicts.add(pr.number)
+                    observations[-1].update(
+                        turn="author",
+                        reason="Approved pull request conflicts with its integration base; needs rebase",
+                        trace=None,
+                    )
+                    continue
+                log.warning("%s could not auto-merge #%s into %s: %s", watch_id, pr.number, pr.base_ref, rejection)
             if merged:
                 # Use the confirmed landing immediately, not the stale poll that started this sweep.
                 changed.update(self._apply_host_merges(opened))
@@ -818,6 +900,12 @@ class Reviewing:
                 offered = self._admit_review_offer(
                     pr, now, intake, decision, phase="review_offer", recovering=bool(recovering)
                 )
+                if offered.trace is not None:
+                    admissions[pr.number] = {
+                        "decision": json.loads(offered.trace.observation_json),
+                        "direct": False,
+                        "continuation": offer_inputs,
+                    }
                 if not offered.dispatch:
                     observations[-1].update(turn=offered.turn, reason=offered.reason)
                 # An existing run can consume settled futures and publish even when
@@ -869,9 +957,18 @@ class Reviewing:
                     self.cases.note(watch_id, pr.number, str(exc)[:300])
             elif offered.dispatch:
                 request = self._request(*args)
+                if pr.number in admissions:
+                    admissions[pr.number]["direct"] = True
                 offers.append(request)
                 offer_pulls[request.key] = pr.number
-        offers = self._select_review_offers(offers, now, sweep_paths=sweep_paths, offer_pulls=offer_pulls)
+        offers = self._select_review_offers(
+            offers,
+            now,
+            sweep_paths=sweep_paths,
+            offer_pulls=offer_pulls,
+            admissions=admissions,
+            selection_turns=selection_turns,
+        )
         selected = {request.key for request in offers}
         pending_reviews = {case.pr for case in self.running()}
         for pr, *_ in ready:
@@ -1346,7 +1443,7 @@ class Reviewing:
         )
         if reason:
             return {"activation_id": None, "reason": reason}
-        self._project_readiness(pr, now, "pending", contexts)
+        self._project_readiness(pr, now, "pending", contexts, detail=pr)
         return {"activation_id": activation_id, "reason": f"review started in slot {slot}"}
 
     # -- commit statuses ----------------------------------------------------
@@ -1397,7 +1494,7 @@ class Reviewing:
         )
         return True
 
-    def _observed_review_state(self, pr: PullRequest, reviews: list[Review], run: Any) -> str | None:
+    def _review_case_state(self, pr: PullRequest, run: Any) -> str | None:
         # Reconcile using the current snapshot, not a possibly stale projection. Native
         # reviews are independent evidence; no-verdict outcomes are durable locally.
         result = json.loads(run.result_json or "{}") if run else {}
@@ -1411,13 +1508,52 @@ class Reviewing:
         latest = self.cases.q.latest_review_case_at_head(watch_id=self.config.id, pr=pr.number, head_sha=pr.head_sha)
         if not run and latest and latest.state == "no_verdict" and pr.base_ref == latest.base_ref:
             return "error"
-        if reviews:
-            verdict = verdicts_at_head(reviews, pr.head_sha, frozenset()).get(self.config.login)
-            if verdict:
-                return "success" if verdict.state == "APPROVED" else "failure"
         if latest and latest.state == "running" and pr.base_ref == latest.base_ref:
             return "pending"
         return None
+
+    def _observed_review_state(
+        self,
+        continuation: Continuation,
+        reviews: list[Review],
+        run: Any,
+        *,
+        stage: str,
+    ) -> str | None:
+        state = self._review_case_state(continuation.pr, run)
+        if state != "error" and reviews:
+            verdict = continuation.select_verdict(reviews, self.config.login, stage=stage)
+            if verdict:
+                return "success" if verdict.state == "APPROVED" else "failure"
+        return state
+
+    def _continuation(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        origin: str,
+        *,
+        entity: str | None = None,
+        publication: PublicationPolicy | None = None,
+        acceptance_required: bool = False,
+        offer_inputs: dict[str, Any] | None = None,
+    ) -> Continuation:
+        if publication is None:
+            pin = getattr(self.service.bound, "review_continuation", None)
+            target = getattr(self.service.bound, "target", None)
+        else:
+            pin, target = publication.continuation, publication.target
+        return Continuation(
+            self,
+            pin or compatibility_continuation(),
+            pr,
+            now,
+            origin,
+            entity or f"pr:{pr.number}",
+            acceptance_required,
+            target=target,
+            offer_inputs=offer_inputs,
+        )
 
     def _project_readiness(
         self,
@@ -1428,59 +1564,176 @@ class Reviewing:
         *,
         handoff: str | None = None,
         reviews: list[Review] | None = None,
-    ) -> str | None:
-        if self.config.dry_run or not pr.head_sha:
-            return None
+        continuation: Continuation | None = None,
+        detail: PullRequest | None = None,
+    ) -> Readiness:
+        if self.config.dry_run or not pr.head_sha or pr.base_repo != self.config.repo:
+            return Readiness()
+        try:
+            live = detail if detail is not None else self.forgejo.pull(pr.number)
+        except ForgejoError:
+            # The technical verdict can still be projected, but not green readiness.
+            live = replace(pr, mergeable=None)
+        if (live.head_sha, live.base_ref, live.base_repo) != (pr.head_sha, pr.base_ref, pr.base_repo):
+            return Readiness()
+        pr = live
+        continuation = replace(continuation, pr=pr) if continuation else self._continuation(pr, now, "dispatch")
         if reviews is None:
             try:
                 reviews = self.forgejo.reviews(pr.number)
             except ForgejoError:
-                # Never assert success after losing the independent review evidence.
                 reviews = []
                 review, handoff = "pending", None
-        ci = ci_verdict(contexts or [])
+        checks = tuple(continuation.checks(contexts))
+        ci = checked_ci(contexts or [], ci_verdict(contexts or []), checks)
         acceptance = next((row["status"] for row in contexts or () if row["context"] == ACCEPTANCE_CONTEXT), None)
-        if self.workflows.requires_acceptance():
-            # The absence of a Forgejo status is opt-out *only* when the trusted flow did not opt in.
-            # A prior green status on this commit can also belong to a different base or PR.
-            acceptance = self.workflows.acceptance_state(pr)
-            description = {"success": "Accepted", "failure": "Acceptance rejected", "pending": "Waiting for acceptance"}
-            if not self._project(pr, now, ACCEPTANCE_CONTEXT, acceptance, description[acceptance], contexts=contexts):
-                acceptance = "pending"
-        projection = review_status(
-            reviews, pr.author, self.config.login, review, handoff or REVIEW_DESCRIPTIONS[review],
-            ci, acceptance, pr.state == "open" and not pr.merged and not pr.wip,
-            select=self.service.bound.review_status,
+        required = continuation.acceptance_required or self.workflows.requires_acceptance()
+        verdict = self.workflows.acceptance_verdict(pr) if required else None
+        intent = continuation.decide("acceptance", required=required, verdict=verdict, projected=acceptance)
+        acceptance_ack = True
+        if required:
+            acceptance, description = intent
+            acceptance_ack = self._project(pr, now, ACCEPTANCE_CONTEXT, acceptance, description, contexts=contexts)
+        review_description = handoff or REVIEW_DESCRIPTIONS[review]
+        projection = continuation.project_review(
+            reviews,
+            pr.author,
+            self.config.login,
+            review,
+            review_description,
+            ci,
+            acceptance,
+            pr.state == "open" and not pr.merged and not pr.wip,
         )
         index = projection.get("index")
         link = reviews[index].html_url if index is not None else None
-        published = self._project(
-            pr, now, REVIEW_CONTEXT, projection["review"], projection["description"],
-            contexts=contexts, evidence_url=link,
+        review_ack = self._project(
+            pr,
+            now,
+            REVIEW_CONTEXT,
+            projection["review"],
+            projection["description"],
+            contexts=contexts,
+            evidence_url=link,
         )
-        state, reason = projection["ready"], projection["reason"]
-        if state == "success" and not published:
-            state, reason = "pending", "Technical review status not published"
-        return state if self._project(
-            pr, now, READY_CONTEXT, state, reason, contexts=contexts, evidence_url=link,
-        ) else None
+        intent = continuation.decide(
+            "ready",
+            projection=projection,
+            mergeable=pr.mergeable,
+            review_ack=review_ack,
+            acceptance_ack=acceptance_ack,
+            ci=ci,
+        )
+        state, reason = intent
+        acknowledged = self._project(pr, now, READY_CONTEXT, state, reason, contexts=contexts, evidence_url=link)
+        return Readiness(
+            state=state if acknowledged else None,
+            attempted=state,
+            base_sha=pr.base_sha,
+            checks=checks,
+            ci=ci,
+        )
 
-    def _status_after_verdict(
-        self, pr: PullRequest, now: datetime, verdict: str, *, legacy_case: Any = None,
-    ) -> None:
+    def _status_after_verdict(self, continuation: Continuation, verdict: str) -> Readiness:
+        pr = continuation.pr
         if self.config.dry_run or not pr.head_sha:
-            return
+            return Readiness()
         try:
             _, contexts = self.forgejo.ci(pr.head_sha)
         except ForgejoError as exc:
             log.warning("%s could not read CI for #%s at %s: %s", self.config.id, pr.number, pr.head_sha, exc)
             contexts = None  # Keep publishing the technical verdict; unobserved CI cannot authorize a merge.
-        ready = self._project_readiness(pr, now, REVIEW_STATES[verdict], contexts)
-        if ready == "success":
+        state = REVIEW_STATES[verdict]
+        reviews = None
+        if verdict == "approve":
             try:
-                self._maybe_auto_merge(pr, now, ready=ready, legacy_case=legacy_case)
-            except (ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict):
-                pass  # Only a sweep checks sibling branches and managed restacks before a rebase or repair.
+                reviews = self.forgejo.reviews(pr.number)
+            except ForgejoError:
+                reviews = []  # A successful POST alone does not establish the selected live verdict.
+            current, _ = self._current_reviews(pr, reviews)
+            selected = continuation.select_verdict(current, self.config.login, stage="verdict")
+            if selected is None or selected.stale is True:
+                state = "pending"
+            else:
+                state = "success" if selected.state == "APPROVED" else "failure"
+        return self._project_readiness(
+            pr,
+            continuation.now,
+            state,
+            contexts,
+            reviews=reviews,
+            continuation=continuation,
+            # Publication already read this snapshot. Only green can require
+            # another mergeability observation before a status publication.
+            detail=pr if verdict != "approve" else None,
+        )
+
+    def _continue_landing(
+        self,
+        continuation: Continuation,
+        readiness: Readiness,
+        *,
+        legacy_case: Any = None,
+        handoff: str | None = None,
+        recovering: bool = False,
+        opened: list[PullRequest] | None = None,
+    ) -> tuple[bool, str | None, ForgejoMergeRebaseConflict | None]:
+        pr, now = continuation.pr, continuation.now
+        landing = self.service.bound.landing_chart if self.config.trigger_bound else None
+        protected_base = pr.base_ref in ("trunk", self.config.trusted_ref)
+        protected = protected_base and landing is not None
+        if protected_base and self.config.trigger_bound and continuation.offer_inputs is not None:
+            continuation.offer_inputs["landing_policy"] = landing.digest if landing else None
+        route = continuation.decide(
+            "route",
+            protected=protected,
+            integration=pr.base_ref in self.config.auto_merge_bases,
+            ready=readiness.state,
+            status_attempted=readiness.attempted,
+            recovering=recovering,
+        )
+        receipt = MergeReceipt(MergeOutcome.WAIT)
+        if (
+            route == "protected"
+            and protected
+            and (
+                continuation.origin != "verdict"
+                or continuation.policy.definition["manifest_id"] == self.service.bound.manifest_id
+            )
+        ):
+            receipt = self.landing.consider(
+                pr,
+                landing,
+                now,
+                handoff=handoff is not None or recovering,
+                readiness=readiness,
+                entity=continuation.entity,
+                opened=opened,
+            )
+        elif route == "integration" and not protected and not recovering:
+            receipt = self._maybe_auto_merge(
+                pr, now, ready=readiness.state, legacy_case=legacy_case, handoff=handoff, continuation=continuation
+            )
+        elif route != "wait":
+            receipt = MergeReceipt(MergeOutcome.REFUSED, reason="Landing route exceeds the bound authority")
+        action = continuation.decide(
+            "receipt",
+            route=route,
+            outcome=receipt.outcome,
+            reason=receipt.reason,
+            conflict_commit=receipt.conflict.commit_sha if receipt.conflict else None,
+        )
+        if action == "reconcile" and receipt.outcome == MergeOutcome.MERGED and receipt.pull:
+            self._record_auto_merge(receipt.pull, now, method="squash" if protected else self.config.auto_merge_method)
+            return True, None, None
+        if (
+            route == "integration"
+            and continuation.origin == "sweep"
+            and (action, receipt.outcome)
+            in (("needs_update", MergeOutcome.NEEDS_UPDATE), ("merge_conflict", MergeOutcome.REBASE_CONFLICT))
+        ):
+            return False, action, receipt.conflict
+        return False, None, None
 
     # -- merges and detached conversation ownership --------------------------
 
@@ -1489,6 +1742,7 @@ class Reviewing:
         return (
             not config.dry_run
             and pr.base_repo == config.repo
+            and pr.author.casefold() != config.login.casefold()
             and pr.base_ref in config.auto_merge_bases
             and not human_gated_ref(pr.base_ref, config.trusted_ref)
             and pr.state == "open"
@@ -1510,52 +1764,84 @@ class Reviewing:
         ready: str | None = None,
         legacy_case: Any = None,
         handoff: str | None = None,
-    ) -> bool:
+        continuation: Continuation | None = None,
+    ) -> MergeReceipt:
         config = self.config
-        # Recheck even when a caller hands us a config that bypassed normal loading.
         validate_auto_merge_bases(config.auto_merge_bases, config.trusted_ref)
+        continuation = continuation or self._continuation(pr, now, "sweep")
         if ready != "success" or not self._merge_candidate(pr, now):
-            return False
+            return MergeReceipt(MergeOutcome.REFUSED, reason="Integration write lacks ready status or base authority")
+
+        def pins(pull: PullRequest) -> tuple:
+            return (
+                pull.number,
+                pull.author,
+                pull.head_repo,
+                pull.head_ref,
+                pull.head_sha,
+                pull.base_repo,
+                pull.base_ref,
+                pull.base_sha,
+            )
+
         try:
             live = self.forgejo.pull(pr.number)
-            if not self._merge_candidate(live, now) or (live.head_sha, live.base_ref, live.base_sha) != (
-                pr.head_sha,
-                pr.base_ref,
-                pr.base_sha,
-            ):
-                if handoff:
-                    self._project_readiness(pr, now, "pending", None)
-                return False
-            # Publication precedes saving the legacy case's forge review ID. Check that
-            # snapshot explicitly when merging immediately, before it can be found by ID.
-            if legacy_case is not None and not self.legacy_base_matches(live, legacy_case):
-                return False
-            # A dismissal, CI rerun, or acceptance rejection can arrive without moving the head.
-            reviews, _ = self._current_reviews(live, self.forgejo.reviews(live.number), for_merge=True)
-            run = self.workflows.run(live)
-            review = self._observed_review_state(live, reviews, run)
+            exact = pins(pr) == pins(live)
+            admitted = self._merge_candidate(live, now)
+            legacy_matches = legacy_case is None or self.legacy_base_matches(live, legacy_case)
+            fresh, approval = Readiness(), False
             protected = self._managed_scope()[1] if handoff else set()
-            if handoff and review is None and not run:
-                if self.auto_rebase.carried_approval(live, protected, now) == handoff:
-                    review = "success"
-            elif review == "success":
-                handoff = None  # A direct approval supersedes the handoff.
-            if review != "success":
-                if handoff:
-                    # Invalidate the just-published projection if the approval was revoked in this sweep.
-                    self._project_readiness(live, now, review or "pending", None)
-                return False
-            _, contexts = self.forgejo.ci(live.head_sha)
-            if self._project_readiness(live, now, "success", contexts, handoff=handoff, reviews=reviews) != "success":
-                return False
-            # CI/status I/O can race another landing on the integration branch. Re-read
-            # the approval and target tip last. Only Forgejo can close the remaining
-            # race between this read and the merge, since its API pins only the head.
+            if exact and admitted and legacy_matches:
+                reviews, _ = self._current_reviews(live, self.forgejo.reviews(live.number), for_merge=True)
+                run = self.workflows.run(live)
+                continuation = replace(continuation, pr=live)
+                review = self._observed_review_state(continuation, reviews, run, stage="integration")
+                if handoff and review is None and not run:
+                    if self.auto_rebase.carried_approval(live, protected, now) == handoff:
+                        review = "success"
+                elif review == "success":
+                    handoff = None  # A direct approval supersedes the handoff.
+                _, contexts = self.forgejo.ci(live.head_sha)
+                fresh = self._project_readiness(
+                    live,
+                    now,
+                    review or "pending",
+                    contexts,
+                    handoff=handoff if review == "success" else None,
+                    reviews=reviews,
+                    continuation=continuation,
+                    detail=live,
+                )
+                approval = review == "success"
+            elif live.head_sha == pr.head_sha:
+                self._project_readiness(pr, now, "pending", None, continuation=continuation, detail=live)
+            intent = continuation.decide(
+                "integration",
+                exact=exact,
+                admitted=admitted and legacy_matches,
+                approval=approval,
+                ci=fresh.ci,
+                ready=fresh.state,
+                observed_base=live.base_sha,
+            )
+            if intent == "wait":
+                return MergeReceipt(MergeOutcome.WAIT)
+            if not (exact and admitted and legacy_matches and approval and fresh.state == fresh.ci == "success"):
+                return MergeReceipt(
+                    MergeOutcome.REFUSED, reason="Integration approval, CI or readiness was not verified"
+                )
             if handoff and self.auto_rebase.carried_approval(live, protected, now, landing=True) != handoff:
-                self._project_readiness(pr, now, "pending", None)
-                return False
-            # Forgejo checks merge permission and branch protection using this credential.
-            # Never force a merge or queue one whose base or approved head could change later.
+                self._project_readiness(pr, now, "pending", None, continuation=continuation)
+                return MergeReceipt(MergeOutcome.REFUSED, reason="Approval handoff changed")
+            final = self.forgejo.pull(pr.number)
+            if pins(final) != pins(live) or not self._merge_candidate(final, now):
+                self._project_readiness(pr, now, "pending", None, continuation=continuation, detail=final)
+                return MergeReceipt(MergeOutcome.REFUSED, reason="Integration pull changed before write")
+        except (CheckoutError, ForgejoError) as exc:
+            log.warning("%s could not observe integration PR #%s: %s", config.id, pr.number, exc)
+            return MergeReceipt(MergeOutcome.REFUSED, reason="Integration preflight could not observe live evidence")
+        try:
+            # Forgejo checks its own merge permission/protection; never force or queue.
             self.forgejo.merge(
                 live.number,
                 head_sha=live.head_sha,
@@ -1563,13 +1849,14 @@ class Reviewing:
                 style=config.auto_merge_method,
                 delete_branch_after_merge=True,
             )
-        except (ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict):
-            raise  # The sweep handles these specific rejections before the ordinary failure path.
-        except (CheckoutError, ForgejoError) as exc:
-            log.warning("%s could not auto-merge #%s into %s: %s", config.id, pr.number, pr.base_ref, exc)
-            return False
-        self._record_auto_merge(live, now, method=config.auto_merge_method)
-        return True
+        except ForgejoMergeNeedsUpdate:
+            return MergeReceipt(MergeOutcome.NEEDS_UPDATE)
+        except ForgejoMergeRebaseConflict as exc:
+            return MergeReceipt(MergeOutcome.REBASE_CONFLICT, conflict=exc)
+        except ForgejoError as exc:
+            log.warning("%s could not confirm integration merge for #%s: %s", config.id, pr.number, exc)
+            return MergeReceipt(MergeOutcome.UNCONFIRMED, reason="Forgejo did not acknowledge the merge")
+        return MergeReceipt(MergeOutcome.MERGED, pull=live)
 
     def _observe_owner_ci(
         self,
@@ -1728,7 +2015,14 @@ class Reviewing:
 
     def direct_merge_approval(self, pr: PullRequest, approval: Review, reviews: list[Review]) -> bool:
         current, _ = self._current_reviews(pr, reviews, for_merge=True)
-        return approval in current and self._observed_review_state(pr, [approval], self.workflows.run(pr)) == "success"
+        # Protected landing has already selected the latest native verdict, independently of policy.
+        return (
+            approval in current
+            and approval.state == "APPROVED"
+            and not approval.dismissed
+            and approval.commit_id == pr.head_sha
+            and self._review_case_state(pr, self.workflows.run(pr)) != "error"
+        )
 
     def legacy_base_matches(self, pr: PullRequest, case: Any) -> bool:
         return legacy_base_matches(pr, case, self.checkout, self.config.trusted_ref)
@@ -2112,32 +2406,28 @@ class Reviewing:
                 for r in reviews
             )
         )
-        effects, trace = policy.decide(
-            "settle",
-            {
-                "outcome": outcome["state"],
-                "verdict": verdict,
-                "acceptance": acceptance,
-                "writable": writable,
-                "receipt_live": receipt_live,
-                "review_id": posted.id if posted else None,
-            },
+        settlement = {
+            "outcome": outcome["state"],
+            "verdict": verdict,
+            "acceptance": acceptance,
+            "writable": writable,
+            "receipt_live": receipt_live,
+            "review_id": posted.id if posted else None,
+        }
+        effects, trace = policy.decide("settle", settlement)
+        fault = settlement_fault(settlement, effects)
+        journal(trace.with_evidence(host_refused=bool(fault)), "settle")
+        if fault:
+            raise FlowError(fault)
+        continuation = self._continuation(
+            pr,
+            now,
+            "verdict",
+            entity=entity,
+            publication=policy,
+            acceptance_required=require_exact_base,
         )
-        allowed = {"answer"}
-        if writable and (receipt_live or (outcome["state"] == verdict == "no_verdict" and not acceptance)):
-            allowed.add("status")
-        if writable and receipt_live:
-            allowed.add("repair")
-            if verdict == "request_changes":
-                allowed.add("findings")
-        if (
-            not isinstance(effects, list)
-            or any(not isinstance(e, str) or e not in allowed for e in effects)
-            or len(set(effects)) != len(effects)
-            or ("answer" in effects and effects[-1] != "answer")
-        ):
-            raise FlowError("review publication requested unverified, repeated or unordered settlement effects")
-        journal(trace, "settle")
+        readiness = Readiness()
         for effect in effects:
             if effect == "findings":
                 if action == "post" and findings_observed:
@@ -2154,7 +2444,8 @@ class Reviewing:
                 else:
                     self.recover_review_findings(pr.number, posted, now)
             elif effect == "status":
-                self._status_after_verdict(pr, now, verdict, legacy_case=case if posted and not manifest_id else None)
+                entry = continuation.decide("entry", recovering=False, rebased=False)
+                readiness = self._status_after_verdict(continuation, verdict) if entry == "project" else Readiness()
             elif effect == "repair":
                 self.repairs.route(
                     pr,
@@ -2164,6 +2455,8 @@ class Reviewing:
                     patch_base_sha=case.patch_base_sha,
                     require_exact_base=require_exact_base,
                 )
+        if "status" in effects:
+            self._continue_landing(continuation, readiness, legacy_case=case if posted and not manifest_id else None)
         if manifest_id and acceptance:
             outcome["acceptance_live"] = writable and (
                 receipt_live or outcome["state"] in ("no_verdict", "needs_decision")

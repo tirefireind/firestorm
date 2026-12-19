@@ -60,7 +60,8 @@ def landing_blocker(pr, required_checks = []):
     if not approval or approval.state != "APPROVED" or approval.stale or approval.commit_id != pr.head_sha or not pr.direct_approval or pr.handoff:
         return "Waiting for an independent approval at the live head"
     statuses = {check.context: check.status for check in [Check(raw) for raw in pr.contexts]}
-    if pr.ci != "success" or any([statuses.get(name) != "success" for name in required_checks]):
+    ci_ready = all([statuses.get(name) == "success" for name in required_checks]) if required_checks else pr.ci == "success"
+    if not ci_ready:
         return "Waiting for green repository CI and all campaign checks"
     if statuses.get("firestorm/review") != "success" or statuses.get("firestorm/ready") != "success":
         return "Waiting for Firestorm readiness"

@@ -5,15 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import cache
+from functools import cache, partial
 
 import starlark
 
+from firestorm.bundles.manifest import Bundle, digest
+from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.forgejo import VERDICT_STATES, PullRequest, Review
 
 OUT_OF_SCOPE, AUTHOR, SETTLING, REVIEWER, DIRECTOR = ("out_of_scope", "author", "settling", "reviewer", "director")
-REVIEW_SWEEP_RECEIPT_VERSION = 1  # Earlier selection receipts did not prove read provenance.
+REVIEW_SWEEP_RECEIPT_VERSION = 5  # Selection records the whole pre-admission continuation.
 
 
 @cache
@@ -311,27 +314,55 @@ def review_sweep_observation(initial: dict, effects: dict, *, observed_checks: l
     return facts
 
 
-def review_status(reviews: Sequence[Review], *facts: object, select: Callable[..., object] | None) -> dict:
-    evidence = _reviews(reviews)
-    baseline = _review_chart().call("review_status", evidence, *facts)
+def review_inputs(reviews: Sequence[Review], *facts: object) -> list:
+    return [_reviews(reviews), *facts]
+
+
+@cache
+def review_status_baseline() -> tuple[dict, Callable[..., dict]]:
+    filename = "review_status_v1.star"
+    layer = "sha256:a514c78110136509a9af9f527188db0db8c241f412795d2e00fec186b0ffcefc"
+    label = f"{DEFS_LABEL}:{filename}"
+    ref = {"kind": "function", "label": label, "name": "review_status"}
+    source = (DEFS / filename).read_text()
+    if digest(source) != layer:
+        raise FlowError("immutable review status v1 module has changed")
+    bundle = Bundle({"modules": {label: layer}}, {layer: source})
+    return {"ref": ref, "layer": layer}, partial(FlowHost(bundle).call, ref)
+
+
+def evaluate_review_status(
+    inputs: list,
+    *,
+    baseline: Callable[..., dict],
+    select: Callable[..., object] | None,
+) -> dict:
+    baseline = baseline(*inputs)
     # A mandatory projection must reach the forge even if a project override
     # would return a conflicting status or fail during evaluation.
     if baseline.get("mandatory"):
         return baseline
-    result = select(evidence, *facts) if select else baseline
+    result = select(*inputs) if select else baseline
     if not isinstance(result, dict) or result.get("review") not in ("success", "pending", "failure", "error"):
         raise ValueError("invalid review status")
     if result.get("ready") not in ("success", "pending", "failure"):
         raise ValueError("invalid readiness status")
+    if not isinstance(result.get("description"), str):
+        raise ValueError("invalid review status description")
     # An applied policy can withhold success, never manufacture approval or bypass CI.
     if any(result[k] == "success" and baseline[k] != "success" for k in ("review", "ready")):
         raise ValueError("review status attempted to promote unverified evidence")
     if result["ready"] == "success" and result["review"] != "success":
         raise ValueError("readiness requires successful review")
     index = result.get("index")
-    if index is not None and (type(index) is not int or not 0 <= index < len(reviews)):
+    if index is not None and (type(index) is not int or not 0 <= index < len(inputs[0])):
         raise ValueError("invalid review status evidence")
     return result
+
+
+def review_status(reviews: Sequence[Review], *facts: object, select: Callable[..., object] | None) -> dict:
+    _, baseline = review_status_baseline()
+    return evaluate_review_status(review_inputs(reviews, *facts), baseline=baseline, select=select)
 
 
 def verdicts_at_head(
@@ -342,27 +373,29 @@ def verdicts_at_head(
     select: Callable[..., object] | None = None,
 ) -> dict[str, Review]:
     """Resolve a Starlark verdict selection back to observed forge records."""
-    evidence = _reviews(reviews)
-    parents = sorted(equivalent_heads)
-    result = (
-        select(evidence, head, parents)
-        if select is not None
-        else _review_chart().call("verdicts_at_head", evidence, head, parents)
-    )
+    evidence = review_inputs(reviews, head, sorted(equivalent_heads))
+    select = select or partial(_review_chart().call, "verdicts_at_head")
+    return {user: reviews[index] for user, index in evaluate_verdict_selection(evidence, select).items()}
+
+
+def evaluate_verdict_selection(inputs: list, select: Callable[..., object]) -> dict[str, int]:
+    evidence, head, equivalent_heads = inputs
+    by_index = {row["index"]: row for row in evidence}
+    result = select(*inputs)
     if not isinstance(result, dict):
         raise ValueError("verdict selection must map reviewer names to observed reviews")  # noqa: TRY004
     selected = {}
     for user, value in result.items():
         index = value.get("index") if isinstance(value, dict) else None
-        if type(index) is not int or not 0 <= index < len(reviews):
+        if type(index) is not int or index not in by_index:
             raise ValueError("verdict selection must reference an observed review")
-        review = reviews[index]
-        same_patch = review.state == "APPROVED" and review.commit_id in equivalent_heads
-        if review.user != user or review.dismissed or review.state not in VERDICT_STATES:
+        review = by_index[index]
+        same_patch = review["state"] == "APPROVED" and review["commit_id"] in equivalent_heads
+        if review["user"] != user or review["dismissed"] or review["state"] not in VERDICT_STATES:
             raise ValueError("verdict selection returned an invalid review")
-        if review.commit_id != head and not same_patch:
+        if review["commit_id"] != head and not same_patch:
             raise ValueError("verdict selection returned a review for unverified changes")
-        selected[user] = review
+        selected[user] = index
     return selected
 
 

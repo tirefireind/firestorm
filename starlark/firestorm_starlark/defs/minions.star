@@ -121,6 +121,7 @@ review_minion = storm.rule(
         "turn_baseline": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
         "turn_compat": storm.machine_ref("//projects/firestorm/defs:review_intake_compat.star", "review_intake_compat"),
         "review_sweep": storm.machine_ref("//projects/firestorm/defs:review_sweep.star", "review_sweep"),
+        "review_continuation": storm.function("//projects/firestorm/defs:review_continuation_v1.star", "review_continuation"),
         "review_status": storm.function("//projects/firestorm/defs:review_turn.star", "review_status"),
         "verdicts_at_head": storm.function("//projects/firestorm/defs:review_turn.star", "verdicts_at_head"),
         "landing": storm.machine_ref("//projects/firestorm/defs:landing_turn.star", "director_landing"),

@@ -291,14 +291,16 @@ def publication(phase, facts):
     assert rig.tick(10)["collected"][0]["state"] == "running"
     [ack] = lost
 
-    # Restart under an alternate pin. An empty (or unavailable) review read is not permission to retry.
+    # Restart under an alternate settlement policy, with the same receipt recovery
+    # plan. An empty (or unavailable) review read is not permission to retry.
     apply_standing_review(
         tmp_path,
         publication_policy="""
+load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
 def publication(phase, facts):
     if phase == "settle":
         return []
-    return {"action": "finish", "state": "withheld"}
+    return review_publication(phase, facts)
 """,
     )
     rig.service = rig.make_service("cl-review")
@@ -349,7 +351,7 @@ def publication(phase, facts):
     assert trace.revision == old_pin and alternate.decide("settle", facts)[0] == []
     shadow = replay_bundle(rig.service.bound.bundle, tmp_path, since=(NOW + timedelta(seconds=910)).isoformat())
     [settlement] = [row for row in shadow["samples"]["outcome_changed"] if row["decision_slot"] == PUBLICATION and row["phase"] == "settle"]
-    assert settlement["before"]["result"] == calls and settlement["after"]["result"] == []
+    assert settlement["before"]["intent"] == calls and settlement["after"]["intent"] == []
     assert len(rig.forgejo.posted) == 1
 
 

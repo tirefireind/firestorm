@@ -23,6 +23,7 @@ from firestorm.bundles import editing, stormfile
 from firestorm.bundles.actions import for_job
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.cli import main as bundle_main
+from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.editing import revise_actor
 from firestorm.bundles.manifest import BundleError, build_stormfile, install, read, write
 from firestorm.bundles.mirror import mirror, mirror_text, self_graph
@@ -31,7 +32,7 @@ from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.watch import commands
 from firestorm.watch.checkout import CheckoutError
-from firestorm.watch.forgejo import Forgejo, ForgejoError
+from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate
 from firestorm.watch.midden import Span
 from firestorm.watch.rebase import AutoRebaseResult, GitRebase, TaskCatchUp
 from firestorm.watch.review_repair import ReviewRepairDelivery
@@ -1386,6 +1387,20 @@ def test_review_approval_squash_merges_and_closes_the_detached_owner(tmp_path: P
     assert rig.forgejo.merge_styles == ["squash"]
     assert rig.forgejo.deleted_merge_branches == [pr.head_ref]
 
+    replayed = replay_review_continuation(tmp_path, watch.job_id, f"publication:{activation}")
+    assert all(row["matches"] for row in replayed)
+    [settle] = [row for row in replayed if row["phase"] == "settle"]
+    statuses = [row for row in replayed if row["phase"] == "review_status"]
+    [route] = [row for row in replayed if row["phase"] == "route"]
+    [merge_receipt] = [row for row in replayed if row["phase"] == "receipt"]
+    assert settle["replayed_intent"] == ["status", "repair", "answer"]
+    assert statuses and all(
+        row["facts"]["origin"] == "verdict" and row["replayed_intent"]["ready"] == "success" for row in statuses
+    )
+    assert route["facts"]["origin"] == "verdict" and route["replayed_intent"] == "integration"
+    assert route["facts"]["status_attempted"] == route["facts"]["ready"] == "success"
+    assert merge_receipt["facts"]["outcome"] == "merged" and merge_receipt["replayed_intent"] == "reconcile"
+
     # The merge itself schedules a sweep even if it happened outside a periodic poll.
     rig.tick(303, service=watch, sweep=False)
     assert rig.web.conversation(owner)["state"] == "done"
@@ -1414,6 +1429,77 @@ def test_review_approval_squash_merges_and_closes_the_detached_owner(tmp_path: P
     assert review["detail"]["verdict"] == "approve"
     assert review["detail"]["verdict_source"] == "firestorm_reviewer"
     assert "merge_commit_sha" not in review["detail"]
+
+
+def test_post_verdict_failed_status_does_not_authorize_merge(tmp_path, monkeypatch):
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.tick(0, service=watch)
+    rig.tick(301, service=watch)
+    [activation] = [row["activation_id"] for row in rig.runners.launched if row["role"] == "critic"]
+    rig.web.record_pr_review(
+        command_id="review",
+        activation_id=activation,
+        pr=pr.number,
+        head_sha=pr.head_sha,
+        verdict="approve",
+        body="Looks good.",
+        summary="Approved.",
+        checks=[],
+    )
+    set_status = rig.forgejo.set_commit_status
+
+    def refuse_ready(head, **fields):
+        if fields["context"] == "firestorm/ready":
+            raise ForgejoError("Lost publication acknowledgment", status=503)
+        set_status(head, **fields)
+
+    monkeypatch.setattr(rig.forgejo, "set_commit_status", refuse_ready)
+    rig.tick(302, service=watch, sweep=False)
+    assert [r.state for r in rig.forgejo.reviews(pr.number)] == ["APPROVED"]
+    assert not rig.forgejo.merged
+    receipts = replay_review_continuation(tmp_path, watch.job_id, f"publication:{activation}")
+    [route] = [row for row in receipts if row["phase"] == "route"]
+    assert route["facts"]["status_attempted"] == "success" and route["facts"]["ready"] is None
+    assert route["replayed_intent"] == "wait"
+
+    monkeypatch.setattr(rig.forgejo, "set_commit_status", set_status)
+    rig.tick(303, service=watch)
+    assert rig.forgejo.merged == [(pr.number, pr.head_sha)]
+
+
+def test_integration_rejection_is_a_receipt_at_both_entry_points(tmp_path, monkeypatch):
+    rig, watch = _merge_watch(tmp_path)
+    pr = _merge_pull(31)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.tick(0, service=watch)
+    rig.tick(301, service=watch)
+    [activation] = [row["activation_id"] for row in rig.runners.launched if row["role"] == "critic"]
+    rig.web.record_pr_review(
+        command_id="review",
+        activation_id=activation,
+        pr=pr.number,
+        head_sha=pr.head_sha,
+        verdict="approve",
+        body="Looks good.",
+        summary="Approved.",
+        checks=[],
+    )
+
+    def needs_update(number, **options):
+        assert number == pr.number and options["head_sha"] == pr.head_sha
+        raise ForgejoMergeNeedsUpdate("Branch is behind", status=405)
+
+    monkeypatch.setattr(rig.forgejo, "merge", needs_update)
+    rig.tick(302, service=watch, sweep=False)
+    rig.tick(303, service=watch)
+    assert not rig.forgejo.merged
+    assert [r.state for r in rig.forgejo.reviews(pr.number)] == ["APPROVED"]
+    for entity, expected in ((f"publication:{activation}", "wait"), (f"pr:{pr.number}", "needs_update")):
+        replayed = replay_review_continuation(tmp_path, watch.job_id, entity)
+        [receipt] = [r for r in replayed if r["phase"] == "receipt" and r["facts"]["outcome"] == "needs_update"]
+        assert receipt["matches"] and receipt["replayed_intent"] == expected
 
 
 def test_merge_result_waits_for_forgejo_to_report_its_commit(tmp_path: Path, monkeypatch) -> None:

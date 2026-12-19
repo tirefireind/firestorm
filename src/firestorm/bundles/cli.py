@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.manifest import BundleError, build_stormfile, check, install, op_read, read, read_env_file, write
 from firestorm.bundles.replay import replay_bundle, replay_stormfile
 from firestorm.projects import describe
@@ -67,8 +68,30 @@ def main(argv: list[str] | None = None) -> int:
     replaying.add_argument("--since", default="24h", help="lookback window (24h, 7d) or aware ISO timestamp")
     replaying.add_argument("--project", help="registered project name to bind storm.current_repo()")
     replaying.add_argument("--web-state", type=Path, help="project registry DB (default: <instance>/state.sqlite3)")
+    continuation = commands.add_parser(
+        "replay-review-continuation", help="replay review publication and landing intent"
+    )
+    continuation.add_argument("watch_id")
+    continuation.add_argument(
+        "entity_key", help="pr:<number> for sweeps, publication:<activation or flow run ID> for verdicts"
+    )
+    continuation.add_argument("--instance", type=Path, required=True)
+    continuation.add_argument(
+        "--candidate", type=Path, help="built candidate bundle directory (default: recorded pins)"
+    )
+    continuation.add_argument("--target", help="candidate target name (default: watch ID)")
     args = parser.parse_args(argv)
     try:
+        if args.command == "replay-review-continuation":
+            report = replay_review_continuation(
+                args.instance,
+                args.watch_id,
+                args.entity_key,
+                candidate=read(args.candidate) if args.candidate else None,
+                target_name=args.target,
+            )
+            print(json.dumps(report, sort_keys=True))
+            return 0
         if args.command == "replay":
             if (args.stormfile / "manifest.json").is_file():
                 report = replay_bundle(read(args.stormfile), args.instance, since=args.since)

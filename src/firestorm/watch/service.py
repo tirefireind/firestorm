@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import jinja2
+from starlark import StarlarkError
 
 from firestorm.agents import agent_id
 from firestorm.bundles.actions import for_job, prime_actions
@@ -79,6 +80,7 @@ from firestorm.watch.mend import Mending
 from firestorm.watch.midden import Midden, MiddenError
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import Reviewing
+from firestorm.watch.review_continuation import ContinuationPolicy
 from firestorm.watch.review_reactor import REACTOR, ReviewReactor
 from firestorm.watch.review_repair import DEFAULT_REPAIR_POLICY
 from firestorm.watch.scheduler import Request, Scheduler
@@ -133,7 +135,7 @@ class Bound:
     turn_compat_chart: StateChart | None = None
     review_sweep_chart: StateChart | None = None
     landing_chart: StateChart | None = None
-    review_status: Callable[..., Any] | None = None
+    review_continuation: ContinuationPolicy | None = None
     review_reactor: ReviewReactor | None = None
     review_verdicts: Callable[..., Any] | None = None
     on_review_verdict: Callable[..., Any] | None = None
@@ -471,13 +473,11 @@ class WatchService:
             else None
         )
         landing_chart = applied_chart(found["bundle"], landing) if landing else None
-        review_status = review_verdicts = rebase_conflict_phase = on_review_verdict = None
+        review_verdicts = rebase_conflict_phase = on_review_verdict = None
         max_repairs = None
         if found:
             if config.kind == REVIEW:
                 attrs = found["target"]["attr"]
-                if status := found["target"].get("decisions", {}).get("review_status"):
-                    review_status = partial(FlowHost(found["bundle"]).call, status)
                 max_repairs = attrs.get("max_repairs")
                 route = attrs.get("on_verdict")
                 # Use the installed default with the host circuit breaker even when
@@ -518,7 +518,9 @@ class WatchService:
             turn_compat_chart=turn_compat_chart,
             review_sweep_chart=review_sweep_chart,
             landing_chart=landing_chart,
-            review_status=review_status,
+            review_continuation=ContinuationPolicy.bind(found["bundle"] if found else None, policy_target)
+            if config.kind == REVIEW
+            else None,
             review_reactor=ReviewReactor.bind(found["bundle"] if found else None, policy_target)
             if config.kind == REVIEW else None,
             review_verdicts=review_verdicts,
@@ -687,6 +689,11 @@ class WatchService:
                     # feed watermark are not source cursors. Poll at the sweep's
                     # existing read point, after any policy preparation.
                     await self.work.sweep(now, summary, poll=partial(self.source.poll, None, now))
+            except (ValueError, StarlarkError):
+                if reviewing:
+                    # No request from an earlier sweep may survive a policy refusal.
+                    self.scheduler.withdraw(self.job_id)
+                raise
             except (ForgejoError, MiddenError, CheckoutError, ChitError) as exc:
                 summary["error"] = str(exc)[:300]
                 searches = getattr(self.work, "searches", None)

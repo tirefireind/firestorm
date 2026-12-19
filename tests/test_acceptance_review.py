@@ -15,12 +15,14 @@ from starlette.testclient import TestClient
 from test_review_panel import _bundle, _finding, _installed_review, _patch, _report
 from test_supervise import DEFAULT_PROJECT, Rig
 from test_watch_web import call
-from watch_rig import pull
+from watch_rig import NOW, pull
 
 from firestorm import app as console_app
 from firestorm.app import Runtime
 from firestorm.bundles.manifest import digest
+from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
+from firestorm.bundles.runtime import FlowError
 from firestorm.watch import commands
 from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.web import watch_routes
@@ -146,7 +148,8 @@ def _panel(tmp_path, *, tech=False, options=""):
 
 
 def _integration_pr(rig, pr):
-    pr = replace(pr, base_ref=_INTEGRATION)
+    # The panel fixture authenticates as claude; native merge needs independent review.
+    pr = replace(pr, base_ref=_INTEGRATION, author="topic-author")
     rig.forgejo.pulls[pr.number] = pr
     rig.web.register_pr_ownership(_REPO, pr, _conversation(rig))
     return pr
@@ -406,7 +409,7 @@ def test_missing_assignment_is_a_verification_gap_not_a_prompt_to_guess(tmp_path
     assert rig.runners.launched == rig.forgejo.posted == []
 
 
-def test_opt_in_after_technical_approval_waits_for_acceptance_and_its_publication(tmp_path, monkeypatch):
+def _before_acceptance(tmp_path):
     rig = Rig(tmp_path)
     technical = _bundle(
         tmp_path, options='lenses = [review_lens("technical", "Check the loop", critic)], ' + _AUTO_MERGE
@@ -420,9 +423,105 @@ def test_opt_in_after_technical_approval_waits_for_acceptance_and_its_publicatio
     assert [row["event"] for row in rig.forgejo.posted] == ["APPROVED"]
     assert (pr.head_sha, _ACCEPTANCE) not in rig.forgejo.statuses
 
-    watch, _ = _installed_review(rig, _panel(tmp_path, options=_AUTO_MERGE), _patch("worker.py"))
-    rig.forgejo.pulls[pr.number] = pr
     rig.forgejo.ci_states[pr.head_sha] = "success"
+    return rig, pr
+
+
+def _install_acceptance(rig, pr, bundle):
+    watch, _ = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.forgejo.pulls[pr.number] = pr
+    return watch
+
+
+@pytest.mark.parametrize(
+    ("phase", "refused"),
+    [
+        ("verdicts_at_head", False),
+        ("verdicts_at_head", True),
+        ("acceptance_turn", False),
+        ("acceptance_turn", True),
+        ("route", True),
+    ],
+)
+def test_shadow_queue_cannot_reuse_acceptance_after_changed_policy(tmp_path, monkeypatch, phase, refused):
+    # Include selection even when earlier, unchanged steps fill the report sample.
+    monkeypatch.setattr("firestorm.bundles.replay.SAMPLE_LIMIT", 100)
+    stock = _panel(tmp_path, options=_AUTO_MERGE)
+    if phase == "verdicts_at_head":
+        slot = phase
+        selection = '{"claude-reviewer": {"index": 99}}' if refused else "{}"
+        source = f"def decide(reviews, head, equivalents):\n    return {selection}\n"
+    else:
+        slot = "review_continuation"
+        intent = "invalid_intent" if refused else "keep"
+        source = f"""
+load("//projects/firestorm/defs:review_continuation_v1.star", "review_continuation")
+def decide(phase, facts):
+    if phase == "{phase}":
+        return "{intent}"
+    return review_continuation(phase, facts)
+"""
+    (tmp_path / "override.star").write_text(source)
+    options = _AUTO_MERGE + f', decisions = {{"{slot}": storm.function(":override.star", "decide")}}'
+    candidate = _panel(tmp_path, options=options)
+    observed_root, candidate_root = tmp_path / "observed", tmp_path / "candidate"
+    observed_root.mkdir()
+    candidate_root.mkdir()
+    rig, pr = _before_acceptance(observed_root)
+    watch = _install_acceptance(rig, pr, stock)
+    _tick(rig, watch, 40)
+    assert len(rig.runners.launched) == 2
+
+    since = (NOW + timedelta(seconds=40)).isoformat()
+    query = rig.dispatch.watches.q.replay_decision_observations
+    recorded = query(since=since).fetchall()
+    writes = rig.forgejo.status_posts[:], rig.forgejo.posted[:], rig.forgejo.merged[:], rig.runners.launched[:]
+    replayed = replay_bundle(stock, observed_root, since=since)
+    [selection] = [row for row in replayed["samples"]["unchanged"] if row["phase"] == "review_select"]
+    assert len(selection["after"]["offers"]) == 1
+    replayed = replay_bundle(candidate, observed_root, since=since)
+    [missing] = [row for row in replayed["unavailable_samples"] if row["phase"] == "review_select"]
+    assert f"candidate {phase} differs before offer admission" in missing["reason"]
+    assert not any(row["phase"] == "review_select" for rows in replayed["samples"].values() for row in rows)
+    if phase == "route":
+        [turn] = [row for row in replayed["samples"]["unchanged"] if row["phase"] == "acceptance_turn"]
+        [route] = [row for row in replayed["samples"]["outcome_changed"] if row["phase"] == "route"]
+        assert turn["after"]["intent"] == "offer_acceptance"
+        assert route["after"]["host_refused"] is True
+    assert query(since=since).fetchall() == recorded
+    assert (rig.forgejo.status_posts, rig.forgejo.posted, rig.forgejo.merged, rig.runners.launched) == writes
+
+    # Same pre-sweep facts (including the existing native approval), but apply
+    # only the changed policy before the first acceptance sweep.
+    rig, pr = _before_acceptance(candidate_root)
+    watch = _install_acceptance(rig, pr, candidate)
+    if refused:
+        error, message = (
+            (ValueError, "must reference an observed review")
+            if phase == "verdicts_at_head"
+            else (FlowError, f"invalid {phase} intent")
+        )
+        with pytest.raises(error, match=message):
+            rig.tick(40, watch)
+    else:
+        _tick(rig, watch, 40)
+    assert watch.work.workflows.run(pr) is None
+    assert len(rig.runners.launched) == 1 and not rig.forgejo.merged
+    if refused:
+        replayed = replay_bundle(candidate, candidate_root, since=since)
+        [receipt] = [row for row in replayed["samples"]["unchanged"] if row["phase"] == phase]
+        assert receipt["before"]["host_refused"] is receipt["after"]["host_refused"] is True
+        assert not any(row["phase"] == "review_select" for rows in replayed["samples"].values() for row in rows)
+        return
+    assert _state(rig, pr, _READY) == "pending"
+    replayed = replay_bundle(candidate, candidate_root, since=since)
+    [selection] = [row for row in replayed["samples"]["unchanged"] if row["phase"] == "review_select"]
+    assert selection["before"]["offers"] == selection["after"]["offers"] == []
+
+
+def test_opt_in_after_technical_approval_waits_for_acceptance_and_its_publication(tmp_path, monkeypatch):
+    rig, pr = _before_acceptance(tmp_path)
+    watch = _install_acceptance(rig, pr, _panel(tmp_path, options=_AUTO_MERGE))
     _tick(rig, watch, 40)
     assert not rig.forgejo.merged
     assert _state(rig, pr, _ACCEPTANCE) == _state(rig, pr, _READY) == "pending"
