@@ -708,8 +708,11 @@ def test_trigger_sweep_asks_the_dispatcher_and_says_who_asked(console) -> None:
         reason="removed the wip label on #1215",
     )
     assert asked["requested"] is True and asked["coalesced"] is False
-    # A second ask before the dispatcher has looked is the same sweep.
-    assert tool(console.client, "trigger_sweep", watch_id="cl-review", reason="again")["coalesced"] is True
+    # An equivalent request from the same caller can share the pending trigger.
+    again = tool(
+        console.client, "trigger_sweep", headers={"X-Auth-Username": "arrdem"}, watch_id="cl-review", reason="again"
+    )
+    assert again["coalesced"] is True
     [pending] = console.web.take_watch_triggers("cl-review")
     assert (pending["source"], pending["reason"], pending["retry"]) == (
         "mcp:arrdem",

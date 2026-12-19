@@ -19,6 +19,7 @@ from watch_rig import pull
 
 from firestorm import app as console_app
 from firestorm.app import Runtime
+from firestorm.bundles.manifest import digest
 from firestorm.bundles.review_report import validate_report
 from firestorm.watch import commands
 from firestorm.watch.forgejo import ForgejoError
@@ -445,6 +446,150 @@ def test_opt_in_after_technical_approval_waits_for_acceptance_and_its_publicatio
     assert _state(rig, pr, _ACCEPTANCE) == "success"
     assert rig.forgejo.merged == [(pr.number, pr.head_sha)]
     assert [row["event"] for row in rig.forgejo.posted] == ["APPROVED"]
+
+
+@pytest.mark.parametrize("withhold", [False, True])
+def test_the_pinned_publication_policy_controls_a_completed_panel(tmp_path, withhold):
+    (tmp_path / "publication.star").write_text("""
+load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+def publication(phase, facts):
+    if phase == "plan" and facts["verdict"] == "approve":
+        return {"action": "finish", "state": "withheld"}
+    return review_publication(phase, facts)
+""")
+    opts = 'review_publication = storm.function(":publication.star", "publication"),' if withhold else ""
+    rig = Rig(tmp_path)
+    watch, pr = _installed_review(rig, _panel(tmp_path, tech=True, options=opts), _patch("worker.py"))
+    pr = _integration_pr(rig, pr)
+    _tick(rig, watch, 0)
+    acceptance, technical = [row["activation_id"] for row in rig.runners.launched]
+    _submit(rig, acceptance, pr, _acceptance_report("accepted"))
+    _submit(rig, technical, pr, _report("technical"))
+    _tick(rig, watch, 5, sweep=False)
+    _tick(rig, watch, 40)
+    run = watch.work.workflows.run(pr)
+    assert run.state == ("withheld" if withhold else "posted")
+    assert [post["event"] for post in rig.forgejo.posted] == ([] if withhold else ["APPROVED"])
+
+
+@pytest.mark.parametrize("identity_field", ["key", "supersedes"])
+@pytest.mark.parametrize("receipt_exists", [False, True])
+def test_live_identity_fences_workflow_publication(tmp_path, monkeypatch, identity_field, receipt_exists):
+    bundle = _panel(tmp_path, tech=True)
+    [target] = bundle.manifest["flowsets"][0]["flows"]
+    module = '''
+def tier(pr):
+    return "strict" if "strict-review" in pr.labels else "normal"
+'''
+    label = "//:review_tier.star"
+    layer = digest(module)
+    bundle.layers[layer] = module
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    bundle.manifest["modules"][label] = layer
+    target[identity_field] = {"kind": "function", "label": label, "name": "tier"}
+    rig = Rig(tmp_path)
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    pr = _integration_pr(rig, pr)
+    _tick(rig, watch, 0)
+    acceptance, technical = [row["activation_id"] for row in rig.runners.launched]
+    run = watch.work.workflows.run(pr)
+    _submit(rig, acceptance, pr, _acceptance_report("accepted"))
+    _submit(rig, technical, pr, _report("technical"))
+    if receipt_exists:
+        post = rig.forgejo.post_review
+
+        def lose_ack(*args, **kwargs):
+            post(*args, **kwargs)
+            raise ForgejoError("acknowledgement lost", status=503)
+
+        with monkeypatch.context() as mock:
+            mock.setattr(rig.forgejo, "post_review", lose_ack)
+            _tick(rig, watch, 5, sweep=False)
+        assert len(rig.forgejo.posted) == 1
+        assert watch.work.workflows.run(pr).state == "running"
+
+    # Discovery still sees the old label set, but the publication reads agree on the new one.
+    live_pull = rig.forgejo.pull
+    monkeypatch.setattr(rig.forgejo, "pull", lambda n: replace(live_pull(n), labels=("strict-review",)))
+    _tick(rig, watch, 100)
+    final = rig.dispatch.watches.q.workflow_run_by_id(id=run.id)
+    assert final.state == "stale"
+    assert json.loads(final.result_json)["acceptance_live"] is False
+    assert len(rig.forgejo.posted) == int(receipt_exists)
+    trace = rig.dispatch.watches.q.latest_decision_trace(
+        watch_id="matrix", chart="review_publication", entity_key=f"publication:{run.id}", phase="plan",
+    )
+    facts = json.loads(trace.observation_json)["facts"]
+    assert facts["flow_identity_matches"] is False
+    assert any(r["marker"] for r in facts["reviews"]) is receipt_exists
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_pinned_panel_policy_chooses_what_to_do_after_a_refusal(tmp_path, monkeypatch, terminal):
+    (tmp_path / "publication.star").write_text('''
+load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+def publication(phase, facts):
+    if phase == "plan" and facts["write_refusal"] == {"status": 403}:
+        return {"action": "finish", "state": "failed"}
+    return review_publication(phase, facts)
+''')
+    opts = 'review_publication = storm.function(":publication.star", "publication"),' if terminal else ""
+    rig = Rig(tmp_path)
+    watch, pr = _installed_review(rig, _panel(tmp_path, tech=True, options=opts), _patch("worker.py"))
+    pr = _integration_pr(rig, pr)
+    _tick(rig, watch, 0)
+    acceptance, technical = [row["activation_id"] for row in rig.runners.launched]
+    _submit(rig, acceptance, pr, _acceptance_report("accepted"))
+    _submit(rig, technical, pr, _report("technical"))
+
+    def denied(*args, **kwargs):
+        raise ForgejoError("write permission revoked", status=403)
+
+    with monkeypatch.context() as mock:
+        mock.setattr(rig.forgejo, "post_review", denied)
+        _tick(rig, watch, 5, sweep=False)
+    assert watch.work.workflows.run(pr).state == "running"
+    assert not rig.forgejo.posted
+    _tick(rig, watch, 100)
+    run = watch.work.workflows.run(pr)
+    assert run.state == ("failed" if terminal else "posted")
+    assert len(rig.forgejo.posted) == int(not terminal)
+    assert len(rig.runners.launched) == 2
+
+
+def test_unconfirmed_panel_write_settles_without_certifying_acceptance(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    watch, pr = _installed_review(rig, _panel(tmp_path, tech=True), _patch("worker.py"))
+    pr = _integration_pr(rig, pr)
+    _tick(rig, watch, 0)
+    acceptance, technical = [row["activation_id"] for row in rig.runners.launched]
+    _submit(rig, acceptance, pr, _acceptance_report("accepted"))
+    _submit(rig, technical, pr, _report("technical"))
+
+    post, calls = rig.forgejo.post_review, []
+
+    def fail_once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ForgejoError("proxy did not forward POST", status=503)
+        return post(*args, **kwargs)
+
+    monkeypatch.setattr(rig.forgejo, "post_review", fail_once)
+    _tick(rig, watch, 5, sweep=False)
+    assert rig.forgejo.reviews(pr.number) == []
+    _tick(rig, watch, 904)
+    run = watch.work.workflows.run(pr)
+    assert run.state == "running"
+    _tick(rig, watch, 905)
+    run = watch.work.workflows.run(pr)
+    assert run.state == "publication_unresolved"
+    result = json.loads(run.result_json)
+    assert "could not be confirmed" in result["error"]
+    assert not result["acceptance_live"] and not result.get("review_id")
+
+    _tick(rig, watch, 1200)
+    assert calls == [1] and not rig.forgejo.posted and not rig.forgejo.merged
+    assert len(rig.runners.launched) == 2
 
 
 def test_acceptance_alone_does_not_approve_and_cannot_follow_a_moved_base(tmp_path, monkeypatch):

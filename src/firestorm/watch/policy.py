@@ -7,10 +7,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache
 
+import starlark
+
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.forgejo import VERDICT_STATES, PullRequest, Review
 
 OUT_OF_SCOPE, AUTHOR, SETTLING, REVIEWER, DIRECTOR = ("out_of_scope", "author", "settling", "reviewer", "director")
+REVIEW_SWEEP_RECEIPT_VERSION = 1  # Earlier selection receipts did not prove read provenance.
 
 
 @cache
@@ -112,17 +115,200 @@ def hold(pr: PullRequest, *, now: datetime, policy: Policy) -> tuple[str | None,
     return label, fresh
 
 
-def scope(
-    pr: PullRequest, *, now: datetime, policy: Policy, active_hold: bool = False, chart: StateChart | None = None,
-    observe: Callable[[DecisionTrace], None] | None = None,
-) -> Decision | None:
-    """Run the same entry chart before requesting expensive forge observations."""
-    chart = chart or _review_chart()
-    result = chart.decide({**_pull(pr, now), "scope_only": True, "active_hold": active_hold}, _policy(policy))
-    decision = None if result.get("action") == "observe" else _decision(chart, result)
-    if observe is not None:
-        observe(chart.trace(result))
+@cache
+def _frozen_intake() -> StateChart:
+    return StateChart.from_defs("review_intake_compat.star")
+
+
+def _intake_chart(chart: StateChart | None, compat: StateChart | None = None) -> StateChart:
+    # Pre-intake bundles cannot name a compatibility policy. Their fallback
+    # must not resolve through the host's evolving native review turn.
+    return (
+        chart if chart is not None and chart.arity == 3 else compat or (_frozen_intake() if chart else _review_chart())
+    )
+
+
+def intake_fault(result: dict, start: str | None, facts: dict) -> ValueError | None:
+    """Validate observation and selection effects at the same live/shadow boundary."""
+    action = result.get("action")
+    if (start is None and action == "observe") or (start == "observe_review" and action == "observe"):
+        return None
+    if start == "observe_review" and action == "probe_git":
+        return ValueError("review observation requested the same Git probe twice") if facts.get("git_probed") else None
+    if start == "review_sweep_turn" and "action" in result:
+        if action not in ("before_review", "probe_restack", "probe_git", "observe_turn"):
+            return ValueError(f"unknown review sweep action: {action!r}")
+        if action in facts["effects"]:
+            return ValueError(f"review sweep repeated {action} on the same snapshot")
+        if facts["grant"] and action == "before_review":
+            return ValueError("review grant may not replay a branch")
+        return None
+    if start == "select_review":
+        offers = result.get("offers")
+        available = {item["key"] for item in facts["candidates"]}
+        if not isinstance(offers, list):
+            return ValueError("review selection must return a list of offers")
+        for item in offers:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("key"), str)
+                or item["key"] not in available
+                or type(item.get("priority")) is not int
+            ):
+                return ValueError("review selection must reference a distinct observed offer and integer priority")
+            available.remove(item["key"])
+        return None
+    try:
+        validate_turn_result(result)
+        if start != "admit_offer" and result["dispatch"]:
+            raise ValueError("a review observation cannot dispatch before evidence is collected")
+    except ValueError as exc:
+        return exc
+    return None
+
+
+def _evaluate(
+    chart: StateChart,
+    args: tuple[dict, ...],
+    observe: Callable[[DecisionTrace], None] | None,
+    *,
+    start: str | None = None,
+    intake: bool = False,
+    compatibility_probe: bool = False,
+) -> dict:
+    try:
+        result = chart.decide(*args, start=start)
+    except (ValueError, starlark.StarlarkError):
+        if observe is not None and intake:
+            observe(chart.trace_attempt(*args, start=start, disposition="evaluation_error"))
+        raise
+    fault = intake_fault(result, start, args[-1]) if intake else None
+    if observe is not None and not (compatibility_probe and result.get("action") == "observe"):
+        observe(chart.trace(result, host_disposition="refused") if fault else chart.trace(result))
+    if fault is not None:
+        raise fault
+    return result
+
+
+def _observation_gate(chart: StateChart, result: dict) -> Decision:
+    decision = _decision(chart, result)
+    if decision.dispatch:
+        raise ValueError("a review observation cannot dispatch before evidence is collected")
     return decision
+
+
+def scope(
+    pr: PullRequest,
+    *,
+    now: datetime,
+    policy: Policy,
+    active_hold: bool = False,
+    chart: StateChart | None = None,
+    observe: Callable[[DecisionTrace], None] | None = None,
+    intake: dict | None = None,
+    compat: StateChart | None = None,
+) -> Decision | None:
+    """Run the pinned intake before requesting expensive forge observations."""
+    chart = chart or _review_chart()
+    args = ({**_pull(pr, now), "scope_only": True, "active_hold": active_hold}, _policy(policy))
+    if chart.arity == 3 or intake is not None:
+        selected = _intake_chart(chart, compat)
+        result = _evaluate(
+            selected, (*args, (intake or {}) | {"legacy": selected is not chart}), observe,
+            intake=True, compatibility_probe=selected is not chart,
+        )
+        if selected is chart or result.get("action") != "observe":
+            return None if result.get("action") == "observe" else _observation_gate(selected, result)
+    result = _evaluate(chart, args, observe)
+    return None if result.get("action") == "observe" else _observation_gate(chart, result)
+
+
+def observe_review(
+    pr: PullRequest,
+    *,
+    now: datetime,
+    policy: Policy,
+    chart: StateChart | None,
+    intake: dict,
+    observe: Callable[[DecisionTrace], None],
+    compat: StateChart | None = None,
+) -> tuple[str | None, Decision | None, bool]:
+    chart = _intake_chart(chart, compat)
+    result = _evaluate(chart, (_pull(pr, now), _policy(policy), intake), observe, start="observe_review", intake=True)
+    action = result.get("action")
+    gate = None if action in {"observe", "probe_git"} else _observation_gate(chart, result)
+    return action, gate, result.get("managed", False)
+
+
+def admit_offer(
+    pr: PullRequest,
+    *,
+    now: datetime,
+    policy: Policy,
+    chart: StateChart | None,
+    intake: dict,
+    decision: Decision,
+    recovering: bool,
+    observe: Callable[[DecisionTrace], None],
+    compat: StateChart | None = None,
+) -> Decision:
+    chart = _intake_chart(chart, compat)
+    facts = intake | {
+        "previous": {
+            "turn": decision.turn,
+            "reason": decision.reason,
+            "dispatch": decision.dispatch,
+            "sha": decision.last_reviewed_sha,
+        },
+        "recovering": recovering,
+    }
+    result = _evaluate(chart, (_pull(pr, now), _policy(policy), facts), observe, start="admit_offer")
+    return _decision(chart, result)
+
+
+def unavailable_offer_trace(chart: StateChart | None, missing: str, compat: StateChart | None = None) -> DecisionTrace:
+    # No offer evaluation happened; in particular, a failed read is not a missing CI context.
+    return _intake_chart(chart, compat).trace_attempt(start="admit_offer", disposition="unavailable", missing=missing)
+
+
+def sweep_effect(
+    chart: StateChart, entry: str, facts: dict, observe: Callable[[DecisionTrace], None] | None = None,
+) -> dict:
+    return _evaluate(chart, (facts,), observe, start=entry, intake=True)
+
+
+def review_sweep_path(
+    chart: StateChart,
+    initial: dict,
+    perform: Callable[[str], dict | None],
+    observe: Callable[[DecisionTrace], None] | None = None,
+) -> tuple[dict | None, dict]:
+    """Resume the chart with each effect receipt; None means the adapter stopped the path."""
+    effects: dict = {}
+    facts = {**initial, "effects": effects}
+    while True:
+        result = sweep_effect(chart, "review_sweep_turn", facts, observe)
+        action = result.get("action")
+        if action is None or action == "observe_turn":
+            return result, effects
+        receipt = perform(action)
+        if receipt is None:
+            return None, effects
+        effects.update(receipt)
+
+
+def review_sweep_observation(initial: dict, effects: dict, *, observed_checks: list[dict[str, str]] | None) -> dict:
+    """Inputs to observe_review that depend on which sweep effects ran."""
+    facts = {
+        # A negative probe cannot invalidate an exact-pair queue row.
+        "restack_pending": initial["restack_queued"] or effects.get("probe_restack", False),
+        # None (not read) is different from an observed empty list. The later
+        # fallback Forgejo read cannot supply evidence to observe_review.
+        "checks": observed_checks if effects.get("before_review", {}).get("approval_observed") else None,
+    }
+    if "probe_git" in effects:
+        facts.update(git_probed=True, git_clean=effects["probe_git"])
+    return facts
 
 
 def review_status(reviews: Sequence[Review], *facts: object, select: Callable[..., object] | None) -> dict:
@@ -196,6 +382,9 @@ def decide(
     open_children: int = 0,
     requested: bool = False,
     chart: StateChart | None = None,
+    intake: dict | None = None,
+    compat: StateChart | None = None,
+    observe: Callable[[DecisionTrace], None] | None = None,
 ) -> Decision:
     chart = chart or _review_chart()
     if approval_applies is not None and equivalent_heads:
@@ -205,28 +394,37 @@ def decide(
         verdict = verdicts_at_head(eligible, pr.head_sha, equivalent_heads).get(policy.reviewer_login)
         if verdict is not None and verdict.commit_id != pr.head_sha and not approval_applies(verdict):
             equivalent_heads = frozenset()
-    # Older pinned records reject unknown keys. Only send new facts the pin accepts.
-    fields = chart.observation_fields
+    pull = _pull(pr, now)
     child_facts = {"integration_branch": integration_branch, "open_children": open_children, "requested": requested}
-    result = chart.decide(
-        {
-            **_pull(pr, now),
-            **{key: value for key, value in child_facts.items() if fields is None or key in fields},
-            "head_age_seconds": (now - first_seen).total_seconds(),
-            "equivalent_heads": sorted(equivalent_heads),
-            "reviews": _reviews(reviews),
-            "cases": [
-                {
-                    "state": case.state,
-                    "attempt": case.attempt,
-                    "detail": case.detail,
-                    "elapsed_seconds": (now - case.finished_at).total_seconds() if case.finished_at else None,
-                }
-                for case in cases
-            ],
-            "managed": managed,
-            "awaiting_rebase": awaiting_rebase,
-        },
-        _policy(policy),
-    )
-    return _decision(chart, result)
+    facts = {
+        "head_age_seconds": (now - first_seen).total_seconds(),
+        "equivalent_heads": sorted(equivalent_heads),
+        "reviews": _reviews(reviews),
+        "cases": [
+            {
+                "state": case.state,
+                "attempt": case.attempt,
+                "detail": case.detail,
+                "elapsed_seconds": (now - case.finished_at).total_seconds() if case.finished_at else None,
+            }
+            for case in cases
+        ],
+        "managed": managed,
+        "awaiting_rebase": awaiting_rebase,
+    }
+
+    def turn_facts(pin: StateChart) -> dict:
+        # The compatibility adapter and the delegated turn have independent strict schemas.
+        fields = pin.observation_fields
+        return {**pull, **{key: value for key, value in child_facts.items() if fields is None or key in fields}, **facts}
+
+    args = (turn_facts(chart), _policy(policy))
+    if chart.arity == 3:
+        return _decision(chart, _evaluate(chart, (*args, intake or {}), observe))
+    if intake is not None:
+        adapter = _intake_chart(chart, compat)
+        result = _evaluate(adapter, (turn_facts(adapter), args[1], intake | {"legacy": True}), observe)
+        if result.get("action") != "delegate":
+            return _decision(adapter, result)
+        args[1]["max_change_requests"] = result["change_limit"]
+    return _decision(chart, _evaluate(chart, args, observe))

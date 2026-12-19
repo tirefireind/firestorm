@@ -60,6 +60,8 @@ review_minion = storm.rule(
         "max_change_requests": attr.int(default = 3, min = 1, tunable = True),
         "max_repairs": attr.int(default = None, min = 0),
         "on_verdict": attr.function(default = storm.function("//projects/firestorm/defs:review_repair.star", "on_verdict")),
+        "reactor": attr.function(default = storm.function("//projects/firestorm/defs:review_reactor.star", "review_reactor")),
+        "review_publication": attr.function(default = storm.function("//projects/firestorm/defs:review_publication_v1.star", "review_publication")),
         "sign": attr.bool(default = True, tunable = True),
         "dry_run": attr.bool(default = False, tunable = True),
         "auto_merge_bases": attr.string_list(default = []),
@@ -115,6 +117,10 @@ review_minion = storm.rule(
     supersedes = storm.function("//projects/firestorm/defs:flow_keys.star", "review_supersedes"),
     decisions = {
         "turn": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+        # An offer-only turn can keep the default scope and observations pinned.
+        "turn_baseline": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+        "turn_compat": storm.machine_ref("//projects/firestorm/defs:review_intake_compat.star", "review_intake_compat"),
+        "review_sweep": storm.machine_ref("//projects/firestorm/defs:review_sweep.star", "review_sweep"),
         "review_status": storm.function("//projects/firestorm/defs:review_turn.star", "review_status"),
         "verdicts_at_head": storm.function("//projects/firestorm/defs:review_turn.star", "verdicts_at_head"),
         "landing": storm.machine_ref("//projects/firestorm/defs:landing_turn.star", "director_landing"),

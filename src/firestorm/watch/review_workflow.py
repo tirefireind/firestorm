@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -23,10 +23,27 @@ from firestorm.bundles.runtime import FlowError, FlowHost, record
 from firestorm.pr_events import revision
 from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.forgejo import ForgejoError, PullRequest, Review
+from firestorm.watch.review_publication import PublicationPolicy, compatibility_policy
+from firestorm.watch.review_publication import bind as bind_publication
 from firestorm.watch.review_snapshot import base_advance_matches, reviewed_patch_changed, workflow_publication_id
+from firestorm.watch.scheduler import Request
 
 _ACTIVE = ("running", "held")
 _REPLAY_BACKSTOP = timedelta(seconds=30)
+
+
+@dataclass(frozen=True)
+class WorkflowOffer:
+    request: Request
+    on_selected: Callable[[], None] | None = None
+
+def _actor_expired(deadline: datetime, now: datetime, received_at: str | None) -> bool:
+    if now < deadline:
+        return False
+    if not received_at:
+        return True
+    received = datetime.fromisoformat(received_at)
+    return (received if received.tzinfo else received.replace(tzinfo=UTC)) >= deadline
 
 
 def _pull_input(pr: PullRequest) -> dict[str, Any]:
@@ -120,6 +137,8 @@ class ReviewWorkflow:
             bundle = read(path)
         except (BundleError, OSError) as exc:
             raise FlowError(f"cannot load the pinned flow bundle {manifest_id}: {exc}") from exc
+        if bundle.manifest_id != manifest_id:
+            raise FlowError("pinned flow bundle does not match its recorded revision")
         name = self.review.config.id
         target = next(
             (flow for flowset in bundle.manifest["flowsets"] for flow in flowset["flows"] if flow["name"] == name),
@@ -185,18 +204,18 @@ class ReviewWorkflow:
         if run.flow_key is None or run.state == "failed":
             return True
         try:
-            identity_input = pr
-            if pr.base_sha != run.base_sha:
-                # Mergeability belongs to the head/base pair too, so a base advance or
-                # the resulting mergeability change cannot alter the run's declared key.
-                identity_input = replace(
-                    pr, base_sha=run.base_sha, mergeable=event.get("pr", {}).get("mergeable", pr.mergeable),
-                )
-            identity = self._pinned_flow(run.manifest_id, event.get("param_values", {})).identity(identity_input)
-            return (run.flow_key, run.supersession_group) == identity
+            return self._identity_matches(pr, run, event)
         except FlowError:
-            # The stored run owns this snapshot. Failing its replay records the actionable error.
+            # The stored run owns this snapshot for scheduling, but publication must prove identity.
             return True
+
+    def _identity_matches(self, pr: PullRequest, run: Any, event: dict[str, Any]) -> bool:
+        if pr.base_sha != run.base_sha:
+            # A base advance and resulting mergeability change do not change the declared identity.
+            # All other fields (e.g. review-tier labels) must still come from the live pull.
+            pr = replace(pr, base_sha=run.base_sha, mergeable=event.get("pr", {}).get("mergeable", pr.mergeable))
+        identity = self._pinned_flow(run.manifest_id, event.get("param_values", {})).identity(pr)
+        return (run.flow_key, run.supersession_group) == identity
 
     def requires_acceptance(self) -> bool:
         target = self.review.service.bound.target or {}
@@ -222,13 +241,6 @@ class ReviewWorkflow:
                 verdict = (result.get("acceptance") or {}).get("acceptance_verdict")
                 return {"accepted": "success", "rejected": "failure"}.get(verdict, "pending")
         return "pending"
-
-    def wants_replay(self, now: datetime, *, freed: bool) -> bool:
-        return bool(
-            self.review.cases.q.workflow_replay_due(
-                watch_id=self.review.config.id, freed=freed, now=now.astimezone(UTC).isoformat()
-            )
-        )
 
     def begin_sweep(self, now: datetime) -> None:
         cases = self.review.cases
@@ -271,13 +283,13 @@ class ReviewWorkflow:
                 with cases.db:
                     cases.q.finish_workflow_run(id=run.id, state="stale", result_json=json.dumps(result))
                     self._record_result(run, outcome, None, now)
-
     def inactive_reason(self, activation_id: str) -> str | None:
         run = self.review.cases.review_workflow(activation_id)
         if not run or run.state in _ACTIVE:
             return None
         result = json.loads(run.result_json or "{}") if run.state == "stale" else {}
         return result.get("cancellation_reason") or "workflow_retired"
+
     def _record_result(self, run: Any, outcome: dict[str, Any], verdict: str | None, now: datetime) -> None:
         review = self.review
         state = outcome["state"]
@@ -286,7 +298,7 @@ class ReviewWorkflow:
             {**review.pr_location(run.pr), **revision(run), **outcome.get("pr_detail", {}),
              "state": state, "outcome": state, "verdict": verdict, "verdict_source": "firestorm_workflow",
              "review_url": outcome.get("review_url"), "summary": f"Workflow review {state} · PR #{run.pr}",
-             "action_required": False},
+             "action_required": state == "publication_unresolved"},
         )
 
     def reconcile_acceptance_questions(self, opened: dict[int, PullRequest]) -> None:
@@ -321,12 +333,7 @@ class ReviewWorkflow:
         if not (future := queries.workflow_future(activation_id=activation_id)):
             return False
         effect = queries.workflow_effect(run_id=future.run_id, future_key=future.future_key)
-        if effect is None or now < (deadline := datetime.fromisoformat(effect.expires_at)):
-            return False
-        if received_at:
-            received = datetime.fromisoformat(received_at)
-            return (received if received.tzinfo else received.replace(tzinfo=UTC)) >= deadline
-        return True
+        return effect is not None and _actor_expired(datetime.fromisoformat(effect.expires_at), now, received_at)
 
     def current_reviews(self, pr: PullRequest, reviews: list[Review], *, for_merge: bool = False) -> list[Review]:
         """A forge verdict at this head survives base movement, even if the old run went stale."""
@@ -540,8 +547,21 @@ class ReviewWorkflow:
         self._finish(run_id, "failed", {"error": detail})
         self.review.cases.note(self.review.config.id, pr, f"flow failed: {detail}"[:300])
 
-    def requests(self, pr: PullRequest, reviews: list[Review], args: tuple[Any, ...], now: datetime) -> list[Any]:
-        run = self.run(pr) or self._start(pr, reviews, args)
+    def requests(
+        self,
+        pr: PullRequest,
+        reviews: list[Review],
+        args: tuple[Any, ...],
+        now: datetime,
+        *,
+        admit_new: bool,
+        choose_held: Callable[[dict[str, Any]], str | None],
+    ) -> list[WorkflowOffer]:
+        run = self.run(pr)
+        if run is None:
+            if not admit_new:
+                return []
+            run = self._start(pr, reviews, args)
         if run.state not in _ACTIVE:
             result = json.loads(run.result_json) if run.result_json else {}
             detail = result.get("error") if isinstance(result, dict) else None
@@ -549,8 +569,26 @@ class ReviewWorkflow:
                 self.review.config.id, pr.number, f"flow {run.state}: {detail}"[:300] if detail else f"flow {run.state}"
             )
             return []
+        if run.state == "held":
+            result = json.loads(run.result_json)
+            if (
+                choose_held(
+                    {
+                        "activation_id": None,
+                        "workflow_run_id": run.id,
+                        "pr": run.pr,
+                        "head_sha": run.head_sha,
+                        "state": run.state,
+                        "reported": True,
+                        "verdict": result["verdict"],
+                        "dry_run": self.review.config.dry_run,
+                    }
+                )
+                != "release"
+            ):
+                return []
         try:
-            return self._requests(run, pr, reviews, args, now)
+            return self._requests(run, pr, args, now, admit_new=admit_new)
         except FlowError as exc:
             self.fail(run.id, pr.number, exc)
             return []
@@ -559,8 +597,14 @@ class ReviewWorkflow:
             raise
 
     def _requests(
-        self, run: Any, pr: PullRequest, reviews: list[Review], args: tuple[Any, ...], now: datetime
-    ) -> list[Any]:
+        self,
+        run: Any,
+        pr: PullRequest,
+        args: tuple[Any, ...],
+        now: datetime,
+        *,
+        admit_new: bool,
+    ) -> list[WorkflowOffer]:
         review = self.review
         event = json.loads(run.event_json)
         binding = self._pinned_flow(run.manifest_id, event.get("param_values", {}))
@@ -600,12 +644,14 @@ class ReviewWorkflow:
                 ):
                     raise FlowError(f"flow reused actor future {key} with different inputs")
                 if effect is None:
-                    start = datetime.fromisoformat(first[key].started_at) if key in first else now
-                    expires_at = start + timedelta(seconds=request["deadline"])
-                    with review.cases.db:
-                        review.cases.q.insert_workflow_effect(
-                            run_id=run.id, future_key=key, request_hash=fingerprint, expires_at=expires_at.isoformat()
-                        )
+                    if row is None:
+                        # A proposed future has no deadline until the sweep selects its offer.
+                        if admit_new:
+                            offers.append((key, request, now + timedelta(seconds=request["deadline"]), True))
+                        continue
+                    # Older in-flight attempts may predate the deadline journal.
+                    expires_at = datetime.fromisoformat(first[key].started_at) + timedelta(seconds=request["deadline"])
+                    self._start_effect(run.id, key, fingerprint, expires_at)
                     effect = effects[key] = review.cases.q.workflow_effect(run_id=run.id, future_key=key)
                 if effect.request_hash != fingerprint:
                     raise FlowError(f"flow reused actor future {key} with different inputs")
@@ -619,7 +665,10 @@ class ReviewWorkflow:
                     settled[key] = {"state": "reported", "report": submitted["report"]}
                     continue
                 if now >= expires_at:
-                    settled[key] = {"state": "expired", "report": None}
+                    submitted = review.result(row.activation_id) if row and row.state == "running" else None
+                    if _actor_expired(expires_at, now, submitted.get("created_at") if submitted else None):
+                        settled[key] = {"state": "expired", "report": None}
+                    # An on-time report still needs collector delivery; don't reschedule the elapsed deadline.
                     continue
                 retry = request["retry"]
                 next_wakeups.append(expires_at)
@@ -634,7 +683,8 @@ class ReviewWorkflow:
                     if now < ready_at:
                         next_wakeups.append(ready_at)
                         continue
-                offers.append((key, request, expires_at))
+                if admit_new:
+                    offers.append((key, request, expires_at, False))
             if len(settled) == timestamp:
                 break
         else:
@@ -650,16 +700,41 @@ class ReviewWorkflow:
         if plan["publications"]:
             [publication] = plan["publications"]
             self._post(
-                run, pr, reviews, publication, now, sign=binding.attrs.get("sign"), legacy=binding.host.legacy,
+                run,
+                pr,
+                publication,
+                now,
+                sign=binding.attrs.get("sign"),
+                legacy=binding.host.legacy,
                 # Pinned attrs also cover runs persisted before the effective execution guard was recorded.
                 dry_run=bool(event.get("dry_run") or binding.attrs.get("dry_run")),
+                policy=bind_publication(binding.bundle, binding.target),
             )
             return []
         self._schedule(run.id, min(next_wakeups))
         return [
-            self._offer(run, key, request, expires_at, fingerprints[key], binding, args, event)
-            for key, request, expires_at in offers
+            WorkflowOffer(
+                self._offer(run, key, request, expires_at, fingerprints[key], binding, args, event),
+                (lambda key=key, expires_at=expires_at: self._start_effect(
+                    run.id, key, fingerprints[key], expires_at, wake=True,
+                )) if fresh else None,
+            )
+            for key, request, expires_at, fresh in offers
         ]
+
+    def _start_effect(
+        self, run_id: str, key: str, fingerprint: str, expires_at: datetime, *, wake: bool = False,
+    ) -> None:
+        cases = self.review.cases
+        with cases.db:
+            cases.q.insert_workflow_effect(
+                run_id=run_id, future_key=key, request_hash=fingerprint, expires_at=expires_at.isoformat(),
+            )
+            if wake:
+                wake_at = expires_at.astimezone(UTC).isoformat()
+                scheduled = cases.q.workflow_run_by_id(id=run_id).next_replay_at
+                cases.q.schedule_workflow_replay(id=run_id, next_replay_at=min(scheduled or wake_at, wake_at))
+
 
     def _offer(
         self,
@@ -671,7 +746,7 @@ class ReviewWorkflow:
         binding: ReviewFlow,
         args: tuple[Any, ...],
         event: dict[str, Any],
-    ) -> Any:
+    ) -> Request:
         settings = actor_settings(request["actor"], binding.bundle.layers)
         template = settings["template_source"]
         if template is None:
@@ -705,13 +780,13 @@ class ReviewWorkflow:
         self,
         run: Any,
         pr: PullRequest,
-        reviews: list[Review],
         publication: dict[str, Any],
         now: datetime,
         *,
         sign: bool | None,
         legacy: bool,
         dry_run: bool,
+        policy: PublicationPolicy | None = None,
     ) -> None:
         review = self.review
         if not self.running_in(run.id):
@@ -724,12 +799,9 @@ class ReviewWorkflow:
         if not isinstance(body, str) or not body.strip() or not isinstance(summary, str) or not summary.strip():
             raise FlowError("a pull flow publishes a nonempty body and summary")
         publish = publication["publish"]
-        if publish is None and legacy:
-            publish = verdict != "no_verdict"
-        if type(publish) is not bool:
+        if type(publish) is not bool and not (legacy and publish is None):
             raise FlowError("a pull flow must declare whether its result goes to the forge")
         acceptance = result.get("acceptance")
-        decision = False
         event = json.loads(run.event_json)
         if acceptance is not None:
             try:
@@ -737,7 +809,6 @@ class ReviewWorkflow:
             except ValueError as exc:
                 raise FlowError(str(exc)) from exc
             acceptance_verdict = acceptance["acceptance_verdict"]
-            decision = acceptance_verdict == "needs_decision"
             if acceptance_verdict in ("inconclusive", "needs_decision") and (publish or verdict != "no_verdict"):
                 raise FlowError("unresolved acceptance cannot publish a verdict")
             if acceptance_verdict == "rejected" and verdict != "request_changes":
@@ -762,74 +833,59 @@ class ReviewWorkflow:
             patch_base_sha=(event.get("change", {}).get("patch") or {}).get("from_sha"),
             activation_id=run.id,
         )
-        marker = f"<!-- firestorm-workflow:{run.id} -->"
-        posted = self.publication(run, reviews)
-        expected_event = {"approve": "APPROVED", "request_changes": "REQUEST_CHANGES", "no_verdict": "COMMENT"}[verdict]
-        if decision and (dry_run or review.config.dry_run):
-            outcome = {"state": "dry_run"}
-        elif decision:
-            current = review.forgejo.pull(pr.number)
-            if not self._matches(current, run) or review._superseded(current, case, now):
-                outcome = {"state": "stale", "pr_detail": review.stale_detail(run, current)}
-            else:
-                consultation = review.route_acceptance_decision(
-                    current, event["acceptance_assignment"]["owner_job_id"], acceptance, base_sha=run.base_sha,
-                    prior_consultation_id=(event.get("acceptance_clarification") or {}).get("id"),
-                )
-                outcome = {"state": "needs_decision"}
-                if consultation:
-                    result = {**result, "consultation_id": consultation}
-        elif posted:
-            outcome = {"state": "posted", "review_id": posted.id, "review_url": posted.html_url}
-            if not dry_run and not posted.dismissed and posted.state == expected_event:
-                review._status_after_verdict(pr, now, verdict)
-        elif not publish:
-            outcome = {"state": "no_verdict" if verdict == "no_verdict" else "withheld"}
-            if not dry_run and verdict == "no_verdict" and acceptance is None:
-                review._status_after_verdict(pr, now, verdict)
-        else:
-            current = review.forgejo.pull(pr.number)
-            if not self._matches(current, run):
-                outcome = {"state": "stale", "pr_detail": review.stale_detail(run, current)}
-            else:
-                outcome = review._post(
-                    case,
-                    {**result, "body": f"{body}\n\n{marker}"},
-                    now,
-                    current,
-                    sign=sign,
-                    event="COMMENT" if verdict == "no_verdict" else None,
-                    manifest_id=run.manifest_id,
-                    dry_run=dry_run,
-                    require_exact_base=bool(event.get("acceptance_required")),
-                )
-                pr = current
-        if (
-            not (dry_run or review.config.dry_run)
-            and outcome["state"] == "posted"
-            and (not posted or (not posted.dismissed and posted.state == expected_event))
-        ):
-            if posted and expected_event == "REQUEST_CHANGES":
-                review.recover_review_findings(pr.number, posted, now)
-            patch = event.get("change", {}).get("patch") or {}
-            review.repairs.route(
-                pr, result, outcome, base_sha=run.base_sha, patch_base_sha=patch.get("from_sha"),
-                require_exact_base=bool(event.get("acceptance_required")),
+
+        def consult(current: PullRequest) -> str | None:
+            return review.route_acceptance_decision(
+                current,
+                event["acceptance_assignment"]["owner_job_id"],
+                acceptance,
+                base_sha=run.base_sha,
+                prior_consultation_id=(event.get("acceptance_clarification") or {}).get("id"),
             )
+
+        def identity_matches(current: PullRequest) -> bool:
+            return self._identity_matches(current, run, event)
+
+        policy = policy or compatibility_policy()
+        pr, outcome, answer = review._post(
+            case,
+            {**result, "body": body},
+            now,
+            policy=policy,
+            sign=sign,
+            manifest_id=run.manifest_id,
+            dry_run=dry_run,
+            publish=publish,
+            require_exact_base=bool(event.get("acceptance_required")),
+            pins=event.get("pr", {}),
+            # Historic runs with no persisted key retain the exact-head/target checks.
+            identity_matches=identity_matches if run.flow_key is not None else None,
+            consult=consult if acceptance is not None else None,
+        )
+        if consultation := outcome.pop("consultation_id", None):
+            result = {**result, "consultation_id": consultation}
         if acceptance is not None:
             result = {
                 **result,
-                "acceptance_live": not (dry_run or review.config.dry_run)
-                and outcome["state"] in ("posted", "no_verdict", "needs_decision"),
+                "acceptance_live": outcome.pop("acceptance_live"),
             }
         if outcome["state"] == "posted":
-            published_at = posted.submitted_at if posted else now
-            result = {**result, "review_id": outcome["review_id"], "published_at": published_at.isoformat()}
+            result = {
+                **result,
+                "review_id": outcome["review_id"],
+                "published_at": outcome.pop("published_at").isoformat(),
+            }
+        if outcome["state"] == "publication_unresolved":
+            summary = outcome["detail"]
+            result = {**result, "error": summary}
         with review.cases.db:
             review.cases.q.finish_workflow_run(id=run.id, state=outcome["state"], result_json=json.dumps(result))
             self._record_result(run, outcome, verdict, now)
         review.cases.note(review.config.id, pr.number, f"flow {outcome['state']}: {summary}"[:300])
-        review._answer(case, result, outcome["state"], outcome.get("review_url"), now, pr=pr, include_body=True)
+        if answer:
+            review._answer(
+                case, result, outcome["state"], outcome.get("review_url"), now, pr=pr, include_body=True, policy=policy
+            )
 
 
 def render_actor(template: str, context: dict[str, Any], inputs: dict[str, Any], report_protocol: str) -> str:

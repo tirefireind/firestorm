@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from urllib.request import Request, urlopen
@@ -19,7 +19,7 @@ _BOILERPLATE = re.compile(
     r"^\s*(?:#{1,6}\s+)?[*_]*(?:Non[- ]blocking|Unverified)\b",
     re.IGNORECASE,
 )
-_FOOTER = re.compile(r"<sub\b|<!--\s*firestorm-workflow:", re.IGNORECASE)
+_FOOTER = re.compile(r"<sub\b|<!--\s*firestorm-(?:workflow|critic):", re.IGNORECASE)
 _BULLET = re.compile(r"^(?:[ \t]*)(?:[-*+]|\d+[.)])\s+(\S.*)$")
 _PRIORITY = re.compile(r"^[*_\[]*P[01]\b[*_\]]*\s*[:.)—–-]?\s*", re.IGNORECASE)
 _LOCATION = r"(?::L?\d+(?:(?:-|:)L?\d+)?|#L\d+(?:-L\d+)?)"
@@ -179,15 +179,12 @@ class FindingEmbeddings:
             return None
         return vectors
 
-    def best_match(
+    def compare(
         self, findings: Sequence[Finding], vectors: Sequence[tuple[float, ...]], history: Sequence[PriorFinding]
-    ) -> FindingMatch | None:
-        best = None
+    ) -> Iterator[FindingMatch]:
         for candidate, vector in zip(findings, vectors, strict=True):
             for prior in history:
-                shared = tuple(sorted(set(candidate.files).intersection(prior.finding.files)))
                 score = cosine(vector, prior.vector)
-                threshold = min(self.threshold, self.shared_file_threshold) if shared else self.threshold
-                if score is not None and score >= threshold and (best is None or score > best.similarity):
-                    best = FindingMatch(candidate, prior.finding, prior.review_id, prior.head_sha, score, shared)
-        return best
+                if score is not None:
+                    shared = tuple(sorted(set(candidate.files).intersection(prior.finding.files)))
+                    yield FindingMatch(candidate, prior.finding, prior.review_id, prior.head_sha, score, shared)

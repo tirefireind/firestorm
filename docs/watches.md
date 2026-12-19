@@ -21,6 +21,46 @@ The implementation receives `ctx.event` with `kind = "timer"`, the source name i
 
 Ticks align to multiples of the interval since the UTC epoch. The first poll establishes a checkpoint without firing retrospectively. When more than one tick is due, `policy = "coalesce"` (the default) emits the newest tick, `"skip"` drops them all, and `"catch_up"` emits the newest `max_catch_up` ticks in order (default 10, maximum 100). Checkpoints advance past dropped ticks as well. They are scoped to the forge, repository, target and source name. A cadence change starts at the current time without rewinding; a restart resumes the existing checkpoint. The dispatch database keeps the timer receipts and checkpoints together, so committed ticks are not emitted again.
 
+## Review reactor
+
+A `review_minion` pins a `reactor` function in its bundle. The host calls it as
+`reactor(phase, facts)` to select the sweep reason and trigger receipts, order
+collection and scheduled wake delivery, and select a collector effect for
+reported, overdue, settled, or missing reviewers. It also decides whether to
+attempt to release each held verdict on a sweep, including held workflow
+verdicts. The `held` phase sees an `activation_id` for a single-review case
+or a `workflow_run_id` for a workflow. The schedule receives the workflow
+replay clock and pending repair facts separately and decides when those
+facts warrant a sweep. A schedule can select trigger IDs for a sweep via
+`triggers`, discard them via `drop_triggers`, or leave them pending by
+omitting them from both. Triggers arriving during collection also remain
+pending for the next tick. When rebinding withdraws queued review offers,
+`offers_invalidated` stays true until a successful sweep. The default reactor
+uses it to request a fresh sweep even on a webhook-only watch; a custom pin
+can defer instead. Withdrawn offers cannot start under the new binding.
+
+The host still fences the observed revision before collecting on a due sweep
+or bundle change. It refuses effects that do not match an observed runner or
+would exceed a runner budget or continuation limit. It retires reportless
+runners at the budget ceiling even if the pin waits or is refused. If the
+reviewer already submitted a report, the host can stop the exhausted runner
+without consuming its report; the report and slot stay with the case until
+it closes normally. A workflow report received before the actor deadline
+remains pending if the reactor delays delivery past that deadline. Stop,
+pause, lease release, and publication checks do not depend on the reactor.
+Chart jobs and bundles built before the `reactor` field use the immutable v1
+compatibility rule. Changing the stock export only affects newly built bundles;
+a declared pin that errors does not fall back to v1.
+
+The decision journal records validated reactor decisions, including no-sweep
+plans and per-reviewer waits. Each entry keeps the function pin, the projected
+facts and host safety ceiling, and the selected result, not report bodies or
+runner payloads. `firestorm-bundle replay` compares a supplied Stormfile against
+those observations without firing wakes, sweeping, or collecting reports. It
+matches the original target and declared repository even after the live watch
+rebinds. Each decision is replayed independently: a different schedule does
+not synthesize downstream observations.
+
 ## Whose turn
 
 Each sweep sorts every open pull request, in this order:

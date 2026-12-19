@@ -46,15 +46,34 @@ def reviewed_patch_changed(
     """At the same head, only cancel for a verified change of the pinned patch endpoint."""
     if not pr.base_sha or pr.base_sha == base_sha:
         return False
+    return patch_endpoint_matches(pr, base_sha, patch_base_sha, checkout, trusted_ref) is False
+
+
+def patch_endpoint_matches(
+    pr: PullRequest,
+    base_sha: str,
+    patch_base_sha: str | None,
+    checkout: Any,
+    trusted_ref: str,
+) -> bool | None:
+    """Separate proof of the same reviewed patch from a failed observation.
+
+    This authorizes at most a technical review, not repair, acceptance or integration.
+    Those paths separately require stronger base compatibility.
+    """
     try:
         old_fork = patch_base_sha or checkout.merge_base(base_sha, pr.head_sha)
-        return bool(old_fork and _patch_base(pr, checkout, trusted_ref) != old_fork)
+        return _patch_base(pr, checkout, trusted_ref) == old_fork if old_fork else None
     except (CheckoutError, ForgejoError):
-        return False  # A failed fetch is not evidence that the patch changed.
+        return None
 
 
 def base_advance_matches(
-    pr: PullRequest, reviewed_base_sha: str, patch_base_sha: str | None, checkout: Any, trusted_ref: str,
+    pr: PullRequest,
+    reviewed_base_sha: str,
+    patch_base_sha: str | None,
+    checkout: Any,
+    trusted_ref: str,
 ) -> bool | None:
     """At the same head, prove that the base advanced without changing the reviewed patch."""
     live_patch_base = _patch_base(pr, checkout, trusted_ref)

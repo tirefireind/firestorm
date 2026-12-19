@@ -18,7 +18,7 @@ from storm_modules.review_turn import scope
 
 
 def test_pull_below_floor():
-    decision = scope(record(number=41), record(min_pr=42))
+    decision = scope(record(number=41), record(min_pr=42), record(circuit_paused=False, legacy=False))
     assert decision["turn"] == "out_of_scope"
     assert decision["dispatch"] is False
 ```

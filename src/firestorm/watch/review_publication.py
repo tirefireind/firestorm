@@ -1,0 +1,89 @@
+"""Pinned policy and durable decision receipts for review delivery, not review admission."""
+
+from __future__ import annotations
+
+import json
+from copy import copy
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+from firestorm.bundles.manifest import Bundle, BundleError, digest, read
+from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.statechart import DecisionTrace
+
+PUBLICATION = "review_publication"
+# Shared contract between publication execution and both critic persistence paths.
+FINISH_STATES = frozenset({"held", "stale", "dry_run", "no_verdict", "withheld", "failed", "publication_unresolved"})
+CRITIC_SETTLEMENT_STATES = FINISH_STATES | {"posted", "duplicate_finding"}
+_REFERENCE = {"kind": "function", "name": PUBLICATION, "label": f"{DEFS_LABEL}:review_publication_v1.star"}
+_COMPAT_DIGEST = "sha256:98999101a344b03bd5a96b2661af1f9f739b343521247768effce739e550a796"
+
+
+class PublicationPolicy:
+    def __init__(self, bundle: Bundle, reference: dict[str, str], target: dict[str, Any] | None = None) -> None:
+        self.host = FlowHost(bundle)
+        self.reference = reference
+        self.target = target or {}
+        self.revision = bundle.manifest_id
+        self.definition = {
+            "manifest_id": self.revision,
+            "ref": reference,
+            "layer": bundle.manifest["modules"][reference["label"]],
+        }
+
+    def decide(self, phase: str, facts: dict[str, Any]) -> tuple[Any, DecisionTrace]:
+        outcome = self.host.call(self.reference, phase, facts)
+        definition = json.dumps(self.definition, sort_keys=True)
+        action = phase
+        if isinstance(outcome, dict):
+            action = outcome.get("action", outcome.get("mode", "invalid"))
+        elif isinstance(outcome, list):
+            action = ",".join(map(str, outcome))
+        trace = DecisionTrace(
+            PUBLICATION,
+            digest(definition),
+            definition,
+            (phase,),
+            "function",
+            str(action)[:80],
+            json.dumps({"version": 2, "facts": facts, "outcome": outcome, "policy": self.definition}, allow_nan=False),
+        )
+        return outcome, trace
+
+
+def bind(bundle: Bundle, target: dict[str, Any]) -> PublicationPolicy:
+    ref = target.get("attr", {}).get(PUBLICATION)
+    if ref:
+        return PublicationPolicy(bundle, ref, target)
+    # Only the function comes from the compatibility bundle. Receipts still
+    # belong to the applied target, without mutating the shared fallback.
+    policy = copy(compatibility_policy())
+    policy.target = target
+    return policy
+
+
+def load(instance: Path, revision: str, watch_id: str) -> PublicationPolicy:
+    try:
+        bundle = read(instance / "bundles" / revision.removeprefix("sha256:"))
+    except (OSError, BundleError) as exc:
+        raise FlowError(f"cannot load pinned review publication bundle {revision}: {exc}") from exc
+    if bundle.manifest_id != revision:
+        raise FlowError("review publication bundle does not match its recorded revision")
+    target = next(
+        (flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch_id), None
+    )
+    if target is None:
+        raise FlowError(f"pinned review publication bundle has no target {watch_id}")
+    return bind(bundle, target)
+
+
+@cache
+def compatibility_policy() -> PublicationPolicy:
+    text = (DEFS / "review_publication_v1.star").read_text()
+    if digest(text) != _COMPAT_DIGEST:
+        raise FlowError("immutable review publication v1 module has changed")
+    return PublicationPolicy(
+        Bundle({"modules": {_REFERENCE["label"]: _COMPAT_DIGEST}}, {_COMPAT_DIGEST: text}), _REFERENCE
+    )

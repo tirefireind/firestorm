@@ -321,6 +321,7 @@ SELECT
     path,
     exit_kind,
     effect,
+    observed_at,
     observation_json
 FROM decision_chart_trace
 WHERE watch_id = :watch_id AND chart = :chart AND entity_key = :entity_key AND phase = :phase

@@ -57,13 +57,9 @@ ORDER BY rowid DESC;
 SELECT * FROM workflow_run
 WHERE watch_id = :watch_id AND state IN ('running', 'held');
 
--- name: workflow-replay-due?
-SELECT id FROM workflow_run
-WHERE
-    watch_id = :watch_id AND state IN ('running', 'held')
-    AND (:freed OR next_replay_at IS NULL OR next_replay_at <= :now)
-ORDER BY rowid
-LIMIT 1;
+-- name: workflow-replay-clock?
+SELECT MIN(COALESCE(next_replay_at, '')) AS next_at FROM workflow_run
+WHERE watch_id = :watch_id AND state IN ('running', 'held');
 
 -- name: defer-due-workflows!
 UPDATE workflow_run SET next_replay_at = :next_replay_at

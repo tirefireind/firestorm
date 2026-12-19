@@ -13,7 +13,7 @@ def test_shipped_review_library():
     assert glob("projects/**", "projects/firestorm/BUILD.bazel")
     assert not glob("tools/**", "projects/firestorm/BUILD.bazel")
     assert callable(review_workflow)
-    decision = review_turn.scope(record(number=41), record(min_pr=42))
+    decision = review_turn.scope(record(number=41), record(min_pr=42), record(circuit_paused=False, legacy=False))
     assert decision["turn"] == "out_of_scope"
     assert decision["dispatch"] is False
     assert decision["reason"] == "below the floor #42"

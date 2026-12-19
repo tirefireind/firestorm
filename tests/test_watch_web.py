@@ -296,23 +296,34 @@ def test_a_trigger_is_accepted_for_a_watch_only_and_coalesces(console) -> None:
     wake = console.tmp_path / "dispatch.wake"
     assert wake.is_file()
     wake.unlink()
+    status, ordinary = call(route, path_params={"watch_id": "cl-review"})
+    assert (status, ordinary["coalesced"]) == (202, False)
+    assert ordinary["trigger_id"] != first["trigger_id"]
+    assert wake.is_file()
+    wake.unlink()
     assert call(route, path_params={"watch_id": "cl-review"})[1] == {
         "ok": True,
-        "trigger_id": first["trigger_id"],
+        "trigger_id": ordinary["trigger_id"],
         "coalesced": True,
     }
     assert wake.is_file()  # Even a coalesced trigger signals the dispatcher.
     assert call(route, path_params={"watch_id": "pr1089"})[0] == 404
     assert call(route, path_params={"watch_id": "missing"})[0] == 404
-    [taken] = console.web.take_watch_triggers("cl-review")
-    assert (taken["source"], taken["reason"], taken["retry"]) == ("webhook:pull_request", "pushed", [])
+    taken = console.web.take_watch_triggers("cl-review")
+    assert {row["id"]: (row["source"], row["reason"], row["retry"]) for row in taken} == {
+        first["trigger_id"]: ("webhook:pull_request", "pushed", []),
+        ordinary["trigger_id"]: ("api", "", []),
+    }
     # A caller may name pull requests to retry; a forge webhook's payload cannot.
     assert call(route, path_params={"watch_id": "cl-review"}, body={"retry": [1215, 1211, 1211]})[0] == 202
     assert (
         call(route, path_params={"watch_id": "cl-review"}, body={"retry": [7]}, headers={"X-Forgejo-Event": "push"})[0]
         == 202
     )
-    assert [row["retry"] for row in console.web.take_watch_triggers("cl-review")] == [[1211, 1215]]
+    assert {row["source"]: row["retry"] for row in console.web.take_watch_triggers("cl-review")} == {
+        "api": [1211, 1215],
+        "webhook:push": [],
+    }
     assert call(route, path_params={"watch_id": "cl-review"}, body={"retry": "all"})[0] == 400
     assert console.web.take_watch_triggers("cl-review") == []
 

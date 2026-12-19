@@ -8,6 +8,7 @@ import subprocess
 import urllib.error
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from firestorm.watch.mend_policy import MendPolicy
 from firestorm.watch.policy import Policy
 from firestorm.watch.rebase import GitRebase, Rebasing, TaskCatchUp
 from firestorm.watch.review import READY_CONTEXT, REVIEW_CONTEXT, Reviewing
+from firestorm.watch.review_reactor import ReviewReactor
 from firestorm.watch.sources import ForgejoPulls
 from firestorm.watch.supervise import Records
 
@@ -104,7 +106,10 @@ class Rig:
             checkout_for=lambda *_: self.checkout,
             environ={"REVIEWER": "test-secret"},
             forge=lambda *_: self.forge,
-            bound=SimpleNamespace(target=None, rule_workflow=False, turn_chart=None, review_status=None, max_repairs=None),
+            bound=SimpleNamespace(
+                target=None, rule_workflow=False, turn_chart=None, review_status=None, max_repairs=None,
+                review_reactor=ReviewReactor.bind(None, {}),
+            ),
             offer=lambda offers, _now: self.offers.extend(offers),
             notify_review_merge=lambda _pr: None,
             stopping=set(),
@@ -137,7 +142,8 @@ class Rig:
 
         async def exercise() -> None:
             pulls, _ = await self.review.observe(now, lambda: ForgejoPulls(self.forge).poll(None, now))
-            await self.review.sweep(now, {}, pulls=pulls)
+            choose_held = partial(self.service.bound.review_reactor.choose, "held", allowed=["release", "wait"])
+            await self.review.sweep(now, {}, pulls=pulls, choose_held=choose_held)
 
         asyncio.run(exercise())
 

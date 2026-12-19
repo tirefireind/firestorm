@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import sqlite3
 import subprocess
 from dataclasses import replace
@@ -21,15 +22,20 @@ from firestorm import storms
 from firestorm.bundles.binding import standing_targets
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.personas import default_persona
+from firestorm.bundles.replay import replay_bundle, replay_stormfile
+from firestorm.bundles.stormfile import DEFS
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
 from firestorm.runtime.activation import ActivationManager
+from firestorm.statechart import StateChart
 from firestorm.store import Store
-from firestorm.watch import commands
+from firestorm.watch import commands, review_reactor
 from firestorm.watch.audit import PULL_HOLD, pull_resource
 from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
 from firestorm.watch.checkout import CheckoutError, Fetched, ReviewCheckout
 from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
+from firestorm.watch.review import Reviewing
+from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_repair import ReviewRepairDelivery, decide_repair
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records
@@ -81,6 +87,9 @@ class Rig:
     def add_watch(self, watch_id: str, **options) -> WatchService:
         self.web.register_job(watch_id, "Review", "forgejo:o/r", chart="review")
         self.save(watch_id=watch_id, **options)
+        return self.make_service(watch_id)
+
+    def make_service(self, watch_id: str) -> WatchService:
         return WatchService(
             watch_id,
             store=self.dispatch.watches,
@@ -153,8 +162,8 @@ def test_sweeps_at_startup_then_only_on_its_interval_or_an_outside_trigger(tmp_p
     assert rig.tick(60)["sweep"] is None
     # An outside request does not wait out the interval, and two requests are one sweep.
     assert rig.web.submit_watch_trigger("cl-review", source="webhook:pull_request")["coalesced"] is False
-    assert rig.web.submit_watch_trigger("cl-review", source="api")["coalesced"] is True
-    assert rig.tick(61)["sweep"]["reason"] == "trigger:webhook:pull_request"
+    assert rig.web.submit_watch_trigger("cl-review", source="api")["coalesced"] is False
+    assert rig.tick(61)["sweep"]["reason"] == "trigger:api,webhook:pull_request"
     assert rig.tick(62)["sweep"] is None
     assert rig.tick(61 + 300)["sweep"]["reason"] == "interval"
     assert rig.turns() == {10: ("author", "WIP")}
@@ -229,7 +238,7 @@ def test_the_critic_is_launched_sandboxed_with_a_packet_naming_the_pinned_commit
         "activation_id": activation_id,
         "graph_revision": 2,
         "persona_revision": 1,
-        "actor": actor,
+        "actor": {**actor, "publication_pins": {"head_ref": pull(10).head_ref, "head_repo": "o/r", "base_repo": "o/r"}},
         "prompt": prompt,
     }
     assert read_packet(tmp_path / "dispatch.sqlite3", "cr0000-1-0000000000-1") is None
@@ -288,7 +297,7 @@ def test_snapshot_reads_the_pinned_diff_and_trusted_docs_from_git(tmp_path: Path
     checkout = ReviewCheckout(tmp_path, "unused")
     rig_root = tmp_path / "rig"
     rig_root.mkdir()
-    rig = Rig(rig_root, [pull(10, head_sha=head)])
+    rig = Rig(rig_root, [pull(10, head_sha=head, base_sha=base)])
     rig.checkout.fetch = lambda *_args: Fetched(head, base, base, base)
     rig.checkout.has_blob = checkout.has_blob
     rig.checkout.review_doc = checkout.review_doc
@@ -336,7 +345,7 @@ def test_snapshot_launches_critic_with_trusted_docs_and_bounded_diff(
     checkout = ReviewCheckout(tmp_path, "unused")
     rig_root = tmp_path / "rig"
     rig_root.mkdir()
-    rig = Rig(rig_root, [pull(42, head_sha=head)])
+    rig = Rig(rig_root, [pull(42, head_sha=head, base_sha=base)])
     rig.checkout.fetch = lambda *_args: Fetched(head, base, base, base)
     rig.checkout.has_blob = checkout.has_blob
     rig.checkout.review_doc = checkout.review_doc
@@ -762,18 +771,35 @@ def test_another_watch_releases_a_disabled_publishers_finished_repair(tmp_path: 
 
 def apply_standing_review(
     instance: Path, *, target: str = "cl-review", repair_policy: str | None = None, integration_base: str | None = None,
+    reactor_policy: str | None = None, slots: int = 3, hold_labels: tuple[str, ...] = ("wip",),
+    webhook_only: bool = False, dry_run_tunable: bool = False,
+    legacy_reactor: bool = False,
+    publication_policy: str | None = None,
 ) -> None:
     project = instance / "project"
     project.mkdir(exist_ok=True)
     (project / "critic.md.j2").write_text("Review pull request {{ pr }}.")
     stormfile = project / "Stormfile"
-    review_options = ""
+    review_options = f", slots = {slots}, hold_labels = {json.dumps(hold_labels)}"
+    if dry_run_tunable:
+        review_options += ', dry_run = storm.param("dry-run", "bool", False)'
     if integration_base is not None:
         bases = json.dumps([integration_base])
         review_options += f", auto_merge_bases = {bases}, auto_rebase_bases = {bases}"
     if repair_policy is not None:
         (project / "repair.star").write_text(repair_policy)
         review_options += ', max_repairs = 1, on_verdict = storm.function(":repair.star", "route")'
+    if reactor_policy is not None:
+        (project / "reactor.star").write_text(
+            'load("//projects/firestorm/defs:review_reactor.star", "review_reactor")\n' + reactor_policy,
+        )
+        review_options += ', reactor = storm.function(":reactor.star", "reactor")'
+    if publication_policy is not None:
+        (project / "publication.star").write_text(publication_policy)
+        review_options += ', review_publication = storm.function(":publication.star", "publication")'
+    schedule = (
+        'storm.webhook(repo, events = ["pull_request"])' if webhook_only else 'storm.timer(every = duration.minutes(5))'
+    )
     stormfile.write_text('''
 load("//projects/firestorm/defs:minions.star", "review_minion")
 repo = storm.repo(name = "repo", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
@@ -784,10 +810,14 @@ review = review_minion(name = "REVIEW_TARGET", repo = repo, identity = identity,
                        quiet = duration.minutes(0)REVIEW_OPTIONS)
 storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [
     storm.trigger(target = review, source = source.forgejo_pulls(repo, identity = identity),
-                  on = storm.timer(every = duration.minutes(5))),
+                  on = REVIEW_SCHEDULE),
 ])])
-'''.replace("REVIEW_TARGET", target).replace("REVIEW_OPTIONS", review_options))
-    install(build_stormfile(stormfile), instance, environ={"REVIEWER": "secret"})
+'''.replace("REVIEW_TARGET", target).replace("REVIEW_OPTIONS", review_options).replace("REVIEW_SCHEDULE", schedule))
+    compiled = build_stormfile(stormfile)
+    if legacy_reactor:
+        # Model an already-applied manifest from before the reactor attr existed.
+        compiled.manifest["flowsets"][0]["flows"][0]["attr"].pop("reactor")
+    install(compiled, instance, environ={"REVIEWER": "secret"})
 
 
 @pytest.mark.parametrize("branch_source", ["auto-merge", "registered"])
@@ -842,12 +872,448 @@ def test_a_linear_stack_still_reviews_its_parent_first(tmp_path: Path) -> None:
     assert [row["task_ref"] for row in rig.runners.launched] == [f"pr:10@{parent.head_sha}"]
 
 
-@pytest.mark.parametrize(("control", "applied"), [
-    ("disable", False), ("disable", True), ("stop", False), ("stop", True), ("remove-target", True),
-])
+@pytest.mark.parametrize("defer", [False, True])
+def test_pinned_reactor_changes_wake_and_report_effects(tmp_path: Path, defer: bool) -> None:
+    rig = Rig(tmp_path, [pull(10), pull(11)])
+    apply_standing_review(
+        tmp_path,
+        reactor_policy="""
+def reactor(phase, facts):
+    if phase == "before_collect" and facts["agent_wakes_due"]:
+        return {
+            "effects": ["fire_wakes", "collect"],
+            "drop_triggers": [t["id"] for t in facts["triggers"] if t["source"] == "ignored"],
+        }
+    if phase == "collect" and facts["reported"]:
+        return "wait"
+    return review_reactor(phase, facts)
+"""
+        if defer
+        else None,
+    )
+    ten, sid = rig.tick()["sweep"]["dispatched"]
+    # Establish a given-up case independently of how this pin collects verdicts.
+    asyncio.run(rig.service.close(ten, "no_verdict", NOW))
+    wake = rig.web.schedule_agent_wake(sid, "follow-up", 10, "Check this review", now=NOW)
+    retry = rig.web.submit_watch_trigger("cl-review", source="api", retry=[10])["trigger_id"]
+    rig.web.submit_watch_trigger("cl-review", source="ignored", coalesce=False)
+    rig.submit(sid)
+
+    tick = rig.tick(10)
+    assert "fault" not in tick
+    if defer:
+        assert tick["agent_wakes_fired"] == 1
+        assert rig.web.q.agent_wake(id=wake["wake_id"]).state == "fired"
+        assert tick["collected"] == []
+        assert tick["sweep"] is None
+        assert not rig.forgejo.reviews(11)
+        assert rig.cases()[ten]["state"] == "no_verdict"
+        assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [retry]
+
+        tick = rig.tick(11)
+        assert tick["sweep"]["reason"] == "trigger:api"
+        storms.stop(rig.web, "cl-review")
+        assert sid in rig.tick(12)["shut_down"]
+        assert not rig.forgejo.reviews(11)
+    else:
+        assert "agent_wakes_fired" not in tick
+        assert tick["sweep"]["reason"] == "trigger:api,ignored"
+        assert [row["state"] for row in tick["collected"]] == ["posted"]
+        assert [review.state for review in rig.forgejo.reviews(11)] == ["APPROVED"]
+    assert rig.cases()[ten]["state"] == "retired"
+    assert tick["sweep"]["dispatched"] == [ten[:-1] + "2"]
+    assert rig.web.watch_triggers("cl-review") == []
+
+
+def test_applied_pre_reactor_bundle_keeps_compatibility_pin_on_host_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    apply_standing_review(tmp_path, legacy_reactor=True)
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    assert rig.tick()["sweep"]["reason"] == "trigger:api"
+    original = rig.service.bound
+    query = rig.dispatch.watches.q.replay_decision_observations
+    [before] = [json.loads(row.observation_json) for row in query(since=NOW.isoformat()) if row.phase == "before_collect"]
+
+    new_stock = """
+def reactor(phase, facts):
+    if phase == "before_collect":
+        return {"effects": ["fire_wakes", "collect"]}
+    if phase == "after_collect":
+        return {}
+    return review_reactor(phase, facts)
+"""
+    defs = tmp_path / "upgraded-defs"
+    defs.mkdir()
+    (defs / "review_reactor.star").write_text(new_stock.replace("def reactor(", "def review_reactor("))
+    v1 = "review_reactor_v1.star"
+    (defs / v1).write_text(review_reactor.DEFS.joinpath(v1).read_text())
+    monkeypatch.setattr(review_reactor, "DEFS", defs)
+    # A process upgrade starts with no cached compatibility function.
+    monkeypatch.setattr(review_reactor, "_legacy_reactor", review_reactor._legacy_reactor.__wrapped__)
+    rig.service.bound = None
+    assert rig.service.refresh(NOW) is None
+    assert rig.service.bound.manifest_id == original.manifest_id
+    replay = replay_bundle(original.bundle, tmp_path, since=NOW.isoformat())
+    [sample] = [row for row in replay["samples"]["unchanged"] if row["phase"] == "before_collect"]
+    assert sample["after_policy"] == sample["before_policy"] == before["policy"]
+    assert rig.service.bound.review_reactor.policy == before["policy"]
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    assert rig.tick(1)["sweep"]["reason"] == "trigger:api"
+
+    apply_standing_review(tmp_path, reactor_policy=new_stock)
+    deferred = rig.web.submit_watch_trigger("cl-review", source="api")["trigger_id"]
+    assert rig.tick(2)["sweep"] is None
+    assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [deferred]
+    assert rig.service.bound.review_reactor.policy != before["policy"]
+
+
+def test_replay_pinned_reactor_no_sweep_and_deferred_report_after_rebind(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    apply_standing_review(
+        tmp_path,
+        reactor_policy="""
+def reactor(phase, facts):
+    if phase == "before_collect" and facts["agent_wakes_due"]:
+        return {"effects": ["fire_wakes", "collect"]}
+    if phase == "collect" and facts["reported"]:
+        return "wait"
+    return review_reactor(phase, facts)
+""",
+    )
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    original = rig.service.bound.bundle
+    ref = rig.service.bound.target["attr"]["reactor"]
+    rig.submit(sid, body="private review payload")
+    wake = rig.web.schedule_agent_wake(sid, "follow-up", 10, "private wake message", now=NOW)
+    retry = rig.web.submit_watch_trigger("cl-review", source="api", reason="private request reason", retry=[10])
+
+    tick = rig.tick(10)
+    assert tick == {"collected": [], "sweep": None, "agent_wakes_fired": 1}
+    since = (NOW + timedelta(seconds=10)).isoformat()
+    query = rig.dispatch.watches.q.replay_decision_observations
+    rows = query(since=since).fetchall()
+    assert [row.phase for row in rows] == ["before_collect", "collect", "after_collect"]
+    assert {row.revision for row in rows} == {original.manifest_id}
+    assert [row.entity_key for row in rows] == ["watch", f"activation:{sid}", "watch"]
+    assert all("private " not in row.observation_json for row in rows)
+    before, collect, after = [json.loads(row.observation_json) for row in rows]
+    assert before["facts"]["triggers"] == [{"id": retry["trigger_id"], "source": "api", "retry": [10]}]
+    assert before["outcome"] == {
+        "reason": None,
+        "triggers": [],
+        "drop_triggers": [],
+        "effects": ["fire_wakes", "collect"],
+    }
+    assert before["policy"] == {
+        "manifest_id": original.manifest_id,
+        "ref": ref,
+        "layer": original.manifest["modules"][ref["label"]],
+    }
+    assert collect["facts"] == {"inactive": None, "reported": True, "expired": False}
+    assert collect["outcome"] == {"action": "wait"}
+    assert after["outcome"]["reason"] is None
+
+    apply_standing_review(tmp_path)
+    assert rig.service.refresh(NOW + timedelta(seconds=11)) is None
+    contrasting = rig.service.bound.bundle
+    assert contrasting.manifest_id != original.manifest_id
+
+    same = replay_bundle(original, tmp_path, since=since)
+    assert same["total"] == same["replayed"] == same["counts"]["unchanged"] == 3
+    changed = replay_bundle(contrasting, tmp_path, since=since)
+    assert changed["total"] == changed["replayed"] == 3
+    schedule, collector = changed["samples"]["outcome_changed"]
+    assert schedule["phase"] == "before_collect"
+    assert schedule["before"] == before["outcome"]
+    assert schedule["after"]["reason"] == "trigger:api"
+    assert schedule["after"]["triggers"] == [retry["trigger_id"]]
+    assert schedule["after"]["effects"] == ["collect", "fire_wakes"]
+    assert collector["phase"] == "collect"
+    assert collector["after"] == {"action": "deliver"}
+    assert collector["after_policy"]["manifest_id"] == contrasting.manifest_id
+    assert query(since=since).fetchall() == rows
+    assert rig.web.q.agent_wake(id=wake["wake_id"]).state == "fired"
+    assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [retry["trigger_id"]]
+    assert rig.cases()[sid]["state"] == "running"
+    assert not rig.forgejo.reviews(10)
+
+
+@pytest.mark.parametrize("select_after_collect", [False, True])
+def test_pinned_reactor_sweeps_for_a_trigger_submitted_during_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, select_after_collect: bool
+) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    apply_standing_review(tmp_path)
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    if select_after_collect:
+        # The bundle change forces a poll to fence the running review before collection.
+        apply_standing_review(
+            tmp_path,
+            reactor_policy='''
+def reactor(phase, facts):
+    if phase == "before_collect":
+        return {"effects": ["collect"]}
+    if phase == "after_collect" and facts["triggers"]:
+        return {"reason": "trigger:api", "triggers": [t["id"] for t in facts["triggers"]]}
+    return review_reactor(phase, facts)
+''',
+        )
+    first = rig.web.submit_watch_trigger("cl-review", source="api")
+    open_pulls = rig.forgejo.open_pulls
+    runner_summary = Runners.Client.summary
+    snapshots = []
+    submitted = []
+
+    def poll() -> list[PullRequest]:
+        pulls = open_pulls()
+        snapshots.append([pr.number for pr in pulls])
+        return pulls
+
+    async def summary(client: Runners.Client) -> dict:
+        if client.activation_id == sid and not submitted:
+            assert snapshots == [[10]]
+            rig.forgejo.pulls[11] = pull(11)
+            submitted.append(rig.web.submit_watch_trigger("cl-review", source="api"))
+        return await runner_summary(client)
+
+    monkeypatch.setattr(rig.forgejo, "open_pulls", poll)
+    monkeypatch.setattr(Runners.Client, "summary", summary)
+    tick = rig.tick(10)
+    assert tick["sweep"]["reason"] == "trigger:api"
+    [second] = submitted
+    if select_after_collect:
+        # Coalescing was safe because the trigger had not been selected for a snapshot yet.
+        assert second == {"trigger_id": first["trigger_id"], "coalesced": True}
+    else:
+        assert not second["coalesced"]
+        assert second["trigger_id"] != first["trigger_id"]
+        assert snapshots == [[10]]
+        assert 11 not in rig.turns()
+        assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [second["trigger_id"]]
+        tick = rig.tick(11)
+        assert tick["sweep"]["reason"] == "trigger:api"
+
+    assert snapshots == [[10], [10, 11]]
+    assert 11 in rig.turns()
+    assert rig.web.watch_triggers("cl-review") == []
+
+
+def test_pinned_reactor_sweeps_on_ordinary_request_without_consuming_deferred_retry(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [])
+    apply_standing_review(
+        tmp_path,
+        reactor_policy='''
+def reactor(phase, facts):
+    if phase in ("before_collect", "after_collect"):
+        facts = dict(facts, triggers = [t for t in facts["triggers"] if not t["retry"]])
+    return review_reactor(phase, facts)
+''',
+    )
+    assert rig.tick()["sweep"]["open"] == 0
+    retry = rig.web.submit_watch_trigger("cl-review", source="api", retry=[10])["trigger_id"]
+    assert rig.tick(10)["sweep"] is None
+    assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [retry]
+
+    rig.forgejo.pulls[11] = pull(11)
+    fresh = rig.web.submit_watch_trigger("cl-review", source="api")
+    assert not fresh["coalesced"]
+    assert fresh["trigger_id"] != retry
+    tick = rig.tick(11)
+    assert tick["sweep"]["reason"] == "trigger:api"
+    assert tick["sweep"]["open"] == 1
+    assert 11 in rig.turns()
+    assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [retry]
+
+
+@pytest.mark.parametrize("change", ["rebind", "live_hold", "unchanged"])
+def test_pinned_reactor_checks_queued_offer_eligibility_without_a_sweep(tmp_path: Path, change: str) -> None:
+    label = "hold for owner"
+    queued = pull(11, labels=(label,) if change == "rebind" else (), updated_at=NOW)
+    rig = Rig(tmp_path, [pull(10), queued])
+    policy = '''
+def reactor(phase, facts):
+    if phase == "before_collect" and not facts["triggers"]:
+        return {"effects": ["collect"]}
+    if phase == "after_collect":
+        return {}
+    return review_reactor(phase, facts)
+'''
+    apply_standing_review(
+        tmp_path, slots=1, hold_labels=() if change == "rebind" else (label,), reactor_policy=policy,
+    )
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    assert rig.cases()[sid]["pr"] == 10
+    assert ("cl-review", "pr:11") in rig.service.scheduler.waiting
+    manifest = rig.service.bound.manifest_id
+
+    if change == "rebind":
+        apply_standing_review(tmp_path, slots=1, hold_labels=(label,), reactor_policy=policy)
+    elif change == "live_hold":
+        rig.forgejo.pulls[11] = replace(queued, labels=(label,))
+    rig.submit(sid)
+    tick = rig.tick(10)
+    assert "fault" not in tick
+    assert tick["sweep"] is None
+    assert [row["state"] for row in tick["collected"]] == ["posted"]
+    assert (rig.service.bound.manifest_id != manifest) is (change == "rebind")
+    assert ("cl-review", "pr:11") not in rig.service.scheduler.waiting
+    if change == "unchanged":
+        [started] = tick["started"]
+        assert rig.cases()[started]["pr"] == 11
+    else:
+        assert [row["activation_id"] for row in rig.runners.launched] == [sid]
+        assert rig.service.free_slots() == [0]
+        rig.web.submit_watch_trigger("cl-review", source="api")
+        assert rig.tick(11)["sweep"]["dispatched"] == []
+        assert label in rig.turns()[11][1]
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_pinned_reactor_refreshes_withdrawn_offers_after_a_tunable_rebind(tmp_path: Path, defer: bool) -> None:
+    rig = Rig(tmp_path, [pull(10), pull(11)])
+    policy = '''
+def reactor(phase, facts):
+    if phase == "after_collect" and facts.get("offers_invalidated") and facts["sweep_age"] < 12:
+        return {}
+    return review_reactor(phase, facts)
+'''
+    apply_standing_review(
+        tmp_path, slots=1, webhook_only=True, dry_run_tunable=True, reactor_policy=policy if defer else None,
+    )
+    rig.web.submit_watch_trigger("cl-review", source="webhook:pull_request")
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    assert rig.cases()[sid]["pr"] == 10
+    assert ("cl-review", "pr:11") in rig.service.scheduler.waiting
+    assert rig.web.watch_triggers("cl-review") == []
+    assert rig.service.config.interval_seconds == 0
+    before = rig.service.bound
+
+    rig.web.set_tunable_overrides(
+        "cl-review", before.bundle.manifest["params"], {"dry-run": True}, updated_by="tester", reason="Test rebind",
+    )
+    rig.submit(sid)
+    tick = rig.tick(10)
+    assert "fault" not in tick
+    assert tick["collected"]
+    assert rig.service.bound.manifest_id == before.manifest_id
+    assert rig.service.config.allocation == before.config.allocation
+    assert rig.service.config.dry_run
+    assert not rig.forgejo.posted
+    assert ("cl-review", "pr:11") not in rig.service.scheduler.waiting
+    if defer:
+        assert tick["sweep"] is None
+        assert [row["activation_id"] for row in rig.runners.launched] == [sid]
+        assert rig.service.free_slots() == [0]
+        tick = rig.tick(12)
+
+    assert tick["sweep"] is not None
+    assert tick["sweep"]["reason"] == "offers_invalidated"
+    assert tick["sweep"]["error"] is None
+    [started] = tick["sweep"]["dispatched"]
+    assert rig.cases()[started]["pr"] == 11
+    assert rig.web.watch_triggers("cl-review") == []
+    assert rig.tick(13)["sweep"] is None
+
+
+@pytest.mark.parametrize(("status", "held_on_retry"), [(None, False), (503, False), (503, True)])
+def test_pinned_reactor_retries_unavailable_admission_read_without_another_webhook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int | None, held_on_retry: bool,
+) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    apply_standing_review(tmp_path, webhook_only=True)
+    read_pull = rig.forgejo.pull
+    reads = []
+
+    def read_once_unavailable(number: int) -> PullRequest:
+        reads.append(number)
+        if len(reads) == 1:
+            raise ForgejoError("GET pull unavailable", status=status)
+        return read_pull(number)
+
+    monkeypatch.setattr(rig.forgejo, "pull", read_once_unavailable)
+    rig.web.submit_watch_trigger("cl-review", source="webhook:pull_request")
+    first = rig.tick()
+    assert first["sweep"]["reason"] == "trigger:webhook:pull_request"
+    assert first["sweep"]["error"] is None
+    assert rig.service.config.interval_seconds == 0
+    assert rig.web.watch_triggers("cl-review") == []
+    assert reads == [10]
+    assert rig.runners.launched == []
+    assert rig.checkout.prepared == []
+
+    if held_on_retry:
+        rig.forgejo.pulls[10] = replace(read_pull(10), labels=("wip",), updated_at=NOW)
+    recovered = rig.tick(10)
+    assert recovered["sweep"] is None
+    assert reads == [10, 10]
+    assert ("cl-review", "pr:10") not in rig.service.scheduler.waiting
+    if held_on_retry:
+        assert rig.runners.launched == []
+    else:
+        [sid] = recovered["started"]
+        assert [row["activation_id"] for row in rig.runners.launched] == [sid]
+        assert rig.cases()[sid]["pr"] == 10
+
+
+@pytest.mark.parametrize("action", ["continue", "wait"])
+def test_pinned_reactor_cannot_retain_an_over_budget_runner(tmp_path: Path, action: str) -> None:
+    rig = Rig(tmp_path, [pull(10)], slots=1)
+    apply_standing_review(
+        tmp_path,
+        reactor_policy=f'''
+def reactor(phase, facts):
+    if phase == "collect" and not facts["reported"] and "{action}" == "wait":
+        return "wait"
+    if phase == "runner" and facts["budget_reached"]:
+        return "continue"
+    return review_reactor(phase, facts)
+''',
+    )
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    settle(rig, sid, 1)  # A new settlement would otherwise permit a continuation.
+    rig.runners.summaries[sid]["budget"]["state"] = "exhausted"
+    rig.forgejo.pulls[11] = pull(11)
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    tick = rig.tick(10)
+    if action == "continue":
+        assert "refused runner effect 'continue'" in tick["fault"]
+        assert rig.last_error() == tick["fault"]
+    else:
+        assert "fault" not in tick
+    [failed] = tick["collected"]
+    assert (failed["activation_id"], failed["state"], failed["detail"]) == (
+        sid,
+        "failed",
+        "activation budget reached without a verdict",
+    )
+    assert sid in rig.runners.stopped
+    assert rig.web.continuation_commands(sid) == []
+    assert not rig.forgejo.reviews(10)
+    [next_sid] = tick["sweep"]["dispatched"]
+    cases = rig.cases()
+    assert cases[next_sid]["pr"] == 11
+    assert cases[next_sid]["slot"] == cases[sid]["slot"]
+
+
+@pytest.mark.parametrize(
+    ("control", "applied"),
+    [
+        ("disable", False),
+        ("disable", True),
+        ("stop", False),
+        ("stop", True),
+        ("remove-target", True),
+    ],
+)
 @pytest.mark.parametrize("path", ["sibling-sweep", "outbox-pickup", "before-claim"])
 def test_unavailable_publisher_frees_slot_for_another_watch(
-    tmp_path: Path, control: str, path: str, applied: bool,
+    tmp_path: Path,
+    control: str,
+    path: str,
+    applied: bool,
 ) -> None:
     first, second = pull(80, head_ref="custom/first"), pull(70, head_ref="custom/second")
     rig = Rig(tmp_path, [first, second], scope={"only_pulls": [first.number]})
@@ -1754,25 +2220,954 @@ def test_a_dry_run_records_the_verdict_and_posts_nothing(tmp_path: Path) -> None
     assert rig.turns()[10] == ("director", "dry run: verdict recorded, not posted")
 
 
-def test_switching_a_dry_run_off_posts_what_it_held_if_the_head_has_not_moved(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lost_write", [False, True], ids=["posted", "publication_unresolved"])
+def test_switching_a_dry_run_off_posts_what_it_held_if_the_head_has_not_moved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_write: bool
+) -> None:
     rig = Rig(tmp_path, [pull(10), pull(11)], verdict={"dry_run": True})
     ten, eleven = rig.tick()["sweep"]["dispatched"]
     rig.submit(ten)
     rig.submit(eleven, "request_changes")
-    rig.tick(10)
+    assert {row["activation_id"]: row["state"] for row in rig.tick(10)["collected"]} == {ten: "held", eleven: "held"}
     assert rig.forgejo.posted == []
     rig.forgejo.pulls[11] = pull(11, head_sha="9" * 40)
     rig.save()
+
+    post = rig.forgejo.post_review
+    attempts = []
+
+    def post_review(number, **kwargs):
+        attempts.append(number)
+        if lost_write and len(attempts) == 1:
+            raise ForgejoError("proxy did not forward POST", status=503)
+        return post(number, **kwargs)
+
+    monkeypatch.setattr(rig.forgejo, "post_review", post_review)
     # Held verdicts are looked at again when a sweep is due, not on every tick.
     assert rig.tick(20)["collected"] == []
+    assert not attempts
     released = {row["activation_id"]: row["state"] for row in rig.tick(400)["collected"]}
-    assert released == {ten: "posted", eleven: "stale"}
-    assert [(post["pr"], post["event"], post["commit_id"]) for post in rig.forgejo.posted] == [
-        (10, "APPROVED", sha(10))
-    ]
-    assert rig.cases()[ten]["review_url"] == "https://forge/reviews/1"
-    # Released once: the next sweep has nothing held.
+    if lost_write:
+        assert released == {eleven: "stale"}
+        assert rig.cases()[ten]["state"] == "held"
+        assert rig.forgejo.reviews(10) == []
+        assert rig.tick(800)["collected"] == []
+        rig.forgejo.pulls[12] = pull(12)
+        tick = rig.tick(1300)
+        assert "fault" not in tick
+        [unresolved] = tick["collected"]
+        assert (unresolved["activation_id"], unresolved["state"]) == (ten, "publication_unresolved")
+        assert "could not be confirmed" in unresolved["detail"]
+        assert rig.cases()[ten]["state"] == "publication_unresolved"
+        [fresh] = tick["sweep"]["dispatched"]
+        assert rig.service.store.case(fresh).pr == 12
+        assert rig.forgejo.posted == []
+        assert rig.tick(1700)["collected"] == []
+    else:
+        assert released == {ten: "posted", eleven: "stale"}
+        assert [(post["pr"], post["event"], post["commit_id"]) for post in rig.forgejo.posted] == [
+            (10, "APPROVED", sha(10))
+        ]
+        assert rig.cases()[ten]["review_url"] == "https://forge/reviews/1"
+        # Released once: the next sweep has nothing held.
+        assert rig.tick(800)["collected"] == []
+    assert attempts == [10]
+
+
+@pytest.mark.parametrize("finish_state", ["withheld", "dry_run", "no_verdict"])
+@pytest.mark.parametrize("held", [False, True], ids=["first_delivery", "held_release"])
+def test_pinned_critic_can_finish_without_publishing(tmp_path: Path, finish_state: str, held: bool) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    apply_standing_review(
+        tmp_path,
+        dry_run_tunable=True,
+        publication_policy=f'''
+load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+def publication(phase, facts):
+    if phase == "plan":
+        return {{"action": "finish", "state": "held" if facts["dry_run"] else {finish_state!r}}}
+    return review_publication(phase, facts)
+''',
+    )
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    params = rig.service.bound.bundle.manifest["params"]
+    if held:
+        rig.web.set_tunable_overrides(
+            "cl-review", params, {"dry-run": True}, updated_by="tester", reason="Hold first delivery",
+        )
+    rig.submit(activation, "no_verdict" if finish_state == "no_verdict" else "approve")
+    [first] = rig.tick(10)["collected"]
+    assert first["state"] == ("held" if held else finish_state)
+    if held:
+        rig.web.set_tunable_overrides(
+            "cl-review", params, {"dry-run": False}, updated_by="tester", reason="Release held verdict",
+        )
+
+    rig.forgejo.pulls[11] = pull(11)
+    tick = rig.tick(400)
+    assert "fault" not in tick
+    assert [(row["activation_id"], row["state"]) for row in tick["collected"]] == (
+        [(activation, finish_state)] if held else []
+    )
+    case = rig.cases()[activation]
+    assert case["state"] == finish_state and case["review_id"] is None
+    [fresh] = tick["sweep"]["dispatched"]
+    assert rig.cases()[fresh]["pr"] == 11
+    assert rig.forgejo.posted == []
     assert rig.tick(800)["collected"] == []
+
+
+@pytest.mark.parametrize("held_action", ["wait", "release", "wait_after_retarget"])
+def test_pinned_reactor_selects_held_verdict_release_on_a_due_sweep(tmp_path: Path, held_action: str) -> None:
+    rig = Rig(tmp_path, [pull(10)], verdict={"dry_run": True})
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(sid)
+    assert rig.tick(10)["collected"][0]["state"] == "held"
+    assert rig.forgejo.posted == []
+
+    rig.save()  # Remove the dry-run override before installing either policy.
+
+    apply_standing_review(
+        tmp_path,
+        reactor_policy=f'''
+def reactor(phase, facts):
+    if phase == "collect" and facts["reported"]:
+        return "wait"
+    if phase == "held" and facts["state"] == "held" and facts["reported"]:
+        return "{'release' if held_action == 'release' else 'wait'}"
+    return review_reactor(phase, facts)
+''',
+    )
+    if held_action == "wait_after_retarget":
+        rig.forgejo.pulls[10] = replace(rig.forgejo.pulls[10], base_ref="custom/parent")
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    tick = rig.tick(20)
+    assert not rig.service.config.dry_run
+    assert tick["sweep"]["reason"] == "trigger:api"
+    assert "fault" not in tick
+    if held_action == "release":
+        assert [(row["activation_id"], row["state"]) for row in tick["collected"]] == [(sid, "posted")]
+        assert [review.state for review in rig.forgejo.reviews(10)] == ["APPROVED"]
+    else:
+        assert rig.forgejo.posted == []
+        if held_action == "wait_after_retarget":
+            assert [(row["activation_id"], row["state"]) for row in tick["collected"]] == [(sid, "stale")]
+            [fresh] = tick["sweep"]["dispatched"]
+            assert fresh != sid
+            current = rig.dispatch.watches.case(fresh)
+            assert (current.pr, current.head_sha, current.base_ref) == (10, sha(10), "custom/parent")
+        else:
+            assert tick["collected"] == []
+            assert rig.cases()[sid]["state"] == "held"
+
+
+def _apply_review_admission(
+    instance: Path,
+    *,
+    flow: str,
+    gate: bool,
+    managed: str,
+    followup: bool = False,
+    sweep_source: str | None = None,
+) -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "stormfile"
+    project = instance / "project"
+    if not project.exists():
+        shutil.copytree(fixtures / "review_admission", project)
+    (project / "prompt.md").write_text("Review the pull request.")
+    turn_ref = ', "turn": storm.machine_ref(":_turn.star", "ktf_turn")' if gate else ""
+    other_refs = ""
+    if managed == "observe":
+        source = DEFS.joinpath("review_turn.star").read_text()
+        source = source.replace(
+            '        if intake.git_clean == False:\n            return step.wait(turn = "author", reason = "awaiting rebase")\n',
+            "",
+        )
+        (project / "baseline.star").write_text(source)
+        other_refs = ', "turn_baseline": storm.machine_ref(":baseline.star", "review_turn")'
+        if not gate:
+            turn_ref = ', "turn": storm.machine_ref(":baseline.star", "review_turn")'
+    elif flow in {"legacy", "legacy_stock"}:
+        # The stock snapshot comes from trunk at 5f112ab37. The older fixture has no child fields.
+        previous = "trunk_review_turn.star" if flow == "legacy_stock" else "review_turn.star"
+        shutil.copyfile(fixtures / "review_upgrade" / previous, project / "previous.star")
+        turn_ref = ', "turn": storm.machine_ref(":previous.star", "review_turn")'
+    if sweep_source is not None:
+        (project / "sweep.star").write_text(sweep_source)
+        other_refs += ', "review_sweep": storm.machine_ref(":sweep.star", "review_sweep")'
+    rule = 'load("@firestorm//defs:minions.star", review_rule = "review_minion")'
+    if flow == "custom":
+        (project / "flow.star").write_text(
+            """
+def run(ctx):
+    future = ctx.actions.spawn_actor(key = "critic", actor = ctx.attr.critic,
+                                    deadline = duration.minutes(10), inputs = {})
+    ctx.actions.await_all([future])
+FOLLOWUP
+    ctx.item.post({"verdict": "request_changes", "summary": "Reported by critic", "body": "Please fix this."},
+                  publish = True)
+""".replace(
+                "FOLLOWUP",
+                """
+    next_critic = ctx.actions.spawn_actor(key = "next_critic", actor = ctx.attr.critic,
+                                          deadline = duration.minutes(10), inputs = {})
+    ctx.actions.await_all([next_critic])
+"""
+                if followup
+                else "",
+            )
+        )
+        rule = """
+review_rule = storm.rule(name = "custom_review", implementation = storm.function(":flow.star", "run"),
+                         attrs = {"repo": attr.repo(), "identity": attr.identity(),
+                                  "critic": attr.actor_bundle(), "slots": attr.int(default = 1)},
+                         roles = {"critic": ["critic"]}, inputs = {"critic": []},
+                         decisions = {
+                            "turn": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+                            "turn_baseline": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+                            "landing": storm.machine_ref(":_landing.star", "ktf_landing"),
+                         })
+"""
+    stormfile = project / "Stormfile"
+    stormfile.write_text(
+        rule
+        + """
+repo = storm.repo(name = "repo", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
+identity = storm.identity(login = "claude-reviewer", token = storm.env_secret("REVIEWER"))
+critic = storm.actor(name = "critic", role = "critic", model = storm.model("openai/gpt-6.1-sol"),
+                     template = storm.prompt("prompt.md"))
+review = review_rule(name = "cl-review", repo = repo, identity = identity, critic = critic, slots = 1,
+                      decisions = {"landing": storm.machine_ref(":_landing.star", "ktf_landing")EXTRA})
+apply([flowset(name = "reviews", flows = [review], triggers = [
+    storm.trigger(target = review, source = source.forgejo_pulls(repo, identity = identity),
+                  on = storm.timer(every = duration.minutes(5))),
+])])
+""".replace("EXTRA", turn_ref + other_refs)
+    )
+    compiled = build_stormfile(stormfile)
+    if flow in {"legacy", "legacy_stock"}:
+        target = compiled.manifest["flowsets"][0]["flows"][0]
+        for slot in ("turn_baseline", "turn_compat", "review_sweep"):
+            target["decisions"].pop(slot)
+        target["attr"].pop(PUBLICATION)
+    install(compiled, instance, environ={"REVIEWER": "secret"})
+
+
+@pytest.mark.parametrize(
+    ("flow", "managed"),
+    [
+        ("standard", "no"),
+        ("custom", "no"),
+        ("standard", "wait"),
+        ("custom", "wait"),
+        ("standard", "observe"),
+        ("custom", "observe"),
+    ],
+)
+def test_pinned_review_offer_on_same_named_ci_evidence(tmp_path, monkeypatch, flow, managed):
+    check = "Bazel Test / Test (pull_request)"
+    prs = [pull(n, mergeable=managed == "no", author="claude") for n in range(31, 35)]
+    observations = []
+    for gate in (False, True):
+        path = tmp_path / str(gate)
+        path.mkdir()
+        rig = Rig(path, prs, slots=1)
+        rig.checkout.patch = lambda old, new: {"from_sha": old, "to_sha": new, "files": [], "text": ""}
+        _apply_review_admission(path, flow=flow, gate=gate, managed=managed)
+        if managed != "no":
+            commands.create_supervisor(
+                rig.web,
+                name="owner",
+                title="Owner",
+                goal="Own the change",
+                project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+            )
+            for pr in prs:
+                rig.checkout.merge_checks[pr.base_sha, pr.head_sha] = False
+        # The fake's unrelated "test" context is green even when the named check is absent.
+        # A green status on any other head must not count for this one.
+        rig.forgejo.set_commit_status(sha(99), context=check, state="success", description="old head")
+        for pr, state in zip(prs, [None, "pending", "failure", "success"], strict=True):
+            if state:
+                rig.forgejo.set_commit_status(pr.head_sha, context=check, state=state, description=state)
+        offered = []
+        offer = rig.service.scheduler.offer
+
+        def capture(job, requests, now, offered=offered, offer=offer):
+            offered.extend(request.key for request in requests)
+            offer(job, requests, now)
+
+        monkeypatch.setattr(rig.service.scheduler, "offer", capture)
+        result = rig.tick(400)["sweep"]
+        assert result["error"] is None, result
+        assert rig.service.bound.landing_chart.name == "ktf_landing"
+        expected = [] if managed == "wait" else ([33, 34] if gate else [31, 32, 33, 34])
+        assert {key.split(":")[1].split("@")[0] for key in offered} == {str(n) for n in expected}
+        # The scheduler, not the turn policy, limits how many requests start.
+        assert len(result["dispatched"]) == min(len(expected), rig.service.config.slots)
+        rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+        observed = {}
+        for row in rows:
+            if row.phase != "review_offer":
+                continue
+            captured = json.loads(row.observation_json)
+            chart = rig.service.bound.turn_offer_chart or rig.service.bound.turn_chart
+            first, second, third = captured["facts"], captured["prior_state"], captured["additional_args"][0]
+            observed[first["number"]] = third["checks"]
+            assert (
+                StateChart.from_definition(chart.definition, chart.name).decide(
+                    first,
+                    second,
+                    third,
+                    start=captured["start"],
+                )
+                == captured["outcome"]
+            )
+        assert set(observed) == (set() if managed == "wait" else {31, 32, 33, 34})
+        observations.append(observed)
+    assert observations[0] == observations[1]
+    if flow == "standard" and managed == "no":
+        replay = replay_stormfile(tmp_path / "True/project/Stormfile", tmp_path / "False", since=NOW.isoformat())
+        assert replay["unavailable"] == 0
+        assert replay["counts"]["newly_suppressed"] == 3
+        assert {sample["phase"] for sample in replay["samples"]["newly_suppressed"]} == {
+            "review_offer", "review_offer_grant",
+        }
+
+
+@pytest.mark.parametrize(("flow", "managed"), [("standard", "no"), ("custom", "observe")])
+def test_queued_review_rechecks_named_ci_at_grant_without_a_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow: str, managed: str,
+) -> None:
+    pr = pull(31, mergeable=managed == "no", author="claude")
+    rig = Rig(tmp_path, [pr])
+    rig.checkout.patch = lambda old, new: {"from_sha": old, "to_sha": new, "files": [], "text": ""}
+    _apply_review_admission(tmp_path, flow=flow, gate=True, managed=managed)
+    if managed != "no":
+        commands.create_supervisor(
+            rig.web, name="owner", title="Owner", goal="Own the change",
+            project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+        )
+        rig.checkout.merge_checks[pr.base_sha, pr.head_sha] = False
+    scheduler = rig.service.scheduler
+    capacity = scheduler.policy
+    scheduler.policy = replace(capacity, compute=0)
+    check = "Bazel Test / Test (pull_request)"
+    rig.forgejo.set_commit_status(pr.head_sha, context=check, state="success", description="first run")
+    sweep = rig.tick(400)["sweep"]
+    assert sweep["error"] is None and sweep["dispatched"] == [], sweep
+    [key] = scheduler.waiting
+    assert key[0] == "cl-review" and key[1].split(":")[1] == "31"
+    assert scheduler.waiting[key].held.startswith("the instance")
+
+    def grant(after: int) -> list[dict]:
+        # The driver can call this without polled PRs or a watch sweep.
+        return asyncio.run(scheduler.grant({"cl-review": rig.service}, NOW + timedelta(seconds=after)))
+
+    rig.forgejo.set_commit_status(pr.head_sha, context=check, state="pending", description="same-head rerun")
+    scheduler.policy = capacity
+    assert grant(401) == []
+    assert scheduler.waiting[key].held == f"Waiting for terminal CI: {check}"
+    assert not rig.runners.launched and not rig.checkout.prepared and not rig.cases()
+
+    def unavailable(head: str) -> None:
+        assert head == pr.head_sha
+        raise ForgejoError("GET checks unavailable", status=503)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.forgejo, "ci", unavailable)
+        assert grant(402) == []
+    assert "GET checks unavailable" in scheduler.waiting[key].held
+    assert not rig.runners.launched and not rig.checkout.prepared and not rig.cases()
+
+    since = (NOW + timedelta(seconds=402)).isoformat()
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=since).fetchall()
+    [missing] = [json.loads(row.observation_json) for row in rows if row.phase == "review_offer_grant"]
+    assert missing["missing"] == "live_ci" and missing["arity"] == 0
+    assert missing["start"] == "admit_offer" and missing["outcome"] == {"host_disposition": "unavailable"}
+    report = replay_bundle(rig.service.bound.bundle, tmp_path, since=since)
+    assert report["replayed"] >= 1 and report["unavailable"] == 1
+    assert report["unavailable_samples"][0]["phase"] == "review_offer_grant"
+    assert "live_ci" in report["unavailable_samples"][0]["reason"]
+    assert not rig.runners.launched and not rig.checkout.prepared and not rig.cases()
+
+    rig.forgejo.set_commit_status(pr.head_sha, context=check, state="failure", description="terminal rerun")
+    [started] = grant(403)
+    assert rig.runners.launched[0]["activation_id"] == started["activation_id"]
+    case = rig.dispatch.watches.case(started["activation_id"])
+    assert (case.pr, case.head_sha, case.attempt) == (pr.number, pr.head_sha, 1)
+    assert not scheduler.waiting
+
+
+
+def test_queued_native_review_rechecks_same_head_objection_before_checkout(tmp_path: Path) -> None:
+    pr = pull(31)
+    rig = Rig(tmp_path, [pr])
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no")
+    scheduler = rig.service.scheduler
+    capacity = scheduler.policy
+    scheduler.policy = replace(capacity, compute=0)
+    assert rig.tick(400)["sweep"]["dispatched"] == []
+    [key] = scheduler.waiting
+
+    rig.forgejo.review(pr.number, "maintainer", "REQUEST_CHANGES", pr.head_sha)
+    scheduler.policy = capacity
+    services = {"cl-review": rig.service}
+    grant_at = NOW + timedelta(seconds=401)
+    assert asyncio.run(scheduler.grant(services, grant_at)) == []
+    assert scheduler.waiting[key].held == "Changes requested by @maintainer"
+    assert not rig.checkout.prepared and not rig.runners.launched and not rig.cases()
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=grant_at.isoformat()).fetchall()
+    [turn] = [json.loads(row.observation_json) for row in rows if row.phase == "review_turn_grant"]
+    assert turn["facts"]["reviews"][0]["state"] == "REQUEST_CHANGES"
+    assert turn["outcome"]["turn"] == "author" and not turn["outcome"]["dispatch"]
+
+    rig.forgejo.dismiss_review(pr.number, 1000, reason="withdrawn")
+    [started] = asyncio.run(scheduler.grant(services, grant_at + timedelta(seconds=1)))
+    assert len(rig.runners.launched) == len(rig.checkout.prepared) == 1
+    case = rig.dispatch.watches.case(started["activation_id"])
+    assert (case.pr, case.head_sha, case.attempt) == (pr.number, pr.head_sha, 1)
+
+
+@pytest.mark.parametrize("boundary", ["sweep", "grant", "legacy_grant"])
+def test_requested_restack_survives_optional_probe(tmp_path: Path, boundary: str) -> None:
+    working = "arrdem/owner-working"
+    pr = pull(31, base_ref=working, author="claude")
+    rig = Rig(tmp_path, [pr])
+    legacy = boundary == "legacy_grant"
+    # Request a restack probe even when the queue already has the exact pair
+    # and therefore no candidate tips need to be consulted.
+    sweep = (
+        DEFS.joinpath("review_sweep.star")
+        .read_text()
+        .replace("not facts.restack_queued and facts.restack_tips and ", "")
+    )
+    _apply_review_admission(
+        tmp_path,
+        flow="legacy" if legacy else "standard",
+        gate=False,
+        managed="no",
+        sweep_source=None if legacy else sweep,
+    )
+    commands.create_supervisor(
+        rig.web,
+        name="owner",
+        title="Owner",
+        goal="Own the change",
+        project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+    )
+    cfg = rig.web.storm_configuration("sv-owner")
+    rig.web.revise_storm_configuration(
+        "sv-owner",
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "rebase": {"automatic": True}},
+        note="automatic restacks",
+    )
+    store = rig.dispatch.watches
+    Records(store).add_branch("sv-owner", working, "trunk", pr.base_sha, NOW)
+
+    def request_restack(base_sha: str) -> None:
+        key = {"watch_id": "sv-owner", "pr": pr.number, "head_sha": pr.head_sha, "base_sha": base_sha}
+        store.q.remember_rebase(**key, span=1, updated_at=NOW.isoformat())
+        store.q.mark_rebase_requested(**key)
+
+    scheduler = rig.service.scheduler
+    if boundary == "sweep":
+        request_restack(pr.base_sha)
+        result = rig.tick(400)["sweep"]
+        assert result["error"] is None and not result["dispatched"]
+        assert not scheduler.waiting
+        assert rig.turns()[pr.number] == ("author", "awaiting rebase")
+    else:
+        # A queue row for a different base must not prevent the initial offer.
+        request_restack(sha(99))
+        capacity = scheduler.policy
+        scheduler.policy = replace(capacity, compute=0)
+        result = rig.tick(400)["sweep"]
+        assert result["error"] is None and not result["dispatched"]
+        [key] = scheduler.waiting
+        request_restack(pr.base_sha)
+        scheduler.policy = capacity
+        assert asyncio.run(scheduler.grant({"cl-review": rig.service}, NOW + timedelta(seconds=401))) == []
+        assert scheduler.waiting[key].held == "awaiting rebase"
+
+    assert not rig.checkout.prepared and not rig.runners.launched and not rig.cases()
+    if not legacy:
+        phase = "review_sweep" if boundary == "sweep" else "review_sweep_grant"
+        rows = store.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+        recorded = [json.loads(row.observation_json) for row in rows if row.phase == phase]
+        [probe] = [row for row in recorded if row["outcome"]["action"] == "probe_restack"]
+        [delegate] = [row for row in recorded if row["outcome"]["action"] == "observe_turn"]
+        assert probe["facts"]["restack_queued"] and not probe["facts"]["restack_tips"]
+        assert delegate["facts"]["restack_queued"] and delegate["facts"]["effects"]["probe_restack"] is False
+
+
+def test_unknown_review_sweep_effect_is_refused_live_and_in_shadow(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(31)])
+    sweep = DEFS.joinpath("review_sweep.star").read_text()
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=sweep)
+    rig.service.scheduler.policy = replace(rig.service.scheduler.policy, compute=0)
+    assert rig.tick(400)["sweep"]["error"] is None
+
+    project = tmp_path / "project"
+    stormfile = project / "Stormfile"
+    (project / "sweep.star").write_text(sweep.replace('action = "observe_turn"', 'action = "probe_retsack"'))
+    replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    [refusal] = [row for row in replay["samples"]["newly_suppressed"] if row["phase"] == "review_sweep"]
+    assert refusal["after"]["action"] == "probe_retsack" and refusal["after"]["host_disposition"] == "refused"
+    assert not replay["unavailable"]
+
+    install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
+    with pytest.raises(ValueError, match="unknown review sweep action: 'probe_retsack'"):
+        rig.tick(800)
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=(NOW + timedelta(seconds=800)).isoformat())
+    [fault] = [
+        observation
+        for row in rows
+        if row.phase == "review_sweep"
+        and (observation := json.loads(row.observation_json)).get("host_disposition") == "refused"
+    ]
+    assert fault["outcome"]["action"] == "probe_retsack"
+    assert not rig.checkout.prepared and not rig.runners.launched and not rig.cases()
+
+
+@pytest.mark.parametrize("alternate_pin", [False, True])
+def test_pinned_review_sweep_reorders_live_probes_and_scheduler_offers(
+    tmp_path: Path, monkeypatch, alternate_pin
+) -> None:
+    source = DEFS.joinpath("review_sweep.star").read_text()
+    alternate = source.replace(
+        "    effects = facts.effects\n",
+        "    effects = facts.effects\n"
+        '    if not facts.grant and not hasattr(effects, "probe_git"):\n'
+        '        return step.classical(action = "probe_git")\n',
+    ).replace("priority = 0", 'priority = -int(item.key.split(":")[1])')
+
+    root = tmp_path
+    prs = [pull(n, mergeable=False, author="claude") for n in (31, 32)]
+    rig = Rig(root, prs, slots=1)
+    _apply_review_admission(root, flow="standard", gate=False, managed="no")
+    project = root / "project"
+    stormfile = project / "Stormfile"
+    base = stormfile.read_text()
+    candidate = base.replace(
+        'decisions = {"landing":',
+        'decisions = {"review_sweep": storm.machine_ref(":alternative.star", "review_sweep"), "landing":',
+    )
+    (project / "alternative.star").write_text(alternate)
+    if alternate_pin:
+        stormfile.write_text(candidate)
+        install(build_stormfile(stormfile), root, environ={"REVIEWER": "secret"})
+    commands.create_supervisor(
+        rig.web,
+        name="owner",
+        title="Owner",
+        goal="Own the change",
+        project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+    )
+    rig.service.refresh(NOW)
+    scheduler = rig.service.scheduler
+    capacity = scheduler.policy
+    scheduler.policy = replace(capacity, compute=0)
+    reads = []
+    monkeypatch.setattr(rig.service.work, "_restack_facts", lambda pr, _restacks: (False, {sha(99)}))
+    local_pull = rig.checkout.local_pull
+
+    def restack(head, base):
+        reads.append((head, "restack"))
+        return local_pull(head, base)
+
+    def git(pr, _trusted):
+        reads.append((pr.head_sha, "git"))
+        return True
+
+    monkeypatch.setattr(rig.checkout, "local_pull", restack)
+    monkeypatch.setattr(rig.checkout, "pull_merges_cleanly", git)
+    result = rig.tick(400)["sweep"]
+    assert result["error"] is None and not result["dispatched"]
+    order = [effect for head, effect in reads if head == prs[0].head_sha]
+    scheduler.policy = capacity
+    asyncio.run(scheduler.grant({"cl-review": rig.service}, NOW + timedelta(seconds=401)))
+    if not alternate_pin:
+        assert order[:2] == ["restack", "git"]
+        assert rig.checkout.prepared == [(0, prs[0].head_sha)]
+        stormfile.write_text(candidate)
+        replay = replay_stormfile(stormfile, root, since=NOW.isoformat())
+        assert any(
+            row["phase"] == "review_sweep" and row["after"]["action"] == "probe_git"
+            for row in replay["unavailable_samples"]
+        )
+        assert any(
+            row["phase"] == "review_select" and "no recorded probe_git receipt" in row["reason"]
+            for row in replay["unavailable_samples"]
+        )
+    else:
+        assert order[:2] == ["git", "restack"]
+        assert rig.checkout.prepared == [(0, prs[1].head_sha)]
+    assert order.count("git") == 1  # PR 31 was probed once during this sweep.
+
+
+def test_shadow_selection_uses_offers_from_candidate_sweep(tmp_path: Path, monkeypatch) -> None:
+    prs = [pull(n) for n in (31, 32)]
+    rig = Rig(tmp_path, prs)
+    source = DEFS.joinpath("review_sweep.star").read_text()
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=source)
+    rig.service.refresh(NOW)
+    scheduler = rig.service.scheduler
+    scheduler.policy = replace(scheduler.policy, compute=0)
+    monkeypatch.setattr(rig.service.work, "_restack_facts", lambda pr, _: (False, {sha(99)}))
+    probes = []
+    monkeypatch.setattr(rig.service.work, "_probe_restack", lambda pr, _: probes.append(pr.number) or False)
+    assert rig.tick(400)["sweep"]["error"] is None
+    assert probes == [31, 32]
+    assert {key for _, key in scheduler.waiting} == {"pr:31", "pr:32"}
+
+    # Reorder an observed probe and stop #31 using its negative receipt. The
+    # unchanged selector should now see only #32, not the two original offers.
+    candidate = source.replace(
+        "    effects = facts.effects\n",
+        '    effects = facts.effects\n'
+        '    if not hasattr(effects, "probe_restack"):\n'
+        '        return step.classical(action = "probe_restack")\n'
+        '    if facts.pull.number == 31 and not effects.probe_restack:\n'
+        '        return step.wait(turn = "director", reason = "keep #31 queued for later")\n',
+    )
+    project = tmp_path / "project"
+    (project / "sweep.star").write_text(candidate)
+    replay = replay_stormfile(project / "Stormfile", tmp_path, since=NOW.isoformat())
+    [selection] = [row for row in replay["samples"]["outcome_changed"] if row["phase"] == "review_select"]
+    assert selection["before"]["offers"] == [{"key": "pr:31", "priority": 0}, {"key": "pr:32", "priority": 0}]
+    assert selection["after"]["candidates"] == [{"key": "pr:32", "requested": False}]
+    assert selection["after"]["offers"] == [{"key": "pr:32", "priority": 0}]
+    assert probes == [31, 32] and not rig.runners.launched
+    assert {key for _, key in scheduler.waiting} == {"pr:31", "pr:32"}
+
+    install(build_stormfile(project / "Stormfile"), tmp_path, environ={"REVIEWER": "secret"})
+    assert rig.tick(800)["sweep"]["error"] is None
+    assert {key for _, key in scheduler.waiting} == {"pr:32"}
+
+
+@pytest.mark.parametrize("nested_git", [False, True])
+def test_shadow_before_review_only_restores_git_it_requested(tmp_path: Path, monkeypatch, nested_git: bool) -> None:
+    pr = pull(31)
+    rig = Rig(tmp_path, [pr])
+    source = DEFS.joinpath("review_sweep.star").read_text()
+    candidate = source.replace(
+        '    return step.classical(action = "observe_turn")',
+        '    if not facts.grant and not hasattr(effects, "probe_git"):\n'
+        '        return step.wait(turn = "director", reason = "Missing Git observation")\n'
+        '    return step.classical(action = "observe_turn")',
+    )
+    original = candidate.replace(
+        "    effects = facts.effects\n",
+        '    effects = facts.effects\n'
+        '    if not facts.grant and not hasattr(effects, "probe_git"):\n'
+        '        return step.classical(action = "probe_git")\n',
+    )
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=original)
+    project = tmp_path / "project"
+    rig.service.refresh(NOW)
+
+    def before_review(evidence):
+        if nested_git:
+            evidence.probe_before_review_git()
+
+    monkeypatch.setattr(Reviewing, "_before_review", lambda _, evidence: before_review(evidence))
+    stormfile = project / "Stormfile"
+    scheduler = rig.service.scheduler
+    scheduler.policy = replace(scheduler.policy, compute=0)
+    probes = []
+    monkeypatch.setattr(rig.checkout, "pull_merges_cleanly", lambda pr, _: probes.append(pr.head_sha) or True)
+    assert rig.tick(400)["sweep"]["error"] is None
+    assert ("cl-review", "pr:31") in scheduler.waiting and probes == [pr.head_sha]
+
+    (project / "sweep.star").write_text(candidate.replace("priority = 0", "priority = 7"))
+    replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    category = "outcome_changed" if nested_git else "newly_suppressed"
+    [selection] = [row for row in replay["samples"][category] if row["phase"] == "review_select"]
+    assert selection["after"]["offers"] == ([{"key": "pr:31", "priority": 7}] if nested_git else [])
+    assert ("cl-review", "pr:31") in scheduler.waiting and probes == [pr.head_sha]
+
+    install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
+    assert rig.tick(800)["sweep"]["error"] is None
+    assert (("cl-review", "pr:31") in scheduler.waiting) == nested_git
+    assert probes == [pr.head_sha] * (2 if nested_git else 1)
+
+
+@pytest.mark.parametrize("checks", [[], [{"context": "test", "status": "success", "target_url": ""}]])
+def test_shadow_selection_requires_preloaded_checks_seen_by_observe_review(tmp_path: Path, monkeypatch, checks) -> None:
+    pr = pull(31)
+    rig = Rig(tmp_path, [pr])
+    source = DEFS.joinpath("review_sweep.star").read_text()
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="observe", sweep_source=source)
+    project = tmp_path / "project"
+    baseline = project / "baseline.star"
+    baseline.write_text(baseline.read_text().replace(
+        "def observe_review(pr, policy, intake):\n",
+        'def observe_review(pr, policy, intake):\n'
+        '    if intake.checks == None:\n'
+        '        return step.wait(turn = "director", reason = "No preloaded head checks")\n',
+    ))
+    stormfile = project / "Stormfile"
+    install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
+    rig.service.refresh(NOW)
+    scheduler = rig.service.scheduler
+    scheduler.policy = replace(scheduler.policy, compute=0)
+    reads = []
+
+    def ci(head):
+        reads.append(head)
+        return "success" if checks else "none", checks
+
+    def before_review(watch, evidence):
+        evidence.reviews = watch.forgejo.reviews(evidence.pr.number)
+        evidence.ci_state, evidence.checks = watch.forgejo.ci(evidence.pr.head_sha)
+
+    monkeypatch.setattr(Reviewing, "_before_review", before_review)
+    monkeypatch.setattr(rig.forgejo, "ci", ci)
+    assert rig.tick(400)["sweep"]["error"] is None
+    assert ("cl-review", "pr:31") in scheduler.waiting and reads == [pr.head_sha]
+    replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    assert not any(row["phase"] == "review_select" for row in replay["unavailable_samples"])
+
+    (project / "sweep.star").write_text(source.replace(
+        '    if not facts.grant and not hasattr(effects, "before_review"):\n'
+        '        return step.classical(action = "before_review")\n', "",
+    ))
+    replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    [selection] = [row for row in replay["unavailable_samples"] if row["phase"] == "review_select"]
+    assert selection["reason"] == "PR #31 needs unrecorded downstream offer inputs for selection"
+    assert ("cl-review", "pr:31") in scheduler.waiting and reads == [pr.head_sha]
+
+    install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
+    assert rig.tick(800)["sweep"]["error"] is None
+    assert ("cl-review", "pr:31") not in scheduler.waiting and reads == [pr.head_sha]
+
+
+def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(tmp_path: Path) -> None:
+    first, second = pull(31), pull(32)
+    rig = Rig(tmp_path, [first])
+    source = DEFS.joinpath("review_sweep.star").read_text().replace(
+        "def select_review(facts):\n",
+        'def select_review(facts):\n'
+        '    if len(facts.candidates) == 2:\n'
+        '        return step.classical(offers = [{"key": "unobserved", "priority": 0}])\n',
+    )
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=source)
+    rig.service.refresh(NOW)
+    scheduler = rig.service.scheduler
+    capacity = scheduler.policy
+    scheduler.policy = replace(capacity, compute=0)
+    assert rig.tick(400)["sweep"]["error"] is None
+    assert ("cl-review", "pr:31") in scheduler.waiting
+
+    rig.forgejo.pulls[second.number] = second
+    with pytest.raises(ValueError, match="distinct observed offer"):
+        rig.tick(800)
+    assert not rig.service.backlog
+    scheduler.policy = capacity
+    asyncio.run(scheduler.grant({"cl-review": rig.service}, NOW + timedelta(seconds=801)))
+    assert not rig.checkout.prepared and not rig.runners.launched and not rig.cases()
+
+
+def test_second_review_git_probe_is_refused_live_and_in_shadow(tmp_path: Path, monkeypatch) -> None:
+    pr = pull(31, mergeable=False, author="claude")
+    rig = Rig(tmp_path, [pr])
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="observe")
+    commands.create_supervisor(
+        rig.web,
+        name="owner",
+        title="Owner",
+        goal="Own the change",
+        project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+    )
+    probes = []
+    monkeypatch.setattr(rig.checkout, "pull_merges_cleanly", lambda pr, _ref: probes.append(pr.head_sha) or True)
+    rig.service.scheduler.policy = replace(rig.service.scheduler.policy, compute=0)
+    assert rig.tick(400)["sweep"]["error"] is None and probes == [pr.head_sha]
+
+    project = tmp_path / "project"
+    baseline = project / "baseline.star"
+    baseline.write_text(baseline.read_text().replace("if not intake.git_probed:", "if True:"))
+    stormfile = project / "Stormfile"
+    replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    [refusal] = [row for row in replay["samples"]["newly_suppressed"] if row["phase"] == "review_observe"]
+    assert refusal["after"]["action"] == "probe_git" and refusal["after"]["host_disposition"] == "refused"
+    assert not replay["unavailable"]
+    install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
+    with pytest.raises(ValueError, match="same Git probe twice"):
+        rig.tick(800)
+    assert probes == [pr.head_sha, pr.head_sha]
+    assert not rig.checkout.prepared and not rig.runners.launched and not rig.cases()
+
+@pytest.mark.parametrize("held", [False, True])
+def test_replay_queued_review_scope_gate_uses_recorded_grant_evidence(tmp_path: Path, held: bool) -> None:
+    pr = pull(31)
+    rig = Rig(tmp_path, [pr])
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="observe")
+    project = tmp_path / "project"
+    policy = project / "baseline.star"
+    source = policy.read_text()
+    held_source = source.replace(
+        "def scope(pr, policy, intake):\n",
+        'def scope(pr, policy, intake):\n    if "queued-hold" in pr.labels:\n'
+        '        return step.wait(turn = "author", reason = "Held while queued")\n',
+    )
+    if held:
+        policy.write_text(held_source)
+        install(build_stormfile(project / "Stormfile"), tmp_path, environ={"REVIEWER": "secret"})
+    scheduler = rig.service.scheduler
+    capacity = scheduler.policy
+    scheduler.policy = replace(capacity, compute=0)
+    assert rig.tick(400)["sweep"]["dispatched"] == []
+    assert scheduler.waiting
+    rig.forgejo.pulls[pr.number] = replace(pr, labels=("queued-hold",))
+    scheduler.policy = capacity
+    grant_at = NOW + timedelta(seconds=401)
+    started = asyncio.run(scheduler.grant({"cl-review": rig.service}, grant_at))
+    assert bool([row for row in started if row["activation_id"]]) is not held
+    query = rig.dispatch.watches.q.replay_decision_observations
+    rows = query(since=grant_at.isoformat()).fetchall()
+    assert any(row.phase == "review_offer_grant" for row in rows) is not held
+    policy.write_text(source if held else held_source)
+    replay = replay_stormfile(project / "Stormfile", tmp_path, since=grant_at.isoformat())
+    if held:
+        [sample] = replay["unavailable_samples"]
+        assert "downstream inputs were not recorded" in sample["reason"]
+        assert sample["after"]["action"] == "observe"
+        assert not rig.runners.launched and not rig.checkout.prepared and not rig.cases()
+    else:
+        [sample] = [row for row in replay["samples"]["newly_suppressed"] if row["phase"] == "review_grant"]
+        assert sample["before"]["action"] == "observe"
+        assert sample["after"]["reason"] == "Held while queued"
+    assert sample["phase"] == "review_grant"
+    assert query(since=grant_at.isoformat()).fetchall() == rows
+
+
+@pytest.mark.parametrize("flow", ["legacy", "legacy_stock"])
+def test_pre_admission_applied_turn_still_uses_the_strict_v1_schema(tmp_path: Path, flow: str) -> None:
+    rig = Rig(tmp_path, [pull(31)])
+    _apply_review_admission(tmp_path, flow=flow, gate=False, managed="no")
+    result = rig.tick(400)["sweep"]
+    assert result["error"] is None, result
+    [activation] = result["dispatched"]
+    chart = rig.service.bound.turn_chart
+    assert chart.arity == 2
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+    calls = [json.loads(row.observation_json) for row in rows if row.chart == chart.name]
+    calls = [call for call in calls if call["decision_slot"] == "turn"]
+    assert any(call["facts"].get("scope_only") for call in calls)
+    assert any(call["outcome"]["dispatch"] for call in calls)
+    child_fields = {"integration_branch", "open_children", "requested"}
+    for call in calls:
+        assert call["arity"] == 2 and call["additional_args"] == []
+        expects_child_fields = flow == "legacy_stock" and not call["facts"].get("scope_only")
+        assert call["facts"].keys() & child_fields == (child_fields if expects_child_fields else set())
+        assert chart.decide(call["facts"], call["prior_state"], start=call["start"]) == call["outcome"]
+    fallback = [json.loads(row.observation_json) for row in rows if row.chart == "review_intake_compat"]
+    assert fallback and all(not (call["facts"].keys() & child_fields) for call in fallback)
+    replay = replay_bundle(rig.service.bound.bundle, tmp_path, since=NOW.isoformat())
+    assert not replay["unmatched"] and not replay["unavailable"]
+
+    # Native critics load the historical target from their recorded manifest.
+    rig.submit(activation)
+    assert rig.tick(401)["collected"][0]["state"] == "posted"
+    _assert_scoped_publication_replay(rig, 401)
+
+
+def test_shadow_review_turn_replays_mixed_v1_and_v2_history(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("firestorm.bundles.replay.SAMPLE_LIMIT", 100)
+    rig = Rig(tmp_path, [pull(31)])
+    _apply_review_admission(tmp_path, flow="legacy", gate=False, managed="no")
+    assert len(rig.tick(400)["sweep"]["dispatched"]) == 1
+    # Same target and history, now rebuilt with the exact proposed offer-only pin.
+    _apply_review_admission(tmp_path, flow="standard", gate=True, managed="no")
+    rig.forgejo.pulls[32] = pull(32)
+    result = rig.tick(800)["sweep"]
+    assert result["error"] is None and result["dispatched"] == [], result
+    report = replay_stormfile(tmp_path / "project/Stormfile", tmp_path, since=NOW.isoformat())
+    unavailable = report["unavailable_samples"]
+    assert report["unavailable"] == len(unavailable)
+    assert {row["phase"] for row in unavailable} >= {"scope", "settled"}
+    assert all(row["entity_key"] == "pr:31" and row["candidate_slot"] == "turn_baseline" for row in unavailable)
+    assert all(row["reason"] == "recorded review turn has 2 inputs; candidate needs 3" for row in unavailable)
+    assert report["unmatched"] == 0
+    unchanged = report["samples"]["unchanged"]
+    assert any(row["entity_key"] == "pr:32" and row["phase"] == "review_offer" for row in unchanged), report
+    assert any(row["entity_key"] == "pr:32" and row["candidate_slot"] == "turn_baseline" for row in unchanged)
+    suppressed = report["samples"]["newly_suppressed"]
+    assert {row["phase"] for row in suppressed} == {"review_offer", "review_offer_grant"}
+    assert all(row["entity_key"] == "pr:31" and row["candidate_slot"] == "turn" for row in suppressed)
+
+
+def _assert_scoped_publication_replay(rig: Rig, tick: int) -> str:
+    since = (NOW + timedelta(seconds=tick)).isoformat()
+    replay = replay_bundle(rig.service.bound.bundle, rig.tmp_path, since=since)
+    assert not replay["unmatched"], replay["unmatched_samples"]
+    assert not replay["counts"]["outcome_changed"]
+    unchanged = {row["phase"]: row for row in replay["samples"]["unchanged"] if row["decision_slot"] == PUBLICATION}
+    assert {"plan", "settle"} <= unchanged.keys(), replay
+    assert all(row["target_scope"] == ["https://forge", "o/r"] for row in unchanged.values())
+    return since
+
+
+@pytest.mark.parametrize("after_report", ["publish", "followup", "new_head"])
+def test_custom_report_replay_does_not_admit_new_work_on_pending_ci(tmp_path: Path, after_report: str) -> None:
+    pr = pull(31)
+    rig = Rig(tmp_path, [pr])
+    rig.checkout.patch = lambda old, new: {"from_sha": old, "to_sha": new, "files": [], "text": ""}
+    _apply_review_admission(tmp_path, flow="custom", gate=True, managed="no", followup=after_report == "followup")
+    check = "Bazel Test / Test (pull_request)"
+    rig.forgejo.set_commit_status(pr.head_sha, context=check, state="success", description="first run")
+    [activation] = rig.tick(400)["sweep"]["dispatched"]
+    rig.submit(
+        activation,
+        verdict="no_verdict",
+        report={"lens": "critic", "summary": "Reviewed", "verdict_hint": "approve", "findings": []},
+    )
+    rig.forgejo.set_commit_status(pr.head_sha, context=check, state="pending", description="rerun")
+    if after_report == "new_head":
+        rig.forgejo.pulls[pr.number] = replace(pr, head_sha=sha(99))
+    rig.web.submit_watch_trigger("cl-review", source="webhook:status")
+    result = rig.tick(401)
+    assert result["sweep"]["error"] is None and result["sweep"]["dispatched"] == [], result
+    assert len(rig.runners.launched) == 1
+    if after_report == "publish":
+        assert rig.cases()[activation]["state"] == "reported"
+        [review] = rig.forgejo.reviews(pr.number)
+        assert (review.commit_id, review.state) == (pr.head_sha, "REQUEST_CHANGES")
+        since = _assert_scoped_publication_replay(rig, 401)
+        project = tmp_path / "project"
+        (project / "publication.star").write_text("""
+def publication(phase, facts):
+    if phase == "plan":
+        return {"action": "finish", "state": "withheld"}
+    return []
+""")
+        stormfile = project / "Stormfile"
+        stormfile.write_text(stormfile.read_text().replace(
+            '"slots": attr.int(default = 1)',
+            '"slots": attr.int(default = 1), "review_publication": '
+            'attr.function(default = storm.function(":publication.star", "publication"))',
+        ))
+        shadow = replay_stormfile(stormfile, tmp_path, since=since)
+        assert not shadow["unmatched"], shadow["unmatched_samples"]
+        changed = {row["phase"]: row for row in shadow["samples"]["outcome_changed"]
+                   if row["decision_slot"] == PUBLICATION}
+        assert changed["plan"]["before"]["result"] == {"action": "post"}
+        assert changed["plan"]["after"]["result"] == {"action": "finish", "state": "withheld"}
+        assert changed["settle"]["before"]["result"] and changed["settle"]["after"]["result"] == []
+        assert rig.forgejo.reviews(pr.number) == [review]
+        rig.tick(800)
+        assert rig.forgejo.reviews(pr.number) == [review]
+        assert len(rig.runners.launched) == 1
+    else:
+        assert not rig.forgejo.reviews(pr.number)
+        if after_report == "followup":
+            rig.forgejo.set_commit_status(pr.head_sha, context=check, state="failure", description="terminal rerun")
+            rig.web.submit_watch_trigger("cl-review", source="webhook:status")
+            [followup] = rig.tick(440)["sweep"]["dispatched"]
+            assert followup != activation
 
 
 def test_a_review_neither_waits_for_ci_nor_holds_its_verdict_for_it(tmp_path: Path) -> None:
@@ -1808,9 +3203,7 @@ def test_an_approval_an_earlier_release_held_for_ci_is_posted_at_the_next_sweep(
     ten, eleven = rig.tick()["sweep"]["dispatched"]
     rig.submit(ten)
     rig.submit(eleven)
-    rig.tick(10)
-    # As the earlier release left them: approved, and held for CI.
-    rig.forgejo.posted.clear()
+    # As the earlier release left them: approved, and held for CI without attempting publication.
     with rig.dispatch.db:
         rig.dispatch.db.execute("UPDATE watch_case SET state = 'awaiting_ci', review_id = NULL, review_url = NULL")
     rig.forgejo.pulls[11] = pull(11, head_sha="9" * 40, updated_at=NOW)  # #11 moved meanwhile
@@ -1975,15 +3368,39 @@ def test_an_operator_retry_reviews_a_given_up_head_again_and_nothing_else(tmp_pa
         rig.web.submit_watch_trigger("cl-review", source="api", retry=["10"])
 
 
-def test_a_failed_post_keeps_the_verdict_and_is_retried_without_a_second_review(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_a_refused_post_keeps_the_verdict_and_retries_without_a_second_review(tmp_path, monkeypatch, status):
     rig = Rig(tmp_path, [pull(10)])
-    activation_id = rig.tick()["sweep"]["dispatched"][0]
-    rig.submit(activation_id)
-    rig.forgejo.fail_post = True
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation)
+    post = rig.forgejo.post_review
+
+    def denied(*args, **kwargs):
+        raise ForgejoError("review POST refused", status=status)
+
+    monkeypatch.setattr(rig.forgejo, "post_review", denied)
     assert rig.tick(10)["collected"][0]["state"] == "running"
-    rig.forgejo.fail_post = False
+    assert not rig.forgejo.posted
+    write = rig.dispatch.watches.q.latest_decision_trace(
+        watch_id="cl-review", chart="review_publication", entity_key=f"publication:{activation}", phase="write",
+    )
+    assert write.effect == "rejected" and json.loads(write.observation_json)["write_refusal"] == {"status": status}
+    monkeypatch.setattr(rig.forgejo, "post_review", post)
     assert rig.tick(20)["collected"][0]["state"] == "posted"
     assert len(rig.runners.launched) == 1 and len(rig.forgejo.posted) == 1
+
+
+@pytest.mark.parametrize("field", ["head_ref", "head_repo"])
+def test_a_critic_cannot_publish_to_changed_source_pins_at_the_same_head(tmp_path, field):
+    pr = pull(10)
+    rig = Rig(tmp_path, [pr])
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    pins = rig.dispatch.watches.packet(activation)["actor"]["publication_pins"]
+    assert pins == {name: getattr(pr, name) for name in ("head_ref", "head_repo", "base_repo")}
+    rig.submit(activation)
+    rig.forgejo.pulls[pr.number] = replace(pr, **{field: "other/source"})
+    assert rig.tick(10)["collected"][0]["state"] == "stale"
+    assert not rig.forgejo.posted
 
 
 def test_low_severity_findings_cannot_request_changes(tmp_path: Path) -> None:

@@ -24,6 +24,7 @@ from firestorm.watch.forgejo import PullRequest
 from firestorm.watch.ledger_tracking import LedgerTracking
 from firestorm.watch.mend_policy import MendView
 from firestorm.watch.policy import REVIEWER, SETTLING, CaseView
+from firestorm.watch.review_publication import CRITIC_SETTLEMENT_STATES
 
 
 def _model_ref(actor: dict[str, Any] | None) -> str:
@@ -333,7 +334,7 @@ class WatchStore:
             self.q.record_sweep(watch_id=watch_id, at=at, reason=reason, error=error)
             trace_id, transition_id = watermark if watermark is not None else self.sweep_watermark()
             traces = self.q.feed_sweep_traces(watch_id=watch_id, trace_id=trace_id)
-            changed = traces.has_activity or self.q.feed_sweep_changed(
+            changed = bool(traces.has_activity) or self.q.feed_sweep_changed(
                 watch_id=watch_id, transition_id=transition_id
             ) is not None
             self.q.insert_watch_sweep_event(
@@ -366,9 +367,14 @@ class WatchStore:
         return self.q.workflow_run_by_id(id=future.run_id) if future else None
 
     def views(self, watch_id: str, pr: int, head_sha: str, *, obsolete: frozenset[str] = frozenset()) -> list[CaseView]:
-        # A withheld repeat is terminal at this head, including for pinned turn charts that
-        # predate the gate. Give the chart its existing escalation input, not a retryable failure.
-        states = {"duplicate_finding": "no_verdict"}
+        # Present non-publishing outcomes to existing pinned charts as escalations,
+        # not retryable failures. Only the actual held state enters release replay.
+        states = {
+            "duplicate_finding": "no_verdict",
+            "publication_unresolved": "no_verdict",
+            "withheld": "no_verdict",
+            "dry_run": "held",
+        }
         return [
             CaseView(
                 state="stale" if case.activation_id in obsolete else states.get(case.state, case.state), attempt=case.attempt,
@@ -473,9 +479,7 @@ class WatchStore:
         cancellation_reason: str | None = None,
         pr_detail: dict[str, Any] | None = None,
     ) -> bool:
-        if state not in {
-            "posted", "reported", "held", "awaiting_ci", "stale", "no_verdict", "failed", "expired", "duplicate_finding",
-        }:
+        if state not in CRITIC_SETTLEMENT_STATES | {"reported", "awaiting_ci", "expired"}:
             raise ValueError("invalid terminal case state")
         stamp = _stamp(now)
         with self.db:
@@ -519,7 +523,7 @@ class WatchStore:
         detail: str = "",
         pr_detail: dict[str, Any] | None = None,
     ) -> bool:
-        if state not in {"posted", "stale", "failed", "held", "awaiting_ci", "duplicate_finding"}:
+        if state not in CRITIC_SETTLEMENT_STATES | {"awaiting_ci"}:
             raise ValueError("invalid state for a held verdict")
         stamp = _stamp(now)
         with self.db:
@@ -711,6 +715,7 @@ class WatchStore:
                 )
                 self._record_decision(
                     watch_id, f"pr:{row['pr']}", row["head_sha"], row.get("trace"), stamp,
+                    decision_slot=row.get("decision_slot", "turn"),
                     invoked_from=row.get("invoked_from"), target_scope=row.get("target_scope"),
                 )
                 before = prior.get(row["pr"])

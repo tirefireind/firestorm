@@ -2667,14 +2667,19 @@ rule = storm.rule(name = "gate-rule", attrs = {}, implementation = storm.functio
     stormfile.write_text('load(":rules.star", "rule")\napply([flowset(name = "shadow", flows = [rule(name = "watch")])])\n')
     report = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
     if initially_open:
-        assert report["counts"]["newly_suppressed"] == 1 and report["unavailable"] == 0
-        assert report["samples"]["newly_suppressed"][0]["phase"] == "scope"
+        assert report["counts"]["newly_suppressed"] == 2 and report["unavailable"] == 0
+        assert [row["phase"] for row in report["samples"]["newly_suppressed"]] == ["scope", "review_grant"]
     else:
         assert report["counts"]["newly_dispatched"] == 0 and report["unavailable"] == 1
         assert "downstream" in report["unavailable_samples"][0]["reason"]
     (candidate / "policy.star").write_text(source.replace("GATE", opened if initially_open else closed))
     report = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
-    assert report["counts"]["unchanged"] == len(rows) and report["unavailable"] == 0
+    # A v1 candidate has only the original turn slot. Its strict input is
+    # replayed; the host's supplemental v2 admissions are separate witnesses.
+    slots = [json.loads(row.observation_json)["decision_slot"] for row in rows]
+    assert report["counts"]["unchanged"] == slots.count("turn")
+    assert report["unavailable"] == 0
+    assert {sample["decision_slot"] for sample in report["unmatched_samples"]} == set(slots) - {"turn"}
 
 
 @pytest.mark.parametrize("global_template", [False, True])

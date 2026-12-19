@@ -8,6 +8,7 @@ import json
 import subprocess
 from contextlib import ExitStack, closing
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -22,6 +23,7 @@ from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
+from firestorm.workflow import packaged_chart
 
 
 def test_wake_during_tick_skips_the_dispatcher_sleep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -57,6 +59,8 @@ class Rig:
         self.review_forges: dict[str, FakeForgejo] = {}
         self.checkout = FakeCheckout(self.forge, root)
         self.scheduler = Scheduler()
+        # Review admission checks age again at grant time; use the same clock as the fake pulls and sweeps.
+        self.scheduler.grant = partial(self.scheduler.grant, now=NOW)
         self.calls: list[str] = []
         self.stall: str | None = None
         self.stall_start: str | None = None
@@ -110,7 +114,13 @@ class Rig:
         return commands.create_agent(self.web, mode="investigate", task="Inspect the checkout.")["job_id"]
 
     def review(self, job_id: str, number: int) -> str:
-        self.web.register_job(job_id, job_id, "forgejo:o/r", chart="review")
+        # The reviewed pull and the watch must agree on the repository at publication.
+        source = (
+            packaged_chart("review")
+            .replace("contact-light/source", "o/r")
+            .replace("git.tirefireind.us", "forge.example")
+        )
+        self.web.register_job(job_id, job_id, "forgejo:o/r", chart="review", configured_source=source)
         self.review_forges[job_id] = FakeForgejo([pull(number)])
         return job_id
 

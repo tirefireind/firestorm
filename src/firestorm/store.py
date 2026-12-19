@@ -764,11 +764,11 @@ class Store:
     def submit_watch_trigger(
         self, watch_id: str, *, source: str, reason: str = "", retry: list[int] | None = None, coalesce: bool = True
     ) -> dict[str, Any]:
-        """Ask a watch to sweep now. A sweep answers all pending requests together.
+        """Ask a watch to sweep now, optionally retrying specific PRs or flake spans.
 
-        `retry` names pull requests or flake spans to try again. Neither retries nor
-        detach requests can be coalesced into a sweep that doesn't know about them.
-        Set `coalesce=False` to keep a meaningful trigger in history even if one is pending."""
+        The reactor can distinguish trigger sources and retries. Only coalesce
+        ordinary requests of the same source; always keep explicit retries.
+        Set `coalesce=False` to keep a separate record even if one is pending."""
         job = self.job(watch_id)
         if not job or not dispatched(job["tracker"]):
             raise ValueError("unknown watch")
@@ -784,11 +784,9 @@ class Store:
         ):
             raise ValueError("invalid watch trigger")
         with self.db:
-            pending = self.wq.pending_watch_triggers(watch_id=watch_id).fetchall()
             if not retry and coalesce:
-                match = next(
-                    (row for row in pending if source != DETACH_CONVERSATION_TRIGGER or row.source == source), None
-                )
+                pending = self.wq.pending_watch_triggers(watch_id=watch_id)
+                match = next((row for row in pending if row.source == source and row.retry == "[]"), None)
                 if match is not None:
                     return {"trigger_id": match.id, "coalesced": True}
             trigger_id = str(uuid.uuid4())
@@ -818,15 +816,24 @@ class Store:
 
         return take(self, job_id)
 
+    def watch_triggers(self, watch_id: str) -> list[dict[str, Any]]:
+        pending = self.wq.pending_watch_triggers(watch_id=watch_id).fetchall()
+        return [{**asdict(trigger), "retry": json.loads(trigger.retry)} for trigger in pending]
+
+    def consume_watch_triggers(
+        self, watch_id: str, selected: list[dict[str, Any]], *, dropped: tuple[str, ...] = ()
+    ) -> None:
+        with self.db:
+            for trigger_id in [t["id"] for t in selected] + list(dropped):
+                self.wq.consume_watch_trigger(id=trigger_id)
+            if any(trigger["source"] != DETACH_CONVERSATION_TRIGGER for trigger in selected):
+                self.q.request_parked_wake(job_id=watch_id)
+
     def take_watch_triggers(self, watch_id: str) -> list[dict[str, Any]]:
         """Consume every pending request; the caller sweeps once for all of them."""
-        with self.db:
-            pending = self.wq.pending_watch_triggers(watch_id=watch_id).fetchall()
-            for trigger in pending:
-                self.wq.consume_watch_trigger(id=trigger.id)
-            if any(trigger.source != DETACH_CONVERSATION_TRIGGER for trigger in pending):
-                self.q.request_parked_wake(job_id=watch_id)
-        return [{**asdict(trigger), "retry": json.loads(trigger.retry)} for trigger in pending]
+        pending = self.watch_triggers(watch_id)
+        self.consume_watch_triggers(watch_id, pending)
+        return pending
 
     def pi_session_identity(self, activation_id: str) -> str | None:
         row = self.uq.pi_session_identity(activation_id=activation_id)

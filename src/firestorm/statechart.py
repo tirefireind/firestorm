@@ -15,7 +15,7 @@ import ast
 import json
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from hashlib import sha256
 from importlib.resources import files
@@ -407,6 +407,14 @@ class DecisionTrace:
     observation_json: str | None = None
 
 
+    def with_evidence(self, **evidence: Any) -> DecisionTrace:
+        if self.observation_json is None:
+            return self
+        observation = json.loads(self.observation_json)
+        observation.update(evidence)
+        return replace(self, observation_json=json.dumps(observation, separators=(",", ":"), allow_nan=False))
+
+
 def validate_turn_result(result: dict[str, Any]) -> None:
     """The shared live/shadow contract for review and mend decision slots.
 
@@ -515,20 +523,7 @@ class StateChart:
         raw_args = list(args)
         if self.arity > len(raw_args):
             raw_args.extend({} for _ in range(self.arity - len(raw_args)))
-        # Snapshot before evaluation: callers may reuse or mutate their observations afterwards.
-        # Current turn charts take (facts, effective policy/prior_state); preserve every argument
-        # and the explicit entry point, including for machines with another arity.
-        observation = json.loads(json.dumps(
-            {
-                "version": 2,
-                "facts": raw_args[0] if raw_args else {},
-                "prior_state": raw_args[1] if len(raw_args) > 1 else {},
-                "additional_args": raw_args[2:],
-                "arity": len(raw_args),
-                "start": start,
-            },
-            allow_nan=False,
-        ))
+        observation = self._observation(raw_args, start)
         result = self._frozen.call("firestorm_trampoline_run", self.name, raw_args, start)
         if not isinstance(result, dict) or result.get("state") not in self.states | {"out_of_scope"}:
             raise ValueError(f"machine {self.name!r} settled in undeclared state {result!r}")
@@ -539,14 +534,41 @@ class StateChart:
         captured.observation_json = json.dumps(observation, separators=(",", ":"), allow_nan=False)
         return captured
 
+    @staticmethod
+    def _observation(raw_args: list[Any], start: str | None) -> dict[str, Any]:
+        # Snapshot before evaluation: callers may reuse or mutate their observations afterwards.
+        # Current turn charts take (facts, effective policy/prior_state); preserve every argument
+        # and the explicit entry point, including for machines with another arity.
+        return json.loads(json.dumps(
+            {
+                "version": 2,
+                "facts": raw_args[0] if raw_args else {},
+                "prior_state": raw_args[1] if len(raw_args) > 1 else {},
+                "additional_args": raw_args[2:],
+                "arity": len(raw_args),
+                "start": start,
+            },
+            allow_nan=False,
+        ))
+    def trace_attempt(
+        self, *args: dict[str, Any], start: str | None = None, disposition: str, **evidence: Any,
+    ) -> DecisionTrace:
+        """Capture a turn that did not produce a chart result, without inventing one."""
+        observation = self._observation(list(args), start)
+        observation.update(evidence, outcome={"host_disposition": disposition})
+        return DecisionTrace(
+            self.name or self.resource, self.digest, self.definition, (), "host", disposition,
+            json.dumps(observation, separators=(",", ":"), allow_nan=False),
+        )
+
     def call(self, symbol: str, *args: Any) -> Any:
         """Invoke a pure helper using the same frozen chart definition as the trampoline."""
         if self._frozen is None:
             raise ValueError(f"machine {self.name or self.resource!r} is not loaded")
         return self._frozen.call(symbol, *args)
 
-    def trace(self, result: dict[str, Any]) -> DecisionTrace:
-        return DecisionTrace(
+    def trace(self, result: dict[str, Any], **evidence: Any) -> DecisionTrace:
+        trace = DecisionTrace(
             self.name or self.resource,
             self.digest,
             self.definition,
@@ -555,6 +577,7 @@ class StateChart:
             result.get("action", ""),
             getattr(result, "observation_json", None),
         )
+        return trace.with_evidence(**evidence) if evidence else trace
 
     def verify_completeness(self) -> list[str]:
         problems = list(self._problems)

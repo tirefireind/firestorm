@@ -71,7 +71,35 @@ def _backoff_seconds(after_seconds, cap_seconds, failures):
     delay = after_seconds * (1 << (failures - 1))
     return cap_seconds if delay > cap_seconds else delay
 
-def scope(pr, policy):
+# The third argument is the v2 host ABI; keep the first two records unchanged
+# for applied v1 machines. Checks are the latest contexts on this exact head.
+ReviewIntake = storm.record(
+    circuit_paused = False,
+    same_base_repo = False,
+    same_head_repo = False,
+    base_managed = False,
+    author_managed = False,
+    forge_mergeable = None,
+    git_probed = False,
+    git_clean = None,
+    restack_pending = False,
+    owner_can_repair = False,
+    custom_flow = False,
+    checks = None,
+    previous = None,
+    recovering = False,
+    legacy = False,
+)
+
+def scope(pr, policy, intake):
+    if intake.circuit_paused:
+        return step.escalate("review-repair circuit open; awaiting a human decision")
+    if intake.legacy:
+        if pr.scope_only:
+            return step.classical(action = "observe")
+        if intake.custom_flow:
+            return step.dispatch(turn = "reviewer", reason = "custom pull flow")
+        return step.classical(action = "delegate", change_limit = _change_limit(pr, policy, intake))
     if pr.number < policy.min_pr:
         return step.out_of_scope("below the floor #%d" % policy.min_pr)
     if policy.only_pulls and pr.number not in policy.only_pulls:
@@ -87,7 +115,7 @@ def scope(pr, policy):
         return step.out_of_scope("no activity in the last %dh" % (limit // 3600))
     return wait_hold
 
-def wait_hold(pr, policy):
+def wait_hold(pr, policy, intake):
     if pr.draft or pr.title.strip().upper().startswith("WIP:"):
         return step.wait(turn = "author", reason = "WIP")
     label, fresh = _hold(pr.labels, policy.hold_labels, pr.activity_seconds, policy.hold_expires_seconds)
@@ -101,7 +129,26 @@ def wait_hold(pr, policy):
         return step.wait(turn = "author", reason = "waiting on %d open child PR(s)" % pr.open_children)
     if pr.scope_only:
         return step.classical(action = "observe")
+    if intake.custom_flow:
+        return step.dispatch(turn = "reviewer", reason = "custom pull flow")
     return wait_quiet
+
+def observe_review(pr, policy, intake):
+    managed = intake.same_base_repo and (intake.base_managed or (intake.same_head_repo and intake.author_managed))
+    if intake.restack_pending:
+        return step.wait(turn = "author", reason = "awaiting rebase")
+    if managed and not intake.forge_mergeable:
+        if not intake.git_probed:
+            return step.classical(action = "probe_git", managed = managed)
+        if intake.git_clean == False:
+            return step.wait(turn = "author", reason = "awaiting rebase")
+    return step.classical(action = "observe", managed = managed)
+
+def admit_offer(pr, policy, intake):
+    previous = intake.previous
+    if previous.dispatch or intake.recovering:
+        return step.dispatch(turn = previous.turn, reason = previous.reason, sha = previous.sha)
+    return step.wait(turn = previous.turn, reason = previous.reason, sha = previous.sha)
 
 def _last_reviewed(pr, policy):
     mine = [review for review in pr.reviews if review.user == policy.reviewer_login and _is_verdict(review)]
@@ -151,7 +198,14 @@ def _review_status(reviews, author, critic, technical, description, ci, acceptan
 
 review_status = _review_status
 
-def wait_quiet(pr, policy):
+def _change_limit(pr, policy, intake):
+    # Writable owners have a separate durable repair budget. Review the result
+    # of their last permitted repair before escalating on the legacy head count.
+    if intake.owner_can_repair:
+        return max(policy.max_change_requests, len(pr.reviews) + 1)
+    return policy.max_change_requests
+
+def wait_quiet(pr, policy, intake):
     sha = _last_reviewed(pr, policy)
     verdicts = _verdicts_at_head(pr.reviews, pr.head_sha, pr.equivalent_heads, pr.author)
     verdict = verdicts.get(policy.reviewer_login)
@@ -170,7 +224,7 @@ def wait_quiet(pr, policy):
         for review in pr.reviews
         if review.user == policy.reviewer_login and _is_verdict(review) and review.state == "REQUEST_CHANGES"
     }
-    if len(rounds) >= policy.max_change_requests:
+    if len(rounds) >= _change_limit(pr, policy, intake):
         return step.escalate("diverged: %d change requests without convergence" % len(rounds), sha = sha)
     if any([case.state == "running" for case in pr.cases]):
         return step.wait(turn = "reviewer", reason = "review in flight", sha = sha)
@@ -198,22 +252,23 @@ def wait_quiet(pr, policy):
         return step.wait(turn = "settling", reason = "head changed recently", sha = sha)
     return review
 
-def review(pr, policy):
+def review(pr, policy, intake):
     label, fresh = _hold(pr.labels, policy.hold_labels, pr.activity_seconds, policy.hold_expires_seconds)
     lapsed = ""
     if label and not fresh:
         lapsed = "; %s label lapsed after %dh without activity" % (label, policy.hold_expires_seconds // 3600)
     return step.dispatch(turn = "reviewer", reason = "ready for review" + lapsed, sha = _last_reviewed(pr, policy))
 
-def follow_up(pr, policy):
+def follow_up(pr, policy, intake):
     return step.wait(turn = "author", reason = "changes requested at head", sha = _last_reviewed(pr, policy))
 
-def posted(pr, policy):
+def posted(pr, policy, intake):
     return step.done(turn = "director", reason = "approved at head", sha = _last_reviewed(pr, policy))
 
 review_turn = storm.machine(
     name = "review_turn",
     entry = scope,
-    args = [PullObservation, ReviewPolicy],
+    entries = [scope, observe_review, admit_offer],
+    args = [PullObservation, ReviewPolicy, ReviewIntake],
     decision = True,
 )

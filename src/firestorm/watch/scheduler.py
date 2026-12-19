@@ -34,6 +34,7 @@ class Request:
     #: What the source said about the item, for the queue page.
     reason: str
     #: Start in the given slot (or 0 for a head). None means queued on a watch thread.
+    #: Return {"activation_id", "reason"}, or {"defer": True, "reason"} to keep the offer without taking the slot.
     start: Callable[[int, datetime], Awaitable[dict[str, Any] | None]]
     #: Tells the source's turn table why the item has not started.
     note: Callable[[str], None] | None = None
@@ -305,7 +306,7 @@ class Scheduler:
         return started
 
     def finish_start(self, request: Request, result: dict[str, Any]) -> dict[str, Any] | None:
-        if request.background and result.get("defer"):
+        if result.get("defer"):
             request.held = result["reason"]
             return None
         del self.waiting[(request.job_id, request.key)]
