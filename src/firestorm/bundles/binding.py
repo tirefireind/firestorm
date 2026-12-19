@@ -568,6 +568,7 @@ def applied_config(config: WatchConfig, found: Resolved) -> WatchConfig:
             slots=attributes["slots"],
             dry_run=attributes.get("dry_run", config.dry_run) or config.dry_run,
             sign_reviews=attributes["sign"],
+            max_repairs=attributes.get("max_repairs"),
             auto_merge_bases=tuple(attributes.get("auto_merge_bases", config.auto_merge_bases)),
             auto_rebase_bases=tuple(attributes.get("auto_rebase_bases", config.auto_rebase_bases)),
             auto_merge_method=attributes.get("auto_merge_method", config.auto_merge_method),

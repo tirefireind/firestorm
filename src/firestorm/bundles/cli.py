@@ -2,6 +2,7 @@
 
   firestorm-bundle check <Stormfile>
   firestorm-bundle replay <Stormfile-or-bundle-dir> --instance <dir> [--since 24h] [--project owner/repo]
+  firestorm-bundle replay-repair <effect-key> --instance <dir>
   firestorm-bundle build <Stormfile> [-o <dir>] [--pin <bundle>[.model]=<provider>/<model>]...
   firestorm-bundle apply <Stormfile-or-bundle-dir> --instance <dir> [--env-file <file>] [--skip-1password]
 
@@ -22,7 +23,8 @@ from typing import Any
 
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.manifest import BundleError, build_stormfile, check, install, op_read, read, read_env_file, write
-from firestorm.bundles.replay import replay_bundle, replay_stormfile
+from firestorm.bundles.repair_replay import replay_repair_delivery
+from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, replay_stormfile
 from firestorm.projects import describe
 from firestorm.watch.commands import _project_repo_spec
 
@@ -80,6 +82,16 @@ def main(argv: list[str] | None = None) -> int:
         "--candidate", type=Path, help="built candidate bundle directory (default: recorded pins)"
     )
     continuation.add_argument("--target", help="candidate target name (default: watch ID)")
+    repair = commands.add_parser("replay-repair", help="replay the recorded arbitrator for a repair effect")
+    repair.add_argument("effect_key", help="the repair message key or escalation consultation ID")
+    repair.add_argument("--instance", type=Path, required=True, help="the instance's root directory")
+    repair.add_argument("--web-state", type=Path, help="console DB (default: <instance>/state.sqlite3)")
+    delivery = commands.add_parser("replay-repair-delivery", help="shadow replay repair pickup and delivery decisions")
+    delivery.add_argument("message_key", help="the exact repair outbox message key")
+    delivery.add_argument("--instance", type=Path, required=True)
+    delivery.add_argument("--web-state", type=Path)
+    delivery.add_argument("--revision", help="candidate bundle revision (default: recorded pin)")
+    delivery.add_argument("--function", type=json.loads, help="candidate function reference as JSON")
     args = parser.parse_args(argv)
     try:
         if args.command == "replay-review-continuation":
@@ -92,6 +104,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(report, sort_keys=True))
             return 0
+        if args.command == "replay-repair-delivery":
+            report = replay_repair_delivery(
+                args.instance, args.message_key, web_state=args.web_state,
+                revision=args.revision, reference=args.function,
+            )
+            print(json.dumps(report, sort_keys=True))
+            return 0
+        if args.command == "replay-repair":
+            result = replay_repair_arbitration(args.instance, args.effect_key, web_state=args.web_state)
+            print(json.dumps(result, sort_keys=True))
+            return 0 if result["matches"] else 1
         if args.command == "replay":
             if (args.stormfile / "manifest.json").is_file():
                 report = replay_bundle(read(args.stormfile), args.instance, since=args.since)

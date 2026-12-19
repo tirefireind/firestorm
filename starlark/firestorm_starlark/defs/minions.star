@@ -62,6 +62,9 @@ review_minion = storm.rule(
         "on_verdict": attr.function(default = storm.function("//projects/firestorm/defs:review_repair.star", "on_verdict")),
         "reactor": attr.function(default = storm.function("//projects/firestorm/defs:review_reactor.star", "review_reactor")),
         "review_publication": attr.function(default = storm.function("//projects/firestorm/defs:review_publication_v1.star", "review_publication")),
+
+        "repair_step": attr.function(default = storm.function("//projects/firestorm/defs:review_repair.star", "repair_step")),
+        "repair_arbitrator": attr.function(default = storm.function("//projects/firestorm/defs:repair_arbitration.star", "arbitrate_offers")),
         "sign": attr.bool(default = True, tunable = True),
         "dry_run": attr.bool(default = False, tunable = True),
         "auto_merge_bases": attr.string_list(default = []),

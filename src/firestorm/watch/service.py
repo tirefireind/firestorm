@@ -38,6 +38,7 @@ from firestorm.bundles.binding import (
 )
 from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES, WATCH_ROLES
+from firestorm.bundles.repair import DEFAULT_VERDICT, bind_step
 from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.paths import driver_directory
@@ -82,7 +83,6 @@ from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import Reviewing
 from firestorm.watch.review_continuation import ContinuationPolicy
 from firestorm.watch.review_reactor import REACTOR, ReviewReactor
-from firestorm.watch.review_repair import DEFAULT_REPAIR_POLICY
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
@@ -139,8 +139,9 @@ class Bound:
     review_reactor: ReviewReactor | None = None
     review_verdicts: Callable[..., Any] | None = None
     on_review_verdict: Callable[..., Any] | None = None
+    repair_step: dict[str, str] | None = None
+    repair_policy: Callable[..., Any] | None = None
     rebase_conflict_phase: dict[str, str] | None = None
-    max_repairs: int | None = None
     skills: dict[str, tuple[Path, ...]] = field(default_factory=dict)
     #: The applied bundles this revision was bound against: a new one rebinds.
     bundles: str | None = None
@@ -474,15 +475,14 @@ class WatchService:
         )
         landing_chart = applied_chart(found["bundle"], landing) if landing else None
         review_verdicts = rebase_conflict_phase = on_review_verdict = None
-        max_repairs = None
+        repair_step = None
         if found:
             if config.kind == REVIEW:
                 attrs = found["target"]["attr"]
-                max_repairs = attrs.get("max_repairs")
                 route = attrs.get("on_verdict")
-                # Use the installed default with the host circuit breaker even when
-                # an applied bundle still pins the old, policy-side budget check.
-                if route and route != DEFAULT_REPAIR_POLICY:
+                repair_step = attrs.get("repair_step")
+                # Before repair_step, stock routes used trunk's compatibility policy.
+                if route and (repair_step or route != DEFAULT_VERDICT):
                     on_review_verdict = partial(FlowHost(found["bundle"]).call, route)
             review_ref = (found["target"]["attr"].get("review_ref") or {}).get("ref")
             reviewer = found["targets"].get(review_ref, {})
@@ -525,7 +525,8 @@ class WatchService:
             if config.kind == REVIEW else None,
             review_verdicts=review_verdicts,
             on_review_verdict=on_review_verdict,
-            max_repairs=max_repairs,
+            repair_step=repair_step,
+            repair_policy=bind_step(found["bundle"], repair_step) if repair_step else None,
             rebase_conflict_phase=rebase_conflict_phase,
             skills=skills,
             bundles=seen,
