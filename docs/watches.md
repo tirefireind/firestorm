@@ -148,6 +148,20 @@ Each PR has a repair budget of `max_repairs` (default: `max_change_requests`). W
 
 PR outcomes from webhooks (`merged`, `closed`, `changes_requested`, `ci_failure`) wake the owner only after the watch verifies them on the forge; see [notifications.md](notifications.md).
 
+The review target's pinned `owner_ci_wake` function receives `pr`, `head_sha`,
+`annotations`, and the observed `checks` (`id`, `context`, `status`). Check IDs
+are local to that observation. The function returns `action` (`notify` or
+`skip`), `check_ids` (distinct observed IDs for `notify`, empty for `skip`), and
+`reason`. The default selects failing or errored checks, excluding Firestorm
+projections and CI annotations. Owner CI wakes are failure notices: every
+selected check must have status `failure` or `error`. Otherwise the host
+records `non_failing_selection` without consuming the once-per-head wake.
+The host still verifies the live PR, ownership, and deduplication before
+queueing. `firestorm-bundle replay` compares selections without reading the
+forge or queuing anything. A recorded `queued` receipt is not a claim that the
+runner accepted the notice, or that a candidate would have passed the live
+fences.
+
 ### Merging into integration bases
 
 `auto_merge_bases` lists branches the watch may merge into with `auto_merge_method`. It never merges into `trunk` or the trusted ref, and refuses them at validation. It merges an open, unheld, non-draft, mergeable PR into this repository by another author, with no active repair on its branch, at the exact head, with the watch identity's own approval, green `firestorm/ready` and CI `success`. It checks the base repository, not the head's: a fork PR that passes these gates is merged if Forgejo lets the identity merge it, so use Forgejo permissions to keep fork PRs manual. `auto_rebase_bases`, a subset, lets the watch replay a PR whose merge needs an updated base. When the watch's own replay keeps the approved patch identical, the approval can carry to the rebased head if it is still live and applicable: the merge then waits for fresh CI there, not a new review. Acceptance never carries. These checks are looser than [protected landing](#protected-landing)'s, which apply only to the trusted ref. Details: [auto-merge](storms.md#auto-merge-into-integration-branches) and [auto-rebase](storms.md#host-auto-rebase-into-integration-branches).

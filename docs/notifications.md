@@ -6,7 +6,7 @@ An agent can also call `firestorm_notify(title, body, severity="info")` using `i
 
 ## Pull request wakes
 
-Once a conversation opens or registers its PR with Firestorm, it can settle without setting a polling timer. The review watch observes failing checks on the current head, review findings, verified merge conflicts, and terminal PR status. A CI failure or terminal notice is queued at most once per repository, PR, head and event kind. Passing checks do not wake the owner. When all of an ordinary implementer's PRs are terminal, Firestorm closes the idle conversation with a durable completion record; bounded helpers receive a terminal notice and finish their assignment explicitly. Timers for unrelated work are unchanged.
+Once a conversation opens or registers its PR with Firestorm, it can settle without setting a polling timer. The review watch observes failing checks on the current head, review findings, verified merge conflicts, and terminal PR status. A CI failure or terminal notice is queued at most once per repository, PR, head and event kind. Under the default review policy, passing checks do not wake the owner. When all of an ordinary implementer's PRs are terminal, Firestorm closes the idle conversation with a durable completion record; bounded helpers receive a terminal notice and finish their assignment explicitly. Timers for unrelated work are unchanged.
 
 ## Scheduled wakes
 

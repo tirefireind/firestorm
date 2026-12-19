@@ -2555,10 +2555,28 @@ class Store:
     def has_pr_ci_wake(self, repo: str, pr: PullRequest) -> bool:
         return self.q.agent_wake(id=self._pr_status_wake_id(repo, pr, "ci_failure")) is not None
 
-    def record_pr_ci_wake(self, repo: str, pr: PullRequest, summary: str, *, watch_id: str, now: datetime) -> bool:
+    def record_pr_ci_wake(
+        self,
+        repo: str,
+        pr: PullRequest,
+        summary: str,
+        *,
+        owner_job_id: str,
+        watch_id: str,
+        now: datetime,
+    ) -> bool:
         with self.q.transaction(mode="IMMEDIATE") as tx:
             owner = tx.pr_owner(repo=repo, pr_number=pr.number)
-            if not owner or owner.state != "open" or owner.head_sha != pr.head_sha or self._pr_state(pr) != "open":
+            if (
+                not owner
+                or owner.owner_job_id != owner_job_id
+                or owner.state != "open"
+                or owner.head_sha != pr.head_sha
+                or self._pr_state(pr) != "open"
+            ):
+                return False
+            conversation = tx.conversation_for_job(job_id=owner_job_id)
+            if not conversation or conversation.state not in ("running", PAUSED, "needs_owner"):
                 return False
             return self._insert_pr_status_wake(
                 tx,

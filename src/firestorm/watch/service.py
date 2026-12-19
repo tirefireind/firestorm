@@ -79,6 +79,7 @@ from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
 from firestorm.watch.lifecycle import seconds
 from firestorm.watch.mend import Mending
 from firestorm.watch.midden import Midden, MiddenError
+from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import Reviewing
 from firestorm.watch.review_continuation import ContinuationPolicy
@@ -138,6 +139,7 @@ class Bound:
     landing_chart: StateChart | None = None
     review_continuation: ContinuationPolicy | None = None
     review_reactor: ReviewReactor | None = None
+    owner_ci_wake: OwnerCIWakePolicy | None = None
     review_verdicts: Callable[..., Any] | None = None
     on_review_verdict: Callable[..., Any] | None = None
     repair_step: dict[str, str] | None = None
@@ -528,6 +530,8 @@ class WatchService:
             if config.kind == REVIEW
             else None,
             review_reactor=ReviewReactor.bind(found["bundle"] if found else None, policy_target)
+            if config.kind == REVIEW else None,
+            owner_ci_wake=OwnerCIWakePolicy.bind(found["bundle"] if found else None, policy_target)
             if config.kind == REVIEW else None,
             review_verdicts=review_verdicts,
             on_review_verdict=on_review_verdict,

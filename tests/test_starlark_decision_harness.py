@@ -44,6 +44,7 @@ def applied(applied_directory):
         ("review", "review_continuation"),
         ("review", "landing"),
         ("review", "review_status"),
+        ("review", "owner_ci_wake"),
         ("review", "verdicts_at_head"),
         ("mend", "turn"),
         ("mend", "follow"),

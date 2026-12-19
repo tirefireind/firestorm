@@ -40,6 +40,7 @@ from firestorm.watch.audit import PULL_HOLD, pull_resource
 from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
 from firestorm.watch.checkout import CheckoutError, Fetched, ReviewCheckout
 from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
+from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_repair import ReviewRepairDelivery, decide_repair
 from firestorm.watch.service import WatchService
@@ -552,6 +553,14 @@ def register_chat(rig: Rig, job: str = "change-team", *, status: str = "running"
     return session
 
 
+def owner_ci_observations(rig: Rig) -> list[dict]:
+    return [
+        json.loads(row.observation_json)
+        for row in rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat())
+        if row.phase == OWNER_CI_WAKE
+    ]
+
+
 def test_owned_pr_ci_status_wakes_once_per_current_failing_head(tmp_path: Path) -> None:
     pr = pull(70)
     rig = Rig(tmp_path, [pr], every_seconds=300)
@@ -565,7 +574,11 @@ def test_owned_pr_ci_status_wakes_once_per_current_failing_head(tmp_path: Path) 
         return rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=at))[0]
 
     rig.forgejo.set_commit_status(pr.head_sha, context="firestorm/review", state="failure", description="Review")
-    assert trigger(0) == 0  # Passing CI and a Firestorm projection are not failing checks.
+    rig.forgejo.set_commit_status(pr.head_sha, context="ci/forgiven", state="error", description="Annotation")
+    assert trigger(0) == 0  # Neither the Firestorm projection nor the annotation is failing CI.
+    [skipped] = owner_ci_observations(rig)
+    assert skipped["outcome"]["intent"] == {"action": "skip", "check_ids": []}
+    assert skipped["receipt"] == "not_requested"
     rig.forgejo.set_commit_status(
         pr.head_sha,
         context="actions/test",
@@ -574,6 +587,11 @@ def test_owned_pr_ci_status_wakes_once_per_current_failing_head(tmp_path: Path) 
         target_url=f"{repo}/actions/runs/93",
     )
     assert trigger(1) == 1
+    _, queued = owner_ci_observations(rig)
+    selected = queued["outcome"]["intent"]
+    assert selected["action"] == "notify"
+    assert [queued["facts"]["checks"][i]["context"] for i in selected["check_ids"]] == ["actions/test"]
+    assert queued["receipt"] == "queued"
     [notice] = rig.web.pending_session_messages(session)
     assert f"PR #{pr.number} at {pr.head_sha[:12]}: actions/test (failure); Forgejo Actions runs: #93" in notice.message
     assert rig.web.claim_agent_wake_message(notice.idempotency_key, session)
@@ -596,6 +614,150 @@ def test_owned_pr_ci_status_wakes_once_per_current_failing_head(tmp_path: Path) 
     rig.forgejo.pulls[pr.number] = replace(live, head_sha=sha(702))
     assert trigger(6) == 0
     assert not rig.web.pending_session_messages(session)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["pending_only", "pending_and_error"])
+def test_owner_ci_wake_preserves_same_head_failure_after_pending(tmp_path: Path, mixed: bool) -> None:
+    pr = pull(70)
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(
+        tmp_path,
+        owner_ci_wake="""
+def choose(facts):
+    ids = [check["id"] for check in facts["checks"] if check["context"] in ("ci/test", "ci/lint")]
+    return {"action": "notify", "check_ids": ids, "reason": "Select by check name, not status"}
+""",
+    )
+    owner, repo = "change-team", "https://forge/o/r"
+    session = register_chat(rig, owner)
+    rig.web.register_pr_ownership(repo, pr, owner)
+
+    def trigger(at: int) -> int:
+        rig.web.submit_watch_trigger("cl-review", source="ingress:forgejo", retry=[pr.number])
+        assert not rig.tick(at)["sweep"]["error"]
+        return rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=at))[0]
+
+    rig.forgejo.set_commit_status(pr.head_sha, context="ci/test", state="pending", description="Running")
+    if mixed:
+        rig.forgejo.set_commit_status(pr.head_sha, context="ci/lint", state="error", description="Failed")
+    assert trigger(0) == 0
+    [pending] = owner_ci_observations(rig)
+    assert pending["outcome"]["intent"]["action"] == "notify"
+    assert pending["receipt"] == "non_failing_selection"
+    assert not rig.web.has_pr_ci_wake(repo, pr)
+    assert not rig.web.pending_session_messages(session)
+
+    rig.forgejo.set_commit_status(pr.head_sha, context="ci/test", state="failure", description="Failed")
+    assert trigger(1) == 1
+    _, failed = owner_ci_observations(rig)
+    assert failed["facts"]["head_sha"] == pending["facts"]["head_sha"] == pr.head_sha
+    assert failed["outcome"] == pending["outcome"]
+    assert failed["receipt"] == "queued"
+    assert rig.web.has_pr_ci_wake(repo, pr)
+    [notice] = rig.web.pending_session_messages(session)
+    assert "ci/test (failure)" in notice.message and "(pending)" not in notice.message
+    assert trigger(2) == 0
+    assert owner_ci_observations(rig) == [pending, failed]
+
+
+@pytest.mark.parametrize(
+    ("action", "ids", "receipt"),
+    [
+        ("skip", [], "not_requested"),
+        ("notify", [99], "policy_refused"),
+        ("notify", [1], "queued"),
+        ("notify", [2], "non_failing_selection"),
+    ],
+)
+def test_replay_owner_ci_wake_with_the_applied_pin_and_an_alternate(tmp_path: Path, action, ids, receipt) -> None:
+    pr = pull(70)
+    rig = Rig(tmp_path, [pr])
+    repo = "https://forge/o/r"
+    apply_standing_review(tmp_path)
+    default = build_stormfile(tmp_path / "project" / "Stormfile")
+    apply_standing_review(
+        tmp_path,
+        owner_ci_wake=f"""
+def choose(facts):
+    return {{"action": "{action}", "check_ids": {ids}, "reason": "Alternate notice policy"}}
+""",
+    )
+    assert rig.service.refresh(NOW) is None
+    owner = "change-team"
+    register_chat(rig, owner)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    checks = [
+        {"context": "ci/build", "status": "failure"},
+        {"context": "ci/test", "status": "error"},
+        {"context": "ci/lint", "status": "pending"},
+    ]
+    rig.service.work._observe_owner_ci(pr, NOW, checks)
+    [observed] = owner_ci_observations(rig)
+    assert rig.web.has_pr_ci_wake(repo, pr) == (receipt == "queued")
+    assert observed["receipt"] == receipt
+    if receipt == "queued":
+        assert rig.web.fire_due_agent_wakes(owner, NOW)[0] == 1
+        [notice] = rig.web.pending_session_messages(f"{owner}-session")
+        assert "ci/test (error)" in notice.message and "ci/build" not in notice.message
+
+    applied = rig.service.bound.bundle
+    same = replay_bundle(applied, tmp_path, since=NOW.isoformat())
+    [reproduced] = same["samples"]["unchanged"]
+    assert reproduced["before"] == reproduced["after"] == observed["outcome"]
+    assert reproduced["before_policy"] == reproduced["after_policy"] == observed["policy"]
+    assert observed["policy"]["manifest_id"] == applied.manifest_id
+    assert observed["policy"]["ref"]["name"] == "choose"
+
+    alternate = replay_bundle(default, tmp_path, since=NOW.isoformat())
+    [compared] = alternate["samples"]["outcome_changed"]
+    assert compared["before"] == reproduced["before"]
+    assert compared["recorded_receipt"] == receipt  # A counterfactual notify is not a queue receipt.
+    assert compared["after"]["intent"] == {"action": "notify", "check_ids": [0, 1]}
+    assert rig.web.has_pr_ci_wake(repo, pr) == (receipt == "queued")
+    assert owner_ci_observations(rig) == [observed]
+
+
+@pytest.mark.parametrize(
+    ("case", "receipt"),
+    [
+        ("dry_run", None),
+        ("unowned", None),
+        ("foreign_snapshot", None),
+        ("foreign_live", "pull_changed"),
+        ("closed", "pull_changed"),
+        ("stale", "pull_changed"),
+        ("repair_observation", "queued"),
+    ],
+)
+def test_owner_ci_wake_host_fences(tmp_path: Path, case: str, receipt: str | None) -> None:
+    pr = pull(70)
+    rig = Rig(tmp_path, [pr], verdict={"dry_run": case == "dry_run"})
+    repo, owner = "https://forge/o/r", "change-team"
+    register_chat(rig, owner)
+    if case != "unowned":
+        registered = replace(pr, head_sha=sha(69)) if case == "repair_observation" else pr
+        rig.web.register_pr_ownership(repo, registered, owner)
+    if case == "foreign_snapshot":
+        pr = replace(pr, head_repo="fork/r")
+    elif case == "foreign_live":
+        rig.forgejo.pulls[pr.number] = replace(pr, head_repo="fork/r", base_repo="fork/r")
+    elif case == "closed":
+        rig.forgejo.pulls[pr.number] = replace(pr, state="closed")
+    elif case == "stale":
+        rig.forgejo.pulls[pr.number] = replace(pr, head_sha=sha(71))
+
+    assert rig.service.refresh(NOW) is None
+    rig.service.work._observe_owner_ci(pr, NOW, [{"context": "ci/test", "status": "failure"}])
+    assert rig.web.has_pr_ci_wake(repo, pr) == (receipt == "queued")
+    rows = owner_ci_observations(rig)
+    if receipt:
+        [row] = rows
+        assert row["outcome"]["intent"]["action"] == "notify"
+        assert row["receipt"] == receipt
+    else:
+        assert rows == []
+    if case == "repair_observation":
+        assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number).head_sha == pr.head_sha
 
 
 @pytest.mark.parametrize("merged", [False, True])
@@ -780,7 +942,7 @@ def apply_standing_review(
     publication_policy: str | None = None,
     repair_step: str | None = None, repair_arbitrator: str | None = None, max_repairs: int | None = None,
     legacy_binding: bool = False, auto_rebase: str | None = None, review_turn: str | None = None,
-    active_within_hours: int | None = None,
+    active_within_hours: int | None = None, owner_ci_wake: str | None = None,
 ) -> None:
     project = instance / "project"
     project.mkdir(exist_ok=True)
@@ -819,9 +981,15 @@ def apply_standing_review(
     if auto_rebase is not None:
         (project / "replay.star").write_text(auto_rebase)
         replay_load = 'load(":replay.star", "select")\n'
+    decisions = []
     if review_turn is not None:
         (project / "intake.star").write_text(review_turn)
-        review_options += ', decisions = {"turn": storm.machine_ref(":intake.star", "review_turn")}'
+        decisions.append('"turn": storm.machine_ref(":intake.star", "review_turn")')
+    if owner_ci_wake is not None:
+        (project / "owner_ci_wake.star").write_text(owner_ci_wake)
+        decisions.append('"owner_ci_wake": storm.function(":owner_ci_wake.star", "choose")')
+    if decisions:
+        review_options += ", decisions = {" + ", ".join(decisions) + "}"
     active_within = "" if active_within_hours is None else f", active_within = duration.hours({active_within_hours})"
     source = """
 load("//projects/firestorm/defs:minions.star", "review_minion")
