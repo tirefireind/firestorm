@@ -12,6 +12,7 @@ from firestorm.bundles.manifest import Bundle, BundleError, digest, read
 from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
 from firestorm.statechart import DecisionTrace
+from firestorm.watch.review_continuation import ContinuationPolicy
 
 PUBLICATION = "review_publication"
 # Shared contract between publication execution and both critic persistence paths.
@@ -21,8 +22,34 @@ _REFERENCE = {"kind": "function", "name": PUBLICATION, "label": f"{DEFS_LABEL}:r
 _COMPAT_DIGEST = "sha256:98999101a344b03bd5a96b2661af1f9f739b343521247768effce739e550a796"
 
 
+def settlement_fault(facts: dict[str, Any], effects: Any) -> str | None:
+    allowed = {"answer"}
+    if facts["writable"]:
+        if facts["receipt_live"]:
+            allowed.update(("status", "repair"))
+            if facts["verdict"] == "request_changes":
+                allowed.add("findings")
+        elif facts["outcome"] == facts["verdict"] == "no_verdict" and not facts["acceptance"]:
+            allowed.add("status")
+    if (
+        not isinstance(effects, list)
+        or any(not isinstance(effect, str) or effect not in allowed for effect in effects)
+        or len(set(effects)) != len(effects)
+        or ("answer" in effects and effects[-1] != "answer")
+    ):
+        return "review publication requested unverified, repeated or unordered settlement effects"
+    return None
+
+
 class PublicationPolicy:
-    def __init__(self, bundle: Bundle, reference: dict[str, str], target: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        bundle: Bundle,
+        reference: dict[str, str],
+        target: dict[str, Any] | None = None,
+        continuation: ContinuationPolicy | None = None,
+    ) -> None:
+        self.continuation = continuation
         self.host = FlowHost(bundle)
         self.reference = reference
         self.target = target or {}
@@ -56,11 +83,12 @@ class PublicationPolicy:
 def bind(bundle: Bundle, target: dict[str, Any]) -> PublicationPolicy:
     ref = target.get("attr", {}).get(PUBLICATION)
     if ref:
-        return PublicationPolicy(bundle, ref, target)
+        return PublicationPolicy(bundle, ref, target, ContinuationPolicy.bind(bundle, target))
     # Only the function comes from the compatibility bundle. Receipts still
     # belong to the applied target, without mutating the shared fallback.
     policy = copy(compatibility_policy())
     policy.target = target
+    policy.continuation = ContinuationPolicy.bind(bundle, target)
     return policy
 
 

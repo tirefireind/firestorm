@@ -7,10 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_bundle_binding import PROJECT, _merge_pull, _merge_watch
+from test_bundle_binding import PROJECT, SECRETS, _merge_pull, _merge_watch
 from watch_rig import NOW, FakeForgejo, sha
 
 from firestorm.bundles import stormfile
+from firestorm.bundles.cli import main as bundle_main
+from firestorm.bundles.continuation_replay import replay_review_continuation
+from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.replay import replay_stormfile
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
@@ -18,6 +21,7 @@ from firestorm.watch.checkout import Fetched, ReviewCheckout
 from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
 from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
 from firestorm.watch.landing import GRANT_ENV, LandingGrant, ProtectedLanding, _stack_parents
+from firestorm.watch.review_continuation import CONTINUATION, VERDICTS
 from firestorm.watch.supervise import Records
 
 RULE = {
@@ -336,6 +340,70 @@ def test_topic_can_publish_without_native_trunk_merge_permission(tmp_path, monke
     assert not reviewer.merge_styles and not topic.merge_styles
 
 
+@pytest.mark.parametrize("withhold", [False, True])
+def test_verdict_origin_landing_requires_the_pinned_selector(tmp_path, withhold):
+    rig, watch, pr, merger = setup(tmp_path, policy="affirmative")
+    project = tmp_path / "stormfile"
+    path = project / "Stormfile"
+    override = project / "_continuation.star"
+    stock = """
+load("//projects/firestorm/defs:review_continuation_v1.star", "review_continuation")
+load("//projects/firestorm/defs:review_verdicts_v1.star", "verdicts_at_head")
+
+def continue_review(phase, facts):
+    if phase == "route" and facts["origin"] == "verdict" and facts["protected"]:
+        return "protected"
+    return review_continuation(phase, facts)
+
+def select_verdict(reviews, head, equivalents):
+    return verdicts_at_head(reviews, head, equivalents)
+"""
+    withheld = stock.replace("return verdicts_at_head(reviews, head, equivalents)", "return {}")
+    override.write_text(withheld if withhold else stock)
+    path.write_text(path.read_text().replace(
+        '    decisions = {"landing":',
+        '    decisions = {"review_continuation": storm.function(":_continuation.star", "continue_review"),\n'
+        '                 "verdicts_at_head": storm.function(":_continuation.star", "select_verdict"),\n'
+        '                 "landing":',
+    ))
+    bundle = build_stormfile(path)
+    install(bundle, tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = "success"
+    rig.tick(0, service=watch)
+    rig.tick(301, service=watch)
+    [activation] = [row["activation_id"] for row in rig.runners.launched if row["role"] == "critic"]
+    rig.web.record_pr_review(
+        command_id="review",
+        activation_id=activation,
+        pr=pr.number,
+        head_sha=pr.head_sha,
+        verdict="approve",
+        body="Technical review passed.",
+        summary="Review finished.",
+        checks=[],
+    )
+    rig.tick(302, service=watch, sweep=False)
+
+    [native] = rig.forgejo.reviews(pr.number)
+    assert (native.state, native.commit_id, native.dismissed) == ("APPROVED", pr.head_sha, False)
+    expected = "pending" if withhold else "success"
+    for context in ("firestorm/review", "firestorm/ready"):
+        assert rig.forgejo.statuses[pr.head_sha, context]["status"] == expected
+    assert merger.merged == ([] if withhold else [(pr.number, pr.head_sha)])
+    assert not rig.forgejo.merged  # The reviewer credential never lands on protected trunk.
+    entity = f"publication:{activation}"
+    replay = replay_review_continuation(tmp_path, watch.job_id, entity, candidate=bundle)
+    [selection] = [row for row in replay if row["phase"] == VERDICTS]
+    assert selection["facts"]["stage"] == "verdict"
+    assert selection["matches"] and selection["recorded_intent"] == (None if withhold else 0)
+    if not withhold:
+        override.write_text(withheld)
+        shadow = replay_review_continuation(tmp_path, watch.job_id, entity, candidate=build_stormfile(path))
+        [ready] = [row for row in shadow if row["phase"] == "ready"]
+        assert ready["unavailable"] and ready["replayed_intent"] is None
+
+
 def test_pinned_landing_replays_on_identical_recorded_facts(tmp_path):
     rig, watch, pr, merger = setup(tmp_path, rule=None)
     rig.forgejo.pulls[pr.number] = pr
@@ -364,13 +432,96 @@ def test_pinned_landing_replays_on_identical_recorded_facts(tmp_path):
         )
     )
     after = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
-    [landed] = [row for row in after["samples"]["outcome_changed"] if row["phase"] == "settled"]
+    [scope] = [row for row in after["samples"]["newly_suppressed"] if row["decision_slot"] == "landing"]
     assert before["manifest_id"] != after["manifest_id"]
-    assert landed["decision_slot"] == "landing"
-    assert landed["before"]["action"] == "squash"
-    assert landed["after"]["action"] == "director"
-    assert landed["after_reason"] == "No automatic landing policy is bound"
+    assert scope["decision_slot"] == "landing"
+    assert scope["before"]["action"] == "observe"
+    assert scope["after"]["action"] == "director"
+    assert scope["after_reason"] == "No automatic landing policy is bound"
+    assert any(row["phase"] == "settled" for row in after["unavailable_samples"])
+    assert not any(row["phase"] == "settled" for row in after["samples"]["outcome_changed"])
     assert not merger.merged
+
+
+def test_ready_revoked_on_base_only_conflict_even_when_open_list_is_stale(tmp_path, monkeypatch):
+    rig, watch, pr, merger = setup(tmp_path, rule=None)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    approve(forge, pr)
+    sweep(rig, watch)
+    assert forge.statuses[pr.head_sha, "firestorm/ready"]["status"] == "success"
+
+    live = replace(pr, base_sha=sha(1354), mergeable=False)
+    forge.pulls[pr.number] = live
+    forge.branches[pr.base_ref] = live.base_sha
+    monkeypatch.setattr(forge, "open_pulls", lambda: [pr])
+    sweep(rig, watch, after=1)
+
+    assert forge.statuses[pr.head_sha, "firestorm/review"]["status"] == "success"
+    assert forge.statuses[pr.head_sha, "firestorm/ready"]["description"] == "Pull request conflicts with its base"
+    assert forge.statuses[pr.head_sha, "firestorm/ready"]["status"] == "pending"
+    assert not merger.merged and not forge.merged
+    assert [r.state for r in forge.reviews(pr.number)] == ["APPROVED"]
+    receipts = replay_review_continuation(tmp_path, watch.job_id, f"pr:{pr.number}")
+    [conflict] = [row for row in receipts if row["phase"] == "ready" and row["facts"]["base_sha"] == live.base_sha]
+    assert conflict["facts"]["mergeable"] is False and conflict["matches"]
+
+
+@pytest.mark.parametrize("granted", [True, False])
+def test_named_ci_pin_on_identical_evidence_cannot_enlarge_grant(tmp_path, capsys, granted):
+    rig, watch, pr, merger = setup(tmp_path, rule=RULE if granted else None)
+    forge = rig.forgejo
+    forge.pulls[pr.number] = pr
+    approve(forge, pr)
+    forge.set_commit_status(pr.head_sha, context="lint/advisory", state="warning", description="Not a required check")
+    sweep(rig, watch)
+    assert forge.statuses[pr.head_sha, "firestorm/ready"]["status"] == "pending"
+    assert not merger.merged
+    assert traces(watch, pr, phase="settled")["facts"]["ci"] == "warning"
+
+    stormfile = tmp_path / "stormfile" / "Stormfile"
+    (stormfile.parent / "_continuation.star").write_text(
+        'load("@firestorm//defs:review_continuation_v1.star", stock = "review_continuation")\n'
+        "def named(phase, facts):\n"
+        f'    return [{CHECK!r}] if phase == "checks" else stock(phase, facts)\n'
+    )
+    stormfile.write_text(
+        stormfile.read_text().replace(
+            'decisions = {"landing":',
+            'decisions = {"review_continuation": storm.function(":_continuation.star", "named"), "landing":',
+        )
+    )
+    candidate = build_stormfile(stormfile)
+    entity = f"pr:{pr.number}"
+    [checks] = [
+        r
+        for r in replay_review_continuation(tmp_path, watch.job_id, entity, candidate=candidate)
+        if r["phase"] == "checks"
+    ]
+    assert checks["recorded_intent"] == [] and checks["replayed_intent"] == [CHECK]
+    assert not checks["matches"] and not merger.merged
+    install(candidate, tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    sweep(rig, watch, after=61)
+    assert watch.bound.manifest_id == candidate.manifest_id
+    assert forge.statuses[pr.head_sha, "firestorm/ready"]["status"] == "success"
+    assert traces(watch, pr, phase="settled")["facts"]["ci"] == "warning"
+    assert merger.merged == ([(pr.number, pr.head_sha)] if granted else [])
+    assert not forge.merged and not merger.deleted_merge_branches
+
+    assert bundle_main(["replay-review-continuation", watch.job_id, entity, "--instance", str(tmp_path)]) == 0
+    replayed = json.loads(capsys.readouterr().out)
+    assert all(row["matches"] for row in replayed)
+    [strict, named] = [row for row in replayed if row["phase"] == "checks"]
+
+    def ci_facts(row):
+        return {
+            c["context"]: c["status"] for c in row["facts"]["contexts"] if not c["context"].startswith("firestorm/")
+        }
+
+    assert ci_facts(strict) == ci_facts(named) == {CHECK: "success", "lint/advisory": "warning"}
+    receipt = [row for row in replayed if row["chart"] == CONTINUATION and row["phase"] == "receipt"][-1]
+    assert receipt["facts"]["outcome"] == ("merged" if granted else "refused")
+    assert receipt["replayed_intent"] == ("reconcile" if granted else "wait")
 
 
 def test_host_credential_cannot_be_resolved_as_a_worker_secret():
@@ -863,6 +1014,12 @@ def test_forge_rejection_never_enables_rebase(tmp_path, monkeypatch):
     ]
     assert rig.forgejo.pulls[pr.number] == pr
     assert not rig.forgejo.merge_styles
+    [receipt] = [
+        row
+        for row in replay_review_continuation(tmp_path, watch.job_id, f"pr:{pr.number}")
+        if row["phase"] == "receipt"
+    ]
+    assert receipt["facts"]["outcome"] == "needs_update" and receipt["replayed_intent"] == "wait"
 
 
 def test_squash_wire_request_pins_head_and_leaves_branch(monkeypatch):

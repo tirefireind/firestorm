@@ -16,9 +16,10 @@ from firestorm.bundles.binding import active_manifest, resolve, target_scope
 from firestorm.watch import commands
 from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.config import LANDING_TOKEN_ENV, SUPERVISE
-from firestorm.watch.forgejo import ForgejoError, ci_verdict
+from firestorm.watch.forgejo import ForgejoError, ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict, ci_verdict
 from firestorm.watch.policy import scope
 from firestorm.watch.rebase import SHA, shares_open_branch
+from firestorm.watch.review_continuation import MergeOutcome, MergeReceipt, Readiness, checked_ci
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -351,7 +352,9 @@ class ProtectedLanding:
                 latest[user] = review
         return latest.get(facts["reviewer"].casefold()), any(r["state"] == "REQUEST_CHANGES" for r in latest.values())
 
-    def _safe(self, pr: PullRequest, facts: dict[str, Any], now: datetime, *, grant: LandingGrant) -> bool:
+    def _safe(
+        self, pr: PullRequest, facts: dict[str, Any], now: datetime, readiness: Readiness, *, grant: LandingGrant
+    ) -> bool:
         """Mandatory effect fences, independent of what the chart considers ready."""
         watch, config = self.watch, self.watch.config
         approval, objection = self._verdicts(facts, facts["reviews"])
@@ -387,7 +390,9 @@ class ProtectedLanding:
                 and approval["stale"] is not True
                 and facts["direct_approval"]
             )
-            and facts["ci"] == "success"
+            and readiness.state == "success"
+            and readiness.base_sha == pr.base_sha
+            and checked_ci(facts["contexts"], facts["ci"], readiness.checks) == "success"
             and statuses.get("firestorm/ready") == "success"
             and statuses.get("firestorm/review") == "success"
             and statuses.get("firestorm/acceptance") in (None, "success")
@@ -403,13 +408,14 @@ class ProtectedLanding:
         pr: PullRequest,
         observed: dict[str, Any],
         now: datetime,
-    ) -> tuple[PullRequest | None, str]:
+        readiness: Readiness,
+    ) -> MergeReceipt:
         watch, service = self.watch, self.watch.service
         grant = LandingGrant.matching_from_env(service.environ, observed)
         if grant is None:
-            return None, "No operator grant for the requested landing"
-        if not self._safe(pr, observed, now, grant=grant):
-            return None, "Protected landing safety fence denied the request"
+            return MergeReceipt(MergeOutcome.REFUSED, reason="No operator grant for the requested landing")
+        if not self._safe(pr, observed, now, readiness, grant=grant):
+            return MergeReceipt(MergeOutcome.REFUSED, reason="Protected landing safety fence denied the request")
         use_author = grant.landing_login == grant.author
         token = service.environ.get("FIRESTORM_AUTHOR_TOKEN" if use_author else LANDING_TOKEN_ENV)
         if (
@@ -417,21 +423,27 @@ class ProtectedLanding:
             or token == watch.token
             or (not use_author and token == service.environ.get("FIRESTORM_AUTHOR_TOKEN"))
         ):
-            return None, "Missing or conflicting credential for the granted landing principal"
+            return MergeReceipt(
+                MergeOutcome.REFUSED, reason="Missing or conflicting credential for the granted landing principal"
+            )
         merger = service.forge(watch.config, token)
         if merger.whoami() != grant.landing_login:
-            return None, "Landing credential does not match the granted landing principal"
+            return MergeReceipt(
+                MergeOutcome.REFUSED, reason="Landing credential does not match the granted landing principal"
+            )
         # Re-read both the live graph and its ancestry before executing a squash.
         live, fresh = self._observe(pr, handoff=observed["handoff"])
-        if fresh != observed or not self._safe(live, fresh, now, grant=grant):
-            return None, "Landing evidence changed; re-evaluate on the next sweep"
+        if fresh != observed or not self._safe(live, fresh, now, readiness, grant=grant):
+            return MergeReceipt(MergeOutcome.REFUSED, reason="Landing evidence changed; re-evaluate on the next sweep")
         forge = watch.forgejo
         if (
             _graph(forge.open_pulls()) != fresh["graph"]
             or forge.branch_head(request.base_ref) != request.base_sha
             or forge.branch_head(request.head_ref) != request.head_sha
         ):
-            return None, "PR graph or branch tips moved; re-evaluate on the next sweep"
+            return MergeReceipt(
+                MergeOutcome.REFUSED, reason="PR graph or branch tips moved; re-evaluate on the next sweep"
+            )
         final = forge.pull(request.pr)
         if (
             _pins(final) != _pins(live)
@@ -439,13 +451,23 @@ class ProtectedLanding:
             or active_manifest(service.instance_root) != service.bound.bundles
             or LandingGrant.matching_from_env(service.environ, fresh) != grant
         ):
-            return None, "PR or bound policy changed; re-evaluate on the next sweep"
+            return MergeReceipt(
+                MergeOutcome.REFUSED, reason="PR or bound policy changed; re-evaluate on the next sweep"
+            )
         # Forgejo pins the head, not the base. Its native required reviews and checks still apply.
         # Never queue, delete, force, rebase or repair on rejection.
-        merger.merge(
-            request.pr, head_sha=request.head_sha, message="", style=request.method, delete_branch_after_merge=False
-        )
-        return final, "Squash accepted by Forgejo"
+        try:
+            merger.merge(
+                request.pr, head_sha=request.head_sha, message="", style=request.method, delete_branch_after_merge=False
+            )
+        except ForgejoMergeNeedsUpdate:
+            return MergeReceipt(MergeOutcome.NEEDS_UPDATE)
+        except ForgejoMergeRebaseConflict as exc:
+            return MergeReceipt(MergeOutcome.REBASE_CONFLICT, conflict=exc)
+        except ForgejoError as exc:
+            log.warning("%s could not confirm protected merge for #%s: %s", service.job_id, request.pr, exc)
+            return MergeReceipt(MergeOutcome.UNCONFIRMED, reason="Forgejo did not acknowledge the squash")
+        return MergeReceipt(MergeOutcome.MERGED, pull=final, reason="Squash accepted by Forgejo")
 
     def consider(
         self,
@@ -454,8 +476,10 @@ class ProtectedLanding:
         now: datetime,
         *,
         handoff: bool,
+        readiness: Readiness,
+        entity: str,
         opened: list[PullRequest] | None = None,
-    ) -> PullRequest | None:
+    ) -> MergeReceipt:
         service = self.watch.service
         target = service.bound.target or {}
 
@@ -469,7 +493,7 @@ class ProtectedLanding:
             result = chart.decide(observation)
             service.store.record_decision(
                 service.job_id,
-                f"pr:{pr.number}",
+                entity,
                 facts["head_sha"],
                 chart.trace(result),
                 now,
@@ -483,26 +507,28 @@ class ProtectedLanding:
         try:
             result = decide(self._scope(pr, handoff=handoff), "scope")
             if result.get("action") != "observe":
-                return None  # Scope observations can never authorize an effect.
+                return MergeReceipt(MergeOutcome.WAIT)  # Scope cannot authorize a write.
             live, facts = self._observe(pr, handoff=handoff, opened=opened)
             result = decide(facts, "settled")
             if result.get("action") != "squash":
-                return None
+                return MergeReceipt(MergeOutcome.WAIT)
             request = LandingRequest.from_decision(result, facts)
             if request is None or _pins(live) != _pins(pr):
-                landed, reason = None, "Landing request did not match the pinned observation"
+                receipt = MergeReceipt(
+                    MergeOutcome.REFUSED, reason="Landing request did not match the pinned observation"
+                )
             else:
-                landed, reason = self._execute(request, live, facts, now)
+                receipt = self._execute(request, live, facts, now, readiness)
         except (CheckoutError, ForgejoError, ValueError, StarlarkError) as exc:
             log.warning("%s could not settle protected landing for #%s: %s", service.job_id, pr.number, exc)
-            landed, reason = None, "Landing observation or effect failed"
+            receipt = MergeReceipt(MergeOutcome.REFUSED, reason="Landing preflight could not observe live evidence")
         service.store.record_transition(
             service.job_id,
             "landing_effect",
             f"pr:{pr.number}",
-            "squashed" if landed else "declined",
-            reason,
+            "squashed" if receipt.outcome == MergeOutcome.MERGED else "declined",
+            receipt.reason or receipt.outcome,
             now,
             terminal=True,
         )
-        return landed
+        return receipt

@@ -794,7 +794,7 @@ def test_applied_panel_keeps_in_flight_review_on_clean_integration_head(tmp_path
         'lenses = [review_lens("logic", "Check logic", critic)]',
     )
     watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
-    candidate = replace(candidate, base_ref=base)
+    candidate = replace(candidate, base_ref=base, author="topic-author")
     rig.forgejo.pulls[candidate.number] = candidate
     rig.tick(0, watch)
     [launch] = rig.runners.launched

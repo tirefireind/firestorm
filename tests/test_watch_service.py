@@ -2807,7 +2807,8 @@ def test_pinned_review_sweep_reorders_live_probes_and_scheduler_offers(
     assert order.count("git") == 1  # PR 31 was probed once during this sweep.
 
 
-def test_shadow_selection_uses_offers_from_candidate_sweep(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("change", ["sweep", "admission", "turn", "observe", "scope", "legacy-receipt"])
+def test_shadow_selection_uses_candidate_offers(tmp_path: Path, monkeypatch, change: str) -> None:
     prs = [pull(n) for n in (31, 32)]
     rig = Rig(tmp_path, prs)
     source = DEFS.joinpath("review_sweep.star").read_text()
@@ -2818,33 +2819,81 @@ def test_shadow_selection_uses_offers_from_candidate_sweep(tmp_path: Path, monke
     monkeypatch.setattr(rig.service.work, "_restack_facts", lambda pr, _: (False, {sha(99)}))
     probes = []
     monkeypatch.setattr(rig.service.work, "_probe_restack", lambda pr, _: probes.append(pr.number) or False)
-    assert rig.tick(400)["sweep"]["error"] is None
+    with monkeypatch.context() as journal:
+        if change == "legacy-receipt":
+            journal.setattr("firestorm.watch.review.REVIEW_SWEEP_RECEIPT_VERSION", 3)
+        assert rig.tick(400)["sweep"]["error"] is None
     assert probes == [31, 32]
     assert {key for _, key in scheduler.waiting} == {"pr:31", "pr:32"}
 
-    # Reorder an observed probe and stop #31 using its negative receipt. The
-    # unchanged selector should now see only #32, not the two original offers.
-    candidate = source.replace(
-        "    effects = facts.effects\n",
-        '    effects = facts.effects\n'
-        '    if not hasattr(effects, "probe_restack"):\n'
-        '        return step.classical(action = "probe_restack")\n'
-        '    if facts.pull.number == 31 and not effects.probe_restack:\n'
-        '        return step.wait(turn = "director", reason = "keep #31 queued for later")\n',
-    )
     project = tmp_path / "project"
-    (project / "sweep.star").write_text(candidate)
-    replay = replay_stormfile(project / "Stormfile", tmp_path, since=NOW.isoformat())
-    [selection] = [row for row in replay["samples"]["outcome_changed"] if row["phase"] == "review_select"]
-    assert selection["before"]["offers"] == [{"key": "pr:31", "priority": 0}, {"key": "pr:32", "priority": 0}]
-    assert selection["after"]["candidates"] == [{"key": "pr:32", "requested": False}]
-    assert selection["after"]["offers"] == [{"key": "pr:32", "priority": 0}]
+    stormfile = project / "Stormfile"
+    stock = build_stormfile(stormfile)
+    if change == "sweep":
+        # Stop #31 after an observed probe, before reaching offer admission.
+        candidate = source.replace(
+            "    effects = facts.effects\n",
+            "    effects = facts.effects\n"
+            '    if not hasattr(effects, "probe_restack"):\n'
+            '        return step.classical(action = "probe_restack")\n'
+            "    if facts.pull.number == 31 and not effects.probe_restack:\n"
+            '        return step.wait(turn = "director", reason = "keep #31 queued for later")\n',
+        )
+        (project / "sweep.star").write_text(candidate)
+    else:
+        # Change exactly one entry; the sweep and selector are untouched.
+        entry = {"admission": "admit_offer", "observe": "observe_review", "scope": "scope"}.get(change, "review")
+        turn = DEFS.joinpath("review_turn.star").read_text()
+        signature = f"def {entry}(pr, policy, intake):\n"
+        assert signature in turn
+        (project / "turn.star").write_text(
+            turn.replace(
+                signature,
+                signature + "    if pr.number == 31:\n"
+                f'        return step.wait(turn = "director", reason = "hold #31 in {entry}")\n',
+            )
+        )
+        stormfile.write_text(
+            stormfile.read_text().replace(
+                'decisions = {"landing":',
+                'decisions = {"turn": storm.machine_ref(":turn.star", "review_turn"), "landing":',
+            )
+        )
+    since = NOW.isoformat()
+    query = rig.dispatch.watches.q.replay_decision_observations
+    recorded = query(since=since).fetchall()
+    writes = list(rig.forgejo.status_posts), list(rig.forgejo.merged), list(rig.forgejo.posted)
+    replay = replay_stormfile(stormfile, tmp_path, since=since)
+    if change in {"sweep", "admission"}:
+        [selection] = [row for row in replay["samples"]["outcome_changed"] if row["phase"] == "review_select"]
+        assert selection["before"]["offers"] == [{"key": "pr:31", "priority": 0}, {"key": "pr:32", "priority": 0}]
+        assert selection["after"]["candidates"] == [{"key": "pr:32", "requested": False}]
+        assert selection["after"]["offers"] == [{"key": "pr:32", "priority": 0}]
+    else:
+        [selection] = [row for row in replay["unavailable_samples"] if row["phase"] == "review_select"]
+        if change == "legacy-receipt":
+            assert "legacy selection lacks upstream review continuation provenance" in selection["reason"]
+        else:
+            assert f"PR #31 candidate {change} differs" in selection["reason"]
+        assert not any(row["phase"] == "review_select" for rows in replay["samples"].values() for row in rows)
+    if change == "admission":
+        [offer] = [row for row in replay["samples"]["newly_suppressed"] if row["phase"] == "review_offer"]
+        assert offer["entity_key"] == "pr:31"
+    assert query(since=since).fetchall() == recorded
+    assert (rig.forgejo.status_posts, rig.forgejo.merged, rig.forgejo.posted) == writes
     assert probes == [31, 32] and not rig.runners.launched
     assert {key for _, key in scheduler.waiting} == {"pr:31", "pr:32"}
 
-    install(build_stormfile(project / "Stormfile"), tmp_path, environ={"REVIEWER": "secret"})
+    install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
     assert rig.tick(800)["sweep"]["error"] is None
     assert {key for _, key in scheduler.waiting} == {"pr:32"}
+    if change == "admission":
+        # In reverse there is no witnessed request for the newly admitted PR.
+        reverse = replay_bundle(stock, tmp_path, since=(NOW + timedelta(seconds=800)).isoformat())
+        assert any(
+            row["phase"] == "review_select" and "#31 needs unrecorded candidate offer inputs" in row["reason"]
+            for row in reverse["unavailable_samples"]
+        )
 
 
 @pytest.mark.parametrize("nested_git", [False, True])
@@ -2993,7 +3042,8 @@ def test_second_review_git_probe_is_refused_live_and_in_shadow(tmp_path: Path, m
     replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
     [refusal] = [row for row in replay["samples"]["newly_suppressed"] if row["phase"] == "review_observe"]
     assert refusal["after"]["action"] == "probe_git" and refusal["after"]["host_disposition"] == "refused"
-    assert not replay["unavailable"]
+    [selection] = replay["unavailable_samples"]
+    assert selection["phase"] == "review_select" and "same Git probe twice" in selection["reason"]
     install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
     with pytest.raises(ValueError, match="same Git probe twice"):
         rig.tick(800)
@@ -3112,7 +3162,10 @@ def _assert_scoped_publication_replay(rig: Rig, tick: int) -> str:
 
 
 @pytest.mark.parametrize("after_report", ["publish", "followup", "new_head"])
-def test_custom_report_replay_does_not_admit_new_work_on_pending_ci(tmp_path: Path, after_report: str) -> None:
+def test_custom_report_replay_does_not_admit_new_work_on_pending_ci(
+    tmp_path: Path, after_report: str, monkeypatch
+) -> None:
+    monkeypatch.setattr("firestorm.bundles.replay.SAMPLE_LIMIT", 100)
     pr = pull(31)
     rig = Rig(tmp_path, [pr])
     rig.checkout.patch = lambda old, new: {"from_sha": old, "to_sha": new, "files": [], "text": ""}
@@ -3152,11 +3205,13 @@ def publication(phase, facts):
         ))
         shadow = replay_stormfile(stormfile, tmp_path, since=since)
         assert not shadow["unmatched"], shadow["unmatched_samples"]
-        changed = {row["phase"]: row for row in shadow["samples"]["outcome_changed"]
-                   if row["decision_slot"] == PUBLICATION}
-        assert changed["plan"]["before"]["result"] == {"action": "post"}
-        assert changed["plan"]["after"]["result"] == {"action": "finish", "state": "withheld"}
-        assert changed["settle"]["before"]["result"] and changed["settle"]["after"]["result"] == []
+        changed = {
+            row["phase"]: row for row in shadow["samples"]["outcome_changed"] if row["decision_slot"] == PUBLICATION
+        }
+        assert changed["plan"]["before"]["intent"] == {"action": "post"}
+        assert changed["plan"]["after"]["intent"] == {"action": "finish", "state": "withheld"}
+        [settle] = [row for row in shadow["unavailable_samples"] if row["phase"] == "settle"]
+        assert "no receipt for changed plan intent" in settle["reason"]
         assert rig.forgejo.reviews(pr.number) == [review]
         rig.tick(800)
         assert rig.forgejo.reviews(pr.number) == [review]

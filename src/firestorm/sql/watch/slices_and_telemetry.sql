@@ -363,3 +363,14 @@ ORDER BY id;
 SELECT COUNT(*) AS present
 FROM sqlite_master
 WHERE type = 'table' AND name = 'decision_chart_trace';
+
+-- name: review-continuation-receipts
+SELECT t.phase, t.chart, t.observed_at, t.observation_json, d.definition_json
+FROM decision_chart_trace AS t
+JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest
+WHERE t.watch_id = :watch_id AND t.entity_key = :entity_key
+  AND t.observation_json IS NOT NULL
+  AND (t.chart = 'review_continuation'
+       OR (t.chart = 'review_publication' AND t.phase IN ('plan', 'settle'))
+       OR json_extract(t.observation_json, '$.decision_slot') = 'landing')
+ORDER BY t.id;

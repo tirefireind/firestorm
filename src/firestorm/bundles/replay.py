@@ -6,8 +6,9 @@ constructs a watch service, fetches forge facts, or executes an actor/effect. SQ
 read-only, with no migrations. Old traces without snapshots are reported as unavailable.
 
 Decisions use recorded facts and effective policy/prior_state. Review selection can
-resume a candidate sweep through recorded reads; no replay simulates counterfactual
-attribute tunings, new effects, or evolving durable state.
+resume a candidate sweep through recorded reads and check that the preceding review
+turns and continuation still justify admission. No replay simulates counterfactual attribute
+tunings, new effects, or evolving durable state.
 """
 
 from __future__ import annotations
@@ -24,6 +25,12 @@ from firestorm._queries import Queries as ConsoleQueries
 from firestorm._watch_queries import Queries
 
 from firestorm.bundles.binding import CATCH_UP_V2, adapter, applied_chart, review_turn_slot, target_scope
+from firestorm.bundles.continuation_replay import (
+    DeliveryReplay,
+    MissingDeliveryEvidence,
+    recorded_review_refusal,
+    replay_review_intent,
+)
 from firestorm.bundles.follow import SupervisorFollow, conflict_phase
 from firestorm.bundles.manifest import Bundle, build_stormfile
 from firestorm.connections import read_only
@@ -36,6 +43,14 @@ from firestorm.watch.policy import (
     intake_fault,
     review_sweep_observation,
     review_sweep_path,
+)
+from firestorm.watch.review_continuation import (
+    CONTINUATION,
+    STATUS,
+    VERDICTS,
+    ContinuationPolicy,
+    StatusPolicy,
+    VerdictPolicy,
 )
 from firestorm.watch.review_publication import PUBLICATION, PublicationPolicy
 from firestorm.watch.review_publication import bind as bind_publication
@@ -70,8 +85,22 @@ def parse_since(since: str, *, now: datetime | None = None) -> datetime:
     return cutoff.astimezone(timezone.utc)
 
 
-def _decisions(bundle: Bundle) -> tuple[
-    dict[tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow | ReviewReactor | PublicationPolicy],
+_Decision = (
+    StateChart
+    | SupervisorFollow
+    | ReviewReactor
+    | PublicationPolicy
+    | ContinuationPolicy
+    | StatusPolicy
+    | VerdictPolicy
+)
+_DecisionKey = tuple[tuple[str, str] | None, str, str]
+
+
+def _decisions(
+    bundle: Bundle,
+) -> tuple[
+    dict[_DecisionKey, _Decision],
     set[tuple[tuple[str, str] | None, str]],
 ]:
     """Bind by declared repository scope, target and slot, never a reusable machine symbol.
@@ -89,9 +118,7 @@ def _decisions(bundle: Bundle) -> tuple[
             if target["name"] in targets and targets[target["name"]] != target:
                 raise ValueError(f"ambiguous candidate target {target['name']!r}")
             targets[target["name"]] = target
-    by_target: dict[
-        tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow | ReviewReactor | PublicationPolicy
-    ] = {}
+    by_target: dict[_DecisionKey, _Decision] = {}
     menders: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
     for name, target in targets.items():
@@ -111,7 +138,12 @@ def _decisions(bundle: Bundle) -> tuple[
             )
         if capability == "review" or (name in review_sources and target.get("implementation")):
             by_target[scope, name, REACTOR] = ReviewReactor.bind(bundle, target)
-            by_target[scope, name, PUBLICATION] = bind_publication(bundle, target)
+            publication = bind_publication(bundle, target)
+            by_target[scope, name, PUBLICATION] = publication
+            continuation = ContinuationPolicy.bind(bundle, target)
+            by_target[scope, name, CONTINUATION] = continuation
+            by_target[scope, name, STATUS] = continuation.status
+            by_target[scope, name, VERDICTS] = continuation.verdicts
         for slot, reference in decisions.items():
             if reference.get("kind") != "machine_ref":
                 continue
@@ -132,13 +164,11 @@ class _UnavailableObservation(ValueError):
     """Recorded history cannot be evaluated faithfully by the candidate."""
 
 
-def _inputs(observation: dict, slot: str) -> tuple[list[Any], str | None, dict[str, Any]]:
+def _inputs(observation: dict) -> tuple[list[Any], str | None, dict[str, Any]]:
     if isinstance(observation, dict) and observation.get("version") == 1:
         raise _UnavailableObservation("legacy snapshot did not preserve Starlark mapping order")
     if not isinstance(observation, dict) or observation.get("version") != 2:
         raise ValueError("unsupported decision observation version")
-    if slot == PUBLICATION:
-        return [observation["facts"]], None, {"result": observation["outcome"]}
     arity = observation["arity"]
     if type(arity) is not int or arity < 0:
         raise ValueError("invalid decision observation arity")
@@ -153,16 +183,82 @@ def _outcome(result: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in result.items() if key != "path"}
 
 
-def _review_selection(policy: StateChart, candidates: list[dict], observation: dict) -> dict:
+def _check_selection_turns(number: str, turn: StateChart | None, upstream: list[dict]) -> None:
+    if not upstream:
+        raise _UnavailableObservation(f"PR #{number} lacks recorded upstream review turns for selection")
+    for receipt in upstream:
+        phase = receipt["phase"]
+        args, start, before = _inputs(receipt["decision"])
+        # Arity-two review can run a compatibility probe even when it didn't
+        # journal that probe's delegation. Do not bypass that gate in shadow.
+        if turn is None or turn.arity != 3 or len(args) != 3 or (start is not None and start not in turn.entries):
+            raise _UnavailableObservation(f"PR #{number} has incompatible upstream {phase} inputs for selection")
+        try:
+            after = turn.decide(*args, start=start)
+            if phase == "turn":
+                validate_turn_result(after)
+            elif fault := intake_fault(after, start, args[-1]):
+                raise fault
+        except (ValueError, starlark.StarlarkError) as exc:
+            raise _UnavailableObservation(f"PR #{number} candidate {phase} failed for selection: {exc}") from exc
+        if _outcome(after) != _outcome(before):
+            # The live path can read new facts, run a handoff, or replace the
+            # turn for acceptance before admit_offer sees it. A changed turn
+            # cannot justify reusing the old intake.previous or old proposals.
+            step = phase.removeprefix("review_")
+            raise _UnavailableObservation(f"PR #{number} candidate {step} differs before offer admission")
+
+
+def _check_selection_continuation(
+    number: str,
+    policy: ContinuationPolicy | None,
+    auto_rebase: StateChart | None,
+    landing: StateChart | None,
+    observed: dict,
+) -> None:
+    steps = observed.get("steps", [])
+    if policy is None or not steps or steps[-1]["phase"] != "receipt":
+        raise _UnavailableObservation(f"PR #{number} lacks compatible pre-admission continuation evidence")
+    for key, chart in (("handoff_policy", auto_rebase), ("landing_policy", landing)):
+        if key in observed and observed[key] != (chart.digest if chart else None):
+            raise _UnavailableObservation(f"PR #{number} candidate {key} differs before offer admission")
+    # The live sweep must finish this entire path before admit_offer runs. A
+    # changed intent (even a valid one) cannot reuse later facts or effect receipts.
+    for receipt in steps:
+        phase = receipt["phase"]
+        selected = {VERDICTS: policy.verdicts, STATUS: policy.status}.get(phase, policy)
+        try:
+            after, refused = replay_review_intent(selected, phase, receipt)
+        except (ValueError, starlark.StarlarkError) as exc:
+            raise _UnavailableObservation(f"PR #{number} candidate {phase} failed for selection: {exc}") from exc
+        if refused or receipt.get("host_refused") or after != receipt["outcome"]:
+            raise _UnavailableObservation(f"PR #{number} candidate {phase} differs before offer admission")
+
+
+def _review_selection(
+    policy: StateChart,
+    turn: StateChart | None,
+    admission: StateChart | None,
+    candidates: list[dict],
+    observation: dict,
+    *,
+    continuation: ContinuationPolicy | None,
+    auto_rebase: StateChart | None,
+    landing: StateChart | None,
+) -> dict:
     if observation.get("sweep_receipt_version") != REVIEW_SWEEP_RECEIPT_VERSION:
-        raise _UnavailableObservation("legacy selection lacks proven sweep read provenance")
+        raise _UnavailableObservation("legacy selection lacks upstream review continuation provenance")
     paths = observation["sweep_paths"]
     offer_pulls = observation["offer_pulls"]
+    admissions = observation["admissions"]
+    upstream = observation["selection_turns"]
+    for number, turns in upstream.items():
+        _check_selection_turns(number, turn, [receipt for receipt in turns if receipt["phase"] == "scope"])
     continued = set()
     for number, path in paths.items():
         initial, probes = path["initial"], path["probes"]
 
-        def perform(action: str) -> dict | None:
+        def perform(action: str, *, probes=probes, number=number) -> dict | None:
             if action in probes:
                 return probes[action]
             # before_review can also observe Git for the same immutable head/base pair.
@@ -187,6 +283,28 @@ def _review_selection(policy: StateChart, candidates: list[dict], observation: d
         checks = recorded["checks"] if recorded is not None else None
         if review_sweep_observation(initial, effects, observed_checks=checks) != recorded:
             raise _UnavailableObservation(f"PR #{number} needs unrecorded downstream offer inputs for selection")
+        _check_selection_turns(number, turn, [item for item in upstream.get(number, []) if item["phase"] != "scope"])
+        receipt = admissions.get(number)
+        if receipt is None:
+            raise _UnavailableObservation(f"PR #{number} has no recorded offer admission for selection")
+        _check_selection_continuation(number, continuation, auto_rebase, landing, receipt.get("continuation", {}))
+        if admission is None or admission.arity != 3 or "admit_offer" not in admission.entries:
+            raise _UnavailableObservation("candidate has no compatible offer admission for selection")
+        args, start, before = _inputs(receipt["decision"])
+        if len(args) != 3 or start != "admit_offer" or not isinstance(args[-1].get("previous"), dict):
+            raise _UnavailableObservation(f"PR #{number} has incomplete offer admission inputs")
+        try:
+            after = admission.decide(*args, start=start)
+        except (ValueError, starlark.StarlarkError):
+            return {"host_disposition": "evaluation_error", "reason": f"PR #{number} offer admission failed"}
+        if fault := intake_fault(after, start, args[-1]):
+            return {"host_disposition": "refused", "reason": f"PR #{number}: {fault}"}
+        if after["dispatch"] != before["dispatch"]:
+            if after["dispatch"] or not receipt["direct"]:
+                # Replay never creates requests or advances review workflows. The
+                # recorded proposals only prove which direct offer can be removed.
+                raise _UnavailableObservation(f"PR #{number} needs unrecorded candidate offer inputs for selection")
+            continue
         continued.add(int(number))
 
     proposed = [offer for offer in candidates if offer_pulls[offer["key"]] in continued]
@@ -260,7 +378,12 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
             coverage = q.replay_observation_coverage(since=cutoff)
             report["total"] = coverage.total
             report["unavailable"] = coverage.total - coverage.replayable
+            delivery: dict[tuple[str, str], DeliveryReplay] = {}
+            observed_at = None
             for row in q.replay_decision_observations(since=cutoff):
+                if row.observed_at != observed_at:
+                    observed_at = row.observed_at
+                    delivery.clear()
                 key = {
                     "id": row.id, "watch_id": row.watch_id, "chart": row.chart,
                     "entity_key": row.entity_key, "revision": row.revision, "phase": row.phase,
@@ -273,8 +396,12 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     slot = observation.get("decision_slot", "turn")
                     if not isinstance(slot, str) or not slot:
                         raise ValueError("invalid recorded decision slot")
-                    args, start, before = _inputs(observation, slot)
-                    if before.get("host_disposition") == "unavailable":
+                    function = slot in (CONTINUATION, PUBLICATION)
+                    if function:
+                        args, start, before = [], None, observation["outcome"]
+                    else:
+                        args, start, before = _inputs(observation)
+                    if not function and before.get("host_disposition") == "unavailable":
                         raise _UnavailableObservation(f"missing recorded {observation.get('missing', 'live evidence')}")
                     # An invocation's job ID is runtime identity, not a candidate
                     # target name. Its recorded template is the structural binding.
@@ -289,9 +416,19 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                                 or not all(isinstance(part, str) for part in scope) or not scope[1]):
                             raise ValueError("invalid recorded target scope")
                         scope = (scope[0].rstrip("/"), scope[1])
-                    key.update(decision_slot=slot, target=target,
-                               target_scope=list(scope) if scope is not None else None)
-                    policy = by_target.get((scope, target, slot))
+                    key.update(
+                        decision_slot=slot, target=target, target_scope=list(scope) if scope is not None else None
+                    )
+                    continuation = None
+                    if function or slot == "landing":
+                        # Publication revisions are applied bundles; continuation
+                        # revisions are PR heads. A shared entity identifies the turn.
+                        stream = (row.watch_id, row.entity_key)
+                        continuation = delivery.setdefault(stream, DeliveryReplay())
+                    binding_slot = (
+                        row.phase if function and slot == CONTINUATION and row.phase in (STATUS, VERDICTS) else slot
+                    )
+                    policy = by_target.get((scope, target, binding_slot))
                     review_turn = (scope, target, REACTOR) in by_target and slot in {
                         "turn", "turn_baseline", "turn_compat",
                     }
@@ -313,24 +450,42 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         chart = policy if isinstance(policy, StateChart) else None
                         _, after = evaluate_execution(start, *args, chart=chart)
                     elif policy is None:
+                        if continuation is not None:
+                            continuation.missing(row.phase)
                         report["unmatched"] += 1
                         if len(report["unmatched_samples"]) < SAMPLE_LIMIT:
                             report["unmatched_samples"].append({
                                 **key, "reason": "candidate has no matching declared scope/target/decision slot",
                             })
                         continue
+                    elif isinstance(policy, (PublicationPolicy, ContinuationPolicy, StatusPolicy, VerdictPolicy)):
+                        if not function:
+                            raise _UnavailableObservation("candidate requires a review function receipt")
+                        assert continuation is not None
+                        try:
+                            _, after, refused = continuation.run(policy, row.phase, observation)
+                        except MissingDeliveryEvidence as exc:
+                            raise _UnavailableObservation(str(exc)) from exc
+                        before = {
+                            "intent": before,
+                            "host_refused": recorded_review_refusal(row.chart, row.phase, observation),
+                        }
+                        after = {"intent": after, "host_refused": refused}
+                        key.update(before_policy=observation.get("policy"), after_policy=policy.definition)
+                        if row.phase == "write":
+                            key["write_refusal"] = observation.get("write_refusal")
+                    elif slot == "landing" and isinstance(policy, StateChart):
+                        assert continuation is not None
+                        try:
+                            _, after, _ = continuation.run(policy, row.phase, observation)
+                        except MissingDeliveryEvidence as exc:
+                            raise _UnavailableObservation(str(exc)) from exc
                     elif isinstance(policy, SupervisorFollow):
                         after, calls = policy.decide(*args)
                         key.update(before_policy=observation["policy"], after_policy=[call["policy"] for call in calls])
                     elif isinstance(policy, ReviewReactor):
                         after = policy.evaluate(row.phase, *args, allowed=observation["allowed"])
                         key.update(before_policy=observation["policy"], after_policy=policy.policy)
-                    elif isinstance(policy, PublicationPolicy):
-                        if row.phase == "write":
-                            raise _UnavailableObservation("write receipt is an execution witness, not a policy turn")
-                        result, _ = policy.decide(row.phase, *args)
-                        after = {"result": result}
-                        key.update(before_policy=observation["policy"], after_policy=policy.definition)
                     else:
                         # The machine name distinguishes catch_up protocols without translating inputs.
                         if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (policy.name == CATCH_UP_V2):
@@ -353,7 +508,24 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         if row.phase == "review_select":
                             candidates = args[0]["candidates"]
                             before = {**before, "candidates": candidates}
-                            after = _review_selection(policy, candidates, observation)
+                            bound_turn = by_target.get((scope, target, "turn"))
+                            baseline = by_target.get((scope, target, "turn_baseline"))
+                            turn = by_target.get((scope, target, review_turn_slot("turn", bound_turn, baseline)))
+                            offer_continuation = by_target.get((scope, target, CONTINUATION))
+                            auto_rebase = by_target.get((scope, target, "auto_rebase"))
+                            landing = by_target.get((scope, target, "landing"))
+                            after = _review_selection(
+                                policy,
+                                turn if isinstance(turn, StateChart) else None,
+                                bound_turn if isinstance(bound_turn, StateChart) else None,
+                                candidates,
+                                observation,
+                                continuation=offer_continuation
+                                if isinstance(offer_continuation, ContinuationPolicy)
+                                else None,
+                                auto_rebase=auto_rebase if isinstance(auto_rebase, StateChart) else None,
+                                landing=landing if isinstance(landing, StateChart) else None,
+                            )
                         else:
                             try:
                                 after = policy.decide(*args, start=start)
