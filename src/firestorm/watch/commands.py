@@ -578,10 +578,6 @@ def _literal(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
 
 
-#: The settings a project gives a supervisor's source: where its repository is and how it is reached.
-PROJECT_SETTINGS = ("forge", "repo", "clone", "login", "credential", "trusted_ref")
-
-
 def job_goal(store: Any, job_id: str) -> str | None:
     """A prime's current goal, where it has one."""
     if row := store.storm_configuration(job_id):
@@ -826,75 +822,6 @@ def _supervisor_options(
     if attachments:
         options["attachments"] = attachment_refs(attachments)
     return options
-
-
-def supervisor_source(
-    template: str,
-    *,
-    job_id: str,
-    title: str,
-    goal: str,
-    parent: str = "",
-    readable: list[str] | None = None,
-    project: dict[str, str] | None = None,
-    minions: list[str] | None = None,
-    subgoals: list[str] | None = None,
-    tokens: int | None = None,
-    apex: bool = False,
-    interactive: bool = False,
-    initial_prompt: str | None = None,
-) -> str:
-    """The packaged supervisor workflow, made this supervisor's: its name, goal, parent,
-    readable paths and branch namespace, and the project it works in when not the packaged one.
-    What it runs is this revision, edited in the console after."""
-    replaced = {
-        'workflow("sv-template"': f"workflow({_literal(job_id)}",
-        'goal = "Wait for the director\'s goal."': f"goal = {_literal(goal)}",
-        'title = "Template"': f"title = {_literal(title)}",
-        'parent = ""': f"parent = {_literal(parent)}",
-        '"branch_prefix": "arrdem/sv-template-"': f'"branch_prefix": {_literal(f"arrdem/{job_id}-")}',
-        "readable = []": "readable = [" + ", ".join(_literal(path) for path in readable or []) + "]",
-    }
-    source = template
-    for old, new in replaced.items():
-        if source.count(old) != 1:
-            raise ValueError(f"the packaged supervisor workflow has no single {old!r} to fill in")
-        source = source.replace(old, new)
-    for key, value in ({"repo": project["name"], **project} if project else {}).items():
-        if key not in PROJECT_SETTINGS:
-            continue
-        source, count = re.subn(
-            rf'(?m)^(\s*{key} = )"[^"]*",', lambda match: f"{match.group(1)}{_literal(value)},", source, count=1
-        )
-        if count != 1:
-            raise ValueError(f"the packaged supervisor workflow has no {key} to fill in")
-    # What a mode makes of the prime: each beside the setting it qualifies.
-    for pattern, line in (
-        (r'(?m)^(\s*)(parent = "(?:[^"\\]|\\.)*",)$', "apex = True," if apex else None),
-        (r'(?m)^(\s*)(role = "supervisor",)$', None if minions is None else f"minions = {json.dumps(minions)},"),
-        (
-            r'(?m)^(\s*)(goal = "(?:[^"\\]|\\.)*",)$',
-            "subgoals = [" + ", ".join(_literal(subgoal) for subgoal in subgoals) + "]," if subgoals else None,
-        ),
-    ):
-        if line is not None:
-            source, count = re.subn(
-                pattern, lambda found: f"{found.group(1)}{found.group(2)}\n{found.group(1)}{line}", source, count=1
-            )
-            if count != 1:
-                raise ValueError(f"the packaged supervisor workflow has nowhere to put {line.split(' =')[0]}")
-    if interactive:
-        source = source.replace('role = "supervisor",', 'role = "supervisor",\n    interactive = True,', 1)
-    if tokens is not None:
-        source, count = re.subn(
-            r'allocation = \{"tokens": \d+\}', f'allocation = {{"tokens": {int(tokens)}}}', source, count=1
-        )
-        if count != 1:
-            raise ValueError("the packaged supervisor workflow names no allocation")
-    if initial_prompt is not None:
-        opening = json.dumps(initial_prompt, ensure_ascii=False)
-        source = source.replace("    apex = True,\n", f"    apex = True,\n    initial_prompt = {opening},\n", 1)
-    return source
 
 
 def create_supervisor(

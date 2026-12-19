@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
-from test_supervise import NOW, WORKING, Rig, _apply_bundle
+from test_supervise import NOW, WORKING, Rig, _apply_bundle, seed_review_job
 
 from firestorm import app as app_module
 from firestorm.bundles.manifest import build_stormfile, install
@@ -473,7 +473,7 @@ def test_pipeline_telemetry_accounts_for_waits_and_uses_task_time_once(
 
     rig = Rig(tmp_path)
     rig.start()
-    rig.web.register_job("cl-review", "Review", "forgejo:contact-light/source", chart="review")
+    seed_review_job(rig.web)
     records, watch = rig.service.work.records, rig.dispatch.watches
     job, reviewer, pr = "sv-netauth", "cl-review", 100
 

@@ -21,7 +21,7 @@ CLASSES = ("unblock", "review", "follow_up", "new")
 
 
 def packaged_policy() -> str:
-    return files("firestorm_starlark").joinpath("charts/instance.star").read_text()
+    return files("firestorm_starlark").joinpath("bundles", "instance.star").read_text()
 
 
 @dataclass(frozen=True)

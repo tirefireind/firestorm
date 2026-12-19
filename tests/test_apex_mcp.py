@@ -243,7 +243,7 @@ def test_apex_captures_owner_sources_and_actors_recall_only_fresh_local_advice(t
     runtime.store, runtime.driver_path = rig.web, rig.dispatch_path
     runtime.runner_root = tmp_path / "bridge"
     runtime.owner_question_ttl = 3600
-    runtime.chart = app_module.StateChart("charts/consultation.star")
+    runtime.chart = app_module.StateChart("defs/consultation.star")
     runtime.chart.load()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
     apex = build_apex(runtime, repository=rig.service.config.repo_key)._tool_manager

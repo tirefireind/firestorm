@@ -177,6 +177,7 @@ class Rig:
                 "interactive": True,
                 "goal": "Repair the topic",
                 "minions": [],
+                "repair": {"branch_prefix": "arrdem/task-"},
             },
             defaults={},
         )

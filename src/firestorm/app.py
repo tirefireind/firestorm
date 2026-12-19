@@ -119,7 +119,7 @@ class Runtime:
 
     def __init__(self) -> None:
         self.pi_models = PiModelCatalog(os.environ.get("FIRESTORM_PI", "pi"))
-        self.chart = StateChart("charts/consultation.star")
+        self.chart = StateChart("defs/consultation.star")
         self.chart.load()
         self.owner_question_ttl = int(os.environ.get("FIRESTORM_OWNER_QUESTION_TTL_SECONDS", "3600"))
         if self.owner_question_ttl < 1:
@@ -1847,17 +1847,7 @@ async def jobs_view(_: Request) -> HTMLResponse:
         if job["dispatch_managed"] and job["state"] not in ("needs_owner", *storms.HELD, storms.DONE):
             job["state"] = "running" if storms.live_sessions(runtime.store, job["id"]) else "idle"
         jobs.append(job)
-    return render("jobs.html", jobs=jobs, offered={}, nav=navigation(runtime.store), sidebar_context={})
-
-
-async def create_job(request: Request) -> JSONResponse:
-    """Make a packaged source workflow into a job. Its dispatcher starts driving it by itself."""
-    try:
-        body = await request.json()
-        result = runtime.store.create_source_job(body["chart"], instance_root=_instance())
-    except Exception as exc:
-        return JSONResponse({"error": str(exc)[:500]}, status_code=409)
-    return JSONResponse({"ok": True, **result})
+    return render("jobs.html", jobs=jobs, nav=navigation(runtime.store), sidebar_context={})
 
 
 def _standalone_url(job_id: str) -> str | None:
@@ -3458,7 +3448,6 @@ app = Starlette(
         Route("/api/bundles/actor", revise_bundle_actor, methods=["POST"]),
         Route("/api/bundles/capacity", revise_bundle_capacity, methods=["POST"]),
         Route("/api/bundles/{bundle_id}", bundle_json),
-        Route("/api/jobs", create_job, methods=["POST"]),
         Route("/instance", instance_view),
         Route("/api/instance", instance_json),
         Route("/api/instance/bundles", save_instance_bundle, methods=["POST"]),

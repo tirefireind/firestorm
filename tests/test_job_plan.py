@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import pytest
+from job_fixtures import add_job
 from starlette.requests import Request
 
 from firestorm import app as app_module
@@ -53,7 +54,7 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(tmp_path))
     runtime = Runtime()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
-    runtime.store.register_job("sv-x", "Goal X", "goal:o/r")
+    add_job(runtime.store, "sv-x", "Goal X", "goal:o/r")
     runtime.store.register_activation(
         activation_id="mn-3-1", job_id="sv-x", role="mender", task_ref="span:3@abc", tasking="Base"
     )
