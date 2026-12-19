@@ -779,7 +779,7 @@ def apply_standing_review(
     legacy_reactor: bool = False,
     publication_policy: str | None = None,
     repair_step: str | None = None, repair_arbitrator: str | None = None, max_repairs: int | None = None,
-    legacy_binding: bool = False,
+    legacy_binding: bool = False, auto_rebase: str | None = None, review_turn: str | None = None,
 ) -> None:
     project = instance / "project"
     project.mkdir(exist_ok=True)
@@ -814,7 +814,14 @@ def apply_standing_review(
     schedule = (
         'storm.webhook(repo, events = ["pull_request"])' if webhook_only else 'storm.timer(every = duration.minutes(5))'
     )
-    stormfile.write_text("""
+    replay_load = ""
+    if auto_rebase is not None:
+        (project / "replay.star").write_text(auto_rebase)
+        replay_load = 'load(":replay.star", "select")\n'
+    if review_turn is not None:
+        (project / "intake.star").write_text(review_turn)
+        review_options += ', decisions = {"turn": storm.machine_ref(":intake.star", "review_turn")}'
+    stormfile.write_text(replay_load + """
 load("//projects/firestorm/defs:minions.star", "review_minion")
 repo = storm.repo(name = "repo", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
 identity = storm.identity(login = "claude-reviewer", token = storm.env_secret("REVIEWER"))
@@ -828,6 +835,11 @@ storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [
 ])])
 """.replace("REVIEW_TARGET", target).replace("REVIEW_OPTIONS", review_options).replace("REVIEW_SCHEDULE", schedule))
     compiled = build_stormfile(stormfile)
+    if auto_rebase is not None:
+        [label] = [label for label in compiled.manifest["modules"] if label.endswith(":replay.star")]
+        compiled.manifest["flowsets"][0]["flows"][0]["decisions"]["auto_rebase"] = {
+            "kind": "machine_ref", "label": label, "name": "select",
+        }
     if legacy_reactor:
         # Model an already-applied manifest from before the reactor attr existed.
         compiled.manifest["flowsets"][0]["flows"][0]["attr"].pop("reactor")
@@ -2781,8 +2793,141 @@ def step(phase, facts):
     assert not rig.forgejo.posted
 
 
+def test_conflict_pickup_policy_error_does_not_block_later_repairs(tmp_path: Path) -> None:
+    base, repo = "arrdem/integration", "https://forge/o/r"
+    broken, healthy = (pull(number, base_ref=base, base_sha=sha(61), mergeable=False) for number in (58, 59))
+    rig = Rig(tmp_path, [broken, healthy])
+    turn = (DEFS / "review_turn.star").read_text().replace(
+        "def scope(pr, policy, intake):\n",
+        'def scope(pr, policy, intake):\n    if "broken-intake" in pr.labels:\n        fail("intake failed")\n',
+    )
+    apply_standing_review(tmp_path, integration_base=base, review_turn=turn)
+    sessions = {}
+    for pr in (broken, healthy):
+        owner = f"change-team-{pr.number}"
+        sessions[pr.number] = register_chat(rig, owner)
+        rig.web.register_pr_ownership(repo, pr, owner)
+        rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+        record_conflict_attempt(rig, pr, host_conflict=False)
+    rig.tick()
+    first, second = rig.web.q.pending_pr_repair_messages().fetchall()
+    assert (first.pr_number, second.pr_number) == (broken.number, healthy.number)
+
+    # Even after installing a corrected chart, the queued rows use their original pin.
+    apply_standing_review(tmp_path, integration_base=base)
+    rig.forgejo.pulls[broken.number] = replace(broken, labels=("broken-intake",))
+    rig.deliver_repairs(1)
+    rig.deliver_repairs(2)
+    assert rig.runners.messages == {sessions[healthy.number]: [(second.message_key, second.message)]}
+    [pending] = rig.web.q.pending_pr_repair_messages().fetchall()
+    assert pending.message_key == first.message_key and pending.status == "queued"
+    lease = rig.web.q.repair_at_pickup(message_key=first.message_key)
+    assert lease and not lease.dispatched
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=broken.number).attempts == 0
+    transcript = replay_repair_delivery(tmp_path, first.message_key, web_state=tmp_path / "web.sqlite3")
+    assert [entry["outcome"] for entry in transcript] == ["conflict_policy_error"] * 2
+
+
+def test_conflict_pickup_reauthorizes_with_selecting_chart_and_ordered_evidence(tmp_path: Path) -> None:
+    base, repo, owner = "arrdem/integration", "https://forge/o/r", "change-team"
+    pr = replace(pull(58, head_ref="custom/topic", base_ref=base, base_sha=sha(61), mergeable=False),
+                 labels=("repair-approved",))
+    rig = Rig(tmp_path, [pr])
+    selector = '''
+load("//projects/firestorm/defs:auto_rebase.star", "Replay", "assess")
+def choose(pull):
+    if "repair-approved" not in pull.labels:
+        return step.dispatch(turn = "author", action = "continue", reason = "Owner did not consent")
+    if hasattr(pull.effects, "observe_approval") and pull.effects.observe_approval.ci != "success":
+        return step.done(action = "continue", reason = "CI no longer permits owner repair")
+    ALTERNATE
+    return assess(pull)
+select = storm.machine(name = "select", entry = choose, args = [Replay], decision = True)
+'''
+    apply_standing_review(tmp_path, integration_base=base, auto_rebase=selector.replace("    ALTERNATE\n", ""),
+                          repair_step='''
+load("//projects/firestorm/defs:review_repair.star", "repair_step")
+def step(phase, facts):
+    return "send" if phase == "pickup" else repair_step(phase, facts)
+''')
+    session = register_chat(rig)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    rig.forgejo.review(pr.number, rig.forgejo.login, "APPROVED", pr.head_sha)
+    # Vary CI independently of the review, which stays approved throughout.
+    ci = "success"
+    rig.forgejo.ci = lambda _head: (ci, [])
+    record_conflict_attempt(rig, pr, host_conflict=False)
+    rig.tick()
+    [message] = rig.web.pending_session_messages(session)
+    selecting = rig.service.bound.manifest_id
+    [row] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    route = rig.web.q.repair_decision(repo=repo, publication=row.publication)
+    pin = json.loads(route.facts)["conflict_selection"]
+
+    def since(seconds: int) -> str:
+        return (NOW + timedelta(seconds=seconds)).isoformat()
+
+    query = rig.dispatch.watches.q.replay_decision_observations
+    apply_standing_review(tmp_path, integration_base=base)  # Stock would still route.
+    stock = build_stormfile(tmp_path / "project/Stormfile")
+    rig.forgejo.pulls[pr.number] = replace(pr, labels=())
+    rig.deliver_repairs(1)
+    assert not rig.runners.messages.get(session)
+    assert pin["revision"] == selecting and pin["reference"]["name"] == "select"
+    [turn] = query(since=since(1)).fetchall()
+    refused = json.loads(turn.observation_json)
+    assert turn.phase == "conflict_pickup"
+    assert refused["policy"] == {"manifest_id": selecting, "ref": pin["reference"]}
+    assert refused["delivery_id"] == message.idempotency_key
+    assert refused["integration_replay"]["steps"] == []
+    assert refused["host_disposition"] == "conflict_not_reauthorized"
+    missing = replay_bundle(stock, tmp_path, since=since(1))
+    assert missing["unavailable"] == 1
+    assert "no next recorded observe_restack receipt" in missing["unavailable_samples"][0]["reason"]
+
+    rig.forgejo.pulls[pr.number] = pr
+    ci = "pending"
+    rig.deliver_repairs(2)
+    [turn] = query(since=since(2)).fetchall()
+    path = json.loads(turn.observation_json)["integration_replay"]
+    assert [step["request"]["action"] for step in path["steps"]] == [
+        "observe_restack", "observe_git", "observe_approval",
+    ]
+    assert path["steps"][-1]["receipt"]["ci"] == "pending"
+    shadow = replay_bundle(stock, tmp_path, since=since(2))
+    [change] = shadow["samples"]["outcome_changed"]
+    assert change["after"] == {"action": "route_conflict", "approval": "review", "valid": True}
+    assert change["recorded_host_disposition"] == "conflict_not_reauthorized"
+    assert shadow["counts"]["newly_dispatched"] == shadow["counts"]["newly_suppressed"] == 0
+    assert rig.web.q.session_message(idempotency_key=message.idempotency_key).status == "queued"
+    assert not rig.web.q.repair_at_pickup(message_key=message.idempotency_key).dispatched
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+    assert not rig.runners.messages.get(session)
+
+    ci = "success"
+    rig.deliver_repairs(3)
+    rig.deliver_repairs(4)
+    [turn] = query(since=since(3)).fetchall()
+    authorized = json.loads(turn.observation_json)
+    assert authorized["host_disposition"] == "reauthorized"
+    assert replay_bundle(bundle(tmp_path, selecting), tmp_path, since=since(1))["counts"]["unchanged"] == 3
+    apply_standing_review(tmp_path, integration_base=base, auto_rebase=selector.replace("    ALTERNATE", '''
+    if hasattr(pull.effects, "observe_approval"):
+        return step.dispatch(turn = "reviewer", action = "route_conflict", approval = "wrong", reason = "Alternate intent")
+'''))
+    alternate = standing_targets(tmp_path)["cl-review"][1].manifest_id
+    shadow = replay_bundle(bundle(tmp_path, alternate), tmp_path, since=since(3))
+    [change] = shadow["samples"]["outcome_changed"]
+    assert change["after"] == {"action": "route_conflict", "approval": "wrong", "valid": False}
+    assert shadow["counts"]["newly_dispatched"] == shadow["counts"]["newly_suppressed"] == 0
+    assert rig.runners.messages[session] == [(message.idempotency_key, message.message)]
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 0
+    assert not rig.forgejo.posted
+
+
 @pytest.mark.parametrize("state", ["active", "queued", "accepted", "claimed_then_queued"])
-def test_fresh_selection_replaces_only_unsent_legacy_conflict(tmp_path: Path, state: str) -> None:
+@pytest.mark.parametrize("legacy_marker", [False, True])
+def test_fresh_selection_replaces_only_unsent_legacy_conflict(tmp_path: Path, state: str, legacy_marker: bool) -> None:
     base, repo = "arrdem/integration", "https://forge/o/r"
     pr = pull(58, head_ref="custom/topic", base_ref=base, base_sha=sha(61), mergeable=False)
     rig = Rig(tmp_path, [pr])
@@ -2819,10 +2964,14 @@ def step(phase, facts):
         assert rig.web.q.session_message(idempotency_key=old_key).status == "queued"
         assert rig.web.q.repair_at_pickup(message_key=old_key).dispatched
     # The previous host persisted this route and command, but not the selecting chart.
+    old_route = rig.web.q.repair_decision(repo=repo, publication=row.publication)
+    facts = json.loads(old_route.facts)
+    facts.pop("conflict_selection")
+    if legacy_marker:
+        facts["conflict_selection"] = {"kind": "review_repair_v1", "revision": old_route.policy_revision}
     with rig.web.db:
         rig.web.db.execute(
-            "UPDATE pr_repair_decision SET facts = json_remove(facts, '$.conflict_selection') WHERE publication = ?",
-            (row.publication,),
+            "UPDATE pr_repair_decision SET facts = ? WHERE publication = ?", (json.dumps(facts), row.publication),
         )
     if state in ("active", "queued"):
         rig.deliver_repairs(2)
@@ -2838,15 +2987,15 @@ def step(phase, facts):
     rig.tick(400)
     route = rig.web.q.repair_decision(repo=repo, publication=row.publication)
     if state == "accepted":
-        assert "conflict_selection" not in json.loads(route.facts)
+        assert json.loads(route.facts) == facts
         assert not rig.web.pending_session_messages(session)
         assert rig.runners.messages[session] == [(old_key, old.message)]
     elif state == "claimed_then_queued":
-        assert "conflict_selection" not in json.loads(route.facts)
+        assert json.loads(route.facts) == facts
         [pending] = rig.web.pending_session_messages(session)
         assert pending.idempotency_key == old_key
         rig.deliver_repairs(401)
-        assert not rig.runners.messages.get(session)
+        assert rig.runners.messages.get(session, []) == ([(old_key, old.message)] if legacy_marker else [])
     else:
         assert json.loads(route.facts)["conflict_selection"]["revision"] == rig.service.bound.manifest_id
         assert rig.web.q.session_message(idempotency_key=old_key).status == "rejected"

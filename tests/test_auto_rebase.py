@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock
 import pytest
 from watch_rig import NOW, FakeForgejo, pull
 
+from firestorm.bundles.binding import applied_chart
+from firestorm.bundles.manifest import Bundle, digest, write
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
 from firestorm.statechart import StateChart
@@ -31,6 +33,7 @@ from firestorm.watch.policy import Decision, Policy
 from firestorm.watch.rebase import AutoRebaseResult, GitRebase, Rebasing, TaskCatchUp
 from firestorm.watch.review import READY_CONTEXT, REVIEW_CONTEXT, Reviewing
 from firestorm.watch.review_reactor import ReviewReactor
+from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
 from firestorm.watch.sources import ForgejoPulls
 from firestorm.watch.supervise import Records
@@ -62,6 +65,18 @@ def replay_chart(extra: str = "", entry: str = "assess") -> StateChart:
     return StateChart.from_source(source, modules={
         "//projects/firestorm/defs:review_verdicts_v1.star": (defs / "review_verdicts_v1.star").read_text(),
     })
+
+
+REPLAY_REF = {"kind": "machine_ref", "label": "//projects/firestorm/defs:auto_rebase.star", "name": "auto_rebase_v1"}
+
+
+@cache
+def stock_replay_bundle() -> Bundle:
+    defs = files("firestorm_starlark") / "defs"
+    sources = {f"//projects/firestorm/defs:{name}": (defs / name).read_text()
+               for name in ("auto_rebase.star", "review_verdicts_v1.star")}
+    layers = {digest(source): source for source in sources.values()}
+    return Bundle({"layers": sorted(layers), "modules": {key: digest(text) for key, text in sources.items()}}, layers)
 
 
 class Rig:
@@ -100,6 +115,8 @@ class Rig:
         self.dispatch_path = tmp_path / "dispatch.sqlite3"
         self.checkout = ReviewCheckout(tmp_path / "watch", self.remote.as_uri())
         self.checkout.ensure_clone()
+        stock = stock_replay_bundle()
+        write(stock, tmp_path / "bundles" / stock.manifest_id.removeprefix("sha256:"))
         self.service = SimpleNamespace(
             config=WatchConfig(
                 "source-review",
@@ -120,9 +137,10 @@ class Rig:
             environ={"REVIEWER": "test-secret"},
             forge=lambda *_: self.forge,
             bound=SimpleNamespace(
-                target=None, rule_workflow=False, turn_chart=None, review_status=None, max_repairs=None,
-                review_reactor=ReviewReactor.bind(None, {}), auto_rebase_chart=replay_chart(),
-                repair_step=None, repair_policy=None, manifest_id=None,
+                target={"decisions": {"auto_rebase": REPLAY_REF}},
+                rule_workflow=False, turn_chart=None, turn_baseline_chart=None, review_status=None, max_repairs=None,
+                review_reactor=ReviewReactor.bind(None, {}), auto_rebase_chart=applied_chart(stock, REPLAY_REF),
+                repair_step=None, repair_policy=None, manifest_id=stock.manifest_id,
             ),
             offer=lambda offers, _now: self.offers.extend(offers),
             notify_review_merge=lambda _pr: None,
@@ -1288,8 +1306,20 @@ def test_delivered_conflict_repair_keeps_branch_reserved_until_its_turn_settles(
     [message] = web.pending_session_messages(session)
     key = message.idempotency_key
     monkeypatch.setattr(commands, "pr_repair_publisher_settings", lambda *_a, **_k: config)
-    assert web.claim_pr_repair_message(key, config=config, base_sha=rig.base, instance_root=tmp_path)
-    web.finish_session_message_delivery(key, "accepted")
+    receiver = SimpleNamespace(snapshot=AsyncMock(), send_message=AsyncMock(return_value={"status": "accepted"}))
+    dispatcher = ReviewRepairDelivery(
+        web, rig.review.cases, tmp_path, environ=rig.service.environ, forge=rig.service.forge,
+        messenger=lambda _: receiver,
+    )
+    with monkeypatch.context() as pickup:
+        pickup.setattr(GitRebase, "run", lambda *_a, **_k: pytest.fail("owner pickup must not replay Git"))
+        asyncio.run(dispatcher.run_once(now=NOW + timedelta(seconds=1)))
+    assert receiver.send_message.await_args.args[:2] == (key, message.message)
+    assert web.q.session_message(idempotency_key=key).status == "accepted"
+    path = replay_path(rig, phase="conflict_pickup")
+    assert any(step["request"]["action"] == "replay" and step["receipt"]["outcome"] == "conflict"
+               for step in path["steps"])
+    assert shadow_replay(rig.service.bound.auto_rebase_chart, path) == path["outcome"]
     with web.db:
         web.q.insert_event(job_id=owner, session_id=session, kind="owner_message", body=json.dumps({"command_id": key}))
 

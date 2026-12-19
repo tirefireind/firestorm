@@ -2640,7 +2640,10 @@ class Store:
             conflict = publication.startswith(CONFLICT_REBASE_PREFIX)
             if conflict and (existing := tx.repair_decision(repo=repo, publication=publication)):
                 if (
-                    not facts.get("conflict_selection") or json.loads(existing.facts).get("conflict_selection") is not None
+                    not facts.get("conflict_selection")
+                    or (json.loads(existing.facts).get("conflict_selection") or {}).get("kind") not in (
+                        None, "review_repair_v1",
+                    )
                     or decision["action"] != "enqueue_repair" or validated_base_sha != base_sha
                     or not self._replace_unsent_legacy_conflict(tx, snapshot, record)
                 ):
