@@ -778,6 +778,19 @@ def applied_chart(bundle: Bundle, reference: dict[str, str]) -> StateChart:
     )
 
 
+def review_turn_slot(phase: str, turn: StateChart | None, baseline: StateChart | None) -> str:
+    """Select the same review stage for live intake and recorded decision replay."""
+    if phase in {"review_offer", "review_offer_grant"} or turn is None:
+        return "turn"
+    if turn.entries == ("admit_offer",) or (
+        baseline is not None
+        and baseline.arity == 3
+        and (turn.name, turn.digest) == (baseline.name, baseline.digest)
+    ):
+        return "turn_baseline"
+    return "turn"
+
+
 def active_manifest(instance: Path) -> str | None:
     """Which bundles the instance points at now: what a bound job compares to notice a new revision."""
     pointers = sorted((instance / "bundles" / "active").glob("*.json"))

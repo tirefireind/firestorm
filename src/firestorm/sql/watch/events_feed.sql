@@ -50,7 +50,7 @@ SELECT
 -- name: feed-sweep-traces?
 -- Keep replay receipts linked to their sweep, but requests are not activity by themselves.
 SELECT MIN(id) AS first_trace, MAX(id) AS last_trace,
-       MAX(chart <> 'supervisor_follow') AS has_activity
+       MAX(chart NOT IN ('supervisor_follow', 'review_reactor')) AS has_activity
 FROM decision_chart_trace WHERE watch_id = :watch_id AND id > :trace_id;
 
 -- name: feed-sweep-changed?
@@ -211,7 +211,7 @@ WITH feed AS (
         'decision:' || d.id, d.observed_at, d.watch_id, 'decision', 'decision_chart_trace',
         '$0 ' || d.chart || ' · ' || d.entity_key || ' · ' || d.exit_kind || COALESCE(' / ' || NULLIF(d.effect, ''), ''),
         NULL, CASE WHEN d.entity_key LIKE 'pr:%' THEN CAST(substr(d.entity_key, 4) AS INTEGER) END,
-        d.chart = 'supervisor_follow' OR d.exit_kind = 'out_of_scope' OR d.effect = 'observe',
+        d.chart IN ('supervisor_follow', 'review_reactor') OR d.exit_kind = 'out_of_scope' OR d.effect = 'observe',
         json_insert(
             COALESCE((SELECT json_group_array('policy:' || d.chart || ':' || value) FROM json_each(d.path)), '[]'),
             '$[#]', d.chart, '$[#]', d.entity_key, '$[#]', 'effect:' || d.effect,

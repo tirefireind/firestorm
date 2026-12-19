@@ -2,17 +2,19 @@
 
 import json
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from test_supervise import Rig
-from watch_rig import TRUNK, pull
+from watch_rig import NOW, TRUNK, pull
 
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.review_report import validate_report
 from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _register_applied_jobs
 from firestorm.events_view import EventFilters, read_events
+from firestorm.statechart import DEFS
 
 _ALWAYS = ["correctness_and_races", "reward_hack_and_tests"]
 _STORMFILE = """
@@ -31,8 +33,20 @@ storm.apply([storm.flowset(name = "reviews", flows = [target], triggers = [trigg
 """
 
 
-def _bundle(tmp_path, *, target="review_panel", options="", model='storm.model("openai/gpt-6.1-terra", tier = "fast")'):
+def _bundle(
+    tmp_path,
+    *,
+    target="review_panel",
+    options="",
+    model='storm.model("openai/gpt-6.1-terra", tier = "fast")',
+    reactor=None,
+):
     (tmp_path / "local.md.j2").write_text("A custom reviewer for PR {{ pr }}.")
+    if reactor is not None:
+        (tmp_path / "reactor.star").write_text(
+            'load("//projects/firestorm/defs:review_reactor.star", "review_reactor")\n\n' + reactor
+        )
+        options = ", ".join(filter(None, [options, 'reactor = storm.function(":reactor.star", "reactor")']))
     stormfile = tmp_path / "Stormfile"
     stormfile.write_text(_STORMFILE.format(target=target, options=options, model=model))
     return build_stormfile(stormfile)
@@ -600,13 +614,20 @@ def test_review_publication_respects_pinned_and_live_dry_run(tmp_path: Path, ini
         assert finished.state == "posted"
 
 
+@pytest.mark.parametrize("action", ["release", "wait"])
 @pytest.mark.parametrize("patch_changed", [False, True])
-def test_held_panel_only_replays_while_pinned_patch_applies(tmp_path: Path, patch_changed: bool) -> None:
+def test_held_panel_only_replays_while_pinned_patch_applies(tmp_path: Path, patch_changed: bool, action: str) -> None:
     rig = Rig(tmp_path)
     bundle = _bundle(
         tmp_path,
         options='slots = 1, lenses = [review_lens("logic", "Check logic", critic)], '
         'dry_run = storm.param("dry-run", "bool", False)',
+        reactor=f'''
+def reactor(phase, facts):
+    if phase == "held" and facts["workflow_run_id"] and facts["verdict"] == "approve":
+        return "{action}"
+    return review_reactor(phase, facts)
+''',
     )
     watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
     rig.tick(0, watch)
@@ -616,12 +637,23 @@ def test_held_panel_only_replays_while_pinned_patch_applies(tmp_path: Path, patc
     assert not watch.config.dry_run
 
     rig.web.set_tunable_overrides(
-        "matrix", bundle.manifest["params"], {"dry-run": True}, updated_by="tester", reason="Hold publication",
+        "matrix",
+        bundle.manifest["params"],
+        {"dry-run": True},
+        updated_by="tester",
+        reason="Hold publication",
     )
     watch = rig.make("matrix")
     rig.web.record_pr_review(
-        command_id=f"report:{activation}", activation_id=activation, pr=pr.number, head_sha=pr.head_sha,
-        verdict="no_verdict", body="Report.", summary="Report.", checks=[], report=_report("logic"),
+        command_id=f"report:{activation}",
+        activation_id=activation,
+        pr=pr.number,
+        head_sha=pr.head_sha,
+        verdict="no_verdict",
+        body="Report.",
+        summary="Report.",
+        checks=[],
+        report=_report("logic"),
     )
     rig.tick(6, watch)
     assert watch.work.workflows.run(pr).state == "held"
@@ -634,12 +666,19 @@ def test_held_panel_only_replays_while_pinned_patch_applies(tmp_path: Path, patc
     rig.forgejo.pulls[pr.number] = moved
     rig.web.reset_tunable_override("matrix", "dry-run")
     watch = rig.make("matrix")
-    rig.tick(12, watch)
+    tick = rig.tick(12, watch)
+    assert tick["sweep"]["reason"] == "trigger:test"
+    assert "fault" not in tick
 
     fresh = watch.work.workflows.run(moved)
     if not patch_changed:
-        [posted] = rig.forgejo.posted
-        assert posted["event"] == "APPROVED" and fresh.id == original.id and fresh.state == "posted"
+        assert fresh.id == original.id
+        if action == "release":
+            [posted] = rig.forgejo.posted
+            assert posted["event"] == "APPROVED" and fresh.state == "posted"
+        else:
+            assert not rig.forgejo.posted and fresh.state == "held"
+        assert rig.runners.launched == [launch]
         return
     stale = rig.dispatch.watches.q.workflow_run_by_id(id=original.id)
     assert stale.state == "stale" and json.loads(stale.result_json)["cancellation_reason"] == "patch_changed"
@@ -647,6 +686,103 @@ def test_held_panel_only_replays_while_pinned_patch_applies(tmp_path: Path, patc
     [_, replacement] = rig.runners.launched
     assert replacement["activation_id"] != activation
     assert (fresh.head_sha, fresh.base_sha, fresh.state) == (pr.head_sha, moved.base_sha, "running")
+
+
+def test_unselected_required_lens_has_no_deadline_until_selected(tmp_path: Path) -> None:
+    source = DEFS.joinpath("review_sweep.star").read_text()
+    (tmp_path / "sweep.star").write_text(source.replace("facts.candidates)", "facts.candidates[:1])"))
+    rig = Rig(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        options='slots = 2, lenses = [review_lens("logic", "Check logic", critic), '
+        'review_lens("tests", "Check tests", critic, deadline = duration.minutes(1))], '
+        'decisions = {"review_sweep": storm.machine_ref(":sweep.star", "review_sweep")}',
+    )
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.tick(0, watch)
+    run = watch.work.workflows.run(pr)
+    q = rig.dispatch.watches.q
+    [effect] = list(q.workflow_effects(run_id=run.id))
+    assert effect.future_key == "logic"
+    assert len(rig.runners.launched) == 1
+
+    # Over one full 'tests' deadline later, it can still be selected and start.
+    # The first lens is running and is no longer an offer.
+    watch = rig.make(watch.job_id)
+    rig.tick(65, watch)
+    assert watch.work.workflows.run(pr).id == run.id
+    assert len(rig.runners.launched) == 2
+    tests = q.workflow_effect(run_id=run.id, future_key="tests")
+    assert tests.expires_at == (NOW + timedelta(seconds=125)).isoformat()
+    assert q.workflow_effect(run_id=run.id, future_key="logic").expires_at == effect.expires_at
+
+
+@pytest.mark.parametrize("on_time", [True, False], ids=["before-deadline", "at-deadline"])
+def test_panel_report_deadline_uses_receipt_time_when_delivery_is_deferred(tmp_path: Path, on_time: bool) -> None:
+    rig = Rig(tmp_path)
+    options = 'slots = 1, lenses = [review_lens("logic", "Check logic", critic, deadline = duration.minutes(1))]'
+    bundle = _bundle(
+        tmp_path,
+        options=options,
+        reactor="""
+def reactor(phase, facts):
+    if phase == "collect" and facts["reported"] and not facts["expired"]:
+        return "inspect_runner"
+    return review_reactor(phase, facts)
+""",
+    )
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    activation = launch["activation_id"]
+    original = watch.work.workflows.run(pr)
+    rig.web.record_pr_review(
+        command_id=f"report:{activation}",
+        activation_id=activation,
+        pr=pr.number,
+        head_sha=pr.head_sha,
+        verdict="no_verdict",
+        body="Report.",
+        summary="Report.",
+        checks=[],
+        report=_report("logic"),
+    )
+    # Submissions use the database clock; align the durable receipt with the rig's test clock.
+    received_at = NOW + timedelta(seconds=5 if on_time else 60)
+    with rig.web.db:
+        rig.web.db.execute(
+            "UPDATE pr_review_submission SET created_at = ? WHERE activation_id = ?",
+            (received_at.replace(tzinfo=None).isoformat(sep=" "), activation),
+        )
+    if on_time:
+        rig.runners.summaries[activation]["budget"]["state"] = "exhausted"
+        tick = rig.tick(6, watch)
+        assert "fault" not in tick and tick["collected"] == []
+        assert activation in rig.runners.stopped
+
+    tick = rig.tick(62, watch)
+    assert tick["sweep"]["reason"] == "trigger:test" and "fault" not in tick
+    assert not rig.forgejo.posted and rig.runners.launched == [launch]
+    run = watch.work.workflows.run(pr)
+    assert run.id == original.id
+    if not on_time:
+        [expired] = tick["collected"]
+        assert (expired["activation_id"], expired["state"], run.state) == (activation, "expired", "no_verdict")
+        return
+    assert tick["collected"] == [] and run.state == "running"
+    assert rig.dispatch.watches.case(activation).state == "running"
+
+    # The same on-time report is still deliverable after the runner exits and the deadline passes.
+    bundle = _bundle(tmp_path, options=options)
+    install(bundle, rig.runners.root, environ={"FIRESTORM_AUTHOR_TOKEN": "author-secret"})
+    _register_applied_jobs(rig.web, rig.runners.root)
+    watch = rig.make("matrix")
+    [collected] = rig.tick(63, watch)["collected"]
+    assert (collected["activation_id"], collected["state"]) == (activation, "reported")
+    run = watch.work.workflows.run(pr)
+    assert (run.id, run.state) == (original.id, "posted")
+    rig.tick(64, watch)
+    assert [review["event"] for review in rig.forgejo.posted] == ["APPROVED"]
 
 
 def test_applied_panel_keeps_in_flight_review_on_clean_integration_head(tmp_path: Path, monkeypatch) -> None:

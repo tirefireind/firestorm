@@ -31,6 +31,9 @@ def applied(tmp_path_factory):
             assert hooks.setdefault(key, reference) == reference
     assert hooks.keys() == {
         ("review", "turn"),
+        ("review", "turn_baseline"),
+        ("review", "turn_compat"),
+        ("review", "review_sweep"),
         ("review", "landing"),
         ("review", "review_status"),
         ("review", "verdicts_at_head"),

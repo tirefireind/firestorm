@@ -6,12 +6,17 @@ import io
 import json
 import math
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
-from test_watch_service import Rig, register_chat
+from test_watch_service import Rig, apply_standing_review, register_chat
 from watch_rig import NOW, pull, sha
 
+from firestorm.bundles.replay import replay_bundle
 from firestorm.watch import finding_similarity as similarity
+from firestorm.watch.forgejo import ForgejoError
+from firestorm.watch.review_publication import PUBLICATION, compatibility_policy
+from firestorm.watch.review_publication import load as load_publication
 
 REPO = "https://forge/o/r"
 PR = 31
@@ -49,7 +54,15 @@ def test_extracts_blockers_without_review_boilerplate():
 
 
 @pytest.mark.parametrize(
-    "footer", ["**Checks:**", "Checks:", "### Non-blocking P2/P3", "<sub>signature", "<!-- firestorm-workflow:run -->"]
+    "footer",
+    [
+        "**Checks:**",
+        "Checks:",
+        "### Non-blocking P2/P3",
+        "<sub>signature",
+        "<!-- firestorm-workflow:run -->",
+        "<!-- firestorm-critic:run -->",
+    ],
 )
 def test_findings_stop_at_each_kind_of_footer(footer):
     [finding] = similarity.extract_findings(f"{body(PRIOR)}\n\n{footer}\n- **P1** Common boilerplate")
@@ -164,7 +177,7 @@ def test_repeat_is_not_posted_or_routed_and_escalates_once(tmp_path, monkeypatch
     work = rig.service.work
     work.finding_embeddings = None
     assert (
-        work._post(cases.case(activation), rig.web.pr_review_for_activation(activation), NOW)["state"]
+        work._post(cases.case(activation), rig.web.pr_review_for_activation(activation), NOW)[1]["state"]
         == "duplicate_finding"
     )
     assert rig.web.list_consultations(job_id="change-team") == [consult]
@@ -225,7 +238,6 @@ def test_workflow_publication_checks_new_findings_and_recovers_already_posted_on
         work.workflows._post(
             run,
             current,
-            rig.forgejo.reviews(PR),
             {
                 "result": {"verdict": "request_changes", "summary": "A blocker", "body": text},
                 "publish": True,
@@ -249,3 +261,170 @@ def test_workflow_publication_checks_new_findings_and_recovers_already_posted_on
     assert publish(run_at(current, "second"), body(CANDIDATE)) == "duplicate_finding"
     assert len(rig.forgejo.posted) == 1
     assert len(rig.web.list_consultations()) == 1
+
+
+@pytest.mark.parametrize("receipt_state", ["live", "dismissed", "superseded"])
+def test_ambiguous_critic_post_replays_the_original_ordered_effects(tmp_path, monkeypatch, receipt_state):
+    pr = pull(PR)
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(
+        tmp_path,
+        publication_policy="""
+load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+def publication(phase, facts):
+    if phase == "settle" and facts["receipt_live"]:
+        return ["repair", "status", "answer"]
+    return review_publication(phase, facts)
+""",
+    )
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    old_pin = rig.service.bound.manifest_id
+    rig.submit(activation)
+    post, reviews = rig.forgejo.post_review, rig.forgejo.reviews
+    lost = []
+
+    def post_then_timeout(*args, **kw):
+        lost.append(post(*args, **kw))
+        raise ForgejoError("timeout awaiting POST acknowledgement")
+
+    monkeypatch.setattr(rig.forgejo, "post_review", post_then_timeout)
+    assert rig.tick(10)["collected"][0]["state"] == "running"
+    [ack] = lost
+
+    # Restart under an alternate pin. An empty (or unavailable) review read is not permission to retry.
+    apply_standing_review(
+        tmp_path,
+        publication_policy="""
+def publication(phase, facts):
+    if phase == "settle":
+        return []
+    return {"action": "finish", "state": "withheld"}
+""",
+    )
+    rig.service = rig.make_service("cl-review")
+
+    def unavailable(_pr):
+        raise ForgejoError("GET reviews unavailable", status=503)
+
+    monkeypatch.setattr(rig.forgejo, "reviews", unavailable)
+    assert rig.tick(20)["collected"][0]["state"] == "running"
+    monkeypatch.setattr(rig.forgejo, "reviews", lambda _pr: [])
+    assert rig.tick(25)["collected"][0]["state"] == "running"
+    assert rig.service.bound.manifest_id != old_pin
+    assert len(rig.forgejo.posted) == 1
+
+    calls = []
+    work = rig.service.work
+
+    def observe(obj, name, effect):
+        original = getattr(obj, name)
+
+        def call(*args, **kw):
+            calls.append(effect)
+            return original(*args, **kw)
+
+        monkeypatch.setattr(obj, name, call)
+
+    observe(work.repairs, "route", "repair")
+    observe(work, "_status_after_verdict", "status")
+    observe(work, "_answer", "answer")
+    native = [replace(ack, dismissed=receipt_state == "dismissed")]
+    if receipt_state == "superseded":
+        native.append(replace(ack, id=ack.id + 1, state="REQUEST_CHANGES", body="New manual objection"))
+    monkeypatch.setattr(rig.forgejo, "reviews", lambda number: native if number == PR else reviews(number))
+    # A marker observed at the deadline wins over the unresolved outcome.
+    outcome = rig.tick(910)["collected"][0]
+    assert (outcome["state"], outcome["review_id"]) == ("posted", ack.id)
+    assert calls == (["repair", "status", "answer"] if receipt_state == "live" else ["answer"])
+    assert len(rig.forgejo.posted) == 1
+
+    trace = rig.dispatch.watches.q.latest_decision_trace(
+        watch_id="cl-review",
+        chart=PUBLICATION,
+        entity_key=f"publication:{activation}",
+        phase="settle",
+    )
+    facts = json.loads(trace.observation_json)["facts"]
+    alternate = load_publication(tmp_path, rig.service.bound.manifest_id, "cl-review")
+    assert trace.revision == old_pin and alternate.decide("settle", facts)[0] == []
+    shadow = replay_bundle(rig.service.bound.bundle, tmp_path, since=(NOW + timedelta(seconds=910)).isoformat())
+    [settlement] = [row for row in shadow["samples"]["outcome_changed"] if row["decision_slot"] == PUBLICATION and row["phase"] == "settle"]
+    assert settlement["before"]["result"] == calls and settlement["after"]["result"] == []
+    assert len(rig.forgejo.posted) == 1
+
+
+
+def test_unconfirmed_critic_write_releases_its_slot_without_reposting(tmp_path, monkeypatch):
+    # The legacy watch has no publication attr and uses the digest-checked policy.
+    rig = Rig(tmp_path, [pull(PR)])
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation)
+    post, calls = rig.forgejo.post_review, []
+
+    def fail_once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ForgejoError("proxy did not forward POST", status=503)
+        return post(*args, **kwargs)
+
+    monkeypatch.setattr(rig.forgejo, "post_review", fail_once)
+    assert rig.tick(10)["collected"][0]["state"] == "running"
+    assert rig.forgejo.reviews(PR) == []
+    rig.service = rig.make_service("cl-review")
+    assert rig.tick(905)["collected"][0]["state"] == "running"
+    [outcome] = rig.tick(910)["collected"]
+    assert outcome["state"] == "publication_unresolved"
+    assert "could not be confirmed" in outcome["detail"]
+    assert rig.cases()[activation]["state"] == "publication_unresolved"
+    assert not rig.service.work.running()
+
+    rig.tick(1200)
+    assert calls == [1] and not rig.forgejo.posted
+    assert len(rig.runners.launched) == 1
+
+
+def test_policy_cannot_post_a_review_after_live_head_changes(tmp_path, monkeypatch):
+    pr = pull(PR)
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(
+        tmp_path,
+        publication_policy="""
+def publication(phase, facts):
+    return {"action": "post"} if phase == "plan" else []
+""",
+    )
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation)
+    # The collector sees a valid result even without another discovery pass.
+    rig.forgejo.pulls[PR] = replace(pr, head_sha=NEXT_HEAD)
+    outcome = rig.tick(10)["collected"][0]
+    assert outcome["state"] == "failed" and "exceeds the observed authority" in outcome["detail"]
+    assert not rig.forgejo.posted
+
+
+def test_pinned_policy_can_publish_an_observed_repeat(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, [pull(PR)])
+    configure(rig, monkeypatch, score=0.84)
+    apply_standing_review(
+        tmp_path,
+        publication_policy="""
+load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+def publication(phase, facts):
+    result = review_publication(phase, facts)
+    if phase == "plan" and result["action"] == "consult_repeat":
+        return {"action": "post"}
+    return result
+""",
+    )
+    submit_next(rig, 0, body(PRIOR))
+    activation, verdict = submit_next(rig, 400, body(CANDIDATE), head=NEXT_HEAD)
+    assert verdict["state"] == "posted"
+    assert len(rig.forgejo.posted) == 2 and not rig.web.list_consultations()
+    trace = rig.dispatch.watches.q.latest_decision_trace(
+        watch_id="cl-review",
+        chart=PUBLICATION,
+        entity_key=f"publication:{activation}",
+        phase="plan",
+    )
+    facts = json.loads(trace.observation_json)["facts"]
+    assert compatibility_policy().decide("plan", facts)[0] == {"action": "consult_repeat", "match": 0}

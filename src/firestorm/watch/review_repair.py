@@ -7,20 +7,21 @@ import json
 import logging
 import os
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from firestorm import storms
 from firestorm._queries import PendingPrRepairMessagesRow
+
+from firestorm import storms
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost, record
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.pr_events import location, revision
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
-from firestorm.pr_events import location, revision
 from firestorm.store import CONFLICT_REBASE_PREFIX, Store
 from firestorm.watch import commands
 from firestorm.watch.cases import WatchStore
@@ -378,11 +379,8 @@ class ReviewRepairs:
             config.repo_key, pr.number,
         )
 
-    def wants_replay(self, now: datetime) -> bool:
+    def has_pending_work(self) -> bool:
         config = self.watch.config
-        last = self.watch.cases.last_sweep(config.id)
-        if config.dry_run or (last is not None and now - last < timedelta(seconds=15)):
-            return False
         outstanding = self.service.web_store.q.outstanding_pr_repairs_for_watch(
             repo=config.repo_key, watch_id=config.id, trigger_bound=config.trigger_bound,
         )

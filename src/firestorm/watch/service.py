@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import sqlite3
@@ -29,12 +30,14 @@ from firestorm.bundles.binding import (
     credential_reference,
     job_binding,
     resolve,
+    review_turn_slot,
     standing_job_settings,
     standing_target_for_job,
+    target_scope,
 )
 from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES, WATCH_ROLES
-from firestorm.bundles.runtime import FlowHost
+from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import DriverClient, RunnerClient
@@ -76,6 +79,7 @@ from firestorm.watch.mend import Mending
 from firestorm.watch.midden import Midden, MiddenError
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import Reviewing
+from firestorm.watch.review_reactor import REACTOR, ReviewReactor
 from firestorm.watch.review_repair import DEFAULT_REPAIR_POLICY
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.sources import EventSource
@@ -124,8 +128,13 @@ class Bound:
     target: dict[str, Any] | None = None
     bundle: Any = None
     turn_chart: StateChart | None = None
+    turn_offer_chart: StateChart | None = None
+    turn_baseline_chart: StateChart | None = None
+    turn_compat_chart: StateChart | None = None
+    review_sweep_chart: StateChart | None = None
     landing_chart: StateChart | None = None
     review_status: Callable[..., Any] | None = None
+    review_reactor: ReviewReactor | None = None
     review_verdicts: Callable[..., Any] | None = None
     on_review_verdict: Callable[..., Any] | None = None
     rebase_conflict_phase: dict[str, str] | None = None
@@ -192,6 +201,7 @@ class WatchService:
         #: scheduler. A standalone service admits for itself.
         self.scheduler = scheduler or Scheduler()
         self.own_scheduler = scheduler is None
+        self._review_offers_invalidated = False
         self.bound: Bound | None = None
         self.conversation: dict[str, Any] | None = None
         self.binding: tuple[str, ...] | None = None
@@ -428,7 +438,38 @@ class WatchService:
             policy_target = found["target"] if found else {}
         turn = policy_target.get("decisions", {}).get("turn")
         turn_chart = applied_chart(found["bundle"], turn) if turn else None
-        landing = policy_target.get("decisions", {}).get("landing") if config.kind == REVIEW and config.trigger_bound else None
+        baseline = policy_target.get("decisions", {}).get("turn_baseline") if config.kind == REVIEW else None
+        turn_baseline_chart = (
+            applied_chart(found["bundle"], baseline)
+            if baseline and baseline != turn
+            else (turn_chart if baseline else None)
+        )
+        turn_offer_chart = None
+        if config.kind == REVIEW and review_turn_slot("scope", turn_chart, turn_baseline_chart) == "turn_baseline":
+            if turn_chart.arity != 3 or turn_baseline_chart is None:
+                raise ValueError("an offer-only review turn requires the v2 ABI and a pinned turn_baseline")
+            if turn_chart is not turn_baseline_chart:
+                turn_offer_chart, turn_chart = turn_chart, turn_baseline_chart
+            if turn_chart.arity != 3 or "observe_review" not in turn_chart.entries:
+                raise ValueError("the pinned review turn_baseline must support v2 observations")
+        review_decisions = policy_target.get("decisions", {}) if config.kind == REVIEW else {}
+        compat = review_decisions.get("turn_compat")
+        turn_compat_chart = applied_chart(found["bundle"], compat) if compat else None
+        sweep = review_decisions.get("review_sweep")
+        review_sweep_chart = applied_chart(found["bundle"], sweep) if sweep else None
+        if turn_compat_chart is not None and (
+            turn_compat_chart.arity != 3 or not {"observe_review", "admit_offer"}.issubset(turn_compat_chart.entries)
+        ):
+            raise ValueError("a pinned review turn_compat must support v2 observation and admission")
+        if review_sweep_chart is not None and (
+            review_sweep_chart.arity != 1 or not {"review_sweep_turn", "select_review"}.issubset(review_sweep_chart.entries)
+        ):
+            raise ValueError("a pinned review_sweep must support sweep and selection on one facts record")
+        landing = (
+            policy_target.get("decisions", {}).get("landing")
+            if config.kind == REVIEW and config.trigger_bound
+            else None
+        )
         landing_chart = applied_chart(found["bundle"], landing) if landing else None
         review_status = review_verdicts = rebase_conflict_phase = on_review_verdict = None
         max_repairs = None
@@ -472,8 +513,14 @@ class WatchService:
             target=found["target"] if found else None,
             bundle=found["bundle"] if found else None,
             turn_chart=turn_chart,
+            turn_offer_chart=turn_offer_chart,
+            turn_baseline_chart=turn_baseline_chart,
+            turn_compat_chart=turn_compat_chart,
+            review_sweep_chart=review_sweep_chart,
             landing_chart=landing_chart,
             review_status=review_status,
+            review_reactor=ReviewReactor.bind(found["bundle"] if found else None, policy_target)
+            if config.kind == REVIEW else None,
             review_verdicts=review_verdicts,
             on_review_verdict=on_review_verdict,
             max_repairs=max_repairs,
@@ -493,6 +540,10 @@ class WatchService:
         role = INTERACTIVE_IMPLEMENTER if config.interactive else (config.role or HEAD)
         declaration = (found or {}).get("roles", {}).get(role, {}).get("mailbox", {})
         self.store.mailbox.configure(config.id, {**declaration, "primary_role": role})
+        if isinstance(self.work, Reviewing):
+            # Only a sweep under the new binding may offer these reviews again.
+            self._review_offers_invalidated |= self.backlog
+            self.scheduler.withdraw(self.job_id)
         self.work, self.source, self.binding, self.bound = work, source, config.binding, bound
 
     def _actions_manifest(
@@ -574,36 +625,37 @@ class WatchService:
             return result
         self._settled_primes.clear()
         reviewing = isinstance(self.work, Reviewing)
-        reason, triggers, webhook_pulls = None, (), frozenset()
+        allocation_changed = self.config.allocation != old_allocation
+        bundle_changed = self.bound.manifest_id != old_manifest
         pulls, observation_error = None, None
         if reviewing:
-            # On an already-due sweep, fence the observed revision before even reading a report
-            # or deciding that the old reviewer has timed out. Reuse this poll for scheduling.
-            reason, triggers, webhook_pulls = await self._due(now, freed=bool(stopped))
-            if reason or self.bound.manifest_id != old_manifest:
-                try:
-                    pulls, result["collected"] = await self.work.observe(
-                        now, partial(self.source.poll, None, now), hinted_pulls=webhook_pulls,
-                    )
-                except (ForgejoError, CheckoutError) as exc:
-                    observation_error = exc
-        result["collected"] += await self._collect(now)
-        if self.conversation and state == "running":
-            self._retire_finished_conversation(now)
-        fired, needs_head = self.web_store.fire_due_agent_wakes(self.job_id, now)
-        if fired:
-            result["agent_wakes_fired"] = fired
-        self._observe_prime_duty(now, "unknown")
-        if reason is None and (not reviewing or result["collected"]):
-            reason, triggers, webhook_pulls = await self._due(now, freed=bool(result["collected"]))
-        if reason is None and needs_head and (self.job_id, "head") not in self.scheduler.waiting:
-            reason = "scheduled_wake"
-        if reason is None and stopped and self.conversation and state != DONE:
-            reason = "runner_retired"  # A reopen may have arrived while the old Pi session was compacting.
-        if reason is None and self.config.allocation != old_allocation:
-            reason = "allocation_changed"
-        if reason is None and self.bound.manifest_id != old_manifest:
-            reason = "bundle_changed"
+            try:
+                reason, triggers, webhook_pulls, pulls, observation_error = await self._review_tick(
+                    now,
+                    result,
+                    stopped=bool(stopped),
+                    allocation_changed=allocation_changed,
+                    bundle_changed=bundle_changed,
+                )
+            except FlowError as exc:
+                self._withdraw()
+                self._review_fault(now, result, exc)
+                return result
+        else:
+            result["collected"] = await self._collect(now)
+            if self.conversation and state == "running":
+                self._retire_finished_conversation(now)
+            needs_head = self._fire_wakes(now, result)
+            self._observe_prime_duty(now, "unknown")
+            reason, triggers, _ = await self._due(now, freed=bool(result["collected"]))
+            if reason is None and needs_head and (self.job_id, "head") not in self.scheduler.waiting:
+                reason = "scheduled_wake"
+            if reason is None and stopped and self.conversation and state != DONE:
+                reason = "runner_retired"  # A reopen may have arrived while the old Pi session was compacting.
+            if reason is None and allocation_changed:
+                reason = "allocation_changed"
+            if reason is None and bundle_changed:
+                reason = "bundle_changed"
         if reason:
             watermark = self.store.sweep_watermark()
             summary: dict[str, Any] = {"reason": reason, "open": 0, "dispatched": [], "error": None}
@@ -617,10 +669,17 @@ class WatchService:
                     )
                     result["collected"] += retired
                 # Before the sweep, so it reads the turn a release just changed.
-                released = self.work.release(now)
+                if reviewing:
+                    choose = partial(
+                        self._review_choice, now, result, self.bound.review_reactor, "held", allowed=["release", "wait"]
+                    )
+                    released = self.work.release(now, choose)
+                else:
+                    released = self.work.release(now)
                 result["collected"] += released
                 if reviewing:
-                    await self.work.sweep(now, summary, pulls=pulls)
+                    await self.work.sweep(now, summary, pulls=pulls, choose_held=choose)
+                    self._review_offers_invalidated = False
                 elif self.source is None:
                     await self.work.sweep(now, summary)
                 else:
@@ -637,7 +696,7 @@ class WatchService:
             self.store.record_sweep(
                 self.config.id,
                 reason=reason,
-                error=summary["error"] or self.fault,
+                error=summary["error"] or result.get("fault"),
                 now=now,
                 watermark=watermark,
                 triggers=triggers,
@@ -654,6 +713,126 @@ class WatchService:
             elif started:
                 result["started"] = started
         return result
+
+    def _fire_wakes(self, now: datetime, result: dict[str, Any]) -> bool:
+        fired, needs_head = self.web_store.fire_due_agent_wakes(self.job_id, now)
+        if fired:
+            result["agent_wakes_fired"] = fired
+        return needs_head
+
+    def _review_schedule_facts(
+        self,
+        now: datetime,
+        *,
+        freed: bool,
+        triggers: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        last = self.store.last_sweep(self.job_id)
+        clock = self.store.q.workflow_replay_clock(watch_id=self.job_id).next_at
+        wakes = self.web_store.q.due_agent_wakes(job_id=self.job_id, now=now.astimezone(timezone.utc).isoformat())
+        return {
+            "triggers": [{key: t[key] for key in ("id", "source", "retry")} for t in triggers],
+            "trigger_bound": self.config.trigger_bound,
+            "webhook_events": list(self.config.webhook_events),
+            "sweep_age": math.floor((now - last).total_seconds()) if last is not None else None,
+            "interval": self.config.interval_seconds,
+            "workflow_replay_in": math.ceil((datetime.fromisoformat(clock) - now).total_seconds())
+            if clock
+            else (0 if clock == "" else None),
+            "dry_run": self.config.dry_run,
+            "repair_pending": self.work.repairs.has_pending_work(),
+            "agent_wakes_due": wakes.fetchone() is not None,
+            "freed": freed,
+            "backlog": self.backlog,
+            "offers_invalidated": self._review_offers_invalidated,
+        }
+
+    async def _review_tick(
+        self,
+        now: datetime,
+        result: dict[str, Any],
+        *,
+        stopped: bool,
+        allocation_changed: bool,
+        bundle_changed: bool,
+    ) -> tuple[str | None, tuple[str, ...], frozenset[int], list[PullRequest] | None, Exception | None]:
+        reactor = self.bound.review_reactor
+        pending = self.web_store.watch_triggers(self.job_id)
+        try:
+            plan = self._review_decision(
+                now,
+                reactor,
+                "before_collect",
+                self._review_schedule_facts(now, freed=stopped, triggers=pending),
+            )
+        except FlowError:
+            # A bad schedule must not strand exhausted runners. Fence before
+            # reading results, but do not authorize any discretionary effect.
+            try:
+                _, result["collected"] = await self.work.observe(now, partial(self.source.poll, None, now))
+            except (ForgejoError, CheckoutError):
+                pass
+            else:
+                await self._collect_reviews(now, None, result)
+            raise
+        reason, triggers, dropped = plan["reason"], tuple(plan["triggers"]), plan["drop_triggers"]
+        webhook_pulls = self._take_review_triggers(pending, triggers, dropped)
+        pulls, observation_error = None, None
+        if reason or bundle_changed:
+            # A due sweep or a changed bundle must fence the observed revision before report reads
+            # or timeouts, regardless of what the reactor chooses to do with that report.
+            try:
+                pulls, result["collected"] = await self.work.observe(
+                    now, partial(self.source.poll, None, now), hinted_pulls=webhook_pulls,
+                )
+            except (ForgejoError, CheckoutError) as exc:
+                observation_error = exc
+        needs_head = False
+        for effect in plan["effects"]:
+            if effect == "collect" and observation_error is None:
+                await self._collect_reviews(now, reactor, result)
+            elif effect == "fire_wakes":
+                needs_head = self._fire_wakes(now, result)
+        self._observe_prime_duty(now, "unknown")
+        # A collection can free a slot or make a flow runnable within the same tick.
+        if not reason:
+            deferred = [t for t in pending if t["id"] not in dropped]
+            plan = self._review_decision(
+                now,
+                reactor,
+                "after_collect",
+                {
+                    **self._review_schedule_facts(now, freed=bool(result["collected"]), triggers=deferred),
+                    "wake_needs_head": needs_head,
+                    "head_waiting": (self.job_id, "head") in self.scheduler.waiting,
+                    "allocation_changed": allocation_changed,
+                    "bundle_changed": bundle_changed,
+                },
+            )
+            reason, triggers = plan["reason"], tuple(plan["triggers"])
+            webhook_pulls = self._take_review_triggers(deferred, triggers, plan["drop_triggers"])
+            if triggers:
+                # The bundle fence may have polled while these triggers were still pending
+                # and able to coalesce. Sweep from a new observation after taking them.
+                pulls, observation_error = None, None
+        if observation_error is not None and not reason:
+            raise FlowError(str(observation_error))
+        return reason, triggers, webhook_pulls, pulls, observation_error
+
+    def _take_review_triggers(
+        self, pending: list[dict[str, Any]], selected: tuple[str, ...], dropped: list[str]
+    ) -> frozenset[int]:
+        taken = [t for t in pending if t["id"] in selected]
+        # Native ingress names pulls to observe, not cases to retire or retry.
+        retries = {item for t in taken if not t["source"].startswith(INGRESS_TRIGGER_PREFIX) for item in t["retry"]}
+        for item in sorted(retries):
+            self.work.retire(item)
+        # Close the selected batch before polling so a request during collection
+        # cannot coalesce into a sweep that has already observed the forge.
+        self.web_store.consume_watch_triggers(self.job_id, taken, dropped=tuple(dropped))
+        return frozenset(
+            item for t in taken if t["source"].startswith(INGRESS_TRIGGER_PREFIX) for item in t["retry"]
+        )
 
     def _retire_finished_conversation(self, now: datetime) -> None:
         """Close through the normal conversation path, only after the runner has durably parked."""
@@ -778,9 +957,6 @@ class WatchService:
             return "startup", (), frozenset()
         if self.config.interval_seconds and now - last >= timedelta(seconds=self.config.interval_seconds):
             return "interval", (), frozenset()
-        wants_replay = getattr(self.work, "wants_replay", None)
-        if wants_replay and wants_replay(now, freed=freed):
-            return "flow_replay", (), frozenset()
         # A slot freed while this job had work waiting: read the forge again before it starts.
         if self.backlog and freed:
             return "slot_freed", (), frozenset()
@@ -1246,6 +1422,188 @@ class WatchService:
 
     # -- collecting ---------------------------------------------------------
 
+    def _review_fault(self, now: datetime, result: dict[str, Any], exc: FlowError) -> None:
+        result["fault"] = str(exc)[:300]
+        self.store.record_error(self.job_id, result["fault"], now)
+
+    def _review_decision(
+        self,
+        now: datetime,
+        reactor: ReviewReactor,
+        phase: str,
+        facts: dict[str, Any],
+        *,
+        allowed: list[str] | None = None,
+        activation_id: str | None = None,
+    ) -> dict[str, Any]:
+        outcome = reactor.evaluate(phase, facts, allowed)
+        activation_id = activation_id or facts.get("activation_id")
+        if activation_id:
+            entity = f"activation:{activation_id}"
+        elif run_id := facts.get("workflow_run_id"):
+            entity = f"workflow:{run_id}"
+        else:
+            entity = "watch"
+        target = self.bound.target or {}
+        self.store.record_decision(
+            self.job_id,
+            entity,
+            reactor.policy["manifest_id"],
+            reactor.trace(phase, facts, allowed, outcome),
+            now,
+            phase=phase,
+            decision_slot=REACTOR,
+            invoked_from=target.get("invoked_from"),
+            target_scope=target_scope(target),
+        )
+        return outcome
+
+    def _review_choice(
+        self,
+        now: datetime,
+        result: dict[str, Any],
+        reactor: ReviewReactor,
+        phase: str,
+        facts: dict[str, Any],
+        allowed: list[str],
+        *,
+        activation_id: str | None = None,
+    ) -> str | None:
+        try:
+            return self._review_decision(now, reactor, phase, facts, allowed=allowed, activation_id=activation_id)["action"]
+        except FlowError as exc:
+            self._review_fault(now, result, exc)
+            return None
+
+    async def _collect_reviews(self, now: datetime, reactor: ReviewReactor | None, result: dict[str, Any]) -> None:
+        finished = result["collected"]
+        for case in self.work.running():
+            sid = case.activation_id
+            inactive = self.work.workflows.inactive_reason(sid)
+            answer = self.work.result(sid)
+            expired = self.work.workflows.expired(sid, now, received_at=answer.get("created_at") if answer else None)
+            if inactive:
+                allowed = ["retire"]
+            else:
+                allowed = ["expire"] if expired else ["inspect_runner", "wait"]
+                if answer:
+                    allowed.append("deliver")
+            action = (
+                self._review_choice(
+                    now,
+                    result,
+                    reactor,
+                    "collect",
+                    {
+                        "inactive": inactive,
+                        "reported": bool(answer),
+                        "expired": expired,
+                    },
+                    allowed,
+                    activation_id=sid,
+                )
+                if reactor is not None
+                else None
+            )
+            if action == "retire":
+                finished.append(await self.work.retire_inactive(case, now, inactive))
+            elif action == "deliver":
+                finished.append(await self.work.deliver(case, answer, now))
+            elif action == "expire":
+                finished.append(await self.work.expire(case, now))
+            else:
+                runner_policy = reactor if action == "inspect_runner" else None
+                if outcome := await self._inspect_review_runner(case, now, runner_policy, result, reported=bool(answer)):
+                    finished.append(outcome)
+
+    async def _inspect_review_runner(
+        self,
+        case: Any,
+        now: datetime,
+        reactor: ReviewReactor | None,
+        result: dict[str, Any],
+        *,
+        reported: bool,
+    ) -> dict | None:
+        sid = case.activation_id
+        socket = self.instance_root / "driver" / sid / "driver.sock"
+        past_grace = now - datetime.fromisoformat(case.started_at) > STARTUP_GRACE
+        try:
+            summary = await asyncio.wait_for(self.driver(socket).summary(), timeout=5)
+        except (OSError, RuntimeError, TimeoutError):
+            if reactor is None or reported or self.work.result(sid):
+                return None
+            action = self._review_choice(
+                now,
+                result,
+                reactor,
+                "runner",
+                {"present": False, "past_startup_grace": past_grace},
+                ["wait", "abandon_missing"] if past_grace else ["wait"],
+                activation_id=sid,
+            )
+            if action == "abandon_missing":
+                return await self.work.abandoned(case, now, f"runner is gone without {self.work.owed}")
+            return None
+        self.audit.alias(sid, summary.get("agent_name"), now)
+        budget_reached = summary["budget"]["state"] != "within"
+        if reported or self.work.result(sid):  # A report may have arrived during the driver read.
+            if budget_reached:
+                # Stop the runner, not the review. Keep the report pending for a later
+                # delivery decision and retain its lease until the case closes normally.
+                await self.stop(sid)
+            return None
+        action = None
+        if reactor is not None:
+            sequence, queued = self._continuations(sid, summary)
+            already_queued = f"continue:{sid}:{sequence}" in queued
+            max_nudges = self.config.max_nudges
+            never_started = _never_started(summary)
+            allowed = ["abandon_budget"] if budget_reached else ["wait"]
+            if not budget_reached and never_started and past_grace:
+                allowed.append("restart")
+            if not budget_reached and sequence and not already_queued:
+                allowed.append("abandon_settled")
+                if len(queued) < max_nudges:
+                    allowed.append("continue")
+            action = self._review_choice(
+                now,
+                result,
+                reactor,
+                "runner",
+                {
+                    "present": True,
+                    "past_startup_grace": past_grace,
+                    "never_started": never_started,
+                    "budget_reached": budget_reached,
+                    "settled_sequence": sequence,
+                    "continuation_queued": already_queued,
+                    "continuations": len(queued),
+                    "max_nudges": max_nudges,
+                },
+                allowed,
+                activation_id=sid,
+            )
+        # Waiting and invalid decisions are not leases on an exhausted runner.
+        if budget_reached:
+            return await self.work.abandoned(case, now, f"activation budget reached without {self.work.owed}")
+        if action == "restart":
+            await self._restart_activation(sid, summary, socket)
+        elif action == "abandon_settled":
+            return await self.work.abandoned(
+                case, now, f"settled {len(queued) + 1} times without submitting {self.work.owed}"
+            )
+        elif action == "continue":
+            self.web_store.queue_continuation(sid, sequence)
+        return None
+
+    def _continuations(self, sid: str, summary: dict[str, Any]) -> tuple[int | None, list[str]]:
+        if summary["agent_phase"] == "settled" and not summary["is_streaming"]:
+            sequence = self.web_store.undriven_settled_sequence(sid, summary["last_sequence"])
+            if sequence:
+                return sequence, self.web_store.continuation_commands(sid)
+        return None, []
+
     async def _collect(self, now: datetime) -> list[dict[str, Any]]:
         finished = []
         owed = self.work.owed  # what the agent was to hand back: "a verdict", "an outcome"
@@ -1263,16 +1621,9 @@ class WatchService:
             if parking and self._finish_hibernation(sid, now):
                 finished.append({"activation_id": sid, "state": "hibernated"})
                 continue
-            if isinstance(self.work, Reviewing) and (retired := await self.work.retire_inactive(case, now)):
-                finished.append(retired)
-                continue
             answer = self.work.result(sid)
             if answer:
                 finished.append(await self.work.deliver(case, answer, now))
-                continue
-            deadline = getattr(self.work, "deadline_elapsed", None)
-            if deadline and deadline(case, now):
-                finished.append(await self.work.expire(case, now))
                 continue
             socket = self.instance_root / "driver" / case.activation_id / "driver.sock"
             try:
@@ -1335,11 +1686,10 @@ class WatchService:
                     if initial_status == "accepted":
                         await self._hibernate_if_idle(case, summary, socket, now)
                 continue  # Settled is waiting: a head is woken by what it is told, never nudged.
-            elif summary["agent_phase"] == "settled" and not summary["is_streaming"]:
-                sequence = self.web_store.undriven_settled_sequence(case.activation_id, summary["last_sequence"])
+            else:
+                sequence, queued = self._continuations(sid, summary)
                 if not sequence:
                     continue
-                queued = self.web_store.continuation_commands(case.activation_id)
                 if f"continue:{case.activation_id}:{sequence}" in queued:
                     continue
                 if len(queued) >= self.config.max_nudges:

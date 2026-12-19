@@ -5,9 +5,9 @@ by the same hermetic Starlark builder as `check`. It never installs a bundle, re
 constructs a watch service, fetches forge facts, or executes an actor/effect. SQLite is opened
 read-only, with no migrations. Old traces without snapshots are reported as unavailable.
 
-Each observation is evaluated independently against candidate code/machines using its recorded
-facts and effective policy/prior_state. This is not a simulation of counterfactual candidate
-attribute tunings or evolving state: one candidate result never becomes the next input.
+Decisions use recorded facts and effective policy/prior_state. Review selection can
+resume a candidate sweep through recorded reads; no replay simulates counterfactual
+attribute tunings, new effects, or evolving durable state.
 """
 
 from __future__ import annotations
@@ -19,10 +19,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import starlark
 from firestorm._queries import Queries as ConsoleQueries
 from firestorm._watch_queries import Queries
 
-from firestorm.bundles.binding import CATCH_UP_V2, adapter, applied_chart, target_scope
+from firestorm.bundles.binding import CATCH_UP_V2, adapter, applied_chart, review_turn_slot, target_scope
 from firestorm.bundles.follow import SupervisorFollow, conflict_phase
 from firestorm.bundles.manifest import Bundle, build_stormfile
 from firestorm.connections import read_only
@@ -30,9 +31,21 @@ from firestorm.projects import describe
 from firestorm.statechart import StateChart, validate_turn_result
 from firestorm.watch.commands import _project_repo_spec
 from firestorm.watch.mend_policy import EXECUTION_ENTRIES, evaluate_execution
+from firestorm.watch.policy import (
+    REVIEW_SWEEP_RECEIPT_VERSION,
+    intake_fault,
+    review_sweep_observation,
+    review_sweep_path,
+)
+from firestorm.watch.review_publication import PUBLICATION, PublicationPolicy
+from firestorm.watch.review_publication import bind as bind_publication
+from firestorm.watch.review_reactor import REACTOR, ReviewReactor
+from firestorm.watch.sources import ForgejoPulls
 
 CATEGORIES = ("unchanged", "newly_dispatched", "newly_suppressed", "outcome_changed")
 SAMPLE_LIMIT = 10
+_INTAKE_PHASES = {"scope", "review_grant", "review_observe", "review_observe_grant", "review_offer", "review_offer_grant"}
+_SWEEP_PHASES = {"review_sweep", "review_sweep_grant", "review_select"}
 _WINDOW = re.compile(r"([0-9]+(?:\.[0-9]+)?)(s|m|h|d|w)")
 
 
@@ -58,7 +71,7 @@ def parse_since(since: str, *, now: datetime | None = None) -> datetime:
 
 
 def _decisions(bundle: Bundle) -> tuple[
-    dict[tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow],
+    dict[tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow | ReviewReactor | PublicationPolicy],
     set[tuple[tuple[str, str] | None, str]],
 ]:
     """Bind by declared repository scope, target and slot, never a reusable machine symbol.
@@ -67,12 +80,18 @@ def _decisions(bundle: Bundle) -> tuple[
     minion. That minion may also be bound directly under its own target name.
     """
     targets: dict[str, dict[str, Any]] = {}
+    review_sources = set()
     for flowset in bundle.manifest["flowsets"]:
+        review_sources.update(
+            trigger["target"] for trigger in flowset.get("triggers", []) if trigger["source"]["kind"] == ForgejoPulls.kind
+        )
         for target in flowset["flows"]:
             if target["name"] in targets and targets[target["name"]] != target:
                 raise ValueError(f"ambiguous candidate target {target['name']!r}")
             targets[target["name"]] = target
-    by_target: dict[tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow] = {}
+    by_target: dict[
+        tuple[tuple[str, str] | None, str, str], StateChart | SupervisorFollow | ReviewReactor | PublicationPolicy
+    ] = {}
     menders: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
     for name, target in targets.items():
@@ -90,6 +109,9 @@ def _decisions(bundle: Bundle) -> tuple[
             by_target[scope, name, "follow"] = SupervisorFollow(
                 bundle, target, conflict_phase(target, targets), bundle.manifest_id
             )
+        if capability == "review" or (name in review_sources and target.get("implementation")):
+            by_target[scope, name, REACTOR] = ReviewReactor.bind(bundle, target)
+            by_target[scope, name, PUBLICATION] = bind_publication(bundle, target)
         for slot, reference in decisions.items():
             if reference.get("kind") != "machine_ref":
                 continue
@@ -97,6 +119,12 @@ def _decisions(bundle: Bundle) -> tuple[
             if key not in compiled:
                 compiled[key] = applied_chart(bundle, reference)
             by_target[scope, name, slot] = compiled[key]
+        turn = by_target.get((scope, name, "turn"))
+        if (scope, name, REACTOR) in by_target and isinstance(turn, StateChart) and turn.arity == 2:
+            key = (scope, name, "turn_compat")
+            if key not in by_target:
+                # Historical v1 bundles predate the explicit compatibility slot.
+                by_target[key] = StateChart.from_defs("review_intake_compat.star")
     return by_target, menders
 
 
@@ -104,12 +132,13 @@ class _UnavailableObservation(ValueError):
     """Recorded history cannot be evaluated faithfully by the candidate."""
 
 
-def _inputs(encoded: str) -> tuple[list[Any], str | None, dict[str, Any]]:
-    observation = json.loads(encoded)
+def _inputs(observation: dict, slot: str) -> tuple[list[Any], str | None, dict[str, Any]]:
     if isinstance(observation, dict) and observation.get("version") == 1:
         raise _UnavailableObservation("legacy snapshot did not preserve Starlark mapping order")
     if not isinstance(observation, dict) or observation.get("version") != 2:
         raise ValueError("unsupported decision observation version")
+    if slot == PUBLICATION:
+        return [observation["facts"]], None, {"result": observation["outcome"]}
     arity = observation["arity"]
     if type(arity) is not int or arity < 0:
         raise ValueError("invalid decision observation arity")
@@ -122,6 +151,53 @@ def _inputs(encoded: str) -> tuple[list[Any], str | None, dict[str, Any]]:
 def _outcome(result: dict[str, Any]) -> dict[str, Any]:
     # A changed internal traversal alone is not a behavioral difference.
     return {key: value for key, value in result.items() if key != "path"}
+
+
+def _review_selection(policy: StateChart, candidates: list[dict], observation: dict) -> dict:
+    if observation.get("sweep_receipt_version") != REVIEW_SWEEP_RECEIPT_VERSION:
+        raise _UnavailableObservation("legacy selection lacks proven sweep read provenance")
+    paths = observation["sweep_paths"]
+    offer_pulls = observation["offer_pulls"]
+    continued = set()
+    for number, path in paths.items():
+        initial, probes = path["initial"], path["probes"]
+
+        def perform(action: str) -> dict | None:
+            if action in probes:
+                return probes[action]
+            # before_review can also observe Git for the same immutable head/base pair.
+            routed = probes.get("before_review") or {}
+            if action == "probe_git" and action in routed:
+                return {action: routed[action]}
+            raise _UnavailableObservation(f"PR #{number} has no recorded {action} receipt for selection")
+
+        traces = []
+        try:
+            result, effects = review_sweep_path(policy, initial, perform, traces.append)
+        except _UnavailableObservation:
+            raise
+        except (ValueError, starlark.StarlarkError) as exc:
+            disposition = json.loads(traces[-1].observation_json)["host_disposition"]
+            return {"host_disposition": disposition, "reason": f"PR #{number}: {exc}"}
+        if result is None or result.get("action") != "observe_turn":
+            continue
+        recorded = path["continuation"]
+        # Only a replayed before_review receipt can supply the recorded preloaded
+        # checks. The helper drops them if the candidate skipped that read.
+        checks = recorded["checks"] if recorded is not None else None
+        if review_sweep_observation(initial, effects, observed_checks=checks) != recorded:
+            raise _UnavailableObservation(f"PR #{number} needs unrecorded downstream offer inputs for selection")
+        continued.add(int(number))
+
+    proposed = [offer for offer in candidates if offer_pulls[offer["key"]] in continued]
+    facts = {"candidates": proposed}
+    try:
+        result = policy.decide(facts, start="select_review")
+    except (ValueError, starlark.StarlarkError):
+        return {**facts, "host_disposition": "evaluation_error"}
+    if intake_fault(result, "select_review", facts):
+        return {**result, **facts, "host_disposition": "refused"}
+    return {**result, **facts}
 
 
 def _project_binding(instance: Path, project: str | None, web_state: Path | None) -> dict[str, Any] | None:
@@ -191,13 +267,15 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     "observed_at": row.observed_at,
                 }
                 try:
-                    args, start, before = _inputs(row.observation_json)
                     # Older v2 snapshots came exclusively from the review/mend turn
                     # recording interface, whose default slot is explicitly 'turn'.
                     observation = json.loads(row.observation_json)
                     slot = observation.get("decision_slot", "turn")
                     if not isinstance(slot, str) or not slot:
                         raise ValueError("invalid recorded decision slot")
+                    args, start, before = _inputs(observation, slot)
+                    if before.get("host_disposition") == "unavailable":
+                        raise _UnavailableObservation(f"missing recorded {observation.get('missing', 'live evidence')}")
                     # An invocation's job ID is runtime identity, not a candidate
                     # target name. Its recorded template is the structural binding.
                     target = observation.get("invoked_from", row.watch_id)
@@ -214,8 +292,26 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     key.update(decision_slot=slot, target=target,
                                target_scope=list(scope) if scope is not None else None)
                     policy = by_target.get((scope, target, slot))
+                    review_turn = (scope, target, REACTOR) in by_target and slot in {
+                        "turn", "turn_baseline", "turn_compat",
+                    }
+                    if review_turn:
+                        turn = by_target.get((scope, target, "turn"))
+                        baseline = by_target.get((scope, target, "turn_baseline"))
+                        selected = review_turn_slot(row.phase, turn, baseline)
+                        candidate = by_target.get((scope, target, selected))
+                        # A v1 candidate has no applied policy for the host compatibility slot.
+                        if slot != "turn_compat" or (candidate is not None and candidate.arity == 3):
+                            policy = candidate
+                            key["candidate_slot"] = selected
+                            if policy is None and turn is not None:
+                                raise _UnavailableObservation("candidate review turn has no pinned chart for this phase")
+                    intake = (review_turn and row.phase in _INTAKE_PHASES) or row.phase in _SWEEP_PHASES
+                    if intake and "policy" in observation:
+                        key["before_policy"] = observation["policy"]
                     if slot == "turn" and start in EXECUTION_ENTRIES and (scope, target) in menders:
-                        _, after = evaluate_execution(start, *args, chart=policy)
+                        chart = policy if isinstance(policy, StateChart) else None
+                        _, after = evaluate_execution(start, *args, chart=chart)
                     elif policy is None:
                         report["unmatched"] += 1
                         if len(report["unmatched_samples"]) < SAMPLE_LIMIT:
@@ -226,6 +322,15 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     elif isinstance(policy, SupervisorFollow):
                         after, calls = policy.decide(*args)
                         key.update(before_policy=observation["policy"], after_policy=[call["policy"] for call in calls])
+                    elif isinstance(policy, ReviewReactor):
+                        after = policy.evaluate(row.phase, *args, allowed=observation["allowed"])
+                        key.update(before_policy=observation["policy"], after_policy=policy.policy)
+                    elif isinstance(policy, PublicationPolicy):
+                        if row.phase == "write":
+                            raise _UnavailableObservation("write receipt is an execution witness, not a policy turn")
+                        result, _ = policy.decide(row.phase, *args)
+                        after = {"result": result}
+                        key.update(before_policy=observation["policy"], after_policy=policy.definition)
                     else:
                         # The machine name distinguishes catch_up protocols without translating inputs.
                         if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (policy.name == CATCH_UP_V2):
@@ -234,9 +339,53 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                             raise _UnavailableObservation(
                                 f"recorded catch_up input protocol {recorded} is incompatible with candidate {candidate}"
                             )
-                        after = policy.decide(*args, start=start)
-                    if slot == "turn" and (row.phase != "scope" or after.get("action") != "observe"):
+                        if review_turn:
+                            if len(args) != policy.arity:
+                                raise _UnavailableObservation(
+                                    f"recorded review turn has {len(args)} inputs; candidate needs {policy.arity}"
+                                )
+                            if start is not None and start not in policy.entries:
+                                raise _UnavailableObservation(f"candidate review turn does not support entry {start!r}")
+                            if start == "admit_offer" and (
+                                not isinstance(args[-1], dict) or not isinstance(args[-1].get("previous"), dict)
+                            ):
+                                raise _UnavailableObservation("recorded review offer lacks the preceding turn")
+                        if row.phase == "review_select":
+                            candidates = args[0]["candidates"]
+                            before = {**before, "candidates": candidates}
+                            after = _review_selection(policy, candidates, observation)
+                        else:
+                            try:
+                                after = policy.decide(*args, start=start)
+                            except (ValueError, starlark.StarlarkError):
+                                if not intake:
+                                    raise
+                                after = {"host_disposition": "evaluation_error"}
+                            else:
+                                if intake and intake_fault(after, start, args[-1]):
+                                    after = {**after, "host_disposition": "refused"}
+                    if intake and observation.get("host_disposition") == "refused":
+                        before = {**before, "host_disposition": "refused"}
+                    if (slot == "turn" or review_turn) and not intake and not (
+                        row.phase == "scope" and after.get("action") == "observe"
+                    ):
                         validate_turn_result(after)
+                    gates = (
+                        {"observe", "probe_git"} if row.phase in {"review_observe", "review_observe_grant"}
+                        else {"observe"} if row.phase in {"scope", "review_grant"}
+                        else {"before_review", "probe_restack", "probe_git", "observe_turn"}
+                        if row.phase in {"review_sweep", "review_sweep_grant"}
+                        else set()
+                    )
+                    before_gate = not before.get("host_disposition") and before.get("action") in gates
+                    after_gate = not after.get("host_disposition") and after.get("action") in gates
+                    if after_gate and (not before_gate or after.get("action") != before.get("action")):
+                        # Each turn is replayed independently. A different probe/gate needs
+                        # evidence from a continuation the recorded turn did not take.
+                        key.update(before=_outcome(before), after=_outcome(after))
+                        raise _UnavailableObservation(
+                            f"candidate opens the {row.phase} gate, but downstream inputs were not recorded"
+                        )
                 except _UnavailableObservation as exc:
                     report["unavailable"] += 1
                     if len(report["unavailable_samples"]) < SAMPLE_LIMIT:
@@ -244,24 +393,16 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     continue
                 except Exception as exc:
                     raise ValueError(f"cannot replay observation {row.id} ({row.watch_id}/{row.entity_key}): {exc}") from exc
-                if (row.phase == "scope" and before.get("action") != "observe"
-                        and after.get("action") == "observe"):
-                    # Live evaluation stopped at this gate. Opening it requires
-                    # forge facts/turn inputs that were never collected.
-                    report["unavailable"] += 1
-                    if len(report["unavailable_samples"]) < SAMPLE_LIMIT:
-                        report["unavailable_samples"].append({
-                            **key, "reason": "candidate opens the scope gate, but downstream inputs were not recorded",
-                            "before": _outcome(before), "after": _outcome(after),
-                        })
-                    continue
-                if (row.phase == "scope" and before.get("action") == "observe"
-                        and after.get("action") != "observe" and not after.get("dispatch", False)):
+                classify_dispatch = not gates
+                before_dispatch = classify_dispatch and before.get("dispatch", False) and not before.get("host_disposition")
+                after_dispatch = classify_dispatch and after.get("dispatch", False) and not after.get("host_disposition")
+                if row.phase == "review_select":
+                    before_dispatch = bool(before.get("offers")) and not before.get("host_disposition")
+                    after_dispatch = bool(after.get("offers")) and not after.get("host_disposition")
+                if (before_dispatch or before_gate) and not (after_dispatch or after_gate):
                     category = "newly_suppressed"
-                elif not before.get("dispatch", False) and after.get("dispatch", False):
+                elif not before_dispatch and after_dispatch:
                     category = "newly_dispatched"
-                elif before.get("dispatch", False) and not after.get("dispatch", False):
-                    category = "newly_suppressed"
                 elif _outcome(before) != _outcome(after):
                     category = "outcome_changed"
                 else:

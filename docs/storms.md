@@ -479,8 +479,8 @@ review or an incomparable snapshot uses the full patch. Rename entries carry bot
 text carries a `truncated` flag, and reviewers can read the pinned checkout for more context.
 
 `ctx.actions.spawn_actor(key, actor, inputs = {}, deadline = ..., retry = ...)` declares a future
-for an actor bundle on the target. The required deadline starts when the host first sees the
-effect and covers queueing and all attempts. `retry.attempts` counts the initial attempt.
+for an actor bundle on the target. The required deadline starts when the offer is first selected
+and covers queueing and all attempts. `retry.attempts` counts the initial attempt.
 `retry.initial` and `retry.cap` set the retry backoff.
 
 `ctx.actions.await_all(keys)` suspends the run until those futures settle. On replay it returns the
