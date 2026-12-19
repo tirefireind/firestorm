@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -20,8 +21,13 @@ NOW = datetime(2026, 12, 4, 12, tzinfo=UTC)
 
 
 @pytest.fixture(scope="module")
-def applied(tmp_path_factory):
-    bundle = read(write(build_stormfile(FIXTURE), tmp_path_factory.mktemp("decision-bundle")))
+def applied_directory(tmp_path_factory):
+    return write(build_stormfile(FIXTURE), tmp_path_factory.mktemp("decision-bundle"))
+
+
+@pytest.fixture(scope="module")
+def applied(applied_directory):
+    bundle = read(applied_directory)
     [flowset] = bundle.manifest["flowsets"]
     hooks = {}
     for target in flowset["flows"]:
@@ -55,16 +61,49 @@ def applied(tmp_path_factory):
     return bundle, hooks
 
 
-def test_review_turn_machine_uses_the_policy_and_returns_runtime_paths(applied) -> None:
+@pytest.mark.parametrize(
+    ("adapter", "clock", "boundary", "waiting", "ready"),
+    [
+        pytest.param(
+            "review", "quiet_seconds", 120,
+            ("wait_quiet", "wait", "settling", False, ("scope", "wait_hold", "wait_quiet")),
+            ("review", "active", "reviewer", True, ("scope", "wait_hold", "wait_quiet", "review")),
+            id="review-quiet-period",
+        ),
+        pytest.param(
+            "mend", "burnin_seconds", 259_200,
+            ("burnin", "wait", "burnin", False, ("scope", "open", "burnin")),
+            ("burnin", "escalated", "director", False, ("scope", "open", "burnin")),
+            id="mend-burn-in",
+        ),
+    ],
+)
+def test_pinned_turn_log_replays_across_time_boundary(
+    applied, applied_directory, adapter, clock, boundary, waiting, ready,
+) -> None:
     bundle, hooks = applied
-    chart = applied_chart(bundle, hooks["review", "turn"])
-    policy = {"quiet_seconds": 120}
-    waiting = chart.decide({"head_age_seconds": 119}, policy)
-    assert (waiting["turn"], waiting["dispatch"]) == ("settling", False)
-    assert chart.trace(waiting).path == ("scope", "wait_hold", "wait_quiet")
-    ready = chart.decide({"head_age_seconds": 120}, policy)
-    assert (ready["turn"], ready["dispatch"]) == ("reviewer", True)
-    assert chart.trace(ready).path == ("scope", "wait_hold", "wait_quiet", "review")
+    turn_ref = hooks[adapter, "turn"]
+    ages = (boundary - 1, boundary, boundary + 1)
+    observations = [
+        {"head_age_seconds": age} if adapter == "review" else
+        {"pulls": [{"number": 41, "state": "merged", "changed_seconds_ago": age}]}
+        for age in ages
+    ]
+
+    def run(pin, rows, threshold):
+        chart = applied_chart(pin, turn_ref)
+        decisions = [chart.decide(row, {clock: threshold}) for row in rows]
+        assert all(type(r["dispatch"]) is bool for r in decisions)
+        return [(r["state"], r["_exit"], r["turn"], r["dispatch"], chart.trace(r).path) for r in decisions]
+
+    assert run(bundle, observations, boundary) == [waiting, ready, ready]
+    for offset in (1, 2):
+        # Save observations only, then reopen the applied pin and recompute its trace.
+        saved = json.loads(json.dumps(observations[:offset]))
+        restarted = read(applied_directory)
+        assert restarted.manifest_id == bundle.manifest_id
+        assert run(restarted, [*saved, *observations[offset:]], boundary) == [waiting, ready, ready]
+    assert run(bundle, observations, boundary + 1) == [waiting, waiting, ready]
 
 
 def test_old_strict_review_pin_keeps_reviewing_with_new_host_observations() -> None:
@@ -85,18 +124,6 @@ def test_default_review_landing_returns_director_even_with_live_evidence(applied
     assert result["reason"] == "No automatic landing policy is bound"
     assert "landing" not in result
     assert chart.trace(result).path == ("director",)
-
-
-def test_mend_turn_machine_uses_the_burnin_limit_and_returns_runtime_paths(applied) -> None:
-    bundle, hooks = applied
-    chart = applied_chart(bundle, hooks["mend", "turn"])
-    item = {"pulls": [{"number": 41, "state": "merged", "changed_seconds_ago": 120}]}
-    waiting = chart.decide(item, {"burnin_seconds": 121})
-    assert (waiting["turn"], waiting["dispatch"]) == ("burnin", False)
-    assert chart.trace(waiting).path == ("scope", "open", "burnin")
-    escalated = chart.decide(item, {"burnin_seconds": 119})
-    assert (escalated["turn"], escalated["dispatch"]) == ("director", False)
-    assert chart.trace(escalated).path == ("scope", "open", "burnin")
 
 
 @pytest.mark.parametrize(
