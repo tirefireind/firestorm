@@ -1,5 +1,17 @@
 """Decide which repository effects a supervisor should request."""
 
+load(
+    "//projects/firestorm/defs:supervision_v1.star",
+    _legacy_follow = "supervisor_follow_v1",
+    _merge_phase = "merge_phase",
+    _rebase_conflict_phase = "rebase_conflict_phase",
+    _release_orphan_hold = "release_orphan_hold",
+)
+
+merge_phase = _merge_phase
+rebase_conflict_phase = _rebase_conflict_phase
+release_orphan_hold = _release_orphan_hold
+
 def prime_event_ambient(facts):
     """Keep routine events for the next wake without waking the prime on their own."""
     if facts.kind == "watchdog_action":
@@ -17,23 +29,35 @@ def prime_event_ambient(facts):
                 facts.ci_state not in ("failure", "error"))
     return False
 
+def _notice_activity(f):
+    """Project a follow notice to the established prime wake-policy ABI."""
+    same_head = f.previous != None and f.previous[1] == f.head
+    return dict(
+        kind = "pr_status",
+        state = f.state,
+        managed = f.managed,
+        follow_unassigned = f.follow_orphan,
+        ci_state = f.ci,
+        has_verdicts = bool(f.verdicts),
+        changes_requested = any([
+            v[1] == "REQUEST_CHANGES" and (not same_head or v not in f.previous[3])
+            for v in f.verdicts
+        ]),
+        terminal_ci = f.ci in ["success", "warning", "failure", "error"] and (not same_head or f.ci != f.previous[4]),
+        mergeable = f.mergeable,
+        alert = f.alert,
+        has_free_slot = f.has_free_slot,
+        idle = f.idle,
+    )
 
-def merge_phase(facts):
-    if (facts.mode != "auto" or not facts.open or not facts.owned_base or
-        not facts.mergeable or facts.held or facts.restacking or not facts.approved):
-        return None
-    if facts.ci in ["success", "warning"]:
-        return "merge_wait"
-    if facts.ci in ["none", "pending", "running"]:
-        return "ci_tail_wait"
-    return None
+notice_activity = _notice_activity
 
-def release_orphan_hold(facts):
-    return facts.enabled and facts.labelled and facts.owned_pull and not facts.working and not facts.rebasing
+def _supervisor_follow_v1(facts):
+    result = _legacy_follow(facts)
+    if facts.stage == "observe" and facts.selected and not facts.legacy_refresh and (facts.merged or not facts.open):
+        # A close notice may precede a reopen, reassignment, and merge. Notice deduplication
+        # must not strand the new task or prevent release of the activation's slot.
+        result["effects"].append("close_tasks")
+    return result
 
-def rebase_conflict_phase(facts):
-    if not facts.conflicts:
-        return "publish"
-    if facts.resolver_available:
-        return "resolve"
-    return "escalate"
+supervisor_follow_v1 = _supervisor_follow_v1

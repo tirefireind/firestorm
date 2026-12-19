@@ -1344,11 +1344,12 @@ CREATE TABLE rebase_fork (
 INSERT OR IGNORE INTO branch_lineage (repo_key, branch, sha, seen_at)
 VALUES (:repo_key, :branch, :sha, :seen_at);
 
--- name: reopen-stale-rebase!
+-- name: reopen-unstarted-rebase!
 UPDATE watch_rebase SET state = 'pending', span = :span, updated_at = :at, detail = ''
 WHERE
     watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha
-    AND state = 'stale' AND activation_id IS NULL;
+    AND activation_id IS NULL
+    AND (state = 'stale' OR (state = 'cancelled' AND :requested));
 
 -- name: known-branch-tips
 SELECT sha FROM branch_lineage

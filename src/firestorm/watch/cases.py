@@ -333,7 +333,7 @@ class WatchStore:
             self.q.record_sweep(watch_id=watch_id, at=at, reason=reason, error=error)
             trace_id, transition_id = watermark if watermark is not None else self.sweep_watermark()
             traces = self.q.feed_sweep_traces(watch_id=watch_id, trace_id=trace_id)
-            changed = traces.first_trace is not None or self.q.feed_sweep_changed(
+            changed = traces.has_activity or self.q.feed_sweep_changed(
                 watch_id=watch_id, transition_id=transition_id
             ) is not None
             self.q.insert_watch_sweep_event(

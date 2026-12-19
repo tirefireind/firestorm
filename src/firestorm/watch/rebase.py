@@ -23,7 +23,9 @@ from urllib.error import URLError
 import jinja2
 from starlark import StarlarkError
 
-from firestorm.bundles.runtime import FlowError, record
+from firestorm.bundles.binding import target_scope
+from firestorm.bundles.follow import SupervisorFollow
+from firestorm.bundles.runtime import FlowError
 from firestorm.envelopes import pull_cause
 from firestorm.runtime.control_sandbox import forge_environment, shared_tool_cache
 from firestorm.watch.checkout import CheckoutError, Fetched, legacy_refresh_branch, patch_id
@@ -1028,6 +1030,80 @@ class Rebasing:
         self._forks: dict[int, tuple[tuple[str, str, str], str]] = {}
         self._observed: dict[str, str] = {}
 
+    def follow(
+        self, stage: str, now: datetime, pull: PullRequest | tuple[int, str] | None = None, **observations: Any
+    ) -> Any:
+        bound = self.service.bound
+        target = bound.target or {}
+        if getattr(self, "_follow_bound", None) is not bound:
+            self._follow = SupervisorFollow(bound.bundle, target, bound.rebase_conflict_phase, bound.manifest_id)
+            self._follow_bound = bound
+        facts = {"stage": stage, **observations}
+        outcome, calls = self._follow.decide(facts)
+        number, revision = pull if isinstance(pull, tuple) else (pull.number, pull.head_sha) if pull else (None, "")
+        self.store.record_decision(
+            self.mending.config.id,
+            f"pr:{number}" if number is not None else "supervisor",
+            revision,
+            self._follow.trace(facts, outcome, calls),
+            now,
+            phase=stage,
+            decision_slot="follow",
+            invoked_from=target.get("invoked_from"),
+            target_scope=target_scope(target),
+        )
+        return outcome["result"]
+
+    def intake(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        *,
+        lane: str,
+        span: int | None,
+        requested: bool = False,
+        approved: bool = False,
+        held: bool = False,
+        busy: bool = False,
+        clean: bool | None = None,
+    ) -> bool:
+        grant = self.mending.config.rebase
+        automatic = bool(grant and grant.automatic)
+        eligible = self.allowed(pr) and bool(SHA.fullmatch(pr.head_sha) and SHA.fullmatch(pr.base_sha))
+        authorized = eligible and grant is not None and (automatic or requested)
+        conflict = clean is False if clean is not None else authorized and self.has_conflict(pr)
+        selected = self.follow(
+            "intake", now, pr,
+            lane=lane,
+            span=span,
+            pr=pr.number,
+            head_sha=pr.head_sha,
+            base_sha=pr.base_sha,
+            enabled=grant is not None,
+            automatic=automatic,
+            eligible=eligible,
+            requested=requested,
+            approved=approved,
+            held=held,
+            busy=busy,
+            tracked=self.tracked_state(pr),
+            conflict=conflict,
+            rewritten=authorized and self.rewritten(pr, now),
+        )
+        return selected is True and authorized
+
+    def supersede(self, pr: PullRequest, now: datetime) -> None:
+        """Retire only unstarted operations whose input snapshot is no longer current."""
+        if not self.mending.config.rebase or not SHA.fullmatch(pr.head_sha) or not SHA.fullmatch(pr.base_sha):
+            return
+        for row in self.store.q.pending_rebases(watch_id=self.mending.config.id).fetchall():
+            if (
+                row.pr == pr.number
+                and row.state == "pending"
+                and (row.head_sha, row.base_sha) != (pr.head_sha, pr.base_sha)
+            ):
+                self.finish(row, "stale", "head or base moved before the rebase", now)
+
     def observe(self, branch: str, sha: str, now: datetime) -> None:
         if branch and SHA.fullmatch(sha) and self._observed.get(branch) != sha:
             with self.store.db:
@@ -1090,7 +1166,8 @@ class Rebasing:
             not pr.mergeable and self.mending.checkout.pull_merges_cleanly(pr, self.mending.config.trusted_ref) is False
         )
 
-    def automatic(self, pr: PullRequest, now: datetime) -> bool:
+    def legacy_catch_up_restack(self, pr: PullRequest, now: datetime) -> bool:
+        """Preserve the eligibility projection for pre-phased catch-up pins."""
         policy = self.mending.config.rebase
         return bool(
             policy
@@ -1108,7 +1185,9 @@ class Rebasing:
         with self.store.db:
             self.store.q.remember_rebase(span=span, updated_at=now.isoformat(), **key)
             self.store.q.set_rebase_feed_base(base_ref=pr.base_ref, **key)
-            self.store.q.reopen_stale_rebase(span=span, at=now.isoformat(), **key)
+            # Only a fresh authorized request can requeue a cancelled pair. A recorded
+            # request from the old assignment does not authorize automatic resurrection.
+            self.store.q.reopen_unstarted_rebase(span=span, at=now.isoformat(), requested=requested, **key)
             if requested:
                 self.store.q.mark_rebase_requested(**key)
         return self.store.q.rebase_at_head(**key)
@@ -1161,18 +1240,30 @@ class Rebasing:
     def allowed(self, pr: PullRequest) -> bool:
         return supervisor_rebase_allowed(self.mending.config, pr)
 
-    def queued(self, span: int, pulls: list[Any], now: datetime) -> PendingRebase | None:
+    def queued(self, span: int, pulls: dict[int, PullRequest], now: datetime) -> PendingRebase | None:
         if not self.mending.config.rebase:
             return None
         pending = self.store.q.pending_rebases(watch_id=self.mending.config.id).fetchall()
         for row in pending:
-            if row.span != span:
+            if row.span != span or row.state != "pending":
                 continue
-            pr = next((pr for pr in pulls if pr.number == row.pr and pr.state == "open"), None)
-            if pr is None or pr.head_sha != row.head_sha:
-                self.finish(row, "stale", "pull request closed or head moved", now)
-            else:
-                return PendingRebase(pr.number, self.requested(row))
+            pr = pulls.get(row.pr)
+            if pr is not None and pr.state == "open" and not pr.merged and not (
+                SHA.fullmatch(pr.head_sha) and SHA.fullmatch(pr.base_sha)
+            ):
+                continue  # Incomplete evidence cannot retire a specific queued pair.
+            if (
+                pr is None
+                or pr.merged
+                or pr.state != "open"
+                or (pr.head_sha, pr.base_sha) != (row.head_sha, row.base_sha)
+            ):
+                self.finish(row, "stale", "pull request closed or head or base moved", now)
+                continue
+            requested = self.requested(row)
+            if self.intake(pr, now, lane="managed", span=span, requested=requested):
+                return PendingRebase(pr.number, requested)
+            self.finish(row, "stale", "the pinned follow policy or host declined the queued rebase", now)
         return None
 
     def pending(self, pr: int) -> bool:
@@ -1183,10 +1274,10 @@ class Rebasing:
             if row.span == span:
                 self.finish(row, "cancelled", "assignment stopped", now)
 
-    def cancel_pull(self, pr: int, now: datetime) -> None:
+    def cancel_pull(self, pr: int, now: datetime, *, detail: str) -> None:
         for row in self.store.q.pending_rebases(watch_id=self.mending.config.id).fetchall():
             if row.pr == pr:
-                self.finish(row, "cancelled", "pull request merged", now)
+                self.finish(row, "cancelled", detail, now)
 
     def _publish(
         self,
@@ -1206,6 +1297,7 @@ class Rebasing:
         if (
             not self.allowed(live)
             or self.store.pull_held(self.mending.config.repo_key, live.number, except_activation=holder)
+            or (require_equivalent and self.mending.config.policy.hold_label in live.labels)
             or live.head_sha != fetched.head_sha
             or live.head_ref != pr.head_ref
             or live.base_ref != pr.base_ref
@@ -1234,14 +1326,35 @@ class Rebasing:
                 pass  # The push can succeed, but unverifiable review evidence stays at the old head.
         return candidate, equivalent
 
-    def restack_unassigned(self, span: int, pr: PullRequest, now: datetime) -> bool:
+    def _prepare(
+        self, git: GitRebase, pr: PullRequest, fetched: Fetched, account: dict[str, str], now: datetime, *, orphan: bool = False
+    ) -> tuple[list[str], tuple[str, bool] | None]:
+        conflicts = git.prepare(fetched, () if orphan else self.mending.config.rebase.sinbin_ledgers)
+        resolver = not orphan and (self.service.bound.bundle is None or "resolver" in self.service.bound.actors)
+        phase = self.follow(
+            "prepared", now, pr, lane="orphan" if orphan else "managed", conflicts=conflicts, resolver_available=resolver
+        )
+        if phase == "publish" and not conflicts:
+            return conflicts, self._publish(git, pr, fetched, account, require_equivalent=orphan)
+        if phase == "resolve" and conflicts and resolver:
+            return conflicts, None
+        raise CheckoutError("the rebase rule escalated the Git result")
+
+    def restack_unassigned(self, span: int, pr: PullRequest, own: set[str], now: datetime, *, approved: bool) -> bool:
         """Attempt a patch-equivalent Git publication for an approved PR without scheduling an agent."""
-        if self.store.pull_held(self.mending.config.repo_key, pr.number) or self.tracked_state(pr) not in (
-            None,
-            "pending",
+        config, checkout = self.mending.config, self.mending.checkout
+        if (
+            not (config.rebase and config.rebase.automatic)
+            or not approved
+            or not self.allowed(pr)
+            or pr.base_ref not in own
+            or pr.base_ref == config.trusted_ref
+            or config.policy.hold_label in pr.labels
+            or self.store.pull_held(config.repo_key, pr.number)
+            or self.tracked_state(pr) not in (None, "pending")
+            or any(case.pr == pr.number for case in self.mending.running())
         ):
             return False
-        config, checkout = self.mending.config, self.mending.checkout
         row = self.remember(span, pr, pr.base_sha, now)
         worktree = checkout.root / "unassigned-rebase"
         try:
@@ -1256,12 +1369,10 @@ class Rebasing:
             checkout.checkout_at(worktree, pr.head_sha)
             account = self.mending._forge_account()
             git = GitRebase(worktree, account, cache_root=self.service.instance_root / "cache")
-            if git.prepare(fetched, ()):
-                raise CheckoutError("the restack has unresolved conflicts")
-            publication = self._publish(git, pr, fetched, account, require_equivalent=True)
+            _, publication = self._prepare(git, pr, fetched, account, now, orphan=True)
             if publication is None:
                 raise CheckoutError("there is no patch-equivalent candidate to publish")
-        except (CheckoutError, ForgejoError, OSError) as exc:
+        except (CheckoutError, FlowError, ForgejoError, OSError) as exc:
             self.finish(row, "stale", str(exc), now)
             return False
         finally:
@@ -1277,11 +1388,11 @@ class Rebasing:
         self, span: Any, pr: PullRequest, fetched: Fetched, slot: int, now: datetime, *, explicit: bool
     ) -> dict[str, Any] | None:
         policy = self.mending.config.rebase
-        if not policy:
+        if not policy or not (explicit or policy.automatic):
             return None
         matched = False
         for pending in self.store.q.pending_rebases(watch_id=self.mending.config.id).fetchall():
-            if pending.pr != pr.number:
+            if pending.pr != pr.number or pending.state != "pending":
                 continue
             if (pending.head_sha, pending.base_sha) == (fetched.head_sha, fetched.base_sha):
                 matched = self.requested(pending)
@@ -1297,20 +1408,22 @@ class Rebasing:
         row = self.remember(span.id, pr, fetched.base_sha, now)
         if row.state != "pending":
             return None
-        if fetched.base_sha == fetched.fork:
-            return {
-                "activation_id": None,
-                "reason": self.finish(row, "current", "branch already contains its base", now),
-            }
-        if not explicit and not self.rewritten(replace(pr, base_sha=fetched.base_sha), now, fetched=fetched):
-            clean = self.mending.checkout.merges_cleanly(fetched.base_sha, fetched.head_sha)
-            if clean is True:
-                return {
-                    "activation_id": None,
-                    "reason": self.finish(row, "current", "branch merges cleanly with its base", now),
-                }
-            if clean is None:
-                return {"activation_id": None, "reason": "could not verify conflict against the fetched base"}
+        contains_base = fetched.base_sha == fetched.fork
+        rewritten = not (explicit or contains_base) and self.rewritten(pr, now, fetched=fetched)
+        clean = (
+            None
+            if explicit or contains_base or rewritten
+            else self.mending.checkout.merges_cleanly(fetched.base_sha, fetched.head_sha)
+        )
+        phase = self.follow(
+            "fetched", now, pr, contains_base=contains_base, requested=explicit, rewritten=rewritten, clean=clean
+        )
+        if phase != "prepare":
+            reason = "could not verify conflict against the fetched base"
+            if phase == "current":
+                detail = "branch already contains its base" if contains_base else "branch merges cleanly with its base"
+                reason = self.finish(row, "current", detail, now)
+            return {"activation_id": None, "reason": reason}
         with self.store.db:
             self.store.q.remember_rebase_fork(
                 watch_id=row.watch_id, pr=row.pr, head_sha=row.head_sha, base_sha=row.base_sha, fork_sha=fetched.fork
@@ -1323,19 +1436,7 @@ class Rebasing:
             worktree = self.mending.checkout.prepare_slot(slot, pr.head_sha)
             account = self.mending._forge_account()
             git = GitRebase(worktree, account, cache_root=self.service.instance_root / "cache")
-            conflicts = git.prepare(fetched, policy.sinbin_ledgers)
-            select = self.service.bound.rebase_conflict_phase
-            phase = (
-                select(record(conflicts=conflicts, resolver_available="resolver" in self.service.bound.actors))
-                if select
-                else "resolve" if conflicts else "publish"
-            )
-            if phase == "publish" and not conflicts:
-                publication = self._publish(git, pr, fetched, account)
-            elif phase == "resolve" and conflicts:
-                publication = None
-            else:
-                raise CheckoutError("the rebase rule escalated the Git result")
+            conflicts, publication = self._prepare(git, pr, fetched, account, now)
         except (CheckoutError, FlowError, ForgejoError, OSError) as exc:
             if worktree is not None:
                 self.mending.checkout.remove_worktree(worktree)
@@ -1460,7 +1561,10 @@ class Rebasing:
             return await self.service.close(case.activation_id, "failed", now, detail="missing rebase record")
         state = "escalated"
         publication = None
-        if repair and repair["outcome"] == "pull_request" and repair["pr"] == case.pr:
+        candidate = bool(repair and repair["outcome"] == "pull_request" and repair["pr"] == case.pr)
+        # Free-form actor or host diagnostics can contain credentials. Keep the string
+        # field for existing pins, but surface only the candidate fact at this boundary.
+        if self.follow("collect", now, (row.pr, row.head_sha), candidate=candidate, detail="") == "publish" and candidate:
             if not await self.service.stop(case.activation_id):
                 return {
                     "activation_id": case.activation_id,

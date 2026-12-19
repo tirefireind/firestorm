@@ -592,6 +592,26 @@ when running the repository's `cohesion homes` command in their own checkout.
 
 ## Rebase workflow
 
+The prime and standalone mender share a pinned `follow` function in `defs/supervision.star`.
+It governs pull follow-up,
+restack intake, the choice between Git, a resolver, and an ordinary mend, and landing
+on the working branch. Intake refusal does not create a pending restack. The host
+still checks ownership, the live head and base, holds, and publication leases; orphan
+restacks must also preserve the whole patch. A moved head or base invalidates any
+unstarted offer for the old pair, not the approval or CI requirements for the new pair.
+An applied bundle without `follow` uses the packaged `supervisor_follow_v1` contract
+with its existing attachment grant and legacy merge, hold, and conflict hooks. A host
+restart does not change the applied pin. A stacked pull is retargeted only after a
+confirmed parent merge. After the host confirms its own merge, it reconciles the
+assignment regardless of the pin or notice history. The stock pin also asks the
+host to reconcile an external close or merge independently of notices.
+
+`firestorm-bundle replay <Stormfile-or-bundle-dir> --instance <dir> --since 24h`
+compares the candidate against recorded follow observations, including the exact
+policy layers, requested effects, and refusals. It does not access the forge, run
+Git, take a lease, or install the candidate. A changed request is not a claim that
+the host would authorize it or that later observations would be the same.
+
 Add `rebase = rebase_workflow(sinbin_ledgers = ["tools/godot/stepping/stepping.sinbin"])`
 to a mending, ledger, or supervisor source to attach the Git, Terra, and publication stages.
 The source offers conflicts through its usual follow-up queue. A supervisor can call
