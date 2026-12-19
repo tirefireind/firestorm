@@ -1,8 +1,5 @@
 # Readiness and landing continuation
 
-For the Contact Light audit, historical policy pins, and PR-state evidence,
-see the [operator handoff](contact-light-policy-handoff.md).
-
 The sweep and verdict publisher feed different origins into the same
 `review_continuation` decision slot. `watch/review.py` keeps status publication
 separate from landing: a green decision is not a write acknowledgment, and a
