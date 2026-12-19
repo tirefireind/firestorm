@@ -174,7 +174,7 @@ def test_source_stormfile_binds_forgejo_without_provisioning_the_web_secret(tmp_
     root = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
     bundle = build_stormfile(root / ".firestorm" / "Stormfile")
     bound, _ = find_webhook(bundle, project="arrdem/source", forge="https://git.tirefireind.us", name="forgejo")
-    assert (bound.verify, bound.credential) == ("hmac_sha256", "env:FIRESTORM_FORGEJO_WEBHOOK_SECRET")
+    assert (bound.verify, bound.credential) == ("hmac_sha256", "env:FIRESTORM_WEBHOOK_SECRET_ARRDEM_SOURCE")
     with pytest.raises(BundleError, match="no FIRESTORM_AUTHOR_TOKEN"):
         install(bundle, tmp_path, environ={})
     assert install(bundle, tmp_path, environ={"FIRESTORM_AUTHOR_TOKEN": "author", "FIRESTORM_REVIEWER_TOKEN": "review"})
