@@ -29,7 +29,7 @@ status receipts.
 
 ### Strict and named CI
 
-`defs/review_continuation_v1.star` selects strict aggregate CI by default.
+`defs/review_continuation.star` selects strict aggregate CI by default.
 A project may choose named, non-Firestorm checks for readiness and both landing
 routes. Each named context must actually be green at the head: integration
 rechecks the selection from fresh CI observations under the same applied pin.
@@ -40,7 +40,7 @@ such as the proposed Contact Light KTF policy can keep its `_landing.star`
 call and add a continuation pin alongside its landing chart:
 
 ```python
-load("@firestorm//defs:review_continuation_v1.star", stock = "review_continuation")
+load("@firestorm//defs:review_continuation.star", stock = "review_continuation")
 load(":campaign.bzl", "REQUIRED_CHECKS")
 
 def ktf_continuation(phase, facts):
@@ -77,3 +77,19 @@ admission, from verdict selection and acceptance turn through readiness and the
 landing receipt. If a reached decision changes or is refused, selection is
 unavailable: the live offer is not evidence that the candidate would have
 queued the same work. Replay never starts an actor to find out.
+
+## Owner CI wake selection
+
+The review target's pinned `owner_ci_wake` function receives `pr`, `head_sha`,
+`annotations`, and the observed `checks` (`id`, `context`, `status`). Check IDs
+are local to that observation. The function returns `action` (`notify` or
+`skip`), `check_ids` (distinct observed IDs for `notify`, empty for `skip`), and
+`reason`. The default selects failing or errored checks, excluding Firestorm
+projections and CI annotations. Owner CI wakes are failure notices: every
+selected check must have status `failure` or `error`. Otherwise the host
+records `non_failing_selection` without consuming the once-per-head wake.
+The host still verifies the live PR, ownership, and deduplication before
+queueing. `firestorm-bundle replay` compares selections without reading the
+forge or queuing anything. A recorded `queued` receipt is not a claim that the
+runner accepted the notice, or that a candidate would have passed the live
+fences.

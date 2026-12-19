@@ -2,7 +2,7 @@
 
 Firestorm stores one in-app notification for each agent question revision before returning the consultation ID to Pi. A substantive agent follow-up creates a new revision and notification. The visible inbox includes only the current revision while it awaits the owner; earlier unread records remain in SQLite for audit but stop asking for attention after a reply or decision. The dispatcher also stores one incident per observed Pi assistant error journal sequence, and one when a previously running or waiting runner is confirmed absent or dead in tmux. Each incident links to the owner's session view. Every console page subscribes to `/ws/notifications` and receives the current inbox from SQLite. The browser reconnects after a web restart; the tab title shows the current attention count. Marking an item read changes only its owner read state, not the consultation decision, incident, or delivery history. Pi error text stays in the full owner journal and never enters the bounded dispatcher summary or notification payload.
 
-An agent can also call `firestorm_notify(title, body, severity="info")` using `info`, `warning`, or `error`. It records an inbox item and an `agent_notification` event and returns the notification ID without parking the agent or creating a consultation. These messages are in-app only; use `firestorm_consult` for a decision.
+An agent can also call `firestorm_notify(title, body, action_needed, severity="info", dedupe_key=None)` using `info`, `warning`, or `error` only when out-of-band operator awareness or action is genuinely required. It records an inbox item (coalescing unread alerts that share a `dedupe_key` across workers) and an `agent_notification` event without parking the agent or creating a consultation. Use `firestorm_consult` for policy, priority, or permission decisions.
 
 ## Pull request wakes
 
@@ -23,7 +23,7 @@ An optional external JSON webhook is delivered by the dispatcher. To enable it, 
 ```json
 "notification_webhook": {
   "url": "https://your-notification-receiver.example/firestorm",
-  "console_url": "http://127.0.0.1:8765"
+  "console_url": "https://firestorm.example"
 }
 ```
 
@@ -32,5 +32,3 @@ An optional external JSON webhook is delivered by the dispatcher. To enable it, 
 The payload is saved before HTTP delivery. A 2xx response marks it delivered; a network error or non-2xx response schedules an exponential retry, beginning at 30 seconds and capped at one hour. At most four requests run concurrently per dispatch tick, each with a five-second timeout. A dispatcher restart resumes the saved payload and ID. If the receiver accepted a request but Firestorm stopped before recording that acknowledgment, the receiver may see the same ID again; it should deduplicate on `Idempotency-Key`. A superseded question revision is not sent on a later retry. Changing the destination creates a new channel identity for currently open questions; old pending rows remain in the history but are not sent to the new destination.
 
 External delivery is distinct from owner read state and consultation decisions. A successful webhook call does not mark an item read, and an owner reply is still required to resolve a question. A substantive agent follow-up that calls `consult` is a new question revision and receives its own webhook payload; an earlier unsent retry is superseded. Model errors, confirmed runner loss, and an initial Pi prompt that did not start each produce a deduplicated incident payload. Reading an incident in the console does not cancel external delivery. The destination is still opt-in, and the live prototype has no configured webhook.
-
-The incident regression fails its first delivery, reopens web SQLite as a restarted dispatcher, and verifies the retry has the same payload and idempotency key while owner read state stays independent. All 16 Firestorm test targets passed. The code was staged as `pilot-20261111-0845` and reloaded through the online restart verifier: web/dispatch PIDs 1628116/1628134 became 1653095/1653112 while runner/Pi PIDs 516052/517854, six sessions, PR1089 cursor 2727, HTTP, both SQLite checks, and the paused ledger hash remained stable. No webhook destination was configured in the live instance.

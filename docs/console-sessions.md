@@ -1,0 +1,40 @@
+# Console Sessions & Fish Tanks
+
+The web console organizes work by registered project checkout: `/` (cross-project composer), `/projects` (checkout mounts), `/projects/{owner}/{repo}` (project home), `/conversations/{id}` (direct chat), `/jobs/{id}` (storm board, `/effectiveness`, `/workflow`), `/events`, `/scoreboard`, and `/instance`.
+
+## Detached conversations & idle hibernation
+
+Creating a new session in a project defaults to a **detached chat conversation** (`/conversations/{id}`) with no storm attached. It runs on its own branch with coding tools and Apex storm-control tools (`firestorm_look`, `firestorm_supervise`, `firestorm_bundles`).
+
+- Detached conversations hibernate after `FIRESTORM_IDLE_HIBERNATE_SECONDS` (default 900s, configured on the dispatcher). Pi stops while the conversation remains open and retains its checkout.
+- Sending a message, a watch trigger, or a requested-changes review resumes the saved Pi session. Checkouts mid-rebase keep their runner live until safe.
+- Scrollback spans prior activations across wakes; inspect a single activation from **Actions → Sessions**.
+
+### Completing implementer conversations
+
+- Push to the branch assigned to your conversation, or call `firestorm_supervise(action="create_branch", branch="...")` **before** pushing a custom branch. Use `register_pr` to bind an open PR immediately without waiting for a sweep.
+- When all owned PRs reach a terminal state, Firestorm closes the idle conversation automatically. Otherwise call `firestorm_supervise(action="finish", summary="...")` and let the turn settle.
+
+## Workspace retention & promotion
+
+- Closed or stopped implementer conversations retain their worktrees for `FIRESTORM_DONE_WORKTREE_TTL_SECONDS` (default 24h); archived conversations are collected on the next dispatcher pass. Collection preserves transcripts, artifacts, and ledgers.
+- Publish commits you want to keep before collection: reopening a collected conversation recreates the branch from the forge, not local-only edits. Detached-HEAD checkouts wait until a restoration branch is recorded (archiving does not wait).
+- Promoting a hibernated chat into a storm starts the supervisor from `trusted_ref` in a separate clone without touching the chat's local edits; storm takeovers also import saved task refs so follow-up workers can recover unpublished work.
+
+## Live session slash commands
+
+Use `/help` inside a running session to inspect the commands, skills, and templates loaded by that Pi instance (slash commands are not offered on the new-session composer):
+
+- `/status` — reports current session activity.
+- `/goal <new goal>` (prime) — restates the storm goal and starts a fresh head.
+- `/subgoal` (prime) — lists, adds, removes, or clears numbered subgoals without restarting the head.
+- `/model [provider/model [effort]]` — inspects or switches an idle session's model and thinking effort. Verified selections persist as the launch override for that conversation or prime head (never mutating a storm's head from an individual worker).
+- `/compact` — asks idle Pi to compact context without starting a chat turn. Firestorm deliberately omits `/clear` (`new_session`) because changing Pi's session ID breaks resume tracking; start a new conversation instead.
+
+## Experimental fish tanks
+
+Open **Fish tanks** in the sidebar to run a shared-floor room with 2–5 named participants:
+
+- All participants share one room checkout of the mounted project's trusted branch (never linked to the host Git store; read-only by default; read-write mode allows file edits only — no shell commands, network, forge credentials, or storm controls).
+- A director prompt grants the floor to `@mentioned` names (case-insensitive) or the full roster if none are mentioned; unknown names are rejected.
+- Turns proceed in roster order for at most the configured round cap (default 2) or settle early when all selected participants pass (`[PASS]` or `pass`). **+1 round** extends a settled floor; **Stop** cancels pending turns.

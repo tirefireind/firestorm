@@ -37,6 +37,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from firestorm import project_home
 from firestorm.activity import display_activity, sidebar_activity
+from firestorm.archive import archived_work
 from firestorm.bundles import editing, params
 from firestorm.bundles.binding import applied_job_settings, available_templates, resolve
 from firestorm.bundles.manifest import BundleError
@@ -1212,6 +1213,12 @@ async def scoreboard_view(request: Request) -> HTMLResponse:
         runtime.driver_path, runtime.store, window=request.query_params.get("window", DEFAULT_WINDOW)
     )
     return render("scoreboard.html", nav=navigation(runtime.store), board=board)
+
+
+async def archive_view(request: Request) -> HTMLResponse:
+    """Storms and chats that have ended, which the sidebar leaves out, found by searching their names."""
+    query = request.query_params.get("q", "")[:300]
+    return render("archive.html", nav=navigation(runtime.store), archive=archived_work(runtime.store, query))
 
 
 async def scoreboard_json(request: Request) -> JSONResponse:
@@ -3404,6 +3411,7 @@ app = Starlette(
         WebSocketRoute("/ws/tanks/{tank_id}", tank_websocket),
         Route("/jobs", jobs_view),
         Route("/scoreboard", scoreboard_view),
+        Route("/archive", archive_view),
         Route("/api/scoreboard", scoreboard_json),
         Route("/events", events_page),
         Route("/api/events", events_api),

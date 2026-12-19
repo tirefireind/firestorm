@@ -40,7 +40,7 @@
 {% set href = ('/jobs/' if storm else '/conversations/') ~ item['id']|urlencode %}
 {% set sessions = storm and (item['selected'] or item['agents']) %}
 {% set expandable = item['children'] or sessions %}
-<li class="sidebar-entry sidebar-{{ item['kind'] }}{% if item['selected'] %} selected{% endif %}{% if not item['active'] %} inactive{% endif %}"
+<li class="sidebar-entry sidebar-{{ item['kind'] }}{% if item['selected'] %} selected{% endif %}{% if not item['active'] and not context %} inactive{% endif %}"
     {% if item['children'] and not sessions and not (item['children']|selectattr('active')|first) %}data-history-only{% endif %}
     data-flow-id="{{ item['job_id'] }}"{% if context %} data-job-id="{{ item['job_id'] }}"{% endif %} data-search="{{ (item['title'] ~ ' ' ~ item['id'] ~ ' ' ~ label)|lower }}">
   {{ entry(item, label, href, label if context else '') }}
@@ -67,12 +67,15 @@
 {%- endmacro %}
 {% if nav['starred'] %}
 {#- Starred storms and chats, kept to hand from any project, with what runs under them. Each is listed only here:
-    its project's tree leaves it out. Starred is what the director chose to keep in view, so its inactive rows show. -#}
-<section class="sidebar-project sidebar-starred open show-inactive" aria-label="Starred">
+    its project's tree leaves it out. A starred row always shows (row's context drops its inactive mark); what under
+    it has finished tucks away behind Starred's own toggle, as in a project's tree. Its data-project names the
+    toggle's remembered state, and has no slash, so no project's can be the same. -#}
+<section class="sidebar-project sidebar-starred open" aria-label="Starred" data-project="Starred">
   <h2><span>Starred</span></h2>
   <ul>
     {% for item in nav['starred'] %}{{ row(item, item['project']) }}{% endfor %}
   </ul>
+  {% if nav['starred_inactive'] %}<button type="button" class="sidebar-inactive-toggle" data-count="{{ nav['starred_inactive'] }}">Show {{ nav['starred_inactive'] }} inactive</button>{% endif %}
 </section>
 {% endif %}
 {% for project in nav['projects'] %}
