@@ -26,6 +26,24 @@
 .consultation-body > :first-child { margin-block-start: 0; }
 .consultation-body > :last-child { margin-block-end: 0; }
 
+.consultation-option-actor {
+  display: inline-block;
+  margin-inline-start: .4em;
+  padding: 0 .4em;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: .4em;
+  font-size: .8em;
+  font-weight: normal;
+  white-space: nowrap;
+}
+
+.consultation-evidence {
+  margin: .4rem 0;
+  padding-inline-start: 1.35rem;
+  font-size: .85em;
+  overflow-wrap: anywhere;
+}
+
 /* Job settings: declared parameters and their job-local overrides. */
 .dynamic-params { width: min(100%, 900px); box-sizing: border-box; margin-block: 1.5rem; }
 .dynamic-params h2, .dynamic-param p { margin: 0 0 .4rem; }

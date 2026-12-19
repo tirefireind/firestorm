@@ -33,10 +33,10 @@ LEDGER_TOOLS = (
     "ledger_queue,ledger_claim,ledger_checkpoint,ledger_discover,ledger_block,ledger_release,ledger_integrate,"
     "ledger_discard,ledger_rows,ledger_read"
 )
-AGENT_SIGNAL_TOOLS = "firestorm_wake_in,firestorm_cancel_wake,firestorm_notify"
+AGENT_WAKE_TOOLS = "firestorm_wake_in,firestorm_cancel_wake"
 ROLE_TOOLS: dict[str, str] = {
     "critic": "read,bash,grep,find,ls,codemode,firestorm_log,firestorm_submit_review,firestorm_directions",
-    "mender": "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,firestorm_consult,firestorm_directions",
+    "mender": "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,firestorm_directions",
     INTERACTIVE_IMPLEMENTER: "read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult,firestorm_directions",
     "supervisor": "read,grep,find,ls,codemode,firestorm_log,firestorm_look,firestorm_supervise,firestorm_bundles,firestorm_consult,firestorm_directions",
     "watchdog": "read,grep,find,ls,firestorm_log,firestorm_look,firestorm_watchdog",
@@ -486,7 +486,9 @@ class ActivationManager:
                 tools += ",firestorm_ci_diagnostics"
                 command.append("--ci-diagnostics")
             if role in SOURCE_ROLES:
-                tools = f"{tools},{AGENT_SIGNAL_TOOLS}"
+                tools = f"{tools},{AGENT_WAKE_TOOLS}"
+                if role != "mender":
+                    tools += ",firestorm_notify"
             command.extend(["--pi-arg=--tools", f"--pi-arg={tools}"])
         command.extend(["--bazel-cache-dir", str(bazel_cache_dir)])
         for path in readable_paths:

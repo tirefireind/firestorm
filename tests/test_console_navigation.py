@@ -1989,6 +1989,74 @@ def test_session_composer_uses_an_accessible_name_without_a_visible_reply_label(
     assert 0 <= sheets < chip < body.index('<script id="session-pane-script">')
 
 
+def test_consultation_accepts_omitted_legacy_fields_and_persists_who_acts(console) -> None:
+    app, runtime, _ = console
+    options = [
+        {**option, "who_acts": actor} for option, actor in zip(DETAILS["options"], ["agent", "director"], strict=True)
+    ]
+    response = _post(
+        app.ask,
+        "/api/question",
+        {
+            "job_id": "demo-job",
+            "title": "Ship the adapter",
+            "question": "The new adapter is ready.",
+            "decision_needed": "Who should ship the adapter?",
+            "options": options,
+        },
+    )
+    assert response.status_code == 200, response.body
+    item = runtime.store.consultation_detail(json.loads(response.body)["consultation_id"])
+    assert item["understanding"] == item["unresolved_reason"] == ""
+    assert [option["who_acts"] for option in item["options"]] == ["agent", "director"]
+
+
+@pytest.mark.parametrize("actor", [None, "owner", ["agent"]])
+def test_consultation_rejects_invalid_who_acts(console, actor) -> None:
+    app, _, _ = console
+    response = _post(
+        app.ask,
+        "/api/question",
+        {
+            **DETAILS,
+            "job_id": "demo-job",
+            "title": "Ship the adapter",
+            "question": "The new adapter is ready.",
+            "options": [{**DETAILS["options"][0], "who_acts": actor}, DETAILS["options"][1]],
+        },
+    )
+    assert response.status_code == 409
+    assert "who_acts" in json.loads(response.body)["error"]
+
+
+def test_standalone_consultation_orders_context_and_options_without_empty_legacy_sections(console) -> None:
+    app, runtime, question = console
+    consultation = runtime.store.consultation_detail(question)
+    consultation.update(
+        question="**Context**\n\n- Verify <the contract>.",
+        understanding="",
+        unresolved_reason="",
+        evidence_refs=["docs/adapter.md"],
+    )
+    consultation["options"][0]["who_acts"] = "director"
+    page = app.render(
+        "consultation.html",
+        consultation=consultation,
+        job=runtime.store.job("demo-job"),
+        session=runtime.store.session("buer-001"),
+        pending_applications=0,
+    ).body.decode()
+    assert "data-markdown>**Context**\n\n- Verify &lt;the contract&gt;." in page
+    assert "/app/markdown.js" in page
+    assert "Agent's current understanding" not in page
+    assert "Why standing instructions" not in page
+    assert page.count('class="consultation-option-actor"') == 1
+    assert "Director acts" in page
+    markers = ["<h1>Adapter contract", "<h2>Context", "<h2>Decision needed", "Keep private", "docs/adapter.md"]
+    assert [page.index(marker) for marker in markers] == sorted(page.index(marker) for marker in markers)
+    assert page.count('class="choose"') == 2
+
+
 def test_consultation_reply_and_ignore_endpoints(console) -> None:
     app, runtime, question = console
     resp = _post(

@@ -179,6 +179,12 @@ function questionCard(q, active) {
    description.append(label);
    const consequence = document.createElement('p');
    consequence.textContent = option.consequence;
+   if (option.who_acts === 'agent' || option.who_acts === 'director') {
+    const actor = document.createElement('span');
+    actor.className = 'consultation-option-actor';
+    actor.textContent = option.who_acts === 'agent' ? 'Agent acts' : 'Director acts';
+    description.append(actor);
+   }
    description.append(consequence);
    // Choose is a round check like Send: small, and out of the way of a thumb scrolling past.
    const choose = document.createElement('button');
@@ -192,7 +198,23 @@ function questionCard(q, active) {
    options.append(row);
   }
   article.append(options);
+ }
 
+ if (Array.isArray(q.evidence_refs) && q.evidence_refs.length) {
+  const evidence = document.createElement('ul');
+  evidence.className = 'consultation-evidence';
+  evidence.setAttribute('aria-label', 'Evidence');
+  for (const ref of q.evidence_refs) {
+   const item = document.createElement('li');
+   const code = document.createElement('code');
+   code.textContent = ref;
+   item.append(code);
+   evidence.append(item);
+  }
+  article.append(evidence);
+ }
+
+ if (canAnswer) {
   const actions = document.createElement('form');
   actions.className = 'question-actions';
   const reply = document.createElement('textarea');

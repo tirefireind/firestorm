@@ -37,10 +37,10 @@ from firestorm.store import Store
 FAKE_PI = Path(__file__).with_name("fake_pi.py")
 
 
-def _register_demo_job(store: Store) -> None:
+def _register_demo_job(store: Store, *, role: str = "mender") -> None:
     store.register_job("demo-job", "Demo Job", "goal:contact-light/source")
     store.register_activation(
-        activation_id="buer-001", job_id="demo-job", role="mender", task_ref="span:1", tasking="Demo"
+        activation_id="buer-001", job_id="demo-job", role=role, task_ref="span:1", tasking="Demo"
     )
 
 
@@ -1555,7 +1555,7 @@ def test_consultation_revisions_options_and_activation_token_auth(
         activation_root.mkdir(parents=True)
         (activation_root / "activation.token").write_text("private-token")
         runtime = Runtime()
-        _register_demo_job(runtime.store)
+        _register_demo_job(runtime.store, role="implementer")
         monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
         details = {
             "decision_needed": "May this compatibility adapter change?",

@@ -709,6 +709,20 @@ def test_a_source_runner_starts_in_its_namespace_with_the_watch_cache(
     asyncio.run(launch())
 
 
+@pytest.mark.parametrize("role", ["mender", "supervisor", "implementer"])
+def test_mender_has_neither_consult_nor_notify(tmp_path, monkeypatch, role):
+    manager = ActivationManager(instance_root=tmp_path / "instance", runner_command=["runner"])
+    launched = {}
+    monkeypatch.setattr(manager.tmux, "launch", lambda **kwargs: launched.update(kwargs))
+    manager.launch(activation_id="worker", cwd=tmp_path, role=role, bazel_cache_dir=tmp_path / "cache")
+
+    command = launched["command"]
+    tools = set(command[command.index("--pi-arg=--tools") + 1].removeprefix("--pi-arg=").split(","))
+    assert {"firestorm_wake_in", "firestorm_cancel_wake"} <= tools
+    owner_tools = {"firestorm_consult", "firestorm_notify"}
+    assert tools & owner_tools == (set() if role == "mender" else owner_tools)
+
+
 def test_the_runner_accepts_the_command_the_manager_builds_for_every_source_role(tmp_path: Path) -> None:
     """The launch command and the runner that reads it must agree: a role's runner that refuses its
     own command dies before writing a journal, and every activation of that role fails to start."""
@@ -837,7 +851,7 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
     assert command[command.index("--bazel-cache-dir") + 1] == str(tmp_path / "cache")
     assert command[command.index("--readable-path") + 1] == str(tmp_path / "book")
     assert command[command.index("--role") + 1] == "critic"
-    # A mender is launched the same way, with the tools to change files and its own way to answer.
+    # A mender is launched the same way, with the tools to change files and submit a repair.
     manager.launch(
         activation_id="mender-a",
         cwd=tmp_path,
@@ -851,7 +865,8 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
     command = launched["command"]
     assert (
         "--pi-arg=read,bash,edit,write,grep,find,ls,codemode,firestorm_log,firestorm_submit_repair,"
-        "firestorm_consult,firestorm_directions,checkpoint,rewind,ast_grep,ast_edit,lsp,firestorm_ci_diagnostics" + signals
+        "firestorm_directions,checkpoint,rewind,ast_grep,ast_edit,lsp,firestorm_ci_diagnostics"
+        ",firestorm_wake_in,firestorm_cancel_wake"
     ) in command
     assert "--ci-diagnostics" in command
     assert not any("firestorm_submit_review" in part for part in command)

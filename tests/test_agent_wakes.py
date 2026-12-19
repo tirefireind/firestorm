@@ -68,6 +68,19 @@ def rig(tmp_path, monkeypatch):
         yield runtime, client, path
 
 
+@pytest.fixture
+def resident_mender(rig):
+    runtime, _, _ = rig
+    activation = "resident-mender"
+    runtime.store.register_activation(
+        activation_id=activation, job_id=JOB, role="mender", task_ref="repair:1", tasking="Repair PR"
+    )
+    token_path = runtime.runner_root / activation / "activation.token"
+    token_path.parent.mkdir()
+    token_path.write_text("activation-secret")
+    return activation
+
+
 def signal(client, operation, request_id, **params):
     return client.post(
         f"/api/agent/signals/{operation}",
@@ -166,6 +179,47 @@ def test_schedule_replace_and_cancel_through_activation_bridge(rig):
     assert not store.pending_session_messages(ORIGIN)
     assert client.get(f"/api/conversations/{JOB}/wakes").json() == EMPTY
     assert signal(client, "wake-in", "bad-delay", seconds=True, reason="Invalid").status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (
+            "/api/agent/consult",
+            {
+                "title": "Repair scope",
+                "question": "Which change should I validate?",
+                "decision_needed": "Choose a scope.",
+                "options": [
+                    {"id": "both", "label": "Validate both", "consequence": "Check both patches.", "recommended": True},
+                    {"id": "one", "label": "Validate one", "consequence": "Leave the second unchecked."},
+                ],
+            },
+        ),
+        ("/api/agent/signals/notify", {"title": "Repair update", "body": "The patch is ready."}),
+    ],
+)
+def test_resident_mender_cannot_contact_director_through_bridge(rig, resident_mender, path, payload):
+    runtime, client, _ = rig
+    response = client.post(
+        path, json={"activation_id": resident_mender, "idempotency_key": "resident-request", **payload}
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == "activation is not a live permitted agent session"
+    assert not runtime.store.consultation_for_session(resident_mender)
+    assert not runtime.store.needs_attention()
+
+
+def test_resident_mender_can_schedule_and_cancel_wake_through_bridge(rig, resident_mender):
+    runtime, client, _ = rig
+    wake = signal(client, "wake-in", "mender-wake", activation_id=resident_mender, seconds=10, reason="Check PR")
+    assert wake.status_code == 200, wake.text
+    wake_id = wake.json()["wake_id"]
+    assert runtime.store.q.agent_wake(id=wake_id).state == "pending"
+    cancel = signal(client, "cancel-wake", "mender-cancel", activation_id=resident_mender, key=wake_id)
+    assert cancel.status_code == 200, cancel.text
+    assert cancel.json()["cancelled"] is True
+    assert runtime.store.q.agent_wake(id=wake_id).state == "cancelled"
 
 
 def test_credential_and_job_ownership_are_enforced(rig):
