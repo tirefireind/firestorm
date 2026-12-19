@@ -152,6 +152,12 @@ class WatchJobsWithPendingTriggersRow:
 
 
 @dataclass(slots=True)
+class PendingWatchTriggerIdsRow:
+    watch_id: str
+    id: str
+
+
+@dataclass(slots=True)
 class StormConfigurationRow:
     revision: int
     source_name: str
@@ -344,6 +350,9 @@ claimed command until its effects settle, but count only assignments above."""
 
     def watch_jobs_with_pending_triggers(self) -> Result[WatchJobsWithPendingTriggersRow]:
         return Result(self._conn, "SELECT DISTINCT watch_id FROM watch_trigger WHERE consumed_at IS NULL;", {}, lambda _r: WatchJobsWithPendingTriggersRow(watch_id=_r["watch_id"]), ("watch_id", ), name="watch_jobs_with_pending_triggers")
+
+    def pending_watch_trigger_ids(self) -> Result[PendingWatchTriggerIdsRow]:
+        return Result(self._conn, "SELECT watch_id, id FROM watch_trigger WHERE consumed_at IS NULL;", {}, lambda _r: PendingWatchTriggerIdsRow(watch_id=_r["watch_id"], id=_r["id"]), ("watch_id", "id", ), name="pending_watch_trigger_ids")
 
     def pending_watch_triggers(self, *, watch_id: str) -> Result[WatchTrigger]:
         return Result(self._conn, "SELECT * FROM watch_trigger WHERE watch_id = :watch_id AND consumed_at IS NULL ORDER BY created_at, id;", {"watch_id": watch_id}, lambda _r: WatchTrigger(id=_r["id"], watch_id=_r["watch_id"], source=_r["source"], reason=_r["reason"], created_at=_r["created_at"], consumed_at=_r["consumed_at"], retry=_r["retry"]), ("id", "watch_id", "source", "reason", "created_at", "consumed_at", "retry", ), name="pending_watch_triggers")
@@ -540,6 +549,9 @@ claimed command until its effects settle, but count only assignments above."""
 
     def watch_jobs_with_pending_triggers(self) -> AsyncResult[WatchJobsWithPendingTriggersRow]:
         return AsyncResult(self._conn, "SELECT DISTINCT watch_id FROM watch_trigger WHERE consumed_at IS NULL;", {}, lambda _r: WatchJobsWithPendingTriggersRow(watch_id=_r["watch_id"]), ("watch_id", ))
+
+    def pending_watch_trigger_ids(self) -> AsyncResult[PendingWatchTriggerIdsRow]:
+        return AsyncResult(self._conn, "SELECT watch_id, id FROM watch_trigger WHERE consumed_at IS NULL;", {}, lambda _r: PendingWatchTriggerIdsRow(watch_id=_r["watch_id"], id=_r["id"]), ("watch_id", "id", ))
 
     def pending_watch_triggers(self, *, watch_id: str) -> AsyncResult[WatchTrigger]:
         return AsyncResult(self._conn, "SELECT * FROM watch_trigger WHERE watch_id = :watch_id AND consumed_at IS NULL ORDER BY created_at, id;", {"watch_id": watch_id}, lambda _r: WatchTrigger(id=_r["id"], watch_id=_r["watch_id"], source=_r["source"], reason=_r["reason"], created_at=_r["created_at"], consumed_at=_r["consumed_at"], retry=_r["retry"]), ("id", "watch_id", "source", "reason", "created_at", "consumed_at", "retry", ))

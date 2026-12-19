@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from firestorm.activity import WORKING_PHASES
@@ -51,6 +51,8 @@ class Request:
     worker: bool = True
     #: Observation only: another checkout would suffice at the latest admission check.
     slots_only_wait: bool = False
+    defer_for: timedelta = timedelta(0)
+    retry_at: datetime | None = None
 
     def waiting_reason(self) -> str:
         """What the turn table says while it waits: a job's own slots, or the instance's say."""
@@ -92,6 +94,8 @@ class Scheduler:
                 raise ValueError(f"unknown request class {request.request_class!r}")
             before = earlier.get((job_id, request.key))
             request.first_offered = before.first_offered if before else now
+            if before and before.retry_at is not None and now < before.retry_at:
+                request.retry_at, request.held = before.retry_at, before.held
             self.waiting[(job_id, request.key)] = request
 
     def withdraw(self, job_id: str) -> None:
@@ -256,6 +260,8 @@ class Scheduler:
                 if request.capacity_lost:
                     request.capacity_lost()
                 continue
+            if request.retry_at is not None and now < request.retry_at:
+                continue  # Still check capacity so background work can reset its idle clock.
             try:
                 result = await request.start(free[0], now)
             except Exception as exc:  # noqa: BLE001 -- leave the rest of the queue running.
@@ -265,7 +271,7 @@ class Scheduler:
                 request.held = "starting"
                 charge(request)
                 continue  # The watch will deliver the result and a new snapshot together.
-            if (outcome := self.finish_start(request, result)) is not None:
+            if (outcome := self.finish_start(request, result, now=now)) is not None:
                 if result.get("activation_id"):
                     charge(request)
                 started.append(outcome)
@@ -305,9 +311,13 @@ class Scheduler:
             )
         return started
 
-    def finish_start(self, request: Request, result: dict[str, Any]) -> dict[str, Any] | None:
+    def finish_start(
+        self, request: Request, result: dict[str, Any], *, now: datetime | None = None
+    ) -> dict[str, Any] | None:
         if result.get("defer"):
             request.held = result["reason"]
+            if request.defer_for:
+                request.retry_at = (now or datetime.now(UTC)) + request.defer_for
             return None
         del self.waiting[(request.job_id, request.key)]
         return {"job": request.job_id, "key": request.key, "class": request.request_class, **result}

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from job_fixtures import add_job
+from libtmux.exc import LibTmuxException
 from starlette.requests import Request
 
 import firestorm.app as app_module
@@ -337,6 +339,83 @@ def test_a_runner_booted_without_an_initial_prompt_exits_and_closes_pi(
         assert not host.control_socket.exists()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("tmux_error", [FileNotFoundError("tmux"), LibTmuxException("no server running")])
+@pytest.mark.parametrize("record", ["birth", "exit", "other-exit", None])
+def test_orphan_cleanup_without_tmux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tmux_error, record) -> None:
+    manager = ActivationManager(instance_root=tmp_path, runner_command=["runner"])
+    activation = "finished-runner"
+    root = tmp_path / "activations" / activation
+    root.mkdir(parents=True)
+    (root / "activation.token").touch()
+    driver = tmp_path / "driver" / activation
+    driver.mkdir(parents=True)
+    if record == "birth":
+        (driver / "birth.json").write_text(
+            json.dumps(
+                {
+                    "activation_id": activation,
+                    "boot_id": current_boot_id(),
+                    "runner_pid": os.getpid(),
+                    "runner_sequence": 1,
+                }
+            )
+        )
+    elif record in {"exit", "other-exit"}:
+        (driver / "exit.json").write_text(
+            json.dumps(
+                {
+                    "activation_id": activation if record == "exit" else "another-runner",
+                    "runner_pid": os.getpid(),
+                    "stop_command_id": f"stop:{activation}",
+                    "journal_sequence": 2,
+                }
+            )
+        )
+
+    lookups = []
+
+    def unavailable(*args, **kwargs):
+        lookups.append(True)
+        raise tmux_error
+
+    monkeypatch.setattr(type(manager.tmux.server), "sessions", property(unavailable))
+    assert manager.stop_orphaned(activation)
+    assert bool(lookups) == (record in {None, "other-exit"})
+
+
+def test_recycled_birth_pid_does_not_hide_a_live_control_peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    manager = ActivationManager(instance_root=Path("."), runner_command=["runner"])
+    activation = "finished-runner"
+    root = tmp_path / "activations" / activation
+    root.mkdir(parents=True)
+    driver = tmp_path / "driver" / activation
+    driver.mkdir(parents=True)
+    (driver / "birth.json").write_text(
+        json.dumps(
+            {
+                "activation_id": activation,
+                "boot_id": current_boot_id(),
+                "runner_pid": 1,
+                "runner_sequence": 1,
+            }
+        )
+    )
+    pids = []
+
+    def stop_bound(_activation, _root, pid):
+        pids.append(pid)
+        return False if pid == os.getpid() else None
+
+    monkeypatch.setattr(manager, "_stop_bound_process", stop_bound)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        # Both sides use a relative socket name: pytest's absolute temp path can exceed sun_path.
+        peer.bind("activations/finished-runner/control.sock")
+        peer.listen()
+        assert not manager.stop_orphaned(activation)
+    assert pids == [1, os.getpid()]
 
 
 def test_orphan_cleanup_signals_only_the_process_bound_to_that_activation(

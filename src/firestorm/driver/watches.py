@@ -155,6 +155,8 @@ class _Worker:
         self.state: str | None = None
         self.pending: Future[_Update | _Admission] | None = None
         self.starting: Request | None = None
+        self.sweep_after_defer = False
+        self.sweep_triggers: set[str] = set()
         self.yielding: str | None = None
         self.failed_yields: set[str] = set()
         self.feedback: list[Callable[[], None]] = []
@@ -182,8 +184,9 @@ class _Worker:
         self.loop.call_soon_threadsafe(self.stop.set_result, None)
         await asyncio.to_thread(self.thread.join)
 
-    def kick(self, keys: set[str], now: datetime) -> None:
+    def kick(self, keys: set[str], now: datetime, triggers: set[str]) -> None:
         assert self.pending is None
+        self.sweep_triggers = triggers
         self.failed_yields.clear()
         feedback, self.feedback = self.feedback, []
         self._queue(self._sweep(keys, feedback, now, self.snapshot, self.cleaned))
@@ -220,7 +223,8 @@ class _Worker:
         # Replacing a still-queued offer with a fresh callback isn't new demand.
         # Waking for every refresh (or failure) would turn polling into a hot loop.
         wake = (
-            offers is not None and {request.key for request in offers} != keys
+            offers is not None
+            and {request.key for request in offers} != keys
             or snapshot != previous
             or cleaned != previous_cleaned
             or bool(result and result.get("agent_wakes_fired"))
@@ -263,10 +267,14 @@ class _Worker:
             self.cleaned = None
             if starting is not None:
                 assert isinstance(update.result, dict)
+                # An offer that deferred must give its source a sweep before any
+                # more admission callbacks can take over this worker.
+                self.sweep_after_defer = bool(update.result.get("defer"))
                 return scheduler.finish_start(scheduler.waiting[(self.job_id, starting.key)], update.result)
             if yielding is not None and update.result is not True:
                 self.failed_yields.add(yielding)
         else:
+            self.sweep_after_defer = False
             self.cleaned = update.cleaned
             if update.offers is not None:
                 scheduler.offer(self.job_id, [self._proxy(request) for request in update.offers], update.observed_at)
@@ -367,9 +375,9 @@ class WatchDispatch:
         self.retiring: dict[asyncio.Task[None], str] = {}
         self.jobs: dict[str, Any] = {}
         self.admitted: list[dict[str, Any]] = []
-        # An earlier process may have stopped between recording a finished case
-        # and reaping its runner. Recover known watches before eliding them.
-        self.recovering = {row.id for row in dispatch.watches.q.registered_watches().fetchall()}
+        # A finished case may still hold resources if dispatch crashed before
+        # reaping it. Live console sessions are handled by needs_watch().
+        self.recovering = {row.watch_id for row in dispatch.watches.q.watches_needing_recovery().fetchall()}
 
     def refresh(self) -> None:
         for task in list(self.retiring):
@@ -408,16 +416,32 @@ class WatchDispatch:
                 worker = self.workers[job_id] = _Worker(job_id, self.make_service, self.web, self.dispatch, self.wake)
             worker.state = job.state
 
+    def _pending_trigger_ids(self) -> dict[str, set[str]]:
+        pending: dict[str, set[str]] = {}
+        for row in self.web.wq.pending_watch_trigger_ids().fetchall():
+            pending.setdefault(row.watch_id, set()).add(row.id)
+        return pending
+
     def kick(self, now: datetime) -> None:
+        triggers = self._pending_trigger_ids()
         pending: dict[str, set[str]] = {}
         for job_id, key in self.scheduler.waiting:
             pending.setdefault(job_id, set()).add(key)
         for job_id, worker in self.workers.items():
             if worker.pending is None:
-                worker.kick(pending.get(job_id, set()), now)
+                worker.kick(pending.get(job_id, set()), now, triggers.get(job_id, set()))
 
     async def grant(self) -> list[dict[str, Any]]:
-        busy = {job_id for job_id, worker in self.workers.items() if worker.pending is not None}
+        # Ingress can enqueue triggers after refresh(). Give each new trigger
+        # a sweep, but don't require that the reactor actually consume it.
+        triggers = self._pending_trigger_ids()
+        busy = {
+            job_id
+            for job_id, worker in self.workers.items()
+            if worker.pending is not None
+            or worker.sweep_after_defer
+            or triggers.get(job_id, set()) - worker.sweep_triggers
+        }
         held = {
             job_id for job_id, job in self.jobs.items() if job.state in HELD or job.state == DONE and job.conversation
         }

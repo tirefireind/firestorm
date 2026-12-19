@@ -947,6 +947,16 @@ class WatchdogHandoff:
     dossier: str
 
 
+@dataclass(slots=True)
+class WatchActivation:
+    """Row of `watch_activation`."""
+
+    activation_id: str | None
+    watch_id: str | None
+    state: str | None
+    finished_at: str | None
+
+
 # --- projection structs -----------------------------------------------------
 
 @dataclass(slots=True)
@@ -996,13 +1006,13 @@ class ActiveRebaseAtHeadRow:
 
 @dataclass(slots=True)
 class ProjectWatchSweepsRow:
-    watch_id: str
+    watch_id: Any
     last_sweep_at: str | None
 
 
 @dataclass(slots=True)
 class ProjectWatchTurnsRow:
-    watch_id: str
+    watch_id: Any
     item_kind: Any
     turn: str
     total: Any
@@ -1014,6 +1024,11 @@ class RegisteredWatchesRow:
 
 
 @dataclass(slots=True)
+class WatchesNeedingRecoveryRow:
+    watch_id: Any
+
+
+@dataclass(slots=True)
 class SupervisorAllocationUsageRow:
     bucket: Any
     used: Any
@@ -1021,12 +1036,12 @@ class SupervisorAllocationUsageRow:
 
 @dataclass(slots=True)
 class SupervisorTasksRow:
-    watch_id: str
+    watch_id: Any
     task: Any
     title: Any
     brief: str
     base: str
-    state: str
+    state: Any
     detail: Any
     created_at: str
     closed_at: str | None
@@ -1038,12 +1053,12 @@ class SupervisorTasksRow:
 
 @dataclass(slots=True)
 class SupervisorTaskRow:
-    watch_id: str
+    watch_id: Any
     task: Any
     title: Any
     brief: str
     base: str
-    state: str
+    state: Any
     detail: Any
     created_at: str
     closed_at: str | None
@@ -1055,7 +1070,7 @@ class SupervisorTaskRow:
 
 @dataclass(slots=True)
 class SupervisorBranchOwnersRow:
-    watch_id: str
+    watch_id: Any
 
 
 @dataclass(slots=True)
@@ -1196,7 +1211,7 @@ class PipelineCurrentQueueRow:
 
 @dataclass(slots=True)
 class PipelineRebasesRow:
-    state: str
+    state: Any
     activation_id: Any
 
 
@@ -1217,7 +1232,7 @@ class AssignedSupervisorPullRow:
 
 @dataclass(slots=True)
 class LatestLookoutRebaseRow:
-    state: str
+    state: Any
     head_sha: Any
     base_sha: str
     new_head_sha: Any
@@ -1276,7 +1291,7 @@ class SpareSearchEfficacyRow:
 
 @dataclass(slots=True)
 class RecordedPullOwnersRow:
-    watch_id: str
+    watch_id: Any
 
 
 @dataclass(slots=True)
@@ -1296,7 +1311,7 @@ class RecordMergeReplayConflictRow:
 
 @dataclass(slots=True)
 class ExactAutoRebaseAttemptRow:
-    watch_id: str
+    watch_id: Any
     attempted_at: str
     finished_at: str | None
     outcome: Any
@@ -1385,7 +1400,7 @@ class FeedDispatchEventsRow:
 @dataclass(slots=True)
 class FeedCausingDecisionsRow:
     id: Any
-    watch_id: str
+    watch_id: Any
     chart: str
     path: str
     revision: str
@@ -1408,7 +1423,7 @@ class OpenStateTransitionRow:
 
 @dataclass(slots=True)
 class OpenTaskSlicesRow:
-    watch_id: str
+    watch_id: Any
     task: Any
     item: Any
     row_label: str
@@ -1419,7 +1434,7 @@ class OpenTaskSlicesRow:
 
 @dataclass(slots=True)
 class AllOpenTaskSlicesRow:
-    watch_id: str
+    watch_id: Any
     task: Any
     item: Any
     row_label: str
@@ -1440,11 +1455,11 @@ class LedgerRowExemptionsRow:
 
 @dataclass(slots=True)
 class OplogWatchCasesRow:
-    watch_id: str
+    watch_id: Any
     pr: Any
     head_sha: Any
     attempt: int
-    state: str
+    state: Any
     verdict: str | None
     detail: Any
     started_at: Any
@@ -1454,10 +1469,10 @@ class OplogWatchCasesRow:
 @dataclass(slots=True)
 class OplogMendCasesRow:
     activation_id: Any
-    watch_id: str
+    watch_id: Any
     span: int
     kind: Any
-    state: str
+    state: Any
     pr: Any
     needs: str
     detail: Any
@@ -1468,27 +1483,27 @@ class OplogMendCasesRow:
 
 @dataclass(slots=True)
 class OplogWatchRebasesRow:
-    watch_id: str
+    watch_id: Any
     span: int
     pr: Any
-    state: str
+    state: Any
     activation_id: Any
     updated_at: str
 
 
 @dataclass(slots=True)
 class OplogSupervisorTasksRow:
-    watch_id: str
+    watch_id: Any
     task: Any
     pr: Any
-    state: str
+    state: Any
     created_at: str
     closed_at: str | None
 
 
 @dataclass(slots=True)
 class OplogLedgerSamplesRow:
-    watch_id: str
+    watch_id: Any
     ref: str
     name: str
     sampled_at: str
@@ -1498,7 +1513,7 @@ class OplogLedgerSamplesRow:
 @dataclass(slots=True)
 class OplogResourceEventsRow:
     seq: int
-    watch_id: str
+    watch_id: Any
     activation_id: Any
     kind: Any
     resource: str
@@ -1513,7 +1528,7 @@ class OplogRunningActivationsRow:
 @dataclass(slots=True)
 class ReplayDecisionObservationsRow:
     id: Any
-    watch_id: str
+    watch_id: Any
     entity_key: str
     revision: str
     phase: str
@@ -1542,7 +1557,7 @@ class LatestDecisionTraceRow:
 
 @dataclass(slots=True)
 class OplogDecisionTracesRow:
-    watch_id: str
+    watch_id: Any
     entity_key: str
     revision: str
     phase: str
@@ -1593,14 +1608,14 @@ class WorkflowFuturesRow:
     future_key: str
     request_hash: str
     activation_id: Any
-    state: str
+    state: Any
     started_at: Any
     finished_at: str | None
 
 
 # --- declarative schema (the reconcile target; see anosqlc_migrate.Migrator) -
 
-SCHEMA: str = "CREATE TABLE IF NOT EXISTS watch (id TEXT PRIMARY KEY, last_sweep_at TEXT, last_sweep_reason TEXT, last_error TEXT);\nCREATE TABLE IF NOT EXISTS watch_head (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, first_seen_at TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha));\nCREATE TABLE IF NOT EXISTS watch_case (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, attempt INTEGER NOT NULL, slot INTEGER NOT NULL, state TEXT NOT NULL, verdict TEXT, review_id INTEGER, review_url TEXT, detail TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, finished_at TEXT, patch_base_sha TEXT, pr_detail TEXT, UNIQUE (watch_id, pr, head_sha, attempt));\nCREATE TABLE IF NOT EXISTS watch_observation (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, title TEXT NOT NULL, head_sha TEXT NOT NULL, turn TEXT NOT NULL, reason TEXT NOT NULL, since TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY (watch_id, pr));\nCREATE TABLE IF NOT EXISTS watch_packet (activation_id TEXT PRIMARY KEY, graph_revision INTEGER NOT NULL, persona_revision INTEGER NOT NULL, actor TEXT NOT NULL, prompt TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS mend_case (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, span INTEGER NOT NULL, label TEXT NOT NULL, branch TEXT NOT NULL, trunk_sha TEXT NOT NULL, attempt INTEGER NOT NULL, slot INTEGER NOT NULL, state TEXT NOT NULL, pr INTEGER, pr_url TEXT, detail TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, finished_at TEXT, kind TEXT NOT NULL DEFAULT 'repair', head_sha TEXT NOT NULL DEFAULT '', needs TEXT NOT NULL DEFAULT '', session_root TEXT NOT NULL DEFAULT '', UNIQUE (watch_id, span, attempt));\nCREATE TABLE IF NOT EXISTS mend_observation (watch_id TEXT NOT NULL, span INTEGER NOT NULL, label TEXT NOT NULL, open_sha TEXT NOT NULL, turn TEXT NOT NULL, reason TEXT NOT NULL, since TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY (watch_id, span));\nCREATE TABLE IF NOT EXISTS scheduler_state (id INTEGER PRIMARY KEY CHECK (id = 1), policy_revision INTEGER NOT NULL, fault TEXT, slots INTEGER NOT NULL, compute INTEGER NOT NULL, slots_used INTEGER NOT NULL, compute_used INTEGER NOT NULL, at TEXT NOT NULL, usage TEXT NOT NULL DEFAULT '{}');\nCREATE TABLE IF NOT EXISTS scheduler_request (position INTEGER PRIMARY KEY, job_id TEXT NOT NULL, item TEXT NOT NULL, request_class TEXT NOT NULL, role TEXT NOT NULL, compute INTEGER NOT NULL, reason TEXT NOT NULL, held TEXT NOT NULL, waiting_since TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS ticket_observation (watch_id TEXT NOT NULL, ticket TEXT NOT NULL, rank INTEGER NOT NULL, title TEXT NOT NULL, milestone TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, turn TEXT NOT NULL, reason TEXT NOT NULL, unblocks INTEGER NOT NULL, tree_sha TEXT NOT NULL, since TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY (watch_id, ticket));\nCREATE TABLE IF NOT EXISTS supervisor_head (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, state TEXT NOT NULL, session_root TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, finished_at TEXT, goal_digest TEXT);\nCREATE TABLE IF NOT EXISTS supervisor_task (watch_id TEXT NOT NULL, task INTEGER NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL, base TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, closed_at TEXT, pr INTEGER, incident_identity TEXT NOT NULL DEFAULT '', plan_root_id TEXT, PRIMARY KEY (watch_id, task));\nCREATE TABLE IF NOT EXISTS supervisor_branch (watch_id TEXT NOT NULL, branch TEXT NOT NULL, base TEXT NOT NULL, sha TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (watch_id, branch));\nCREATE TABLE IF NOT EXISTS supervisor_event (watch_id TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, \"text\" TEXT NOT NULL, delivered_at TEXT, ambient INTEGER NOT NULL DEFAULT 0, plan_root_id TEXT, PRIMARY KEY (watch_id, seq));\nCREATE TABLE IF NOT EXISTS supervisor_pull (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, signature TEXT NOT NULL, PRIMARY KEY (watch_id, pr));\nCREATE TABLE IF NOT EXISTS supervisor_child (watch_id TEXT NOT NULL, child TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (watch_id, child));\nCREATE TABLE IF NOT EXISTS watch_rebase (watch_id TEXT NOT NULL, span INTEGER NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', activation_id TEXT UNIQUE, detail TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, repo_key TEXT NOT NULL DEFAULT '', new_head_sha TEXT NOT NULL DEFAULT '', patch_equivalent INTEGER NOT NULL DEFAULT 0, base_ref TEXT, PRIMARY KEY (watch_id, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS tracked_ledger (watch_id TEXT NOT NULL, ref TEXT NOT NULL, name TEXT NOT NULL, definition TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'tracked', reason TEXT NOT NULL DEFAULT '', tracked_at TEXT NOT NULL, untracked_at TEXT, backfilled INTEGER NOT NULL DEFAULT 0, failed_sha TEXT, PRIMARY KEY (watch_id, ref, name));\nCREATE TABLE IF NOT EXISTS ledger_sample (watch_id TEXT NOT NULL, ref TEXT NOT NULL, name TEXT NOT NULL, sha TEXT NOT NULL, definition_digest TEXT NOT NULL, sampled_at TEXT NOT NULL, present INTEGER NOT NULL, count INTEGER NOT NULL, digest TEXT NOT NULL, \"rows\" TEXT NOT NULL, PRIMARY KEY (watch_id, ref, name, sha, definition_digest));\nCREATE TABLE IF NOT EXISTS agent (agent_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS agent_activation (activation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agent (agent_id), started_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS agent_alias (agent_id TEXT NOT NULL REFERENCES agent (agent_id), name TEXT NOT NULL, activation_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (agent_id, name));\nCREATE TABLE IF NOT EXISTS resource_event (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, watch_id TEXT NOT NULL, agent_id TEXT NOT NULL, activation_id TEXT NOT NULL, kind TEXT NOT NULL, resource TEXT NOT NULL, \"action\" TEXT NOT NULL CHECK (action IN ('acquire', 'use', 'release')), detail TEXT NOT NULL DEFAULT '');\nCREATE TABLE IF NOT EXISTS ledger_commit (watch_id TEXT NOT NULL, ref TEXT NOT NULL, sha TEXT NOT NULL, parent TEXT, committed_at TEXT NOT NULL, subject TEXT NOT NULL, PRIMARY KEY (watch_id, ref, sha));\nCREATE TABLE IF NOT EXISTS ledger_ref_head (watch_id TEXT NOT NULL, ref TEXT NOT NULL, sha TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (watch_id, ref));\nCREATE TABLE IF NOT EXISTS review_request (id INTEGER PRIMARY KEY AUTOINCREMENT, review_watch TEXT NOT NULL, pr INTEGER NOT NULL, requester TEXT NOT NULL, agent_id TEXT, note TEXT NOT NULL DEFAULT '', requested_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'requested', told TEXT NOT NULL DEFAULT '', closed_at TEXT);\nCREATE TABLE IF NOT EXISTS efficacy_sample (watch_id TEXT NOT NULL, at TEXT NOT NULL, card TEXT NOT NULL, starved_since TEXT, alarm_key TEXT NOT NULL DEFAULT '', woke INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (watch_id, at));\nCREATE TABLE IF NOT EXISTS efficacy_finding (id INTEGER PRIMARY KEY AUTOINCREMENT, watch_id TEXT NOT NULL, at TEXT NOT NULL, severity TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL, recommendation TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS watchdog_audit (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, alarm_key TEXT NOT NULL, started_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'running', finished_at TEXT, detail TEXT NOT NULL DEFAULT '');\nCREATE TABLE IF NOT EXISTS goal_loop (watch_id TEXT PRIMARY KEY, grade TEXT NOT NULL, summary TEXT NOT NULL, focus_ledgers TEXT NOT NULL DEFAULT '[]', focus_items TEXT NOT NULL DEFAULT '[]', graded_at TEXT NOT NULL, priority_handoff TEXT NOT NULL DEFAULT '');\nCREATE TABLE IF NOT EXISTS supervisor_task_test_policy (watch_id TEXT NOT NULL, task INTEGER NOT NULL, PRIMARY KEY (watch_id, task), FOREIGN KEY (watch_id, task) REFERENCES supervisor_task (watch_id, task) ON DELETE CASCADE);\nCREATE TABLE IF NOT EXISTS pipeline_phase (watch_id TEXT NOT NULL, item TEXT NOT NULL, phase TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, PRIMARY KEY (watch_id, item, phase, started_at));\nCREATE TABLE IF NOT EXISTS branch_lineage (repo_key TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (repo_key, branch, sha));\nCREATE TABLE IF NOT EXISTS rebase_fork (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, fork_sha TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS supervisor_ci_rerun (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, run_ids TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha));\nCREATE TABLE IF NOT EXISTS requested_rebase (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS trusted_refresh (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, target TEXT NOT NULL, trusted_ref TEXT NOT NULL, trusted_sha TEXT NOT NULL, branch TEXT NOT NULL, base_sha TEXT NOT NULL, tree_sha TEXT NOT NULL, conflicts TEXT NOT NULL, state TEXT NOT NULL, candidate TEXT NOT NULL DEFAULT '', published TEXT NOT NULL DEFAULT '', pr INTEGER, hold_until TEXT, detail TEXT NOT NULL DEFAULT '', activation_id TEXT, slot INTEGER, started_at TEXT, attempt INTEGER NOT NULL DEFAULT 0, retired_at TEXT, UNIQUE (watch_id, target, trusted_sha), UNIQUE (branch), UNIQUE (activation_id));\nCREATE TABLE IF NOT EXISTS external_incident (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, incident_key TEXT NOT NULL, repair_repo TEXT NOT NULL, repair_path TEXT NOT NULL, summary TEXT NOT NULL, pr INTEGER NOT NULL, run INTEGER NOT NULL, head_sha TEXT NOT NULL, repair_base TEXT, task INTEGER, UNIQUE (watch_id, incident_key, repair_repo, repair_path));\nCREATE TABLE IF NOT EXISTS priority_handoff (watch_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS prime_duty_cursor (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, event_seq INTEGER NOT NULL, projection TEXT NOT NULL, idle_through REAL);\nCREATE TABLE IF NOT EXISTS prime_duty_span (watch_id TEXT NOT NULL, activation_id TEXT NOT NULL, kind TEXT NOT NULL, started REAL NOT NULL, ended REAL NOT NULL, label TEXT NOT NULL, reported_s REAL);\nCREATE TABLE IF NOT EXISTS prime_decision_span (watch_id TEXT NOT NULL, source TEXT NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, since REAL NOT NULL, started REAL NOT NULL, observed REAL NOT NULL, PRIMARY KEY (watch_id, source, started));\nCREATE TABLE IF NOT EXISTS spare_search (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, item TEXT NOT NULL, ref TEXT NOT NULL, head_sha TEXT NOT NULL, evidence TEXT NOT NULL, slot INTEGER NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, outcome TEXT NOT NULL DEFAULT 'running', finding TEXT NOT NULL DEFAULT '', task INTEGER);\nCREATE TABLE IF NOT EXISTS working_ref_rebase (watch_id TEXT NOT NULL, target TEXT NOT NULL, trusted_ref TEXT NOT NULL, base_sha TEXT NOT NULL, trusted_sha TEXT NOT NULL, state TEXT NOT NULL, candidate TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', PRIMARY KEY (watch_id, target));\nCREATE TABLE IF NOT EXISTS state_transition_event (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, chart TEXT NOT NULL, entity_key TEXT NOT NULL, from_state TEXT, event TEXT NOT NULL, to_state TEXT NOT NULL, tier TEXT NOT NULL DEFAULT 'classical', model_ref TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, ended_at TEXT, duration_s REAL);\nCREATE TABLE IF NOT EXISTS workflow_future (run_id TEXT NOT NULL, future_key TEXT NOT NULL, request_hash TEXT NOT NULL, activation_id TEXT PRIMARY KEY);\nCREATE TABLE IF NOT EXISTS supervisor_task_slice (watch_id TEXT NOT NULL, task INTEGER NOT NULL, item TEXT NOT NULL, row_label TEXT NOT NULL, base_ref TEXT NOT NULL, PRIMARY KEY (watch_id, task, item, row_label));\nCREATE TABLE IF NOT EXISTS ledger_row_exemption (watch_id TEXT NOT NULL, ref TEXT NOT NULL, ledger_name TEXT NOT NULL, row_label TEXT NOT NULL, consultation_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (watch_id, ref, ledger_name, row_label));\nCREATE TABLE IF NOT EXISTS workflow_run (id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, manifest_id TEXT NOT NULL, event_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'running', result_json TEXT, flow_key TEXT, supersession_group TEXT, next_replay_at TEXT);\nCREATE TABLE IF NOT EXISTS workflow_effect (run_id TEXT NOT NULL, future_key TEXT NOT NULL, request_hash TEXT NOT NULL, expires_at TEXT NOT NULL, PRIMARY KEY (run_id, future_key));\nCREATE TABLE IF NOT EXISTS decision_chart_definition (chart TEXT NOT NULL, digest TEXT NOT NULL, definition_json TEXT NOT NULL, PRIMARY KEY (chart, digest));\nCREATE TABLE IF NOT EXISTS decision_chart_trace (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, entity_key TEXT NOT NULL, revision TEXT NOT NULL, phase TEXT NOT NULL, chart TEXT NOT NULL, digest TEXT NOT NULL, path TEXT NOT NULL, exit_kind TEXT NOT NULL, effect TEXT NOT NULL, observed_at TEXT NOT NULL, observation_json TEXT, FOREIGN KEY (chart, digest) REFERENCES decision_chart_definition (chart, digest));\nCREATE TABLE IF NOT EXISTS watch_sweep_event (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, at TEXT NOT NULL, reason TEXT NOT NULL, error TEXT, noop INTEGER NOT NULL, triggers TEXT NOT NULL, first_trace INTEGER, last_trace INTEGER);\nCREATE TABLE IF NOT EXISTS review_merge (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_ref TEXT NOT NULL, observed_at TEXT NOT NULL, method TEXT, title TEXT, opened_at TEXT, merged_at TEXT, PRIMARY KEY (watch_id, pr));\nCREATE TABLE IF NOT EXISTS review_finding (repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, review_id INTEGER NOT NULL, finding_index INTEGER NOT NULL, headline TEXT NOT NULL, body_text TEXT NOT NULL, files_json TEXT NOT NULL, embedding_json TEXT, embedding_space TEXT, recorded_at TEXT NOT NULL, PRIMARY KEY (repo, pr_number, review_id, finding_index));\nCREATE TABLE IF NOT EXISTS review_finding_rejection (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, detail_json TEXT NOT NULL, recorded_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS pr_status_projection (watch_id TEXT NOT NULL, repo TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, context TEXT NOT NULL, state TEXT NOT NULL, description TEXT NOT NULL, target_url TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (watch_id, repo, pr, head_sha, context));\nCREATE TABLE IF NOT EXISTS timer_checkpoint (scope TEXT NOT NULL, source_name TEXT NOT NULL, every_seconds INTEGER NOT NULL, through_tick INTEGER NOT NULL, PRIMARY KEY (scope, source_name));\nCREATE TABLE IF NOT EXISTS timer_receipt (scope TEXT NOT NULL, source_name TEXT NOT NULL, tick INTEGER NOT NULL, observed_at TEXT NOT NULL, manifest_id TEXT NOT NULL, payload_json TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY (scope, source_name, tick));\nCREATE TABLE IF NOT EXISTS auto_rebase (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, attempted_at TEXT NOT NULL, finished_at TEXT, outcome TEXT CHECK (outcome IN ('rebased', 'conflict', 'noop', 'failed')), detail TEXT, new_head_sha TEXT, approval_handoff_json TEXT, base_ref TEXT, push_started INTEGER NOT NULL DEFAULT 0, UNIQUE (repo, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS pr_feed_fact (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, at TEXT NOT NULL, pr INTEGER NOT NULL, source TEXT NOT NULL, detail TEXT NOT NULL, dedupe_key TEXT NOT NULL, session_id TEXT, UNIQUE (watch_id, source, dedupe_key));\nCREATE TABLE IF NOT EXISTS pr_routine_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, pr INTEGER NOT NULL, source TEXT NOT NULL, detail TEXT NOT NULL, repo_key TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS pr_head_observation (repo_key TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, head_repo TEXT NOT NULL, head_ref TEXT NOT NULL, base_ref TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (repo_key, pr));\nCREATE TABLE IF NOT EXISTS scout_request (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, question TEXT NOT NULL, paths TEXT NOT NULL, item TEXT, ref TEXT NOT NULL, plan_root_id TEXT, queued_at TEXT NOT NULL, activation_id TEXT UNIQUE, head_sha TEXT, slot INTEGER, started_at TEXT, finished_at TEXT, outcome TEXT NOT NULL DEFAULT 'queued');\nCREATE TABLE IF NOT EXISTS watchdog_handoff (watch_id TEXT NOT NULL, alarm_key TEXT NOT NULL, queued_at TEXT NOT NULL, dossier TEXT NOT NULL, PRIMARY KEY (watch_id, alarm_key));\nCREATE VIEW IF NOT EXISTS pr_dispatch_feed (id, at, job_id, kind, source, summary, session_id, pr, noop, nodes, detail, origin, origin_row) AS SELECT 'review-finish:' || activation_id, finished_at, watch_id, CASE WHEN state = 'failed' THEN 'error' ELSE 'verdict' END, 'review_result', 'Review ' || replace(state, '_', ' ') || ' \u00b7 PR #' || pr || COALESCE(' \u00b7 ' || replace(verdict, '_', ' '), ''), activation_id, pr, 0, json_array('critic', 'actor:review', 'pr:' || pr), json_patch(json_object('state', state, 'verdict', verdict, 'revision', head_sha, 'review_url', review_url, 'detail', detail, 'head_sha', head_sha, 'base_ref', base_ref, 'base_sha', base_sha, 'outcome', state, 'verdict_source', 'firestorm_reviewer', 'action_required', json('false')), COALESCE(pr_detail, '{}')), 'watch_case', rowid FROM watch_case WHERE finished_at IS NOT NULL UNION ALL SELECT 'pr-fact:' || id, at, watch_id, CASE source WHEN 'pr_action_required' THEN 'lifecycle' ELSE 'verdict' END, source, json_extract(detail, '$.summary'), session_id, pr, 0, json_array('critic', 'actor:review', 'pr:' || pr), detail, 'pr_feed_fact', id FROM pr_feed_fact UNION ALL SELECT 'repair-finish:' || c.activation_id, c.finished_at, c.watch_id, CASE WHEN c.state = 'failed' THEN 'error' ELSE 'verdict' END, 'repair_result', 'Repair ' || replace(c.state, '_', ' ') || ' \u00b7 span #' || c.span, c.activation_id, c.pr, 0, json_array('mender', CASE WHEN c.kind = 'rebase' THEN 'actor:rebase' ELSE 'actor:mend' END, 'span:' || c.span, 'pr:' || c.pr), json_patch(json_object('state', c.state, 'span', c.span, 'revision', NULLIF(c.head_sha, ''), 'pr_url', c.pr_url, 'detail', c.detail), CASE WHEN r.state = 'published' AND r.new_head_sha != '' THEN json_object('outcome', 'rebased', 'head_sha', r.head_sha, 'base_ref', r.base_ref, 'base_sha', r.base_sha, 'repo_key', r.repo_key, 'new_head_sha', r.new_head_sha, 'action_required', json('false')) ELSE '{}' END), 'mend_case', c.rowid FROM mend_case AS c LEFT JOIN watch_rebase AS r ON r.activation_id = c.activation_id WHERE c.finished_at IS NOT NULL UNION ALL SELECT 'rebase:' || watch_id || ':' || pr || ':' || head_sha || ':' || base_sha, updated_at, watch_id, 'dispatch', 'classical_rebase', '$0 rebase \u00b7 ' || state || ' \u00b7 PR #' || pr, NULL, pr, 0, json_array('actor:rebase', 'pr:' || pr, 'span:' || span, 'effect:rebase'), json_object('tier', 'classical', 'state', state, 'revision', head_sha, 'base', base_sha, 'detail', detail, 'head_sha', head_sha, 'base_ref', base_ref, 'base_sha', base_sha, 'outcome', CASE WHEN state = 'published' THEN 'rebased' ELSE state END, 'repo_key', NULLIF(repo_key, ''), 'new_head_sha', NULLIF(new_head_sha, ''), 'action_required', json('false')), 'watch_rebase', rowid FROM watch_rebase WHERE activation_id IS NULL AND state NOT IN ('pending', 'running') UNION ALL SELECT 'auto-rebase:' || id, finished_at, watch_id, 'dispatch', 'classical_auto_rebase', '$0 host auto-rebase \u00b7 ' || outcome || ' \u00b7 PR #' || pr, NULL, pr, 0, json_array('actor:rebase', 'pr:' || pr, 'effect:rebase'), json_object('tier', 'classical', 'state', outcome, 'revision', head_sha, 'base', base_sha, 'new_head_sha', new_head_sha, 'detail', detail, 'head_sha', head_sha, 'base_ref', base_ref, 'base_sha', base_sha, 'outcome', outcome, 'repo_key', repo, 'action_required', json('false')), 'auto_rebase', id FROM auto_rebase WHERE finished_at IS NOT NULL;\nCREATE VIEW IF NOT EXISTS pr_routine_candidate AS SELECT id, pr, source, detail, origin, origin_row, COALESCE(json_extract(detail, '$.repo_key'), NULLIF(json_extract(detail, '$.forge'), '') || '/' || NULLIF(json_extract(detail, '$.repo'), '')) AS repo_key FROM pr_dispatch_feed WHERE source IN ('review_result', 'classical_rebase', 'classical_auto_rebase', 'repair_result') AND pr IS NOT NULL AND json_type(detail, '$.action_required') = 'false' AND NULLIF(json_extract(detail, '$.base_ref'), '') IS NOT NULL AND NULLIF(json_extract(detail, '$.head_sha'), '') IS NOT NULL AND NULLIF(json_extract(detail, '$.outcome'), '') IS NOT NULL;\nCREATE INDEX IF NOT EXISTS watch_case_running ON watch_case (watch_id) WHERE state = 'running';\nCREATE INDEX IF NOT EXISTS mend_case_running ON mend_case (watch_id) WHERE state = 'running';\nCREATE INDEX IF NOT EXISTS resource_event_by_agent ON resource_event (agent_id, seq);\nCREATE INDEX IF NOT EXISTS resource_event_by_resource ON resource_event (kind, resource, seq);\nCREATE UNIQUE INDEX IF NOT EXISTS open_review_request ON review_request (review_watch, pr) WHERE closed_at IS NULL;\nCREATE INDEX IF NOT EXISTS watch_rebase_equivalent_heads ON watch_rebase (repo_key, pr, new_head_sha) WHERE state = 'published' AND patch_equivalent = 1;\nCREATE UNIQUE INDEX IF NOT EXISTS pipeline_open_phase ON pipeline_phase (watch_id, item) WHERE finished_at IS NULL;\nCREATE UNIQUE INDEX IF NOT EXISTS supervisor_open_incident ON supervisor_task (watch_id, incident_identity) WHERE state = 'open' AND incident_identity <> '';\nCREATE INDEX IF NOT EXISTS prime_duty_cursor_by_watch ON prime_duty_cursor (watch_id);\nCREATE INDEX IF NOT EXISTS prime_duty_span_by_watch_end ON prime_duty_span (watch_id, ended);\nCREATE INDEX IF NOT EXISTS prime_decision_span_by_watch_end ON prime_decision_span (watch_id, observed);\nCREATE UNIQUE INDEX IF NOT EXISTS spare_search_running ON spare_search (watch_id) WHERE outcome = 'running';\nCREATE INDEX IF NOT EXISTS spare_search_history ON spare_search (watch_id, started_at DESC);\nCREATE INDEX IF NOT EXISTS resource_event_pull_hold ON resource_event (kind, resource, action);\nCREATE INDEX IF NOT EXISTS state_transition_entity ON state_transition_event (watch_id, chart, entity_key, id);\nCREATE INDEX IF NOT EXISTS state_transition_started ON state_transition_event (watch_id, started_at);\nCREATE INDEX IF NOT EXISTS workflow_futures_by_run ON workflow_future (run_id);\nCREATE INDEX IF NOT EXISTS supervisor_task_slice_by_watch_base ON supervisor_task_slice (watch_id, base_ref, item);\nCREATE INDEX IF NOT EXISTS ledger_row_exemption_by_watch ON ledger_row_exemption (watch_id, ref, ledger_name);\nCREATE UNIQUE INDEX IF NOT EXISTS workflow_run_snapshot ON workflow_run (watch_id, pr, head_sha, base_ref, base_sha, flow_key) WHERE state <> 'stale';\nCREATE INDEX IF NOT EXISTS workflow_run_group ON workflow_run (watch_id, supersession_group);\nCREATE INDEX IF NOT EXISTS decision_trace_entity ON decision_chart_trace (watch_id, chart, entity_key, phase, id);\nCREATE INDEX IF NOT EXISTS decision_trace_observed ON decision_chart_trace (observed_at);\nCREATE INDEX IF NOT EXISTS watch_sweep_event_by_watch ON watch_sweep_event (watch_id, last_trace);\nCREATE INDEX IF NOT EXISTS decision_trace_by_revision ON decision_chart_trace (watch_id, entity_key, revision, phase, id);\nCREATE INDEX IF NOT EXISTS review_findings_by_space ON review_finding (repo, pr_number, embedding_space, head_sha);\nCREATE INDEX IF NOT EXISTS auto_rebase_review_output ON auto_rebase (repo, pr, new_head_sha, base_sha) WHERE outcome = 'rebased' AND approval_handoff_json IS NOT NULL;\nCREATE INDEX IF NOT EXISTS pr_feed_fact_recent ON pr_feed_fact (watch_id, at);\nCREATE UNIQUE INDEX IF NOT EXISTS scout_outstanding ON scout_request (watch_id) WHERE outcome IN ('queued', 'running');\nCREATE TRIGGER IF NOT EXISTS capture_routine_review AFTER UPDATE OF finished_at ON watch_case WHEN NEW.finished_at IS NOT NULL BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'watch_case' AND origin_row = NEW.rowid AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_workflow AFTER INSERT ON pr_feed_fact WHEN NEW.source = 'review_result' BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'pr_feed_fact' AND origin_row = NEW.id AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_repair AFTER UPDATE OF finished_at ON mend_case WHEN NEW.finished_at IS NOT NULL AND NEW.kind = 'rebase' BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'mend_case' AND origin_row = NEW.rowid AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_rebase AFTER UPDATE OF state, new_head_sha ON watch_rebase WHEN NEW.activation_id IS NULL AND (NEW.state != 'published' OR NULLIF(NEW.new_head_sha, '') IS NOT NULL) BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'watch_rebase' AND origin_row = NEW.rowid AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_auto_rebase AFTER UPDATE OF finished_at ON auto_rebase WHEN NEW.finished_at IS NOT NULL BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'auto_rebase' AND origin_row = NEW.id AND repo_key IS NOT NULL; END;\n"
+SCHEMA: str = "CREATE TABLE IF NOT EXISTS watch (id TEXT PRIMARY KEY, last_sweep_at TEXT, last_sweep_reason TEXT, last_error TEXT);\nCREATE TABLE IF NOT EXISTS watch_head (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, first_seen_at TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha));\nCREATE TABLE IF NOT EXISTS watch_case (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, attempt INTEGER NOT NULL, slot INTEGER NOT NULL, state TEXT NOT NULL, verdict TEXT, review_id INTEGER, review_url TEXT, detail TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, finished_at TEXT, patch_base_sha TEXT, pr_detail TEXT, UNIQUE (watch_id, pr, head_sha, attempt));\nCREATE TABLE IF NOT EXISTS watch_observation (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, title TEXT NOT NULL, head_sha TEXT NOT NULL, turn TEXT NOT NULL, reason TEXT NOT NULL, since TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY (watch_id, pr));\nCREATE TABLE IF NOT EXISTS watch_packet (activation_id TEXT PRIMARY KEY, graph_revision INTEGER NOT NULL, persona_revision INTEGER NOT NULL, actor TEXT NOT NULL, prompt TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS mend_case (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, span INTEGER NOT NULL, label TEXT NOT NULL, branch TEXT NOT NULL, trunk_sha TEXT NOT NULL, attempt INTEGER NOT NULL, slot INTEGER NOT NULL, state TEXT NOT NULL, pr INTEGER, pr_url TEXT, detail TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, finished_at TEXT, kind TEXT NOT NULL DEFAULT 'repair', head_sha TEXT NOT NULL DEFAULT '', needs TEXT NOT NULL DEFAULT '', session_root TEXT NOT NULL DEFAULT '', UNIQUE (watch_id, span, attempt));\nCREATE TABLE IF NOT EXISTS mend_observation (watch_id TEXT NOT NULL, span INTEGER NOT NULL, label TEXT NOT NULL, open_sha TEXT NOT NULL, turn TEXT NOT NULL, reason TEXT NOT NULL, since TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY (watch_id, span));\nCREATE TABLE IF NOT EXISTS scheduler_state (id INTEGER PRIMARY KEY CHECK (id = 1), policy_revision INTEGER NOT NULL, fault TEXT, slots INTEGER NOT NULL, compute INTEGER NOT NULL, slots_used INTEGER NOT NULL, compute_used INTEGER NOT NULL, at TEXT NOT NULL, usage TEXT NOT NULL DEFAULT '{}');\nCREATE TABLE IF NOT EXISTS scheduler_request (position INTEGER PRIMARY KEY, job_id TEXT NOT NULL, item TEXT NOT NULL, request_class TEXT NOT NULL, role TEXT NOT NULL, compute INTEGER NOT NULL, reason TEXT NOT NULL, held TEXT NOT NULL, waiting_since TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS ticket_observation (watch_id TEXT NOT NULL, ticket TEXT NOT NULL, rank INTEGER NOT NULL, title TEXT NOT NULL, milestone TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, turn TEXT NOT NULL, reason TEXT NOT NULL, unblocks INTEGER NOT NULL, tree_sha TEXT NOT NULL, since TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY (watch_id, ticket));\nCREATE TABLE IF NOT EXISTS supervisor_head (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, state TEXT NOT NULL, session_root TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, finished_at TEXT, goal_digest TEXT);\nCREATE TABLE IF NOT EXISTS supervisor_task (watch_id TEXT NOT NULL, task INTEGER NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL, base TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, closed_at TEXT, pr INTEGER, incident_identity TEXT NOT NULL DEFAULT '', plan_root_id TEXT, PRIMARY KEY (watch_id, task));\nCREATE TABLE IF NOT EXISTS supervisor_branch (watch_id TEXT NOT NULL, branch TEXT NOT NULL, base TEXT NOT NULL, sha TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (watch_id, branch));\nCREATE TABLE IF NOT EXISTS supervisor_event (watch_id TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, \"text\" TEXT NOT NULL, delivered_at TEXT, ambient INTEGER NOT NULL DEFAULT 0, plan_root_id TEXT, PRIMARY KEY (watch_id, seq));\nCREATE TABLE IF NOT EXISTS supervisor_pull (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, signature TEXT NOT NULL, PRIMARY KEY (watch_id, pr));\nCREATE TABLE IF NOT EXISTS supervisor_child (watch_id TEXT NOT NULL, child TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (watch_id, child));\nCREATE TABLE IF NOT EXISTS watch_rebase (watch_id TEXT NOT NULL, span INTEGER NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', activation_id TEXT UNIQUE, detail TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, repo_key TEXT NOT NULL DEFAULT '', new_head_sha TEXT NOT NULL DEFAULT '', patch_equivalent INTEGER NOT NULL DEFAULT 0, base_ref TEXT, PRIMARY KEY (watch_id, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS tracked_ledger (watch_id TEXT NOT NULL, ref TEXT NOT NULL, name TEXT NOT NULL, definition TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'tracked', reason TEXT NOT NULL DEFAULT '', tracked_at TEXT NOT NULL, untracked_at TEXT, backfilled INTEGER NOT NULL DEFAULT 0, failed_sha TEXT, PRIMARY KEY (watch_id, ref, name));\nCREATE TABLE IF NOT EXISTS ledger_sample (watch_id TEXT NOT NULL, ref TEXT NOT NULL, name TEXT NOT NULL, sha TEXT NOT NULL, definition_digest TEXT NOT NULL, sampled_at TEXT NOT NULL, present INTEGER NOT NULL, count INTEGER NOT NULL, digest TEXT NOT NULL, \"rows\" TEXT NOT NULL, PRIMARY KEY (watch_id, ref, name, sha, definition_digest));\nCREATE TABLE IF NOT EXISTS agent (agent_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS agent_activation (activation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agent (agent_id), started_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS agent_alias (agent_id TEXT NOT NULL REFERENCES agent (agent_id), name TEXT NOT NULL, activation_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (agent_id, name));\nCREATE TABLE IF NOT EXISTS resource_event (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, watch_id TEXT NOT NULL, agent_id TEXT NOT NULL, activation_id TEXT NOT NULL, kind TEXT NOT NULL, resource TEXT NOT NULL, \"action\" TEXT NOT NULL CHECK (action IN ('acquire', 'use', 'release')), detail TEXT NOT NULL DEFAULT '');\nCREATE TABLE IF NOT EXISTS ledger_commit (watch_id TEXT NOT NULL, ref TEXT NOT NULL, sha TEXT NOT NULL, parent TEXT, committed_at TEXT NOT NULL, subject TEXT NOT NULL, PRIMARY KEY (watch_id, ref, sha));\nCREATE TABLE IF NOT EXISTS ledger_ref_head (watch_id TEXT NOT NULL, ref TEXT NOT NULL, sha TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (watch_id, ref));\nCREATE TABLE IF NOT EXISTS review_request (id INTEGER PRIMARY KEY AUTOINCREMENT, review_watch TEXT NOT NULL, pr INTEGER NOT NULL, requester TEXT NOT NULL, agent_id TEXT, note TEXT NOT NULL DEFAULT '', requested_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'requested', told TEXT NOT NULL DEFAULT '', closed_at TEXT);\nCREATE TABLE IF NOT EXISTS efficacy_sample (watch_id TEXT NOT NULL, at TEXT NOT NULL, card TEXT NOT NULL, starved_since TEXT, alarm_key TEXT NOT NULL DEFAULT '', woke INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (watch_id, at));\nCREATE TABLE IF NOT EXISTS efficacy_finding (id INTEGER PRIMARY KEY AUTOINCREMENT, watch_id TEXT NOT NULL, at TEXT NOT NULL, severity TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL, recommendation TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS watchdog_audit (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, alarm_key TEXT NOT NULL, started_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'running', finished_at TEXT, detail TEXT NOT NULL DEFAULT '');\nCREATE TABLE IF NOT EXISTS goal_loop (watch_id TEXT PRIMARY KEY, grade TEXT NOT NULL, summary TEXT NOT NULL, focus_ledgers TEXT NOT NULL DEFAULT '[]', focus_items TEXT NOT NULL DEFAULT '[]', graded_at TEXT NOT NULL, priority_handoff TEXT NOT NULL DEFAULT '');\nCREATE TABLE IF NOT EXISTS supervisor_task_test_policy (watch_id TEXT NOT NULL, task INTEGER NOT NULL, PRIMARY KEY (watch_id, task), FOREIGN KEY (watch_id, task) REFERENCES supervisor_task (watch_id, task) ON DELETE CASCADE);\nCREATE TABLE IF NOT EXISTS pipeline_phase (watch_id TEXT NOT NULL, item TEXT NOT NULL, phase TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, PRIMARY KEY (watch_id, item, phase, started_at));\nCREATE TABLE IF NOT EXISTS branch_lineage (repo_key TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (repo_key, branch, sha));\nCREATE TABLE IF NOT EXISTS rebase_fork (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, fork_sha TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS supervisor_ci_rerun (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, run_ids TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha));\nCREATE TABLE IF NOT EXISTS requested_rebase (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, PRIMARY KEY (watch_id, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS trusted_refresh (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, target TEXT NOT NULL, trusted_ref TEXT NOT NULL, trusted_sha TEXT NOT NULL, branch TEXT NOT NULL, base_sha TEXT NOT NULL, tree_sha TEXT NOT NULL, conflicts TEXT NOT NULL, state TEXT NOT NULL, candidate TEXT NOT NULL DEFAULT '', published TEXT NOT NULL DEFAULT '', pr INTEGER, hold_until TEXT, detail TEXT NOT NULL DEFAULT '', activation_id TEXT, slot INTEGER, started_at TEXT, attempt INTEGER NOT NULL DEFAULT 0, retired_at TEXT, UNIQUE (watch_id, target, trusted_sha), UNIQUE (branch), UNIQUE (activation_id));\nCREATE TABLE IF NOT EXISTS external_incident (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, incident_key TEXT NOT NULL, repair_repo TEXT NOT NULL, repair_path TEXT NOT NULL, summary TEXT NOT NULL, pr INTEGER NOT NULL, run INTEGER NOT NULL, head_sha TEXT NOT NULL, repair_base TEXT, task INTEGER, UNIQUE (watch_id, incident_key, repair_repo, repair_path));\nCREATE TABLE IF NOT EXISTS priority_handoff (watch_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS prime_duty_cursor (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, event_seq INTEGER NOT NULL, projection TEXT NOT NULL, idle_through REAL);\nCREATE TABLE IF NOT EXISTS prime_duty_span (watch_id TEXT NOT NULL, activation_id TEXT NOT NULL, kind TEXT NOT NULL, started REAL NOT NULL, ended REAL NOT NULL, label TEXT NOT NULL, reported_s REAL);\nCREATE TABLE IF NOT EXISTS prime_decision_span (watch_id TEXT NOT NULL, source TEXT NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, since REAL NOT NULL, started REAL NOT NULL, observed REAL NOT NULL, PRIMARY KEY (watch_id, source, started));\nCREATE TABLE IF NOT EXISTS spare_search (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, item TEXT NOT NULL, ref TEXT NOT NULL, head_sha TEXT NOT NULL, evidence TEXT NOT NULL, slot INTEGER NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, outcome TEXT NOT NULL DEFAULT 'running', finding TEXT NOT NULL DEFAULT '', task INTEGER);\nCREATE TABLE IF NOT EXISTS working_ref_rebase (watch_id TEXT NOT NULL, target TEXT NOT NULL, trusted_ref TEXT NOT NULL, base_sha TEXT NOT NULL, trusted_sha TEXT NOT NULL, state TEXT NOT NULL, candidate TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', PRIMARY KEY (watch_id, target));\nCREATE TABLE IF NOT EXISTS state_transition_event (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, chart TEXT NOT NULL, entity_key TEXT NOT NULL, from_state TEXT, event TEXT NOT NULL, to_state TEXT NOT NULL, tier TEXT NOT NULL DEFAULT 'classical', model_ref TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, ended_at TEXT, duration_s REAL);\nCREATE TABLE IF NOT EXISTS workflow_future (run_id TEXT NOT NULL, future_key TEXT NOT NULL, request_hash TEXT NOT NULL, activation_id TEXT PRIMARY KEY);\nCREATE TABLE IF NOT EXISTS supervisor_task_slice (watch_id TEXT NOT NULL, task INTEGER NOT NULL, item TEXT NOT NULL, row_label TEXT NOT NULL, base_ref TEXT NOT NULL, PRIMARY KEY (watch_id, task, item, row_label));\nCREATE TABLE IF NOT EXISTS ledger_row_exemption (watch_id TEXT NOT NULL, ref TEXT NOT NULL, ledger_name TEXT NOT NULL, row_label TEXT NOT NULL, consultation_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (watch_id, ref, ledger_name, row_label));\nCREATE TABLE IF NOT EXISTS workflow_run (id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, manifest_id TEXT NOT NULL, event_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'running', result_json TEXT, flow_key TEXT, supersession_group TEXT, next_replay_at TEXT);\nCREATE TABLE IF NOT EXISTS workflow_effect (run_id TEXT NOT NULL, future_key TEXT NOT NULL, request_hash TEXT NOT NULL, expires_at TEXT NOT NULL, PRIMARY KEY (run_id, future_key));\nCREATE TABLE IF NOT EXISTS decision_chart_definition (chart TEXT NOT NULL, digest TEXT NOT NULL, definition_json TEXT NOT NULL, PRIMARY KEY (chart, digest));\nCREATE TABLE IF NOT EXISTS decision_chart_trace (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, entity_key TEXT NOT NULL, revision TEXT NOT NULL, phase TEXT NOT NULL, chart TEXT NOT NULL, digest TEXT NOT NULL, path TEXT NOT NULL, exit_kind TEXT NOT NULL, effect TEXT NOT NULL, observed_at TEXT NOT NULL, observation_json TEXT, FOREIGN KEY (chart, digest) REFERENCES decision_chart_definition (chart, digest));\nCREATE TABLE IF NOT EXISTS watch_sweep_event (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, at TEXT NOT NULL, reason TEXT NOT NULL, error TEXT, noop INTEGER NOT NULL, triggers TEXT NOT NULL, first_trace INTEGER, last_trace INTEGER);\nCREATE TABLE IF NOT EXISTS review_merge (watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_ref TEXT NOT NULL, observed_at TEXT NOT NULL, method TEXT, title TEXT, opened_at TEXT, merged_at TEXT, PRIMARY KEY (watch_id, pr));\nCREATE TABLE IF NOT EXISTS review_finding (repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, review_id INTEGER NOT NULL, finding_index INTEGER NOT NULL, headline TEXT NOT NULL, body_text TEXT NOT NULL, files_json TEXT NOT NULL, embedding_json TEXT, embedding_space TEXT, recorded_at TEXT NOT NULL, PRIMARY KEY (repo, pr_number, review_id, finding_index));\nCREATE TABLE IF NOT EXISTS review_finding_rejection (activation_id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, detail_json TEXT NOT NULL, recorded_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS pr_status_projection (watch_id TEXT NOT NULL, repo TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, context TEXT NOT NULL, state TEXT NOT NULL, description TEXT NOT NULL, target_url TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (watch_id, repo, pr, head_sha, context));\nCREATE TABLE IF NOT EXISTS timer_checkpoint (scope TEXT NOT NULL, source_name TEXT NOT NULL, every_seconds INTEGER NOT NULL, through_tick INTEGER NOT NULL, PRIMARY KEY (scope, source_name));\nCREATE TABLE IF NOT EXISTS timer_receipt (scope TEXT NOT NULL, source_name TEXT NOT NULL, tick INTEGER NOT NULL, observed_at TEXT NOT NULL, manifest_id TEXT NOT NULL, payload_json TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY (scope, source_name, tick));\nCREATE TABLE IF NOT EXISTS auto_rebase (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, watch_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, attempted_at TEXT NOT NULL, finished_at TEXT, outcome TEXT CHECK (outcome IN ('rebased', 'conflict', 'noop', 'failed')), detail TEXT, new_head_sha TEXT, approval_handoff_json TEXT, base_ref TEXT, push_started INTEGER NOT NULL DEFAULT 0, UNIQUE (repo, pr, head_sha, base_sha));\nCREATE TABLE IF NOT EXISTS pr_feed_fact (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, at TEXT NOT NULL, pr INTEGER NOT NULL, source TEXT NOT NULL, detail TEXT NOT NULL, dedupe_key TEXT NOT NULL, session_id TEXT, UNIQUE (watch_id, source, dedupe_key));\nCREATE TABLE IF NOT EXISTS pr_routine_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, pr INTEGER NOT NULL, source TEXT NOT NULL, detail TEXT NOT NULL, repo_key TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS pr_head_observation (repo_key TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, head_repo TEXT NOT NULL, head_ref TEXT NOT NULL, base_ref TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (repo_key, pr));\nCREATE TABLE IF NOT EXISTS scout_request (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, question TEXT NOT NULL, paths TEXT NOT NULL, item TEXT, ref TEXT NOT NULL, plan_root_id TEXT, queued_at TEXT NOT NULL, activation_id TEXT UNIQUE, head_sha TEXT, slot INTEGER, started_at TEXT, finished_at TEXT, outcome TEXT NOT NULL DEFAULT 'queued');\nCREATE TABLE IF NOT EXISTS watchdog_handoff (watch_id TEXT NOT NULL, alarm_key TEXT NOT NULL, queued_at TEXT NOT NULL, dossier TEXT NOT NULL, PRIMARY KEY (watch_id, alarm_key));\nCREATE VIEW IF NOT EXISTS pr_dispatch_feed (id, at, job_id, kind, source, summary, session_id, pr, noop, nodes, detail, origin, origin_row) AS SELECT 'review-finish:' || activation_id, finished_at, watch_id, CASE WHEN state = 'failed' THEN 'error' ELSE 'verdict' END, 'review_result', 'Review ' || replace(state, '_', ' ') || ' \u00b7 PR #' || pr || COALESCE(' \u00b7 ' || replace(verdict, '_', ' '), ''), activation_id, pr, 0, json_array('critic', 'actor:review', 'pr:' || pr), json_patch(json_object('state', state, 'verdict', verdict, 'revision', head_sha, 'review_url', review_url, 'detail', detail, 'head_sha', head_sha, 'base_ref', base_ref, 'base_sha', base_sha, 'outcome', state, 'verdict_source', 'firestorm_reviewer', 'action_required', json('false')), COALESCE(pr_detail, '{}')), 'watch_case', rowid FROM watch_case WHERE finished_at IS NOT NULL UNION ALL SELECT 'pr-fact:' || id, at, watch_id, CASE source WHEN 'pr_action_required' THEN 'lifecycle' ELSE 'verdict' END, source, json_extract(detail, '$.summary'), session_id, pr, 0, json_array('critic', 'actor:review', 'pr:' || pr), detail, 'pr_feed_fact', id FROM pr_feed_fact UNION ALL SELECT 'repair-finish:' || c.activation_id, c.finished_at, c.watch_id, CASE WHEN c.state = 'failed' THEN 'error' ELSE 'verdict' END, 'repair_result', 'Repair ' || replace(c.state, '_', ' ') || ' \u00b7 span #' || c.span, c.activation_id, c.pr, 0, json_array('mender', CASE WHEN c.kind = 'rebase' THEN 'actor:rebase' ELSE 'actor:mend' END, 'span:' || c.span, 'pr:' || c.pr), json_patch(json_object('state', c.state, 'span', c.span, 'revision', NULLIF(c.head_sha, ''), 'pr_url', c.pr_url, 'detail', c.detail), CASE WHEN r.state = 'published' AND r.new_head_sha != '' THEN json_object('outcome', 'rebased', 'head_sha', r.head_sha, 'base_ref', r.base_ref, 'base_sha', r.base_sha, 'repo_key', r.repo_key, 'new_head_sha', r.new_head_sha, 'action_required', json('false')) ELSE '{}' END), 'mend_case', c.rowid FROM mend_case AS c LEFT JOIN watch_rebase AS r ON r.activation_id = c.activation_id WHERE c.finished_at IS NOT NULL UNION ALL SELECT 'rebase:' || watch_id || ':' || pr || ':' || head_sha || ':' || base_sha, updated_at, watch_id, 'dispatch', 'classical_rebase', '$0 rebase \u00b7 ' || state || ' \u00b7 PR #' || pr, NULL, pr, 0, json_array('actor:rebase', 'pr:' || pr, 'span:' || span, 'effect:rebase'), json_object('tier', 'classical', 'state', state, 'revision', head_sha, 'base', base_sha, 'detail', detail, 'head_sha', head_sha, 'base_ref', base_ref, 'base_sha', base_sha, 'outcome', CASE WHEN state = 'published' THEN 'rebased' ELSE state END, 'repo_key', NULLIF(repo_key, ''), 'new_head_sha', NULLIF(new_head_sha, ''), 'action_required', json('false')), 'watch_rebase', rowid FROM watch_rebase WHERE activation_id IS NULL AND state NOT IN ('pending', 'running') UNION ALL SELECT 'auto-rebase:' || id, finished_at, watch_id, 'dispatch', 'classical_auto_rebase', '$0 host auto-rebase \u00b7 ' || outcome || ' \u00b7 PR #' || pr, NULL, pr, 0, json_array('actor:rebase', 'pr:' || pr, 'effect:rebase'), json_object('tier', 'classical', 'state', outcome, 'revision', head_sha, 'base', base_sha, 'new_head_sha', new_head_sha, 'detail', detail, 'head_sha', head_sha, 'base_ref', base_ref, 'base_sha', base_sha, 'outcome', outcome, 'repo_key', repo, 'action_required', json('false')), 'auto_rebase', id FROM auto_rebase WHERE finished_at IS NOT NULL;\nCREATE VIEW IF NOT EXISTS pr_routine_candidate AS SELECT id, pr, source, detail, origin, origin_row, COALESCE(json_extract(detail, '$.repo_key'), NULLIF(json_extract(detail, '$.forge'), '') || '/' || NULLIF(json_extract(detail, '$.repo'), '')) AS repo_key FROM pr_dispatch_feed WHERE source IN ('review_result', 'classical_rebase', 'classical_auto_rebase', 'repair_result') AND pr IS NOT NULL AND json_type(detail, '$.action_required') = 'false' AND NULLIF(json_extract(detail, '$.base_ref'), '') IS NOT NULL AND NULLIF(json_extract(detail, '$.head_sha'), '') IS NOT NULL AND NULLIF(json_extract(detail, '$.outcome'), '') IS NOT NULL;\nCREATE VIEW IF NOT EXISTS watch_activation (activation_id, watch_id, state, finished_at) AS SELECT activation_id, watch_id, state, finished_at FROM watch_case UNION ALL SELECT activation_id, watch_id, state, finished_at FROM mend_case UNION ALL SELECT activation_id, watch_id, state, finished_at FROM supervisor_head WHERE state <> 'hibernated' UNION ALL SELECT activation_id, watch_id, state, finished_at FROM watchdog_audit UNION ALL SELECT activation_id, watch_id, outcome, finished_at FROM spare_search UNION ALL SELECT activation_id, watch_id, outcome, finished_at FROM scout_request WHERE activation_id IS NOT NULL UNION ALL SELECT activation_id, watch_id, CASE WHEN retired_at IS NULL THEN 'running' ELSE 'retired' END, retired_at FROM trusted_refresh WHERE activation_id IS NOT NULL AND (state = 'resolving' OR retired_at IS NOT NULL);\nCREATE INDEX IF NOT EXISTS watch_case_running ON watch_case (watch_id) WHERE state = 'running';\nCREATE INDEX IF NOT EXISTS mend_case_running ON mend_case (watch_id) WHERE state = 'running';\nCREATE INDEX IF NOT EXISTS resource_event_by_agent ON resource_event (agent_id, seq);\nCREATE INDEX IF NOT EXISTS resource_event_by_resource ON resource_event (kind, resource, seq);\nCREATE UNIQUE INDEX IF NOT EXISTS open_review_request ON review_request (review_watch, pr) WHERE closed_at IS NULL;\nCREATE INDEX IF NOT EXISTS watch_rebase_equivalent_heads ON watch_rebase (repo_key, pr, new_head_sha) WHERE state = 'published' AND patch_equivalent = 1;\nCREATE UNIQUE INDEX IF NOT EXISTS pipeline_open_phase ON pipeline_phase (watch_id, item) WHERE finished_at IS NULL;\nCREATE UNIQUE INDEX IF NOT EXISTS supervisor_open_incident ON supervisor_task (watch_id, incident_identity) WHERE state = 'open' AND incident_identity <> '';\nCREATE INDEX IF NOT EXISTS prime_duty_cursor_by_watch ON prime_duty_cursor (watch_id);\nCREATE INDEX IF NOT EXISTS prime_duty_span_by_watch_end ON prime_duty_span (watch_id, ended);\nCREATE INDEX IF NOT EXISTS prime_decision_span_by_watch_end ON prime_decision_span (watch_id, observed);\nCREATE UNIQUE INDEX IF NOT EXISTS spare_search_running ON spare_search (watch_id) WHERE outcome = 'running';\nCREATE INDEX IF NOT EXISTS spare_search_history ON spare_search (watch_id, started_at DESC);\nCREATE INDEX IF NOT EXISTS resource_event_pull_hold ON resource_event (kind, resource, action);\nCREATE INDEX IF NOT EXISTS state_transition_entity ON state_transition_event (watch_id, chart, entity_key, id);\nCREATE INDEX IF NOT EXISTS state_transition_started ON state_transition_event (watch_id, started_at);\nCREATE INDEX IF NOT EXISTS workflow_futures_by_run ON workflow_future (run_id);\nCREATE INDEX IF NOT EXISTS supervisor_task_slice_by_watch_base ON supervisor_task_slice (watch_id, base_ref, item);\nCREATE INDEX IF NOT EXISTS ledger_row_exemption_by_watch ON ledger_row_exemption (watch_id, ref, ledger_name);\nCREATE UNIQUE INDEX IF NOT EXISTS workflow_run_snapshot ON workflow_run (watch_id, pr, head_sha, base_ref, base_sha, flow_key) WHERE state <> 'stale';\nCREATE INDEX IF NOT EXISTS workflow_run_group ON workflow_run (watch_id, supersession_group);\nCREATE INDEX IF NOT EXISTS decision_trace_entity ON decision_chart_trace (watch_id, chart, entity_key, phase, id);\nCREATE INDEX IF NOT EXISTS decision_trace_observed ON decision_chart_trace (observed_at);\nCREATE INDEX IF NOT EXISTS watch_sweep_event_by_watch ON watch_sweep_event (watch_id, last_trace);\nCREATE INDEX IF NOT EXISTS decision_trace_by_revision ON decision_chart_trace (watch_id, entity_key, revision, phase, id);\nCREATE INDEX IF NOT EXISTS review_findings_by_space ON review_finding (repo, pr_number, embedding_space, head_sha);\nCREATE INDEX IF NOT EXISTS auto_rebase_review_output ON auto_rebase (repo, pr, new_head_sha, base_sha) WHERE outcome = 'rebased' AND approval_handoff_json IS NOT NULL;\nCREATE INDEX IF NOT EXISTS pr_feed_fact_recent ON pr_feed_fact (watch_id, at);\nCREATE UNIQUE INDEX IF NOT EXISTS scout_outstanding ON scout_request (watch_id) WHERE outcome IN ('queued', 'running');\nCREATE TRIGGER IF NOT EXISTS capture_routine_review AFTER UPDATE OF finished_at ON watch_case WHEN NEW.finished_at IS NOT NULL BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'watch_case' AND origin_row = NEW.rowid AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_workflow AFTER INSERT ON pr_feed_fact WHEN NEW.source = 'review_result' BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'pr_feed_fact' AND origin_row = NEW.id AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_repair AFTER UPDATE OF finished_at ON mend_case WHEN NEW.finished_at IS NOT NULL AND NEW.kind = 'rebase' BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'mend_case' AND origin_row = NEW.rowid AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_rebase AFTER UPDATE OF state, new_head_sha ON watch_rebase WHEN NEW.activation_id IS NULL AND (NEW.state != 'published' OR NULLIF(NEW.new_head_sha, '') IS NOT NULL) BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'watch_rebase' AND origin_row = NEW.rowid AND repo_key IS NOT NULL; END;\nCREATE TRIGGER IF NOT EXISTS capture_routine_auto_rebase AFTER UPDATE OF finished_at ON auto_rebase WHEN NEW.finished_at IS NOT NULL BEGIN INSERT OR REPLACE INTO pr_routine_event (id, pr, source, detail, repo_key) SELECT id, pr, source, detail, repo_key FROM pr_routine_candidate WHERE origin = 'auto_rebase' AND origin_row = NEW.id AND repo_key IS NOT NULL; END;\n"
 
 # --- migrations (applied by Queries.migrate / AsyncQueries.migrate) ---------
 
@@ -1662,6 +1677,7 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("migration_0051_scout_requests", "CREATE TABLE scout_request (id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, question TEXT NOT NULL, paths TEXT NOT NULL, item TEXT, ref TEXT NOT NULL, plan_root_id TEXT, queued_at TEXT NOT NULL, activation_id TEXT UNIQUE, head_sha TEXT, slot INTEGER, started_at TEXT, finished_at TEXT, outcome TEXT NOT NULL DEFAULT 'queued'); CREATE UNIQUE INDEX scout_outstanding ON scout_request (watch_id) WHERE outcome IN ('queued', 'running');"),
     ("migration_0052_watchdog_handoffs", "CREATE TABLE watchdog_handoff (watch_id TEXT NOT NULL, alarm_key TEXT NOT NULL, queued_at TEXT NOT NULL, dossier TEXT NOT NULL, PRIMARY KEY (watch_id, alarm_key));"),
     ("migration_0053_direct_replay_push_started", "ALTER TABLE auto_rebase ADD COLUMN push_started INTEGER NOT NULL DEFAULT 0;"),
+    ("migration_0054_watch_activation", "CREATE VIEW watch_activation (activation_id, watch_id, state, finished_at) AS SELECT activation_id, watch_id, state, finished_at FROM watch_case UNION ALL SELECT activation_id, watch_id, state, finished_at FROM mend_case UNION ALL SELECT activation_id, watch_id, state, finished_at FROM supervisor_head WHERE state <> 'hibernated' UNION ALL SELECT activation_id, watch_id, state, finished_at FROM watchdog_audit UNION ALL SELECT activation_id, watch_id, outcome, finished_at FROM spare_search UNION ALL SELECT activation_id, watch_id, outcome, finished_at FROM scout_request WHERE activation_id IS NOT NULL UNION ALL SELECT activation_id, watch_id, CASE WHEN retired_at IS NULL THEN 'running' ELSE 'retired' END, retired_at FROM trusted_refresh WHERE activation_id IS NOT NULL AND (state = 'resolving' OR retired_at IS NOT NULL);"),
 )
 
 # --- query API --------------------------------------------------------------
@@ -1709,24 +1725,24 @@ class Queries:
         _cur = self.__named_query(self._conn, "remember_rebase", "execute", "INSERT INTO watch_rebase (watch_id, span, pr, head_sha, base_sha, updated_at) VALUES (:watch_id, :span, :pr, :head_sha, :base_sha, :updated_at) ON CONFLICT (watch_id, pr, head_sha, base_sha) DO NOTHING;", {"watch_id": watch_id, "span": span, "pr": pr, "head_sha": head_sha, "base_sha": base_sha, "updated_at": updated_at})
         return _cur.rowcount
 
-    def rebase_at_head(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> WatchRebase | None:
+    def rebase_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> WatchRebase | None:
         _cur = self.__named_query(self._conn, "rebase_at_head", "execute", "SELECT * FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = _cur.fetchone()
         return WatchRebase(watch_id=_row["watch_id"], span=_row["span"], pr=_row["pr"], head_sha=_row["head_sha"], base_sha=_row["base_sha"], state=_row["state"], activation_id=_row["activation_id"], detail=_row["detail"], updated_at=_row["updated_at"], repo_key=_row["repo_key"], new_head_sha=_row["new_head_sha"], patch_equivalent=_row["patch_equivalent"], base_ref=_row["base_ref"]) if _row is not None else None
 
-    def pending_rebases(self, *, watch_id: str) -> Result[WatchRebase]:
+    def pending_rebases(self, *, watch_id: Any) -> Result[WatchRebase]:
         return Result(self._conn, "SELECT * FROM watch_rebase WHERE watch_id = :watch_id AND state = 'pending' ORDER BY updated_at, pr;", {"watch_id": watch_id}, lambda _r: WatchRebase(watch_id=_r["watch_id"], span=_r["span"], pr=_r["pr"], head_sha=_r["head_sha"], base_sha=_r["base_sha"], state=_r["state"], activation_id=_r["activation_id"], detail=_r["detail"], updated_at=_r["updated_at"], repo_key=_r["repo_key"], new_head_sha=_r["new_head_sha"], patch_equivalent=_r["patch_equivalent"], base_ref=_r["base_ref"]), ("watch_id", "span", "pr", "head_sha", "base_sha", "state", "activation_id", "detail", "updated_at", "repo_key", "new_head_sha", "patch_equivalent", "base_ref", ), name="pending_rebases")
 
     def transfer_pending_rebase(self, *, successor: Any, watch_id: str, predecessor: Any, pr: int) -> int:
         _cur = self.__named_query(self._conn, "transfer_pending_rebase", "execute", "UPDATE watch_rebase SET span = :successor WHERE watch_id = :watch_id AND span = :predecessor AND pr = :pr AND state = 'pending';", {"successor": successor, "watch_id": watch_id, "predecessor": predecessor, "pr": pr})
         return _cur.rowcount
 
-    def active_rebase(self, *, watch_id: str, pr: Any) -> ActiveRebaseRow | None:
+    def active_rebase(self, *, watch_id: Any, pr: Any) -> ActiveRebaseRow | None:
         _cur = self.__named_query(self._conn, "active_rebase", "execute", "SELECT 1 AS active FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr AND state IN ('pending', 'running') LIMIT 1;", {"watch_id": watch_id, "pr": pr})
         _row = _cur.fetchone()
         return ActiveRebaseRow(active=_row["active"]) if _row is not None else None
 
-    def active_rebase_at_head(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> ActiveRebaseAtHeadRow | None:
+    def active_rebase_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> ActiveRebaseAtHeadRow | None:
         _cur = self.__named_query(self._conn, "active_rebase_at_head", "execute", "SELECT 1 AS active FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha AND state IN ('pending', 'running') LIMIT 1;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = _cur.fetchone()
         return ActiveRebaseAtHeadRow(active=_row["active"]) if _row is not None else None
@@ -1740,15 +1756,15 @@ class Queries:
         _cur = self.__named_query(self._conn, "finish_rebase", "execute", "UPDATE watch_rebase SET state = :state, detail = :detail, updated_at = :updated_at, activation_id = COALESCE(:activation_id, activation_id) WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"state": state, "detail": detail, "updated_at": updated_at, "activation_id": activation_id, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         return _cur.rowcount
 
-    def recent_rebases(self, *, watch_id: str, limit: Any) -> Result[WatchRebase]:
+    def recent_rebases(self, *, watch_id: Any, limit: Any) -> Result[WatchRebase]:
         return Result(self._conn, "SELECT * FROM watch_rebase WHERE watch_id = :watch_id ORDER BY updated_at DESC, pr ASC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: WatchRebase(watch_id=_r["watch_id"], span=_r["span"], pr=_r["pr"], head_sha=_r["head_sha"], base_sha=_r["base_sha"], state=_r["state"], activation_id=_r["activation_id"], detail=_r["detail"], updated_at=_r["updated_at"], repo_key=_r["repo_key"], new_head_sha=_r["new_head_sha"], patch_equivalent=_r["patch_equivalent"], base_ref=_r["base_ref"]), ("watch_id", "span", "pr", "head_sha", "base_sha", "state", "activation_id", "detail", "updated_at", "repo_key", "new_head_sha", "patch_equivalent", "base_ref", ), name="recent_rebases")
 
-    def watch_row(self, *, watch_id: str) -> Watch | None:
+    def watch_row(self, *, watch_id: Any) -> Watch | None:
         _cur = self.__named_query(self._conn, "watch_row", "execute", "SELECT * FROM watch WHERE id = :watch_id;", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return Watch(id=_row["id"], last_sweep_at=_row["last_sweep_at"], last_sweep_reason=_row["last_sweep_reason"], last_error=_row["last_error"]) if _row is not None else None
 
-    def upsert_watch(self, *, watch_id: str) -> int:
+    def upsert_watch(self, *, watch_id: Any) -> int:
         _cur = self.__named_query(self._conn, "upsert_watch", "execute", "INSERT INTO watch (id) VALUES (:watch_id) ON CONFLICT (id) DO NOTHING;", {"watch_id": watch_id})
         return _cur.rowcount
 
@@ -1758,11 +1774,11 @@ class Queries:
     def project_watch_turns(self, *, jobs: Any) -> Result[ProjectWatchTurnsRow]:
         return Result(self._conn, "WITH watch_items AS (SELECT watch_id, 'PRs' AS item_kind, turn FROM watch_observation WHERE watch_id IN (SELECT value FROM json_each(:jobs)) UNION ALL SELECT watch_id, 'spans' AS item_kind, turn FROM mend_observation WHERE watch_id IN (SELECT value FROM json_each(:jobs)) UNION ALL SELECT watch_id, 'tickets' AS item_kind, turn FROM ticket_observation WHERE watch_id IN (SELECT value FROM json_each(:jobs)) UNION ALL SELECT watch_id, 'tasks' AS item_kind, state AS turn FROM supervisor_task WHERE closed_at IS NULL AND watch_id IN (SELECT value FROM json_each(:jobs))) SELECT watch_id, item_kind, turn, COUNT(*) AS total FROM watch_items GROUP BY watch_id, item_kind, turn ORDER BY watch_id, item_kind, turn;", {"jobs": jobs}, lambda _r: ProjectWatchTurnsRow(watch_id=_r["watch_id"], item_kind=_r["item_kind"], turn=_r["turn"], total=_r["total"]), ("watch_id", "item_kind", "turn", "total", ), name="project_watch_turns")
 
-    def record_sweep(self, *, at: Any, reason: str, error: str | None, watch_id: str) -> int:
+    def record_sweep(self, *, at: Any, reason: str, error: str | None, watch_id: Any) -> int:
         _cur = self.__named_query(self._conn, "record_sweep", "execute", "UPDATE watch SET last_sweep_at = :at, last_sweep_reason = :reason, last_error = :error WHERE id = :watch_id;", {"at": at, "reason": reason, "error": error, "watch_id": watch_id})
         return _cur.rowcount
 
-    def head_first_seen(self, *, watch_id: str, pr: Any, head_sha: Any) -> WatchHead | None:
+    def head_first_seen(self, *, watch_id: Any, pr: Any, head_sha: Any) -> WatchHead | None:
         _cur = self.__named_query(self._conn, "head_first_seen", "execute", "SELECT * FROM watch_head WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha})
         _row = _cur.fetchone()
         return WatchHead(watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], first_seen_at=_row["first_seen_at"]) if _row is not None else None
@@ -1774,28 +1790,33 @@ class Queries:
     def registered_watches(self) -> Result[RegisteredWatchesRow]:
         return Result(self._conn, "SELECT id FROM watch;", {}, lambda _r: RegisteredWatchesRow(id=_r["id"]), ("id", ), name="registered_watches")
 
-    def running_cases(self, *, watch_id: str) -> Result[WatchCase]:
+    def watches_needing_recovery(self) -> Result[WatchesNeedingRecoveryRow]:
+        """Running cases may precede console session registration. Conversely, a finished
+case (even with an archived console session) can still own a runner's leases."""
+        return Result(self._conn, "SELECT watch_id FROM watch_activation WHERE state = 'running' UNION SELECT e.watch_id FROM resource_event AS e WHERE e.action = 'acquire' AND NOT EXISTS (SELECT 1 FROM resource_event AS r WHERE r.activation_id = e.activation_id AND r.kind = e.kind AND r.resource = e.resource AND r.action = 'release' AND r.seq > e.seq);", {}, lambda _r: WatchesNeedingRecoveryRow(watch_id=_r["watch_id"]), ("watch_id", ), name="watches_needing_recovery")
+
+    def running_cases(self, *, watch_id: Any) -> Result[WatchCase]:
         return Result(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND state = 'running' ORDER BY started_at, activation_id;", {"watch_id": watch_id}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="running_cases")
 
-    def cases_for_head(self, *, watch_id: str, pr: Any, head_sha: Any) -> Result[WatchCase]:
+    def cases_for_head(self, *, watch_id: Any, pr: Any, head_sha: Any) -> Result[WatchCase]:
         return Result(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha ORDER BY attempt;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="cases_for_head")
 
-    def latest_review_case_at_head(self, *, watch_id: str, pr: Any, head_sha: Any) -> WatchCase | None:
+    def latest_review_case_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any) -> WatchCase | None:
         _cur = self.__named_query(self._conn, "latest_review_case_at_head", "execute", "SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha ORDER BY attempt DESC LIMIT 1;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha})
         _row = _cur.fetchone()
         return WatchCase(activation_id=_row["activation_id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], attempt=_row["attempt"], slot=_row["slot"], state=_row["state"], verdict=_row["verdict"], review_id=_row["review_id"], review_url=_row["review_url"], detail=_row["detail"], started_at=_row["started_at"], finished_at=_row["finished_at"], patch_base_sha=_row["patch_base_sha"], pr_detail=_row["pr_detail"]) if _row is not None else None
 
-    def published_review_cases_at_head(self, *, watch_id: str, pr: Any, head_sha: Any) -> Result[WatchCase]:
+    def published_review_cases_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any) -> Result[WatchCase]:
         return Result(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND review_id IS NOT NULL AND state IN ('posted', 'retired');", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="published_review_cases_at_head")
 
     def review_cases_for_publication(self, *, pr: Any, head_sha: Any, review_id: Any, review_url: str | None) -> Result[WatchCase]:
         """The review ID is forge-local. Match the URL too when both forge responses supplied it."""
         return Result(self._conn, "SELECT * FROM watch_case WHERE pr = :pr AND head_sha = :head_sha AND review_id = :review_id AND (coalesce(review_url, '') = '' OR :review_url = '' OR review_url = :review_url) AND state IN ('posted', 'retired');", {"pr": pr, "head_sha": head_sha, "review_id": review_id, "review_url": review_url}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="review_cases_for_publication")
 
-    def cases_for_pull(self, *, watch_id: str, pr: Any) -> Result[WatchCase]:
+    def cases_for_pull(self, *, watch_id: Any, pr: Any) -> Result[WatchCase]:
         return Result(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr ORDER BY started_at, activation_id;", {"watch_id": watch_id, "pr": pr}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="cases_for_pull")
 
-    def recent_cases(self, *, watch_id: str, limit: Any) -> Result[WatchCase]:
+    def recent_cases(self, *, watch_id: Any, limit: Any) -> Result[WatchCase]:
         return Result(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id ORDER BY started_at DESC, activation_id DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="recent_cases")
 
     def insert_case(self, *, activation_id: str, watch_id: str, pr: int, head_sha: str, base_ref: str, base_sha: str, attempt: int, slot: int, started_at: str, patch_base_sha: str | None) -> int:
@@ -1811,7 +1832,7 @@ class Queries:
         _row = _cur.fetchone()
         return WatchPacket(activation_id=_row["activation_id"], graph_revision=_row["graph_revision"], persona_revision=_row["persona_revision"], actor=_row["actor"], prompt=_row["prompt"]) if _row is not None else None
 
-    def record_watch_error(self, *, error: str | None, watch_id: str) -> int:
+    def record_watch_error(self, *, error: str | None, watch_id: Any) -> int:
         _cur = self.__named_query(self._conn, "record_watch_error", "execute", "UPDATE watch SET last_error = :error WHERE id = :watch_id;", {"error": error, "watch_id": watch_id})
         return _cur.rowcount
 
@@ -1824,7 +1845,7 @@ class Queries:
         _cur = self.__named_query(self._conn, "retire_cases", "execute", "UPDATE watch_case SET state = 'retired' WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'stale', 'held', 'awaiting_ci');", {"watch_id": watch_id, "pr": pr})
         return _cur.rowcount
 
-    def held_cases(self, *, watch_id: str) -> Result[WatchCase]:
+    def held_cases(self, *, watch_id: Any) -> Result[WatchCase]:
         return Result(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND state IN ('held', 'awaiting_ci') ORDER BY started_at, activation_id;", {"watch_id": watch_id}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="held_cases")
 
     def release_held(self, *, state: str, review_id: int | None, review_url: str | None, detail: str, finished_at: str | None, pr_detail: str | None, activation_id: str) -> int:
@@ -1835,25 +1856,25 @@ class Queries:
         _cur = self.__named_query(self._conn, "clear_observations", "execute", "DELETE FROM watch_observation WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         return _cur.rowcount
 
-    def observation(self, *, watch_id: str, pr: Any) -> WatchObservation | None:
+    def observation(self, *, watch_id: Any, pr: Any) -> WatchObservation | None:
         _cur = self.__named_query(self._conn, "observation", "execute", "SELECT * FROM watch_observation WHERE watch_id = :watch_id AND pr = :pr;", {"watch_id": watch_id, "pr": pr})
         _row = _cur.fetchone()
         return WatchObservation(watch_id=_row["watch_id"], pr=_row["pr"], title=_row["title"], head_sha=_row["head_sha"], turn=_row["turn"], reason=_row["reason"], since=_row["since"], observed_at=_row["observed_at"]) if _row is not None else None
 
-    def observations(self, *, watch_id: str) -> Result[WatchObservation]:
+    def observations(self, *, watch_id: Any) -> Result[WatchObservation]:
         return Result(self._conn, "SELECT * FROM watch_observation WHERE watch_id = :watch_id ORDER BY pr;", {"watch_id": watch_id}, lambda _r: WatchObservation(watch_id=_r["watch_id"], pr=_r["pr"], title=_r["title"], head_sha=_r["head_sha"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], observed_at=_r["observed_at"]), ("watch_id", "pr", "title", "head_sha", "turn", "reason", "since", "observed_at", ), name="observations")
 
     def insert_observation(self, *, watch_id: str, pr: int, title: str, head_sha: str, turn: str, reason: str, since: str, observed_at: str) -> int:
         _cur = self.__named_query(self._conn, "insert_observation", "execute", "INSERT INTO watch_observation (watch_id, pr, title, head_sha, turn, reason, since, observed_at) VALUES (:watch_id, :pr, :title, :head_sha, :turn, :reason, :since, :observed_at);", {"watch_id": watch_id, "pr": pr, "title": title, "head_sha": head_sha, "turn": turn, "reason": reason, "since": since, "observed_at": observed_at})
         return _cur.rowcount
 
-    def running_mend_cases(self, *, watch_id: str) -> Result[MendCase]:
+    def running_mend_cases(self, *, watch_id: Any) -> Result[MendCase]:
         return Result(self._conn, "SELECT * FROM mend_case WHERE watch_id = :watch_id AND state = 'running' ORDER BY started_at, activation_id;", {"watch_id": watch_id}, lambda _r: MendCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], branch=_r["branch"], trunk_sha=_r["trunk_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], pr=_r["pr"], pr_url=_r["pr_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], kind=_r["kind"], head_sha=_r["head_sha"], needs=_r["needs"], session_root=_r["session_root"]), ("activation_id", "watch_id", "span", "label", "branch", "trunk_sha", "attempt", "slot", "state", "pr", "pr_url", "detail", "started_at", "finished_at", "kind", "head_sha", "needs", "session_root", ), name="running_mend_cases")
 
-    def mend_cases_for_span(self, *, watch_id: str, span: int) -> Result[MendCase]:
+    def mend_cases_for_span(self, *, watch_id: Any, span: int) -> Result[MendCase]:
         return Result(self._conn, "SELECT * FROM mend_case WHERE watch_id = :watch_id AND span = :span ORDER BY attempt;", {"watch_id": watch_id, "span": span}, lambda _r: MendCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], branch=_r["branch"], trunk_sha=_r["trunk_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], pr=_r["pr"], pr_url=_r["pr_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], kind=_r["kind"], head_sha=_r["head_sha"], needs=_r["needs"], session_root=_r["session_root"]), ("activation_id", "watch_id", "span", "label", "branch", "trunk_sha", "attempt", "slot", "state", "pr", "pr_url", "detail", "started_at", "finished_at", "kind", "head_sha", "needs", "session_root", ), name="mend_cases_for_span")
 
-    def recent_mend_cases(self, *, watch_id: str, limit: Any) -> Result[MendCase]:
+    def recent_mend_cases(self, *, watch_id: Any, limit: Any) -> Result[MendCase]:
         return Result(self._conn, "SELECT * FROM mend_case WHERE watch_id = :watch_id ORDER BY started_at DESC, activation_id DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: MendCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], branch=_r["branch"], trunk_sha=_r["trunk_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], pr=_r["pr"], pr_url=_r["pr_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], kind=_r["kind"], head_sha=_r["head_sha"], needs=_r["needs"], session_root=_r["session_root"]), ("activation_id", "watch_id", "span", "label", "branch", "trunk_sha", "attempt", "slot", "state", "pr", "pr_url", "detail", "started_at", "finished_at", "kind", "head_sha", "needs", "session_root", ), name="recent_mend_cases")
 
     def insert_mend_case(self, *, activation_id: str, watch_id: str, span: int, label: str, branch: str, trunk_sha: str, attempt: int, slot: int, started_at: str, kind: str, pr: int | None, head_sha: str, needs: str, session_root: str) -> int:
@@ -1873,7 +1894,7 @@ class Queries:
         _cur = self.__named_query(self._conn, "clear_mend_observations", "execute", "DELETE FROM mend_observation WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         return _cur.rowcount
 
-    def mend_observations(self, *, watch_id: str) -> Result[MendObservation]:
+    def mend_observations(self, *, watch_id: Any) -> Result[MendObservation]:
         return Result(self._conn, "SELECT * FROM mend_observation WHERE watch_id = :watch_id ORDER BY span;", {"watch_id": watch_id}, lambda _r: MendObservation(watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], open_sha=_r["open_sha"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], observed_at=_r["observed_at"]), ("watch_id", "span", "label", "open_sha", "turn", "reason", "since", "observed_at", ), name="mend_observations")
 
     def insert_mend_observation(self, *, watch_id: str, span: int, label: str, open_sha: str, turn: str, reason: str, since: str, observed_at: str) -> int:
@@ -1884,14 +1905,14 @@ class Queries:
         _cur = self.__named_query(self._conn, "clear_ticket_observations", "execute", "DELETE FROM ticket_observation WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         return _cur.rowcount
 
-    def ticket_observations(self, *, watch_id: str) -> Result[TicketObservation]:
+    def ticket_observations(self, *, watch_id: Any) -> Result[TicketObservation]:
         return Result(self._conn, "SELECT * FROM ticket_observation WHERE watch_id = :watch_id ORDER BY rank;", {"watch_id": watch_id}, lambda _r: TicketObservation(watch_id=_r["watch_id"], ticket=_r["ticket"], rank=_r["rank"], title=_r["title"], milestone=_r["milestone"], kind=_r["kind"], status=_r["status"], turn=_r["turn"], reason=_r["reason"], unblocks=_r["unblocks"], tree_sha=_r["tree_sha"], since=_r["since"], observed_at=_r["observed_at"]), ("watch_id", "ticket", "rank", "title", "milestone", "kind", "status", "turn", "reason", "unblocks", "tree_sha", "since", "observed_at", ), name="ticket_observations")
 
     def insert_ticket_observation(self, *, watch_id: str, ticket: str, rank: int, title: str, milestone: str, kind: str, status: str, turn: str, reason: str, unblocks: int, tree_sha: str, since: str, observed_at: str) -> int:
         _cur = self.__named_query(self._conn, "insert_ticket_observation", "execute", "INSERT INTO ticket_observation (watch_id, ticket, rank, title, milestone, kind, status, turn, reason, unblocks, tree_sha, since, observed_at) VALUES (:watch_id, :ticket, :rank, :title, :milestone, :kind, :status, :turn, :reason, :unblocks, :tree_sha, :since, :observed_at);", {"watch_id": watch_id, "ticket": ticket, "rank": rank, "title": title, "milestone": milestone, "kind": kind, "status": status, "turn": turn, "reason": reason, "unblocks": unblocks, "tree_sha": tree_sha, "since": since, "observed_at": observed_at})
         return _cur.rowcount
 
-    def supervisor_heads(self, *, watch_id: str) -> Result[SupervisorHead]:
+    def supervisor_heads(self, *, watch_id: Any) -> Result[SupervisorHead]:
         return Result(self._conn, "SELECT * FROM supervisor_head WHERE watch_id = :watch_id ORDER BY started_at;", {"watch_id": watch_id}, lambda _r: SupervisorHead(activation_id=_r["activation_id"], watch_id=_r["watch_id"], state=_r["state"], session_root=_r["session_root"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], goal_digest=_r["goal_digest"]), ("activation_id", "watch_id", "state", "session_root", "detail", "started_at", "finished_at", "goal_digest", ), name="supervisor_heads")
 
     def supervisor_head(self, *, activation_id: Any) -> SupervisorHead | None:
@@ -1912,16 +1933,16 @@ class Queries:
         _cur = self.__named_query(self._conn, "discard_import_head", "execute", "DELETE FROM supervisor_head WHERE activation_id = :activation_id AND watch_id = :watch_id AND state = 'hibernated';", {"activation_id": activation_id, "watch_id": watch_id})
         return _cur.rowcount
 
-    def supervisor_allocation_usage(self, *, watch_id: str) -> Result[SupervisorAllocationUsageRow]:
+    def supervisor_allocation_usage(self, *, watch_id: Any) -> Result[SupervisorAllocationUsageRow]:
         """An open task drafting a new pull request holds an implementer token. One handed a pull request, or
 whose own pull request needs a follow-up, holds a finisher token. A pull request simply waiting on
 CI or a review holds none, and neither does an assignment parked with the director."""
         return Result(self._conn, "SELECT CASE WHEN t.pr IS NULL AND NOT EXISTS (SELECT 1 FROM mend_case AS c WHERE c.watch_id = t.watch_id AND c.span = t.task AND c.pr IS NOT NULL) THEN 'implementer' ELSE 'finisher' END AS bucket, COUNT(*) AS used FROM supervisor_task AS t LEFT JOIN mend_observation AS o ON t.watch_id = o.watch_id AND t.task = o.span WHERE t.watch_id = :watch_id AND t.state = 'open' AND COALESCE(o.turn, '') <> 'director' AND NOT (COALESCE(o.turn, '') IN ('review', 'settling') AND (t.pr IS NOT NULL OR EXISTS (SELECT 1 FROM mend_case AS c WHERE c.watch_id = t.watch_id AND c.span = t.task AND c.pr IS NOT NULL))) GROUP BY bucket UNION ALL SELECT 'supervisor' AS bucket, COUNT(*) AS used FROM supervisor_child WHERE watch_id = :watch_id AND state = 'running';", {"watch_id": watch_id}, lambda _r: SupervisorAllocationUsageRow(bucket=_r["bucket"], used=_r["used"]), ("bucket", "used", ), name="supervisor_allocation_usage")
 
-    def supervisor_tasks(self, *, watch_id: str) -> Result[SupervisorTasksRow]:
+    def supervisor_tasks(self, *, watch_id: Any) -> Result[SupervisorTasksRow]:
         return Result(self._conn, "SELECT task.*, policy.task IS NOT NULL AS allow_new_tests FROM supervisor_task AS task LEFT JOIN supervisor_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task WHERE task.watch_id = :watch_id ORDER BY task.task;", {"watch_id": watch_id}, lambda _r: SupervisorTasksRow(watch_id=_r["watch_id"], task=_r["task"], title=_r["title"], brief=_r["brief"], base=_r["base"], state=_r["state"], detail=_r["detail"], created_at=_r["created_at"], closed_at=_r["closed_at"], pr=_r["pr"], incident_identity=_r["incident_identity"], plan_root_id=_r["plan_root_id"], allow_new_tests=_r["allow_new_tests"]), ("watch_id", "task", "title", "brief", "base", "state", "detail", "created_at", "closed_at", "pr", "incident_identity", "plan_root_id", "allow_new_tests", ), name="supervisor_tasks")
 
-    def supervisor_task(self, *, watch_id: str, task: Any) -> SupervisorTaskRow | None:
+    def supervisor_task(self, *, watch_id: Any, task: Any) -> SupervisorTaskRow | None:
         _cur = self.__named_query(self._conn, "supervisor_task", "execute", "SELECT task.*, policy.task IS NOT NULL AS allow_new_tests FROM supervisor_task AS task LEFT JOIN supervisor_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task WHERE task.watch_id = :watch_id AND task.task = :task;", {"watch_id": watch_id, "task": task})
         _row = _cur.fetchone()
         return SupervisorTaskRow(watch_id=_row["watch_id"], task=_row["task"], title=_row["title"], brief=_row["brief"], base=_row["base"], state=_row["state"], detail=_row["detail"], created_at=_row["created_at"], closed_at=_row["closed_at"], pr=_row["pr"], incident_identity=_row["incident_identity"], plan_root_id=_row["plan_root_id"], allow_new_tests=_row["allow_new_tests"]) if _row is not None else None
@@ -1947,7 +1968,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "merge_closed_supervisor_task", "execute", "UPDATE supervisor_task SET state = 'merged', detail = :detail, closed_at = :closed_at WHERE watch_id = :watch_id AND task = :task AND state NOT IN ('open', 'merged');", {"detail": detail, "closed_at": closed_at, "watch_id": watch_id, "task": task})
         return _cur.rowcount
 
-    def supervisor_branches(self, *, watch_id: str) -> Result[SupervisorBranch]:
+    def supervisor_branches(self, *, watch_id: Any) -> Result[SupervisorBranch]:
         return Result(self._conn, "SELECT * FROM supervisor_branch WHERE watch_id = :watch_id ORDER BY created_at, branch;", {"watch_id": watch_id}, lambda _r: SupervisorBranch(watch_id=_r["watch_id"], branch=_r["branch"], base=_r["base"], sha=_r["sha"], created_at=_r["created_at"]), ("watch_id", "branch", "base", "sha", "created_at", ), name="supervisor_branches")
 
     def supervisor_branch_owners(self, *, branch: str) -> Result[SupervisorBranchOwnersRow]:
@@ -1957,18 +1978,18 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "insert_supervisor_branch", "execute", "INSERT OR IGNORE INTO supervisor_branch (watch_id, branch, base, sha, created_at) VALUES (:watch_id, :branch, :base, :sha, :created_at);", {"watch_id": watch_id, "branch": branch, "base": base, "sha": sha, "created_at": created_at})
         return _cur.rowcount
 
-    def supervisor_events(self, *, watch_id: str) -> Result[SupervisorEvent]:
+    def supervisor_events(self, *, watch_id: Any) -> Result[SupervisorEvent]:
         return Result(self._conn, "SELECT * FROM supervisor_event WHERE watch_id = :watch_id ORDER BY seq;", {"watch_id": watch_id}, lambda _r: SupervisorEvent(watch_id=_r["watch_id"], seq=_r["seq"], at=_r["at"], text=_r["text"], delivered_at=_r["delivered_at"], ambient=_r["ambient"], plan_root_id=_r["plan_root_id"]), ("watch_id", "seq", "at", "text", "delivered_at", "ambient", "plan_root_id", ), name="supervisor_events")
 
-    def last_actionable_supervisor_event(self, *, watch_id: str) -> LastActionableSupervisorEventRow | None:
+    def last_actionable_supervisor_event(self, *, watch_id: Any) -> LastActionableSupervisorEventRow | None:
         _cur = self.__named_query(self._conn, "last_actionable_supervisor_event", "execute", "SELECT text FROM supervisor_event WHERE watch_id = :watch_id AND ambient = 0 ORDER BY seq DESC LIMIT 1;", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return LastActionableSupervisorEventRow(text=_row["text"]) if _row is not None else None
 
-    def undelivered_supervisor_events(self, *, watch_id: str) -> Result[SupervisorEvent]:
+    def undelivered_supervisor_events(self, *, watch_id: Any) -> Result[SupervisorEvent]:
         return Result(self._conn, "SELECT * FROM supervisor_event WHERE watch_id = :watch_id AND delivered_at IS NULL ORDER BY seq;", {"watch_id": watch_id}, lambda _r: SupervisorEvent(watch_id=_r["watch_id"], seq=_r["seq"], at=_r["at"], text=_r["text"], delivered_at=_r["delivered_at"], ambient=_r["ambient"], plan_root_id=_r["plan_root_id"]), ("watch_id", "seq", "at", "text", "delivered_at", "ambient", "plan_root_id", ), name="undelivered_supervisor_events")
 
-    def pending_supervisor_wake(self, *, watch_id: str) -> PendingSupervisorWakeRow | None:
+    def pending_supervisor_wake(self, *, watch_id: Any) -> PendingSupervisorWakeRow | None:
         _cur = self.__named_query(self._conn, "pending_supervisor_wake", "execute", "SELECT 1 AS found FROM supervisor_event WHERE watch_id = :watch_id AND delivered_at IS NULL AND ambient = 0 LIMIT 1;", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return PendingSupervisorWakeRow(found=_row["found"]) if _row is not None else None
@@ -1981,7 +2002,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "deliver_supervisor_events", "execute", "UPDATE supervisor_event SET delivered_at = :at WHERE watch_id = :watch_id AND seq <= :seq AND delivered_at IS NULL;", {"at": at, "watch_id": watch_id, "seq": seq})
         return _cur.rowcount
 
-    def supervisor_pull(self, *, watch_id: str, pr: Any) -> SupervisorPull | None:
+    def supervisor_pull(self, *, watch_id: Any, pr: Any) -> SupervisorPull | None:
         _cur = self.__named_query(self._conn, "supervisor_pull", "execute", "SELECT * FROM supervisor_pull WHERE watch_id = :watch_id AND pr = :pr;", {"watch_id": watch_id, "pr": pr})
         _row = _cur.fetchone()
         return SupervisorPull(watch_id=_row["watch_id"], pr=_row["pr"], signature=_row["signature"]) if _row is not None else None
@@ -1990,7 +2011,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "put_supervisor_pull", "execute", "INSERT INTO supervisor_pull (watch_id, pr, signature) VALUES (:watch_id, :pr, :signature) ON CONFLICT (watch_id, pr) DO UPDATE SET signature = excluded.signature;", {"watch_id": watch_id, "pr": pr, "signature": signature})
         return _cur.rowcount
 
-    def supervisor_children(self, *, watch_id: str) -> Result[SupervisorChild]:
+    def supervisor_children(self, *, watch_id: Any) -> Result[SupervisorChild]:
         return Result(self._conn, "SELECT * FROM supervisor_child WHERE watch_id = :watch_id ORDER BY created_at, child;", {"watch_id": watch_id}, lambda _r: SupervisorChild(watch_id=_r["watch_id"], child=_r["child"], created_at=_r["created_at"], state=_r["state"]), ("watch_id", "child", "created_at", "state", ), name="supervisor_children")
 
     def put_supervisor_child(self, *, watch_id: str, child: str, created_at: str, state: str) -> int:
@@ -2007,9 +2028,9 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _row = _cur.fetchone()
         return MendCase(activation_id=_row["activation_id"], watch_id=_row["watch_id"], span=_row["span"], label=_row["label"], branch=_row["branch"], trunk_sha=_row["trunk_sha"], attempt=_row["attempt"], slot=_row["slot"], state=_row["state"], pr=_row["pr"], pr_url=_row["pr_url"], detail=_row["detail"], started_at=_row["started_at"], finished_at=_row["finished_at"], kind=_row["kind"], head_sha=_row["head_sha"], needs=_row["needs"], session_root=_row["session_root"]) if _row is not None else None
 
-    def finished_activations(self, *, watch_id: str) -> Result[FinishedActivationsRow]:
+    def finished_activations(self, *, watch_id: Any) -> Result[FinishedActivationsRow]:
         """Every activation a watch has finished with, whatever kind: the runners it may still have to stop."""
-        return Result(self._conn, "SELECT activation_id, finished_at FROM watch_case WHERE watch_id = :watch_id AND state <> 'running' UNION ALL SELECT activation_id, finished_at FROM mend_case WHERE watch_id = :watch_id AND state <> 'running' UNION ALL SELECT activation_id, finished_at FROM supervisor_head WHERE watch_id = :watch_id AND state NOT IN ('running', 'hibernated') UNION ALL SELECT activation_id, finished_at FROM watchdog_audit WHERE watch_id = :watch_id AND state <> 'running' UNION ALL SELECT activation_id, finished_at FROM spare_search WHERE watch_id = :watch_id AND outcome <> 'running' UNION ALL SELECT activation_id, retired_at AS finished_at FROM trusted_refresh WHERE watch_id = :watch_id AND activation_id IS NOT NULL AND retired_at IS NOT NULL;", {"watch_id": watch_id}, lambda _r: FinishedActivationsRow(activation_id=_r["activation_id"], finished_at=_r["finished_at"]), ("activation_id", "finished_at", ), name="finished_activations")
+        return Result(self._conn, "SELECT activation_id, finished_at FROM watch_activation WHERE watch_id = :watch_id AND state <> 'running';", {"watch_id": watch_id}, lambda _r: FinishedActivationsRow(activation_id=_r["activation_id"], finished_at=_r["finished_at"]), ("activation_id", "finished_at", ), name="finished_activations")
 
     def set_observation_reason(self, *, reason: str, watch_id: str, pr: int) -> int:
         _cur = self.__named_query(self._conn, "set_observation_reason", "execute", "UPDATE watch_observation SET reason = :reason WHERE watch_id = :watch_id AND pr = :pr;", {"reason": reason, "watch_id": watch_id, "pr": pr})
@@ -2047,15 +2068,15 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "untrack_ledger", "execute", "UPDATE tracked_ledger SET state = 'untracked', reason = :reason, untracked_at = :at WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND state = 'tracked';", {"reason": reason, "at": at, "watch_id": watch_id, "ref": ref, "name": name})
         return _cur.rowcount
 
-    def tracked_ledger(self, *, watch_id: str, ref: str, name: str) -> TrackedLedger | None:
+    def tracked_ledger(self, *, watch_id: Any, ref: str, name: str) -> TrackedLedger | None:
         _cur = self.__named_query(self._conn, "tracked_ledger", "execute", "SELECT * FROM tracked_ledger WHERE watch_id = :watch_id AND ref = :ref AND name = :name;", {"watch_id": watch_id, "ref": ref, "name": name})
         _row = _cur.fetchone()
         return TrackedLedger(watch_id=_row["watch_id"], ref=_row["ref"], name=_row["name"], definition=_row["definition"], state=_row["state"], reason=_row["reason"], tracked_at=_row["tracked_at"], untracked_at=_row["untracked_at"], backfilled=_row["backfilled"], failed_sha=_row["failed_sha"]) if _row is not None else None
 
-    def ledgers(self, *, watch_id: str) -> Result[TrackedLedger]:
+    def ledgers(self, *, watch_id: Any) -> Result[TrackedLedger]:
         return Result(self._conn, "SELECT * FROM tracked_ledger WHERE watch_id = :watch_id ORDER BY state DESC, ref ASC, name ASC;", {"watch_id": watch_id}, lambda _r: TrackedLedger(watch_id=_r["watch_id"], ref=_r["ref"], name=_r["name"], definition=_r["definition"], state=_r["state"], reason=_r["reason"], tracked_at=_r["tracked_at"], untracked_at=_r["untracked_at"], backfilled=_r["backfilled"], failed_sha=_r["failed_sha"]), ("watch_id", "ref", "name", "definition", "state", "reason", "tracked_at", "untracked_at", "backfilled", "failed_sha", ), name="ledgers")
 
-    def latest_ledger_sample(self, *, watch_id: str, ref: str, name: str, definition_digest: str) -> LedgerSample | None:
+    def latest_ledger_sample(self, *, watch_id: Any, ref: str, name: str, definition_digest: str) -> LedgerSample | None:
         """The sample at the ref's head as the sampler last saw it; before any head is recorded, the newest."""
         _cur = self.__named_query(self._conn, "latest_ledger_sample", "execute", "SELECT * FROM ledger_sample AS s WHERE s.watch_id = :watch_id AND s.ref = :ref AND s.name = :name AND s.definition_digest = :definition_digest ORDER BY (s.sha = (SELECT h.sha FROM ledger_ref_head AS h WHERE h.watch_id = s.watch_id AND h.ref = s.ref)) DESC, s.sampled_at DESC, s.rowid DESC LIMIT 1;", {"watch_id": watch_id, "ref": ref, "name": name, "definition_digest": definition_digest})
         _row = _cur.fetchone()
@@ -2065,7 +2086,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "insert_ledger_sample", "execute", "INSERT OR IGNORE INTO ledger_sample (watch_id, ref, name, sha, definition_digest, sampled_at, present, count, digest, \"rows\") VALUES (:watch_id, :ref, :name, :sha, :definition_digest, :sampled_at, :present, :count, :digest, :rows);", {"watch_id": watch_id, "ref": ref, "name": name, "sha": sha, "definition_digest": definition_digest, "sampled_at": sampled_at, "present": present, "count": count, "digest": digest, "rows": rows})
         return _cur.rowcount
 
-    def ledger_timeline(self, *, watch_id: str) -> Result[LedgerTimelineRow]:
+    def ledger_timeline(self, *, watch_id: Any) -> Result[LedgerTimelineRow]:
         return Result(self._conn, "SELECT ref, name, sha, sampled_at, present, count, digest FROM ledger_sample WHERE watch_id = :watch_id ORDER BY sampled_at, rowid;", {"watch_id": watch_id}, lambda _r: LedgerTimelineRow(ref=_r["ref"], name=_r["name"], sha=_r["sha"], sampled_at=_r["sampled_at"], present=_r["present"], count=_r["count"], digest=_r["digest"]), ("ref", "name", "sha", "sampled_at", "present", "count", "digest", ), name="ledger_timeline")
 
     def bind_agent(self, *, agent_id: str, watch_id: str, role: str, at: Any) -> int:
@@ -2088,7 +2109,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
     def agent_aliases(self, *, agent_id: Any) -> Result[AgentAliasesRow]:
         return Result(self._conn, "SELECT name, activation_id, seen_at FROM agent_alias WHERE agent_id = :agent_id ORDER BY seen_at, name;", {"agent_id": agent_id}, lambda _r: AgentAliasesRow(name=_r["name"], activation_id=_r["activation_id"], seen_at=_r["seen_at"]), ("name", "activation_id", "seen_at", ), name="agent_aliases")
 
-    def agents(self, *, watch_id: str) -> Result[AgentsRow]:
+    def agents(self, *, watch_id: Any) -> Result[AgentsRow]:
         return Result(self._conn, "SELECT a.agent_id, a.role, a.created_at, (SELECT group_concat(activation_id, ' ') FROM agent_activation AS x WHERE x.agent_id = a.agent_id) AS activations FROM agent AS a WHERE a.watch_id = :watch_id ORDER BY a.created_at, a.agent_id;", {"watch_id": watch_id}, lambda _r: AgentsRow(agent_id=_r["agent_id"], role=_r["role"], created_at=_r["created_at"], activations=_r["activations"]), ("agent_id", "role", "created_at", "activations", ), name="agents")
 
     def insert_resource_event(self, *, at: str, watch_id: str, agent_id: str, activation_id: str, kind: str, resource: str, action: str, detail: str) -> int | None:
@@ -2099,7 +2120,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         """What an activation acquired and has not released, oldest first."""
         return Result(self._conn, "SELECT e.kind, e.resource, e.detail FROM resource_event AS e WHERE e.activation_id = :activation_id AND e.action = 'acquire' AND NOT EXISTS (SELECT 1 FROM resource_event AS r WHERE r.activation_id = e.activation_id AND r.kind = e.kind AND r.resource = e.resource AND r.action = 'release' AND r.seq > e.seq) ORDER BY e.seq;", {"activation_id": activation_id}, lambda _r: HeldResourcesRow(kind=_r["kind"], resource=_r["resource"], detail=_r["detail"]), ("kind", "resource", "detail", ), name="held_resources")
 
-    def held_watch_slots(self, *, watch_id: str) -> Result[HeldWatchSlotsRow]:
+    def held_watch_slots(self, *, watch_id: Any) -> Result[HeldWatchSlotsRow]:
         return Result(self._conn, "SELECT DISTINCT e.resource FROM resource_event AS e WHERE e.watch_id = :watch_id AND e.kind = 'slot' AND e.action = 'acquire' AND NOT EXISTS (SELECT 1 FROM resource_event AS r WHERE r.activation_id = e.activation_id AND r.kind = e.kind AND r.resource = e.resource AND r.action = 'release' AND r.seq > e.seq);", {"watch_id": watch_id}, lambda _r: HeldWatchSlotsRow(resource=_r["resource"]), ("resource", ), name="held_watch_slots")
 
     def agent_resource_events(self, *, agent_id: Any) -> Result[ResourceEvent]:
@@ -2108,7 +2129,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
     def resource_events(self, *, kind: Any, resource: str) -> Result[ResourceEvent]:
         return Result(self._conn, "SELECT seq, at, watch_id, agent_id, activation_id, kind, resource, action, detail FROM resource_event WHERE kind = :kind AND resource = :resource ORDER BY seq;", {"kind": kind, "resource": resource}, lambda _r: ResourceEvent(seq=_r["seq"], at=_r["at"], watch_id=_r["watch_id"], agent_id=_r["agent_id"], activation_id=_r["activation_id"], kind=_r["kind"], resource=_r["resource"], action=_r["action"], detail=_r["detail"]), ("seq", "at", "watch_id", "agent_id", "activation_id", "kind", "resource", "action", "detail", ), name="resource_events")
 
-    def latest_ledger_samples(self, *, name: str, watch_id: str, ref: str) -> Result[LatestLedgerSamplesRow]:
+    def latest_ledger_samples(self, *, name: str, watch_id: Any, ref: str) -> Result[LatestLedgerSamplesRow]:
         """Compare the ref's sampled head to its first parent for the same ledger definition."""
         return Result(self._conn, "WITH canonical AS (SELECT current_sample.rowid AS head_id, parent_sample.rowid AS parent_id FROM ledger_ref_head AS head INNER JOIN ledger_commit AS head_commit ON head.watch_id = head_commit.watch_id AND head.ref = head_commit.ref AND head.sha = head_commit.sha INNER JOIN ledger_sample AS current_sample ON head.watch_id = current_sample.watch_id AND head.ref = current_sample.ref AND head.sha = current_sample.sha AND current_sample.name = :name LEFT JOIN ledger_sample AS parent_sample ON current_sample.watch_id = parent_sample.watch_id AND current_sample.ref = parent_sample.ref AND current_sample.name = parent_sample.name AND current_sample.definition_digest = parent_sample.definition_digest AND head_commit.parent = parent_sample.sha WHERE head.watch_id = :watch_id AND head.ref = :ref ORDER BY current_sample.sampled_at DESC, current_sample.rowid DESC LIMIT 1) SELECT s.sha, s.sampled_at, s.present, s.count, s.\"rows\" FROM ledger_sample AS s WHERE s.watch_id = :watch_id AND s.ref = :ref AND s.name = :name AND (NOT EXISTS (SELECT 1 FROM canonical) OR s.rowid IN (SELECT head_id FROM canonical UNION ALL SELECT parent_id FROM canonical)) ORDER BY (s.rowid = (SELECT head_id FROM canonical)) DESC, s.sampled_at DESC, s.rowid DESC LIMIT 2;", {"name": name, "watch_id": watch_id, "ref": ref}, lambda _r: LatestLedgerSamplesRow(sha=_r["sha"], sampled_at=_r["sampled_at"], present=_r["present"], count=_r["count"], rows=_r["rows"]), ("sha", "sampled_at", "present", "count", "rows", ), name="latest_ledger_samples")
 
@@ -2116,7 +2137,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "record_ledger_commit", "execute", "INSERT OR IGNORE INTO ledger_commit (watch_id, ref, sha, parent, committed_at, subject) VALUES (:watch_id, :ref, :sha, :parent, :committed_at, :subject);", {"watch_id": watch_id, "ref": ref, "sha": sha, "parent": parent, "committed_at": committed_at, "subject": subject})
         return _cur.rowcount
 
-    def ledger_commit(self, *, watch_id: str, ref: str, sha: str) -> LedgerCommit | None:
+    def ledger_commit(self, *, watch_id: Any, ref: str, sha: str) -> LedgerCommit | None:
         _cur = self.__named_query(self._conn, "ledger_commit", "execute", "SELECT * FROM ledger_commit WHERE watch_id = :watch_id AND ref = :ref AND sha = :sha;", {"watch_id": watch_id, "ref": ref, "sha": sha})
         _row = _cur.fetchone()
         return LedgerCommit(watch_id=_row["watch_id"], ref=_row["ref"], sha=_row["sha"], parent=_row["parent"], committed_at=_row["committed_at"], subject=_row["subject"]) if _row is not None else None
@@ -2125,12 +2146,12 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "set_ledger_ref_head", "execute", "INSERT INTO ledger_ref_head (watch_id, ref, sha, seen_at) VALUES (:watch_id, :ref, :sha, :at) ON CONFLICT (watch_id, ref) DO UPDATE SET sha = excluded.sha, seen_at = excluded.seen_at;", {"watch_id": watch_id, "ref": ref, "sha": sha, "at": at})
         return _cur.rowcount
 
-    def ledger_ref_head(self, *, watch_id: str, ref: str) -> LedgerRefHeadRow | None:
+    def ledger_ref_head(self, *, watch_id: Any, ref: str) -> LedgerRefHeadRow | None:
         _cur = self.__named_query(self._conn, "ledger_ref_head", "execute", "SELECT sha FROM ledger_ref_head WHERE watch_id = :watch_id AND ref = :ref;", {"watch_id": watch_id, "ref": ref})
         _row = _cur.fetchone()
         return LedgerRefHeadRow(sha=_row["sha"]) if _row is not None else None
 
-    def has_ledger_sample(self, *, watch_id: str, ref: str, name: str, sha: str, definition_digest: str) -> HasLedgerSampleRow | None:
+    def has_ledger_sample(self, *, watch_id: Any, ref: str, name: str, sha: str, definition_digest: str) -> HasLedgerSampleRow | None:
         _cur = self.__named_query(self._conn, "has_ledger_sample", "execute", "SELECT 1 AS found FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND sha = :sha AND definition_digest = :definition_digest;", {"watch_id": watch_id, "ref": ref, "name": name, "sha": sha, "definition_digest": definition_digest})
         _row = _cur.fetchone()
         return HasLedgerSampleRow(found=_row["found"]) if _row is not None else None
@@ -2139,10 +2160,10 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "mark_ledger_backfilled", "execute", "UPDATE tracked_ledger SET backfilled = 1 WHERE watch_id = :watch_id AND ref = :ref AND name = :name;", {"watch_id": watch_id, "ref": ref, "name": name})
         return _cur.rowcount
 
-    def ref_ledger_samples(self, *, watch_id: str, ref: str) -> Result[RefLedgerSamplesRow]:
+    def ref_ledger_samples(self, *, watch_id: Any, ref: str) -> Result[RefLedgerSamplesRow]:
         return Result(self._conn, "SELECT name, sha, present, count, definition_digest FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref;", {"watch_id": watch_id, "ref": ref}, lambda _r: RefLedgerSamplesRow(name=_r["name"], sha=_r["sha"], present=_r["present"], count=_r["count"], definition_digest=_r["definition_digest"]), ("name", "sha", "present", "count", "definition_digest", ), name="ref_ledger_samples")
 
-    def ledger_seen_on_ancestry(self, *, sha: str, watch_id: str, ref: str, name: str, definition_digest: str) -> LedgerSeenOnAncestryRow | None:
+    def ledger_seen_on_ancestry(self, *, sha: str, watch_id: Any, ref: str, name: str, definition_digest: str) -> LedgerSeenOnAncestryRow | None:
         _cur = self.__named_query(self._conn, "ledger_seen_on_ancestry", "execute", "WITH RECURSIVE ancestry (sha) AS (SELECT :sha UNION ALL SELECT c.parent FROM ancestry AS a INNER JOIN ledger_commit AS c ON a.sha = c.sha AND c.watch_id = :watch_id AND c.ref = :ref WHERE c.parent IS NOT NULL) SELECT EXISTS(SELECT 1 FROM ancestry AS a INNER JOIN ledger_sample AS s ON a.sha = s.sha WHERE s.watch_id = :watch_id AND s.ref = :ref AND s.name = :name AND s.definition_digest = :definition_digest AND s.present = 1) AS seen;", {"sha": sha, "watch_id": watch_id, "ref": ref, "name": name, "definition_digest": definition_digest})
         _row = _cur.fetchone()
         return LedgerSeenOnAncestryRow(seen=_row["seen"]) if _row is not None else None
@@ -2151,12 +2172,12 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "set_ledger_failure", "execute", "UPDATE tracked_ledger SET failed_sha = :sha WHERE watch_id = :watch_id AND ref = :ref AND name = :name;", {"sha": sha, "watch_id": watch_id, "ref": ref, "name": name})
         return _cur.rowcount
 
-    def ledger_sample_at(self, *, watch_id: str, ref: str, name: str, sha: str, definition_digest: str) -> LedgerSampleAtRow | None:
+    def ledger_sample_at(self, *, watch_id: Any, ref: str, name: str, sha: str, definition_digest: str) -> LedgerSampleAtRow | None:
         _cur = self.__named_query(self._conn, "ledger_sample_at", "execute", "SELECT present, count, digest, \"rows\" FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND sha = :sha AND definition_digest = :definition_digest;", {"watch_id": watch_id, "ref": ref, "name": name, "sha": sha, "definition_digest": definition_digest})
         _row = _cur.fetchone()
         return LedgerSampleAtRow(present=_row["present"], count=_row["count"], digest=_row["digest"], rows=_row["rows"]) if _row is not None else None
 
-    def followed_pulls(self, *, watch_id: str) -> Result[FollowedPullsRow]:
+    def followed_pulls(self, *, watch_id: Any) -> Result[FollowedPullsRow]:
         """The pull requests a supervisor has told its head about; a negated number holds a refusal instead."""
         return Result(self._conn, "SELECT pr FROM supervisor_pull WHERE watch_id = :watch_id AND pr > 0 ORDER BY pr;", {"watch_id": watch_id}, lambda _r: FollowedPullsRow(pr=_r["pr"]), ("pr", ), name="followed_pulls")
 
@@ -2179,22 +2200,22 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "insert_efficacy_sample", "execute", "INSERT OR REPLACE INTO efficacy_sample (watch_id, at, card, starved_since, alarm_key, woke) VALUES (:watch_id, :at, :card, :starved_since, :alarm_key, :woke);", {"watch_id": watch_id, "at": at, "card": card, "starved_since": starved_since, "alarm_key": alarm_key, "woke": woke})
         return _cur.rowcount
 
-    def latest_efficacy_sample(self, *, watch_id: str) -> EfficacySample | None:
+    def latest_efficacy_sample(self, *, watch_id: Any) -> EfficacySample | None:
         _cur = self.__named_query(self._conn, "latest_efficacy_sample", "execute", "SELECT * FROM efficacy_sample WHERE watch_id = :watch_id ORDER BY at DESC LIMIT 1;", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return EfficacySample(watch_id=_row["watch_id"], at=_row["at"], card=_row["card"], starved_since=_row["starved_since"], alarm_key=_row["alarm_key"], woke=_row["woke"]) if _row is not None else None
 
-    def recent_woken_efficacy_keys(self, *, watch_id: str, after: Any) -> Result[RecentWokenEfficacyKeysRow]:
+    def recent_woken_efficacy_keys(self, *, watch_id: Any, after: Any) -> Result[RecentWokenEfficacyKeysRow]:
         return Result(self._conn, "SELECT alarm_key FROM efficacy_sample WHERE watch_id = :watch_id AND woke = 1 AND at > :after;", {"watch_id": watch_id, "after": after}, lambda _r: RecentWokenEfficacyKeysRow(alarm_key=_r["alarm_key"]), ("alarm_key", ), name="recent_woken_efficacy_keys")
 
     def insert_efficacy_finding(self, *, watch_id: str, at: str, severity: str, summary: str, evidence: str, recommendation: str) -> int:
         _cur = self.__named_query(self._conn, "insert_efficacy_finding", "execute", "INSERT INTO efficacy_finding (watch_id, at, severity, summary, evidence, recommendation) VALUES (:watch_id, :at, :severity, :summary, :evidence, :recommendation);", {"watch_id": watch_id, "at": at, "severity": severity, "summary": summary, "evidence": evidence, "recommendation": recommendation})
         return _cur.rowcount
 
-    def efficacy_findings(self, *, watch_id: str, limit: Any) -> Result[EfficacyFinding]:
+    def efficacy_findings(self, *, watch_id: Any, limit: Any) -> Result[EfficacyFinding]:
         return Result(self._conn, "SELECT * FROM efficacy_finding WHERE watch_id = :watch_id ORDER BY id DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: EfficacyFinding(id=_r["id"], watch_id=_r["watch_id"], at=_r["at"], severity=_r["severity"], summary=_r["summary"], evidence=_r["evidence"], recommendation=_r["recommendation"]), ("id", "watch_id", "at", "severity", "summary", "evidence", "recommendation", ), name="efficacy_findings")
 
-    def ledger_sample_before(self, *, watch_id: str, ref: str, name: str, at: Any) -> LedgerSampleBeforeRow | None:
+    def ledger_sample_before(self, *, watch_id: Any, ref: str, name: str, at: Any) -> LedgerSampleBeforeRow | None:
         """What a tracked ledger read at the newest sample taken no later than a time."""
         _cur = self.__named_query(self._conn, "ledger_sample_before", "execute", "SELECT present, count FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND sampled_at <= :at ORDER BY sampled_at DESC, rowid DESC LIMIT 1;", {"watch_id": watch_id, "ref": ref, "name": name, "at": at})
         _row = _cur.fetchone()
@@ -2204,7 +2225,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "insert_watchdog_audit", "execute", "INSERT INTO watchdog_audit (activation_id, watch_id, alarm_key, started_at) VALUES (:activation_id, :watch_id, :alarm_key, :started_at);", {"activation_id": activation_id, "watch_id": watch_id, "alarm_key": alarm_key, "started_at": started_at})
         return _cur.rowcount
 
-    def watchdog_audits(self, *, watch_id: str) -> Result[WatchdogAudit]:
+    def watchdog_audits(self, *, watch_id: Any) -> Result[WatchdogAudit]:
         return Result(self._conn, "SELECT * FROM watchdog_audit WHERE watch_id = :watch_id ORDER BY started_at;", {"watch_id": watch_id}, lambda _r: WatchdogAudit(activation_id=_r["activation_id"], watch_id=_r["watch_id"], alarm_key=_r["alarm_key"], started_at=_r["started_at"], state=_r["state"], finished_at=_r["finished_at"], detail=_r["detail"]), ("activation_id", "watch_id", "alarm_key", "started_at", "state", "finished_at", "detail", ), name="watchdog_audits")
 
     def watchdog_audit(self, *, activation_id: Any) -> WatchdogAudit | None:
@@ -2220,7 +2241,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = self.__named_query(self._conn, "put_goal_loop", "execute", "INSERT INTO goal_loop (watch_id, grade, summary, focus_ledgers, focus_items, graded_at, priority_handoff) VALUES (:watch_id, :grade, :summary, :focus_ledgers, :focus_items, :graded_at, :priority_handoff) ON CONFLICT (watch_id) DO UPDATE SET grade = excluded.grade, summary = excluded.summary, focus_ledgers = excluded.focus_ledgers, focus_items = excluded.focus_items, graded_at = excluded.graded_at, priority_handoff = excluded.priority_handoff;", {"watch_id": watch_id, "grade": grade, "summary": summary, "focus_ledgers": focus_ledgers, "focus_items": focus_items, "graded_at": graded_at, "priority_handoff": priority_handoff})
         return _cur.rowcount
 
-    def goal_loop(self, *, watch_id: str) -> GoalLoop | None:
+    def goal_loop(self, *, watch_id: Any) -> GoalLoop | None:
         _cur = self.__named_query(self._conn, "goal_loop", "execute", "SELECT * FROM goal_loop WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return GoalLoop(watch_id=_row["watch_id"], grade=_row["grade"], summary=_row["summary"], focus_ledgers=_row["focus_ledgers"], focus_items=_row["focus_items"], graded_at=_row["graded_at"], priority_handoff=_row["priority_handoff"]) if _row is not None else None
@@ -2239,15 +2260,15 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = _cur.fetchone()
         return EquivalentReviewPatchRow(head_sha=_row["head_sha"]) if _row is not None else None
 
-    def pipeline_tasks(self, *, watch_id: str) -> Result[SupervisorTask]:
+    def pipeline_tasks(self, *, watch_id: Any) -> Result[SupervisorTask]:
         return Result(self._conn, "SELECT * FROM supervisor_task WHERE watch_id = :watch_id AND (state = 'open' OR task IN (SELECT merged.task FROM supervisor_task AS merged WHERE merged.watch_id = :watch_id AND merged.state = 'merged' ORDER BY merged.closed_at DESC, merged.task DESC LIMIT 20)) ORDER BY state = 'merged', task DESC;", {"watch_id": watch_id}, lambda _r: SupervisorTask(watch_id=_r["watch_id"], task=_r["task"], title=_r["title"], brief=_r["brief"], base=_r["base"], state=_r["state"], detail=_r["detail"], created_at=_r["created_at"], closed_at=_r["closed_at"], pr=_r["pr"], incident_identity=_r["incident_identity"], plan_root_id=_r["plan_root_id"]), ("watch_id", "task", "title", "brief", "base", "state", "detail", "created_at", "closed_at", "pr", "incident_identity", "plan_root_id", ), name="pipeline_tasks")
 
-    def pipeline_merged_since(self, *, watch_id: str, since: Any) -> PipelineMergedSinceRow | None:
+    def pipeline_merged_since(self, *, watch_id: Any, since: Any) -> PipelineMergedSinceRow | None:
         _cur = self.__named_query(self._conn, "pipeline_merged_since", "execute", "SELECT COUNT(*) AS total FROM supervisor_task WHERE watch_id = :watch_id AND state = 'merged' AND closed_at >= :since;", {"watch_id": watch_id, "since": since})
         _row = _cur.fetchone()
         return PipelineMergedSinceRow(total=_row["total"]) if _row is not None else None
 
-    def pipeline_phases(self, *, watch_id: str, item: Any) -> Result[PipelinePhase]:
+    def pipeline_phases(self, *, watch_id: Any, item: Any) -> Result[PipelinePhase]:
         return Result(self._conn, "SELECT * FROM pipeline_phase WHERE watch_id = :watch_id AND item = :item ORDER BY started_at;", {"watch_id": watch_id, "item": item}, lambda _r: PipelinePhase(watch_id=_r["watch_id"], item=_r["item"], phase=_r["phase"], started_at=_r["started_at"], finished_at=_r["finished_at"]), ("watch_id", "item", "phase", "started_at", "finished_at", ), name="pipeline_phases")
 
     def finish_pipeline_wait(self, *, at: Any, watch_id: str, item: str, phase: str) -> int:
@@ -2263,7 +2284,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = _cur.fetchone()
         return PipelineCurrentQueueRow(waiting_since=_row["waiting_since"]) if _row is not None else None
 
-    def pipeline_rebases(self, *, watch_id: str, span: int) -> Result[PipelineRebasesRow]:
+    def pipeline_rebases(self, *, watch_id: Any, span: int) -> Result[PipelineRebasesRow]:
         return Result(self._conn, "SELECT state, activation_id FROM watch_rebase WHERE watch_id = :watch_id AND span = :span;", {"watch_id": watch_id, "span": span}, lambda _r: PipelineRebasesRow(state=_r["state"], activation_id=_r["activation_id"]), ("state", "activation_id", ), name="pipeline_rebases")
 
     def observe_branch_tip(self, *, repo_key: str, branch: str, sha: str, seen_at: str) -> int:
@@ -2274,14 +2295,14 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "reopen_unstarted_rebase", "execute", "UPDATE watch_rebase SET state = 'pending', span = :span, updated_at = :at, detail = '' WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha AND activation_id IS NULL AND (state = 'stale' OR (state = 'cancelled' AND :requested));", {"span": span, "at": at, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha, "requested": requested})
         return _cur.rowcount
 
-    def known_branch_tips(self, *, repo_key: Any, branch: str, watch_id: str, pr: Any) -> Result[KnownBranchTipsRow]:
+    def known_branch_tips(self, *, repo_key: Any, branch: str, watch_id: Any, pr: Any) -> Result[KnownBranchTipsRow]:
         return Result(self._conn, "SELECT sha FROM branch_lineage WHERE repo_key = :repo_key AND branch = :branch UNION SELECT sha FROM supervisor_branch WHERE watch_id = :watch_id AND branch = :branch UNION SELECT sha FROM ledger_ref_head WHERE watch_id = :watch_id AND ref = :branch UNION SELECT sha FROM ledger_commit WHERE watch_id = :watch_id AND ref = :branch UNION SELECT base_sha FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr UNION SELECT new_head_sha FROM watch_rebase INNER JOIN mend_case ON watch_rebase.watch_id = mend_case.watch_id AND watch_rebase.pr = mend_case.pr AND watch_rebase.activation_id = mend_case.activation_id WHERE watch_rebase.watch_id = :watch_id AND mend_case.branch = :branch AND new_head_sha <> '' UNION SELECT head_sha FROM mend_case WHERE watch_id = :watch_id AND branch = :branch AND head_sha <> '';", {"repo_key": repo_key, "branch": branch, "watch_id": watch_id, "pr": pr}, lambda _r: KnownBranchTipsRow(sha=_r["sha"]), ("sha", ), name="known_branch_tips")
 
     def remember_rebase_fork(self, *, watch_id: str, pr: int, head_sha: str, base_sha: str, fork_sha: str) -> int:
         _cur = self.__named_query(self._conn, "remember_rebase_fork", "execute", "INSERT INTO rebase_fork (watch_id, pr, head_sha, base_sha, fork_sha) VALUES (:watch_id, :pr, :head_sha, :base_sha, :fork_sha) ON CONFLICT (watch_id, pr, head_sha, base_sha) DO UPDATE SET fork_sha = excluded.fork_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha, "fork_sha": fork_sha})
         return _cur.rowcount
 
-    def rebase_fork(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> RebaseForkRow | None:
+    def rebase_fork(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> RebaseForkRow | None:
         _cur = self.__named_query(self._conn, "rebase_fork", "execute", "SELECT fork_sha FROM rebase_fork WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = _cur.fetchone()
         return RebaseForkRow(fork_sha=_row["fork_sha"]) if _row is not None else None
@@ -2290,7 +2311,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "retarget_supervisor_tasks", "execute", "UPDATE supervisor_task SET base = :base, pr = :pr WHERE watch_id = :watch_id AND state = 'open' AND base = :previous AND (pr = :pr OR (pr IS NULL AND task = :task));", {"base": base, "pr": pr, "watch_id": watch_id, "previous": previous, "task": task})
         return _cur.rowcount
 
-    def assigned_supervisor_pull(self, *, watch_id: str, pr: Any, base: str) -> AssignedSupervisorPullRow | None:
+    def assigned_supervisor_pull(self, *, watch_id: Any, pr: Any, base: str) -> AssignedSupervisorPullRow | None:
         _cur = self.__named_query(self._conn, "assigned_supervisor_pull", "execute", "SELECT task FROM supervisor_task WHERE watch_id = :watch_id AND pr = :pr AND base = :base AND state = 'open' LIMIT 1;", {"watch_id": watch_id, "pr": pr, "base": base})
         _row = _cur.fetchone()
         return AssignedSupervisorPullRow(task=_row["task"]) if _row is not None else None
@@ -2300,7 +2321,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = _cur.fetchone()
         return LatestLookoutRebaseRow(state=_row["state"], head_sha=_row["head_sha"], base_sha=_row["base_sha"], new_head_sha=_row["new_head_sha"], patch_equivalent=_row["patch_equivalent"], detail=_row["detail"], updated_at=_row["updated_at"]) if _row is not None else None
 
-    def supervisor_ci_rerun(self, *, watch_id: str, pr: Any, head_sha: Any) -> SupervisorCiRerunRow | None:
+    def supervisor_ci_rerun(self, *, watch_id: Any, pr: Any, head_sha: Any) -> SupervisorCiRerunRow | None:
         _cur = self.__named_query(self._conn, "supervisor_ci_rerun", "execute", "SELECT run_ids FROM supervisor_ci_rerun WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha})
         _row = _cur.fetchone()
         return SupervisorCiRerunRow(run_ids=_row["run_ids"]) if _row is not None else None
@@ -2313,7 +2334,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "mark_rebase_requested", "execute", "INSERT OR IGNORE INTO requested_rebase (watch_id, pr, head_sha, base_sha) VALUES (:watch_id, :pr, :head_sha, :base_sha);", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         return _cur.rowcount
 
-    def rebase_requested(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> RebaseRequestedRow | None:
+    def rebase_requested(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> RebaseRequestedRow | None:
         _cur = self.__named_query(self._conn, "rebase_requested", "execute", "SELECT 1 AS requested FROM requested_rebase WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = _cur.fetchone()
         return RebaseRequestedRow(requested=_row["requested"]) if _row is not None else None
@@ -2328,7 +2349,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = _cur.fetchone()
         return TrustedRefresh(id=_row["id"], watch_id=_row["watch_id"], target=_row["target"], trusted_ref=_row["trusted_ref"], trusted_sha=_row["trusted_sha"], branch=_row["branch"], base_sha=_row["base_sha"], tree_sha=_row["tree_sha"], conflicts=_row["conflicts"], state=_row["state"], candidate=_row["candidate"], published=_row["published"], pr=_row["pr"], hold_until=_row["hold_until"], detail=_row["detail"], activation_id=_row["activation_id"], slot=_row["slot"], started_at=_row["started_at"], attempt=_row["attempt"], retired_at=_row["retired_at"]) if _row is not None else None
 
-    def trusted_refreshes(self, *, watch_id: str) -> Result[TrustedRefresh]:
+    def trusted_refreshes(self, *, watch_id: Any) -> Result[TrustedRefresh]:
         return Result(self._conn, "SELECT * FROM trusted_refresh WHERE watch_id = :watch_id ORDER BY id;", {"watch_id": watch_id}, lambda _r: TrustedRefresh(id=_r["id"], watch_id=_r["watch_id"], target=_r["target"], trusted_ref=_r["trusted_ref"], trusted_sha=_r["trusted_sha"], branch=_r["branch"], base_sha=_r["base_sha"], tree_sha=_r["tree_sha"], conflicts=_r["conflicts"], state=_r["state"], candidate=_r["candidate"], published=_r["published"], pr=_r["pr"], hold_until=_r["hold_until"], detail=_r["detail"], activation_id=_r["activation_id"], slot=_r["slot"], started_at=_r["started_at"], attempt=_r["attempt"], retired_at=_r["retired_at"]), ("id", "watch_id", "target", "trusted_ref", "trusted_sha", "branch", "base_sha", "tree_sha", "conflicts", "state", "candidate", "published", "pr", "hold_until", "detail", "activation_id", "slot", "started_at", "attempt", "retired_at", ), name="trusted_refreshes")
 
     def trusted_refresh_for_activation(self, *, activation_id: Any) -> TrustedRefresh | None:
@@ -2348,12 +2369,12 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "put_external_incident", "execute", "INSERT INTO external_incident (watch_id, incident_key, repair_repo, repair_path, summary, pr, run, head_sha, repair_base) VALUES (:watch_id, :incident_key, :repair_repo, :repair_path, :summary, :pr, :run, :head_sha, :repair_base) ON CONFLICT (watch_id, incident_key, repair_repo, repair_path) DO UPDATE SET pr = CASE WHEN excluded.run > external_incident.run THEN excluded.pr ELSE external_incident.pr END, head_sha = CASE WHEN excluded.run > external_incident.run THEN excluded.head_sha ELSE external_incident.head_sha END, run = MAX(excluded.run, external_incident.run), repair_base = COALESCE(excluded.repair_base, external_incident.repair_base);", {"watch_id": watch_id, "incident_key": incident_key, "repair_repo": repair_repo, "repair_path": repair_path, "summary": summary, "pr": pr, "run": run, "head_sha": head_sha, "repair_base": repair_base})
         return _cur.rowcount
 
-    def external_incident(self, *, watch_id: str, incident_key: str, repair_repo: str, repair_path: str) -> ExternalIncident | None:
+    def external_incident(self, *, watch_id: Any, incident_key: str, repair_repo: str, repair_path: str) -> ExternalIncident | None:
         _cur = self.__named_query(self._conn, "external_incident", "execute", "SELECT * FROM external_incident WHERE watch_id = :watch_id AND incident_key = :incident_key AND repair_repo = :repair_repo AND repair_path = :repair_path;", {"watch_id": watch_id, "incident_key": incident_key, "repair_repo": repair_repo, "repair_path": repair_path})
         _row = _cur.fetchone()
         return ExternalIncident(id=_row["id"], watch_id=_row["watch_id"], incident_key=_row["incident_key"], repair_repo=_row["repair_repo"], repair_path=_row["repair_path"], summary=_row["summary"], pr=_row["pr"], run=_row["run"], head_sha=_row["head_sha"], repair_base=_row["repair_base"], task=_row["task"]) if _row is not None else None
 
-    def external_incidents(self, *, watch_id: str) -> Result[ExternalIncident]:
+    def external_incidents(self, *, watch_id: Any) -> Result[ExternalIncident]:
         return Result(self._conn, "SELECT * FROM external_incident WHERE watch_id = :watch_id ORDER BY run DESC, id DESC;", {"watch_id": watch_id}, lambda _r: ExternalIncident(id=_r["id"], watch_id=_r["watch_id"], incident_key=_r["incident_key"], repair_repo=_r["repair_repo"], repair_path=_r["repair_path"], summary=_r["summary"], pr=_r["pr"], run=_r["run"], head_sha=_r["head_sha"], repair_base=_r["repair_base"], task=_r["task"]), ("id", "watch_id", "incident_key", "repair_repo", "repair_path", "summary", "pr", "run", "head_sha", "repair_base", "task", ), name="external_incidents")
 
     def route_external_incident(self, *, task: int | None, watch_id: str, id: int) -> int:
@@ -2364,12 +2385,12 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "mark_task_incident", "execute", "UPDATE supervisor_task SET incident_identity = :identity WHERE watch_id = :watch_id AND task = :task;", {"identity": identity, "watch_id": watch_id, "task": task})
         return _cur.rowcount
 
-    def open_task_for_incident(self, *, watch_id: str, identity: Any) -> SupervisorTask | None:
+    def open_task_for_incident(self, *, watch_id: Any, identity: Any) -> SupervisorTask | None:
         _cur = self.__named_query(self._conn, "open_task_for_incident", "execute", "SELECT * FROM supervisor_task WHERE watch_id = :watch_id AND incident_identity = :identity AND state = 'open' ORDER BY task LIMIT 1;", {"watch_id": watch_id, "identity": identity})
         _row = _cur.fetchone()
         return SupervisorTask(watch_id=_row["watch_id"], task=_row["task"], title=_row["title"], brief=_row["brief"], base=_row["base"], state=_row["state"], detail=_row["detail"], created_at=_row["created_at"], closed_at=_row["closed_at"], pr=_row["pr"], incident_identity=_row["incident_identity"], plan_root_id=_row["plan_root_id"]) if _row is not None else None
 
-    def prime_duty_heads(self, *, watch_id: str, since: Any) -> Result[PrimeDutyHeadsRow]:
+    def prime_duty_heads(self, *, watch_id: Any, since: Any) -> Result[PrimeDutyHeadsRow]:
         return Result(self._conn, "SELECT activation_id FROM supervisor_head WHERE watch_id = :watch_id AND (finished_at IS NULL OR finished_at >= :since) ORDER BY started_at DESC;", {"watch_id": watch_id, "since": since}, lambda _r: PrimeDutyHeadsRow(activation_id=_r["activation_id"]), ("activation_id", ), name="prime_duty_heads")
 
     def prime_duty_cursor(self, *, activation_id: Any) -> PrimeDutyCursor | None:
@@ -2377,7 +2398,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = _cur.fetchone()
         return PrimeDutyCursor(activation_id=_row["activation_id"], watch_id=_row["watch_id"], event_seq=_row["event_seq"], projection=_row["projection"], idle_through=_row["idle_through"]) if _row is not None else None
 
-    def prime_duty_cursors(self, *, watch_id: str) -> Result[PrimeDutyCursor]:
+    def prime_duty_cursors(self, *, watch_id: Any) -> Result[PrimeDutyCursor]:
         return Result(self._conn, "SELECT * FROM prime_duty_cursor WHERE watch_id = :watch_id;", {"watch_id": watch_id}, lambda _r: PrimeDutyCursor(activation_id=_r["activation_id"], watch_id=_r["watch_id"], event_seq=_r["event_seq"], projection=_r["projection"], idle_through=_r["idle_through"]), ("activation_id", "watch_id", "event_seq", "projection", "idle_through", ), name="prime_duty_cursors")
 
     def save_prime_duty_cursor(self, *, activation_id: str, watch_id: str, event_seq: int, projection: str, idle_through: float | None) -> int:
@@ -2388,10 +2409,10 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "insert_prime_duty_span", "execute", "INSERT INTO prime_duty_span (watch_id, activation_id, kind, started, ended, label, reported_s) VALUES (:watch_id, :activation_id, :kind, :started, :ended, :label, :reported_s);", {"watch_id": watch_id, "activation_id": activation_id, "kind": kind, "started": started, "ended": ended, "label": label, "reported_s": reported_s})
         return _cur.rowcount
 
-    def prime_duty_spans(self, *, watch_id: str, since: Any, until: Any) -> Result[PrimeDutySpansRow]:
+    def prime_duty_spans(self, *, watch_id: Any, since: Any, until: Any) -> Result[PrimeDutySpansRow]:
         return Result(self._conn, "SELECT activation_id, kind, started, ended, label, reported_s FROM prime_duty_span WHERE watch_id = :watch_id AND ended >= :since AND started < :until;", {"watch_id": watch_id, "since": since, "until": until}, lambda _r: PrimeDutySpansRow(activation_id=_r["activation_id"], kind=_r["kind"], started=_r["started"], ended=_r["ended"], label=_r["label"], reported_s=_r["reported_s"]), ("activation_id", "kind", "started", "ended", "label", "reported_s", ), name="prime_duty_spans")
 
-    def latest_prime_decision(self, *, watch_id: str, source: Any) -> PrimeDecisionSpan | None:
+    def latest_prime_decision(self, *, watch_id: Any, source: Any) -> PrimeDecisionSpan | None:
         _cur = self.__named_query(self._conn, "latest_prime_decision", "execute", "SELECT * FROM prime_decision_span WHERE watch_id = :watch_id AND source = :source ORDER BY started DESC LIMIT 1;", {"watch_id": watch_id, "source": source})
         _row = _cur.fetchone()
         return PrimeDecisionSpan(watch_id=_row["watch_id"], source=_row["source"], scope=_row["scope"], kind=_row["kind"], label=_row["label"], since=_row["since"], started=_row["started"], observed=_row["observed"]) if _row is not None else None
@@ -2404,10 +2425,10 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "insert_prime_decision", "execute", "INSERT INTO prime_decision_span (watch_id, source, scope, kind, label, since, started, observed) VALUES (:watch_id, :source, :scope, :kind, :label, :since, :started, :observed);", {"watch_id": watch_id, "source": source, "scope": scope, "kind": kind, "label": label, "since": since, "started": started, "observed": observed})
         return _cur.rowcount
 
-    def prime_decision_spans(self, *, watch_id: str, since: Any, until: Any) -> Result[PrimeDecisionSpansRow]:
+    def prime_decision_spans(self, *, watch_id: Any, since: Any, until: Any) -> Result[PrimeDecisionSpansRow]:
         return Result(self._conn, "SELECT scope, kind, label, since, started, observed FROM prime_decision_span WHERE watch_id = :watch_id AND observed >= :since AND started < :until;", {"watch_id": watch_id, "since": since, "until": until}, lambda _r: PrimeDecisionSpansRow(scope=_r["scope"], kind=_r["kind"], label=_r["label"], since=_r["since"], started=_r["started"], observed=_r["observed"]), ("scope", "kind", "label", "since", "started", "observed", ), name="prime_decision_spans")
 
-    def prime_decision_at(self, *, watch_id: str, source: Any, at: Any) -> PrimeDecisionSpan | None:
+    def prime_decision_at(self, *, watch_id: Any, source: Any, at: Any) -> PrimeDecisionSpan | None:
         _cur = self.__named_query(self._conn, "prime_decision_at", "execute", "SELECT * FROM prime_decision_span WHERE watch_id = :watch_id AND source = :source AND started < :at ORDER BY started DESC LIMIT 1;", {"watch_id": watch_id, "source": source, "at": at})
         _row = _cur.fetchone()
         return PrimeDecisionSpan(watch_id=_row["watch_id"], source=_row["source"], scope=_row["scope"], kind=_row["kind"], label=_row["label"], since=_row["since"], started=_row["started"], observed=_row["observed"]) if _row is not None else None
@@ -2425,10 +2446,10 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = _cur.fetchone()
         return SpareSearch(activation_id=_row["activation_id"], watch_id=_row["watch_id"], item=_row["item"], ref=_row["ref"], head_sha=_row["head_sha"], evidence=_row["evidence"], slot=_row["slot"], started_at=_row["started_at"], finished_at=_row["finished_at"], outcome=_row["outcome"], finding=_row["finding"], task=_row["task"]) if _row is not None else None
 
-    def spare_searches(self, *, watch_id: str) -> Result[SpareSearch]:
+    def spare_searches(self, *, watch_id: Any) -> Result[SpareSearch]:
         return Result(self._conn, "SELECT * FROM spare_search WHERE watch_id = :watch_id ORDER BY started_at DESC;", {"watch_id": watch_id}, lambda _r: SpareSearch(activation_id=_r["activation_id"], watch_id=_r["watch_id"], item=_r["item"], ref=_r["ref"], head_sha=_r["head_sha"], evidence=_r["evidence"], slot=_r["slot"], started_at=_r["started_at"], finished_at=_r["finished_at"], outcome=_r["outcome"], finding=_r["finding"], task=_r["task"]), ("activation_id", "watch_id", "item", "ref", "head_sha", "evidence", "slot", "started_at", "finished_at", "outcome", "finding", "task", ), name="spare_searches")
 
-    def running_spare_search(self, *, watch_id: str) -> SpareSearch | None:
+    def running_spare_search(self, *, watch_id: Any) -> SpareSearch | None:
         _cur = self.__named_query(self._conn, "running_spare_search", "execute", "SELECT * FROM spare_search WHERE watch_id = :watch_id AND outcome = 'running';", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return SpareSearch(activation_id=_row["activation_id"], watch_id=_row["watch_id"], item=_row["item"], ref=_row["ref"], head_sha=_row["head_sha"], evidence=_row["evidence"], slot=_row["slot"], started_at=_row["started_at"], finished_at=_row["finished_at"], outcome=_row["outcome"], finding=_row["finding"], task=_row["task"]) if _row is not None else None
@@ -2437,15 +2458,15 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "convert_spare_search", "execute", "UPDATE spare_search SET task = :task WHERE activation_id = :activation_id AND watch_id = :watch_id AND outcome = 'slice' AND task IS NULL;", {"task": task, "activation_id": activation_id, "watch_id": watch_id})
         return _cur.rowcount
 
-    def spare_search_efficacy(self, *, now: Any, watch_id: str, since: Any) -> Result[SpareSearchEfficacyRow]:
+    def spare_search_efficacy(self, *, now: Any, watch_id: Any, since: Any) -> Result[SpareSearchEfficacyRow]:
         return Result(self._conn, "SELECT outcome, COUNT(*) AS starts, COUNT(task) AS converted, CAST(SUM(ROUND((JULIANDAY(COALESCE(finished_at, :now)) - JULIANDAY(started_at)) * 86400)) AS INTEGER) AS seconds FROM spare_search WHERE watch_id = :watch_id AND started_at >= :since GROUP BY outcome;", {"now": now, "watch_id": watch_id, "since": since}, lambda _r: SpareSearchEfficacyRow(outcome=_r["outcome"], starts=_r["starts"], converted=_r["converted"], seconds=_r["seconds"]), ("outcome", "starts", "converted", "seconds", ), name="spare_search_efficacy")
 
-    def working_ref_rebase(self, *, watch_id: str, target: str) -> WorkingRefRebase | None:
+    def working_ref_rebase(self, *, watch_id: Any, target: str) -> WorkingRefRebase | None:
         _cur = self.__named_query(self._conn, "working_ref_rebase", "execute", "SELECT * FROM working_ref_rebase WHERE watch_id = :watch_id AND target = :target;", {"watch_id": watch_id, "target": target})
         _row = _cur.fetchone()
         return WorkingRefRebase(watch_id=_row["watch_id"], target=_row["target"], trusted_ref=_row["trusted_ref"], base_sha=_row["base_sha"], trusted_sha=_row["trusted_sha"], state=_row["state"], candidate=_row["candidate"], detail=_row["detail"]) if _row is not None else None
 
-    def working_ref_rebases(self, *, watch_id: str) -> Result[WorkingRefRebase]:
+    def working_ref_rebases(self, *, watch_id: Any) -> Result[WorkingRefRebase]:
         return Result(self._conn, "SELECT * FROM working_ref_rebase WHERE watch_id = :watch_id ORDER BY target;", {"watch_id": watch_id}, lambda _r: WorkingRefRebase(watch_id=_r["watch_id"], target=_r["target"], trusted_ref=_r["trusted_ref"], base_sha=_r["base_sha"], trusted_sha=_r["trusted_sha"], state=_r["state"], candidate=_r["candidate"], detail=_r["detail"]), ("watch_id", "target", "trusted_ref", "base_sha", "trusted_sha", "state", "candidate", "detail", ), name="working_ref_rebases")
 
     def queue_working_ref_rebase(self, *, watch_id: str, target: str, trusted_ref: str, base_sha: str, trusted_sha: str) -> int:
@@ -2471,7 +2492,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "record_review_merge", "execute", "INSERT INTO review_merge (watch_id, pr, head_sha, base_ref, observed_at, method, title, opened_at, merged_at) VALUES (:watch_id, :pr, :head_sha, :base_ref, :observed_at, :method, :title, :opened_at, :merged_at) ON CONFLICT (watch_id, pr) DO UPDATE SET title = COALESCE(NULLIF(review_merge.title, ''), excluded.title), opened_at = COALESCE(review_merge.opened_at, excluded.opened_at), merged_at = COALESCE(review_merge.merged_at, excluded.merged_at);", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_ref": base_ref, "observed_at": observed_at, "method": method, "title": title, "opened_at": opened_at, "merged_at": merged_at})
         return _cur.rowcount
 
-    def review_merges(self, *, watch_id: str, limit: Any) -> Result[ReviewMerge]:
+    def review_merges(self, *, watch_id: Any, limit: Any) -> Result[ReviewMerge]:
         return Result(self._conn, "SELECT * FROM review_merge WHERE watch_id = :watch_id ORDER BY observed_at DESC, pr DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: ReviewMerge(watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], observed_at=_r["observed_at"], method=_r["method"], title=_r["title"], opened_at=_r["opened_at"], merged_at=_r["merged_at"]), ("watch_id", "pr", "head_sha", "base_ref", "observed_at", "method", "title", "opened_at", "merged_at", ), name="review_merges")
 
     def insert_review_finding(self, *, repo: str, pr_number: int, head_sha: str, review_id: int, finding_index: int, headline: str, body_text: str, files_json: str, embedding_json: str | None, embedding_space: str | None, recorded_at: str) -> int:
@@ -2495,7 +2516,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = self.__named_query(self._conn, "insert_review_finding_rejection", "execute", "INSERT INTO review_finding_rejection (activation_id, watch_id, repo, pr_number, head_sha, detail_json, recorded_at) VALUES (:activation_id, :watch_id, :repo, :pr_number, :head_sha, :detail_json, :recorded_at) ON CONFLICT (activation_id) DO NOTHING;", {"activation_id": activation_id, "watch_id": watch_id, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "detail_json": detail_json, "recorded_at": recorded_at})
         return _cur.rowcount
 
-    def pr_status_projection(self, *, watch_id: str, repo: str, pr: Any, head_sha: Any, context: str) -> PrStatusProjection | None:
+    def pr_status_projection(self, *, watch_id: Any, repo: str, pr: Any, head_sha: Any, context: str) -> PrStatusProjection | None:
         _cur = self.__named_query(self._conn, "pr_status_projection", "execute", "SELECT * FROM pr_status_projection WHERE watch_id = :watch_id AND repo = :repo AND pr = :pr AND head_sha = :head_sha AND context = :context;", {"watch_id": watch_id, "repo": repo, "pr": pr, "head_sha": head_sha, "context": context})
         _row = _cur.fetchone()
         return PrStatusProjection(watch_id=_row["watch_id"], repo=_row["repo"], pr=_row["pr"], head_sha=_row["head_sha"], context=_row["context"], state=_row["state"], description=_row["description"], target_url=_row["target_url"], updated_at=_row["updated_at"]) if _row is not None else None
@@ -2531,21 +2552,21 @@ Failed or unfinished attempts may have written the remote; never reopen them her
         _cur = self.__named_query(self._conn, "finish_auto_rebase", "execute", "UPDATE auto_rebase SET finished_at = :at, outcome = :outcome, detail = :detail, new_head_sha = :new_head_sha WHERE id = :id;", {"at": at, "outcome": outcome, "detail": detail, "new_head_sha": new_head_sha, "id": id})
         return _cur.rowcount
 
-    def scoreboard_landed(self, *, watch_id: str) -> Result[ScoreboardLandedRow]:
+    def scoreboard_landed(self, *, watch_id: Any) -> Result[ScoreboardLandedRow]:
         """Include earlier observations of the same PR when another watch saw the merge more recently;
 the board consolidates those facts before assigning the PR to a window."""
         return Result(self._conn, "SELECT m.pr, m.title, m.merged_at, m.observed_at, m.opened_at, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = m.watch_id AND h.pr = m.pr) AS first_seen_at FROM review_merge m WHERE m.watch_id = :watch_id;", {"watch_id": watch_id}, lambda _r: ScoreboardLandedRow(pr=_r["pr"], title=_r["title"], merged_at=_r["merged_at"], observed_at=_r["observed_at"], opened_at=_r["opened_at"], first_seen_at=_r["first_seen_at"]), ("pr", "title", "merged_at", "observed_at", "opened_at", "first_seen_at", ), name="scoreboard_landed")
 
-    def scoreboard_open(self, *, watch_id: str) -> Result[ScoreboardOpenRow]:
+    def scoreboard_open(self, *, watch_id: Any) -> Result[ScoreboardOpenRow]:
         """The review watch's in-scope open pull requests: whose turn it is and since when."""
         return Result(self._conn, "SELECT o.pr, o.title, o.turn, o.reason, o.since, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = o.watch_id AND h.pr = o.pr) AS first_seen_at FROM watch_observation o WHERE o.watch_id = :watch_id AND o.turn NOT IN ('out_of_scope', 'merged');", {"watch_id": watch_id}, lambda _r: ScoreboardOpenRow(pr=_r["pr"], title=_r["title"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], first_seen_at=_r["first_seen_at"]), ("pr", "title", "turn", "reason", "since", "first_seen_at", ), name="scoreboard_open")
 
-    def scoreboard_reviews(self, *, watch_id: str) -> Result[ScoreboardReviewsRow]:
+    def scoreboard_reviews(self, *, watch_id: Any) -> Result[ScoreboardReviewsRow]:
         """Only published verdicts count: workflow reviewer cases are reports, not separate rounds.
 Older workflow publications have no recorded timestamp; they still count as rounds."""
         return Result(self._conn, "WITH published AS (SELECT pr, activation_id AS id, review_id, verdict, finished_at AS published_at FROM watch_case WHERE watch_id = :watch_id AND state = 'posted' UNION ALL SELECT pr, id, json_extract(result_json, '$.review_id'), json_extract(result_json, '$.verdict'), json_extract(result_json, '$.published_at') FROM workflow_run WHERE watch_id = :watch_id AND state = 'posted') SELECT p.*, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = :watch_id AND h.pr = p.pr) AS first_seen_at FROM published p WHERE p.verdict IN ('approve', 'request_changes');", {"watch_id": watch_id}, lambda _r: ScoreboardReviewsRow(pr=_r["pr"], id=_r["id"], review_id=_r["review_id"], verdict=_r["verdict"], published_at=_r["published_at"], first_seen_at=_r["first_seen_at"]), ("pr", "id", "review_id", "verdict", "published_at", "first_seen_at", ), name="scoreboard_reviews")
 
-    def scoreboard_watch_start(self, *, watch_id: str) -> ScoreboardWatchStartRow | None:
+    def scoreboard_watch_start(self, *, watch_id: Any) -> ScoreboardWatchStartRow | None:
         """When the watch first saw anything: pull requests it found already open then have no true opening time."""
         _cur = self.__named_query(self._conn, "scoreboard_watch_start", "execute", "SELECT MIN(first_seen_at) AS first_seen_at FROM watch_head WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         _row = _cur.fetchone()
@@ -2555,14 +2576,14 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = self.__named_query(self._conn, "put_auto_rebase_review_handoff", "execute", "UPDATE auto_rebase SET approval_handoff_json = :handoff WHERE id = :id AND outcome = 'rebased';", {"handoff": handoff, "id": id})
         return _cur.rowcount
 
-    def auto_rebase_review_handoffs(self, *, repo: str, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> Result[AutoRebase]:
+    def auto_rebase_review_handoffs(self, *, repo: str, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> Result[AutoRebase]:
         return Result(self._conn, "SELECT * FROM auto_rebase WHERE repo = :repo AND watch_id = :watch_id AND pr = :pr AND new_head_sha = :head_sha AND base_sha = :base_sha AND outcome = 'rebased' AND approval_handoff_json IS NOT NULL;", {"repo": repo, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha}, lambda _r: AutoRebase(id=_r["id"], repo=_r["repo"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_sha=_r["base_sha"], attempted_at=_r["attempted_at"], finished_at=_r["finished_at"], outcome=_r["outcome"], detail=_r["detail"], new_head_sha=_r["new_head_sha"], approval_handoff_json=_r["approval_handoff_json"], base_ref=_r["base_ref"], push_started=_r["push_started"]), ("id", "repo", "watch_id", "pr", "head_sha", "base_sha", "attempted_at", "finished_at", "outcome", "detail", "new_head_sha", "approval_handoff_json", "base_ref", "push_started", ), name="auto_rebase_review_handoffs")
 
     def insert_scout_request(self, *, watch_id: str, question: str, paths: str, item: str | None, ref: str, plan_root_id: str | None, queued_at: str) -> int | None:
         _cur = self.__named_query(self._conn, "insert_scout_request", "execute", "INSERT INTO scout_request (watch_id, question, paths, item, ref, plan_root_id, queued_at) VALUES (:watch_id, :question, :paths, :item, :ref, :plan_root_id, :queued_at);", {"watch_id": watch_id, "question": question, "paths": paths, "item": item, "ref": ref, "plan_root_id": plan_root_id, "queued_at": queued_at})
         return _cur.lastrowid
 
-    def outstanding_scout(self, *, watch_id: str) -> ScoutRequest | None:
+    def outstanding_scout(self, *, watch_id: Any) -> ScoutRequest | None:
         _cur = self.__named_query(self._conn, "outstanding_scout", "execute", "SELECT * FROM scout_request WHERE watch_id = :watch_id AND outcome IN ('queued', 'running');", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return ScoutRequest(id=_row["id"], watch_id=_row["watch_id"], question=_row["question"], paths=_row["paths"], item=_row["item"], ref=_row["ref"], plan_root_id=_row["plan_root_id"], queued_at=_row["queued_at"], activation_id=_row["activation_id"], head_sha=_row["head_sha"], slot=_row["slot"], started_at=_row["started_at"], finished_at=_row["finished_at"], outcome=_row["outcome"]) if _row is not None else None
@@ -2584,7 +2605,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = self.__named_query(self._conn, "queue_watchdog_handoff", "execute", "INSERT INTO watchdog_handoff (watch_id, alarm_key, queued_at, dossier) VALUES (:watch_id, :alarm_key, :queued_at, :dossier) ON CONFLICT (watch_id, alarm_key) DO UPDATE SET dossier = excluded.dossier;", {"watch_id": watch_id, "alarm_key": alarm_key, "queued_at": queued_at, "dossier": dossier})
         return _cur.rowcount
 
-    def next_watchdog_handoff(self, *, watch_id: str) -> WatchdogHandoff | None:
+    def next_watchdog_handoff(self, *, watch_id: Any) -> WatchdogHandoff | None:
         _cur = self.__named_query(self._conn, "next_watchdog_handoff", "execute", "SELECT * FROM watchdog_handoff WHERE watch_id = :watch_id ORDER BY queued_at, alarm_key LIMIT 1;", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return WatchdogHandoff(watch_id=_row["watch_id"], alarm_key=_row["alarm_key"], queued_at=_row["queued_at"], dossier=_row["dossier"]) if _row is not None else None
@@ -2620,13 +2641,13 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = _cur.fetchone()
         return FeedWatermarkRow(trace_id=_row["trace_id"], transition_id=_row["transition_id"]) if _row is not None else None
 
-    def feed_sweep_traces(self, *, watch_id: str, trace_id: Any) -> FeedSweepTracesRow | None:
+    def feed_sweep_traces(self, *, watch_id: Any, trace_id: Any) -> FeedSweepTracesRow | None:
         """Keep replay receipts linked to their sweep, but requests are not activity by themselves."""
         _cur = self.__named_query(self._conn, "feed_sweep_traces", "execute", "SELECT MIN(id) AS first_trace, MAX(id) AS last_trace, MAX(chart NOT IN ('supervisor_follow', 'review_reactor')) AS has_activity FROM decision_chart_trace WHERE watch_id = :watch_id AND id > :trace_id;", {"watch_id": watch_id, "trace_id": trace_id})
         _row = _cur.fetchone()
         return FeedSweepTracesRow(first_trace=_row["first_trace"], last_trace=_row["last_trace"], has_activity=_row["has_activity"]) if _row is not None else None
 
-    def feed_sweep_changed(self, *, watch_id: str, transition_id: Any) -> FeedSweepChangedRow | None:
+    def feed_sweep_changed(self, *, watch_id: Any, transition_id: Any) -> FeedSweepChangedRow | None:
         _cur = self.__named_query(self._conn, "feed_sweep_changed", "execute", "SELECT 1 AS changed FROM state_transition_event WHERE watch_id = :watch_id AND id > :transition_id LIMIT 1;", {"watch_id": watch_id, "transition_id": transition_id})
         _row = _cur.fetchone()
         return FeedSweepChangedRow(changed=_row["changed"]) if _row is not None else None
@@ -2646,7 +2667,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = _cur.fetchone()
         return ActivePullHoldRow(held=_row["held"]) if _row is not None else None
 
-    def open_state_transition(self, *, watch_id: str, chart: str, entity_key: str) -> OpenStateTransitionRow | None:
+    def open_state_transition(self, *, watch_id: Any, chart: str, entity_key: str) -> OpenStateTransitionRow | None:
         _cur = self.__named_query(self._conn, "open_state_transition", "execute", "SELECT id, to_state, started_at FROM state_transition_event WHERE watch_id = :watch_id AND chart = :chart AND entity_key = :entity_key AND ended_at IS NULL ORDER BY id DESC LIMIT 1;", {"watch_id": watch_id, "chart": chart, "entity_key": entity_key})
         _row = _cur.fetchone()
         return OpenStateTransitionRow(id=_row["id"], to_state=_row["to_state"], started_at=_row["started_at"]) if _row is not None else None
@@ -2659,14 +2680,14 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = self.__named_query(self._conn, "insert_state_transition", "execute", "INSERT INTO state_transition_event (watch_id, chart, entity_key, from_state, event, to_state, tier, model_ref, started_at, ended_at, duration_s) VALUES (:watch_id, :chart, :entity_key, :from_state, :event, :to_state, :tier, :model_ref, :started_at, :ended_at, :duration_s);", {"watch_id": watch_id, "chart": chart, "entity_key": entity_key, "from_state": from_state, "event": event, "to_state": to_state, "tier": tier, "model_ref": model_ref, "started_at": started_at, "ended_at": ended_at, "duration_s": duration_s})
         return _cur.lastrowid
 
-    def state_transitions(self, *, watch_id: str, since: Any) -> Result[StateTransitionEvent]:
+    def state_transitions(self, *, watch_id: Any, since: Any) -> Result[StateTransitionEvent]:
         return Result(self._conn, "SELECT id, watch_id, chart, entity_key, from_state, event, to_state, tier, model_ref, started_at, ended_at, duration_s FROM state_transition_event WHERE watch_id = :watch_id AND (:since IS NULL OR started_at >= :since OR ended_at IS NULL) ORDER BY id;", {"watch_id": watch_id, "since": since}, lambda _r: StateTransitionEvent(id=_r["id"], watch_id=_r["watch_id"], chart=_r["chart"], entity_key=_r["entity_key"], from_state=_r["from_state"], event=_r["event"], to_state=_r["to_state"], tier=_r["tier"], model_ref=_r["model_ref"], started_at=_r["started_at"], ended_at=_r["ended_at"], duration_s=_r["duration_s"]), ("id", "watch_id", "chart", "entity_key", "from_state", "event", "to_state", "tier", "model_ref", "started_at", "ended_at", "duration_s", ), name="state_transitions")
 
     def insert_task_slice(self, *, watch_id: str, task: int, item: str, row_label: str, base_ref: str) -> int:
         _cur = self.__named_query(self._conn, "insert_task_slice", "execute", "INSERT OR IGNORE INTO supervisor_task_slice (watch_id, task, item, row_label, base_ref) VALUES (:watch_id, :task, :item, :row_label, :base_ref);", {"watch_id": watch_id, "task": task, "item": item, "row_label": row_label, "base_ref": base_ref})
         return _cur.rowcount
 
-    def open_task_slices(self, *, watch_id: str) -> Result[OpenTaskSlicesRow]:
+    def open_task_slices(self, *, watch_id: Any) -> Result[OpenTaskSlicesRow]:
         return Result(self._conn, "SELECT s.watch_id, s.task, s.item, s.row_label, s.base_ref, t.pr, t.title FROM supervisor_task_slice AS s INNER JOIN supervisor_task AS t ON s.watch_id = t.watch_id AND s.task = t.task WHERE s.watch_id = :watch_id AND t.state = 'open' ORDER BY s.task, s.item, s.row_label;", {"watch_id": watch_id}, lambda _r: OpenTaskSlicesRow(watch_id=_r["watch_id"], task=_r["task"], item=_r["item"], row_label=_r["row_label"], base_ref=_r["base_ref"], pr=_r["pr"], title=_r["title"]), ("watch_id", "task", "item", "row_label", "base_ref", "pr", "title", ), name="open_task_slices")
 
     def all_open_task_slices(self) -> Result[AllOpenTaskSlicesRow]:
@@ -2679,7 +2700,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = self.__named_query(self._conn, "insert_ledger_row_exemption", "execute", "INSERT INTO ledger_row_exemption (watch_id, ref, ledger_name, row_label, consultation_id, reason, created_at) VALUES (:watch_id, :ref, :ledger_name, :row_label, :consultation_id, :reason, :created_at) ON CONFLICT (watch_id, ref, ledger_name, row_label) DO UPDATE SET consultation_id = excluded.consultation_id, reason = excluded.reason, created_at = excluded.created_at;", {"watch_id": watch_id, "ref": ref, "ledger_name": ledger_name, "row_label": row_label, "consultation_id": consultation_id, "reason": reason, "created_at": created_at})
         return _cur.rowcount
 
-    def ledger_row_exemptions(self, *, watch_id: str) -> Result[LedgerRowExemptionsRow]:
+    def ledger_row_exemptions(self, *, watch_id: Any) -> Result[LedgerRowExemptionsRow]:
         return Result(self._conn, "SELECT ref, ledger_name, row_label, consultation_id, reason, created_at FROM ledger_row_exemption WHERE watch_id = :watch_id ORDER BY ref, ledger_name, row_label;", {"watch_id": watch_id}, lambda _r: LedgerRowExemptionsRow(ref=_r["ref"], ledger_name=_r["ledger_name"], row_label=_r["row_label"], consultation_id=_r["consultation_id"], reason=_r["reason"], created_at=_r["created_at"]), ("ref", "ledger_name", "row_label", "consultation_id", "reason", "created_at", ), name="ledger_row_exemptions")
 
     def convert_spare_search_finding(self, *, task: int | None, activation_id: str, watch_id: str) -> int:
@@ -2731,7 +2752,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = _cur.fetchone()
         return ReplayObservationCoverageRow(total=_row["total"], replayable=_row["replayable"]) if _row is not None else None
 
-    def latest_decision_trace(self, *, watch_id: str, chart: str, entity_key: str, phase: str) -> LatestDecisionTraceRow | None:
+    def latest_decision_trace(self, *, watch_id: Any, chart: str, entity_key: str, phase: str) -> LatestDecisionTraceRow | None:
         _cur = self.__named_query(self._conn, "latest_decision_trace", "execute", "SELECT revision, digest, path, exit_kind, effect, observed_at, observation_json FROM decision_chart_trace WHERE watch_id = :watch_id AND chart = :chart AND entity_key = :entity_key AND phase = :phase ORDER BY id DESC LIMIT 1;", {"watch_id": watch_id, "chart": chart, "entity_key": entity_key, "phase": phase})
         _row = _cur.fetchone()
         return LatestDecisionTraceRow(revision=_row["revision"], digest=_row["digest"], path=_row["path"], exit_kind=_row["exit_kind"], effect=_row["effect"], observed_at=_row["observed_at"], observation_json=_row["observation_json"]) if _row is not None else None
@@ -2751,7 +2772,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = _cur.fetchone()
         return OplogHasDecisionTracesRow(present=_row["present"]) if _row is not None else None
 
-    def review_continuation_receipts(self, *, watch_id: str, entity_key: str) -> Result[ReviewContinuationReceiptsRow]:
+    def review_continuation_receipts(self, *, watch_id: Any, entity_key: str) -> Result[ReviewContinuationReceiptsRow]:
         return Result(self._conn, "SELECT t.phase, t.chart, t.observed_at, t.observation_json, d.definition_json FROM decision_chart_trace AS t JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest WHERE t.watch_id = :watch_id AND t.entity_key = :entity_key AND t.observation_json IS NOT NULL AND (t.chart = 'review_continuation' OR (t.chart = 'review_publication' AND t.phase IN ('plan', 'settle')) OR json_extract(t.observation_json, '$.decision_slot') = 'landing') ORDER BY t.id;", {"watch_id": watch_id, "entity_key": entity_key}, lambda _r: ReviewContinuationReceiptsRow(phase=_r["phase"], chart=_r["chart"], observed_at=_r["observed_at"], observation_json=_r["observation_json"], definition_json=_r["definition_json"]), ("phase", "chart", "observed_at", "observation_json", "definition_json", ), name="review_continuation_receipts")
 
     def timer_checkpoint(self, *, scope: str, source_name: str) -> TimerCheckpointRow | None:
@@ -2775,13 +2796,13 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
 
-    def workflow_matching_runs(self, *, watch_id: str, pr: Any, head_sha: Any, base_ref: Any) -> Result[WorkflowRun]:
+    def workflow_matching_runs(self, *, watch_id: Any, pr: Any, head_sha: Any, base_ref: Any) -> Result[WorkflowRun]:
         return Result(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_ref = :base_ref AND state <> 'stale' ORDER BY rowid DESC;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_ref": base_ref}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ), name="workflow_matching_runs")
 
-    def live_workflow_runs(self, *, watch_id: str) -> Result[WorkflowRun]:
+    def live_workflow_runs(self, *, watch_id: Any) -> Result[WorkflowRun]:
         return Result(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND state IN ('running', 'held');", {"watch_id": watch_id}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ), name="live_workflow_runs")
 
-    def workflow_replay_clock(self, *, watch_id: str) -> WorkflowReplayClockRow | None:
+    def workflow_replay_clock(self, *, watch_id: Any) -> WorkflowReplayClockRow | None:
         _cur = self.__named_query(self._conn, "workflow_replay_clock", "execute", "SELECT MIN(COALESCE(next_replay_at, '')) AS next_at FROM workflow_run WHERE watch_id = :watch_id AND state IN ('running', 'held');", {"watch_id": watch_id})
         _row = _cur.fetchone()
         return WorkflowReplayClockRow(next_at=_row["next_at"]) if _row is not None else None
@@ -2794,7 +2815,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = self.__named_query(self._conn, "schedule_workflow_replay", "execute", "UPDATE workflow_run SET next_replay_at = :next_replay_at WHERE id = :id AND state IN ('running', 'held');", {"next_replay_at": next_replay_at, "id": id})
         return _cur.rowcount
 
-    def last_reviewed_workflow(self, *, watch_id: str, pr: Any) -> WorkflowRun | None:
+    def last_reviewed_workflow(self, *, watch_id: Any, pr: Any) -> WorkflowRun | None:
         _cur = self.__named_query(self._conn, "last_reviewed_workflow", "execute", "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND pr = :pr AND state = 'posted' ORDER BY rowid DESC LIMIT 1;", {"watch_id": watch_id, "pr": pr})
         _row = _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
@@ -2835,7 +2856,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = self.__named_query(self._conn, "insert_workflow_future", "execute", "INSERT INTO workflow_future (run_id, future_key, request_hash, activation_id) VALUES (:run_id, :future_key, :request_hash, :activation_id);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "activation_id": activation_id})
         return _cur.rowcount
 
-    def ordinary_review_cases(self, *, watch_id: str, pr: Any, head_sha: Any) -> Result[WatchCase]:
+    def ordinary_review_cases(self, *, watch_id: Any, pr: Any, head_sha: Any) -> Result[WatchCase]:
         return Result(self._conn, "SELECT c.* FROM watch_case AS c WHERE c.watch_id = :watch_id AND c.pr = :pr AND c.head_sha = :head_sha AND c.state <> 'retired' AND NOT EXISTS (SELECT 1 FROM workflow_future AS f WHERE f.activation_id = c.activation_id) ORDER BY c.attempt;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ), name="ordinary_review_cases")
 
     def stale_failed_workflow_revision(self, *, watch_id: str, pr: int, manifest_id: str) -> int:
@@ -2846,10 +2867,10 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = self.__named_query(self._conn, "retry_workflow_run", "execute", "UPDATE workflow_run SET state = 'stale' WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld', 'dry_run');", {"watch_id": watch_id, "pr": pr})
         return _cur.rowcount
 
-    def live_acceptance_decisions(self, *, watch_id: str) -> Result[WorkflowRun]:
+    def live_acceptance_decisions(self, *, watch_id: Any) -> Result[WorkflowRun]:
         return Result(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND state = 'needs_decision' AND json_extract(result_json, '$.consultation_id') IS NOT NULL;", {"watch_id": watch_id}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ), name="live_acceptance_decisions")
 
-    def acceptance_decision_runs(self, *, watch_id: str, pr: Any) -> Result[WorkflowRun]:
+    def acceptance_decision_runs(self, *, watch_id: Any, pr: Any) -> Result[WorkflowRun]:
         return Result(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND pr = :pr AND state IN ('needs_decision', 'stale') AND json_extract(result_json, '$.consultation_id') IS NOT NULL ORDER BY rowid DESC;", {"watch_id": watch_id, "pr": pr}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ), name="acceptance_decision_runs")
 
     def retire_workflow(self, *, id: str) -> int:
@@ -2944,24 +2965,24 @@ class AsyncQueries:
         _cur = await self._conn.execute("INSERT INTO watch_rebase (watch_id, span, pr, head_sha, base_sha, updated_at) VALUES (:watch_id, :span, :pr, :head_sha, :base_sha, :updated_at) ON CONFLICT (watch_id, pr, head_sha, base_sha) DO NOTHING;", {"watch_id": watch_id, "span": span, "pr": pr, "head_sha": head_sha, "base_sha": base_sha, "updated_at": updated_at})
         return _cur.rowcount
 
-    async def rebase_at_head(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> WatchRebase | None:
+    async def rebase_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> WatchRebase | None:
         _cur = await self._conn.execute("SELECT * FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = await _cur.fetchone()
         return WatchRebase(watch_id=_row["watch_id"], span=_row["span"], pr=_row["pr"], head_sha=_row["head_sha"], base_sha=_row["base_sha"], state=_row["state"], activation_id=_row["activation_id"], detail=_row["detail"], updated_at=_row["updated_at"], repo_key=_row["repo_key"], new_head_sha=_row["new_head_sha"], patch_equivalent=_row["patch_equivalent"], base_ref=_row["base_ref"]) if _row is not None else None
 
-    def pending_rebases(self, *, watch_id: str) -> AsyncResult[WatchRebase]:
+    def pending_rebases(self, *, watch_id: Any) -> AsyncResult[WatchRebase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_rebase WHERE watch_id = :watch_id AND state = 'pending' ORDER BY updated_at, pr;", {"watch_id": watch_id}, lambda _r: WatchRebase(watch_id=_r["watch_id"], span=_r["span"], pr=_r["pr"], head_sha=_r["head_sha"], base_sha=_r["base_sha"], state=_r["state"], activation_id=_r["activation_id"], detail=_r["detail"], updated_at=_r["updated_at"], repo_key=_r["repo_key"], new_head_sha=_r["new_head_sha"], patch_equivalent=_r["patch_equivalent"], base_ref=_r["base_ref"]), ("watch_id", "span", "pr", "head_sha", "base_sha", "state", "activation_id", "detail", "updated_at", "repo_key", "new_head_sha", "patch_equivalent", "base_ref", ))
 
     async def transfer_pending_rebase(self, *, successor: Any, watch_id: str, predecessor: Any, pr: int) -> int:
         _cur = await self._conn.execute("UPDATE watch_rebase SET span = :successor WHERE watch_id = :watch_id AND span = :predecessor AND pr = :pr AND state = 'pending';", {"successor": successor, "watch_id": watch_id, "predecessor": predecessor, "pr": pr})
         return _cur.rowcount
 
-    async def active_rebase(self, *, watch_id: str, pr: Any) -> ActiveRebaseRow | None:
+    async def active_rebase(self, *, watch_id: Any, pr: Any) -> ActiveRebaseRow | None:
         _cur = await self._conn.execute("SELECT 1 AS active FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr AND state IN ('pending', 'running') LIMIT 1;", {"watch_id": watch_id, "pr": pr})
         _row = await _cur.fetchone()
         return ActiveRebaseRow(active=_row["active"]) if _row is not None else None
 
-    async def active_rebase_at_head(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> ActiveRebaseAtHeadRow | None:
+    async def active_rebase_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> ActiveRebaseAtHeadRow | None:
         _cur = await self._conn.execute("SELECT 1 AS active FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha AND state IN ('pending', 'running') LIMIT 1;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = await _cur.fetchone()
         return ActiveRebaseAtHeadRow(active=_row["active"]) if _row is not None else None
@@ -2975,15 +2996,15 @@ class AsyncQueries:
         _cur = await self._conn.execute("UPDATE watch_rebase SET state = :state, detail = :detail, updated_at = :updated_at, activation_id = COALESCE(:activation_id, activation_id) WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"state": state, "detail": detail, "updated_at": updated_at, "activation_id": activation_id, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         return _cur.rowcount
 
-    def recent_rebases(self, *, watch_id: str, limit: Any) -> AsyncResult[WatchRebase]:
+    def recent_rebases(self, *, watch_id: Any, limit: Any) -> AsyncResult[WatchRebase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_rebase WHERE watch_id = :watch_id ORDER BY updated_at DESC, pr ASC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: WatchRebase(watch_id=_r["watch_id"], span=_r["span"], pr=_r["pr"], head_sha=_r["head_sha"], base_sha=_r["base_sha"], state=_r["state"], activation_id=_r["activation_id"], detail=_r["detail"], updated_at=_r["updated_at"], repo_key=_r["repo_key"], new_head_sha=_r["new_head_sha"], patch_equivalent=_r["patch_equivalent"], base_ref=_r["base_ref"]), ("watch_id", "span", "pr", "head_sha", "base_sha", "state", "activation_id", "detail", "updated_at", "repo_key", "new_head_sha", "patch_equivalent", "base_ref", ))
 
-    async def watch_row(self, *, watch_id: str) -> Watch | None:
+    async def watch_row(self, *, watch_id: Any) -> Watch | None:
         _cur = await self._conn.execute("SELECT * FROM watch WHERE id = :watch_id;", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return Watch(id=_row["id"], last_sweep_at=_row["last_sweep_at"], last_sweep_reason=_row["last_sweep_reason"], last_error=_row["last_error"]) if _row is not None else None
 
-    async def upsert_watch(self, *, watch_id: str) -> int:
+    async def upsert_watch(self, *, watch_id: Any) -> int:
         _cur = await self._conn.execute("INSERT INTO watch (id) VALUES (:watch_id) ON CONFLICT (id) DO NOTHING;", {"watch_id": watch_id})
         return _cur.rowcount
 
@@ -2993,11 +3014,11 @@ class AsyncQueries:
     def project_watch_turns(self, *, jobs: Any) -> AsyncResult[ProjectWatchTurnsRow]:
         return AsyncResult(self._conn, "WITH watch_items AS (SELECT watch_id, 'PRs' AS item_kind, turn FROM watch_observation WHERE watch_id IN (SELECT value FROM json_each(:jobs)) UNION ALL SELECT watch_id, 'spans' AS item_kind, turn FROM mend_observation WHERE watch_id IN (SELECT value FROM json_each(:jobs)) UNION ALL SELECT watch_id, 'tickets' AS item_kind, turn FROM ticket_observation WHERE watch_id IN (SELECT value FROM json_each(:jobs)) UNION ALL SELECT watch_id, 'tasks' AS item_kind, state AS turn FROM supervisor_task WHERE closed_at IS NULL AND watch_id IN (SELECT value FROM json_each(:jobs))) SELECT watch_id, item_kind, turn, COUNT(*) AS total FROM watch_items GROUP BY watch_id, item_kind, turn ORDER BY watch_id, item_kind, turn;", {"jobs": jobs}, lambda _r: ProjectWatchTurnsRow(watch_id=_r["watch_id"], item_kind=_r["item_kind"], turn=_r["turn"], total=_r["total"]), ("watch_id", "item_kind", "turn", "total", ))
 
-    async def record_sweep(self, *, at: Any, reason: str, error: str | None, watch_id: str) -> int:
+    async def record_sweep(self, *, at: Any, reason: str, error: str | None, watch_id: Any) -> int:
         _cur = await self._conn.execute("UPDATE watch SET last_sweep_at = :at, last_sweep_reason = :reason, last_error = :error WHERE id = :watch_id;", {"at": at, "reason": reason, "error": error, "watch_id": watch_id})
         return _cur.rowcount
 
-    async def head_first_seen(self, *, watch_id: str, pr: Any, head_sha: Any) -> WatchHead | None:
+    async def head_first_seen(self, *, watch_id: Any, pr: Any, head_sha: Any) -> WatchHead | None:
         _cur = await self._conn.execute("SELECT * FROM watch_head WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha})
         _row = await _cur.fetchone()
         return WatchHead(watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], first_seen_at=_row["first_seen_at"]) if _row is not None else None
@@ -3009,28 +3030,33 @@ class AsyncQueries:
     def registered_watches(self) -> AsyncResult[RegisteredWatchesRow]:
         return AsyncResult(self._conn, "SELECT id FROM watch;", {}, lambda _r: RegisteredWatchesRow(id=_r["id"]), ("id", ))
 
-    def running_cases(self, *, watch_id: str) -> AsyncResult[WatchCase]:
+    def watches_needing_recovery(self) -> AsyncResult[WatchesNeedingRecoveryRow]:
+        """Running cases may precede console session registration. Conversely, a finished
+case (even with an archived console session) can still own a runner's leases."""
+        return AsyncResult(self._conn, "SELECT watch_id FROM watch_activation WHERE state = 'running' UNION SELECT e.watch_id FROM resource_event AS e WHERE e.action = 'acquire' AND NOT EXISTS (SELECT 1 FROM resource_event AS r WHERE r.activation_id = e.activation_id AND r.kind = e.kind AND r.resource = e.resource AND r.action = 'release' AND r.seq > e.seq);", {}, lambda _r: WatchesNeedingRecoveryRow(watch_id=_r["watch_id"]), ("watch_id", ))
+
+    def running_cases(self, *, watch_id: Any) -> AsyncResult[WatchCase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND state = 'running' ORDER BY started_at, activation_id;", {"watch_id": watch_id}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
-    def cases_for_head(self, *, watch_id: str, pr: Any, head_sha: Any) -> AsyncResult[WatchCase]:
+    def cases_for_head(self, *, watch_id: Any, pr: Any, head_sha: Any) -> AsyncResult[WatchCase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha ORDER BY attempt;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
-    async def latest_review_case_at_head(self, *, watch_id: str, pr: Any, head_sha: Any) -> WatchCase | None:
+    async def latest_review_case_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any) -> WatchCase | None:
         _cur = await self._conn.execute("SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha ORDER BY attempt DESC LIMIT 1;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha})
         _row = await _cur.fetchone()
         return WatchCase(activation_id=_row["activation_id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], attempt=_row["attempt"], slot=_row["slot"], state=_row["state"], verdict=_row["verdict"], review_id=_row["review_id"], review_url=_row["review_url"], detail=_row["detail"], started_at=_row["started_at"], finished_at=_row["finished_at"], patch_base_sha=_row["patch_base_sha"], pr_detail=_row["pr_detail"]) if _row is not None else None
 
-    def published_review_cases_at_head(self, *, watch_id: str, pr: Any, head_sha: Any) -> AsyncResult[WatchCase]:
+    def published_review_cases_at_head(self, *, watch_id: Any, pr: Any, head_sha: Any) -> AsyncResult[WatchCase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND review_id IS NOT NULL AND state IN ('posted', 'retired');", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
     def review_cases_for_publication(self, *, pr: Any, head_sha: Any, review_id: Any, review_url: str | None) -> AsyncResult[WatchCase]:
         """The review ID is forge-local. Match the URL too when both forge responses supplied it."""
         return AsyncResult(self._conn, "SELECT * FROM watch_case WHERE pr = :pr AND head_sha = :head_sha AND review_id = :review_id AND (coalesce(review_url, '') = '' OR :review_url = '' OR review_url = :review_url) AND state IN ('posted', 'retired');", {"pr": pr, "head_sha": head_sha, "review_id": review_id, "review_url": review_url}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
-    def cases_for_pull(self, *, watch_id: str, pr: Any) -> AsyncResult[WatchCase]:
+    def cases_for_pull(self, *, watch_id: Any, pr: Any) -> AsyncResult[WatchCase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND pr = :pr ORDER BY started_at, activation_id;", {"watch_id": watch_id, "pr": pr}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
-    def recent_cases(self, *, watch_id: str, limit: Any) -> AsyncResult[WatchCase]:
+    def recent_cases(self, *, watch_id: Any, limit: Any) -> AsyncResult[WatchCase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id ORDER BY started_at DESC, activation_id DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
     async def insert_case(self, *, activation_id: str, watch_id: str, pr: int, head_sha: str, base_ref: str, base_sha: str, attempt: int, slot: int, started_at: str, patch_base_sha: str | None) -> int:
@@ -3046,7 +3072,7 @@ class AsyncQueries:
         _row = await _cur.fetchone()
         return WatchPacket(activation_id=_row["activation_id"], graph_revision=_row["graph_revision"], persona_revision=_row["persona_revision"], actor=_row["actor"], prompt=_row["prompt"]) if _row is not None else None
 
-    async def record_watch_error(self, *, error: str | None, watch_id: str) -> int:
+    async def record_watch_error(self, *, error: str | None, watch_id: Any) -> int:
         _cur = await self._conn.execute("UPDATE watch SET last_error = :error WHERE id = :watch_id;", {"error": error, "watch_id": watch_id})
         return _cur.rowcount
 
@@ -3059,7 +3085,7 @@ class AsyncQueries:
         _cur = await self._conn.execute("UPDATE watch_case SET state = 'retired' WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'stale', 'held', 'awaiting_ci');", {"watch_id": watch_id, "pr": pr})
         return _cur.rowcount
 
-    def held_cases(self, *, watch_id: str) -> AsyncResult[WatchCase]:
+    def held_cases(self, *, watch_id: Any) -> AsyncResult[WatchCase]:
         return AsyncResult(self._conn, "SELECT * FROM watch_case WHERE watch_id = :watch_id AND state IN ('held', 'awaiting_ci') ORDER BY started_at, activation_id;", {"watch_id": watch_id}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
     async def release_held(self, *, state: str, review_id: int | None, review_url: str | None, detail: str, finished_at: str | None, pr_detail: str | None, activation_id: str) -> int:
@@ -3070,25 +3096,25 @@ class AsyncQueries:
         _cur = await self._conn.execute("DELETE FROM watch_observation WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         return _cur.rowcount
 
-    async def observation(self, *, watch_id: str, pr: Any) -> WatchObservation | None:
+    async def observation(self, *, watch_id: Any, pr: Any) -> WatchObservation | None:
         _cur = await self._conn.execute("SELECT * FROM watch_observation WHERE watch_id = :watch_id AND pr = :pr;", {"watch_id": watch_id, "pr": pr})
         _row = await _cur.fetchone()
         return WatchObservation(watch_id=_row["watch_id"], pr=_row["pr"], title=_row["title"], head_sha=_row["head_sha"], turn=_row["turn"], reason=_row["reason"], since=_row["since"], observed_at=_row["observed_at"]) if _row is not None else None
 
-    def observations(self, *, watch_id: str) -> AsyncResult[WatchObservation]:
+    def observations(self, *, watch_id: Any) -> AsyncResult[WatchObservation]:
         return AsyncResult(self._conn, "SELECT * FROM watch_observation WHERE watch_id = :watch_id ORDER BY pr;", {"watch_id": watch_id}, lambda _r: WatchObservation(watch_id=_r["watch_id"], pr=_r["pr"], title=_r["title"], head_sha=_r["head_sha"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], observed_at=_r["observed_at"]), ("watch_id", "pr", "title", "head_sha", "turn", "reason", "since", "observed_at", ))
 
     async def insert_observation(self, *, watch_id: str, pr: int, title: str, head_sha: str, turn: str, reason: str, since: str, observed_at: str) -> int:
         _cur = await self._conn.execute("INSERT INTO watch_observation (watch_id, pr, title, head_sha, turn, reason, since, observed_at) VALUES (:watch_id, :pr, :title, :head_sha, :turn, :reason, :since, :observed_at);", {"watch_id": watch_id, "pr": pr, "title": title, "head_sha": head_sha, "turn": turn, "reason": reason, "since": since, "observed_at": observed_at})
         return _cur.rowcount
 
-    def running_mend_cases(self, *, watch_id: str) -> AsyncResult[MendCase]:
+    def running_mend_cases(self, *, watch_id: Any) -> AsyncResult[MendCase]:
         return AsyncResult(self._conn, "SELECT * FROM mend_case WHERE watch_id = :watch_id AND state = 'running' ORDER BY started_at, activation_id;", {"watch_id": watch_id}, lambda _r: MendCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], branch=_r["branch"], trunk_sha=_r["trunk_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], pr=_r["pr"], pr_url=_r["pr_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], kind=_r["kind"], head_sha=_r["head_sha"], needs=_r["needs"], session_root=_r["session_root"]), ("activation_id", "watch_id", "span", "label", "branch", "trunk_sha", "attempt", "slot", "state", "pr", "pr_url", "detail", "started_at", "finished_at", "kind", "head_sha", "needs", "session_root", ))
 
-    def mend_cases_for_span(self, *, watch_id: str, span: int) -> AsyncResult[MendCase]:
+    def mend_cases_for_span(self, *, watch_id: Any, span: int) -> AsyncResult[MendCase]:
         return AsyncResult(self._conn, "SELECT * FROM mend_case WHERE watch_id = :watch_id AND span = :span ORDER BY attempt;", {"watch_id": watch_id, "span": span}, lambda _r: MendCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], branch=_r["branch"], trunk_sha=_r["trunk_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], pr=_r["pr"], pr_url=_r["pr_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], kind=_r["kind"], head_sha=_r["head_sha"], needs=_r["needs"], session_root=_r["session_root"]), ("activation_id", "watch_id", "span", "label", "branch", "trunk_sha", "attempt", "slot", "state", "pr", "pr_url", "detail", "started_at", "finished_at", "kind", "head_sha", "needs", "session_root", ))
 
-    def recent_mend_cases(self, *, watch_id: str, limit: Any) -> AsyncResult[MendCase]:
+    def recent_mend_cases(self, *, watch_id: Any, limit: Any) -> AsyncResult[MendCase]:
         return AsyncResult(self._conn, "SELECT * FROM mend_case WHERE watch_id = :watch_id ORDER BY started_at DESC, activation_id DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: MendCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], branch=_r["branch"], trunk_sha=_r["trunk_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], pr=_r["pr"], pr_url=_r["pr_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], kind=_r["kind"], head_sha=_r["head_sha"], needs=_r["needs"], session_root=_r["session_root"]), ("activation_id", "watch_id", "span", "label", "branch", "trunk_sha", "attempt", "slot", "state", "pr", "pr_url", "detail", "started_at", "finished_at", "kind", "head_sha", "needs", "session_root", ))
 
     async def insert_mend_case(self, *, activation_id: str, watch_id: str, span: int, label: str, branch: str, trunk_sha: str, attempt: int, slot: int, started_at: str, kind: str, pr: int | None, head_sha: str, needs: str, session_root: str) -> int:
@@ -3108,7 +3134,7 @@ class AsyncQueries:
         _cur = await self._conn.execute("DELETE FROM mend_observation WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         return _cur.rowcount
 
-    def mend_observations(self, *, watch_id: str) -> AsyncResult[MendObservation]:
+    def mend_observations(self, *, watch_id: Any) -> AsyncResult[MendObservation]:
         return AsyncResult(self._conn, "SELECT * FROM mend_observation WHERE watch_id = :watch_id ORDER BY span;", {"watch_id": watch_id}, lambda _r: MendObservation(watch_id=_r["watch_id"], span=_r["span"], label=_r["label"], open_sha=_r["open_sha"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], observed_at=_r["observed_at"]), ("watch_id", "span", "label", "open_sha", "turn", "reason", "since", "observed_at", ))
 
     async def insert_mend_observation(self, *, watch_id: str, span: int, label: str, open_sha: str, turn: str, reason: str, since: str, observed_at: str) -> int:
@@ -3119,14 +3145,14 @@ class AsyncQueries:
         _cur = await self._conn.execute("DELETE FROM ticket_observation WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         return _cur.rowcount
 
-    def ticket_observations(self, *, watch_id: str) -> AsyncResult[TicketObservation]:
+    def ticket_observations(self, *, watch_id: Any) -> AsyncResult[TicketObservation]:
         return AsyncResult(self._conn, "SELECT * FROM ticket_observation WHERE watch_id = :watch_id ORDER BY rank;", {"watch_id": watch_id}, lambda _r: TicketObservation(watch_id=_r["watch_id"], ticket=_r["ticket"], rank=_r["rank"], title=_r["title"], milestone=_r["milestone"], kind=_r["kind"], status=_r["status"], turn=_r["turn"], reason=_r["reason"], unblocks=_r["unblocks"], tree_sha=_r["tree_sha"], since=_r["since"], observed_at=_r["observed_at"]), ("watch_id", "ticket", "rank", "title", "milestone", "kind", "status", "turn", "reason", "unblocks", "tree_sha", "since", "observed_at", ))
 
     async def insert_ticket_observation(self, *, watch_id: str, ticket: str, rank: int, title: str, milestone: str, kind: str, status: str, turn: str, reason: str, unblocks: int, tree_sha: str, since: str, observed_at: str) -> int:
         _cur = await self._conn.execute("INSERT INTO ticket_observation (watch_id, ticket, rank, title, milestone, kind, status, turn, reason, unblocks, tree_sha, since, observed_at) VALUES (:watch_id, :ticket, :rank, :title, :milestone, :kind, :status, :turn, :reason, :unblocks, :tree_sha, :since, :observed_at);", {"watch_id": watch_id, "ticket": ticket, "rank": rank, "title": title, "milestone": milestone, "kind": kind, "status": status, "turn": turn, "reason": reason, "unblocks": unblocks, "tree_sha": tree_sha, "since": since, "observed_at": observed_at})
         return _cur.rowcount
 
-    def supervisor_heads(self, *, watch_id: str) -> AsyncResult[SupervisorHead]:
+    def supervisor_heads(self, *, watch_id: Any) -> AsyncResult[SupervisorHead]:
         return AsyncResult(self._conn, "SELECT * FROM supervisor_head WHERE watch_id = :watch_id ORDER BY started_at;", {"watch_id": watch_id}, lambda _r: SupervisorHead(activation_id=_r["activation_id"], watch_id=_r["watch_id"], state=_r["state"], session_root=_r["session_root"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], goal_digest=_r["goal_digest"]), ("activation_id", "watch_id", "state", "session_root", "detail", "started_at", "finished_at", "goal_digest", ))
 
     async def supervisor_head(self, *, activation_id: Any) -> SupervisorHead | None:
@@ -3147,16 +3173,16 @@ class AsyncQueries:
         _cur = await self._conn.execute("DELETE FROM supervisor_head WHERE activation_id = :activation_id AND watch_id = :watch_id AND state = 'hibernated';", {"activation_id": activation_id, "watch_id": watch_id})
         return _cur.rowcount
 
-    def supervisor_allocation_usage(self, *, watch_id: str) -> AsyncResult[SupervisorAllocationUsageRow]:
+    def supervisor_allocation_usage(self, *, watch_id: Any) -> AsyncResult[SupervisorAllocationUsageRow]:
         """An open task drafting a new pull request holds an implementer token. One handed a pull request, or
 whose own pull request needs a follow-up, holds a finisher token. A pull request simply waiting on
 CI or a review holds none, and neither does an assignment parked with the director."""
         return AsyncResult(self._conn, "SELECT CASE WHEN t.pr IS NULL AND NOT EXISTS (SELECT 1 FROM mend_case AS c WHERE c.watch_id = t.watch_id AND c.span = t.task AND c.pr IS NOT NULL) THEN 'implementer' ELSE 'finisher' END AS bucket, COUNT(*) AS used FROM supervisor_task AS t LEFT JOIN mend_observation AS o ON t.watch_id = o.watch_id AND t.task = o.span WHERE t.watch_id = :watch_id AND t.state = 'open' AND COALESCE(o.turn, '') <> 'director' AND NOT (COALESCE(o.turn, '') IN ('review', 'settling') AND (t.pr IS NOT NULL OR EXISTS (SELECT 1 FROM mend_case AS c WHERE c.watch_id = t.watch_id AND c.span = t.task AND c.pr IS NOT NULL))) GROUP BY bucket UNION ALL SELECT 'supervisor' AS bucket, COUNT(*) AS used FROM supervisor_child WHERE watch_id = :watch_id AND state = 'running';", {"watch_id": watch_id}, lambda _r: SupervisorAllocationUsageRow(bucket=_r["bucket"], used=_r["used"]), ("bucket", "used", ))
 
-    def supervisor_tasks(self, *, watch_id: str) -> AsyncResult[SupervisorTasksRow]:
+    def supervisor_tasks(self, *, watch_id: Any) -> AsyncResult[SupervisorTasksRow]:
         return AsyncResult(self._conn, "SELECT task.*, policy.task IS NOT NULL AS allow_new_tests FROM supervisor_task AS task LEFT JOIN supervisor_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task WHERE task.watch_id = :watch_id ORDER BY task.task;", {"watch_id": watch_id}, lambda _r: SupervisorTasksRow(watch_id=_r["watch_id"], task=_r["task"], title=_r["title"], brief=_r["brief"], base=_r["base"], state=_r["state"], detail=_r["detail"], created_at=_r["created_at"], closed_at=_r["closed_at"], pr=_r["pr"], incident_identity=_r["incident_identity"], plan_root_id=_r["plan_root_id"], allow_new_tests=_r["allow_new_tests"]), ("watch_id", "task", "title", "brief", "base", "state", "detail", "created_at", "closed_at", "pr", "incident_identity", "plan_root_id", "allow_new_tests", ))
 
-    async def supervisor_task(self, *, watch_id: str, task: Any) -> SupervisorTaskRow | None:
+    async def supervisor_task(self, *, watch_id: Any, task: Any) -> SupervisorTaskRow | None:
         _cur = await self._conn.execute("SELECT task.*, policy.task IS NOT NULL AS allow_new_tests FROM supervisor_task AS task LEFT JOIN supervisor_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task WHERE task.watch_id = :watch_id AND task.task = :task;", {"watch_id": watch_id, "task": task})
         _row = await _cur.fetchone()
         return SupervisorTaskRow(watch_id=_row["watch_id"], task=_row["task"], title=_row["title"], brief=_row["brief"], base=_row["base"], state=_row["state"], detail=_row["detail"], created_at=_row["created_at"], closed_at=_row["closed_at"], pr=_row["pr"], incident_identity=_row["incident_identity"], plan_root_id=_row["plan_root_id"], allow_new_tests=_row["allow_new_tests"]) if _row is not None else None
@@ -3182,7 +3208,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("UPDATE supervisor_task SET state = 'merged', detail = :detail, closed_at = :closed_at WHERE watch_id = :watch_id AND task = :task AND state NOT IN ('open', 'merged');", {"detail": detail, "closed_at": closed_at, "watch_id": watch_id, "task": task})
         return _cur.rowcount
 
-    def supervisor_branches(self, *, watch_id: str) -> AsyncResult[SupervisorBranch]:
+    def supervisor_branches(self, *, watch_id: Any) -> AsyncResult[SupervisorBranch]:
         return AsyncResult(self._conn, "SELECT * FROM supervisor_branch WHERE watch_id = :watch_id ORDER BY created_at, branch;", {"watch_id": watch_id}, lambda _r: SupervisorBranch(watch_id=_r["watch_id"], branch=_r["branch"], base=_r["base"], sha=_r["sha"], created_at=_r["created_at"]), ("watch_id", "branch", "base", "sha", "created_at", ))
 
     def supervisor_branch_owners(self, *, branch: str) -> AsyncResult[SupervisorBranchOwnersRow]:
@@ -3192,18 +3218,18 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT OR IGNORE INTO supervisor_branch (watch_id, branch, base, sha, created_at) VALUES (:watch_id, :branch, :base, :sha, :created_at);", {"watch_id": watch_id, "branch": branch, "base": base, "sha": sha, "created_at": created_at})
         return _cur.rowcount
 
-    def supervisor_events(self, *, watch_id: str) -> AsyncResult[SupervisorEvent]:
+    def supervisor_events(self, *, watch_id: Any) -> AsyncResult[SupervisorEvent]:
         return AsyncResult(self._conn, "SELECT * FROM supervisor_event WHERE watch_id = :watch_id ORDER BY seq;", {"watch_id": watch_id}, lambda _r: SupervisorEvent(watch_id=_r["watch_id"], seq=_r["seq"], at=_r["at"], text=_r["text"], delivered_at=_r["delivered_at"], ambient=_r["ambient"], plan_root_id=_r["plan_root_id"]), ("watch_id", "seq", "at", "text", "delivered_at", "ambient", "plan_root_id", ))
 
-    async def last_actionable_supervisor_event(self, *, watch_id: str) -> LastActionableSupervisorEventRow | None:
+    async def last_actionable_supervisor_event(self, *, watch_id: Any) -> LastActionableSupervisorEventRow | None:
         _cur = await self._conn.execute("SELECT text FROM supervisor_event WHERE watch_id = :watch_id AND ambient = 0 ORDER BY seq DESC LIMIT 1;", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return LastActionableSupervisorEventRow(text=_row["text"]) if _row is not None else None
 
-    def undelivered_supervisor_events(self, *, watch_id: str) -> AsyncResult[SupervisorEvent]:
+    def undelivered_supervisor_events(self, *, watch_id: Any) -> AsyncResult[SupervisorEvent]:
         return AsyncResult(self._conn, "SELECT * FROM supervisor_event WHERE watch_id = :watch_id AND delivered_at IS NULL ORDER BY seq;", {"watch_id": watch_id}, lambda _r: SupervisorEvent(watch_id=_r["watch_id"], seq=_r["seq"], at=_r["at"], text=_r["text"], delivered_at=_r["delivered_at"], ambient=_r["ambient"], plan_root_id=_r["plan_root_id"]), ("watch_id", "seq", "at", "text", "delivered_at", "ambient", "plan_root_id", ))
 
-    async def pending_supervisor_wake(self, *, watch_id: str) -> PendingSupervisorWakeRow | None:
+    async def pending_supervisor_wake(self, *, watch_id: Any) -> PendingSupervisorWakeRow | None:
         _cur = await self._conn.execute("SELECT 1 AS found FROM supervisor_event WHERE watch_id = :watch_id AND delivered_at IS NULL AND ambient = 0 LIMIT 1;", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return PendingSupervisorWakeRow(found=_row["found"]) if _row is not None else None
@@ -3216,7 +3242,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("UPDATE supervisor_event SET delivered_at = :at WHERE watch_id = :watch_id AND seq <= :seq AND delivered_at IS NULL;", {"at": at, "watch_id": watch_id, "seq": seq})
         return _cur.rowcount
 
-    async def supervisor_pull(self, *, watch_id: str, pr: Any) -> SupervisorPull | None:
+    async def supervisor_pull(self, *, watch_id: Any, pr: Any) -> SupervisorPull | None:
         _cur = await self._conn.execute("SELECT * FROM supervisor_pull WHERE watch_id = :watch_id AND pr = :pr;", {"watch_id": watch_id, "pr": pr})
         _row = await _cur.fetchone()
         return SupervisorPull(watch_id=_row["watch_id"], pr=_row["pr"], signature=_row["signature"]) if _row is not None else None
@@ -3225,7 +3251,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT INTO supervisor_pull (watch_id, pr, signature) VALUES (:watch_id, :pr, :signature) ON CONFLICT (watch_id, pr) DO UPDATE SET signature = excluded.signature;", {"watch_id": watch_id, "pr": pr, "signature": signature})
         return _cur.rowcount
 
-    def supervisor_children(self, *, watch_id: str) -> AsyncResult[SupervisorChild]:
+    def supervisor_children(self, *, watch_id: Any) -> AsyncResult[SupervisorChild]:
         return AsyncResult(self._conn, "SELECT * FROM supervisor_child WHERE watch_id = :watch_id ORDER BY created_at, child;", {"watch_id": watch_id}, lambda _r: SupervisorChild(watch_id=_r["watch_id"], child=_r["child"], created_at=_r["created_at"], state=_r["state"]), ("watch_id", "child", "created_at", "state", ))
 
     async def put_supervisor_child(self, *, watch_id: str, child: str, created_at: str, state: str) -> int:
@@ -3242,9 +3268,9 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _row = await _cur.fetchone()
         return MendCase(activation_id=_row["activation_id"], watch_id=_row["watch_id"], span=_row["span"], label=_row["label"], branch=_row["branch"], trunk_sha=_row["trunk_sha"], attempt=_row["attempt"], slot=_row["slot"], state=_row["state"], pr=_row["pr"], pr_url=_row["pr_url"], detail=_row["detail"], started_at=_row["started_at"], finished_at=_row["finished_at"], kind=_row["kind"], head_sha=_row["head_sha"], needs=_row["needs"], session_root=_row["session_root"]) if _row is not None else None
 
-    def finished_activations(self, *, watch_id: str) -> AsyncResult[FinishedActivationsRow]:
+    def finished_activations(self, *, watch_id: Any) -> AsyncResult[FinishedActivationsRow]:
         """Every activation a watch has finished with, whatever kind: the runners it may still have to stop."""
-        return AsyncResult(self._conn, "SELECT activation_id, finished_at FROM watch_case WHERE watch_id = :watch_id AND state <> 'running' UNION ALL SELECT activation_id, finished_at FROM mend_case WHERE watch_id = :watch_id AND state <> 'running' UNION ALL SELECT activation_id, finished_at FROM supervisor_head WHERE watch_id = :watch_id AND state NOT IN ('running', 'hibernated') UNION ALL SELECT activation_id, finished_at FROM watchdog_audit WHERE watch_id = :watch_id AND state <> 'running' UNION ALL SELECT activation_id, finished_at FROM spare_search WHERE watch_id = :watch_id AND outcome <> 'running' UNION ALL SELECT activation_id, retired_at AS finished_at FROM trusted_refresh WHERE watch_id = :watch_id AND activation_id IS NOT NULL AND retired_at IS NOT NULL;", {"watch_id": watch_id}, lambda _r: FinishedActivationsRow(activation_id=_r["activation_id"], finished_at=_r["finished_at"]), ("activation_id", "finished_at", ))
+        return AsyncResult(self._conn, "SELECT activation_id, finished_at FROM watch_activation WHERE watch_id = :watch_id AND state <> 'running';", {"watch_id": watch_id}, lambda _r: FinishedActivationsRow(activation_id=_r["activation_id"], finished_at=_r["finished_at"]), ("activation_id", "finished_at", ))
 
     async def set_observation_reason(self, *, reason: str, watch_id: str, pr: int) -> int:
         _cur = await self._conn.execute("UPDATE watch_observation SET reason = :reason WHERE watch_id = :watch_id AND pr = :pr;", {"reason": reason, "watch_id": watch_id, "pr": pr})
@@ -3282,15 +3308,15 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("UPDATE tracked_ledger SET state = 'untracked', reason = :reason, untracked_at = :at WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND state = 'tracked';", {"reason": reason, "at": at, "watch_id": watch_id, "ref": ref, "name": name})
         return _cur.rowcount
 
-    async def tracked_ledger(self, *, watch_id: str, ref: str, name: str) -> TrackedLedger | None:
+    async def tracked_ledger(self, *, watch_id: Any, ref: str, name: str) -> TrackedLedger | None:
         _cur = await self._conn.execute("SELECT * FROM tracked_ledger WHERE watch_id = :watch_id AND ref = :ref AND name = :name;", {"watch_id": watch_id, "ref": ref, "name": name})
         _row = await _cur.fetchone()
         return TrackedLedger(watch_id=_row["watch_id"], ref=_row["ref"], name=_row["name"], definition=_row["definition"], state=_row["state"], reason=_row["reason"], tracked_at=_row["tracked_at"], untracked_at=_row["untracked_at"], backfilled=_row["backfilled"], failed_sha=_row["failed_sha"]) if _row is not None else None
 
-    def ledgers(self, *, watch_id: str) -> AsyncResult[TrackedLedger]:
+    def ledgers(self, *, watch_id: Any) -> AsyncResult[TrackedLedger]:
         return AsyncResult(self._conn, "SELECT * FROM tracked_ledger WHERE watch_id = :watch_id ORDER BY state DESC, ref ASC, name ASC;", {"watch_id": watch_id}, lambda _r: TrackedLedger(watch_id=_r["watch_id"], ref=_r["ref"], name=_r["name"], definition=_r["definition"], state=_r["state"], reason=_r["reason"], tracked_at=_r["tracked_at"], untracked_at=_r["untracked_at"], backfilled=_r["backfilled"], failed_sha=_r["failed_sha"]), ("watch_id", "ref", "name", "definition", "state", "reason", "tracked_at", "untracked_at", "backfilled", "failed_sha", ))
 
-    async def latest_ledger_sample(self, *, watch_id: str, ref: str, name: str, definition_digest: str) -> LedgerSample | None:
+    async def latest_ledger_sample(self, *, watch_id: Any, ref: str, name: str, definition_digest: str) -> LedgerSample | None:
         """The sample at the ref's head as the sampler last saw it; before any head is recorded, the newest."""
         _cur = await self._conn.execute("SELECT * FROM ledger_sample AS s WHERE s.watch_id = :watch_id AND s.ref = :ref AND s.name = :name AND s.definition_digest = :definition_digest ORDER BY (s.sha = (SELECT h.sha FROM ledger_ref_head AS h WHERE h.watch_id = s.watch_id AND h.ref = s.ref)) DESC, s.sampled_at DESC, s.rowid DESC LIMIT 1;", {"watch_id": watch_id, "ref": ref, "name": name, "definition_digest": definition_digest})
         _row = await _cur.fetchone()
@@ -3300,7 +3326,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT OR IGNORE INTO ledger_sample (watch_id, ref, name, sha, definition_digest, sampled_at, present, count, digest, \"rows\") VALUES (:watch_id, :ref, :name, :sha, :definition_digest, :sampled_at, :present, :count, :digest, :rows);", {"watch_id": watch_id, "ref": ref, "name": name, "sha": sha, "definition_digest": definition_digest, "sampled_at": sampled_at, "present": present, "count": count, "digest": digest, "rows": rows})
         return _cur.rowcount
 
-    def ledger_timeline(self, *, watch_id: str) -> AsyncResult[LedgerTimelineRow]:
+    def ledger_timeline(self, *, watch_id: Any) -> AsyncResult[LedgerTimelineRow]:
         return AsyncResult(self._conn, "SELECT ref, name, sha, sampled_at, present, count, digest FROM ledger_sample WHERE watch_id = :watch_id ORDER BY sampled_at, rowid;", {"watch_id": watch_id}, lambda _r: LedgerTimelineRow(ref=_r["ref"], name=_r["name"], sha=_r["sha"], sampled_at=_r["sampled_at"], present=_r["present"], count=_r["count"], digest=_r["digest"]), ("ref", "name", "sha", "sampled_at", "present", "count", "digest", ))
 
     async def bind_agent(self, *, agent_id: str, watch_id: str, role: str, at: Any) -> int:
@@ -3323,7 +3349,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
     def agent_aliases(self, *, agent_id: Any) -> AsyncResult[AgentAliasesRow]:
         return AsyncResult(self._conn, "SELECT name, activation_id, seen_at FROM agent_alias WHERE agent_id = :agent_id ORDER BY seen_at, name;", {"agent_id": agent_id}, lambda _r: AgentAliasesRow(name=_r["name"], activation_id=_r["activation_id"], seen_at=_r["seen_at"]), ("name", "activation_id", "seen_at", ))
 
-    def agents(self, *, watch_id: str) -> AsyncResult[AgentsRow]:
+    def agents(self, *, watch_id: Any) -> AsyncResult[AgentsRow]:
         return AsyncResult(self._conn, "SELECT a.agent_id, a.role, a.created_at, (SELECT group_concat(activation_id, ' ') FROM agent_activation AS x WHERE x.agent_id = a.agent_id) AS activations FROM agent AS a WHERE a.watch_id = :watch_id ORDER BY a.created_at, a.agent_id;", {"watch_id": watch_id}, lambda _r: AgentsRow(agent_id=_r["agent_id"], role=_r["role"], created_at=_r["created_at"], activations=_r["activations"]), ("agent_id", "role", "created_at", "activations", ))
 
     async def insert_resource_event(self, *, at: str, watch_id: str, agent_id: str, activation_id: str, kind: str, resource: str, action: str, detail: str) -> int | None:
@@ -3334,7 +3360,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         """What an activation acquired and has not released, oldest first."""
         return AsyncResult(self._conn, "SELECT e.kind, e.resource, e.detail FROM resource_event AS e WHERE e.activation_id = :activation_id AND e.action = 'acquire' AND NOT EXISTS (SELECT 1 FROM resource_event AS r WHERE r.activation_id = e.activation_id AND r.kind = e.kind AND r.resource = e.resource AND r.action = 'release' AND r.seq > e.seq) ORDER BY e.seq;", {"activation_id": activation_id}, lambda _r: HeldResourcesRow(kind=_r["kind"], resource=_r["resource"], detail=_r["detail"]), ("kind", "resource", "detail", ))
 
-    def held_watch_slots(self, *, watch_id: str) -> AsyncResult[HeldWatchSlotsRow]:
+    def held_watch_slots(self, *, watch_id: Any) -> AsyncResult[HeldWatchSlotsRow]:
         return AsyncResult(self._conn, "SELECT DISTINCT e.resource FROM resource_event AS e WHERE e.watch_id = :watch_id AND e.kind = 'slot' AND e.action = 'acquire' AND NOT EXISTS (SELECT 1 FROM resource_event AS r WHERE r.activation_id = e.activation_id AND r.kind = e.kind AND r.resource = e.resource AND r.action = 'release' AND r.seq > e.seq);", {"watch_id": watch_id}, lambda _r: HeldWatchSlotsRow(resource=_r["resource"]), ("resource", ))
 
     def agent_resource_events(self, *, agent_id: Any) -> AsyncResult[ResourceEvent]:
@@ -3343,7 +3369,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
     def resource_events(self, *, kind: Any, resource: str) -> AsyncResult[ResourceEvent]:
         return AsyncResult(self._conn, "SELECT seq, at, watch_id, agent_id, activation_id, kind, resource, action, detail FROM resource_event WHERE kind = :kind AND resource = :resource ORDER BY seq;", {"kind": kind, "resource": resource}, lambda _r: ResourceEvent(seq=_r["seq"], at=_r["at"], watch_id=_r["watch_id"], agent_id=_r["agent_id"], activation_id=_r["activation_id"], kind=_r["kind"], resource=_r["resource"], action=_r["action"], detail=_r["detail"]), ("seq", "at", "watch_id", "agent_id", "activation_id", "kind", "resource", "action", "detail", ))
 
-    def latest_ledger_samples(self, *, name: str, watch_id: str, ref: str) -> AsyncResult[LatestLedgerSamplesRow]:
+    def latest_ledger_samples(self, *, name: str, watch_id: Any, ref: str) -> AsyncResult[LatestLedgerSamplesRow]:
         """Compare the ref's sampled head to its first parent for the same ledger definition."""
         return AsyncResult(self._conn, "WITH canonical AS (SELECT current_sample.rowid AS head_id, parent_sample.rowid AS parent_id FROM ledger_ref_head AS head INNER JOIN ledger_commit AS head_commit ON head.watch_id = head_commit.watch_id AND head.ref = head_commit.ref AND head.sha = head_commit.sha INNER JOIN ledger_sample AS current_sample ON head.watch_id = current_sample.watch_id AND head.ref = current_sample.ref AND head.sha = current_sample.sha AND current_sample.name = :name LEFT JOIN ledger_sample AS parent_sample ON current_sample.watch_id = parent_sample.watch_id AND current_sample.ref = parent_sample.ref AND current_sample.name = parent_sample.name AND current_sample.definition_digest = parent_sample.definition_digest AND head_commit.parent = parent_sample.sha WHERE head.watch_id = :watch_id AND head.ref = :ref ORDER BY current_sample.sampled_at DESC, current_sample.rowid DESC LIMIT 1) SELECT s.sha, s.sampled_at, s.present, s.count, s.\"rows\" FROM ledger_sample AS s WHERE s.watch_id = :watch_id AND s.ref = :ref AND s.name = :name AND (NOT EXISTS (SELECT 1 FROM canonical) OR s.rowid IN (SELECT head_id FROM canonical UNION ALL SELECT parent_id FROM canonical)) ORDER BY (s.rowid = (SELECT head_id FROM canonical)) DESC, s.sampled_at DESC, s.rowid DESC LIMIT 2;", {"name": name, "watch_id": watch_id, "ref": ref}, lambda _r: LatestLedgerSamplesRow(sha=_r["sha"], sampled_at=_r["sampled_at"], present=_r["present"], count=_r["count"], rows=_r["rows"]), ("sha", "sampled_at", "present", "count", "rows", ))
 
@@ -3351,7 +3377,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT OR IGNORE INTO ledger_commit (watch_id, ref, sha, parent, committed_at, subject) VALUES (:watch_id, :ref, :sha, :parent, :committed_at, :subject);", {"watch_id": watch_id, "ref": ref, "sha": sha, "parent": parent, "committed_at": committed_at, "subject": subject})
         return _cur.rowcount
 
-    async def ledger_commit(self, *, watch_id: str, ref: str, sha: str) -> LedgerCommit | None:
+    async def ledger_commit(self, *, watch_id: Any, ref: str, sha: str) -> LedgerCommit | None:
         _cur = await self._conn.execute("SELECT * FROM ledger_commit WHERE watch_id = :watch_id AND ref = :ref AND sha = :sha;", {"watch_id": watch_id, "ref": ref, "sha": sha})
         _row = await _cur.fetchone()
         return LedgerCommit(watch_id=_row["watch_id"], ref=_row["ref"], sha=_row["sha"], parent=_row["parent"], committed_at=_row["committed_at"], subject=_row["subject"]) if _row is not None else None
@@ -3360,12 +3386,12 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT INTO ledger_ref_head (watch_id, ref, sha, seen_at) VALUES (:watch_id, :ref, :sha, :at) ON CONFLICT (watch_id, ref) DO UPDATE SET sha = excluded.sha, seen_at = excluded.seen_at;", {"watch_id": watch_id, "ref": ref, "sha": sha, "at": at})
         return _cur.rowcount
 
-    async def ledger_ref_head(self, *, watch_id: str, ref: str) -> LedgerRefHeadRow | None:
+    async def ledger_ref_head(self, *, watch_id: Any, ref: str) -> LedgerRefHeadRow | None:
         _cur = await self._conn.execute("SELECT sha FROM ledger_ref_head WHERE watch_id = :watch_id AND ref = :ref;", {"watch_id": watch_id, "ref": ref})
         _row = await _cur.fetchone()
         return LedgerRefHeadRow(sha=_row["sha"]) if _row is not None else None
 
-    async def has_ledger_sample(self, *, watch_id: str, ref: str, name: str, sha: str, definition_digest: str) -> HasLedgerSampleRow | None:
+    async def has_ledger_sample(self, *, watch_id: Any, ref: str, name: str, sha: str, definition_digest: str) -> HasLedgerSampleRow | None:
         _cur = await self._conn.execute("SELECT 1 AS found FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND sha = :sha AND definition_digest = :definition_digest;", {"watch_id": watch_id, "ref": ref, "name": name, "sha": sha, "definition_digest": definition_digest})
         _row = await _cur.fetchone()
         return HasLedgerSampleRow(found=_row["found"]) if _row is not None else None
@@ -3374,10 +3400,10 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("UPDATE tracked_ledger SET backfilled = 1 WHERE watch_id = :watch_id AND ref = :ref AND name = :name;", {"watch_id": watch_id, "ref": ref, "name": name})
         return _cur.rowcount
 
-    def ref_ledger_samples(self, *, watch_id: str, ref: str) -> AsyncResult[RefLedgerSamplesRow]:
+    def ref_ledger_samples(self, *, watch_id: Any, ref: str) -> AsyncResult[RefLedgerSamplesRow]:
         return AsyncResult(self._conn, "SELECT name, sha, present, count, definition_digest FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref;", {"watch_id": watch_id, "ref": ref}, lambda _r: RefLedgerSamplesRow(name=_r["name"], sha=_r["sha"], present=_r["present"], count=_r["count"], definition_digest=_r["definition_digest"]), ("name", "sha", "present", "count", "definition_digest", ))
 
-    async def ledger_seen_on_ancestry(self, *, sha: str, watch_id: str, ref: str, name: str, definition_digest: str) -> LedgerSeenOnAncestryRow | None:
+    async def ledger_seen_on_ancestry(self, *, sha: str, watch_id: Any, ref: str, name: str, definition_digest: str) -> LedgerSeenOnAncestryRow | None:
         _cur = await self._conn.execute("WITH RECURSIVE ancestry (sha) AS (SELECT :sha UNION ALL SELECT c.parent FROM ancestry AS a INNER JOIN ledger_commit AS c ON a.sha = c.sha AND c.watch_id = :watch_id AND c.ref = :ref WHERE c.parent IS NOT NULL) SELECT EXISTS(SELECT 1 FROM ancestry AS a INNER JOIN ledger_sample AS s ON a.sha = s.sha WHERE s.watch_id = :watch_id AND s.ref = :ref AND s.name = :name AND s.definition_digest = :definition_digest AND s.present = 1) AS seen;", {"sha": sha, "watch_id": watch_id, "ref": ref, "name": name, "definition_digest": definition_digest})
         _row = await _cur.fetchone()
         return LedgerSeenOnAncestryRow(seen=_row["seen"]) if _row is not None else None
@@ -3386,12 +3412,12 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("UPDATE tracked_ledger SET failed_sha = :sha WHERE watch_id = :watch_id AND ref = :ref AND name = :name;", {"sha": sha, "watch_id": watch_id, "ref": ref, "name": name})
         return _cur.rowcount
 
-    async def ledger_sample_at(self, *, watch_id: str, ref: str, name: str, sha: str, definition_digest: str) -> LedgerSampleAtRow | None:
+    async def ledger_sample_at(self, *, watch_id: Any, ref: str, name: str, sha: str, definition_digest: str) -> LedgerSampleAtRow | None:
         _cur = await self._conn.execute("SELECT present, count, digest, \"rows\" FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND sha = :sha AND definition_digest = :definition_digest;", {"watch_id": watch_id, "ref": ref, "name": name, "sha": sha, "definition_digest": definition_digest})
         _row = await _cur.fetchone()
         return LedgerSampleAtRow(present=_row["present"], count=_row["count"], digest=_row["digest"], rows=_row["rows"]) if _row is not None else None
 
-    def followed_pulls(self, *, watch_id: str) -> AsyncResult[FollowedPullsRow]:
+    def followed_pulls(self, *, watch_id: Any) -> AsyncResult[FollowedPullsRow]:
         """The pull requests a supervisor has told its head about; a negated number holds a refusal instead."""
         return AsyncResult(self._conn, "SELECT pr FROM supervisor_pull WHERE watch_id = :watch_id AND pr > 0 ORDER BY pr;", {"watch_id": watch_id}, lambda _r: FollowedPullsRow(pr=_r["pr"]), ("pr", ))
 
@@ -3414,22 +3440,22 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT OR REPLACE INTO efficacy_sample (watch_id, at, card, starved_since, alarm_key, woke) VALUES (:watch_id, :at, :card, :starved_since, :alarm_key, :woke);", {"watch_id": watch_id, "at": at, "card": card, "starved_since": starved_since, "alarm_key": alarm_key, "woke": woke})
         return _cur.rowcount
 
-    async def latest_efficacy_sample(self, *, watch_id: str) -> EfficacySample | None:
+    async def latest_efficacy_sample(self, *, watch_id: Any) -> EfficacySample | None:
         _cur = await self._conn.execute("SELECT * FROM efficacy_sample WHERE watch_id = :watch_id ORDER BY at DESC LIMIT 1;", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return EfficacySample(watch_id=_row["watch_id"], at=_row["at"], card=_row["card"], starved_since=_row["starved_since"], alarm_key=_row["alarm_key"], woke=_row["woke"]) if _row is not None else None
 
-    def recent_woken_efficacy_keys(self, *, watch_id: str, after: Any) -> AsyncResult[RecentWokenEfficacyKeysRow]:
+    def recent_woken_efficacy_keys(self, *, watch_id: Any, after: Any) -> AsyncResult[RecentWokenEfficacyKeysRow]:
         return AsyncResult(self._conn, "SELECT alarm_key FROM efficacy_sample WHERE watch_id = :watch_id AND woke = 1 AND at > :after;", {"watch_id": watch_id, "after": after}, lambda _r: RecentWokenEfficacyKeysRow(alarm_key=_r["alarm_key"]), ("alarm_key", ))
 
     async def insert_efficacy_finding(self, *, watch_id: str, at: str, severity: str, summary: str, evidence: str, recommendation: str) -> int:
         _cur = await self._conn.execute("INSERT INTO efficacy_finding (watch_id, at, severity, summary, evidence, recommendation) VALUES (:watch_id, :at, :severity, :summary, :evidence, :recommendation);", {"watch_id": watch_id, "at": at, "severity": severity, "summary": summary, "evidence": evidence, "recommendation": recommendation})
         return _cur.rowcount
 
-    def efficacy_findings(self, *, watch_id: str, limit: Any) -> AsyncResult[EfficacyFinding]:
+    def efficacy_findings(self, *, watch_id: Any, limit: Any) -> AsyncResult[EfficacyFinding]:
         return AsyncResult(self._conn, "SELECT * FROM efficacy_finding WHERE watch_id = :watch_id ORDER BY id DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: EfficacyFinding(id=_r["id"], watch_id=_r["watch_id"], at=_r["at"], severity=_r["severity"], summary=_r["summary"], evidence=_r["evidence"], recommendation=_r["recommendation"]), ("id", "watch_id", "at", "severity", "summary", "evidence", "recommendation", ))
 
-    async def ledger_sample_before(self, *, watch_id: str, ref: str, name: str, at: Any) -> LedgerSampleBeforeRow | None:
+    async def ledger_sample_before(self, *, watch_id: Any, ref: str, name: str, at: Any) -> LedgerSampleBeforeRow | None:
         """What a tracked ledger read at the newest sample taken no later than a time."""
         _cur = await self._conn.execute("SELECT present, count FROM ledger_sample WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND sampled_at <= :at ORDER BY sampled_at DESC, rowid DESC LIMIT 1;", {"watch_id": watch_id, "ref": ref, "name": name, "at": at})
         _row = await _cur.fetchone()
@@ -3439,7 +3465,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT INTO watchdog_audit (activation_id, watch_id, alarm_key, started_at) VALUES (:activation_id, :watch_id, :alarm_key, :started_at);", {"activation_id": activation_id, "watch_id": watch_id, "alarm_key": alarm_key, "started_at": started_at})
         return _cur.rowcount
 
-    def watchdog_audits(self, *, watch_id: str) -> AsyncResult[WatchdogAudit]:
+    def watchdog_audits(self, *, watch_id: Any) -> AsyncResult[WatchdogAudit]:
         return AsyncResult(self._conn, "SELECT * FROM watchdog_audit WHERE watch_id = :watch_id ORDER BY started_at;", {"watch_id": watch_id}, lambda _r: WatchdogAudit(activation_id=_r["activation_id"], watch_id=_r["watch_id"], alarm_key=_r["alarm_key"], started_at=_r["started_at"], state=_r["state"], finished_at=_r["finished_at"], detail=_r["detail"]), ("activation_id", "watch_id", "alarm_key", "started_at", "state", "finished_at", "detail", ))
 
     async def watchdog_audit(self, *, activation_id: Any) -> WatchdogAudit | None:
@@ -3455,7 +3481,7 @@ CI or a review holds none, and neither does an assignment parked with the direct
         _cur = await self._conn.execute("INSERT INTO goal_loop (watch_id, grade, summary, focus_ledgers, focus_items, graded_at, priority_handoff) VALUES (:watch_id, :grade, :summary, :focus_ledgers, :focus_items, :graded_at, :priority_handoff) ON CONFLICT (watch_id) DO UPDATE SET grade = excluded.grade, summary = excluded.summary, focus_ledgers = excluded.focus_ledgers, focus_items = excluded.focus_items, graded_at = excluded.graded_at, priority_handoff = excluded.priority_handoff;", {"watch_id": watch_id, "grade": grade, "summary": summary, "focus_ledgers": focus_ledgers, "focus_items": focus_items, "graded_at": graded_at, "priority_handoff": priority_handoff})
         return _cur.rowcount
 
-    async def goal_loop(self, *, watch_id: str) -> GoalLoop | None:
+    async def goal_loop(self, *, watch_id: Any) -> GoalLoop | None:
         _cur = await self._conn.execute("SELECT * FROM goal_loop WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return GoalLoop(watch_id=_row["watch_id"], grade=_row["grade"], summary=_row["summary"], focus_ledgers=_row["focus_ledgers"], focus_items=_row["focus_items"], graded_at=_row["graded_at"], priority_handoff=_row["priority_handoff"]) if _row is not None else None
@@ -3474,15 +3500,15 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = await _cur.fetchone()
         return EquivalentReviewPatchRow(head_sha=_row["head_sha"]) if _row is not None else None
 
-    def pipeline_tasks(self, *, watch_id: str) -> AsyncResult[SupervisorTask]:
+    def pipeline_tasks(self, *, watch_id: Any) -> AsyncResult[SupervisorTask]:
         return AsyncResult(self._conn, "SELECT * FROM supervisor_task WHERE watch_id = :watch_id AND (state = 'open' OR task IN (SELECT merged.task FROM supervisor_task AS merged WHERE merged.watch_id = :watch_id AND merged.state = 'merged' ORDER BY merged.closed_at DESC, merged.task DESC LIMIT 20)) ORDER BY state = 'merged', task DESC;", {"watch_id": watch_id}, lambda _r: SupervisorTask(watch_id=_r["watch_id"], task=_r["task"], title=_r["title"], brief=_r["brief"], base=_r["base"], state=_r["state"], detail=_r["detail"], created_at=_r["created_at"], closed_at=_r["closed_at"], pr=_r["pr"], incident_identity=_r["incident_identity"], plan_root_id=_r["plan_root_id"]), ("watch_id", "task", "title", "brief", "base", "state", "detail", "created_at", "closed_at", "pr", "incident_identity", "plan_root_id", ))
 
-    async def pipeline_merged_since(self, *, watch_id: str, since: Any) -> PipelineMergedSinceRow | None:
+    async def pipeline_merged_since(self, *, watch_id: Any, since: Any) -> PipelineMergedSinceRow | None:
         _cur = await self._conn.execute("SELECT COUNT(*) AS total FROM supervisor_task WHERE watch_id = :watch_id AND state = 'merged' AND closed_at >= :since;", {"watch_id": watch_id, "since": since})
         _row = await _cur.fetchone()
         return PipelineMergedSinceRow(total=_row["total"]) if _row is not None else None
 
-    def pipeline_phases(self, *, watch_id: str, item: Any) -> AsyncResult[PipelinePhase]:
+    def pipeline_phases(self, *, watch_id: Any, item: Any) -> AsyncResult[PipelinePhase]:
         return AsyncResult(self._conn, "SELECT * FROM pipeline_phase WHERE watch_id = :watch_id AND item = :item ORDER BY started_at;", {"watch_id": watch_id, "item": item}, lambda _r: PipelinePhase(watch_id=_r["watch_id"], item=_r["item"], phase=_r["phase"], started_at=_r["started_at"], finished_at=_r["finished_at"]), ("watch_id", "item", "phase", "started_at", "finished_at", ))
 
     async def finish_pipeline_wait(self, *, at: Any, watch_id: str, item: str, phase: str) -> int:
@@ -3498,7 +3524,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = await _cur.fetchone()
         return PipelineCurrentQueueRow(waiting_since=_row["waiting_since"]) if _row is not None else None
 
-    def pipeline_rebases(self, *, watch_id: str, span: int) -> AsyncResult[PipelineRebasesRow]:
+    def pipeline_rebases(self, *, watch_id: Any, span: int) -> AsyncResult[PipelineRebasesRow]:
         return AsyncResult(self._conn, "SELECT state, activation_id FROM watch_rebase WHERE watch_id = :watch_id AND span = :span;", {"watch_id": watch_id, "span": span}, lambda _r: PipelineRebasesRow(state=_r["state"], activation_id=_r["activation_id"]), ("state", "activation_id", ))
 
     async def observe_branch_tip(self, *, repo_key: str, branch: str, sha: str, seen_at: str) -> int:
@@ -3509,14 +3535,14 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("UPDATE watch_rebase SET state = 'pending', span = :span, updated_at = :at, detail = '' WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha AND activation_id IS NULL AND (state = 'stale' OR (state = 'cancelled' AND :requested));", {"span": span, "at": at, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha, "requested": requested})
         return _cur.rowcount
 
-    def known_branch_tips(self, *, repo_key: Any, branch: str, watch_id: str, pr: Any) -> AsyncResult[KnownBranchTipsRow]:
+    def known_branch_tips(self, *, repo_key: Any, branch: str, watch_id: Any, pr: Any) -> AsyncResult[KnownBranchTipsRow]:
         return AsyncResult(self._conn, "SELECT sha FROM branch_lineage WHERE repo_key = :repo_key AND branch = :branch UNION SELECT sha FROM supervisor_branch WHERE watch_id = :watch_id AND branch = :branch UNION SELECT sha FROM ledger_ref_head WHERE watch_id = :watch_id AND ref = :branch UNION SELECT sha FROM ledger_commit WHERE watch_id = :watch_id AND ref = :branch UNION SELECT base_sha FROM watch_rebase WHERE watch_id = :watch_id AND pr = :pr UNION SELECT new_head_sha FROM watch_rebase INNER JOIN mend_case ON watch_rebase.watch_id = mend_case.watch_id AND watch_rebase.pr = mend_case.pr AND watch_rebase.activation_id = mend_case.activation_id WHERE watch_rebase.watch_id = :watch_id AND mend_case.branch = :branch AND new_head_sha <> '' UNION SELECT head_sha FROM mend_case WHERE watch_id = :watch_id AND branch = :branch AND head_sha <> '';", {"repo_key": repo_key, "branch": branch, "watch_id": watch_id, "pr": pr}, lambda _r: KnownBranchTipsRow(sha=_r["sha"]), ("sha", ))
 
     async def remember_rebase_fork(self, *, watch_id: str, pr: int, head_sha: str, base_sha: str, fork_sha: str) -> int:
         _cur = await self._conn.execute("INSERT INTO rebase_fork (watch_id, pr, head_sha, base_sha, fork_sha) VALUES (:watch_id, :pr, :head_sha, :base_sha, :fork_sha) ON CONFLICT (watch_id, pr, head_sha, base_sha) DO UPDATE SET fork_sha = excluded.fork_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha, "fork_sha": fork_sha})
         return _cur.rowcount
 
-    async def rebase_fork(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> RebaseForkRow | None:
+    async def rebase_fork(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> RebaseForkRow | None:
         _cur = await self._conn.execute("SELECT fork_sha FROM rebase_fork WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = await _cur.fetchone()
         return RebaseForkRow(fork_sha=_row["fork_sha"]) if _row is not None else None
@@ -3525,7 +3551,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("UPDATE supervisor_task SET base = :base, pr = :pr WHERE watch_id = :watch_id AND state = 'open' AND base = :previous AND (pr = :pr OR (pr IS NULL AND task = :task));", {"base": base, "pr": pr, "watch_id": watch_id, "previous": previous, "task": task})
         return _cur.rowcount
 
-    async def assigned_supervisor_pull(self, *, watch_id: str, pr: Any, base: str) -> AssignedSupervisorPullRow | None:
+    async def assigned_supervisor_pull(self, *, watch_id: Any, pr: Any, base: str) -> AssignedSupervisorPullRow | None:
         _cur = await self._conn.execute("SELECT task FROM supervisor_task WHERE watch_id = :watch_id AND pr = :pr AND base = :base AND state = 'open' LIMIT 1;", {"watch_id": watch_id, "pr": pr, "base": base})
         _row = await _cur.fetchone()
         return AssignedSupervisorPullRow(task=_row["task"]) if _row is not None else None
@@ -3535,7 +3561,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = await _cur.fetchone()
         return LatestLookoutRebaseRow(state=_row["state"], head_sha=_row["head_sha"], base_sha=_row["base_sha"], new_head_sha=_row["new_head_sha"], patch_equivalent=_row["patch_equivalent"], detail=_row["detail"], updated_at=_row["updated_at"]) if _row is not None else None
 
-    async def supervisor_ci_rerun(self, *, watch_id: str, pr: Any, head_sha: Any) -> SupervisorCiRerunRow | None:
+    async def supervisor_ci_rerun(self, *, watch_id: Any, pr: Any, head_sha: Any) -> SupervisorCiRerunRow | None:
         _cur = await self._conn.execute("SELECT run_ids FROM supervisor_ci_rerun WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha})
         _row = await _cur.fetchone()
         return SupervisorCiRerunRow(run_ids=_row["run_ids"]) if _row is not None else None
@@ -3548,7 +3574,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("INSERT OR IGNORE INTO requested_rebase (watch_id, pr, head_sha, base_sha) VALUES (:watch_id, :pr, :head_sha, :base_sha);", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         return _cur.rowcount
 
-    async def rebase_requested(self, *, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> RebaseRequestedRow | None:
+    async def rebase_requested(self, *, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> RebaseRequestedRow | None:
         _cur = await self._conn.execute("SELECT 1 AS requested FROM requested_rebase WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha})
         _row = await _cur.fetchone()
         return RebaseRequestedRow(requested=_row["requested"]) if _row is not None else None
@@ -3563,7 +3589,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = await _cur.fetchone()
         return TrustedRefresh(id=_row["id"], watch_id=_row["watch_id"], target=_row["target"], trusted_ref=_row["trusted_ref"], trusted_sha=_row["trusted_sha"], branch=_row["branch"], base_sha=_row["base_sha"], tree_sha=_row["tree_sha"], conflicts=_row["conflicts"], state=_row["state"], candidate=_row["candidate"], published=_row["published"], pr=_row["pr"], hold_until=_row["hold_until"], detail=_row["detail"], activation_id=_row["activation_id"], slot=_row["slot"], started_at=_row["started_at"], attempt=_row["attempt"], retired_at=_row["retired_at"]) if _row is not None else None
 
-    def trusted_refreshes(self, *, watch_id: str) -> AsyncResult[TrustedRefresh]:
+    def trusted_refreshes(self, *, watch_id: Any) -> AsyncResult[TrustedRefresh]:
         return AsyncResult(self._conn, "SELECT * FROM trusted_refresh WHERE watch_id = :watch_id ORDER BY id;", {"watch_id": watch_id}, lambda _r: TrustedRefresh(id=_r["id"], watch_id=_r["watch_id"], target=_r["target"], trusted_ref=_r["trusted_ref"], trusted_sha=_r["trusted_sha"], branch=_r["branch"], base_sha=_r["base_sha"], tree_sha=_r["tree_sha"], conflicts=_r["conflicts"], state=_r["state"], candidate=_r["candidate"], published=_r["published"], pr=_r["pr"], hold_until=_r["hold_until"], detail=_r["detail"], activation_id=_r["activation_id"], slot=_r["slot"], started_at=_r["started_at"], attempt=_r["attempt"], retired_at=_r["retired_at"]), ("id", "watch_id", "target", "trusted_ref", "trusted_sha", "branch", "base_sha", "tree_sha", "conflicts", "state", "candidate", "published", "pr", "hold_until", "detail", "activation_id", "slot", "started_at", "attempt", "retired_at", ))
 
     async def trusted_refresh_for_activation(self, *, activation_id: Any) -> TrustedRefresh | None:
@@ -3583,12 +3609,12 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("INSERT INTO external_incident (watch_id, incident_key, repair_repo, repair_path, summary, pr, run, head_sha, repair_base) VALUES (:watch_id, :incident_key, :repair_repo, :repair_path, :summary, :pr, :run, :head_sha, :repair_base) ON CONFLICT (watch_id, incident_key, repair_repo, repair_path) DO UPDATE SET pr = CASE WHEN excluded.run > external_incident.run THEN excluded.pr ELSE external_incident.pr END, head_sha = CASE WHEN excluded.run > external_incident.run THEN excluded.head_sha ELSE external_incident.head_sha END, run = MAX(excluded.run, external_incident.run), repair_base = COALESCE(excluded.repair_base, external_incident.repair_base);", {"watch_id": watch_id, "incident_key": incident_key, "repair_repo": repair_repo, "repair_path": repair_path, "summary": summary, "pr": pr, "run": run, "head_sha": head_sha, "repair_base": repair_base})
         return _cur.rowcount
 
-    async def external_incident(self, *, watch_id: str, incident_key: str, repair_repo: str, repair_path: str) -> ExternalIncident | None:
+    async def external_incident(self, *, watch_id: Any, incident_key: str, repair_repo: str, repair_path: str) -> ExternalIncident | None:
         _cur = await self._conn.execute("SELECT * FROM external_incident WHERE watch_id = :watch_id AND incident_key = :incident_key AND repair_repo = :repair_repo AND repair_path = :repair_path;", {"watch_id": watch_id, "incident_key": incident_key, "repair_repo": repair_repo, "repair_path": repair_path})
         _row = await _cur.fetchone()
         return ExternalIncident(id=_row["id"], watch_id=_row["watch_id"], incident_key=_row["incident_key"], repair_repo=_row["repair_repo"], repair_path=_row["repair_path"], summary=_row["summary"], pr=_row["pr"], run=_row["run"], head_sha=_row["head_sha"], repair_base=_row["repair_base"], task=_row["task"]) if _row is not None else None
 
-    def external_incidents(self, *, watch_id: str) -> AsyncResult[ExternalIncident]:
+    def external_incidents(self, *, watch_id: Any) -> AsyncResult[ExternalIncident]:
         return AsyncResult(self._conn, "SELECT * FROM external_incident WHERE watch_id = :watch_id ORDER BY run DESC, id DESC;", {"watch_id": watch_id}, lambda _r: ExternalIncident(id=_r["id"], watch_id=_r["watch_id"], incident_key=_r["incident_key"], repair_repo=_r["repair_repo"], repair_path=_r["repair_path"], summary=_r["summary"], pr=_r["pr"], run=_r["run"], head_sha=_r["head_sha"], repair_base=_r["repair_base"], task=_r["task"]), ("id", "watch_id", "incident_key", "repair_repo", "repair_path", "summary", "pr", "run", "head_sha", "repair_base", "task", ))
 
     async def route_external_incident(self, *, task: int | None, watch_id: str, id: int) -> int:
@@ -3599,12 +3625,12 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("UPDATE supervisor_task SET incident_identity = :identity WHERE watch_id = :watch_id AND task = :task;", {"identity": identity, "watch_id": watch_id, "task": task})
         return _cur.rowcount
 
-    async def open_task_for_incident(self, *, watch_id: str, identity: Any) -> SupervisorTask | None:
+    async def open_task_for_incident(self, *, watch_id: Any, identity: Any) -> SupervisorTask | None:
         _cur = await self._conn.execute("SELECT * FROM supervisor_task WHERE watch_id = :watch_id AND incident_identity = :identity AND state = 'open' ORDER BY task LIMIT 1;", {"watch_id": watch_id, "identity": identity})
         _row = await _cur.fetchone()
         return SupervisorTask(watch_id=_row["watch_id"], task=_row["task"], title=_row["title"], brief=_row["brief"], base=_row["base"], state=_row["state"], detail=_row["detail"], created_at=_row["created_at"], closed_at=_row["closed_at"], pr=_row["pr"], incident_identity=_row["incident_identity"], plan_root_id=_row["plan_root_id"]) if _row is not None else None
 
-    def prime_duty_heads(self, *, watch_id: str, since: Any) -> AsyncResult[PrimeDutyHeadsRow]:
+    def prime_duty_heads(self, *, watch_id: Any, since: Any) -> AsyncResult[PrimeDutyHeadsRow]:
         return AsyncResult(self._conn, "SELECT activation_id FROM supervisor_head WHERE watch_id = :watch_id AND (finished_at IS NULL OR finished_at >= :since) ORDER BY started_at DESC;", {"watch_id": watch_id, "since": since}, lambda _r: PrimeDutyHeadsRow(activation_id=_r["activation_id"]), ("activation_id", ))
 
     async def prime_duty_cursor(self, *, activation_id: Any) -> PrimeDutyCursor | None:
@@ -3612,7 +3638,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = await _cur.fetchone()
         return PrimeDutyCursor(activation_id=_row["activation_id"], watch_id=_row["watch_id"], event_seq=_row["event_seq"], projection=_row["projection"], idle_through=_row["idle_through"]) if _row is not None else None
 
-    def prime_duty_cursors(self, *, watch_id: str) -> AsyncResult[PrimeDutyCursor]:
+    def prime_duty_cursors(self, *, watch_id: Any) -> AsyncResult[PrimeDutyCursor]:
         return AsyncResult(self._conn, "SELECT * FROM prime_duty_cursor WHERE watch_id = :watch_id;", {"watch_id": watch_id}, lambda _r: PrimeDutyCursor(activation_id=_r["activation_id"], watch_id=_r["watch_id"], event_seq=_r["event_seq"], projection=_r["projection"], idle_through=_r["idle_through"]), ("activation_id", "watch_id", "event_seq", "projection", "idle_through", ))
 
     async def save_prime_duty_cursor(self, *, activation_id: str, watch_id: str, event_seq: int, projection: str, idle_through: float | None) -> int:
@@ -3623,10 +3649,10 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("INSERT INTO prime_duty_span (watch_id, activation_id, kind, started, ended, label, reported_s) VALUES (:watch_id, :activation_id, :kind, :started, :ended, :label, :reported_s);", {"watch_id": watch_id, "activation_id": activation_id, "kind": kind, "started": started, "ended": ended, "label": label, "reported_s": reported_s})
         return _cur.rowcount
 
-    def prime_duty_spans(self, *, watch_id: str, since: Any, until: Any) -> AsyncResult[PrimeDutySpansRow]:
+    def prime_duty_spans(self, *, watch_id: Any, since: Any, until: Any) -> AsyncResult[PrimeDutySpansRow]:
         return AsyncResult(self._conn, "SELECT activation_id, kind, started, ended, label, reported_s FROM prime_duty_span WHERE watch_id = :watch_id AND ended >= :since AND started < :until;", {"watch_id": watch_id, "since": since, "until": until}, lambda _r: PrimeDutySpansRow(activation_id=_r["activation_id"], kind=_r["kind"], started=_r["started"], ended=_r["ended"], label=_r["label"], reported_s=_r["reported_s"]), ("activation_id", "kind", "started", "ended", "label", "reported_s", ))
 
-    async def latest_prime_decision(self, *, watch_id: str, source: Any) -> PrimeDecisionSpan | None:
+    async def latest_prime_decision(self, *, watch_id: Any, source: Any) -> PrimeDecisionSpan | None:
         _cur = await self._conn.execute("SELECT * FROM prime_decision_span WHERE watch_id = :watch_id AND source = :source ORDER BY started DESC LIMIT 1;", {"watch_id": watch_id, "source": source})
         _row = await _cur.fetchone()
         return PrimeDecisionSpan(watch_id=_row["watch_id"], source=_row["source"], scope=_row["scope"], kind=_row["kind"], label=_row["label"], since=_row["since"], started=_row["started"], observed=_row["observed"]) if _row is not None else None
@@ -3639,10 +3665,10 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("INSERT INTO prime_decision_span (watch_id, source, scope, kind, label, since, started, observed) VALUES (:watch_id, :source, :scope, :kind, :label, :since, :started, :observed);", {"watch_id": watch_id, "source": source, "scope": scope, "kind": kind, "label": label, "since": since, "started": started, "observed": observed})
         return _cur.rowcount
 
-    def prime_decision_spans(self, *, watch_id: str, since: Any, until: Any) -> AsyncResult[PrimeDecisionSpansRow]:
+    def prime_decision_spans(self, *, watch_id: Any, since: Any, until: Any) -> AsyncResult[PrimeDecisionSpansRow]:
         return AsyncResult(self._conn, "SELECT scope, kind, label, since, started, observed FROM prime_decision_span WHERE watch_id = :watch_id AND observed >= :since AND started < :until;", {"watch_id": watch_id, "since": since, "until": until}, lambda _r: PrimeDecisionSpansRow(scope=_r["scope"], kind=_r["kind"], label=_r["label"], since=_r["since"], started=_r["started"], observed=_r["observed"]), ("scope", "kind", "label", "since", "started", "observed", ))
 
-    async def prime_decision_at(self, *, watch_id: str, source: Any, at: Any) -> PrimeDecisionSpan | None:
+    async def prime_decision_at(self, *, watch_id: Any, source: Any, at: Any) -> PrimeDecisionSpan | None:
         _cur = await self._conn.execute("SELECT * FROM prime_decision_span WHERE watch_id = :watch_id AND source = :source AND started < :at ORDER BY started DESC LIMIT 1;", {"watch_id": watch_id, "source": source, "at": at})
         _row = await _cur.fetchone()
         return PrimeDecisionSpan(watch_id=_row["watch_id"], source=_row["source"], scope=_row["scope"], kind=_row["kind"], label=_row["label"], since=_row["since"], started=_row["started"], observed=_row["observed"]) if _row is not None else None
@@ -3660,10 +3686,10 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _row = await _cur.fetchone()
         return SpareSearch(activation_id=_row["activation_id"], watch_id=_row["watch_id"], item=_row["item"], ref=_row["ref"], head_sha=_row["head_sha"], evidence=_row["evidence"], slot=_row["slot"], started_at=_row["started_at"], finished_at=_row["finished_at"], outcome=_row["outcome"], finding=_row["finding"], task=_row["task"]) if _row is not None else None
 
-    def spare_searches(self, *, watch_id: str) -> AsyncResult[SpareSearch]:
+    def spare_searches(self, *, watch_id: Any) -> AsyncResult[SpareSearch]:
         return AsyncResult(self._conn, "SELECT * FROM spare_search WHERE watch_id = :watch_id ORDER BY started_at DESC;", {"watch_id": watch_id}, lambda _r: SpareSearch(activation_id=_r["activation_id"], watch_id=_r["watch_id"], item=_r["item"], ref=_r["ref"], head_sha=_r["head_sha"], evidence=_r["evidence"], slot=_r["slot"], started_at=_r["started_at"], finished_at=_r["finished_at"], outcome=_r["outcome"], finding=_r["finding"], task=_r["task"]), ("activation_id", "watch_id", "item", "ref", "head_sha", "evidence", "slot", "started_at", "finished_at", "outcome", "finding", "task", ))
 
-    async def running_spare_search(self, *, watch_id: str) -> SpareSearch | None:
+    async def running_spare_search(self, *, watch_id: Any) -> SpareSearch | None:
         _cur = await self._conn.execute("SELECT * FROM spare_search WHERE watch_id = :watch_id AND outcome = 'running';", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return SpareSearch(activation_id=_row["activation_id"], watch_id=_row["watch_id"], item=_row["item"], ref=_row["ref"], head_sha=_row["head_sha"], evidence=_row["evidence"], slot=_row["slot"], started_at=_row["started_at"], finished_at=_row["finished_at"], outcome=_row["outcome"], finding=_row["finding"], task=_row["task"]) if _row is not None else None
@@ -3672,15 +3698,15 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("UPDATE spare_search SET task = :task WHERE activation_id = :activation_id AND watch_id = :watch_id AND outcome = 'slice' AND task IS NULL;", {"task": task, "activation_id": activation_id, "watch_id": watch_id})
         return _cur.rowcount
 
-    def spare_search_efficacy(self, *, now: Any, watch_id: str, since: Any) -> AsyncResult[SpareSearchEfficacyRow]:
+    def spare_search_efficacy(self, *, now: Any, watch_id: Any, since: Any) -> AsyncResult[SpareSearchEfficacyRow]:
         return AsyncResult(self._conn, "SELECT outcome, COUNT(*) AS starts, COUNT(task) AS converted, CAST(SUM(ROUND((JULIANDAY(COALESCE(finished_at, :now)) - JULIANDAY(started_at)) * 86400)) AS INTEGER) AS seconds FROM spare_search WHERE watch_id = :watch_id AND started_at >= :since GROUP BY outcome;", {"now": now, "watch_id": watch_id, "since": since}, lambda _r: SpareSearchEfficacyRow(outcome=_r["outcome"], starts=_r["starts"], converted=_r["converted"], seconds=_r["seconds"]), ("outcome", "starts", "converted", "seconds", ))
 
-    async def working_ref_rebase(self, *, watch_id: str, target: str) -> WorkingRefRebase | None:
+    async def working_ref_rebase(self, *, watch_id: Any, target: str) -> WorkingRefRebase | None:
         _cur = await self._conn.execute("SELECT * FROM working_ref_rebase WHERE watch_id = :watch_id AND target = :target;", {"watch_id": watch_id, "target": target})
         _row = await _cur.fetchone()
         return WorkingRefRebase(watch_id=_row["watch_id"], target=_row["target"], trusted_ref=_row["trusted_ref"], base_sha=_row["base_sha"], trusted_sha=_row["trusted_sha"], state=_row["state"], candidate=_row["candidate"], detail=_row["detail"]) if _row is not None else None
 
-    def working_ref_rebases(self, *, watch_id: str) -> AsyncResult[WorkingRefRebase]:
+    def working_ref_rebases(self, *, watch_id: Any) -> AsyncResult[WorkingRefRebase]:
         return AsyncResult(self._conn, "SELECT * FROM working_ref_rebase WHERE watch_id = :watch_id ORDER BY target;", {"watch_id": watch_id}, lambda _r: WorkingRefRebase(watch_id=_r["watch_id"], target=_r["target"], trusted_ref=_r["trusted_ref"], base_sha=_r["base_sha"], trusted_sha=_r["trusted_sha"], state=_r["state"], candidate=_r["candidate"], detail=_r["detail"]), ("watch_id", "target", "trusted_ref", "base_sha", "trusted_sha", "state", "candidate", "detail", ))
 
     async def queue_working_ref_rebase(self, *, watch_id: str, target: str, trusted_ref: str, base_sha: str, trusted_sha: str) -> int:
@@ -3706,7 +3732,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("INSERT INTO review_merge (watch_id, pr, head_sha, base_ref, observed_at, method, title, opened_at, merged_at) VALUES (:watch_id, :pr, :head_sha, :base_ref, :observed_at, :method, :title, :opened_at, :merged_at) ON CONFLICT (watch_id, pr) DO UPDATE SET title = COALESCE(NULLIF(review_merge.title, ''), excluded.title), opened_at = COALESCE(review_merge.opened_at, excluded.opened_at), merged_at = COALESCE(review_merge.merged_at, excluded.merged_at);", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_ref": base_ref, "observed_at": observed_at, "method": method, "title": title, "opened_at": opened_at, "merged_at": merged_at})
         return _cur.rowcount
 
-    def review_merges(self, *, watch_id: str, limit: Any) -> AsyncResult[ReviewMerge]:
+    def review_merges(self, *, watch_id: Any, limit: Any) -> AsyncResult[ReviewMerge]:
         return AsyncResult(self._conn, "SELECT * FROM review_merge WHERE watch_id = :watch_id ORDER BY observed_at DESC, pr DESC LIMIT :limit;", {"watch_id": watch_id, "limit": limit}, lambda _r: ReviewMerge(watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], observed_at=_r["observed_at"], method=_r["method"], title=_r["title"], opened_at=_r["opened_at"], merged_at=_r["merged_at"]), ("watch_id", "pr", "head_sha", "base_ref", "observed_at", "method", "title", "opened_at", "merged_at", ))
 
     async def insert_review_finding(self, *, repo: str, pr_number: int, head_sha: str, review_id: int, finding_index: int, headline: str, body_text: str, files_json: str, embedding_json: str | None, embedding_space: str | None, recorded_at: str) -> int:
@@ -3730,7 +3756,7 @@ not necessarily from the patch the reviewer saw. Follow only matching patch endp
         _cur = await self._conn.execute("INSERT INTO review_finding_rejection (activation_id, watch_id, repo, pr_number, head_sha, detail_json, recorded_at) VALUES (:activation_id, :watch_id, :repo, :pr_number, :head_sha, :detail_json, :recorded_at) ON CONFLICT (activation_id) DO NOTHING;", {"activation_id": activation_id, "watch_id": watch_id, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "detail_json": detail_json, "recorded_at": recorded_at})
         return _cur.rowcount
 
-    async def pr_status_projection(self, *, watch_id: str, repo: str, pr: Any, head_sha: Any, context: str) -> PrStatusProjection | None:
+    async def pr_status_projection(self, *, watch_id: Any, repo: str, pr: Any, head_sha: Any, context: str) -> PrStatusProjection | None:
         _cur = await self._conn.execute("SELECT * FROM pr_status_projection WHERE watch_id = :watch_id AND repo = :repo AND pr = :pr AND head_sha = :head_sha AND context = :context;", {"watch_id": watch_id, "repo": repo, "pr": pr, "head_sha": head_sha, "context": context})
         _row = await _cur.fetchone()
         return PrStatusProjection(watch_id=_row["watch_id"], repo=_row["repo"], pr=_row["pr"], head_sha=_row["head_sha"], context=_row["context"], state=_row["state"], description=_row["description"], target_url=_row["target_url"], updated_at=_row["updated_at"]) if _row is not None else None
@@ -3766,21 +3792,21 @@ Failed or unfinished attempts may have written the remote; never reopen them her
         _cur = await self._conn.execute("UPDATE auto_rebase SET finished_at = :at, outcome = :outcome, detail = :detail, new_head_sha = :new_head_sha WHERE id = :id;", {"at": at, "outcome": outcome, "detail": detail, "new_head_sha": new_head_sha, "id": id})
         return _cur.rowcount
 
-    def scoreboard_landed(self, *, watch_id: str) -> AsyncResult[ScoreboardLandedRow]:
+    def scoreboard_landed(self, *, watch_id: Any) -> AsyncResult[ScoreboardLandedRow]:
         """Include earlier observations of the same PR when another watch saw the merge more recently;
 the board consolidates those facts before assigning the PR to a window."""
         return AsyncResult(self._conn, "SELECT m.pr, m.title, m.merged_at, m.observed_at, m.opened_at, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = m.watch_id AND h.pr = m.pr) AS first_seen_at FROM review_merge m WHERE m.watch_id = :watch_id;", {"watch_id": watch_id}, lambda _r: ScoreboardLandedRow(pr=_r["pr"], title=_r["title"], merged_at=_r["merged_at"], observed_at=_r["observed_at"], opened_at=_r["opened_at"], first_seen_at=_r["first_seen_at"]), ("pr", "title", "merged_at", "observed_at", "opened_at", "first_seen_at", ))
 
-    def scoreboard_open(self, *, watch_id: str) -> AsyncResult[ScoreboardOpenRow]:
+    def scoreboard_open(self, *, watch_id: Any) -> AsyncResult[ScoreboardOpenRow]:
         """The review watch's in-scope open pull requests: whose turn it is and since when."""
         return AsyncResult(self._conn, "SELECT o.pr, o.title, o.turn, o.reason, o.since, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = o.watch_id AND h.pr = o.pr) AS first_seen_at FROM watch_observation o WHERE o.watch_id = :watch_id AND o.turn NOT IN ('out_of_scope', 'merged');", {"watch_id": watch_id}, lambda _r: ScoreboardOpenRow(pr=_r["pr"], title=_r["title"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], first_seen_at=_r["first_seen_at"]), ("pr", "title", "turn", "reason", "since", "first_seen_at", ))
 
-    def scoreboard_reviews(self, *, watch_id: str) -> AsyncResult[ScoreboardReviewsRow]:
+    def scoreboard_reviews(self, *, watch_id: Any) -> AsyncResult[ScoreboardReviewsRow]:
         """Only published verdicts count: workflow reviewer cases are reports, not separate rounds.
 Older workflow publications have no recorded timestamp; they still count as rounds."""
         return AsyncResult(self._conn, "WITH published AS (SELECT pr, activation_id AS id, review_id, verdict, finished_at AS published_at FROM watch_case WHERE watch_id = :watch_id AND state = 'posted' UNION ALL SELECT pr, id, json_extract(result_json, '$.review_id'), json_extract(result_json, '$.verdict'), json_extract(result_json, '$.published_at') FROM workflow_run WHERE watch_id = :watch_id AND state = 'posted') SELECT p.*, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = :watch_id AND h.pr = p.pr) AS first_seen_at FROM published p WHERE p.verdict IN ('approve', 'request_changes');", {"watch_id": watch_id}, lambda _r: ScoreboardReviewsRow(pr=_r["pr"], id=_r["id"], review_id=_r["review_id"], verdict=_r["verdict"], published_at=_r["published_at"], first_seen_at=_r["first_seen_at"]), ("pr", "id", "review_id", "verdict", "published_at", "first_seen_at", ))
 
-    async def scoreboard_watch_start(self, *, watch_id: str) -> ScoreboardWatchStartRow | None:
+    async def scoreboard_watch_start(self, *, watch_id: Any) -> ScoreboardWatchStartRow | None:
         """When the watch first saw anything: pull requests it found already open then have no true opening time."""
         _cur = await self._conn.execute("SELECT MIN(first_seen_at) AS first_seen_at FROM watch_head WHERE watch_id = :watch_id;", {"watch_id": watch_id})
         _row = await _cur.fetchone()
@@ -3790,14 +3816,14 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = await self._conn.execute("UPDATE auto_rebase SET approval_handoff_json = :handoff WHERE id = :id AND outcome = 'rebased';", {"handoff": handoff, "id": id})
         return _cur.rowcount
 
-    def auto_rebase_review_handoffs(self, *, repo: str, watch_id: str, pr: Any, head_sha: Any, base_sha: str) -> AsyncResult[AutoRebase]:
+    def auto_rebase_review_handoffs(self, *, repo: str, watch_id: Any, pr: Any, head_sha: Any, base_sha: str) -> AsyncResult[AutoRebase]:
         return AsyncResult(self._conn, "SELECT * FROM auto_rebase WHERE repo = :repo AND watch_id = :watch_id AND pr = :pr AND new_head_sha = :head_sha AND base_sha = :base_sha AND outcome = 'rebased' AND approval_handoff_json IS NOT NULL;", {"repo": repo, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_sha": base_sha}, lambda _r: AutoRebase(id=_r["id"], repo=_r["repo"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_sha=_r["base_sha"], attempted_at=_r["attempted_at"], finished_at=_r["finished_at"], outcome=_r["outcome"], detail=_r["detail"], new_head_sha=_r["new_head_sha"], approval_handoff_json=_r["approval_handoff_json"], base_ref=_r["base_ref"], push_started=_r["push_started"]), ("id", "repo", "watch_id", "pr", "head_sha", "base_sha", "attempted_at", "finished_at", "outcome", "detail", "new_head_sha", "approval_handoff_json", "base_ref", "push_started", ))
 
     async def insert_scout_request(self, *, watch_id: str, question: str, paths: str, item: str | None, ref: str, plan_root_id: str | None, queued_at: str) -> int | None:
         _cur = await self._conn.execute("INSERT INTO scout_request (watch_id, question, paths, item, ref, plan_root_id, queued_at) VALUES (:watch_id, :question, :paths, :item, :ref, :plan_root_id, :queued_at);", {"watch_id": watch_id, "question": question, "paths": paths, "item": item, "ref": ref, "plan_root_id": plan_root_id, "queued_at": queued_at})
         return _cur.lastrowid
 
-    async def outstanding_scout(self, *, watch_id: str) -> ScoutRequest | None:
+    async def outstanding_scout(self, *, watch_id: Any) -> ScoutRequest | None:
         _cur = await self._conn.execute("SELECT * FROM scout_request WHERE watch_id = :watch_id AND outcome IN ('queued', 'running');", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return ScoutRequest(id=_row["id"], watch_id=_row["watch_id"], question=_row["question"], paths=_row["paths"], item=_row["item"], ref=_row["ref"], plan_root_id=_row["plan_root_id"], queued_at=_row["queued_at"], activation_id=_row["activation_id"], head_sha=_row["head_sha"], slot=_row["slot"], started_at=_row["started_at"], finished_at=_row["finished_at"], outcome=_row["outcome"]) if _row is not None else None
@@ -3819,7 +3845,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = await self._conn.execute("INSERT INTO watchdog_handoff (watch_id, alarm_key, queued_at, dossier) VALUES (:watch_id, :alarm_key, :queued_at, :dossier) ON CONFLICT (watch_id, alarm_key) DO UPDATE SET dossier = excluded.dossier;", {"watch_id": watch_id, "alarm_key": alarm_key, "queued_at": queued_at, "dossier": dossier})
         return _cur.rowcount
 
-    async def next_watchdog_handoff(self, *, watch_id: str) -> WatchdogHandoff | None:
+    async def next_watchdog_handoff(self, *, watch_id: Any) -> WatchdogHandoff | None:
         _cur = await self._conn.execute("SELECT * FROM watchdog_handoff WHERE watch_id = :watch_id ORDER BY queued_at, alarm_key LIMIT 1;", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return WatchdogHandoff(watch_id=_row["watch_id"], alarm_key=_row["alarm_key"], queued_at=_row["queued_at"], dossier=_row["dossier"]) if _row is not None else None
@@ -3855,13 +3881,13 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = await _cur.fetchone()
         return FeedWatermarkRow(trace_id=_row["trace_id"], transition_id=_row["transition_id"]) if _row is not None else None
 
-    async def feed_sweep_traces(self, *, watch_id: str, trace_id: Any) -> FeedSweepTracesRow | None:
+    async def feed_sweep_traces(self, *, watch_id: Any, trace_id: Any) -> FeedSweepTracesRow | None:
         """Keep replay receipts linked to their sweep, but requests are not activity by themselves."""
         _cur = await self._conn.execute("SELECT MIN(id) AS first_trace, MAX(id) AS last_trace, MAX(chart NOT IN ('supervisor_follow', 'review_reactor')) AS has_activity FROM decision_chart_trace WHERE watch_id = :watch_id AND id > :trace_id;", {"watch_id": watch_id, "trace_id": trace_id})
         _row = await _cur.fetchone()
         return FeedSweepTracesRow(first_trace=_row["first_trace"], last_trace=_row["last_trace"], has_activity=_row["has_activity"]) if _row is not None else None
 
-    async def feed_sweep_changed(self, *, watch_id: str, transition_id: Any) -> FeedSweepChangedRow | None:
+    async def feed_sweep_changed(self, *, watch_id: Any, transition_id: Any) -> FeedSweepChangedRow | None:
         _cur = await self._conn.execute("SELECT 1 AS changed FROM state_transition_event WHERE watch_id = :watch_id AND id > :transition_id LIMIT 1;", {"watch_id": watch_id, "transition_id": transition_id})
         _row = await _cur.fetchone()
         return FeedSweepChangedRow(changed=_row["changed"]) if _row is not None else None
@@ -3881,7 +3907,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = await _cur.fetchone()
         return ActivePullHoldRow(held=_row["held"]) if _row is not None else None
 
-    async def open_state_transition(self, *, watch_id: str, chart: str, entity_key: str) -> OpenStateTransitionRow | None:
+    async def open_state_transition(self, *, watch_id: Any, chart: str, entity_key: str) -> OpenStateTransitionRow | None:
         _cur = await self._conn.execute("SELECT id, to_state, started_at FROM state_transition_event WHERE watch_id = :watch_id AND chart = :chart AND entity_key = :entity_key AND ended_at IS NULL ORDER BY id DESC LIMIT 1;", {"watch_id": watch_id, "chart": chart, "entity_key": entity_key})
         _row = await _cur.fetchone()
         return OpenStateTransitionRow(id=_row["id"], to_state=_row["to_state"], started_at=_row["started_at"]) if _row is not None else None
@@ -3894,14 +3920,14 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = await self._conn.execute("INSERT INTO state_transition_event (watch_id, chart, entity_key, from_state, event, to_state, tier, model_ref, started_at, ended_at, duration_s) VALUES (:watch_id, :chart, :entity_key, :from_state, :event, :to_state, :tier, :model_ref, :started_at, :ended_at, :duration_s);", {"watch_id": watch_id, "chart": chart, "entity_key": entity_key, "from_state": from_state, "event": event, "to_state": to_state, "tier": tier, "model_ref": model_ref, "started_at": started_at, "ended_at": ended_at, "duration_s": duration_s})
         return _cur.lastrowid
 
-    def state_transitions(self, *, watch_id: str, since: Any) -> AsyncResult[StateTransitionEvent]:
+    def state_transitions(self, *, watch_id: Any, since: Any) -> AsyncResult[StateTransitionEvent]:
         return AsyncResult(self._conn, "SELECT id, watch_id, chart, entity_key, from_state, event, to_state, tier, model_ref, started_at, ended_at, duration_s FROM state_transition_event WHERE watch_id = :watch_id AND (:since IS NULL OR started_at >= :since OR ended_at IS NULL) ORDER BY id;", {"watch_id": watch_id, "since": since}, lambda _r: StateTransitionEvent(id=_r["id"], watch_id=_r["watch_id"], chart=_r["chart"], entity_key=_r["entity_key"], from_state=_r["from_state"], event=_r["event"], to_state=_r["to_state"], tier=_r["tier"], model_ref=_r["model_ref"], started_at=_r["started_at"], ended_at=_r["ended_at"], duration_s=_r["duration_s"]), ("id", "watch_id", "chart", "entity_key", "from_state", "event", "to_state", "tier", "model_ref", "started_at", "ended_at", "duration_s", ))
 
     async def insert_task_slice(self, *, watch_id: str, task: int, item: str, row_label: str, base_ref: str) -> int:
         _cur = await self._conn.execute("INSERT OR IGNORE INTO supervisor_task_slice (watch_id, task, item, row_label, base_ref) VALUES (:watch_id, :task, :item, :row_label, :base_ref);", {"watch_id": watch_id, "task": task, "item": item, "row_label": row_label, "base_ref": base_ref})
         return _cur.rowcount
 
-    def open_task_slices(self, *, watch_id: str) -> AsyncResult[OpenTaskSlicesRow]:
+    def open_task_slices(self, *, watch_id: Any) -> AsyncResult[OpenTaskSlicesRow]:
         return AsyncResult(self._conn, "SELECT s.watch_id, s.task, s.item, s.row_label, s.base_ref, t.pr, t.title FROM supervisor_task_slice AS s INNER JOIN supervisor_task AS t ON s.watch_id = t.watch_id AND s.task = t.task WHERE s.watch_id = :watch_id AND t.state = 'open' ORDER BY s.task, s.item, s.row_label;", {"watch_id": watch_id}, lambda _r: OpenTaskSlicesRow(watch_id=_r["watch_id"], task=_r["task"], item=_r["item"], row_label=_r["row_label"], base_ref=_r["base_ref"], pr=_r["pr"], title=_r["title"]), ("watch_id", "task", "item", "row_label", "base_ref", "pr", "title", ))
 
     def all_open_task_slices(self) -> AsyncResult[AllOpenTaskSlicesRow]:
@@ -3914,7 +3940,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = await self._conn.execute("INSERT INTO ledger_row_exemption (watch_id, ref, ledger_name, row_label, consultation_id, reason, created_at) VALUES (:watch_id, :ref, :ledger_name, :row_label, :consultation_id, :reason, :created_at) ON CONFLICT (watch_id, ref, ledger_name, row_label) DO UPDATE SET consultation_id = excluded.consultation_id, reason = excluded.reason, created_at = excluded.created_at;", {"watch_id": watch_id, "ref": ref, "ledger_name": ledger_name, "row_label": row_label, "consultation_id": consultation_id, "reason": reason, "created_at": created_at})
         return _cur.rowcount
 
-    def ledger_row_exemptions(self, *, watch_id: str) -> AsyncResult[LedgerRowExemptionsRow]:
+    def ledger_row_exemptions(self, *, watch_id: Any) -> AsyncResult[LedgerRowExemptionsRow]:
         return AsyncResult(self._conn, "SELECT ref, ledger_name, row_label, consultation_id, reason, created_at FROM ledger_row_exemption WHERE watch_id = :watch_id ORDER BY ref, ledger_name, row_label;", {"watch_id": watch_id}, lambda _r: LedgerRowExemptionsRow(ref=_r["ref"], ledger_name=_r["ledger_name"], row_label=_r["row_label"], consultation_id=_r["consultation_id"], reason=_r["reason"], created_at=_r["created_at"]), ("ref", "ledger_name", "row_label", "consultation_id", "reason", "created_at", ))
 
     async def convert_spare_search_finding(self, *, task: int | None, activation_id: str, watch_id: str) -> int:
@@ -3966,7 +3992,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = await _cur.fetchone()
         return ReplayObservationCoverageRow(total=_row["total"], replayable=_row["replayable"]) if _row is not None else None
 
-    async def latest_decision_trace(self, *, watch_id: str, chart: str, entity_key: str, phase: str) -> LatestDecisionTraceRow | None:
+    async def latest_decision_trace(self, *, watch_id: Any, chart: str, entity_key: str, phase: str) -> LatestDecisionTraceRow | None:
         _cur = await self._conn.execute("SELECT revision, digest, path, exit_kind, effect, observed_at, observation_json FROM decision_chart_trace WHERE watch_id = :watch_id AND chart = :chart AND entity_key = :entity_key AND phase = :phase ORDER BY id DESC LIMIT 1;", {"watch_id": watch_id, "chart": chart, "entity_key": entity_key, "phase": phase})
         _row = await _cur.fetchone()
         return LatestDecisionTraceRow(revision=_row["revision"], digest=_row["digest"], path=_row["path"], exit_kind=_row["exit_kind"], effect=_row["effect"], observed_at=_row["observed_at"], observation_json=_row["observation_json"]) if _row is not None else None
@@ -3986,7 +4012,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = await _cur.fetchone()
         return OplogHasDecisionTracesRow(present=_row["present"]) if _row is not None else None
 
-    def review_continuation_receipts(self, *, watch_id: str, entity_key: str) -> AsyncResult[ReviewContinuationReceiptsRow]:
+    def review_continuation_receipts(self, *, watch_id: Any, entity_key: str) -> AsyncResult[ReviewContinuationReceiptsRow]:
         return AsyncResult(self._conn, "SELECT t.phase, t.chart, t.observed_at, t.observation_json, d.definition_json FROM decision_chart_trace AS t JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest WHERE t.watch_id = :watch_id AND t.entity_key = :entity_key AND t.observation_json IS NOT NULL AND (t.chart = 'review_continuation' OR (t.chart = 'review_publication' AND t.phase IN ('plan', 'settle')) OR json_extract(t.observation_json, '$.decision_slot') = 'landing') ORDER BY t.id;", {"watch_id": watch_id, "entity_key": entity_key}, lambda _r: ReviewContinuationReceiptsRow(phase=_r["phase"], chart=_r["chart"], observed_at=_r["observed_at"], observation_json=_r["observation_json"], definition_json=_r["definition_json"]), ("phase", "chart", "observed_at", "observation_json", "definition_json", ))
 
     async def timer_checkpoint(self, *, scope: str, source_name: str) -> TimerCheckpointRow | None:
@@ -4010,13 +4036,13 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _row = await _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
 
-    def workflow_matching_runs(self, *, watch_id: str, pr: Any, head_sha: Any, base_ref: Any) -> AsyncResult[WorkflowRun]:
+    def workflow_matching_runs(self, *, watch_id: Any, pr: Any, head_sha: Any, base_ref: Any) -> AsyncResult[WorkflowRun]:
         return AsyncResult(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_ref = :base_ref AND state <> 'stale' ORDER BY rowid DESC;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_ref": base_ref}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ))
 
-    def live_workflow_runs(self, *, watch_id: str) -> AsyncResult[WorkflowRun]:
+    def live_workflow_runs(self, *, watch_id: Any) -> AsyncResult[WorkflowRun]:
         return AsyncResult(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND state IN ('running', 'held');", {"watch_id": watch_id}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ))
 
-    async def workflow_replay_clock(self, *, watch_id: str) -> WorkflowReplayClockRow | None:
+    async def workflow_replay_clock(self, *, watch_id: Any) -> WorkflowReplayClockRow | None:
         _cur = await self._conn.execute("SELECT MIN(COALESCE(next_replay_at, '')) AS next_at FROM workflow_run WHERE watch_id = :watch_id AND state IN ('running', 'held');", {"watch_id": watch_id})
         _row = await _cur.fetchone()
         return WorkflowReplayClockRow(next_at=_row["next_at"]) if _row is not None else None
@@ -4029,7 +4055,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = await self._conn.execute("UPDATE workflow_run SET next_replay_at = :next_replay_at WHERE id = :id AND state IN ('running', 'held');", {"next_replay_at": next_replay_at, "id": id})
         return _cur.rowcount
 
-    async def last_reviewed_workflow(self, *, watch_id: str, pr: Any) -> WorkflowRun | None:
+    async def last_reviewed_workflow(self, *, watch_id: Any, pr: Any) -> WorkflowRun | None:
         _cur = await self._conn.execute("SELECT * FROM workflow_run WHERE watch_id = :watch_id AND pr = :pr AND state = 'posted' ORDER BY rowid DESC LIMIT 1;", {"watch_id": watch_id, "pr": pr})
         _row = await _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
@@ -4070,7 +4096,7 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = await self._conn.execute("INSERT INTO workflow_future (run_id, future_key, request_hash, activation_id) VALUES (:run_id, :future_key, :request_hash, :activation_id);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "activation_id": activation_id})
         return _cur.rowcount
 
-    def ordinary_review_cases(self, *, watch_id: str, pr: Any, head_sha: Any) -> AsyncResult[WatchCase]:
+    def ordinary_review_cases(self, *, watch_id: Any, pr: Any, head_sha: Any) -> AsyncResult[WatchCase]:
         return AsyncResult(self._conn, "SELECT c.* FROM watch_case AS c WHERE c.watch_id = :watch_id AND c.pr = :pr AND c.head_sha = :head_sha AND c.state <> 'retired' AND NOT EXISTS (SELECT 1 FROM workflow_future AS f WHERE f.activation_id = c.activation_id) ORDER BY c.attempt;", {"watch_id": watch_id, "pr": pr, "head_sha": head_sha}, lambda _r: WatchCase(activation_id=_r["activation_id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], attempt=_r["attempt"], slot=_r["slot"], state=_r["state"], verdict=_r["verdict"], review_id=_r["review_id"], review_url=_r["review_url"], detail=_r["detail"], started_at=_r["started_at"], finished_at=_r["finished_at"], patch_base_sha=_r["patch_base_sha"], pr_detail=_r["pr_detail"]), ("activation_id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "attempt", "slot", "state", "verdict", "review_id", "review_url", "detail", "started_at", "finished_at", "patch_base_sha", "pr_detail", ))
 
     async def stale_failed_workflow_revision(self, *, watch_id: str, pr: int, manifest_id: str) -> int:
@@ -4081,10 +4107,10 @@ Older workflow publications have no recorded timestamp; they still count as roun
         _cur = await self._conn.execute("UPDATE workflow_run SET state = 'stale' WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld', 'dry_run');", {"watch_id": watch_id, "pr": pr})
         return _cur.rowcount
 
-    def live_acceptance_decisions(self, *, watch_id: str) -> AsyncResult[WorkflowRun]:
+    def live_acceptance_decisions(self, *, watch_id: Any) -> AsyncResult[WorkflowRun]:
         return AsyncResult(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND state = 'needs_decision' AND json_extract(result_json, '$.consultation_id') IS NOT NULL;", {"watch_id": watch_id}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ))
 
-    def acceptance_decision_runs(self, *, watch_id: str, pr: Any) -> AsyncResult[WorkflowRun]:
+    def acceptance_decision_runs(self, *, watch_id: Any, pr: Any) -> AsyncResult[WorkflowRun]:
         return AsyncResult(self._conn, "SELECT * FROM workflow_run WHERE watch_id = :watch_id AND pr = :pr AND state IN ('needs_decision', 'stale') AND json_extract(result_json, '$.consultation_id') IS NOT NULL ORDER BY rowid DESC;", {"watch_id": watch_id, "pr": pr}, lambda _r: WorkflowRun(id=_r["id"], watch_id=_r["watch_id"], pr=_r["pr"], head_sha=_r["head_sha"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], manifest_id=_r["manifest_id"], event_json=_r["event_json"], state=_r["state"], result_json=_r["result_json"], flow_key=_r["flow_key"], supersession_group=_r["supersession_group"], next_replay_at=_r["next_replay_at"]), ("id", "watch_id", "pr", "head_sha", "base_ref", "base_sha", "manifest_id", "event_json", "state", "result_json", "flow_key", "supersession_group", "next_replay_at", ))
 
     async def retire_workflow(self, *, id: str) -> int:
