@@ -120,7 +120,7 @@ def validate_instance(instance_root: Path, *, since: str = "2026-11-28T00:00:00+
         w_cases = dq.oplog_watch_cases(since=since).fetchall()
         m_cases = dq.oplog_mend_cases(since=since).fetchall()
         rebases = dq.oplog_watch_rebases(since=since).fetchall()
-        tasks = dq.oplog_supervisor_tasks().fetchall()
+        tasks = dq.oplog_dispatch_tasks().fetchall()
         samples = dq.oplog_ledger_samples().fetchall()
         res_events = dq.oplog_resource_events().fetchall()
         live_acts = {r.activation_id for r in dq.oplog_running_activations().fetchall()}

@@ -66,13 +66,14 @@ class WatchStore:
         self.db = db
         self.q = Queries(db)
         if migrate:
-            self.q.migrate()
+            with db:
+                self.q.migrate()
         self.mailbox = Mailbox(db, migrate=migrate)
         self.mends = MendCases(self)
 
     def _branch_owners(self, web: Any, repo_key: str, project: str, branch: str) -> set[str]:
         candidates = set()
-        for row in self.q.supervisor_branch_owners(branch=branch):
+        for row in self.q.dispatch_branch_owners(branch=branch):
             job = web.job(row.watch_id)
             if job and job["state"] != "archived" and web.job_repository(row.watch_id) == (
                 repo_key.removesuffix(f"/{project}"), project,
@@ -582,7 +583,7 @@ class WatchStore:
         """Tell whoever asked for a review what became of it, once for each thing there is to say."""
         with self.db:
             if text != request.told:
-                self.q.insert_supervisor_event(
+                self.q.insert_dispatch_event(
                     watch_id=request.requester,
                     at=_stamp(now),
                     text=text[:4000],
@@ -765,7 +766,7 @@ class WatchStore:
 
     def supervisor_usage(self, watch_id: str) -> dict[str, int]:
         usage = dict.fromkeys(SUPERVISOR_BUCKETS, 0)
-        usage.update((row.bucket, row.used) for row in self.q.supervisor_allocation_usage(watch_id=watch_id).fetchall())
+        usage.update((row.bucket, row.used) for row in self.q.dispatch_allocation_usage(watch_id=watch_id).fetchall())
         return usage
 
     def status(self, watch_id: str, *, limit: int = 50) -> dict[str, Any]:
@@ -786,10 +787,10 @@ class WatchStore:
             "agents": ResourceAudit(self, watch_id).agents(),
             "tickets": [asdict(item) for item in self.q.ticket_observations(watch_id=watch_id).fetchall()],
             # A supervisor's own: its heads, branches, the supervisors under it, and what it was told.
-            "heads": [asdict(item) for item in self.q.supervisor_heads(watch_id=watch_id).fetchall()],
-            "branches": [asdict(item) for item in self.q.supervisor_branches(watch_id=watch_id).fetchall()],
-            "children": [asdict(item) for item in self.q.supervisor_children(watch_id=watch_id).fetchall()],
-            "events": [asdict(item) for item in self.q.supervisor_events(watch_id=watch_id).fetchall()][-limit:],
+            "heads": [asdict(item) for item in self.q.dispatch_heads(watch_id=watch_id).fetchall()],
+            "branches": [asdict(item) for item in self.q.dispatch_branches(watch_id=watch_id).fetchall()],
+            "children": [asdict(item) for item in self.q.dispatch_children(watch_id=watch_id).fetchall()],
+            "events": [asdict(item) for item in self.q.dispatch_events(watch_id=watch_id).fetchall()][-limit:],
         }
 
 

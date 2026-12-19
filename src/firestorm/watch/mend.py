@@ -337,7 +337,7 @@ class Mending:
                     triage = replace(triage, target_failures_only=False)
                 triage = self._attribute_ci(snapshot, triage)
                 self._ci_triage[key] = triage
-                reran = self.service.store.q.supervisor_ci_rerun(
+                reran = self.service.store.q.dispatch_ci_rerun(
                     watch_id=config.id, pr=pr.number, head_sha=pr.head_sha,
                 ) is not None
                 pulls[i] = replace(pr, ci=triage, ci_rerun=reran)
@@ -378,7 +378,7 @@ class Mending:
         ):
             return "stale_or_held", 0
         with self.service.store.db:
-            reserved = self.service.store.q.reserve_supervisor_ci_rerun(
+            reserved = self.service.store.q.reserve_dispatch_ci_rerun(
                 watch_id=config.id,
                 pr=pr.number,
                 head_sha=pr.head_sha,
@@ -599,7 +599,7 @@ class Mending:
         context = self._context(span, name, trunk_sha, judged_sha, branch_sha=self.checkout.remote_branch(name))
         attempt = len(self.cases.for_span(config.id, span.id)) + 1
         activation_id = self.service.activation_id("mn", span.id, trunk_sha, attempt)
-        task = self.cases.q.supervisor_task(watch_id=config.id, task=span.id) if config.kind == SUPERVISE else None
+        task = self.cases.q.dispatch_task(watch_id=config.id, task=span.id) if config.kind == SUPERVISE else None
         reason = await self.service.launch(
             activation_id=activation_id,
             task_ref=f"span:{span.id}@{trunk_sha}",
@@ -636,7 +636,7 @@ class Mending:
         config = self.config
         root = self.service.web_store.envelopes.pull_root(config.repo_key, config.repo, pr)
         if root is None and config.kind == SUPERVISE:
-            task = self.cases.q.supervisor_task(watch_id=config.id, task=span.id)
+            task = self.cases.q.dispatch_task(watch_id=config.id, task=span.id)
             root = task.plan_root_id if task else None
         return root
 

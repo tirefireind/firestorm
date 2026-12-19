@@ -523,7 +523,7 @@ class SpareSearches:
             if len(text) > SCOUT_WAKE_LIMIT:
                 marker = "\n[Scout answer truncated]"
                 text = text[: SCOUT_WAKE_LIMIT - len(marker)].rstrip() + marker
-            tx.insert_supervisor_event(
+            tx.insert_dispatch_event(
                 watch_id=self.job, at=now.isoformat(), text=text, ambient=0, plan_root_id=scout.plan_root_id
             )
         self.service.web_store.submit_watch_trigger(self.job, source="scout", reason=f"scout {scout.id} {state}")
@@ -590,7 +590,7 @@ class SpareSearches:
                 activation_id=case.activation_id, outcome=outcome, finding=detail, finished_at=now.isoformat()
             )
             if detail:
-                tx.insert_supervisor_event(
+                tx.insert_dispatch_event(
                     watch_id=self.job, at=now.isoformat(), text=detail, ambient=0, plan_root_id=None
                 )
         return await self.service.close(case.activation_id, outcome, now, detail=detail)

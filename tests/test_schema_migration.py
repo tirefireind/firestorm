@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from job_fixtures import add_job
 
+from firestorm import _watch_queries
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops.migrate import migrate_databases
 from firestorm.store import Store
@@ -72,6 +73,135 @@ def test_managed_migration_rekeys_legacy_repair_receipts(tmp_path: Path) -> None
             ("owner/repo", 42, "publication-a", ""),
             ("owner/repo", 42, "publication-a", "refused-command"),
         ]
+
+
+_DISPATCH_CUTOVER = "migration_0055_dispatch_bookkeeping"
+_STAMP = "2026-12-18T10:00:00+00:00"
+_DISPATCH_ROWS = {
+    "head": ("head-activation", "watch-a", "running", "root", "head details", _STAMP, None, "goal"),
+    "task": ("watch-a", 7, "title", "brief", "trunk", "open", "task details", _STAMP, None, 42, "incident", "plan"),
+    "branch": ("watch-a", "work", "trunk", "branch-sha", _STAMP),
+    "event": ("watch-a", 9, _STAMP, "task dispatched", None, 1, "plan"),
+    "pull": ("watch-a", 42, "pull-signature"),
+    "child": ("watch-a", "child-a", _STAMP, "running"),
+    "task_test_policy": ("watch-a", 7),
+    "task_slice": ("watch-a", 7, "build", "//pkg:test", "trunk"),
+    "ci_rerun": ("watch-a", 42, "head-a", "[99]", "stuck check", _STAMP),
+}
+
+
+def _seed_dispatch(path: Path, prefix: str) -> None:
+    with closing(sqlite3.connect(path)) as db, db:
+        for suffix, values in _DISPATCH_ROWS.items():
+            marks = ", ".join("?" for _ in values)
+            db.execute(f"INSERT INTO {prefix}_{suffix} VALUES ({marks})", values)
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgraded"])
+def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
+    web_path = tmp_path / "web.sqlite3"
+    dispatch_path = tmp_path / "dispatch.sqlite3"
+    if legacy:
+        # Apply the real historical migrations, stopping at the previous release.
+        with monkeypatch.context() as m:
+            m.setattr(
+                _watch_queries,
+                "_MIGRATIONS",
+                [entry for entry in _watch_queries._MIGRATIONS if entry[0] < _DISPATCH_CUTOVER],
+            )
+            migrate_databases(tmp_path, web_path)
+        _seed_dispatch(dispatch_path, "supervisor")
+        with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks dispatch_head"):
+            DispatchStore(dispatch_path, migrate=False)
+
+        # Interrupt after the copy, at the migration receipt. Neither can become durable alone.
+        migrate = _watch_queries.Queries.migrate
+
+        def interrupt_receipt(self):
+            def authorize(action, table, *_):
+                if action == sqlite3.SQLITE_INSERT and table == "anosqlc_migration":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            self._conn.set_authorizer(authorize)
+            try:
+                return migrate(self)
+            finally:
+                self._conn.set_authorizer(None)
+
+        with monkeypatch.context() as m:
+            m.setattr(_watch_queries.Queries, "migrate", interrupt_receipt)
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                migrate_databases(tmp_path, web_path)
+        with closing(sqlite3.connect(dispatch_path)) as db:
+            assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'dispatch_head'").fetchone()
+            assert not db.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_DISPATCH_CUTOVER,)).fetchone()
+            for suffix, values in _DISPATCH_ROWS.items():
+                assert db.execute(f"SELECT * FROM supervisor_{suffix}").fetchall() == [values]
+
+    migrate_databases(tmp_path, web_path)
+    if not legacy:
+        _seed_dispatch(dispatch_path, "dispatch")
+
+    dispatch = DispatchStore(dispatch_path, migrate=False)
+    job = {"watch_id": "watch-a"}
+    receipt = dict(**job, pr=42, head_sha="head-a")
+    with closing(dispatch.db) as db, db:
+        q = dispatch.watches.q
+        for suffix, values in _DISPATCH_ROWS.items():
+            for prefix in ("dispatch", "supervisor"):
+                assert [tuple(row) for row in db.execute(f"SELECT * FROM {prefix}_{suffix}")] == [values]
+        assert q.dispatch_head(activation_id="head-activation").session_root == "root"
+        assert [row.watch_id for row in q.watches_needing_recovery()] == ["watch-a"]
+        q.finish_dispatch_head(activation_id="head-activation", state="finished", detail="done", finished_at=_STAMP)
+        assert not q.watches_needing_recovery().fetchone()
+        assert q.dispatch_task(**job, task=7).allow_new_tests
+        assert q.open_task_slices(**job).fetchone().row_label == "//pkg:test"
+        assert q.undelivered_dispatch_events(**job).fetchone().seq == 9
+        assert q.dispatch_ci_rerun(**receipt).run_ids == "[99]"
+        reservation = dict(run_ids="[100]", reason="retry", created_at=_STAMP)
+        assert q.reserve_dispatch_ci_rerun(**receipt, **reservation) == 0
+        assert q.reserve_dispatch_ci_rerun(**(receipt | {"head_sha": "head-b"}), **reservation) == 1
+        task = dict(**job, task=8, title="next", brief="", base="trunk", created_at=_STAMP, pr=None, plan_root_id=None)
+        q.insert_dispatch_task(**task)
+        q.insert_dispatch_task(**(task | {"task": 9}))  # empty incident identities are not constrained
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+            q.mark_task_incident(**job, task=8, identity="incident")
+        q.close_dispatch_task(**job, task=7, state="closed", detail="closed", closed_at=_STAMP)
+        q.mark_task_incident(**job, task=8, identity="incident")  # closed tasks release the identity
+        db.execute("DELETE FROM dispatch_task WHERE watch_id = 'watch-a' AND task = 7")
+        for prefix in ("dispatch", "supervisor"):
+            assert not db.execute(f"SELECT 1 FROM {prefix}_task_test_policy").fetchone()
+        # An older writer can upsert an existing row, not just insert a new receipt.
+        db.execute(
+            "INSERT INTO supervisor_pull VALUES ('watch-a', 42, 'updated') "
+            "ON CONFLICT (watch_id, pr) DO UPDATE SET signature = excluded.signature"
+        )
+        assert db.execute("SELECT signature FROM dispatch_pull").fetchone()[0] == "updated"
+        q.allow_dispatch_task_tests(**job, task=9)
+        db.execute("DELETE FROM supervisor_task WHERE watch_id = 'watch-a' AND task = 9")
+        assert q.dispatch_task(**job, task=9) is None
+        for prefix in ("dispatch", "supervisor"):
+            assert not db.execute(f"SELECT 1 FROM {prefix}_task_test_policy").fetchone()
+        assert not db.execute("PRAGMA foreign_key_check").fetchone()
+        assert (
+            db.execute(
+                "SELECT tbl_name FROM sqlite_schema WHERE name = 'dispatch_task_slice_by_watch_base'"
+            ).fetchone()[0]
+            == "dispatch_task_slice"
+        )
+        q.deliver_dispatch_events(**job, seq=9, at=_STAMP)
+
+    migrate_databases(tmp_path, web_path)
+    reopened = DispatchStore(dispatch_path, migrate=False)
+    with closing(reopened.db):
+        q = reopened.watches.q
+        assert q.dispatch_task(**job, task=7) is None  # reopen preserves the committed deletion
+        assert not q.watches_needing_recovery().fetchone()
+        assert q.open_task_for_incident(**job, identity="incident").task == 8
+        assert q.undelivered_dispatch_events(**job).fetchone() is None
+        assert q.dispatch_ci_rerun(**receipt).run_ids == "[99]"
+        assert q.dispatch_ci_rerun(**(receipt | {"head_sha": "head-b"})).run_ids == "[100]"
 
 
 def test_managed_services_open_a_newer_schema(tmp_path: Path) -> None:

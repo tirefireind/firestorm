@@ -5356,7 +5356,7 @@ def test_a_critic_without_an_elapsed_budget_gets_the_default(tmp_path: Path) -> 
 
 
 def _told(rig: Rig, requester: str) -> list[str]:
-    return [row.text for row in rig.dispatch.watches.q.supervisor_events(watch_id=requester).fetchall()]
+    return [row.text for row in rig.dispatch.watches.q.dispatch_events(watch_id=requester).fetchall()]
 
 
 def test_a_requested_review_goes_first_carries_its_note_and_its_requester_hears_each_step(tmp_path: Path) -> None:
@@ -5377,12 +5377,12 @@ def test_a_requested_review_goes_first_carries_its_note_and_its_requester_hears_
     assert "Retires the 38 Orrery rows" in prompt and "sv-goal" in prompt
     assert "not established fact" in prompt.split("Retires the 38 Orrery rows")[0]
     assert any("#12" in text and "started" in text for text in _told(rig, "sv-goal"))
-    assert all(row.ambient for row in watches.q.supervisor_events(watch_id="sv-goal").fetchall())
+    assert all(row.ambient for row in watches.q.dispatch_events(watch_id="sv-goal").fetchall())
     rig.submit(activation_id, verdict="request_changes", summary="Needs a regression test.")
     rig.tick(10)
     told = _told(rig, "sv-goal")
     assert any("#12" in text and "request_changes" in text and "Needs a regression test." in text for text in told)
-    assert not watches.q.supervisor_events(watch_id="sv-goal").fetchall()[-1].ambient
+    assert not watches.q.dispatch_events(watch_id="sv-goal").fetchall()[-1].ambient
     assert watches.open_review_requests("cl-review") == []
 
 
@@ -5392,7 +5392,7 @@ def test_a_closed_pull_cancels_its_review_request_without_waking_the_requester(t
     watches.request_review("cl-review", 10, requester="sv-goal", agent_id="head:sv-goal", note="", now=NOW)
     rig.tick()
 
-    [event] = watches.q.supervisor_events(watch_id="sv-goal").fetchall()
+    [event] = watches.q.dispatch_events(watch_id="sv-goal").fetchall()
     assert "Review of #10 will not happen" in event.text and event.ambient
     assert watches.open_review_requests("cl-review") == []
 
@@ -5404,7 +5404,7 @@ def test_a_review_requested_of_a_pull_request_not_the_reviewers_turn_says_why_on
     rig.tick(301)
     told = [text for text in _told(rig, "sv-goal") if "#10" in text]
     assert len(told) == 1 and "not the reviewer's turn" in told[0] and "WIP" in told[0]
-    assert all(row.ambient for row in rig.dispatch.watches.q.supervisor_events(watch_id="sv-goal").fetchall())
+    assert all(row.ambient for row in rig.dispatch.watches.q.dispatch_events(watch_id="sv-goal").fetchall())
     assert rig.runners.launched == []
 
 

@@ -101,7 +101,7 @@ def test_projection_resumes_and_effectiveness_reads_the_same_duty(tmp_path, monk
     )
     dispatch.ensure(job)
     with dispatch.db:
-        dispatch.q.insert_supervisor_head(
+        dispatch.q.insert_dispatch_head(
             activation_id="a", watch_id=job, session_root="", started_at=time(1).isoformat(), goal_digest=""
         )
         dispatch.q.insert_efficacy_sample(

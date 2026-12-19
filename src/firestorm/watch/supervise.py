@@ -124,14 +124,14 @@ class Records:
         self.topics = topics
 
     def heads(self, watch_id: str) -> list[Any]:
-        return self.q.supervisor_heads(watch_id=watch_id).fetchall()
+        return self.q.dispatch_heads(watch_id=watch_id).fetchall()
 
     def head(self, activation_id: str) -> Any:
-        return self.q.supervisor_head(activation_id=activation_id)
+        return self.q.dispatch_head(activation_id=activation_id)
 
     def start_head(self, watch_id: str, activation_id: str, session_root: str, now: datetime, goal_digest: str) -> None:
         with self.db:
-            self.q.insert_supervisor_head(
+            self.q.insert_dispatch_head(
                 activation_id=activation_id,
                 watch_id=watch_id,
                 session_root=session_root,
@@ -176,15 +176,15 @@ class Records:
 
     def finish_head(self, activation_id: str, state: str, detail: str, now: datetime) -> None:
         with self.db:
-            self.q.finish_supervisor_head(
+            self.q.finish_dispatch_head(
                 activation_id=activation_id, state=state, detail=detail[:600], finished_at=_stamp(now)
             )
 
     def tasks(self, watch_id: str) -> list[Any]:
-        return self.q.supervisor_tasks(watch_id=watch_id).fetchall()
+        return self.q.dispatch_tasks(watch_id=watch_id).fetchall()
 
     def task(self, watch_id: str, task: int) -> Any:
-        return self.q.supervisor_task(watch_id=watch_id, task=task)
+        return self.q.dispatch_task(watch_id=watch_id, task=task)
 
     def add_task(
         self,
@@ -205,7 +205,7 @@ class Records:
     ) -> int:
         with self.db:
             number = max((row.task for row in self.tasks(watch_id)), default=0) + 1
-            self.q.insert_supervisor_task(
+            self.q.insert_dispatch_task(
                 watch_id=watch_id,
                 task=number,
                 title=title,
@@ -221,11 +221,11 @@ class Records:
                         watch_id=watch_id, task=number, item=item, row_label=row_label, base_ref=base
                     )
             if allow_new_tests:
-                self.q.allow_supervisor_task_tests(watch_id=watch_id, task=number)
+                self.q.allow_dispatch_task_tests(watch_id=watch_id, task=number)
             if incident is not None:
                 self.q.route_external_incident(watch_id=watch_id, id=incident, task=number)
             if supersedes is not None:
-                self.q.close_supervisor_task(
+                self.q.close_dispatch_task(
                     watch_id=watch_id,
                     task=supersedes,
                     state="superseded",
@@ -241,26 +241,26 @@ class Records:
 
     def set_task_pr(self, watch_id: str, task: int, pr: int) -> None:
         with self.db:
-            self.q.set_supervisor_task_pr(watch_id=watch_id, task=task, pr=pr)
+            self.q.set_dispatch_task_pr(watch_id=watch_id, task=task, pr=pr)
 
     def close_task(self, watch_id: str, task: int, state: str, detail: str, now: datetime) -> None:
         with self.db:
-            self.q.close_supervisor_task(
+            self.q.close_dispatch_task(
                 watch_id=watch_id, task=task, state=state, detail=detail[:600], closed_at=_stamp(now)
             )
 
     def merged_after_close(self, watch_id: str, task: int, detail: str, now: datetime) -> None:
         with self.db:
-            self.q.merge_closed_supervisor_task(
+            self.q.merge_closed_dispatch_task(
                 watch_id=watch_id, task=task, detail=detail[:600], closed_at=_stamp(now)
             )
 
     def branches(self, watch_id: str) -> list[Any]:
-        return self.q.supervisor_branches(watch_id=watch_id).fetchall()
+        return self.q.dispatch_branches(watch_id=watch_id).fetchall()
 
     def add_branch(self, watch_id: str, branch: str, base: str, sha: str, now: datetime) -> None:
         with self.db:
-            self.q.insert_supervisor_branch(
+            self.q.insert_dispatch_branch(
                 watch_id=watch_id, branch=branch, base=base, sha=sha, created_at=_stamp(now)
             )
 
@@ -274,7 +274,7 @@ class Records:
     def _insert_event(
         self, watch_id: str, text: str, now: datetime, *, ambient: bool, root_id: str | None = None
     ) -> None:
-        self.q.insert_supervisor_event(
+        self.q.insert_dispatch_event(
             watch_id=watch_id, at=_stamp(now), text=text[:4000], ambient=int(ambient), plan_root_id=root_id
         )
 
@@ -284,13 +284,13 @@ class Records:
         """Commit the update and its deduplication key together."""
         with self.db:
             self._insert_event(watch_id, text, now, ambient=ambient)
-            self.q.put_supervisor_pull(watch_id=watch_id, pr=pr, signature=signature)
+            self.q.put_dispatch_pull(watch_id=watch_id, pr=pr, signature=signature)
 
     def events(self, watch_id: str) -> list[Any]:
-        return self.q.supervisor_events(watch_id=watch_id).fetchall()
+        return self.q.dispatch_events(watch_id=watch_id).fetchall()
 
     def wake_events(self, watch_id: str) -> list[Any]:
-        events = self.q.undelivered_supervisor_events(watch_id=watch_id).fetchall()
+        events = self.q.undelivered_dispatch_events(watch_id=watch_id).fetchall()
         for index, event in enumerate(events):
             if not event.ambient:
                 # Keep recent context without letting routine updates hide an action past the page limit.
@@ -310,15 +310,15 @@ class Records:
 
     def delivered(self, watch_id: str, seq: int, now: datetime) -> None:
         with self.db:
-            self.q.deliver_supervisor_events(watch_id=watch_id, seq=seq, at=_stamp(now))
+            self.q.deliver_dispatch_events(watch_id=watch_id, seq=seq, at=_stamp(now))
 
     def signature(self, watch_id: str, pr: int) -> str | None:
-        row = self.q.supervisor_pull(watch_id=watch_id, pr=pr)
+        row = self.q.dispatch_pull(watch_id=watch_id, pr=pr)
         return row.signature if row else None
 
     def put_signature(self, watch_id: str, pr: int, signature: str) -> None:
         with self.db:
-            self.q.put_supervisor_pull(watch_id=watch_id, pr=pr, signature=signature)
+            self.q.put_dispatch_pull(watch_id=watch_id, pr=pr, signature=signature)
 
     def followed(self, watch_id: str) -> list[int]:
         """The pull requests it has told the head about. A row under a pull request's negated
@@ -326,11 +326,11 @@ class Records:
         return [row.pr for row in self.q.followed_pulls(watch_id=watch_id).fetchall()]
 
     def children(self, watch_id: str) -> list[Any]:
-        return self.q.supervisor_children(watch_id=watch_id).fetchall()
+        return self.q.dispatch_children(watch_id=watch_id).fetchall()
 
     def put_child(self, watch_id: str, child: str, state: str, now: datetime) -> None:
         with self.db:
-            self.q.put_supervisor_child(watch_id=watch_id, child=child, created_at=_stamp(now), state=state)
+            self.q.put_dispatch_child(watch_id=watch_id, child=child, created_at=_stamp(now), state=state)
 
 
 class TaskItems:
@@ -2050,7 +2050,7 @@ class Supervising:
                 log.warning("could not retarget #%s after #%s landed: %s", number, parent.number, exc)
                 continue
             with self.service.store.db:
-                self.service.store.q.retarget_supervisor_tasks(
+                self.service.store.q.retarget_dispatch_tasks(
                     watch_id=config.id, base=parent.base_ref, previous=parent.head_ref, pr=number, task=row.task
                 )
             pulls[number] = child
@@ -2248,7 +2248,7 @@ class Supervising:
             "Investigate the persistent failure or consult the director."
         )
         store = self.service.store
-        if store.q.supervisor_ci_rerun(**key):
+        if store.q.dispatch_ci_rerun(**key):
             raise ValueError(repeat)
         state, contexts = self.forgejo.ci(pr.head_sha)
         if state != "failure":
@@ -2265,7 +2265,7 @@ class Supervising:
             raise ValueError(f"#{pr.number} changed while finding its failed CI runs")
         # Reserve before sending writes. A partial or uncertain Forgejo response still consumes this attempt.
         with store.db:
-            if not store.q.reserve_supervisor_ci_rerun(
+            if not store.q.reserve_dispatch_ci_rerun(
                 **key, run_ids=json.dumps(runs), reason=reason, created_at=_stamp(now)
             ):
                 raise ValueError(repeat)
@@ -3291,13 +3291,13 @@ class Supervising:
             self._announced_allocation, self._announced_limits = guidance, limits
         if self._told_subgoals is not None and self._told_subgoals != self.config.subgoals:
             updated = "The director updated your subgoals."
-            pending = self.records.q.undelivered_supervisor_events(watch_id=self.config.id).fetchall()
+            pending = self.records.q.undelivered_dispatch_events(watch_id=self.config.id).fetchall()
             if not any(row.text == updated for row in pending):
                 self.records.event(self.config.id, updated, now)
         events = self.records.wake_events(self.config.id)
         # A summit, with no minion attached, dispatches nothing: it waits quietly for the director.
         if not events and self.config.minions and self._idle(heads[0]):
-            last = self.service.store.q.last_actionable_supervisor_event(watch_id=self.config.id)
+            last = self.service.store.q.last_actionable_dispatch_event(watch_id=self.config.id)
             idle_text = self._wake_text("idle", unaccounted="")
             if last is None or not last.text.startswith(idle_text):
                 unaccounted = self.unaccounted_debt()

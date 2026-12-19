@@ -315,10 +315,10 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
                     "turn": spans[row.task].turn if row.task in spans else None,
                     "turn_reason": spans[row.task].reason if row.task in spans else None,
                 }
-                for row in watch.q.supervisor_tasks(watch_id=job_id).fetchall()
+                for row in watch.q.dispatch_tasks(watch_id=job_id).fetchall()
                 if row.state == "open"
             ]
-            branches = [row.branch for row in watch.q.supervisor_branches(watch_id=job_id).fetchall()]
+            branches = [row.branch for row in watch.q.dispatch_branches(watch_id=job_id).fetchall()]
             slices = [asdict(row) for row in watch.q.open_task_slices(watch_id=job_id).fetchall()]
         timing = read_telemetry(dispatch, store, job_id)
         now = datetime.now(timezone.utc)

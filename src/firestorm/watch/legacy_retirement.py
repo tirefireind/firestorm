@@ -162,7 +162,7 @@ def _blockers(store, watches, conversation, head, cursor) -> list[str]:
             "pending actor mailbox message",
             watches.mailbox.has_pending(job) or watches.mailbox.has_pending_outbound(job),
         ),
-        ("pending supervisor wake", watches.q.pending_supervisor_wake(watch_id=job)),
+        ("pending supervisor wake", watches.q.pending_dispatch_wake(watch_id=job)),
         ("pending supervisor command", wq.pending_supervisor_commands(job_id=job).fetchone()),
         ("claimed supervisor command", wq.has_claimed_supervisor_command(job_id=job)),
         ("open child", q.active_agent_child_jobs(job_id=job).fetchone()),

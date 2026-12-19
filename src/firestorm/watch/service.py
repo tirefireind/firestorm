@@ -892,7 +892,7 @@ class WatchService:
             commands.wake_dispatcher(self.instance_root)
 
     def _conversation_has_pending_mail(self, job_id: str) -> bool:
-        return self.store.mailbox.has_pending(job_id) or bool(self.store.q.pending_supervisor_wake(watch_id=job_id))
+        return self.store.mailbox.has_pending(job_id) or bool(self.store.q.pending_dispatch_wake(watch_id=job_id))
 
     async def reconcile_conversation_closures(self, now: datetime) -> None:
         """Retry after a fresh PR snapshot, even if an owner was busy when its last PR finished."""

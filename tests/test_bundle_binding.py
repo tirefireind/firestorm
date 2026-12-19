@@ -888,7 +888,7 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
     assert watch.bound.manifest_id == (stock if scenario == "wait" else candidate).manifest_id
     assert sweep["error"] is None, sweep
     assert reruns == [77]
-    assert watch.store.q.supervisor_ci_rerun(watch_id=job, pr=pr.number, head_sha=pr.head_sha)
+    assert watch.store.q.dispatch_ci_rerun(watch_id=job, pr=pr.number, head_sha=pr.head_sha)
     receipt = watch.store.q.latest_decision_trace(
         watch_id=job, chart="mend_turn", entity_key="span:1", phase="after_ci_rerun",
     )

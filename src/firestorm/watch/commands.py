@@ -1104,11 +1104,11 @@ def import_pi_conversation(
             # cannot admit a head for an owner it cannot see. No Git checkout,
             # runner, leases, or initial prompt are created until a real wake.
             with dispatch.watches.q.transaction(mode="IMMEDIATE") as tx:
-                tx.insert_supervisor_head(
+                tx.insert_dispatch_head(
                     activation_id=activation_id, watch_id=owner_id, session_root=activation_id,
                     started_at=now, goal_digest=hashlib.sha256(goal.encode()).hexdigest(),
                 )
-                tx.finish_supervisor_head(
+                tx.finish_dispatch_head(
                     activation_id=activation_id, state="hibernated", detail="Imported Pi session", finished_at=now,
                 )
             recorded = True
@@ -1643,17 +1643,17 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
         # Stage scheduler records without claiming any live runner or resource. On a web-store
         # rejection this transaction rolls back, and no partial conversation can be admitted.
         with dispatch.watches.q.transaction(mode="IMMEDIATE") as tx:
-            tx.insert_supervisor_branch(
+            tx.insert_dispatch_branch(
                 watch_id=fork_id, branch=branch, base=options["trusted_ref"], sha=commit, created_at=now
             )
-            tx.insert_supervisor_head(
+            tx.insert_dispatch_head(
                 activation_id=bootstrap,
                 watch_id=fork_id,
                 session_root=bootstrap,
                 started_at=now,
                 goal_digest=hashlib.sha256(options["goal"].encode()).hexdigest(),
             )
-            tx.finish_supervisor_head(
+            tx.finish_dispatch_head(
                 activation_id=bootstrap, state="lost", detail="Independent fork snapshot", finished_at=now
             )
             store.register_fork(

@@ -101,7 +101,7 @@ CREATE TABLE ledger_row_exemption (
 CREATE INDEX ledger_row_exemption_by_watch ON ledger_row_exemption (watch_id, ref, ledger_name);
 
 -- name: insert-task-slice!
-INSERT OR IGNORE INTO supervisor_task_slice (watch_id, task, item, row_label, base_ref)
+INSERT OR IGNORE INTO dispatch_task_slice (watch_id, task, item, row_label, base_ref)
 VALUES (:watch_id, :task, :item, :row_label, :base_ref);
 
 -- name: open-task-slices
@@ -113,8 +113,8 @@ SELECT
     s.base_ref,
     t.pr,
     t.title
-FROM supervisor_task_slice AS s
-INNER JOIN supervisor_task AS t
+FROM dispatch_task_slice AS s
+INNER JOIN dispatch_task AS t
     ON s.watch_id = t.watch_id AND s.task = t.task
 WHERE s.watch_id = :watch_id AND t.state = 'open'
 ORDER BY s.task, s.item, s.row_label;
@@ -128,20 +128,20 @@ SELECT
     s.base_ref,
     t.pr,
     t.title
-FROM supervisor_task_slice AS s
-INNER JOIN supervisor_task AS t
+FROM dispatch_task_slice AS s
+INNER JOIN dispatch_task AS t
     ON s.watch_id = t.watch_id AND s.task = t.task
 WHERE t.state = 'open'
 ORDER BY s.watch_id, s.task, s.item, s.row_label;
 
--- name: all-supervisor-branches
+-- name: all-dispatch-branches
 SELECT
     watch_id,
     branch,
     base,
     sha,
     created_at
-FROM supervisor_branch
+FROM dispatch_branch
 ORDER BY branch, watch_id;
 
 -- name: insert-ledger-row-exemption!
@@ -218,7 +218,7 @@ FROM watch_rebase
 WHERE updated_at >= :since
 ORDER BY updated_at;
 
--- name: oplog-supervisor-tasks
+-- name: oplog-dispatch-tasks
 SELECT
     watch_id,
     task,
@@ -226,7 +226,7 @@ SELECT
     state,
     created_at,
     closed_at
-FROM supervisor_task;
+FROM dispatch_task;
 
 -- name: oplog-ledger-samples
 SELECT
@@ -251,7 +251,7 @@ FROM resource_event
 ORDER BY seq;
 
 -- name: oplog-running-activations
-SELECT activation_id FROM supervisor_head
+SELECT activation_id FROM dispatch_head
 WHERE state = 'running'
 UNION
 SELECT activation_id FROM mend_case
