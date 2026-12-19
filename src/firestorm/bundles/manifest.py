@@ -33,14 +33,12 @@ from starlark import StarlarkError
 from firestorm.bundles import params
 from firestorm.bundles.stormfile import (
     HOST_ONLY_ENV,
-    LEGACY_PRELUDE,
     PRELUDE,
     WEBHOOK_SOURCE_KIND,
     Evaluation,
     StormfileError,
     evaluate,
     library_loader,
-    machine_prelude,
     model_ref,
 )
 
@@ -237,7 +235,6 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
         "version": 1,
         "modules": {label: layer(text) for label, text in sorted(evaluation.modules.items())},
         "prelude": layer(PRELUDE),
-        "machine_prelude": layer(machine_prelude()),
         "prompt_fragments": {name: layer(text) for name, text in packaged_fragments().items()},
         "flowsets": flowsets,
         "secrets": secrets,
@@ -378,8 +375,8 @@ def bundle_loader(bundle: Bundle) -> Any:
     sources = {label: bundle.layers[key] for label, key in manifest["modules"].items()}
     return library_loader(
         sources,
-        prelude=bundle.layers.get(manifest.get("prelude"), LEGACY_PRELUDE),
-        chart_prelude=bundle.layers.get(manifest.get("machine_prelude")),
+        prelude=bundle.layers[manifest["prelude"]] if "prelude" in manifest else None,
+        chart_prelude=bundle.layers[manifest["machine_prelude"]] if "machine_prelude" in manifest else None,
     )
 
 

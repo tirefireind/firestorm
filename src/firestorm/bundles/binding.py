@@ -774,8 +774,8 @@ def applied_chart(bundle: Bundle, reference: dict[str, str]) -> StateChart:
         name,
         filename=label,
         modules=sources,
-        prelude=bundle.layers.get(bundle.manifest.get("prelude"), PRELUDE),
-        chart_prelude=bundle.layers.get(bundle.manifest.get("machine_prelude")),
+        prelude=bundle.layers[bundle.manifest["prelude"]] if "prelude" in bundle.manifest else PRELUDE,
+        chart_prelude=bundle.layers[bundle.manifest["machine_prelude"]] if "machine_prelude" in bundle.manifest else None,
     )
 
 

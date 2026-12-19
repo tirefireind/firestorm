@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from firestorm.bundles.binding import target_scope
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 from firestorm.statechart import DecisionTrace, StateChart
 from firestorm.watch.forgejo import ANNOTATIONS
 from firestorm.watch.policy import (
@@ -34,7 +34,7 @@ STATUS = "review_status"
 VERDICTS = "verdicts_at_head"
 _FILENAME = "review_continuation_v1.star"
 _COMPAT_DIGEST = "sha256:1f11c1f0729b40940466e1a1dee4b3df7c8d5cbb33a0c0a1cad93de86e984a34"
-_REFERENCE = {"kind": "function", "label": f"{DEFS_LABEL}:{_FILENAME}", "name": CONTINUATION}
+_REFERENCE = {"kind": "function", "label": f"{REPOSITORY_DEFS_LABEL}:{_FILENAME}", "name": CONTINUATION}
 
 
 class MergeOutcome(StrEnum):
@@ -96,9 +96,9 @@ class StatusPolicy:
 def _verdict_baseline() -> tuple[dict, FlowHost]:
     filename = "review_verdicts_v1.star"
     layer = "sha256:3c477e9797d3a5a184ea2b3464aa52bb3e4c0bfd8dec6f122be1bd237beea96a"
-    label = f"{DEFS_LABEL}:{filename}"
+    label = f"{REPOSITORY_DEFS_LABEL}:{filename}"
     ref = {"kind": "function", "label": label, "name": VERDICTS}
-    source = (DEFS / filename).read_text()
+    source = (DEFS / "review_verdicts.star").read_text()
     if digest(source) != layer:
         raise FlowError("immutable review verdicts v1 module has changed")
     return {"ref": ref, "layer": layer}, FlowHost(Bundle({"modules": {label: layer}}, {layer: source}))
@@ -181,7 +181,7 @@ class ContinuationPolicy:
 
 @cache
 def compatibility_policy() -> ContinuationPolicy:
-    text = (DEFS / _FILENAME).read_text()
+    text = (DEFS / "review_continuation.star").read_text()
     if digest(text) != _COMPAT_DIGEST:
         raise FlowError("immutable review continuation v1 module has changed")
     bundle = Bundle({"modules": {_REFERENCE["label"]: _COMPAT_DIGEST}}, {_COMPAT_DIGEST: text})

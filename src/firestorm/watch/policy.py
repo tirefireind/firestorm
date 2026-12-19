@@ -11,7 +11,7 @@ import starlark
 
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.forgejo import VERDICT_STATES, PullRequest, Review
 
@@ -119,15 +119,15 @@ def hold(pr: PullRequest, *, now: datetime, policy: Policy) -> tuple[str | None,
 
 
 @cache
-def _frozen_intake() -> StateChart:
-    return StateChart.from_defs("review_intake_compat.star")
+def legacy_review_admission() -> StateChart:
+    return StateChart.from_defs("review_sweep.star", "review_intake_compat")
 
 
 def _intake_chart(chart: StateChart | None, compat: StateChart | None = None) -> StateChart:
     # Pre-intake bundles cannot name a compatibility policy. Their fallback
     # must not resolve through the host's evolving native review turn.
     return (
-        chart if chart is not None and chart.arity == 3 else compat or (_frozen_intake() if chart else _review_chart())
+        chart if chart is not None and chart.arity == 3 else compat or (legacy_review_admission() if chart else _review_chart())
     )
 
 
@@ -322,9 +322,9 @@ def review_inputs(reviews: Sequence[Review], *facts: object) -> list:
 def review_status_baseline() -> tuple[dict, Callable[..., dict]]:
     filename = "review_status_v1.star"
     layer = "sha256:a514c78110136509a9af9f527188db0db8c241f412795d2e00fec186b0ffcefc"
-    label = f"{DEFS_LABEL}:{filename}"
+    label = f"{REPOSITORY_DEFS_LABEL}:{filename}"
     ref = {"kind": "function", "label": label, "name": "review_status"}
-    source = (DEFS / filename).read_text()
+    source = (DEFS / "review_status.star").read_text()
     if digest(source) != layer:
         raise FlowError("immutable review status v1 module has changed")
     bundle = Bundle({"modules": {label: layer}}, {layer: source})

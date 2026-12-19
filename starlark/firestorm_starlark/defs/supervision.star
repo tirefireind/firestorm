@@ -1,7 +1,7 @@
 """Decide which repository effects a supervisor should request."""
 
 load(
-    "//projects/firestorm/defs:supervision_v1.star",
+    "@firestorm//defs:follow_decision.star",
     _legacy_follow = "supervisor_follow_v1",
     _merge_phase = "merge_phase",
     _rebase_conflict_phase = "rebase_conflict_phase",

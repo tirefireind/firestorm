@@ -211,7 +211,7 @@ def test_replay_cannot_read_findings_after_candidate_stops_publication(tmp_path,
     assert all(row["matches"] for row in recorded)
 
     stormfile.with_name("_publication.star").write_text(
-        'load("//projects/firestorm/defs:review_publication_v1.star", stock = "review_publication")\n'
+        'load("//projects/firestorm/defs:review_publication.star", stock = "review_publication")\n'
         "def stop_before_findings(phase, facts):\n"
         "    plan = stock(phase, facts)\n"
         '    if phase == "plan" and plan["action"] == "observe_findings":\n'
@@ -352,7 +352,7 @@ def test_integration_obeys_applied_check_selection(tmp_path, monkeypatch, requir
     strict = build_stormfile(tmp_path / "stormfile/Stormfile")
 
     (tmp_path / "stormfile/_checks.star").write_text(
-        'load("@firestorm//defs:review_continuation_v1.star", stock = "review_continuation")\n'
+        'load("@firestorm//defs:review_continuation.star", stock = "review_continuation")\n'
         "def decide(phase, facts):\n"
         '    return ["ci/required"] if phase == "checks" else stock(phase, facts)\n'
     )
@@ -401,7 +401,7 @@ def test_shipped_readiness_does_not_read_the_running_turn_definition(tmp_path, m
 
     def legacy_label(label, *args, **kwargs):
         source = resolve_label(label, *args, **kwargs)
-        if label == "//projects/firestorm/defs:minions.star":
+        if label in {"@firestorm//defs:minions.star", "//projects/firestorm/defs:minions.star"}:
             frozen = tmp_path / "minions.star"
             frozen.write_text(
                 "".join(

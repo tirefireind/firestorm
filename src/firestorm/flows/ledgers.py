@@ -21,10 +21,10 @@ from typing import Any
 
 import starlark as sl
 
-from firestorm.bundles.stormfile import DEFS, PACKAGED_DEFS_LABEL, STARLARK_DIALECT, STARLARK_GLOBALS
+from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, STARLARK_DIALECT, STARLARK_GLOBALS
 
 #: The packaged readers: part of Firestorm's rule library, named as a Stormfile loads it.
-LIBRARY_LABEL = f"{PACKAGED_DEFS_LABEL}:ledgers.star"
+LIBRARY_LABEL = f"{DEFS_LABEL}:ledgers.star"
 
 FORMATS = ("text", "json", "toml")
 READERS = ("sinbin", "lines", "table", "entries")

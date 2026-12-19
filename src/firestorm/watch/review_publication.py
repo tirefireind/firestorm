@@ -10,7 +10,7 @@ from typing import Any
 
 from firestorm.bundles.manifest import Bundle, BundleError, digest, read
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 from firestorm.statechart import DecisionTrace
 from firestorm.watch.review_continuation import ContinuationPolicy
 
@@ -18,7 +18,7 @@ PUBLICATION = "review_publication"
 # Shared contract between publication execution and both critic persistence paths.
 FINISH_STATES = frozenset({"held", "stale", "dry_run", "no_verdict", "withheld", "failed", "publication_unresolved"})
 CRITIC_SETTLEMENT_STATES = FINISH_STATES | {"posted", "duplicate_finding"}
-_REFERENCE = {"kind": "function", "name": PUBLICATION, "label": f"{DEFS_LABEL}:review_publication_v1.star"}
+_REFERENCE = {"kind": "function", "name": PUBLICATION, "label": f"{REPOSITORY_DEFS_LABEL}:review_publication_v1.star"}
 _COMPAT_DIGEST = "sha256:98999101a344b03bd5a96b2661af1f9f739b343521247768effce739e550a796"
 
 
@@ -109,7 +109,7 @@ def load(instance: Path, revision: str, watch_id: str) -> PublicationPolicy:
 
 @cache
 def compatibility_policy() -> PublicationPolicy:
-    text = (DEFS / "review_publication_v1.star").read_text()
+    text = (DEFS / "review_publication.star").read_text()
     if digest(text) != _COMPAT_DIGEST:
         raise FlowError("immutable review publication v1 module has changed")
     return PublicationPolicy(

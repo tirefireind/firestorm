@@ -1,6 +1,6 @@
 """An alternate panel policy for replaying the same inputs without a forge post."""
 
-load("//projects/firestorm/defs:review.star", "fold_reports", "select_novelty", "select_reviewers")
+load("@firestorm//defs:review.star", "fold_reports", "select_novelty", "select_reviewers")
 
 
 def record_only(ctx):

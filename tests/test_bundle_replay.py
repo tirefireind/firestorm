@@ -412,10 +412,10 @@ catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], deci
     store = DispatchStore(tmp_path / "dispatch.sqlite3")
     try:
         legacy = StateChart.from_source(legacy_source)
-        phased_label = "//projects/firestorm/defs:catch_up.star"
+        phased_label = "@firestorm//defs:catch_up.star"
         phased = StateChart.from_source(
             (DEFS / "catch_up.star").read_text(), "catch_up_v2", filename=phased_label,
-            modules={"//projects/firestorm/defs:review_turn.star": (DEFS / "review_turn.star").read_text()},
+            modules={"@firestorm//defs:review_turn.star": (DEFS / "review_turn.star").read_text()},
         )
         topic = {
             "job": "sv-ktf", "pr": 31, "head_sha": "h", "base_sha": "b", "merge_base": "f",

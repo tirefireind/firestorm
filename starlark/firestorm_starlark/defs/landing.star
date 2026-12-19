@@ -42,7 +42,7 @@ Landing = storm.record(
 Verdict = storm.record(id = 0, user = "", state = "", commit_id = "", dismissed = False, stale = None)
 Check = storm.record(context = "", status = "")
 
-def landing_blocker(pr, required_checks = []):
+def _landing_blocker(pr, required_checks = []):
     """Reusable readiness policy. A host effect must still independently enforce its fences."""
     if not pr.open or pr.wip or not pr.mergeable or pr.hold_label or pr.held or pr.repair or pr.rebase:
         return "PR is not open, mergeable and unheld, or there is a repair or rebase in progress"
@@ -70,7 +70,7 @@ def landing_blocker(pr, required_checks = []):
         return "Waiting for applicable acceptance at this head and base"
     return None
 
-def squash_request(pr):
+def _squash_request(pr):
     """A request, not a capability. Bind the effect to the observation's PR and both tips."""
     return dict(
         repo = pr.repo,
@@ -81,3 +81,13 @@ def squash_request(pr):
         base_sha = pr.base_sha,
         method = "squash",
     )
+
+landing_blocker = _landing_blocker
+squash_request = _squash_request
+
+# Without an explicit landing decision, leave protected merges to the director.
+
+def director(pr):
+    return step.done(turn = "director", action = "director", reason = "No automatic landing policy is bound")
+
+director_landing = storm.machine(name = "director_landing", entry = director, args = [Landing], decision = True)

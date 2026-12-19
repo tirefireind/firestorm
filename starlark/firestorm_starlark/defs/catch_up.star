@@ -1,6 +1,6 @@
 """Decide when to refresh a task branch and what to do with that attempt."""
 
-load("//projects/firestorm/defs:review_turn.star", "verdicts_at_head")
+load("@firestorm//defs:review_turn.star", "verdicts_at_head")
 
 Topic = storm.record(
     phase = "scope",

@@ -1,4 +1,4 @@
-# Shared Stormfile constructors for typed flow targets, action declarations, and references.
+# Stormfile constructors for typed flow targets, actions, references, and statecharts.
 
 def _attr(type_name, mandatory, default, **extra):
     return dict({"type": type_name, "mandatory": mandatory, "default": default}, **extra)
@@ -210,7 +210,9 @@ def _check_panel_retry(retry, where):
     if hasattr(retry, "initial") and hasattr(retry, "cap") and retry.cap["seconds"] < retry.initial["seconds"]:
         fail("%s: retry cap must cover the initial delay" % where)
 
-def _checked(target, rule, field, spec, value):
+def _checked(target, rule, field, spec, value, legacy = False):
+    if legacy:
+        return _checked_static(target, rule, field, spec, value, legacy = True)
     if _kind_of(value) == "storm_param":
         where = "%s (%s): %s" % (target, rule, field)
         if not spec.get("tunable") or value["schema"]["kind"] != spec["type"]:
@@ -221,7 +223,7 @@ def _checked(target, rule, field, spec, value):
         return value
     return _checked_static(target, rule, field, spec, value)
 
-def _checked_static(target, rule, field, spec, value):
+def _checked_static(target, rule, field, spec, value, legacy = False):
     """The value an attr holds in the built target, or a failure naming what is wrong with it."""
     kind = spec["type"]
     where = "%s (%s): %s" % (target, rule, field)
@@ -230,7 +232,7 @@ def _checked_static(target, rule, field, spec, value):
             fail("%s (%s) needs %s" % (target, rule, field))
         return None
     if kind in _KINDS:
-        if _kind_of(value) != _KINDS[kind] or (kind == "actor_bundle" and not _is_actor(value)):
+        if _kind_of(value) != _KINDS[kind] or (kind == "actor_bundle" and not legacy and not _is_actor(value)):
             fail("%s must be a %s" % (where, _KINDS[kind]))
     elif kind == "ref":
         if _kind_of(value) != "flow" or value["rule"] != spec["rule"]:
@@ -259,10 +261,14 @@ def _checked_static(target, rule, field, spec, value):
     elif kind == "object":
         if type(value) not in ("dict", "struct"):
             fail("%s must be an object" % where)
-        return _wire(value)
+        return value if legacy else _wire(value)
     elif kind == "review_panel":
         return _checked_panel(value, where)
     elif kind == "workflow":
+        if legacy:
+            if type(value) != "function" or str(value).split(".")[-1].startswith("_"):
+                fail("%s must be a public Starlark function" % where)
+            return str(value)
         if _kind_of(value) != "function":
             fail("%s must be a storm.function reference" % where)
     elif type(value) != kind:
@@ -295,15 +301,34 @@ def action_manifest(actions):
     """Each action's doc, aliases and args, for the agent's tool schema."""
     return {a["name"]: {"doc": a["doc"], "aliases": a["aliases"], "args": a["args"]} for a in actions}
 
-def _own_actions(where, actions):
+def _own_actions(where, actions, legacy = False):
     own = {}
     for a in actions:
-        if _kind_of(a) != "action" or _kind_of(a["implementation"]) != "function":
+        if _kind_of(a) != "action":
+            fail("%s: actions takes a list of storm.action(...)" % where)
+        implementation = a["implementation"]
+        if legacy:
+            implementation = str(implementation)
+            if implementation.split(".")[-1].startswith("_"):
+                fail("%s: action %s requires a public implementation" % (where, a["name"]))
+        elif _kind_of(implementation) != "function":
             fail("%s: actions takes a list of storm.action(...)" % where)
         if a["name"] in own:
             fail("%s: two actions are named %s" % (where, a["name"]))
-        own[a["name"]] = {"doc": a["doc"], "aliases": a["aliases"], "args": a["args"], "implementation": a["implementation"]}
+        own[a["name"]] = {"doc": a["doc"], "aliases": a["aliases"], "args": a["args"], "implementation": implementation}
     return own
+
+def _target_attrs(name, rule, attrs, kwargs, legacy = False):
+    unknown = sorted([field for field in kwargs if field not in attrs])
+    if unknown:
+        fail("%s (%s) takes no %s" % (name, rule, ", ".join(unknown)))
+    values = {}
+    for field, spec in attrs.items():
+        if field not in kwargs and spec["mandatory"]:
+            fail("%s (%s) needs %s" % (name, rule, field))
+        value = kwargs[field] if field in kwargs else spec["default"]
+        values[field] = _checked(name, rule, field, spec, value, legacy = legacy)
+    return values
 
 def flow_rule(
         name,
@@ -352,17 +377,7 @@ def flow_rule(
         for slot, ref in decisions.items():
             if slot not in decision_defaults or _kind_of(ref) != _kind_of(decision_defaults[slot]):
                 fail("%s (%s): invalid decision override for %s" % (name, rule, slot))
-        unknown = sorted([field for field in kwargs if field not in attrs])
-        if unknown:
-            fail("%s (%s) takes no %s" % (name, rule, ", ".join(unknown)))
-        values = {}
-        for field, spec in attrs.items():
-            if field in kwargs:
-                values[field] = _checked(name, rule, field, spec, kwargs[field])
-            elif spec["mandatory"]:
-                fail("%s (%s) needs %s" % (name, rule, field))
-            else:
-                values[field] = _checked(name, rule, field, spec, spec["default"])
+        values = _target_attrs(name, rule, attrs, kwargs)
         for alternatives in require_one_of:
             if not [field for field in alternatives if values.get(field) != None]:
                 fail("%s (%s) needs one of %s" % (name, rule, ", ".join(alternatives)))
@@ -399,15 +414,14 @@ def flow_rule(
 
     return instantiate
 
-def flowset(name, flows, triggers = [], views = [], pipeline = []):
-    """The flows applied together, each run through the pipeline's transforms in order."""
+def _flowset(name, flows, triggers, views, pipeline, legacy = False):
     built = []
     for flow in flows:
         for transform in pipeline:
             flow = transform(flow)
         built.append(flow)
     names = [flow["name"] for flow in built]
-    if len({flow_name: True for flow_name in names}) != len(names):
+    if not legacy and len({flow_name: True for flow_name in names}) != len(names):
         fail("%s: flow target names must be unique" % name)
     for flow in built:
         for field, value in flow["attr"].items():
@@ -417,14 +431,126 @@ def flowset(name, flows, triggers = [], views = [], pipeline = []):
     for trigger in triggers:
         if trigger["target"] not in names:
             fail("a trigger targets %s, which is not in flowset %s" % (trigger["target"], name))
-    return {
+    result = {
         "kind": "flowset",
         "name": name,
         "flows": built,
         "triggers": triggers,
         "views": views,
     }
+    if legacy:
+        result["pipeline"] = [_legacy_rule_name(transform) for transform in pipeline]
+    return result
+
+def flowset(name, flows, triggers = [], views = [], pipeline = []):
+    """The flows applied together, each run through the pipeline's transforms in order."""
+    return _flowset(name, flows, triggers, views, pipeline)
 
 def apply(flowsets):
     """What the instance runs: the Stormfile's one terminal declaration."""
     _apply(flowsets)
+
+def _wrap(v):
+    if type(v) == "dict":
+        return struct(**{k: _wrap(val) for k, val in v.items()})
+    if type(v) == "list":
+        return [_wrap(x) for x in v]
+    return v
+
+def _record(**defaults):
+    def _build(data = None, **overrides):
+        if type(data) == "struct":
+            raw = {k: getattr(data, k) for k in dir(data)}
+        elif data != None:
+            raw = dict(data)
+        else:
+            raw = {}
+        raw.update(overrides)
+        for key in raw:
+            if key not in defaults:
+                fail("unknown field %r (expected one of %s)" % (key, ", ".join(sorted(defaults.keys()))))
+        merged = dict(defaults)
+        merged.update(raw)
+        return struct(**{k: _wrap(v) for k, v in merged.items()})
+    return _build
+
+def _machine(name, entry, entries = None, args = None, decision = False):
+    return struct(
+        name = name,
+        decision = decision,
+        entry = entry,
+        entries = entries if entries != None else [entry],
+        args = args if args != None else [],
+    )
+
+def _step_wait(turn = "", reason = "", tier = "classical", **extra):
+    return dict({"_exit": "wait", "turn": turn, "reason": reason, "tier": tier, "dispatch": False}, **extra)
+
+def _step_classical(turn = "", reason = "", **extra):
+    return dict({"_exit": "active", "turn": turn, "reason": reason, "tier": "classical", "dispatch": False}, **extra)
+
+def _step_dispatch(turn = "", reason = "", tier = "workhorse", **extra):
+    return dict({"_exit": "active", "turn": turn, "reason": reason, "tier": tier, "dispatch": True}, **extra)
+
+def _step_done(turn = "director", reason = "", tier = "classical", **extra):
+    return dict({"_exit": "terminal", "turn": turn, "reason": reason, "tier": tier, "dispatch": False}, **extra)
+
+def _step_escalate(reason = "", turn = "director", tier = "classical", **extra):
+    return dict({"_exit": "escalated", "turn": turn, "reason": reason, "tier": tier, "dispatch": False}, **extra)
+
+def _step_out_of_scope(reason = ""):
+    return {"_exit": "out_of_scope", "turn": "out_of_scope", "reason": reason, "tier": "classical", "dispatch": False}
+
+def _step_terminal():
+    return {"_exit": "terminal", "turn": "director", "reason": "", "tier": "classical", "dispatch": False}
+
+def _step_reject(event):
+    return {"_exit": "reject", "event": event}
+
+step = struct(
+    wait = _step_wait,
+    classical = _step_classical,
+    dispatch = _step_dispatch,
+    done = _step_done,
+    escalate = _step_escalate,
+    out_of_scope = _step_out_of_scope,
+    terminal = _step_terminal,
+    reject = _step_reject,
+)
+
+# Only the saved-library loader exposes these spellings to manifests without a prelude layer.
+def _legacy_rule_name(implementation):
+    name = str(implementation).split(".")[-1]
+    if name.startswith("_"):
+        name = name[1:]
+    if name.endswith("_impl"):
+        name = name[:-len("_impl")]
+    return name
+
+def _legacy_action(implementation, args = {}, doc = "", aliases = []):
+    return _action_spec(_legacy_rule_name(implementation), implementation, args, doc, aliases)
+
+def _legacy_rule(implementation, attrs, resources = {}, inputs = {}, key = None, supersedes = None, actions = []):
+    rule = _legacy_rule_name(implementation)
+    rule_actions = list(actions)
+    for field in inputs:
+        if field not in attrs or attrs[field]["type"] != "actor_bundle":
+            fail("%s: inputs names %s, which is not an actor_bundle attr" % (rule, field))
+
+    def instantiate(name, actions = [], **kwargs):
+        built = {
+            "kind": "flow",
+            "rule": rule,
+            "name": name,
+            "attr": _target_attrs(name, rule, attrs, kwargs, legacy = True),
+            "inputs": inputs,
+            "resources": sorted(resources.keys()),
+        }
+        if rule_actions or actions:
+            built["actions"] = _own_actions(name, rule_actions + actions, legacy = True)
+        return built
+
+    return instantiate
+
+def _legacy_flowset(name, flows, triggers = [], views = [], pipeline = []):
+    return _flowset(name, flows, triggers, views, pipeline, legacy = True)

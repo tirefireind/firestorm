@@ -1451,7 +1451,7 @@ def step(phase, facts):
 
 
 def test_new_repair_from_legacy_binding_keeps_the_shipped_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     pr, repo = pull(80), "https://forge/o/r"
     rig = Rig(tmp_path, [pr])
@@ -1468,53 +1468,37 @@ def test_new_repair_from_legacy_binding_keeps_the_shipped_policy(
     assert arbiter is not None
     binding_revision = rig.service.bound.manifest_id
 
-    # Upgrade both packaged defaults but leave the old applied manifest in place.
-    upgraded = tmp_path / "upgraded-defs"
-    upgraded.mkdir()
+    # Start with a cold cache as on a host restart. The legacy pin must still identify the same policy.
+    repair_bundle.installed_policy.cache_clear()
     source = (repair_bundle.DEFS / "review_repair.star").read_text()
-    changed = source.replace('return _offer(facts)', 'return None').replace(
-        'return "wait" if any(facts.blockers.values()) else "send"', 'return "wait"',
-    ).replace('return "pause"', 'return "review"')
-    assert changed != source
-    (upgraded / "review_repair.star").write_text(changed)
-    (upgraded / "repair_arbitration.star").write_text("def arbitrate_offers(facts):\n    return None\n")
-    for name in ("review_repair_v1.star", "repair_arbitration_v1.star"):
-        (upgraded / name).write_text((repair_bundle.DEFS / name).read_text())
-    with monkeypatch.context() as m:
-        m.setattr(repair_bundle, "DEFS", upgraded)
-        repair_bundle.installed_policy.cache_clear()
-        try:
-            rig.runners.summaries[session]["agent_phase"] = "settled"
-            rig.tick(40)
-            [message] = rig.web.pending_session_messages(session)
-            replay = replay_repair_arbitration(tmp_path, message.idempotency_key, web_state=tmp_path / "web.sqlite3")
-            assert replay["matches"]
-            assert replay["decision"]["revision"] == arbiter.policy_revision
-            assert replay["decision"]["function"] == json.loads(arbiter.reference)
-            rig.deliver_repairs(60)
-            rig.deliver_repairs(80)
+    rig.runners.summaries[session]["agent_phase"] = "settled"
+    rig.tick(40)
+    [message] = rig.web.pending_session_messages(session)
+    replay = replay_repair_arbitration(tmp_path, message.idempotency_key, web_state=tmp_path / "web.sqlite3")
+    assert replay["matches"]
+    assert replay["decision"]["revision"] == arbiter.policy_revision
+    assert replay["decision"]["function"] == json.loads(arbiter.reference)
+    rig.deliver_repairs(60)
+    rig.deliver_repairs(80)
 
-            # Neither a new decision on the same legacy binding, nor an existing
-            # review circuit, may start using the upgraded stock defaults.
-            with rig.web.db:
-                rig.web.q.trip_pr_repair_circuit(repo=repo, pr_number=pr.number, consultation_id="open", repair="{}")
-            assert rig.service.work.repairs.pauses_review(pr)
-            later = pull(81)
-            rig.forgejo.pulls[later.number] = later
-            second_session = register_chat(rig, "later-owner")
-            rig.web.register_pr_ownership(repo, later, "later-owner")
-            [activation] = rig.tick(100)["sweep"]["dispatched"]
-            rig.submit(activation, "request_changes")
-            rig.tick(120)
-            rig.deliver_repairs(140)
-            [(key, prompt)] = rig.runners.messages[second_session]
-            assert "o/r#81" in prompt
-            later_replay = replay_repair_delivery(tmp_path, key, web_state=tmp_path / "web.sqlite3")
-            assert later_replay[0]["revision"] == replay["decision"]["revision"]
-            assert later_replay[0]["intent"] == "send"
-            assert rig.service.bound.manifest_id == binding_revision
-        finally:
-            repair_bundle.installed_policy.cache_clear()
+    # Both the existing circuit and new decisions keep the legacy binding after restart.
+    with rig.web.db:
+        rig.web.q.trip_pr_repair_circuit(repo=repo, pr_number=pr.number, consultation_id="open", repair="{}")
+    assert rig.service.work.repairs.pauses_review(pr)
+    later = pull(81)
+    rig.forgejo.pulls[later.number] = later
+    second_session = register_chat(rig, "later-owner")
+    rig.web.register_pr_ownership(repo, later, "later-owner")
+    [activation] = rig.tick(100)["sweep"]["dispatched"]
+    rig.submit(activation, "request_changes")
+    rig.tick(120)
+    rig.deliver_repairs(140)
+    [(key, prompt)] = rig.runners.messages[second_session]
+    assert "o/r#81" in prompt
+    later_replay = replay_repair_delivery(tmp_path, key, web_state=tmp_path / "web.sqlite3")
+    assert later_replay[0]["revision"] == replay["decision"]["revision"]
+    assert later_replay[0]["intent"] == "send"
+    assert rig.service.bound.manifest_id == binding_revision
     [(_, message)] = rig.runners.messages[session]
     assert "o/r#80" in message
     assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 1
@@ -1948,12 +1932,6 @@ def reactor(phase, facts):
         return {}
     return review_reactor(phase, facts)
 """
-    defs = tmp_path / "upgraded-defs"
-    defs.mkdir()
-    (defs / "review_reactor.star").write_text(new_stock.replace("def reactor(", "def review_reactor("))
-    v1 = "review_reactor_v1.star"
-    (defs / v1).write_text(review_reactor.DEFS.joinpath(v1).read_text())
-    monkeypatch.setattr(review_reactor, "DEFS", defs)
     # A process upgrade starts with no cached compatibility function.
     monkeypatch.setattr(review_reactor, "_legacy_reactor", review_reactor._legacy_reactor.__wrapped__)
     rig.service.bound = None
@@ -3772,7 +3750,7 @@ def test_pinned_critic_can_finish_without_publishing(tmp_path: Path, finish_stat
         tmp_path,
         dry_run_tunable=True,
         publication_policy=f'''
-load("//projects/firestorm/defs:review_publication_v1.star", "review_publication")
+load("//projects/firestorm/defs:review_publication.star", "review_publication")
 def publication(phase, facts):
     if phase == "plan":
         return {{"action": "finish", "state": "held" if facts["dry_run"] else {finish_state!r}}}

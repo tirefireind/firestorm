@@ -13,14 +13,14 @@ import starlark as sl
 from firestorm.bundles.editing import bundle
 from firestorm.bundles.manifest import Bundle, digest, write
 from firestorm.bundles.runtime import FlowError, FlowHost, record
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, STARLARK_DIALECT
+from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL, STARLARK_DIALECT
 
 log = logging.getLogger(__name__)
-LABEL = f"{DEFS_LABEL}:review_repair.star"
+LABEL = f"{REPOSITORY_DEFS_LABEL}:review_repair.star"
 DEFAULT_VERDICT = {"kind": "function", "label": LABEL, "name": "on_verdict"}
 DEFAULT_STEP = {**DEFAULT_VERDICT, "name": "repair_step"}
 DEFAULT_ARBITRATOR = {
-    "kind": "function", "label": f"{DEFS_LABEL}:repair_arbitration.star", "name": "arbitrate_offers",
+    "kind": "function", "label": f"{REPOSITORY_DEFS_LABEL}:repair_arbitration.star", "name": "arbitrate_offers",
 }
 
 
@@ -30,11 +30,11 @@ LEGACY_VERDICT_REVISION = "sha256:2e719d71df984d649cd26cb083667abd40f606e4eed41d
 
 @cache
 def installed_policy() -> tuple[FlowHost, Bundle]:
-    """The immutable compatibility policy, not the stock exports for new bundles."""
+    """Build the historical fallback manifest from the single, digest-checked stock source."""
     sources = {}
     for label, filename, expected in (
-        (LABEL, "review_repair_v1.star", "7a2933db0d9e39f5eb1c0fd14285d7d5240f31251ea9f6df582fbd583fcbf80d"),
-        (DEFAULT_ARBITRATOR["label"], "repair_arbitration_v1.star", "46bf2d4b44759915553b9238ba1236c83516e318ee039290426c5affe7d5e8fa"),
+        (LABEL, "review_repair.star", "7a2933db0d9e39f5eb1c0fd14285d7d5240f31251ea9f6df582fbd583fcbf80d"),
+        (DEFAULT_ARBITRATOR["label"], "repair_arbitration.star", "46bf2d4b44759915553b9238ba1236c83516e318ee039290426c5affe7d5e8fa"),
     ):
         text = (DEFS / filename).read_text()
         if digest(text) != f"sha256:{expected}":

@@ -1,6 +1,6 @@
 """Select integration replays and route their results on one pinned pull snapshot."""
 
-load("//projects/firestorm/defs:review_verdicts_v1.star", "verdicts_at_head")
+load("@firestorm//defs:review_verdicts.star", "verdicts_at_head")
 
 Replay = storm.record(
     phase = "before_review",

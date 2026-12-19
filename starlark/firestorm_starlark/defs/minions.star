@@ -38,7 +38,7 @@ rebase_minion = storm.rule(
     ]},
     roles = {"resolver": ["resolver"]},
     decisions = {
-        "conflict_phase": storm.function("//projects/firestorm/defs:supervision.star", "rebase_conflict_phase"),
+        "conflict_phase": storm.function("@firestorm//defs:supervision.star", "rebase_conflict_phase"),
     },
 )
 
@@ -59,13 +59,13 @@ review_minion = storm.rule(
         "hold_lease": attr.duration(default = duration.hours(12)),
         "max_change_requests": attr.int(default = 3, min = 1, tunable = True),
         "max_repairs": attr.int(default = None, min = 0),
-        "on_verdict": attr.function(default = storm.function("//projects/firestorm/defs:review_repair.star", "on_verdict")),
-        "reactor": attr.function(default = storm.function("//projects/firestorm/defs:review_reactor.star", "review_reactor")),
-        "review_publication": attr.function(default = storm.function("//projects/firestorm/defs:review_publication_v1.star", "review_publication")),
-        "review_retention": attr.function(default = storm.function("//projects/firestorm/defs:review_retention.star", "review_retention")),
+        "on_verdict": attr.function(default = storm.function("@firestorm//defs:review_repair.star", "on_verdict")),
+        "reactor": attr.function(default = storm.function("@firestorm//defs:review_reactor.star", "review_reactor")),
+        "review_publication": attr.function(default = storm.function("@firestorm//defs:review_publication.star", "review_publication")),
+        "review_retention": attr.function(default = storm.function("@firestorm//defs:review_retention.star", "review_retention")),
 
-        "repair_step": attr.function(default = storm.function("//projects/firestorm/defs:review_repair.star", "repair_step")),
-        "repair_arbitrator": attr.function(default = storm.function("//projects/firestorm/defs:repair_arbitration.star", "arbitrate_offers")),
+        "repair_step": attr.function(default = storm.function("@firestorm//defs:review_repair.star", "repair_step")),
+        "repair_arbitrator": attr.function(default = storm.function("@firestorm//defs:repair_arbitration.star", "arbitrate_offers")),
         "sign": attr.bool(default = True, tunable = True),
         "dry_run": attr.bool(default = False, tunable = True),
         "auto_merge_bases": attr.string_list(default = []),
@@ -117,20 +117,20 @@ review_minion = storm.rule(
     },
     require_one_of = [["critic", "workflow"]],
     roles = {"critic": ["critic"]},
-    key = storm.function("//projects/firestorm/defs:flow_keys.star", "review_key"),
-    supersedes = storm.function("//projects/firestorm/defs:flow_keys.star", "review_supersedes"),
+    key = storm.function("@firestorm//defs:review.star", "review_key"),
+    supersedes = storm.function("@firestorm//defs:review.star", "review_supersedes"),
     decisions = {
-        "turn": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+        "turn": storm.machine_ref("@firestorm//defs:review_turn.star", "review_turn"),
         # An offer-only turn can keep the default scope and observations pinned.
-        "turn_baseline": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
-        "turn_compat": storm.machine_ref("//projects/firestorm/defs:review_intake_compat.star", "review_intake_compat"),
-        "auto_rebase": storm.machine_ref("//projects/firestorm/defs:auto_rebase.star", "auto_rebase_v1"),
-        "review_sweep": storm.machine_ref("//projects/firestorm/defs:review_sweep.star", "review_sweep"),
-        "review_continuation": storm.function("//projects/firestorm/defs:review_continuation_v1.star", "review_continuation"),
-        "owner_ci_wake": storm.function("//projects/firestorm/defs:owner_ci_wake_v1.star", "owner_ci_wake"),
-        "review_status": storm.function("//projects/firestorm/defs:review_turn.star", "review_status"),
-        "verdicts_at_head": storm.function("//projects/firestorm/defs:review_turn.star", "verdicts_at_head"),
-        "landing": storm.machine_ref("//projects/firestorm/defs:landing_turn.star", "director_landing"),
+        "turn_baseline": storm.machine_ref("@firestorm//defs:review_turn.star", "review_turn"),
+        "turn_compat": storm.machine_ref("@firestorm//defs:review_sweep.star", "review_intake_compat"),
+        "auto_rebase": storm.machine_ref("@firestorm//defs:auto_rebase.star", "auto_rebase_v1"),
+        "review_sweep": storm.machine_ref("@firestorm//defs:review_sweep.star", "review_sweep"),
+        "review_continuation": storm.function("@firestorm//defs:review_continuation.star", "review_continuation"),
+        "owner_ci_wake": storm.function("@firestorm//defs:owner_ci_wake.star", "owner_ci_wake"),
+        "review_status": storm.function("@firestorm//defs:review_turn.star", "review_status"),
+        "verdicts_at_head": storm.function("@firestorm//defs:review_turn.star", "verdicts_at_head"),
+        "landing": storm.machine_ref("@firestorm//defs:landing.star", "director_landing"),
     },
 )
 
@@ -192,8 +192,8 @@ mend_minion = storm.rule(
     ]},
     roles = {"mender": ["mender"], "resolver": ["rebase_ref", "resolver"]},
     decisions = {
-        "turn": storm.machine_ref("//projects/firestorm/defs:mend_turn.star", "mend_turn"),
-        "follow": storm.function("//projects/firestorm/defs:supervision.star", "supervisor_follow_v1"),
+        "turn": storm.machine_ref("@firestorm//defs:mend_turn.star", "mend_turn"),
+        "follow": storm.function("@firestorm//defs:supervision.star", "supervisor_follow_v1"),
     },
 )
 
@@ -241,11 +241,11 @@ prime = storm.rule(
     attachments = {"minion_ref": "mend", "rebase_ref": "rebase"},
     template = True,
     decisions = {
-        "catch_up": storm.machine_ref("//projects/firestorm/defs:catch_up.star", "catch_up_v2"),
-        "follow": storm.function("//projects/firestorm/defs:supervision.star", "supervisor_follow_v1"),
-        "merge_phase": storm.function("//projects/firestorm/defs:supervision.star", "merge_phase"),
-        "prime_event_ambient": storm.function("//projects/firestorm/defs:supervision.star", "prime_event_ambient"),
-        "release_orphan_hold": storm.function("//projects/firestorm/defs:supervision.star", "release_orphan_hold"),
+        "catch_up": storm.machine_ref("@firestorm//defs:catch_up.star", "catch_up_v2"),
+        "follow": storm.function("@firestorm//defs:supervision.star", "supervisor_follow_v1"),
+        "merge_phase": storm.function("@firestorm//defs:supervision.star", "merge_phase"),
+        "prime_event_ambient": storm.function("@firestorm//defs:supervision.star", "prime_event_ambient"),
+        "release_orphan_hold": storm.function("@firestorm//defs:supervision.star", "release_orphan_hold"),
     },
 )
 
@@ -267,9 +267,9 @@ watchdog_minion = storm.rule(
     inputs = {"auditor": ["job", "dossier", "authority"]},
     roles = {"watchdog": ["auditor"]},
     decisions = {
-        "score": storm.function("//projects/firestorm/defs:watchdog.star", "score"),
-        "wake": storm.function("//projects/firestorm/defs:watchdog.star", "wake"),
-        "cooldown_seconds": storm.function("//projects/firestorm/defs:watchdog.star", "cooldown_seconds"),
-        "initial_severity": storm.function("//projects/firestorm/defs:watchdog.star", "initial_severity"),
+        "score": storm.function("@firestorm//defs:watchdog.star", "score"),
+        "wake": storm.function("@firestorm//defs:watchdog.star", "wake"),
+        "cooldown_seconds": storm.function("@firestorm//defs:watchdog.star", "cooldown_seconds"),
+        "initial_severity": storm.function("@firestorm//defs:watchdog.star", "initial_severity"),
     },
 )

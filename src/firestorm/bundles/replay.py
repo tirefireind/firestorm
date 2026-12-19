@@ -45,6 +45,7 @@ from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE, OwnerCIWakePolicy
 from firestorm.watch.policy import (
     REVIEW_SWEEP_RECEIPT_VERSION,
     intake_fault,
+    legacy_review_admission,
     review_sweep_observation,
     review_sweep_path,
 )
@@ -167,7 +168,7 @@ def _decisions(
             key = (scope, name, "turn_compat")
             if key not in by_target:
                 # Historical v1 bundles predate the explicit compatibility slot.
-                by_target[key] = StateChart.from_defs("review_intake_compat.star")
+                by_target[key] = legacy_review_admission()
     return by_target, menders
 
 

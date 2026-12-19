@@ -1747,10 +1747,10 @@ def test_supervisor_and_review_watch_agree_on_carried_approvals(
     resolve_label = stormfile.resolve_label
 
     def previous_label(label, *args, **kwargs):
-        if label == "//projects/firestorm/defs:review_turn.star":
+        if label in {"@firestorm//defs:review_turn.star", "//projects/firestorm/defs:review_turn.star"}:
             return previous_turn
         source = resolve_label(label, *args, **kwargs)
-        if label == "//projects/firestorm/defs:minions.star":
+        if label in {"@firestorm//defs:minions.star", "//projects/firestorm/defs:minions.star"}:
             # The historical chart predates the review_status function and its slot.
             old = tmp_path / "minions.star"
             old.write_text("".join(

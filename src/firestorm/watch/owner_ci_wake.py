@@ -7,7 +7,7 @@ from typing import Any
 
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 
 OWNER_CI_WAKE = "owner_ci_wake"
 _FILENAME = "owner_ci_wake_v1.star"
@@ -57,10 +57,10 @@ class OwnerCIWakePolicy:
 
 @cache
 def compatibility_policy() -> OwnerCIWakePolicy:
-    source = (DEFS / _FILENAME).read_text()
+    source = (DEFS / "owner_ci_wake.star").read_text()
     if digest(source) != _COMPAT_DIGEST:
         raise FlowError("immutable owner CI wake v1 module has changed")
-    label = f"{DEFS_LABEL}:{_FILENAME}"
+    label = f"{REPOSITORY_DEFS_LABEL}:{_FILENAME}"
     return OwnerCIWakePolicy(
         Bundle({"modules": {label: _COMPAT_DIGEST}}, {_COMPAT_DIGEST: source}),
         {"kind": "function", "label": label, "name": OWNER_CI_WAKE},

@@ -29,7 +29,6 @@ from firestorm.bundles.stormfile import (
     STARLARK_DIALECT,
     STARLARK_GLOBALS,
     library_loader,
-    machine_prelude,
     new_module,
 )
 
@@ -657,7 +656,7 @@ def _compile_starlark(
     *,
     modules: dict[str, str],
     prelude: str,
-    chart_prelude: str,
+    chart_prelude: str | None,
 ) -> Any:
     fn_map = ", ".join(f"{name!r}: {name}" for name in fn_names)
     m_entries = []
@@ -731,14 +730,13 @@ def load_charts(
 
     imports: dict[str, str] = {}
     _dependencies(tree, modules or {}, imports)
-    chart_prelude = machine_prelude() if chart_prelude is None else chart_prelude
     definition = json.dumps(
         {
             "source": source,
             "filename": filename,
             "modules": imports,
             "prelude": prelude,
-            "chart_prelude": chart_prelude,
+            **({"chart_prelude": chart_prelude} if chart_prelude is not None else {}),
         },
         sort_keys=True,
         separators=(",", ":"),

@@ -1,7 +1,7 @@
 """Path-routed matrix reviews, using the same typed target as a standalone critic."""
 
-load("//projects/firestorm/defs:minions.star", "review_minion")
-load("//projects/firestorm/defs:review.star", "select_reviewers")
+load("@firestorm//defs:minions.star", "review_minion")
+load("@firestorm//defs:review.star", "select_reviewers")
 
 _ACCEPTANCE_ACTOR = "firestorm/acceptance"
 
@@ -72,7 +72,7 @@ def review_panel(name, lenses = None, slots = 5, report_protocol = storm.prompt(
     return review_minion(
         name = name,
         slots = slots,
-        workflow = storm.function("//projects/firestorm/defs:review_panel.star", "run_panel"),
+        workflow = storm.function("@firestorm//defs:review_panel.star", "run_panel"),
         workflow_options = struct(reviewers = DEFAULT_LENSES if lenses == None else lenses),
         report_protocol = report_protocol,
         **kwargs

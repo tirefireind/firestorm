@@ -14,13 +14,24 @@ from pathlib import Path
 
 import pytest
 
-from firestorm.bundles.binding import actor_settings, standing_targets
+from firestorm.bundles.binding import actor_settings, applied_chart, standing_targets
 from firestorm.bundles.cli import main
-from firestorm.bundles.manifest import BundleError, actor_contracts, build_stormfile, check, install, read, write
+from firestorm.bundles.manifest import (
+    Bundle,
+    BundleError,
+    actor_contracts,
+    build_stormfile,
+    check,
+    digest,
+    install,
+    read,
+    write,
+)
 from firestorm.bundles.personas import PARAMETER_BOUNDS
 from firestorm.bundles.prompt_fragments import fragment
 from firestorm.bundles.runtime import FlowHost, record
 from firestorm.bundles.stormfile import StormfileError, evaluate
+from firestorm.statechart import StateChart
 from firestorm.watch.config import WatchConfig
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light"
@@ -185,8 +196,67 @@ def test_runtime_policies_are_pinned_with_the_watched_targets() -> None:
         assert turn["kind"] == "machine_ref"
         assert bundle.manifest["modules"][turn["label"]] in bundle.layers
     assert bundle.manifest["prelude"] in bundle.layers
-    assert bundle.manifest["machine_prelude"] in bundle.layers
+    assert "machine_prelude" not in bundle.manifest
     assert all("reflexes" not in flow and "secrets" not in flow for flow in flows.values())
+
+
+def test_replay_loads_both_saved_prelude_layers(tmp_path: Path) -> None:
+    # Minimal older split prelude with different output from the installed prelude.
+    prelude = """
+saved_reason = "saved rule layer"
+flow_rule = None
+action = None
+flowset = None
+apply = None
+"""
+    machine_prelude = """
+def _record(**defaults):
+    def build(data):
+        return struct(**dict(defaults, **data))
+    return build
+
+def _wrap(value):
+    return struct(**value)
+
+def _machine(name, entry, args, decision = False):
+    return struct(entry = entry, args = args, decision = decision)
+
+def _done(reason):
+    return {"_exit": "terminal", "turn": "director", "reason": reason + ": saved chart layer",
+            "tier": "classical", "dispatch": False}
+
+storm = struct(record = _record, machine = _machine, wrap = _wrap)
+step = struct(done = _done)
+"""
+    # An old/retired label must resolve from the bundle, not the shipped tree.
+    helper = "//projects/firestorm/defs:historical_v1.star"
+    module = ":chart.star"
+    sources = {
+        helper: "def reason():\n    return saved_reason\n",
+        module: f"""
+load({json.dumps(helper)}, "reason")
+
+def decide(facts):
+    return step.done(reason = reason())
+
+chart = storm.machine(name = "chart", entry = decide, args = [storm.record()], decision = True)
+""",
+    }
+    layers = {digest(text): text for text in [prelude, machine_prelude, *sources.values()]}
+    manifest = {
+        "layers": sorted(layers),
+        "modules": {label: digest(source) for label, source in sources.items()},
+        "prelude": digest(prelude),
+        "machine_prelude": digest(machine_prelude),
+    }
+    saved = read(write(Bundle(manifest, layers), tmp_path / "bundle"))
+    reference = {"kind": "machine_ref", "label": module, "name": "chart"}
+    chart = applied_chart(saved, reference)
+    replayed = StateChart.from_definition(chart.definition, chart.name)
+    assert replayed.digest == chart.digest
+    assert replayed.decide({})["reason"] == "saved rule layer: saved chart layer"
+    host = FlowHost(saved)
+    assert host.call({"kind": "function", "label": helper, "name": "reason"}) == "saved rule layer"
 
 
 def test_a_stormfile_can_pin_its_own_review_repair_policy(tmp_path: Path) -> None:
