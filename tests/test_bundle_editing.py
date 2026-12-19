@@ -4,6 +4,7 @@ no goal: a storm's goal is its own, restated on the storm, never in the bundle i
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -28,34 +29,40 @@ def instance(tmp_path: Path) -> Path:
     return root
 
 
-def critic(found: list[dict]) -> dict:
-    [flowset] = found
-    return next(actor for actor in flowset["actors"] if actor["target"] == "cl-review")
+def critic(summary: dict) -> dict:
+    return next(actor for actor in summary["actors"] if actor["target"] == "cl-review")
 
 
-def test_an_applied_flowset_shows_every_actor(instance: Path) -> None:
-    [flowset] = applied(instance)
-    assert flowset["flowset"] == "contact-light" and flowset["revisions"] == []
-    review = critic([flowset])
+def test_an_applied_group_shows_every_actor(instance: Path) -> None:
+    groups = applied(instance)
+    assert list(groups) == ["contact-light"]
+    summary = groups["contact-light"]
+    assert summary["revisions"] == []
+    review = critic(summary)
     assert (review["name"], review["model"]["model"], review["template"]["path"]) == (
         "critic",
         "gpt-6.1-sol",
         "prompts/critic.md.j2",
     )
     assert "{{ head_sha }}" in review["template"]["source"]
-    assert "goals" not in flowset
+    assert "goals" not in summary
 
 
 def test_capacity_revision_uses_prime_capability_for_a_renamed_template(instance: Path) -> None:
-    [active] = applied(instance)
+    active = applied(instance)["contact-light"]
     original = bundle(instance, active["manifest_id"])
     [flowset] = original.manifest["flowsets"]
     next(flow for flow in flowset["flows"] if flow["name"] == "cl-prime")["rule"] = "project_prime"
     install(original, instance, environ=SECRETS, read_1password=lambda _: True)
 
     revised = revise_capacity(
-        instance, flowset="contact-light", target="cl-prime", slots=5, max_open=7,
-        note="Reserve space for follow-ups", expected_manifest_id=original.manifest_id,
+        instance,
+        group_name="contact-light",
+        target="cl-prime",
+        slots=5,
+        max_open=7,
+        note="Reserve space for follow-ups",
+        expected_manifest_id=original.manifest_id,
     )
     applied_prime = resolve(instance, "cl-prime")
     assert applied_prime.manifest_id == revised.manifest_id
@@ -65,33 +72,35 @@ def test_capacity_revision_uses_prime_capability_for_a_renamed_template(instance
 
 
 def test_a_revised_prompt_is_a_new_bundle_checked_against_its_rules_inputs(instance: Path) -> None:
-    before = applied(instance)[0]["manifest_id"]
-    source = critic(applied(instance))["template"]["source"]
+    before = applied(instance)["contact-light"]["manifest_id"]
+    source = critic(applied(instance)["contact-light"])["template"]["source"]
     with pytest.raises(BundleError, match="uses head_plan, which review_minion does not pass its critic"):
         revise_actor(
             instance,
-            flowset="contact-light",
+            group_name="contact-light",
             target="cl-review",
             note="x",
             template_source=source + "\nThe plan: {{ head_plan }}\n",
         )
-    assert applied(instance)[0]["manifest_id"] == before  # a refused revision changes nothing
+    assert applied(instance)["contact-light"]["manifest_id"] == before  # a refused revision changes nothing
+    now = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
     revised = revise_actor(
         instance,
-        flowset="contact-light",
+        group_name="contact-light",
         target="cl-review",
         note="Name the merge base.",
         template_source=source + "\nCompare against {{ merge_base }}.\n",
         model="openai/gpt-6-luna",
+        now=now,
     )
-    [flowset] = applied(instance)
-    assert flowset["manifest_id"] == revised.manifest_id != before
-    review = critic([flowset])
+    summary = applied(instance)["contact-light"]
+    assert summary["manifest_id"] == revised.manifest_id != before
+    review = critic(summary)
     assert review["template"]["source"].endswith("Compare against {{ merge_base }}.\n")
     assert review["model"]["model"] == "gpt-6-luna" and review["model"]["thinking"] == "high"
-    assert flowset["revisions"] == [
+    assert summary["revisions"] == [
         {
-            "at": flowset["revisions"][0]["at"],
+            "at": now.isoformat(),
             "parent": before,
             "target": "cl-review",
             "attr": "critic",
@@ -103,10 +112,10 @@ def test_a_revised_prompt_is_a_new_bundle_checked_against_its_rules_inputs(insta
 
 
 def test_mid_flow_actor_mutation_reaches_job_binding_on_next_tick(instance: Path) -> None:
-    before_ptr, source = active_manifest(instance), critic(applied(instance))["template"]["source"]
+    before_ptr, source = active_manifest(instance), critic(applied(instance)["contact-light"])["template"]["source"]
     revised = revise_actor(
         instance,
-        flowset="contact-light",
+        group_name="contact-light",
         target="cl-review",
         note="Tune mid-flow",
         model="openrouter/google/gemini-4-neon",
@@ -157,22 +166,50 @@ def test_the_console_reads_and_revises_an_applied_bundle_and_never_its_goal(
             "trusted_ref": "trunk",
         },
     )
+    runtime.runner_root = tmp_path / "runners"
+    activation = runtime.runner_root / "bundle-reader"
+    activation.mkdir(parents=True)
+    (activation / "activation.token").write_text("test-token")
+    runtime.store.register_activation(
+        activation_id=activation.name,
+        job_id="sv-no-sim-godot",
+        role="supervisor",
+        task_ref="goal:sv-no-sim-godot",
+        tasking="Read applied bundles",
+    )
     client = TestClient(
         Starlette(
             routes=[
                 route
                 for route in app_module.app.routes
-                if isinstance(route, Route) and route.path.startswith("/api/bundles")
+                if isinstance(route, Route)
+                and (route.path.startswith("/api/bundles") or route.path in {"/api/agent/bundles", "/api/agent/look"})
             ]
         )
     )
     try:
-        listed = client.get("/api/bundles").json()
-        assert [flowset["flowset"] for flowset in listed["flowsets"]] == ["contact-light"]
-        one = client.get(f"/api/bundles/{listed['flowsets'][0]['manifest_id']}").json()
-        assert (
-            one["manifest_id"] == listed["flowsets"][0]["manifest_id"] and one["flowsets"][0]["name"] == "contact-light"
+        summary = applied(instance)["contact-light"]
+        expected = {"flowsets": [{"flowset": "contact-light", **summary}]}
+        assert client.get("/api/bundles").json() == expected
+        headers = {"Authorization": "Bearer test-token"}
+        read = client.post(
+            "/api/agent/bundles", headers=headers, json={"activation_id": activation.name, "action": "read"}
         )
+        assert read.status_code == 200 and read.json() == {"ok": True, **expected}
+        look = client.post(
+            "/api/agent/look", headers=headers, json={"activation_id": activation.name, "what": "bundles"}
+        )
+        assert look.status_code == 200 and look.json() == {"ok": True, "result": expected}
+        denied = client.post(
+            "/api/agent/bundles",
+            headers=headers,
+            json={"activation_id": activation.name, "action": "revise_actor", "flowset": "another-group"},
+        )
+        assert denied.status_code == 403
+        assert denied.json() == {"error": "a prime revises only the flowset its own job is in"}
+        manifest_id = summary["manifest_id"]
+        one = client.get(f"/api/bundles/{manifest_id}").json()
+        assert one == {"manifest_id": manifest_id, **bundle(instance, manifest_id).manifest}
         refused = client.post(
             "/api/bundles/actor",
             json={"flowset": "contact-light", "target": "cl-review", "note": "x", "template_source": "{{ nonsense }}"},
@@ -190,13 +227,29 @@ def test_the_console_reads_and_revises_an_applied_bundle_and_never_its_goal(
         )
         assert goal.status_code in (404, 405)
         assert runtime.store.storm_configuration("sv-no-sim-godot")["options"]["goal"] == "The old goal."
+        actor = client.post(
+            "/api/agent/bundles",
+            headers=headers,
+            json={
+                "activation_id": activation.name,
+                "action": "revise_actor",
+                "flowset": "contact-light",
+                "target": "cl-review",
+                "note": "Use the faster tier",
+                "tier": "fast",
+            },
+        )
+        assert actor.status_code == 200, actor.json()
+        updated_id = applied(instance)["contact-light"]["manifest_id"]
+        assert actor.json() == {"ok": True, "manifest_id": updated_id}
+        assert updated_id != manifest_id
         capacity = client.post(
             "/api/bundles/capacity",
             json={
                 "flowset": "contact-light",
                 "target": "sv-no-sim-godot",
                 "note": "Available quota",
-                "expected_manifest_id": one["manifest_id"],
+                "expected_manifest_id": updated_id,
                 "slots": 20,
                 "max_open": 20,
                 "allocation": {"tokens": 21, "implementer": 20, "finisher": 20, "prime": 1},
@@ -205,5 +258,6 @@ def test_the_console_reads_and_revises_an_applied_bundle_and_never_its_goal(
         assert capacity.status_code == 200, capacity.json()
         revised = client.get(f"/api/bundles/{capacity.json()['manifest_id']}").json()
         assert revised["invocations"]["sv-no-sim-godot"]["slots"] == 20
+        assert client.get(f"/api/bundles/{manifest_id}").json() == one
     finally:
         runtime.store.db.close()

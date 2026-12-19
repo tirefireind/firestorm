@@ -3,7 +3,7 @@
 An applied bundle is never changed. A revision of an actor bundle (its prompt, model, budget,
 timeouts) is a new content-addressed bundle built from the applied one, checked as a
 build checks it (every prompt against the inputs its rule passes), with a revision history naming
-its parent and why it was made. The flowset's pointer moves to it; the bundle it replaced stays in
+its parent and why it was made. The Stormfile group's pointer moves to it; the bundle it replaced stays in
 the store, so anything started on it keeps reading what it started with.
 """
 
@@ -23,7 +23,7 @@ from firestorm.watch.config import supervisor_allocation
 
 
 def _active(instance: Path) -> dict[str, str]:
-    """flowset name -> the manifest id its pointer names."""
+    """Stormfile group name -> the manifest id its pointer names."""
     pointers = (instance / "bundles" / "active").glob("*.json")
     return {pointer.stem: json.loads(pointer.read_text())["manifest_id"] for pointer in sorted(pointers)}
 
@@ -32,20 +32,29 @@ def bundle(instance: Path, manifest_id: str) -> Bundle:
     return read(instance / "bundles" / manifest_id.removeprefix("sha256:"))
 
 
-def applied(instance: Path) -> list[dict[str, Any]]:
-    """Every applied flowset: its bundle, and every actor bundle in it, text and all."""
-    found = []
+def _groups(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    # These keys are part of the saved, content-addressed manifest format.
+    return manifest["flowsets"]
+
+
+def _targets(manifest: dict[str, Any], group_name: str) -> list[dict[str, Any]]:
+    [group] = [entry for entry in _groups(manifest) if entry["name"] == group_name]
+    return group["flows"]
+
+
+def applied(instance: Path) -> dict[str, dict[str, Any]]:
+    """The active manifest and actor summaries for each applied Stormfile group."""
+    found = {}
     for name, manifest_id in _active(instance).items():
         current = bundle(instance, manifest_id)
-        [flowset] = [entry for entry in current.manifest["flowsets"] if entry["name"] == name]
         actors = []
-        for flow in flowset["flows"]:
-            for field, value in flow["attr"].items():
+        for target_data in _targets(current.manifest, name):
+            for field, value in target_data["attr"].items():
                 if isinstance(value, dict) and value.get("kind") == "actor_bundle":
                     template = value["template"]
                     actors.append(
                         {
-                            "target": flow["name"],
+                            "target": target_data["name"],
                             "attr": field,
                             "name": value["name"],
                             "role": value["role"],
@@ -59,26 +68,28 @@ def applied(instance: Path) -> list[dict[str, Any]]:
                             },
                         }
                     )
-        found.append(
-            {
-                "flowset": name,
-                "manifest_id": manifest_id,
-                "actors": actors,
-                "revisions": current.manifest.get("revisions", []),
-            }
-        )
+        found[name] = {
+            "manifest_id": manifest_id,
+            "actors": actors,
+            "revisions": current.manifest.get("revisions", []),
+        }
     return found
 
 
+def applied_payload(groups: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Encode the public bundle listing with its original HTTP field names."""
+    return {"flowsets": [{"flowset": name, **summary} for name, summary in groups.items()]}
+
+
 def _revise(
-    instance: Path, flowset: str, target: str, kind: str, change: Any, note: str, now: datetime | None
+    instance: Path, group_name: str, target: str, kind: str, change: Any, note: str, now: datetime | None
 ) -> Bundle:
-    """A new bundle from the flowset's applied one, `change(flow, value, layer)` applied to the
+    """A new revision of the group's applied bundle, `change(target_data, value, layer)` applied to the
     target's attr of `kind` (there is one), checked and activated."""
     active = _active(instance)
-    if flowset not in active:
-        raise BundleError([f"no applied flowset {flowset}"])
-    parent = bundle(instance, active[flowset])
+    if group_name not in active:
+        raise BundleError([f"no applied flowset {group_name}"])
+    parent = bundle(instance, active[group_name])
     manifest, layers = copy.deepcopy(parent.manifest), dict(parent.layers)
 
     def layer(text: str) -> str:
@@ -86,24 +97,25 @@ def _revise(
         layers[key] = text
         return key
 
-    [entry] = [entry for entry in manifest["flowsets"] if entry["name"] == flowset]
-    flows = {flow["name"]: flow for flow in entry["flows"]}
-    if target not in flows:
-        raise BundleError([f"flowset {flowset} has no target {target}"])
-    flow = flows[target]
-    fields = [field for field, value in flow["attr"].items() if isinstance(value, dict) and value.get("kind") == kind]
+    targets = {entry["name"]: entry for entry in _targets(manifest, group_name)}
+    if target not in targets:
+        raise BundleError([f"flowset {group_name} has no target {target}"])
+    target_data = targets[target]
+    fields = [
+        field for field, value in target_data["attr"].items() if isinstance(value, dict) and value.get("kind") == kind
+    ]
     if len(fields) != 1:
         raise BundleError([f"{target} has {len(fields)} {kind} attrs; name the one to revise"])
-    change(flow, flow["attr"][fields[0]], layer)
-    problems = _contract_problems(flow, layers)
+    change(target_data, target_data["attr"][fields[0]], layer)
+    problems = _contract_problems(target_data, layers)
     if problems:
         raise BundleError(problems)
-    return _publish_revision(instance, flowset, parent, manifest, layers, target, fields[0], note, now)
+    return _publish_revision(instance, group_name, parent, manifest, layers, target, fields[0], note, now)
 
 
 def _publish_revision(
     instance: Path,
-    flowset: str,
+    group_name: str,
     parent: Bundle,
     manifest: dict[str, Any],
     layers: dict[str, str],
@@ -120,18 +132,18 @@ def _publish_revision(
     manifest["layers"] = sorted({key for key in layers if key in _referenced(manifest)})
     revised = Bundle(manifest=manifest, layers={key: layers[key] for key in manifest["layers"]})
     write(revised, instance / "bundles" / revised.manifest_id.removeprefix("sha256:"))
-    activate(instance, flowset, revised.manifest_id, at, expected=parent.manifest_id)
+    activate(instance, group_name, revised.manifest_id, at, expected=parent.manifest_id)
     return revised
 
 
-def _param_fields(flow: dict[str, Any]) -> set[str]:
-    return {binding["path"][0] for binding in flow.get("param_bindings", ())}
+def _param_fields(target_data: dict[str, Any]) -> set[str]:
+    return {binding["path"][0] for binding in target_data.get("param_bindings", ())}
 
 
 def revise_capacity(
     instance: Path,
     *,
-    flowset: str,
+    group_name: str,
     target: str,
     slots: int,
     note: str,
@@ -142,9 +154,9 @@ def revise_capacity(
 ) -> Bundle:
     """Revise one standing minion or one prime invocation, with native capacity fields."""
     active = _active(instance)
-    manifest_id = active.get(flowset)
+    manifest_id = active.get(group_name)
     if manifest_id is None:
-        raise BundleError([f"no applied flowset {flowset}"])
+        raise BundleError([f"no applied flowset {group_name}"])
     if manifest_id != expected_manifest_id:
         raise BundleError(["the applied bundle changed; read its current manifest before revising"])
     if not isinstance(note, str) or not note.strip():
@@ -155,27 +167,27 @@ def revise_capacity(
         raise BundleError(["max_open must be a nonnegative integer"])
     parent = bundle(instance, manifest_id)
     manifest = copy.deepcopy(parent.manifest)
-    [entry] = [entry for entry in manifest["flowsets"] if entry["name"] == flowset]
-    flows = {flow["name"]: flow for flow in entry["flows"]}
-    flow = flows.get(target)
-    capability = adapter(flow) if flow else None
+    targets = {entry["name"]: entry for entry in _targets(manifest, group_name)}
+    target_data = targets.get(target)
+    capability = adapter(target_data) if target_data else None
     capacity = {"slots": slots}
     if max_open is not None:
         capacity["max_open"] = max_open
     if capability in ("review", "mend"):
         if allocation is not None or (capability == "review" and max_open is not None):
-            raise BundleError([f"{flow['rule']} {target} does not take those capacity settings"])
-        if _param_fields(flow) & capacity.keys():
+            raise BundleError([f"{target_data['rule']} {target} does not take those capacity settings"])
+        if _param_fields(target_data) & capacity.keys():
             raise BundleError(["use the job's Dynamic parameters to change declared capacity fields"])
-        flow["attr"].update(capacity)
+        target_data["attr"].update(capacity)
     elif capability == "prime" or (
-        flow is None and re.fullmatch(r"sv-[a-z0-9][a-z0-9-]{1,60}", target)
-        and any(is_template(item) and adapter(item) == "prime" for item in flows.values())
+        target_data is None
+        and re.fullmatch(r"sv-[a-z0-9][a-z0-9-]{1,60}", target)
+        and any(is_template(item) and adapter(item) == "prime" for item in targets.values())
     ):
-        templates = [flow] if flow else [item for item in flows.values() if is_template(item)]
+        templates = [target_data] if target_data else [item for item in targets.values() if is_template(item)]
         for template in templates:
             task = (template["attr"].get("minion_ref") or {}).get("ref")
-            if _param_fields(flows.get(task, {})) & capacity.keys() or (
+            if _param_fields(targets.get(task, {})) & capacity.keys() or (
                 allocation is not None and "allocation" in _param_fields(template)
             ):
                 raise BundleError(["use the job's Dynamic parameters to change declared capacity fields"])
@@ -189,8 +201,8 @@ def revise_capacity(
         invocations = manifest.setdefault("invocations", {})
         invocations[target] = {**invocations.get(target, {}), **capacity}
     else:
-        raise BundleError([f"flowset {flowset} has no capacity for {target}"])
-    return _publish_revision(instance, flowset, parent, manifest, parent.layers, target, "capacity", note, now)
+        raise BundleError([f"flowset {group_name} has no capacity for {target}"])
+    return _publish_revision(instance, group_name, parent, manifest, parent.layers, target, "capacity", note, now)
 
 
 def _referenced(manifest: dict[str, Any]) -> set[str]:
@@ -209,14 +221,14 @@ def _referenced(manifest: dict[str, Any]) -> set[str]:
             for value in node:
                 walk(value)
 
-    walk(manifest["flowsets"])
+    walk(_groups(manifest))
     return found
 
 
 def revise_actor(
     instance: Path,
     *,
-    flowset: str,
+    group_name: str,
     target: str,
     note: str,
     template_source: str | None = None,
@@ -241,10 +253,12 @@ def revise_actor(
             raise BundleError([f"timeout must be a non-negative duration, got {value!r}"])
         return {"kind": "duration", "seconds": int(seconds)}
 
-    def change(flow: dict[str, Any], actor: dict[str, Any], layer: Any) -> None:
+    def change(target_data: dict[str, Any], actor: dict[str, Any], layer: Any) -> None:
         if (model is not None or thinking is not None) and any(
-            len(binding["path"]) == 2 and binding["path"][1] == "model" and flow["attr"][binding["path"][0]] is actor
-            for binding in flow.get("param_bindings", ())
+            len(binding["path"]) == 2
+            and binding["path"][1] == "model"
+            and target_data["attr"][binding["path"][0]] is actor
+            for binding in target_data.get("param_bindings", ())
         ):
             raise BundleError(["use the job's Dynamic parameters to change a declared model or effort"])
         if template_source is not None:
@@ -270,4 +284,4 @@ def revise_actor(
         if timeouts is not None:
             actor["timeouts"] = {tool: _timeout_duration(value) for tool, value in timeouts.items()}
 
-    return _revise(instance, flowset, target, "actor_bundle", change, note, now)
+    return _revise(instance, group_name, target, "actor_bundle", change, note, now)
