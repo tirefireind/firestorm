@@ -2,6 +2,8 @@ import asyncio
 import json
 from pathlib import Path
 
+from job_fixtures import add_job
+
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import Store
 
@@ -45,7 +47,7 @@ def test_journal_publishes_only_finalized_assistant_replies(tmp_path: Path) -> N
 
 def test_detector_event_survives_runner_event_ingestion_without_response_text(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
-    store.register_job("job", "Job", "tattle:job")
+    add_job(store, "job", "Job", "tattle:job")
     store.register_activation(
         activation_id="bothash", job_id="job", role="mender", task_ref="task", tasking="Audit repair"
     )

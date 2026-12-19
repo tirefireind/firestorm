@@ -30,6 +30,7 @@ from firestorm.bundles.mirror import mirror, mirror_text, self_graph
 from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
+from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.checkout import CheckoutError
 from firestorm.watch.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate
@@ -66,6 +67,13 @@ OWN = [
 ]
 """
 PRIME_MOUNTS = "    mounts = [BOOK, CHIT],\n    allocation"
+
+
+def applied_job(web: Store, instance: Path, job_id: str) -> str:
+    """Register the applied standing targets as the dispatcher does; `job_id` must be one of them."""
+    _register_applied_jobs(web, instance)
+    assert web.job(job_id), f"{job_id} is not an applied standing target"
+    return job_id
 
 
 def apply(
@@ -739,7 +747,7 @@ def test_in_flight_follow_up_replays_with_an_old_turn_pin_and_a_replacement(tmp_
     ))
     original = build_stormfile(path)
     install(original, tmp_path, environ=SECRETS, read_1password=lambda _: True)
-    job = rig.web.create_source_job("mend", instance_root=tmp_path)["job_id"]
+    job = applied_job(rig.web, tmp_path, "cl-mend")
     watch = rig.make(job)
     watch.environ.update(SECRETS)
     span = Span(1, "//test:flake", TRUNK, NOW - timedelta(days=1), "ci", True, "Test failed.", {})
@@ -819,7 +827,7 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
     apply(tmp_path, tmp_path)
     path = tmp_path / "stormfile" / "Stormfile"
     stock = build_stormfile(path)
-    job = rig.web.create_source_job("mend", instance_root=tmp_path)["job_id"]
+    job = applied_job(rig.web, tmp_path, "cl-mend")
     watch = rig.make(job)
     watch.environ.update(SECRETS)
     spans = []
@@ -2354,7 +2362,7 @@ cl_review = review_minion(
     template.write_text("Review PR {{ pr }} at {{ head_sha }} for schema compatibility.")
     install(build_stormfile(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
     template.write_text("This resource changed after the bundle was built.")
-    job = rig.web.create_source_job("review", instance_root=tmp_path)["job_id"]
+    job = applied_job(rig.web, tmp_path, "cl-review")
     candidate = pull(31, head_repo="contact-light/source", base_repo="contact-light/source")
     rig.forgejo.pulls[candidate.number] = candidate
     rig.forgejo.login = "claude-reviewer"
@@ -2722,7 +2730,7 @@ policy = storm.machine(name = "policy", entry = observe, args = [dict, dict], de
     closed = 'return step.wait(turn = "author", reason = "candidate scope hold")'
     rig = Rig(tmp_path)
     apply(tmp_path, tmp_path)
-    job = rig.web.create_source_job("review", instance_root=tmp_path)["job_id"]
+    job = applied_job(rig.web, tmp_path, "cl-review")
     pr = pull(31, head_repo="contact-light/source", base_repo="contact-light/source")
     rig.forgejo.pulls[pr.number] = pr
     rig.forgejo.login = "claude-reviewer"
@@ -2940,7 +2948,7 @@ def test_new_applied_jobs_store_settings_without_creating_graph_bundles(tmp_path
     assert commands.job_goal(rig.web, job_id) == "Carry the plan."
     service = rig.make(job_id)
     assert not rig.tick(60, service=service)["sweep"]["error"]
-    reviewer = rig.web.create_source_job("review", instance_root=rig.runners.root)["job_id"]
+    reviewer = applied_job(rig.web, rig.runners.root, "cl-review")
     assert rig.web.graph_bundle(reviewer) is None
     assert commands.job_settings(rig.web, reviewer, instance_root=rig.runners.root).slots == 3
 

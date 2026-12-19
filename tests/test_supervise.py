@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import add_job, review_graph, review_source, seed_graph_job
 from starlette.applications import Starlette
 from starlette.routing import Route, WebSocketRoute
 from starlette.testclient import TestClient
@@ -41,37 +42,9 @@ from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import approved_at_head
 from firestorm.watch.web import watch_routes
-from firestorm.workflow import OrchestrationWorkflow, packaged_chart, source_charts
 
 GOAL = 'Build me a "working" branch.\nThe ledgers are the measure.\tFinish at zero.'
 WORKING = "arrdem/sv-netauth-working"
-
-
-def test_the_template_is_not_a_job_of_its_own_and_a_goal_fills_it_in(tmp_path: Path):
-    assert "supervise" not in source_charts()
-    source = commands.supervisor_source(
-        packaged_chart("supervise"),
-        job_id="sv-netauth",
-        title="No sim in Godot",
-        goal=GOAL,
-        parent="sv-top",
-        readable=["/docs/book"],
-    )
-    workflow = OrchestrationWorkflow()
-    workflow.load(source=source)
-    [(name, entry)] = workflow.sources.items()
-    settings = entry["settings"]
-    assert (workflow.name, settings.kind, settings.goal, settings.parent, settings.title) == (
-        "sv-netauth",
-        "supervisor",
-        GOAL,
-        "sv-top",
-        "No sim in Godot",
-    )
-    assert settings.roles == ("supervisor", "mender") and workflow.roles == ("mender", "supervisor")
-    assert settings.policy.branch_prefix == "arrdem/sv-netauth-"
-    assert [str(path) for path in settings.readable_paths] == ["/docs/book"]
-    assert workflow.persona_templates == {"mender": "prompts/implementer.md.j2"}
 
 
 DEFAULT_PROJECT: dict[str, str] = {
@@ -80,6 +53,13 @@ DEFAULT_PROJECT: dict[str, str] = {
     "clone": "ssh://forgejo@git.tirefireind.us/contact-light/source.git",
     "trusted_ref": "trunk",
 }
+
+
+def seed_review_job(store: Store, project: dict[str, str] = DEFAULT_PROJECT) -> str:
+    """The project's review job, a graph whose source reviews the project's repository."""
+    source = review_source(forge=project["forge"], repo=project["name"], clone=project["clone"])
+    seed_graph_job(store, "cl-review", "Review", f"forgejo:{project['name']}", review_graph(source))
+    return "cl-review"
 
 
 def register_test_project(store: Store, checkout: Path, project: dict[str, str] = DEFAULT_PROJECT) -> dict[str, str]:
@@ -225,9 +205,9 @@ def test_topic_digest_is_scoped_deduplicated_bounded_and_restart_safe(tmp_path: 
         ("sibling", DEFAULT_PROJECT),
         ("foreign-repo", other_project),
         ("foreign-forge", other_forge),
-        ("unbound", None),
+        ("unbound", {"name": "", "forge": ""}),
     ):
-        store.register_job(job, job, "test", project=project)
+        add_job(store, job, job, "test", project=project["name"], forge=project["forge"])
     with pytest.raises(ValueError, match="project-bound prime"):
         store.topics.negative_finding("unbound", "unbound", "Not visible", NOW)
     store.topics.negative_finding("foreign-repo", "same-key", "Wrong repository", NOW)
@@ -3759,7 +3739,7 @@ def test_a_head_asks_for_a_review_and_the_review_watch_takes_it_up_now(tmp_path:
     hears now, with that pull request's given-up attempts cleared, instead of on its next interval."""
     rig = Rig(tmp_path)
     head = rig.start()
-    rig.web.register_job("cl-review", "Review", "forgejo:contact-light/source", chart="review")
+    seed_review_job(rig.web)
     rig.forgejo.pulls[77] = pull(77)
     rig.ask(head, "request_review", pr=77, note="Retires the 38 Orrery rows; cohorts green at its head.")
     rig.tick(60)

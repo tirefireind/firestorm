@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from job_fixtures import ledger_graph, seed_graph_job
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 
 from firestorm.bundles.personas import default_persona
@@ -17,7 +17,7 @@ from firestorm.store import Store
 from firestorm.watch.config import validate_source
 from firestorm.watch.ledger import LedgerItems, item_id, parse_ledger
 from firestorm.watch.service import WatchService
-from firestorm.workflow import OrchestrationWorkflow, packaged_chart
+from firestorm.workflow import OrchestrationWorkflow
 
 LEDGER = "tools/ci/isolated/isolated-tests.sinbin"
 INVENTORY = "tools/ci/isolated/isolated_tests.txt"
@@ -30,6 +30,7 @@ OPTIONS = dict(
     login="claude",
     credential="env:AUTHOR",
     role="mender",
+    repair={"branch_prefix": "bot/ledger-"},
 )
 
 
@@ -88,14 +89,14 @@ def test_a_ledger_source_is_checked_by_name_and_by_value(change: dict, complaint
         "sinbin_ledger",
         "mender",
         LEDGER,
-        "arrdem/ledger-",
+        "bot/ledger-",
         "",
     )
 
 
-def test_the_packaged_workflow_starts_its_mender_from_its_own_prompt():
+def test_a_ledger_workflow_starts_its_mender_from_its_own_prompt():
     workflow = OrchestrationWorkflow()
-    workflow.load(source=packaged_chart("isolated"))
+    workflow.load(source=chart())
     [(name, entry)] = workflow.sources.items()
     assert (workflow.name, name, entry["kind"], entry["settings"].ledger_path) == (
         "cl-isolated",
@@ -115,9 +116,7 @@ def chart(**options) -> str:
     call = 'source("isolated", "sinbin_ledger", "Isolated ledger", %s)\n' % ", ".join(
         f"{key} = {value!r}" for key, value in {**OPTIONS, **options}.items()
     )
-    text, replaced = re.subn(r"(?ms)^source\(.*?^\)\n", lambda _match: call, packaged_chart("isolated"), count=1)
-    assert replaced == 1
-    return text
+    return ledger_graph(call)
 
 
 class Rig:
@@ -129,7 +128,7 @@ class Rig:
         self.checkout = FakeCheckout(self.forgejo, tmp_path)
         self.checkout.files[LEDGER] = ledger(*labels)
         self.runners = Runners(tmp_path)
-        assert self.web.create_source_job("isolated")["job_id"] == "cl-isolated"
+        seed_graph_job(self.web, "cl-isolated", "Isolated", "sinbin:o/r", chart())
         current = self.web.graph_bundle("cl-isolated")
         self.web.add_graph_bundle(
             "cl-isolated",
@@ -169,7 +168,7 @@ def test_each_entry_is_repaired_by_one_pull_request_and_is_done_when_it_leaves_t
     [first] = rig.sweep(0)["sweep"]["dispatched"]
     launch = rig.runners.launched[0]
     label = DOCK if launch["task_ref"] == f"span:{item_id(DOCK)}@{TRUNK}" else ROLL
-    branch = f"arrdem/ledger-{item_id(label)}-{label.rpartition(':')[2].replace('_', '-')}"
+    branch = f"bot/ledger-{item_id(label)}-{label.rpartition(':')[2].replace('_', '-')}"
     prompt = rig.runners.prompts[first]
     assert prompt.startswith("You are freeing one test for o/r from its isolated CI worker.")
     assert f"Test: {label}" in prompt and f"Your branch: {branch}" in prompt
@@ -206,7 +205,7 @@ def test_each_entry_is_repaired_by_one_pull_request_and_is_done_when_it_leaves_t
 def test_a_reviewers_change_request_brings_the_same_session_back_with_this_workflows_prompt(tmp_path: Path):
     rig = Rig(tmp_path, [ROLL])
     [first] = rig.sweep(0)["sweep"]["dispatched"]
-    branch = f"arrdem/ledger-{item_id(ROLL)}-eva-roll-timing-test"
+    branch = f"bot/ledger-{item_id(ROLL)}-eva-roll-timing-test"
     rig.forgejo.pulls[1401] = pull(1401, head_ref=branch, author="claude")
     rig.web.record_repair(
         command_id="c1",

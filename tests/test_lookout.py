@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import add_job, review_graph, review_source, seed_graph_job
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
@@ -38,8 +39,13 @@ def console(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("FIRESTORM_REVIEWER_TOKEN", raising=False)
     web = Store(tmp_path / "web.sqlite3")
     dispatch = DispatchStore(tmp_path / "dispatch.sqlite3")
-    web.register_job("cl-review", "Contact Light review", "forgejo:contact-light/source", chart="review")
-    web.register_job("pr1089", "PR 1089", "tattle:pr1089", dispatch_managed=True)
+    review = review_source(
+        forge="https://git.tirefireind.us",
+        repo="contact-light/source",
+        clone="ssh://forgejo@git.tirefireind.us/contact-light/source.git",
+    )
+    seed_graph_job(web, "cl-review", "Contact Light review", "forgejo:contact-light/source", review_graph(review))
+    add_job(web, "pr1089", "PR 1089", "tattle:pr1089", dispatch_managed=True)
     cases = dispatch.watches
     cases.ensure("cl-review")
     # 1212: changes requested this morning, reworked under a hold, now being reviewed again.
@@ -486,7 +492,7 @@ MENDER, CLOCK = "mn3f2a-14-ffffffffff-1", "//tools/wall_clock:repository_wall_cl
 @pytest.fixture
 def mending(console):
     """A mending job beside the review job: one span repaired and in review, one in flight."""
-    console.web.create_source_job("mend")
+    add_job(console.web, "cl-mend", "Mend", "midden:contact-light/source")
     mends = console.cases.mends
     console.cases.ensure("cl-mend")
     packet = dict(
@@ -628,7 +634,7 @@ def test_a_mending_watch_is_read_the_same_way_in_its_own_terms(mending) -> None:
 
 
 def test_a_frontier_watch_reads_chits_tickets_in_chits_order(console) -> None:
-    console.web.create_source_job("deliver")
+    add_job(console.web, "cl-deliver", "Deliver", "chit:contact-light/source")
     console.cases.ensure("cl-deliver")
     console.cases.replace_tickets(
         "cl-deliver",

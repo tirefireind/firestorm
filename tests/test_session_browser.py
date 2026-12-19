@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+from job_fixtures import add_job
 from playwright.sync_api import expect, sync_playwright
 from starlette.requests import Request
 
@@ -55,7 +56,7 @@ def test_text_attachments_in_shared_pane(browser_runtime, host):
         )
         store.register_conversation_config(job, "Attachment test", "implementer", options=options, defaults={})
     else:
-        store.register_job(job, "Attachment test", "goal:owner/repo")
+        add_job(store, job, "Attachment test", "goal:owner/repo")
     store.register_activation(
         activation_id="worker", job_id=job, role="implementer", task_ref="test", tasking="Read attachments"
     )
@@ -129,7 +130,7 @@ def test_text_attachments_in_shared_pane(browser_runtime, host):
 @pytest.mark.timeout(25)
 def test_consultation_card_shows_context_choice_and_evidence(browser_runtime):
     runtime = browser_runtime
-    runtime.store.register_job("browser-job", "Browser test storm", "goal:contact-light/source")
+    add_job(runtime.store, "browser-job", "Browser test storm", "goal:contact-light/source")
     runtime.store.register_activation(
         activation_id="worker", job_id="browser-job", role="implementer", task_ref="test", tasking="Test worker"
     )
@@ -201,7 +202,7 @@ def test_consultation_card_shows_context_choice_and_evidence(browser_runtime):
 @pytest.mark.parametrize("socket_available", [False, True], ids=["socket-refused", "socket-overlap"])
 def test_inline_transcript_styles_and_worker_archive(browser_runtime, socket_available):
     runtime = browser_runtime
-    runtime.store.register_job("browser-job", "Browser test storm", "goal:contact-light/source")
+    add_job(runtime.store, "browser-job", "Browser test storm", "goal:contact-light/source")
     runtime.store.register_activation(
         activation_id="worker", job_id="browser-job", role="implementer", task_ref="test", tasking="Test worker"
     )
@@ -372,7 +373,7 @@ def test_a_storm_opened_before_its_prime_gains_a_working_prime_tab_from_the_feed
     """A storm opened as it starts is drawn before its prime registers. The prime's first sessions update
     adds its Prime tab, after Overview, without a reload, and the tab opens the prime's chat."""
     runtime = browser_runtime
-    runtime.store.register_job("fresh-storm", "Fresh storm", "goal:contact-light/source")
+    add_job(runtime.store, "fresh-storm", "Fresh storm", "goal:contact-light/source")
     response = _get(app.job_view, "/jobs/fresh-storm", "", job_id="fresh-storm")
     assert response.status_code == 200
     html = response.body.decode()

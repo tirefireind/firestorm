@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import add_job
 
 from firestorm.bundles.manifest import BundleError, _topology_problems, build_stormfile
 from firestorm.bundles.stormfile import actor_bundle, model_ref, prompt_ref
@@ -253,7 +254,7 @@ def host_rig(tmp_path):
     store = Store(tmp_path / "web.sqlite3")
     for actor in ("a", "b"):
         dispatch.watches.mailbox.configure(actor, {})
-        store.register_job(actor, actor, "goal:repo")
+        add_job(store, actor, actor, "goal:repo")
         store.register_activation(
             activation_id=f"{actor}-runner", job_id=actor, role="supervisor", task_ref="goal", tasking="test"
         )
@@ -328,7 +329,7 @@ def test_dispatch_replays_durable_journal_without_console_and_retries_partial_li
 def test_fanout_and_reply_share_cost_root_across_replay(host_rig):
     host, store, _ = host_rig
     host.mailbox.configure("c", {})
-    store.register_job("c", "c", "goal:repo")
+    add_job(store, "c", "c", "goal:repo")
     store.register_activation(activation_id="c-runner", job_id="c", role="supervisor", task_ref="goal", tasking="test")
     root = "activation:a-runner"
     post(host.mailbox, "one", plan_root_id=root, correlation_id="caller-label")
@@ -424,7 +425,7 @@ def test_paused_sender_gets_durable_recovery_before_human(host_rig):
 
 def test_sender_without_any_session_can_raise_human_consultation(host_rig):
     host, store, _ = host_rig
-    store.register_job("no-session", "No session", "goal:repo")
+    add_job(store, "no-session", "No session", "goal:repo")
     post(host.mailbox, "one", sender="no-session", ttl_seconds=5)
     asyncio.run(host.run_once(now=5))
     question = store.consultation("no-session")
@@ -898,7 +899,7 @@ def test_stalled_receivers_do_not_start_healthy_delivery_after_ttl(host_rig):
 
     for n in range(9):
         actor = f"receiver-{n}"
-        store.register_job(actor, actor, "goal:repo")
+        add_job(store, actor, actor, "goal:repo")
         store.register_activation(activation_id=actor, job_id=actor, role="supervisor", task_ref="goal", tasking="work")
         host.mailbox.configure(actor, {})
         post(host.mailbox, f"stall-{n}" if n < 8 else "expired-healthy", target=actor, ttl_seconds=3)

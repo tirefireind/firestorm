@@ -8,6 +8,7 @@ import pytest
 from anosqlc_runtime import ConnectionBuilder, timing
 from firestorm._queries import Queries
 from firestorm._watch_queries import Queries as WatchQueries
+from job_fixtures import add_job
 
 from firestorm import connections
 from firestorm.driver.scheduler import DispatchStore
@@ -30,7 +31,7 @@ def test_all_mode_names_generated_and_filtered_queries_without_values(tmp_path, 
         closing(connections.read_only(dispatch_path, database="dispatch")) as ro,
     ):
         assert {r["database"] for r in _records(caplog) if r["query"] == "setup_pragma"} == {"web", "dispatch"}
-        web.register_job(secret, "private-title", "goal:o/r")
+        add_job(web, secret, "private-title", "goal:o/r")
         caplog.clear()
         assert web.q.session(id=secret) is None
         assert web.q.jobs(include_conversations=0).filter(id=secret).fetchall()[0].id == secret
@@ -60,7 +61,7 @@ def test_default_threshold_covers_bulk_fetch_and_cumulative_steps(tmp_path, monk
     web = Store(tmp_path / "web.sqlite3")
     with closing(web.db):
         for i in range(2):
-            web.register_job(f"sv-{i}", "test", "goal:o/r")
+            add_job(web, f"sv-{i}", "test", "goal:o/r")
         assert len(web.q.jobs(include_conversations=0).fetchall()) == 2
         assert not _records(caplog)
 
@@ -127,7 +128,7 @@ def test_fetch_error_is_unchanged_and_failure_to_log_does_not_break_rollback(tmp
     monkeypatch.setattr(connections, "_budget", connections._Budget())
     web = Store(tmp_path / "web.sqlite3")
     with closing(web.db):
-        web.register_job("sv-existing", "test", "goal:o/r")
+        add_job(web, "sv-existing", "test", "goal:o/r")
         caplog.clear()
         original = ValueError("secret row factory error")
 

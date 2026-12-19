@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import add_job
 
 from firestorm.envelopes import activation_dispatch, branch_cause, input_cause, pull_cause
 from firestorm.store import Store
@@ -39,7 +40,7 @@ def spend(store, name, sequence, response, usd):
 def test_aggregate_survives_restart_with_overlapping_descendants(tmp_path: Path):
     path = tmp_path / "console.db"
     store = Store(path)
-    store.register_job("job", "Job", "manual")
+    add_job(store, "job", "Job", "manual")
     root = activation_dispatch("root")
     start(store, "root", 0)
     start(store, "a", 2, root)
@@ -73,7 +74,7 @@ def test_aggregate_survives_restart_with_overlapping_descendants(tmp_path: Path)
 
 def test_spend_and_journal_cursor_rollback_together(tmp_path, monkeypatch):
     store = Store(tmp_path / "console.db")
-    store.register_job("job", "Job", "manual")
+    add_job(store, "job", "Job", "manual")
     start(store, "root", 0)
     root = activation_dispatch("root")
 
@@ -94,7 +95,7 @@ def test_spend_and_journal_cursor_rollback_together(tmp_path, monkeypatch):
 
 def test_activation_cannot_change_root(tmp_path: Path):
     store = Store(tmp_path / "console.db")
-    store.register_job("job", "Job", "manual")
+    add_job(store, "job", "Job", "manual")
     start(store, "one", 0)
     start(store, "two", 0)
     start(store, "child", 1, activation_dispatch("one"))
@@ -113,7 +114,7 @@ def runner_event(store, name, sequence, kind, seconds, **fields):
 
 def test_independent_owner_turn_and_inherited_repair_on_a_resident_actor(tmp_path):
     store = Store(tmp_path / "console.db")
-    store.register_job("job", "Job", "manual")
+    add_job(store, "job", "Job", "manual")
     store.register_activation(
         activation_id="head", job_id="job", role="supervisor", task_ref="goal", tasking="goal", now=at(0)
     )
@@ -147,7 +148,7 @@ def test_pull_keeps_its_origin_across_review_and_finishing_activations(tmp_path)
     repo = "owner/repo"
     forge = f"https://forge/{repo}"
     for job in ("job", "review"):
-        store.register_job(job, job, "manual")
+        add_job(store, job, job, "manual")
     store.register_activation(
         activation_id="mend",
         job_id="job",

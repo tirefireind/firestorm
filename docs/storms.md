@@ -50,8 +50,10 @@ An empty path never discovers either layout, even if both exist.
 
 ### Firestorm's shipped Starlark
 
-The [`//projects/firestorm/starlark` Bazel package](../starlark/BUILD.bazel) owns the shipped rules,
-charts, preludes, and flows. Its `firestorm_starlark/` directory is a Python resource namespace
+The [`//projects/firestorm/starlark` Bazel package](../starlark/BUILD.bazel) owns the shipped Starlark:
+`defs/` holds the rule library, its state machines (including the consultation lifecycle) and the
+ledger readers; `bundles/` holds the preludes and the instance policy's first revision. Its
+`firestorm_starlark/` directory is a Python resource namespace
 shared by Bazel runfiles and the Firestorm wheel. The physical path is not a Stormfile load label:
 continue to use `@firestorm//defs:<file>` or the existing `//projects/firestorm/defs:<file>` alias.
 Installed bundles replay the sources captured in their manifests. The example Stormfiles in
@@ -700,7 +702,7 @@ result or starts the resolver for actual conflicts.
 
 ### Clean-Break Instance Reset
 
-Firestorm does not carry legacy `charts/*.star` seeds or `graph_bundle`/`persona_bundle` compatibility migrations. When cutting over an older instance, archive its existing databases and active bundle pointers before booting cold:
+Firestorm does not carry packaged workflow seeds or `graph_bundle`/`persona_bundle` compatibility migrations. When cutting over an older instance, archive its existing databases and active bundle pointers before booting cold:
 
 ```sh
 bazel run //projects/firestorm:reset_instance -- --instance "$FIRESTORM_INSTANCE_ROOT"
@@ -717,7 +719,7 @@ can return `observe` to request detailed evidence, after which the chart selects
 Each recorded decision includes its interpreter path and the pinned definition that ran.
 The oplog validator labels statistics inferred from older activation logs separately.
 
-Turn policies (`defs/review_turn.star`, `defs/mend_turn.star`) and consultation lifecycles (`charts/consultation.star`), all under `starlark/firestorm_starlark/`, are written as **ordinary Starlark functions**, never as explicit `transition(src, event, dst)` edge tables:
+Turn policies (`defs/review_turn.star`, `defs/mend_turn.star`) and consultation lifecycles (`defs/consultation.star`), all under `starlark/firestorm_starlark/`, are written as **ordinary Starlark functions**, never as explicit `transition(src, event, dst)` edge tables:
 
 - **States are functions:** Each phase is `def <state>(...):`.
 - **Transitions are function returns:** Returning another state function (`return wait_quiet`, `return follow_up`, `return resolved`) jumps to that state on a bounded 64-step in-Starlark trampoline with zero call-stack growth.
@@ -831,7 +833,6 @@ Stateless Streamable-HTTP MCP endpoint served directly by `firestorm` at `http:/
 | `/api/conversations/{conversation_id}` | `GET` / `PATCH` | Read a conversation or update its `title`, `title_pinned`, or `storm_id`. Set `storm_id` to null to detach. |
 | `/api/conversations/{conversation_id}/close` | `POST` | Close or cancel a conversation while preserving its transcript. |
 | `/api/supervisors` | `POST` | Create a goal-driven supervisor storm with optional initial subgoals and readable mounts. |
-| `/api/jobs` | `GET` / `POST` | List jobs or instantiate a packaged source chart. |
 | `/api/jobs/{job_id}` | `GET` | Storm overview, sessions, tracked ledgers, and consultation summary. |
 | `/api/jobs/{job_id}/goal` / `.../subgoals` | `POST` | Restate a storm's objective or subgoal list. |
 | `/api/jobs/{job_id}/conversations/{session_id}/close` | `POST` | Cleanly close an interactive implementer conversation. |

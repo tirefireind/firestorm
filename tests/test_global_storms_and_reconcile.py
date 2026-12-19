@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import add_job, seed_graph_job, supervisor_graph
 
 from firestorm.bundles.binding import available_templates, resolve
 from firestorm.bundles.cli import main as bundle_cli
@@ -308,7 +309,7 @@ def test_topic_trusted_tip_advances_without_a_stormfile_and_survives_restart(tmp
 
     store = Store(path)
     try:
-        store.register_job("reader", "Reader", "test", project=project)
+        add_job(store, "reader", "Reader", "test", project=project["name"], forge=project["forge"])
         first = reconcile(store, 0)
         assert first["status"] == "absent" and first["standing_targets"] == []
         assert not store.topics.digest("reader", now)
@@ -599,12 +600,14 @@ def fork_parent(tmp_path: Path, request):
         tokens=1,
     )
     if getattr(request, "param", None) == "graph":
-        from firestorm.workflow import packaged_chart
-        source = commands.supervisor_source(
-            packaged_chart("supervise"), job_id=cid, title="Parent", goal="Original task",
+        # A supervisor saved as a graph revision, never imported into storm settings.
+        graph_options = commands._supervisor_options(
+            job_id=cid,
+            title="Parent",
+            goal="Original task",
             project={"name": "acme/widget", "forge": "https://git.example.com", "clone": str(checkout)},
         )
-        store.register_job(cid, "Parent", "goal:acme/widget", chart="supervise", configured_source=source)
+        seed_graph_job(store, cid, "Parent", "goal:acme/widget", supervisor_graph(cid, graph_options))
         assert store.storm_configuration(cid) is None
     else:
         store.register_conversation_config(

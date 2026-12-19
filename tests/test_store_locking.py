@@ -9,6 +9,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from job_fixtures import add_job
 
 from firestorm.connections import read_only
 from firestorm.driver.scheduler import DispatchStore
@@ -18,7 +19,7 @@ from firestorm.store import Store
 @pytest.fixture
 def store(tmp_path: Path):
     store = Store(tmp_path / "state.sqlite3")
-    store.register_job("sv-x", "X", "goal:o/r")
+    add_job(store, "sv-x", "X", "goal:o/r")
     yield store
     store.db.close()
 

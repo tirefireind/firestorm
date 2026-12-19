@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -16,6 +15,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from job_fixtures import EMPTY_GRAPH, review_graph, seed_graph_job
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 
 from firestorm import app as console_app
@@ -44,7 +44,6 @@ from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_repair import ReviewRepairDelivery, decide_repair
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records
-from firestorm.workflow import packaged_chart
 
 OPTIONS = dict(
     forge="https://forge",
@@ -59,13 +58,11 @@ OPTIONS = dict(
 
 
 def chart(**options) -> str:
-    """The packaged review workflow, its source redeclared for the test forge."""
+    """A review graph workflow, its source declared for the test forge."""
     call = 'source("pulls", "forgejo_pull_requests", "Open pull requests", %s)\n' % ", ".join(
         f"{key} = {value!r}" for key, value in {**OPTIONS, **options}.items()
     )
-    text, replaced = re.subn(r"(?ms)^source\(.*?^\)\n", lambda _match: call, packaged_chart("review"), count=1)
-    assert replaced == 1
-    return text
+    return review_graph(call)
 
 
 class Rig:
@@ -78,7 +75,7 @@ class Rig:
         self.checkout = FakeCheckout(self.forgejo, tmp_path)
         self.runners = Runners(tmp_path)
         self.clients: list[tuple[str, str, str]] = []
-        # Revision 1 is the packaged workflow; revision 2 points it at the test forge.
+        # Revision 1 is the job's baseline graph; revision 2 is the one each test saves.
         self.tmp_path = tmp_path
         self.service = self.add_watch("cl-review", **options)
         self.repair_delivery = ReviewRepairDelivery(
@@ -90,7 +87,7 @@ class Rig:
         asyncio.run(self.repair_delivery.run_once(now=NOW + timedelta(seconds=after)))
 
     def add_watch(self, watch_id: str, **options) -> WatchService:
-        self.web.register_job(watch_id, "Review", "forgejo:o/r", chart="review")
+        seed_graph_job(self.web, watch_id, "Review", "forgejo:o/r", chart())
         self.save(watch_id=watch_id, **options)
         return self.make_service(watch_id)
 
@@ -543,6 +540,7 @@ def register_chat(rig: Rig, job: str = "change-team", *, status: str = "running"
             interactive=True,
             goal="Repair my stack",
             minions=[],
+            repair={"branch_prefix": "arrdem/task-"},
         ),
     )
     session = f"{job}-session"
@@ -4919,7 +4917,7 @@ def test_a_revision_that_cannot_run_is_reported_while_the_last_good_one_keeps_ru
 def test_a_job_whose_workflow_declares_no_source_reviews_nothing(tmp_path: Path) -> None:
     web = Store(tmp_path / "web.sqlite3")
     dispatch = DispatchStore(tmp_path / "dispatch.sqlite3")
-    web.register_job("cl-review", "Review", "forgejo:o/r")  # the campaign baseline
+    seed_graph_job(web, "cl-review", "Review", "forgejo:o/r", EMPTY_GRAPH)
     runners = Runners(tmp_path)
     service = WatchService(
         "cl-review", store=dispatch.watches, web_store=web, manager=runners, instance_root=tmp_path, environ={}

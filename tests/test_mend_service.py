@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import shutil
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from job_fixtures import mend_graph, seed_graph_job
 from test_watch_service import Rig as ReviewRig
+from test_watch_service import chart as review_chart
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 
 from firestorm.bundles.personas import default_persona
@@ -27,7 +28,6 @@ from firestorm.watch.midden import MiddenError, Span
 from firestorm.watch.rebase import GitRebase, merge_sinbin
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
-from firestorm.workflow import packaged_chart
 
 OPTIONS = dict(
     midden="https://midden",
@@ -38,6 +38,7 @@ OPTIONS = dict(
     login="claude",
     credential="env:AUTHOR",
     role="mender",
+    repair={"branch_prefix": "bot/flake-"},
 )
 DOCK, CLOCK, ROLL = (
     "//packages/clients/player/game:test_dock_jitter",
@@ -61,13 +62,12 @@ def span(number: int, label: str, **changes) -> Span:
 
 
 def chart(**options) -> str:
-    """The packaged mending workflow, its source redeclared for the test midden and forge."""
+    """A mending graph workflow, its source declared for the test midden and forge."""
     call = 'source("flakes", "midden_flake_spans", "Flake spans in effect", %s)\n' % ", ".join(
-        f"{key} = {value!r}" for key, value in {**OPTIONS, **options}.items()
+        f"{key} = {value!r}"
+        for key, value in {**OPTIONS, **options, "repair": {**OPTIONS["repair"], **options.get("repair", {})}}.items()
     )
-    text, replaced = re.subn(r"(?ms)^source\(.*?^\)\n", lambda _match: call, packaged_chart("mend"), count=1)
-    assert replaced == 1
-    return text
+    return mend_graph(call)
 
 
 class FakeMidden:
@@ -107,8 +107,8 @@ class Rig:
         self.checkout = FakeCheckout(self.forgejo, tmp_path)
         self.runners = Runners(tmp_path)
         self.tokens: list[tuple[str, str]] = []
-        # Revision 1 is the packaged workflow; revision 2 points it at the test midden and forge.
-        assert self.web.create_source_job("mend")["job_id"] == "cl-mend"
+        # Revision 1 is the job's baseline graph; revision 2 is the one each test saves.
+        seed_graph_job(self.web, "cl-mend", "Mend", "midden:o/r", chart())
         self.save(**options)
         self.service = WatchService(
             "cl-mend",
@@ -500,7 +500,7 @@ def test_automatic_rebase_hands_off_once_and_rechecks_base_before_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Rig(tmp_path, [span(41, DOCK)], rebase={"automatic": True})
-    rig.open_pull(1501, "arrdem/flake-41-test_dock_jitter", mergeable=False, base_sha=TRUNK)
+    rig.open_pull(1501, "bot/flake-41-test_dock_jitter", mergeable=False, base_sha=TRUNK)
     monkeypatch.setattr(GitRebase, "prepare", lambda *_: ["code.py"])
     rig.tick()
     [launch] = rig.runners.launched
@@ -538,7 +538,7 @@ def test_automatic_rebase_hands_off_once_and_rechecks_base_before_publication(
 
 def test_forgejo_checking_does_not_rebase_or_start_a_conflict_followup(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(41, DOCK)], rebase={"automatic": True})
-    rig.open_pull(1501, "arrdem/flake-41-test_dock_jitter", mergeable=False, base_sha=TRUNK)
+    rig.open_pull(1501, "bot/flake-41-test_dock_jitter", mergeable=False, base_sha=TRUNK)
     pr = rig.forgejo.pulls[1501]
     rig.checkout.merge_checks[pr.base_sha, pr.head_sha] = True
     assert rig.tick()["sweep"]["dispatched"] == []
@@ -550,7 +550,7 @@ def test_a_queued_automatic_rebase_rechecks_git_before_touching_a_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = Rig(tmp_path, [span(41, DOCK)], rebase={"automatic": True})
-    rig.open_pull(1501, "arrdem/flake-41-test_dock_jitter", mergeable=False, base_sha=TRUNK)
+    rig.open_pull(1501, "bot/flake-41-test_dock_jitter", mergeable=False, base_sha=TRUNK)
     pr = rig.forgejo.pulls[1501]
     rig.checkout.merge_checks[pr.base_sha, pr.head_sha] = True
     rig.dispatch.watches.q.remember_rebase(
@@ -604,7 +604,7 @@ def test_a_sweep_starts_one_mender_at_trunk_head_for_the_oldest_span_that_is_its
     }
     # The slot was put at trunk's head, and a branch an earlier attempt left was cleared.
     assert rig.checkout.prepared == [(0, TRUNK)]
-    assert rig.checkout.dropped == ["arrdem/flake-14-repository-wall-clock-gate"]
+    assert rig.checkout.dropped == ["bot/flake-14-repository-wall-clock-gate"]
     launch = rig.runners.launched[0]
     assert (launch["role"], launch["task_ref"], launch["cwd"].name) == ("mender", f"span:14@{TRUNK}", "0")
     actor = {**default_persona("mender")[0], "tool_timeouts": {"default": 1800, "bash": 3600}}
@@ -621,11 +621,11 @@ def test_a_sweep_starts_one_mender_at_trunk_head_for_the_oldest_span_that_is_its
     assert launch["forge_file"].stat().st_mode & 0o777 == 0o600
     prompt = rig.runners.prompts[activation_id]
     assert f"Test: {CLOCK}" in prompt and "Flake span 14: opened at" in prompt
-    assert "Your branch: arrdem/flake-14-repository-wall-clock-gate" in prompt
+    assert "Your branch: bot/flake-14-repository-wall-clock-gate" in prompt
     assert f"git show {TRUNK}:.claude/skills/test-repair/SKILL.md" in prompt
     assert "That run: https://forge/runs/14" in prompt
     assert '"timing_dependent": true' in prompt and f"at {'d' * 40}" in prompt
-    assert "git push https://forge/o/r.git HEAD:refs/heads/arrdem/flake-14-repository-wall-clock-gate" in prompt
+    assert "git push https://forge/o/r.git HEAD:refs/heads/bot/flake-14-repository-wall-clock-gate" in prompt
     assert "author-secret" not in prompt and "midden-secret" not in prompt
     assert "midden-secret" not in launch["forge_file"].read_text()
     # What it was launched with is on record, and it is a session of the job.
@@ -646,7 +646,7 @@ def test_a_sweep_starts_one_mender_at_trunk_head_for_the_oldest_span_that_is_its
     assert (case["span"], case["label"], case["branch"], case["trunk_sha"], case["state"]) == (
         14,
         CLOCK,
-        "arrdem/flake-14-repository-wall-clock-gate",
+        "bot/flake-14-repository-wall-clock-gate",
         TRUNK,
         "running",
     )
@@ -663,7 +663,7 @@ def test_a_span_the_detector_has_not_measured_is_still_repaired(tmp_path: Path) 
 def test_a_reported_pull_request_is_believed_once_the_forge_shows_it_and_the_span_moves_on(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(14, CLOCK), span(41, DOCK)])
     [first] = rig.tick()["sweep"]["dispatched"]
-    rig.open_pull(1301, "arrdem/flake-14-repository-wall-clock-gate")
+    rig.open_pull(1301, "bot/flake-14-repository-wall-clock-gate")
     assert rig.submit(first, pr=1301) == {"command_id": f"tool-{first}", "outcome": "pull_request", "duplicate": False}
     done = rig.tick(10)
     assert [(row["state"], row["pr"], row["pr_url"]) for row in done["collected"]] == [
@@ -705,7 +705,7 @@ def test_a_reported_pull_request_is_believed_once_the_forge_shows_it_and_the_spa
 def test_a_merged_repair_whose_span_stays_open_is_handed_to_the_director(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(14, CLOCK)], repair={"burnin_days": 2})
     [first] = rig.tick()["sweep"]["dispatched"]
-    rig.open_pull(1301, "arrdem/flake-14-repository-wall-clock-gate")
+    rig.open_pull(1301, "bot/flake-14-repository-wall-clock-gate")
     rig.submit(first, pr=1301)
     rig.tick(10)
     rig.forgejo.pulls[1301] = replace(rig.forgejo.pulls[1301], state="closed", merged=True, closed_at=NOW)
@@ -728,7 +728,7 @@ def test_a_pull_request_that_is_not_the_repair_is_not_believed(tmp_path: Path) -
     # It is tried again after the backoff, as attempt 2, from trunk's head again.
     [second] = rig.sweep(1900)["sweep"]["dispatched"]
     assert second.endswith("-2") and "- attempt 1 failed: #1280 is not this repair" in rig.runners.prompts[second]
-    rig.open_pull(1302, "arrdem/flake-14-repository-wall-clock-gate", base_ref="release")
+    rig.open_pull(1302, "bot/flake-14-repository-wall-clock-gate", base_ref="release")
     rig.submit(second, pr=1302)
     assert rig.tick(1910)["collected"][0]["detail"] == "#1302 is not this repair: it targets release"
 
@@ -736,7 +736,7 @@ def test_a_pull_request_that_is_not_the_repair_is_not_believed(tmp_path: Path) -
 def test_a_forge_outage_keeps_the_outcome_and_asks_again(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(14, CLOCK)])
     [first] = rig.tick()["sweep"]["dispatched"]
-    rig.open_pull(1301, "arrdem/flake-14-repository-wall-clock-gate")
+    rig.open_pull(1301, "bot/flake-14-repository-wall-clock-gate")
     rig.submit(first, pr=1301)
     working = rig.forgejo.pull
     rig.forgejo.pull = lambda _number: (_ for _ in ()).throw(ForgejoError("GET pulls/1301 -> 502"))
@@ -768,7 +768,7 @@ def test_the_forge_is_believed_over_a_mender_that_stopped_without_saying_so(tmp_
     rig = Rig(tmp_path, [span(14, CLOCK), span(41, DOCK)], slots=2)
     clock, dock = rig.tick()["sweep"]["dispatched"]
     # Both runners die. One had pushed and opened its pull request first.
-    rig.open_pull(1301, "arrdem/flake-14-repository-wall-clock-gate")
+    rig.open_pull(1301, "bot/flake-14-repository-wall-clock-gate")
     del rig.runners.summaries[clock], rig.runners.summaries[dock]
     assert rig.tick(30)["collected"] == []
     collected = {row["activation_id"]: row for row in rig.tick(120)["collected"]}
@@ -780,10 +780,10 @@ def test_the_forge_is_believed_over_a_mender_that_stopped_without_saying_so(tmp_
 def test_an_open_pull_request_on_a_spans_branch_is_its_repair_whoever_started_it(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(14, CLOCK), span(41, DOCK)], slots=2)
     # Opened by an earlier dispatcher whose tables are gone, or by hand under the same account.
-    rig.open_pull(1295, "arrdem/flake-14-by-hand")
+    rig.open_pull(1295, "bot/flake-14-by-hand")
     # The same branch name under another account, or against another base, claims nothing.
-    rig.forgejo.pulls[1296] = pull(1296, author="arrdem", head_ref="arrdem/flake-41-test-dock-jitter")
-    rig.open_pull(1297, "arrdem/flake-41-test-dock-jitter", base_ref="release")
+    rig.forgejo.pulls[1296] = pull(1296, author="arrdem", head_ref="bot/flake-41-test-dock-jitter")
+    rig.open_pull(1297, "bot/flake-41-test-dock-jitter", base_ref="release")
     [only] = rig.tick()["sweep"]["dispatched"]
     assert rig.runners.launched[0]["task_ref"] == f"span:41@{TRUNK}" and only in rig.cases()
     assert rig.turns()[14] == ("review", "#1295 waits for a review")
@@ -793,7 +793,7 @@ def test_a_closed_repair_is_attempted_again_and_then_given_to_the_director(tmp_p
     rig = Rig(tmp_path, [span(14, CLOCK)], repair={"max_pull_requests": 2})
     for round_, number in enumerate((1301, 1310)):
         [activation_id] = rig.sweep(round_ * 100)["sweep"]["dispatched"]
-        rig.open_pull(number, "arrdem/flake-14-repository-wall-clock-gate")
+        rig.open_pull(number, "bot/flake-14-repository-wall-clock-gate")
         rig.submit(activation_id, pr=number)
         rig.tick(round_ * 100 + 10)
         # The reviewer's change requests went unanswered and the pull request was closed.
@@ -891,27 +891,19 @@ def test_an_outcome_must_be_for_the_assigned_span_and_is_given_once(tmp_path: Pa
 
 def test_the_dispatcher_drives_a_mending_job_beside_a_review_job(tmp_path: Path) -> None:
     web = Store(tmp_path / "web.sqlite3")
-    assert web.create_source_job("review")["job_id"] == "cl-review"
-    assert web.create_source_job("mend") == {
-        "job_id": "cl-mend",
-        "graph_revision": 1,
-        "created": True,
-        "replaced_baseline": False,
-    }
-    assert (web.job("cl-mend")["tracker"], web.graph_bundle("cl-mend")["persona_refs"]) == (
-        "midden:contact-light/source",
-        {"mender": 1},
-    )
+    seed_graph_job(web, "cl-review", "Review", "forgejo:o/r", review_chart())
+    assert seed_graph_job(web, "cl-mend", "Mend", "midden:o/r", chart()) == 1
+    assert (web.job("cl-mend")["tracker"], web.graph_bundle("cl-mend")["persona_refs"]) == ("midden:o/r", {"mender": 1})
     assert _source_jobs(web) == ["cl-mend", "cl-review"]
     # Each kind of job takes only its own persona.
     with pytest.raises(ValueError, match="graph needs one versioned pointer per persona"):
         web.add_graph_bundle(
-            "cl-mend", expected_revision=1, persona_refs={"critic": 1}, note="wrong role", source=packaged_chart("mend")
+            "cl-mend", expected_revision=1, persona_refs={"critic": 1}, note="wrong role", source=chart()
         )
 
 
 PI_SESSION = "01a20654-b5c7-70fb-a9c0-a4bad425cb25"
-BRANCH = "arrdem/flake-14-repository-wall-clock-gate"
+BRANCH = "bot/flake-14-repository-wall-clock-gate"
 
 
 def opened(rig: Rig, *, transcript: bool = True) -> str:
@@ -1134,7 +1126,7 @@ def test_a_follow_up_that_stops_without_an_outcome_is_judged_by_the_head(tmp_pat
     # And a reported number that is not its pull request fails it.
     rig.forgejo.review(1301, "claude-reviewer", "REQUEST_CHANGES", "9" * 40, "y")
     [later] = rig.sweep(900)["sweep"]["dispatched"]
-    rig.open_pull(1310, "arrdem/flake-14-again")
+    rig.open_pull(1310, "bot/flake-14-again")
     rig.submit(later, pr=1310)
     assert rig.tick(1000)["collected"][0]["detail"] == "a follow-up on #1301 reported #1310"
 
@@ -1220,7 +1212,7 @@ def test_a_reviewers_change_request_is_answered_before_a_conflict_or_red_ci(tmp_
     rig = Rig(tmp_path, [span(14, CLOCK), span(41, DOCK)], slots=2)
     [clock, dock] = rig.sweep(0)["sweep"]["dispatched"]
     rig.open_pull(1301, BRANCH)
-    rig.open_pull(1302, "arrdem/flake-41-test-dock-jitter")
+    rig.open_pull(1302, "bot/flake-41-test-dock-jitter")
     rig.submit(clock, pr=1301)
     rig.submit(dock, pr=1302)
     rig.tick(10)
@@ -1238,7 +1230,7 @@ def test_new_repairs_wait_while_too_many_repair_pull_requests_are_open_but_follo
     # Three repairs start; two open their pull requests and the third finds nothing.
     [clock, dock, roll] = sorted(rig.sweep(0)["sweep"]["dispatched"], key=lambda a: int(a.split("-")[1]))
     rig.open_pull(1301, BRANCH)
-    rig.open_pull(1302, "arrdem/flake-41-test-dock-jitter")
+    rig.open_pull(1302, "bot/flake-41-test-dock-jitter")
     rig.submit(clock, pr=1301)
     rig.submit(dock, pr=1302)
     rig.submit(roll, "no_fix", summary="passes 100 of 100")

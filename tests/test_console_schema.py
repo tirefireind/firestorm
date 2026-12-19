@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from job_fixtures import add_job
 
 from firestorm.store import Store
 from firestorm.watch import commands
@@ -99,7 +100,7 @@ def test_reset_instance_archives_historical_dbs_and_boots_clean(tmp_path: Path) 
 
 def test_archived_session_duration_uses_its_first_finish_despite_late_updates(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
-    store.register_job("job-a", "Job A", "goal:o/r")
+    add_job(store, "job-a", "Job A", "goal:o/r")
     session = dict(activation_id="finished", job_id="job-a", role="mender", task_ref="span:1", tasking="Repair")
     store.register_activation(**session)
     store.set_session_status("finished", "archived")
@@ -123,7 +124,7 @@ def test_archived_session_duration_uses_its_first_finish_despite_late_updates(tm
 def test_director_chat_recovers_older_outbox_timestamps_after_schema_preparation(tmp_path: Path) -> None:
     path = tmp_path / "web.sqlite3"
     store = Store(path)
-    store.register_job("sv-old", "Old storm", "goal:o/r")
+    add_job(store, "sv-old", "Old storm", "goal:o/r")
     store.register_activation(
         activation_id="old-head", job_id="sv-old", role="supervisor", task_ref="goal:sv-old", tasking="Old storm"
     )

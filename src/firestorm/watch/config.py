@@ -16,11 +16,9 @@ writes, and for supervisors under it; it is the only kind whose source starts tw
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 from dataclasses import dataclass, field
-from importlib.resources import files
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -60,11 +58,6 @@ def validate_auto_rebase_bases(bases: list[str] | tuple[str, ...], merge_bases: 
     if not set(bases).issubset(merge_bases):
         raise ValueError("auto_rebase_bases must be a subset of auto_merge_bases")
 
-
-# Old saved source options may omit the prefix while repair branches already exist.
-_LEGACY_BRANCH_PREFIXES = json.loads(
-    files("firestorm_starlark").joinpath("charts", "legacy_branch_prefixes.json").read_text()
-)
 
 #: The persona each kind of source starts first, if any, and the tracker prefix of a job it drives.
 ROLE_BY_KIND = {REVIEW: "critic", MEND: "mender", LEDGER: "mender", CHIT: None, SUPERVISE: "supervisor"}
@@ -509,8 +502,11 @@ def _mend(
     hold = later.get("hold_label", "wip")
     if not isinstance(hold, str) or not re.fullmatch(r"[^\n]{1,50}", hold):
         raise ValueError(f"{where}follow_up.hold_label must be a label name")
-    prefix = repair.get("branch_prefix", _LEGACY_BRANCH_PREFIXES[kind])
-    # The prefix is how a repair's pull request is found again, so it must be one branch namespace.
+    # The prefix is how a repair's pull request is found again, so it must be one branch namespace,
+    # and one the source names: there is no namespace to assume for someone else's branches.
+    if "branch_prefix" not in repair:
+        raise ValueError(f"{where}repair.branch_prefix is required: the branch namespace its pull requests use")
+    prefix = repair["branch_prefix"]
     if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{2,60}[/-]", prefix):
         raise ValueError(f"{where}repair.branch_prefix must be a branch name prefix ending in / or -")
     name = repair.get("author_name", options["login"])

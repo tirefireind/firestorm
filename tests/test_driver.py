@@ -14,6 +14,7 @@ from threading import Event
 from typing import Any
 
 import pytest
+from job_fixtures import review_graph, review_source, seed_graph_job
 from watch_rig import NOW, FakeCheckout, FakeForgejo, Runners, pull
 
 from firestorm.driver import main
@@ -23,7 +24,6 @@ from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
-from firestorm.workflow import packaged_chart
 
 
 def test_wake_during_tick_skips_the_dispatcher_sleep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -115,12 +115,7 @@ class Rig:
 
     def review(self, job_id: str, number: int) -> str:
         # The reviewed pull and the watch must agree on the repository at publication.
-        source = (
-            packaged_chart("review")
-            .replace("contact-light/source", "o/r")
-            .replace("git.tirefireind.us", "forge.example")
-        )
-        self.web.register_job(job_id, job_id, "forgejo:o/r", chart="review", configured_source=source)
+        seed_graph_job(self.web, job_id, job_id, "forgejo:o/r", review_graph(review_source(), name=job_id))
         self.review_forges[job_id] = FakeForgejo([pull(number)])
         return job_id
 
@@ -196,7 +191,8 @@ def test_terminal_watch_drains_evicts_and_is_not_swept_again(tmp_path: Path, sta
 def test_blocked_sweep_does_not_block_later_conversation_or_grant(tmp_path: Path) -> None:
     with ExitStack() as stack:
         rig = Rig(tmp_path, stack)
-        rig.stall = rig.web.create_source_job("review")["job_id"]
+        rig.stall = "cl-review"
+        seed_graph_job(rig.web, rig.stall, "Review", "forgejo:o/r", review_graph(review_source()))
 
         async def run() -> None:
             try:

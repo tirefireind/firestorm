@@ -10,12 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import review_graph, review_source, seed_storm
 from starlette.testclient import TestClient
 
 from firestorm import app as app_module
 from firestorm import scoreboard
 from firestorm.watch.cases import WatchStore
-from firestorm.workflow import packaged_chart
 
 NOW = datetime.now(UTC)
 WATCH = "source-review"
@@ -234,11 +234,12 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(instance))
     runtime = app_module.Runtime()
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
-    runtime.store.register_storm(
+    seed_storm(
+        runtime.store,
         WATCH,
         "Source review",
-        "forgejo:arrdem/source",
-        packaged_chart("review").replace("contact-light/source", "arrdem/source"),
+        "forgejo:acme/source",
+        review_graph(review_source(repo="acme/source"), name=WATCH),
     )
     db = sqlite3.connect(runtime.driver_path)
     watch = WatchStore(db)

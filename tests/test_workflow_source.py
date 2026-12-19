@@ -1,21 +1,27 @@
-"""Source workflow charts declare where work comes from and validate every setting on load."""
+"""Source workflows declare where work comes from and validate every setting on load."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-import jinja2
 import pytest
-from jinja2 import meta
+from job_fixtures import (
+    ledger_graph,
+    mend_graph,
+    review_graph,
+    review_source,
+    seed_graph_job,
+    source_call,
+    supervisor_graph,
+)
 
-from firestorm.bundles.personas import default_persona
 from firestorm.driver.main import _config, _source_jobs
 from firestorm.store import Store
+from firestorm.watch import commands
 from firestorm.watch.config import resolve_credential, validate_source
-from firestorm.workflow import OrchestrationWorkflow, packaged_chart, source_charts
+from firestorm.workflow import OrchestrationWorkflow
 
-REVIEW = packaged_chart("review")
 OPTIONS = {
     "forge": "https://forge",
     "repo": "o/r",
@@ -33,6 +39,14 @@ MENDING = {
     "login": "claude",
     "credential": "env:AUTHOR",
     "role": "mender",
+    "repair": {"branch_prefix": "bot/flake-"},
+}
+REVIEW = review_graph(review_source(**OPTIONS))
+LEDGER = {**{key: value for key, value in MENDING.items() if not key.startswith("midden")}, "ledger": "l.sinbin"}
+GRAPHS = {
+    "review": REVIEW,
+    "mend": mend_graph(source_call("flakes", "midden_flake_spans", "Flake spans", MENDING)),
+    "isolated": ledger_graph(source_call("isolated", "sinbin_ledger", "Isolated ledger", LEDGER)),
 }
 
 
@@ -43,35 +57,7 @@ def load(source: str) -> OrchestrationWorkflow:
 
 
 def redeclared(call: str) -> str:
-    start, end = REVIEW.index("source(\n"), REVIEW.index("\n)\n", REVIEW.index("source(\n")) + 3
-    return REVIEW[:start] + call + "\n" + REVIEW[end:]
-
-
-@pytest.mark.parametrize(
-    ("chart_name", "expected_name", "expected_roles", "source_name", "source_kind"),
-    [
-        ("review", "cl-review", ("critic",), "pulls", "forgejo_pull_requests"),
-        ("mend", "cl-mend", ("mender",), "flakes", "midden_flake_spans"),
-        ("isolated", "cl-isolated", ("mender",), "isolated", "sinbin_ledger"),
-        ("deliver", "cl-deliver", (), "frontier", "chit_frontier"),
-        ("supervise", "sv-template", ("supervisor", "mender"), "goal", "supervisor"),
-    ],
-)
-def test_packaged_source_charts_load_and_satisfy_persona_manifests(
-    chart_name: str, expected_name: str, expected_roles: tuple[str, ...], source_name: str, source_kind: str
-) -> None:
-    workflow = load(packaged_chart(chart_name))
-    assert workflow.name == expected_name
-    assert set(workflow.roles) == set(expected_roles)
-    [(name, entry)] = workflow.sources.items()
-    assert (name, entry["kind"]) == (source_name, source_kind)
-    for role in expected_roles:
-        if role in workflow.inputs:
-            _cfg, template = default_persona(role, workflow.persona_templates.get(role))
-            used = meta.find_undeclared_variables(jinja2.Environment().parse(template))
-            assert used <= set(workflow.inputs[role])
-    if chart_name == "review":
-        assert "pulls [" in workflow.dot({"slots": 3, "occupied": 1})
+    return review_graph(call)
 
 
 @pytest.mark.parametrize(
@@ -84,10 +70,16 @@ def test_packaged_source_charts_load_and_satisfy_persona_manifests(
         ("supervise", "mender", "repair_checkout", {"default": 1800, "bash": 3600}),
     ],
 )
-def test_saved_chart_resource_hooks_round_trip_the_checkout_lease(
+def test_saved_graph_resource_hooks_round_trip_the_checkout_lease(
     chart: str, role: str, kind: str, timeouts: dict[str, int]
 ) -> None:
-    workflow = load(packaged_chart(chart))
+    if chart == "supervise":
+        options = commands._supervisor_options(
+            job_id="sv-x", title="X", goal="Go", project={"name": "o/r", "forge": "https://forge"}
+        )
+        workflow = load(supervisor_graph("sv-x", options))
+    else:
+        workflow = load(GRAPHS[chart])
     assert workflow.resources[role]["workspace"] == kind
     assert workflow.tool_timeouts[role] == timeouts
 
@@ -101,9 +93,7 @@ def test_saved_chart_resource_hooks_round_trip_the_checkout_lease(
     assert workflow.resource_exit(role, "workspace", lease) == {"kind": kind, "slot": 2}
 
 
-def test_packaged_chart_rejects_path_traversal_and_invalid_source_declarations() -> None:
-    with pytest.raises(ValueError, match="invalid chart name"):
-        packaged_chart("../secrets")
+def test_a_workflow_rejects_invalid_source_declarations() -> None:
     minimal = ", ".join(f'{key} = "{value}"' for key, value in OPTIONS.items())
     for source_text, complaint in (
         (redeclared('source("pulls", "rss_feed", "Feed", url = "https://example")'), "unknown kind 'rss_feed'"),
@@ -120,6 +110,24 @@ def test_packaged_chart_rejects_path_traversal_and_invalid_source_declarations()
     ):
         with pytest.raises(ValueError, match=complaint):
             load(source_text)
+
+
+def test_a_source_that_opens_branches_names_their_prefix() -> None:
+    """A repair's pull request is found again by its branch prefix, so every source that opens
+    branches names one; none is assumed for it."""
+    supervisor = commands._supervisor_options(
+        job_id="sv-x", title="X", goal="Go", project={"name": "o/r", "forge": "https://forge"}
+    )
+    for kind, options in (
+        ("midden_flake_spans", MENDING),
+        ("sinbin_ledger", LEDGER),
+        ("supervisor", supervisor),
+    ):
+        named = {**options, "repair": {**options.get("repair", {}), "branch_prefix": "bot/fix-"}}
+        assert validate_source("src", kind, named).policy.branch_prefix == "bot/fix-"
+        unnamed = {**options, "repair": {k: v for k, v in options.get("repair", {}).items() if k != "branch_prefix"}}
+        with pytest.raises(ValueError, match=r"^source src: repair.branch_prefix is required"):
+            validate_source("src", kind, unnamed)
 
 
 def test_source_settings_and_credentials_are_validated_and_never_leaked() -> None:
@@ -166,13 +174,7 @@ def test_source_settings_and_credentials_are_validated_and_never_leaked() -> Non
 def test_store_validates_graph_revisions_and_preserves_source_job_edits(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
     assert _source_jobs(store) == []
-    assert list(source_charts()) == ["deliver", "isolated", "mend", "review"]
-    assert store.create_source_job("review") == {
-        "job_id": "cl-review",
-        "graph_revision": 1,
-        "created": True,
-        "replaced_baseline": False,
-    }
+    seed_graph_job(store, "cl-review", "Review", "forgejo:o/r", REVIEW)
     assert _source_jobs(store) == ["cl-review"]
 
     with pytest.raises(ValueError, match="every_seconds must be an integer of at least 30"):
@@ -197,12 +199,6 @@ def test_store_validates_graph_revisions_and_preserves_source_job_edits(tmp_path
     reopened = Store(tmp_path / "web.sqlite3")
     try:
         assert _source_jobs(reopened) == ["cl-review"]
-        assert reopened.create_source_job("review") == {
-            "job_id": "cl-review",
-            "graph_revision": 2,
-            "created": False,
-            "replaced_baseline": False,
-        }
         assert reopened.graph_bundle("cl-review")["source"] == edited
     finally:
         reopened.db.close()

@@ -16,7 +16,7 @@ from threading import Event
 
 import pytest
 from starlette.testclient import TestClient
-from test_supervise import NOW, Rig, _park_chat, _saved_chat, pull
+from test_supervise import NOW, Rig, _park_chat, _saved_chat, pull, seed_review_job
 
 from firestorm import app as app_module
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
@@ -26,7 +26,6 @@ from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.legacy_retirement import legacy_retirement
-from firestorm.workflow import packaged_chart
 
 
 def summit(rig: Rig) -> str:
@@ -152,7 +151,7 @@ def test_apex_drives_conversations_and_answers_worker_consultations(tmp_path: Pa
     runtime.runner_root = None
     runtime.reply_locks = {}
     runtime.owner_question_ttl = 3600
-    runtime.chart = app_module.StateChart("charts/consultation.star")
+    runtime.chart = app_module.StateChart("defs/consultation.star")
     runtime.chart.load()
     cid = asyncio.run(
         runtime.question(
@@ -689,7 +688,7 @@ def test_bounded_helper_stays_resident_for_an_applied_consultation_reply(tmp_pat
     runtime.runner_root = None
     runtime.reply_locks = {}
     runtime.owner_question_ttl = 3600
-    runtime.chart = app_module.StateChart("charts/consultation.star")
+    runtime.chart = app_module.StateChart("defs/consultation.star")
     runtime.chart.load()
     cid = asyncio.run(
         runtime.question(
@@ -1292,11 +1291,16 @@ def test_loose_apex_discovers_and_acts_on_storm_ids_across_projects(tmp_path: Pa
         "trusted_ref": "trunk",
     }
     target = "infra_rollout"
-    source = commands.supervisor_source(
-        packaged_chart("supervise"), job_id=target, title="Infra rollout", goal="Prepare the rollout.", project=other
+    rig.web.register_storm_config(
+        target,
+        "Infra rollout",
+        "goal:infra/platform",
+        options=commands._supervisor_options(
+            job_id=target, title="Infra rollout", goal="Prepare the rollout.", project=other
+        ),
+        defaults=commands._default_supervisor_defaults(),
     )
-    rig.web.register_storm(target, "Infra rollout", "goal:infra/platform", source)
-    review = rig.web.create_source_job("review")["job_id"]
+    review = seed_review_job(rig.web)
     rig.web.register_activation(
         activation_id="reviewer", job_id=review, role="critic", task_ref="pr:17", tasking="Review PR 17"
     )

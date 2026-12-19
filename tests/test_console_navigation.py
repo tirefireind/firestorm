@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
 import pytest
+from job_fixtures import add_job
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.testclient import TestClient
@@ -121,7 +122,7 @@ def _checkout(root: Path, origin: str | None = ORIGIN, default: str | None = "tr
 def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
     runtime = Runtime()
-    runtime.store.register_job("demo-job", "Demo Job", "goal:contact-light/source")
+    add_job(runtime.store, "demo-job", "Demo Job", "goal:contact-light/source")
     runtime.store.register_activation(
         activation_id="buer-001", job_id="demo-job", role="supervisor", task_ref="goal:demo-job", tasking="Demo"
     )
@@ -201,7 +202,7 @@ def _mailbox_control_request(page, action: str, note: str) -> dict:
 def test_mailbox_incident_resolves_without_runner_outbox(console, tmp_path, answer, historical_session):
     app, runtime, _ = console
     store = runtime.store
-    store.register_job("incident-job", "Mailbox incident", "goal:contact-light/source")
+    add_job(store, "incident-job", "Mailbox incident", "goal:contact-light/source")
     if historical_session:
         store.register_activation(
             activation_id="gone", job_id="incident-job", role="supervisor", task_ref="goal", tasking="work"
@@ -264,7 +265,7 @@ def test_mailbox_incident_resolves_without_runner_outbox(console, tmp_path, answ
 def test_legacy_slash_mailbox_incident_can_be_dismissed(console) -> None:
     app, runtime, _ = console
     store = runtime.store
-    store.register_job("incident-job", "Mailbox incident", "goal:contact-light/source")
+    add_job(store, "incident-job", "Mailbox incident", "goal:contact-light/source")
     failed = {
         "id": "deploy/123#retry?",
         "from_actor": "incident-job",
@@ -817,7 +818,7 @@ def test_working_refs_and_navigation_activity_summary() -> None:
 def test_terminal_storm_badge_stays_inactive_while_the_runner_drains(console, state) -> None:
     app, runtime, _question = console
     store = runtime.store
-    store.register_job("sv-ended", "Ended", "goal:o/r")
+    add_job(store, "sv-ended", "Ended", "goal:o/r")
     store.register_activation(activation_id="ending", job_id="sv-ended", role="mender", task_ref="pr:1", tasking="Fix")
     store.set_job_state("sv-ended", state)
     project = next(project for project in navigation(store)["projects"] if project["name"] == "o/r")
@@ -1400,7 +1401,7 @@ def test_sidebar_nests_apex_spawned_conversations_and_storms(console, tmp_path: 
     loose = create_agent(store, task="Independent conversation", project=project["name"])["job_id"]
     # Simulate a legacy delegated prime that only had the workflow setting.
     cfg = store.storm_configuration(delegated)
-    store.register_job("sv-legacy", "Legacy prime", "goal:arrdem/source")
+    add_job(store, "sv-legacy", "Legacy prime", "goal:arrdem/source")
     with store.db:
         store.wq.import_storm_configuration(
             job_id="sv-legacy",
@@ -2032,7 +2033,7 @@ def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_fe
     """A storm opened as it starts has no prime yet; its Prime tab, the only way to the prime's chat, must
     arrive with the prime on the live sessions feed, not on a reload."""
     app, runtime, _question = console
-    runtime.store.register_job("sv-new", "Just started", "goal:arrdem/source")
+    add_job(runtime.store, "sv-new", "Just started", "goal:arrdem/source")
     page = _get(app.job_view, "/jobs/sv-new", {}, job_id="sv-new").body.decode()
     tabs = page.split('<nav class="masthead-nav storm-tabs"', 1)[1].split("</nav>", 1)[0]
     assert "data-prime-tab" not in tabs and ">Prime<" not in tabs
@@ -2206,12 +2207,12 @@ def test_projects_page_mount_update_and_remove(console, tmp_path: Path) -> None:
 def test_storms_page_states_dispatch_managed_storms_from_their_rows(console) -> None:
     app, runtime, _ = console
     store = runtime.store
-    store.register_job("live-storm", "Live storm", "goal:o/live", dispatch_managed=True)
+    add_job(store, "live-storm", "Live storm", "goal:o/live", dispatch_managed=True)
     store.register_activation(
         activation_id="live-001", job_id="live-storm", role="supervisor", task_ref="goal:live-storm", tasking="Go"
     )
-    store.register_job("quiet-storm", "Quiet storm", "goal:o/quiet", dispatch_managed=True)
-    store.register_job("held-storm", "Held storm", "goal:o/held", dispatch_managed=True)
+    add_job(store, "quiet-storm", "Quiet storm", "goal:o/quiet", dispatch_managed=True)
+    add_job(store, "held-storm", "Held storm", "goal:o/held", dispatch_managed=True)
     store.set_job_state("held-storm", "paused")
 
     response = _get(app.jobs_view, "/jobs", {})

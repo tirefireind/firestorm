@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from job_fixtures import add_job
 from starlette.requests import Request
 
 import firestorm.app as app_module
@@ -38,7 +39,7 @@ FAKE_PI = Path(__file__).with_name("fake_pi.py")
 
 
 def _register_demo_job(store: Store, *, role: str = "mender") -> None:
-    store.register_job("demo-job", "Demo Job", "goal:contact-light/source")
+    add_job(store, "demo-job", "Demo Job", "goal:contact-light/source")
     store.register_activation(
         activation_id="buer-001", job_id="demo-job", role=role, task_ref="span:1", tasking="Demo"
     )
@@ -456,7 +457,7 @@ def test_pausing_and_playing_keeps_the_same_local_tool_processes(tmp_path: Path)
 def test_a_paused_storm_queues_owner_messages_until_play(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
     runtime = Runtime()
-    runtime.store.register_job("sv-held", "Held", "fixture:hold")
+    add_job(runtime.store, "sv-held", "Held", "fixture:hold")
     runtime.store.register_activation(
         activation_id="held-head", job_id="sv-held", role="supervisor", task_ref="goal:sv-held", tasking="Goal"
     )
@@ -542,7 +543,8 @@ def test_an_uncertain_opening_does_not_fence_later_owner_messages(tmp_path, monk
         runtime.store.register_conversation_config(
             "chat", "Chat", "implementer", defaults={},
             options=dict(forge="https://forge", repo="o/r", clone="ssh://forge/o/r.git", login="claude",
-                         credential="env:AUTHOR", role="supervisor", interactive=True, goal="Chat", minions=[]),
+                         credential="env:AUTHOR", role="supervisor", interactive=True, goal="Chat", minions=[],
+                         repair={"branch_prefix": "arrdem/task-"}),
         )
         runtime.store.register_activation(
             activation_id="chat-1", job_id="chat", role="supervisor", task_ref="goal:chat", tasking="Chat"

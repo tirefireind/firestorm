@@ -6,7 +6,6 @@ import json
 import re
 import shutil
 import subprocess
-from importlib.resources import files
 from typing import Any
 
 import jinja2
@@ -23,34 +22,6 @@ WORKSPACE_KINDS_BY_ROLE = {
     "supervisor": "review_checkout",
     "implementer": "repair_checkout",
 }
-
-
-def packaged_chart(name: str) -> str:
-    """A packaged workflow's Starlark: the seed for a job's first graph revision."""
-    if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
-        raise ValueError("invalid chart name")
-    return files("firestorm_starlark").joinpath(f"charts/{name}.star").read_text()
-
-
-#: Packaged workflows that are templates for jobs made another way, not jobs of their own:
-#: a supervisor job is made from a goal, by the director or another supervisor.
-TEMPLATE_CHARTS = frozenset({"supervise"})
-_OTHER_CHARTS = frozenset({"consultation", "instance"})
-
-
-def source_charts() -> dict[str, "OrchestrationWorkflow"]:
-    """Every packaged workflow that declares a source and is a job of its own, by chart name.
-    The charts directory also holds state charts, which are not workflows and are passed over."""
-    found = {}
-    for entry in sorted(files("firestorm_starlark").joinpath("charts").iterdir(), key=lambda item: item.name):
-        name = entry.name.removesuffix(".star")
-        if not entry.name.endswith(".star") or name in TEMPLATE_CHARTS | _OTHER_CHARTS:
-            continue
-        workflow = OrchestrationWorkflow()
-        workflow.load(source=entry.read_text())
-        if workflow.sources:
-            found[name] = workflow
-    return found
 
 
 def _complaint(exc: starlark.StarlarkError) -> ValueError:

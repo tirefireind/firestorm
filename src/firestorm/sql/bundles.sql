@@ -20,10 +20,6 @@ ORDER BY revision DESC;
 INSERT INTO persona_bundle (job_id, role, revision, config, template_source, note)
 VALUES (:job_id, :role, :revision, :config, :template_source, :note);
 
--- name: seed-persona-bundle!
-INSERT OR IGNORE INTO persona_bundle (job_id, role, revision, config, template_source, note)
-VALUES (:job_id, :role, 1, :config, :template_source, 'Packaged baseline');
-
 -- name: latest-graph-bundle?
 SELECT * FROM graph_bundle
 WHERE job_id = :job_id
