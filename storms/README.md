@@ -41,9 +41,9 @@ secret. It lists every problem and exits 1 if it finds any.
 
 ## Where the details are
 
-- [docs/storms.md](../docs/storms.md): the Starlark API, every constructor and
-  rule attribute, parameters that can be changed at runtime, and custom review
-  workflows.
+- [docs/index.md](../docs/index.md): the full Firestorm documentation index.
+- [docs/stormfile-guide.md](../docs/stormfile-guide.md): `Stormfile` layout, bundle evaluation, and dynamic parameters.
+- [docs/rule-api.md](../docs/rule-api.md): Starlark constructors, rules, pull flows, and state machines.
 - [docs/watches.md](../docs/watches.md): what each watch does on the forge,
   turns, holds and landing.
 - [prompts](../src/firestorm/templates/prompts): the packaged templates that

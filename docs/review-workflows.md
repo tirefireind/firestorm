@@ -1,0 +1,106 @@
+# Review Workflows, Auto-Merge & Auto-Rebase
+
+Advanced review-watch capabilities configured on `review_minion`, `review_panel`, `mend_minion`, and `prime`. See [Watches](watches.md) for base watch mechanics and turn lifecycles.
+
+## Starlark review workflows
+
+Pass `workflow = storm.function("@firestorm//defs:review.star", "review_workflow")` instead of a single `critic` on `review_minion` to select multiple specialized reviewers, combine their reports, and decide what to publish:
+
+```python
+integration = storm.actor(
+    name = "integration-reviewer",
+    role = "critic",
+    model = storm.model("openai/gpt-6.2-sol", tier = "workhorse"),
+    template = storm.prompt("prompts/review_report.md.j2"),
+)
+schema = storm.actor(
+    name = "schema-reviewer",
+    role = "critic",
+    model = storm.model("openai/gpt-6.2-sol", tier = "workhorse"),
+    template = storm.prompt("reviewers/schema.md.j2"),
+)
+
+review = review_minion(
+    name = "widget-review",
+    repo = REPO,
+    identity = REVIEWER,
+    workflow = storm.function("@firestorm//defs:review.star", "review_workflow"),
+    workflow_options = struct(
+        reviewers = [
+            struct(name = "integration", actor = integration, instructions = "Trace changed entry points."),
+            struct(
+                name = "schema",
+                actor = schema,
+                globs = ["**/*.sql"],
+                deadline = duration.hours(1),
+                retry = struct(attempts = 2, initial = duration.minutes(1), cap = duration.minutes(5)),
+            ),
+        ],
+    ),
+)
+```
+
+- **Inputs & incremental novelty:** `ctx.attr.workflow_options.reviewers` holds the roster; `ctx.event["change"]` carries the pinned Git patch and prior-review evidence. The bundled workflow uses incremental novelty when the prior reviewed head is an ancestor, the merge base is unchanged, and the bundle matches; otherwise it uses the full patch.
+- **Deterministic replay primitives:**
+  - `ctx.actions.spawn_actor(key, actor, inputs = {}, deadline = ..., retry = ...)` schedules an actor future (`retry.attempts` counts the initial attempt; `deadline` covers queueing and all retries).
+  - `ctx.actions.await_all(keys)` suspends until all futures settle and returns `{state, report}` in order on replay. Stable keys preserve settled results across restarts.
+  - `ctx.item.post(result, publish, max_body_chars)` records `{verdict, summary, body}` and posts at most one review per run against the verified PR snapshot. Fast-forwarding the base keeps in-flight reviewers when merge base is unchanged; a rewritten base fences them.
+- **Report schema:** Critics submit version-1 JSON via `firestorm_submit_review(report = ...)` with `findings` (`severity`, `path`, `start`, `end`, `title`, `evidence`, optional `suggestion`), optional `checks`, and optional `limitations`.
+
+## Retention of deferred reviews
+
+`review_minion` and `review_panel` accept `review_retention = storm.function(label, symbol)`. The callback comes from the bundle that admitted the critic or panel, not the latest applied bundle. On a draft, human label hold, or repair-circuit pause it receives `kind` (`critic`, `panel`, or `lens`) and the booleans `wip`, `human_hold`, and `circuit_paused`. It returns `{"action": "retain", "reason": "..."}` or `{"action": "retire", "reason": code}` for the observed deferral: `review_no_longer_eligible`, `publication_held`, or `review_repair_circuit_open`, respectively.
+
+The default retires running critics and lenses on those deferrals, but keeps the panel itself live on drafts and human holds so it can replay settled lenses. Retention never grants publication or opts out of snapshot invalidation. `firestorm-bundle replay` compares decisions on the recorded facts without retiring or resuming any review.
+
+## Matrix reviews (`review_panel`)
+
+Drop in `review_panel` in place of `review_minion` (same target type, same pull triggers and `review_ref` bindings):
+
+```python
+load("@firestorm//defs:review_panel.star", "review_panel")
+review = review_panel(name = "review", repo = REPO, identity = REVIEWER)
+```
+
+- **Default lenses:** Always runs `correctness_and_races` and `reward_hack_and_tests`; adds `sql_and_transactions` (`**/*.sql`, `**/store.py`, `**/cases.py`), `ui_and_live_state` (`**/*.html`, `**/*.js`, `**/*.css`), and `security_and_capabilities` (`**/*.star`, `**/sandbox*`, `**/activation.py`). Routing inspects both sides of renames across the full pinned PR patch and runs up to `slots` (default 5) lenses concurrently.
+- **Custom lenses:** Load `review_lens` and `DEFAULT_LENSES` to extend or replace defaults (`review_lens(name, focus, actor, paths = [...], always = False, required = True, deadline = ..., retry = ...)`).
+- **Finding aggregation & gating:** Findings at the same location or similar claims within 3 lines merge (highest severity kept, confirming lenses listed). Only P0/P1 findings backed by concrete `reproduction` evidence block; critic hints are not votes. If a required lens fails or expires, evidenced blockers still publish; otherwise the panel records `no_verdict` and publishes nothing.
+
+## Independent acceptance review (`firestorm/acceptance`)
+
+Add `acceptance_lens()` from `@firestorm//defs:review_panel.star` to `lenses` (or run it as a standalone acceptance-only panel) for final delivery PRs:
+
+- Evaluates acceptance criteria from the PR owner's **original captured assignment** before reading the PR body or patch (never later turns or implementer framing). PRs without registered ownership or an original assignment are `inconclusive`.
+- Outcomes: `accepted` (passes acceptance; combined panel still requires clean technical coverage), `rejected` (requests changes with gaps), `inconclusive` (withholds verdict), or `needs_decision` (withholds verdict and opens a non-expiring owner consultation for that snapshot; retired if the snapshot changes or closes).
+- Integration auto-merge on opted-in targets requires published `firestorm/acceptance` pass + native technical approval + green CI at the exact head and base. Acceptance never carries across base movement or host rebases.
+
+## Visible Forgejo holds for mender follow-ups
+
+Add `visible_follow_up_hold = True` (default `hold_label = "wip"`) on `mend_minion` to mirror follow-up leases onto a pre-existing writable Forgejo label:
+
+- The host acquires the label before launching a follow-up (skipping if already present) and releases its own hold only after the runner stops, verifying via Forgejo's label timeline that its addition was not replaced.
+- Applies to task follow-ups only (not initial repairs or rebase effects) and disables legacy unowned-label sweeps on opted-in primes.
+
+## Auto-merge into integration branches
+
+Set `auto_merge_bases = ["integration"]` (`auto_merge_method` defaults to `"squash"`) on a `review_minion` to merge approved, unheld, non-draft, mergeable PRs targeting named integration branches:
+
+- `trunk` and `trusted_ref` are unconditionally rejected at validation (use [Protected landing](watches.md#protected-landing) for trusted-ref merges).
+- Requires the watch identity's non-dismissed approval at the exact head (or verified host-rebase handoff below), green `firestorm/ready`, and green repository CI. Configure Forgejo branch permissions to restrict this identity from human-gated branches.
+- When an owned PR merges, Firestorm closes its idle detached conversation if it has no other open PR in that repository.
+
+## Host auto-rebase & approval handoff
+
+Set `auto_rebase_bases = ["integration"]` (a subset of `auto_merge_bases`) to let Firestorm replay conflicting or fast-forward-required PRs from Git's unique merge base in a disposable worktree:
+
+- Requires the review target's pinned `auto_rebase` decision (stock `review_minion` binds `auto_rebase_v1`). Never rewrites `trunk`, `trusted_ref`, protected branches, integration bases, or branches with active repairs, stacked children, or shared heads.
+- Runs the selecting pin again on fresh observations before pushing (`classical_auto_rebase` events record outcomes; shadow replay uses the ordered receipt without Forgejo/Git I/O).
+- **Approval handoff:** Skips redundant technical review only when the host's own push preserves identical nonempty net and ordered commit deltas (paths, modes, full pre/post blob IDs) and the native review has `stale=false` and is undismissed. Re-verifies approval and target ref immediately before merge. Neither CI nor acceptance carries.
+- **Conflict prompts & repair arbitration:** On conflict, routes one verified rebase prompt to the owning conversation. `review_minion.repair_step` handles validation, queued offers, pickup (`wait` / `defer`), circuit-open behavior (`review_circuit` → `pause` or `review`), and budget checks; `review_minion.repair_arbitrator` selects among authorized cohort offers (default: earliest offered row).
+
+## Supervised catch-up (`catch_up_v2`)
+
+Opt specific prime jobs into `catch_up_jobs = ["job-id"]` alongside `rebase_ref` (and provision the reserved `firestorm:catch-up` label in Forgejo + reviewer `hold_labels`) to replay approved PRs with failing CI on an older base:
+
+- `decisions["catch_up"]` supports a pinned `catch_up_v2` machine tracing four phases: `scope` (`observe`), `settled` (`rebase`), `publication` (`publish`), and `result` (`follow` / `next_sweep`).
+- The host independently enforces `catch_up_jobs`, same-repo ownership, protected/shared-ref exclusions, holds, clean merge-tree equivalence, and head leases. Approval and CI never carry to the rebased head.
