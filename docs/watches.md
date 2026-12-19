@@ -261,8 +261,6 @@ The transcript and worktree remain available, and `/events` records `conversatio
 
 An Apex can delegate a finite assignment with `start_conversation {mode, task, bounded: true}` (or MCP's `conversation_start` with `bounded=True`). Ad hoc chats remain the default. The helper explicitly calls `finish {summary}` when the assignment is complete. The dispatcher lets the turn settle and parks the runner through the normal hibernation protocol. It retires the conversation only after the exit is journaled and the pending-work checks pass: input and replies, consultations, wakes, actor mail, repairs, owned PRs, and open child jobs can keep it open. Later input or a new turn supersedes the old request; the helper must finish again. The durable `helper_finished` receipt includes the summary, the parent is notified if still running, and auto-close preserves the transcript and local workspace until explicit archive. Closing never changes a PR or remote branch.
 
-For existing hibernated children without finish receipts, see the [separate backlog review plan](hibernated-helper-cleanup.md).
-
 An Apex can use `close_conversation` to close a conversation it started. The action normally requires an idle runner and no pending input, including consultation replies that have not reached the runner. `force` skips those checks but does not allow closing the caller itself or someone else's conversation.
 
 ## PR watch briefings in Pi
