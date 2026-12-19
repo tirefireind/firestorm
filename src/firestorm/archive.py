@@ -7,7 +7,8 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-from firestorm.navigation import CONVERSATION_NAMES, ENDED_STATES, flow_of
+from firestorm.navigation import ENDED_STATES, flow_of
+from firestorm.plugins.agent import conversation_display
 
 #: How many matches the page lists; it says how many more there are.
 ARCHIVE_LIMIT = 200
@@ -23,7 +24,7 @@ def archived_work(store: Any, query: str = "", *, limit: int = ARCHIVE_LIMIT) ->
             continue
         chat = chats.get(job["id"])
         project = chat["project"] if chat else flow_of(job)[0]
-        kind = CONVERSATION_NAMES.get(chat["mode"], "Chat") if chat else flow_of(job)[1]
+        kind = conversation_display(chat["mode"]).label if chat else flow_of(job)[1]
         haystack = f"{job['title']} {job['id']} {project} {kind}".lower()
         if not all(word in haystack for word in words):
             continue

@@ -50,6 +50,36 @@ PROFILES = MappingProxyType(
 )
 
 
+@dataclass(frozen=True)
+class SessionDisplay:
+    label: str
+    summary_label: str
+    coordinates: bool
+    interactive: bool
+
+
+@dataclass(frozen=True)
+class ConversationDisplay:
+    label: str
+    session_class: str
+
+
+def session_display(session_class: str) -> SessionDisplay:
+    """Describe a persisted class for the console, without resolving any grants."""
+    fields = _HOST["console"]["sessions"].get(session_class, {})
+    profile = PROFILES.get(session_class)
+    label = fields.get("label", profile.label if profile else session_class or "Session")
+    return SessionDisplay(
+        label, fields.get("summary_label", label), fields.get("coordinates", False), fields.get("interactive", False)
+    )
+
+
+def conversation_display(mode: str) -> ConversationDisplay:
+    """Describe a persisted mode, including the transcript class preferred by the console."""
+    console = _HOST["console"]
+    return ConversationDisplay(**(console["conversation_default"] | console["conversations"].get(mode, {})))
+
+
 def profile_for(session_class: str) -> CapabilityProfile:
     """Resolve a trusted scheduler/runner class, not an actor declaration's label."""
     if session_class not in PROFILES:

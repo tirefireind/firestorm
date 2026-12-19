@@ -331,7 +331,14 @@ def test_inline_transcript_styles_and_worker_archive(browser_runtime, socket_ava
             json.dumps(
                 {
                     "type": "sessions",
-                    "sessions": [{"id": "worker", "status": "archived", "persona": "implementer"}],
+                    "sessions": [
+                        {
+                            "id": "worker",
+                            "status": "archived",
+                            "persona": "implementer",
+                            "summary_label": "interactive implementer",
+                        },
+                    ],
                     "server_epoch": 1,
                     "task_queue": None,
                 }
@@ -416,17 +423,20 @@ def test_a_storm_opened_before_its_prime_gains_a_working_prime_tab_from_the_feed
             "tasking": "Fresh storm",
             "started_at": "2026-12-18T05:00:00",
         }
-        sockets["/ws/jobs/fresh-storm/sessions"].send(
-            json.dumps({"type": "sessions", "sessions": [prime], "server_epoch": 1, "task_queue": None})
-        )
+        packet = {
+            "type": "sessions",
+            "sessions": [prime],
+            "coordinator_tab": {"ref": "head:fresh-storm", "label": "Prime"},
+            "server_epoch": 1,
+            "task_queue": None,
+        }
+        sockets["/ws/jobs/fresh-storm/sessions"].send(json.dumps(packet))
         tab = tabs.get_by_role("link", name="Prime")
         expect(tab).to_be_visible()
         expect(tab).to_have_attribute("href", "/jobs/fresh-storm?session=head%3Afresh-storm")
         assert tabs.locator("a").all_inner_texts()[:2] == ["Overview", "Prime"]
         # Later updates add no second tab.
-        sockets["/ws/jobs/fresh-storm/sessions"].send(
-            json.dumps({"type": "sessions", "sessions": [prime], "server_epoch": 2, "task_queue": None})
-        )
+        sockets["/ws/jobs/fresh-storm/sessions"].send(json.dumps({**packet, "server_epoch": 2}))
         expect(tabs.get_by_role("link", name="Prime")).to_have_count(1)
         tab.click()
         expect(page).to_have_url("http://firestorm.test/jobs/fresh-storm?session=head%3Afresh-storm")
