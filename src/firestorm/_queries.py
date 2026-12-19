@@ -1006,6 +1006,11 @@ class ConversationForJobRow:
 
 
 @dataclass(slots=True)
+class ApexConversationsRow:
+    job_id: Any
+
+
+@dataclass(slots=True)
 class ConversationsRow:
     id: Any
     job_id: Any
@@ -2388,6 +2393,10 @@ being delivered. A decision applies when it is made, so a resolved one holds not
         _cur = self.__named_query(self._conn, "conversation_for_job", "execute", "SELECT c.id, c.job_id, c.project, c.forge, c.mode, c.storm_id, c.created_at, j.title, j.title_pinned, j.star_order, j.state, j.parent_job_id FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id WHERE c.job_id = :job_id;", {"job_id": job_id})
         _row = _cur.fetchone()
         return ConversationForJobRow(id=_row["id"], job_id=_row["job_id"], project=_row["project"], forge=_row["forge"], mode=_row["mode"], storm_id=_row["storm_id"], created_at=_row["created_at"], title=_row["title"], title_pinned=_row["title_pinned"], star_order=_row["star_order"], state=_row["state"], parent_job_id=_row["parent_job_id"]) if _row is not None else None
+
+    def apex_conversations(self) -> Result[ApexConversationsRow]:
+        """The chats whose head is an apex session, by their launch's options (promoting a chat deletes its row here)."""
+        return Result(self._conn, "SELECT job_id FROM conversation WHERE json_extract(launch, '$.options.apex') = 1;", {}, lambda _r: ApexConversationsRow(job_id=_r["job_id"]), ("job_id", ), name="apex_conversations")
 
     def conversations(self) -> Result[ConversationsRow]:
         return Result(self._conn, "SELECT c.id, c.job_id, c.project, c.forge, c.mode, c.storm_id, c.created_at, j.title, j.title_pinned, j.star_order, j.state, j.parent_job_id FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id ORDER BY c.created_at DESC, c.id ASC;", {}, lambda _r: ConversationsRow(id=_r["id"], job_id=_r["job_id"], project=_r["project"], forge=_r["forge"], mode=_r["mode"], storm_id=_r["storm_id"], created_at=_r["created_at"], title=_r["title"], title_pinned=_r["title_pinned"], star_order=_r["star_order"], state=_r["state"], parent_job_id=_r["parent_job_id"]), ("id", "job_id", "project", "forge", "mode", "storm_id", "created_at", "title", "title_pinned", "star_order", "state", "parent_job_id", ), name="conversations")
@@ -3972,6 +3981,10 @@ being delivered. A decision applies when it is made, so a resolved one holds not
         _cur = await self._conn.execute("SELECT c.id, c.job_id, c.project, c.forge, c.mode, c.storm_id, c.created_at, j.title, j.title_pinned, j.star_order, j.state, j.parent_job_id FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id WHERE c.job_id = :job_id;", {"job_id": job_id})
         _row = await _cur.fetchone()
         return ConversationForJobRow(id=_row["id"], job_id=_row["job_id"], project=_row["project"], forge=_row["forge"], mode=_row["mode"], storm_id=_row["storm_id"], created_at=_row["created_at"], title=_row["title"], title_pinned=_row["title_pinned"], star_order=_row["star_order"], state=_row["state"], parent_job_id=_row["parent_job_id"]) if _row is not None else None
+
+    def apex_conversations(self) -> AsyncResult[ApexConversationsRow]:
+        """The chats whose head is an apex session, by their launch's options (promoting a chat deletes its row here)."""
+        return AsyncResult(self._conn, "SELECT job_id FROM conversation WHERE json_extract(launch, '$.options.apex') = 1;", {}, lambda _r: ApexConversationsRow(job_id=_r["job_id"]), ("job_id", ))
 
     def conversations(self) -> AsyncResult[ConversationsRow]:
         return AsyncResult(self._conn, "SELECT c.id, c.job_id, c.project, c.forge, c.mode, c.storm_id, c.created_at, j.title, j.title_pinned, j.star_order, j.state, j.parent_job_id FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id ORDER BY c.created_at DESC, c.id ASC;", {}, lambda _r: ConversationsRow(id=_r["id"], job_id=_r["job_id"], project=_r["project"], forge=_r["forge"], mode=_r["mode"], storm_id=_r["storm_id"], created_at=_r["created_at"], title=_r["title"], title_pinned=_r["title_pinned"], star_order=_r["star_order"], state=_r["state"], parent_job_id=_r["parent_job_id"]), ("id", "job_id", "project", "forge", "mode", "storm_id", "created_at", "title", "title_pinned", "star_order", "state", "parent_job_id", ))

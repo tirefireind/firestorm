@@ -161,6 +161,11 @@ class StormConfigurationRow:
 
 
 @dataclass(slots=True)
+class ApexStormsRow:
+    job_id: str
+
+
+@dataclass(slots=True)
 class LegacyStormParentsRow:
     job_id: str
     parent_job_id: Any
@@ -356,6 +361,10 @@ claimed command until its effects settle, but count only assignments above."""
         _row = _cur.fetchone()
         return StormConfigurationRow(revision=_row["revision"], source_name=_row["source_name"], kind=_row["kind"], options=_row["options"], defaults=_row["defaults"]) if _row is not None else None
 
+    def apex_storms(self) -> Result[ApexStormsRow]:
+        """The storms whose head is an apex session: the director's own, which may act on other storms."""
+        return Result(self._conn, "SELECT job_id FROM storm_configuration WHERE json_extract(options, '$.apex') = 1;", {}, lambda _r: ApexStormsRow(job_id=_r["job_id"]), ("job_id", ), name="apex_storms")
+
     def legacy_storm_parents(self) -> Result[LegacyStormParentsRow]:
         return Result(self._conn, "SELECT job_id, json_extract(options, '$.parent') AS parent_job_id FROM storm_configuration WHERE json_type(options, '$.parent') = 'text' AND json_extract(options, '$.parent') != '';", {}, lambda _r: LegacyStormParentsRow(job_id=_r["job_id"], parent_job_id=_r["parent_job_id"]), ("job_id", "parent_job_id", ), name="legacy_storm_parents")
 
@@ -547,6 +556,10 @@ claimed command until its effects settle, but count only assignments above."""
         _cur = await self._conn.execute("SELECT revision, source_name, kind, options, defaults FROM storm_configuration WHERE job_id = :job_id;", {"job_id": job_id})
         _row = await _cur.fetchone()
         return StormConfigurationRow(revision=_row["revision"], source_name=_row["source_name"], kind=_row["kind"], options=_row["options"], defaults=_row["defaults"]) if _row is not None else None
+
+    def apex_storms(self) -> AsyncResult[ApexStormsRow]:
+        """The storms whose head is an apex session: the director's own, which may act on other storms."""
+        return AsyncResult(self._conn, "SELECT job_id FROM storm_configuration WHERE json_extract(options, '$.apex') = 1;", {}, lambda _r: ApexStormsRow(job_id=_r["job_id"]), ("job_id", ))
 
     def legacy_storm_parents(self) -> AsyncResult[LegacyStormParentsRow]:
         return AsyncResult(self._conn, "SELECT job_id, json_extract(options, '$.parent') AS parent_job_id FROM storm_configuration WHERE json_type(options, '$.parent') = 'text' AND json_extract(options, '$.parent') != '';", {}, lambda _r: LegacyStormParentsRow(job_id=_r["job_id"], parent_job_id=_r["parent_job_id"]), ("job_id", "parent_job_id", ))
