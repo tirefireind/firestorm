@@ -91,13 +91,18 @@ ReviewIntake = storm.record(
     legacy = False,
 )
 
+def _uses_custom_reviewer(intake):
+    return intake.custom_flow
+
+uses_custom_reviewer = _uses_custom_reviewer
+
 def scope(pr, policy, intake):
     if intake.circuit_paused:
         return step.escalate("review-repair circuit open; awaiting a human decision")
     if intake.legacy:
         if pr.scope_only:
             return step.classical(action = "observe")
-        if intake.custom_flow:
+        if _uses_custom_reviewer(intake):
             return step.dispatch(turn = "reviewer", reason = "custom pull flow")
         return step.classical(action = "delegate", change_limit = _change_limit(pr, policy, intake))
     if pr.number < policy.min_pr:
@@ -129,7 +134,7 @@ def wait_hold(pr, policy, intake):
         return step.wait(turn = "author", reason = "waiting on %d open child PR(s)" % pr.open_children)
     if pr.scope_only:
         return step.classical(action = "observe")
-    if intake.custom_flow:
+    if _uses_custom_reviewer(intake):
         return step.dispatch(turn = "reviewer", reason = "custom pull flow")
     return wait_quiet
 

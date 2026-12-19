@@ -49,8 +49,15 @@ FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id
 WHERE c.job_id = :job_id;
 
 -- name: apex-conversations
--- The chats whose head is an apex session, by their launch's options (promoting a chat deletes its row here).
-SELECT job_id FROM conversation WHERE json_extract(launch, '$.options.apex') = 1;
+-- Ignore stale Apex flags from before delegation stopped inheriting authority.
+SELECT c.job_id FROM conversation AS c JOIN job AS j ON j.id = c.job_id
+WHERE json_extract(c.launch, '$.options.apex') = 1
+  AND NOT COALESCE(json_extract(c.launch, '$.bounded'), 0)
+  AND COALESCE(j.parent_job_id, '') = ''
+  AND (
+    COALESCE(json_extract(c.launch, '$.started_by'), '') = ''
+    OR (json_extract(c.launch, '$.started_by') = :mcp_owner AND json_extract(c.launch, '$.created_by') IS NULL)
+  );
 
 -- name: conversations
 SELECT
@@ -87,8 +94,8 @@ WHERE j.tracker LIKE 'goal:%' AND NOT EXISTS (
 );
 
 -- name: conversation-launch?
-SELECT launch FROM conversation
-WHERE job_id = :job_id AND launch IS NOT NULL;
+SELECT c.launch, j.parent_job_id FROM conversation AS c JOIN job AS j ON j.id = c.job_id
+WHERE c.job_id = :job_id AND c.launch IS NOT NULL;
 
 -- name: attach-conversation!
 UPDATE conversation SET storm_id = :storm_id

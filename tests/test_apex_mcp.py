@@ -460,6 +460,30 @@ def test_direction_refresh_timeout_does_not_stall_dispatch(tmp_path: Path, monke
         store.db.close()
 
 
+@pytest.mark.parametrize("mode", ["implementer", "summit"])
+@pytest.mark.parametrize("legacy_launch", [False, True])
+def test_direct_mcp_chat_keeps_apex_and_its_sandbox(tmp_path: Path, mode: str, legacy_launch: bool) -> None:
+    rig = Rig(tmp_path)
+    runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
+    repo = commands.job_settings(rig.web, "sv-netauth").repo_key
+    tools = build_apex(runtime, repository=repo)._tool_manager
+    made = asyncio.run(tools.call_tool("conversation_start", {"mode": mode, "task": "Inspect the project."}))
+    job = made["job_id"]
+    if legacy_launch:
+        launch = json.loads(rig.web.q.conversation_launch(job_id=job).launch)
+        launch["started_by"] = launch.pop("created_by")
+        with rig.web.q.transaction() as tx:
+            tx.update_conversation_launch(id=job, launch=json.dumps(launch))
+            tx.set_job_state(job_id=job, state="done")
+        assert rig.web.reopen_conversation(job)["state"] == "running"
+    assert commands.job_settings(rig.web, job).apex
+    assert job in rig.web.apex_jobs()
+    service = rig.make(job)
+    rig.tick(0, service)
+    assert rig.web.active_conversation_sessions(job)
+    assert not rig.runners.launched[-1].get("unsandboxed")
+
+
 def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     rig.start()
@@ -472,6 +496,7 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
 
     started = call("conversation_start", task="Explore shader bindings", mode="summit")
     cid = started["conversation_id"]
+    assert commands.job_settings(rig.web, cid).apex
     assert started["url"] == f"/conversations/{cid}"
     assert [entry["id"] for entry in call("storms_list")["storms"]] == ["sv-netauth"]
     [conversation] = call("conversations_list")["conversations"]
@@ -480,6 +505,9 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
     assert call("conversation_attach", conversation_id=cid)["storm_id"] is None
     child = call("conversation_start", task="Inspect the vertex layout", parent_job_id=started["job_id"])
     nested = call("conversation_inspect", conversation_id=child["conversation_id"])
+    assert not commands.job_settings(rig.web, child["job_id"]).apex
+    with pytest.raises(Exception, match="use investigate for read-only research"):
+        call("conversation_start", mode="summit", task="Inspect shader bindings", parent_job_id=cid)
     assert nested["parent_job_id"] == started["job_id"] and nested["storm_id"] is None
     assert call("conversation_close", conversation_id=child["conversation_id"])["state"] == "done"
 

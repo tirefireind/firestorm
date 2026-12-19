@@ -33,6 +33,7 @@ REVIEW, MEND, LEDGER, CHIT = "forgejo_pull_requests", "midden_flake_spans", "sin
 SUPERVISE = "supervisor"
 DEFAULT_MERGE_MODE = "auto"
 LANDING_TOKEN_ENV = "FIRESTORM_LANDING_TOKEN"
+DIRECTOR_MCP_OWNER = "director:apex-mcp"
 AUTO_MERGE_METHODS = ("squash", "merge", "rebase", "rebase-merge", "fast-forward-only")
 
 
@@ -578,7 +579,7 @@ def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, 
     if initial_prompt is not None and (
         not apex or not isinstance(initial_prompt, str) or not initial_prompt.strip() or len(initial_prompt) > MAX_GOAL
     ):
-        raise ValueError(f"{where}initial_prompt is an Apex message of 1 to {MAX_GOAL} characters")
+        raise ValueError(f"{where}initial_prompt requires director access and a message of 1 to {MAX_GOAL} characters")
     interactive = options.get("interactive", False)
     if not isinstance(interactive, bool):
         raise ValueError(f"{where}interactive is True or False")

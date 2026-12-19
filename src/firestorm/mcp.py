@@ -164,6 +164,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
                 raise ValueError("model must be provider/model")
             prov, mod = model.split("/", 1)
             chat_model = {"provider": prov, "model": mod}
+        creator = commands.EXTERNAL_APEX
         return commands.create_agent(
             store,
             task=task,
@@ -172,7 +173,9 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
             mode=mode,
             instance_root=instance,
             chat_model=chat_model,
-            started_by=commands.EXTERNAL_APEX,
+            # Ownership for close is distinct from delegation. A direct API chat has no parent.
+            created_by=creator,
+            started_by=creator if parent_job_id or bounded else None,
             bounded=bounded,
             parent_job_id=parent_job_id,
         )

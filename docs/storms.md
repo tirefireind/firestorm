@@ -785,10 +785,11 @@ Firestorm exposes four coordinated surfaces over the same SQLite stores and runn
 
 ### A. In-Session Pi Extension Tools (`pi/src/index.ts`)
 
-Pi activations use a role-based tool allowlist in `runtime/activation.py`. The director's own
-`apex = True` head runs on the Firestorm host with shell access. Delegated conversations
-(including ones with Apex tool permissions), child primes, and all worker roles retain their
-role-specific sandboxes. The `summit` mode's read-only label does not imply host filesystem isolation.
+Pi activations use a role-based tool allowlist in `runtime/activation.py`. The director's Apex
+heads started from the console may run on the Firestorm host. Director MCP conversations
+retain their sandbox independently of their tool authority. Delegated conversations never
+inherit Apex authority and, like child primes and worker roles, retain their role-specific
+sandboxes. The `summit` mode is director-only; delegate read-only research with `investigate`.
 
 | Tool | Granted Roles | Capabilities |
 | --- | --- | --- |
@@ -798,7 +799,7 @@ role-specific sandboxes. The `summit` mode's read-only label does not imply host
 | `firestorm_look` | `implementer`, `supervisor`, `watchdog` | Read storm summaries, sessions, transcripts, pull requests, consultations, efficacy, audits, bundles, projects, and models. An Apex can use `overview` to discover storms across all projects in its Firestorm instance and `storm` with `job_id` to inspect one before or after its first sweep. Storm summaries include `project` and `project_forge`. |
 | `firestorm_submit_review` | `critic` | Submit a bound PR verdict (`approve \| request_changes \| no_verdict`), optional `max_severity` (`none \| P2 \| P1 \| P0`; non-blocking `none`/`P2` `request_changes` are rejected), and `ci_unrelated`. |
 | `firestorm_submit_repair` | `mender`, `search` | Submit a repair outcome (`pr_opened \| updated \| no_fix \| no_change`), `pr` number, `summary`, and `root_cause` (or `slice \| finding \| none` for spare searches). |
-| `firestorm_supervise` | `supervisor`, `implementer` | Execute schema-validated actions from `bundles/prime_actions.star` plus any custom `storm.action(...)` declared on the applied rule/target (see below). Interactive chat sessions (`implementer`) and read-only Apex sessions (`summit`) hold cross-storm Apex authority. |
+| `firestorm_supervise` | `supervisor`, `implementer` | Execute schema-validated actions from `bundles/prime_actions.star` plus any custom `storm.action(...)` declared on the applied rule/target (see below). Director-started Apex chats can act across storms. Delegated implementers can work on their own branches and pull requests, but cannot start other conversations or act on other storms. |
 | `firestorm_bundles` | `supervisor`, `implementer` | `read` applied bundles, `revise_actor` (`model`, `tier`, `thinking`, `budget_seconds`, `timeouts`, `template_source`), and `revise_capacity` (Apex). |
 | `firestorm_watchdog` | `watchdog` | Record efficacy findings, prune deadlocks, or re-drive stalled primes within configured `authority`. |
 

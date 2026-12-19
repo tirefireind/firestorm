@@ -1034,6 +1034,7 @@ class LegacyGoalJobsRow:
 @dataclass(slots=True)
 class ConversationLaunchRow:
     launch: str | None
+    parent_job_id: Any
 
 
 @dataclass(slots=True)
@@ -2394,9 +2395,9 @@ being delivered. A decision applies when it is made, so a resolved one holds not
         _row = _cur.fetchone()
         return ConversationForJobRow(id=_row["id"], job_id=_row["job_id"], project=_row["project"], forge=_row["forge"], mode=_row["mode"], storm_id=_row["storm_id"], created_at=_row["created_at"], title=_row["title"], title_pinned=_row["title_pinned"], star_order=_row["star_order"], state=_row["state"], parent_job_id=_row["parent_job_id"]) if _row is not None else None
 
-    def apex_conversations(self) -> Result[ApexConversationsRow]:
-        """The chats whose head is an apex session, by their launch's options (promoting a chat deletes its row here)."""
-        return Result(self._conn, "SELECT job_id FROM conversation WHERE json_extract(launch, '$.options.apex') = 1;", {}, lambda _r: ApexConversationsRow(job_id=_r["job_id"]), ("job_id", ), name="apex_conversations")
+    def apex_conversations(self, *, mcp_owner: Any) -> Result[ApexConversationsRow]:
+        """Ignore stale Apex flags from before delegation stopped inheriting authority."""
+        return Result(self._conn, "SELECT c.job_id FROM conversation AS c JOIN job AS j ON j.id = c.job_id WHERE json_extract(c.launch, '$.options.apex') = 1 AND NOT COALESCE(json_extract(c.launch, '$.bounded'), 0) AND COALESCE(j.parent_job_id, '') = '' AND (COALESCE(json_extract(c.launch, '$.started_by'), '') = '' OR (json_extract(c.launch, '$.started_by') = :mcp_owner AND json_extract(c.launch, '$.created_by') IS NULL));", {"mcp_owner": mcp_owner}, lambda _r: ApexConversationsRow(job_id=_r["job_id"]), ("job_id", ), name="apex_conversations")
 
     def conversations(self) -> Result[ConversationsRow]:
         return Result(self._conn, "SELECT c.id, c.job_id, c.project, c.forge, c.mode, c.storm_id, c.created_at, j.title, j.title_pinned, j.star_order, j.state, j.parent_job_id FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id ORDER BY c.created_at DESC, c.id ASC;", {}, lambda _r: ConversationsRow(id=_r["id"], job_id=_r["job_id"], project=_r["project"], forge=_r["forge"], mode=_r["mode"], storm_id=_r["storm_id"], created_at=_r["created_at"], title=_r["title"], title_pinned=_r["title_pinned"], star_order=_r["star_order"], state=_r["state"], parent_job_id=_r["parent_job_id"]), ("id", "job_id", "project", "forge", "mode", "storm_id", "created_at", "title", "title_pinned", "star_order", "state", "parent_job_id", ), name="conversations")
@@ -2409,9 +2410,9 @@ being delivered. A decision applies when it is made, so a resolved one holds not
         return Result(self._conn, "SELECT j.id FROM job AS j WHERE j.tracker LIKE 'goal:%' AND NOT EXISTS (SELECT 1 FROM conversation AS c WHERE c.job_id = j.id);", {}, lambda _r: LegacyGoalJobsRow(id=_r["id"]), ("id", ), name="legacy_goal_jobs")
 
     def conversation_launch(self, *, job_id: Any) -> ConversationLaunchRow | None:
-        _cur = self.__named_query(self._conn, "conversation_launch", "execute", "SELECT launch FROM conversation WHERE job_id = :job_id AND launch IS NOT NULL;", {"job_id": job_id})
+        _cur = self.__named_query(self._conn, "conversation_launch", "execute", "SELECT c.launch, j.parent_job_id FROM conversation AS c JOIN job AS j ON j.id = c.job_id WHERE c.job_id = :job_id AND c.launch IS NOT NULL;", {"job_id": job_id})
         _row = _cur.fetchone()
-        return ConversationLaunchRow(launch=_row["launch"]) if _row is not None else None
+        return ConversationLaunchRow(launch=_row["launch"], parent_job_id=_row["parent_job_id"]) if _row is not None else None
 
     def attach_conversation(self, *, storm_id: str | None, id: str) -> int:
         _cur = self.__named_query(self._conn, "attach_conversation", "execute", "UPDATE conversation SET storm_id = :storm_id WHERE id = :id;", {"storm_id": storm_id, "id": id})
@@ -3982,9 +3983,9 @@ being delivered. A decision applies when it is made, so a resolved one holds not
         _row = await _cur.fetchone()
         return ConversationForJobRow(id=_row["id"], job_id=_row["job_id"], project=_row["project"], forge=_row["forge"], mode=_row["mode"], storm_id=_row["storm_id"], created_at=_row["created_at"], title=_row["title"], title_pinned=_row["title_pinned"], star_order=_row["star_order"], state=_row["state"], parent_job_id=_row["parent_job_id"]) if _row is not None else None
 
-    def apex_conversations(self) -> AsyncResult[ApexConversationsRow]:
-        """The chats whose head is an apex session, by their launch's options (promoting a chat deletes its row here)."""
-        return AsyncResult(self._conn, "SELECT job_id FROM conversation WHERE json_extract(launch, '$.options.apex') = 1;", {}, lambda _r: ApexConversationsRow(job_id=_r["job_id"]), ("job_id", ))
+    def apex_conversations(self, *, mcp_owner: Any) -> AsyncResult[ApexConversationsRow]:
+        """Ignore stale Apex flags from before delegation stopped inheriting authority."""
+        return AsyncResult(self._conn, "SELECT c.job_id FROM conversation AS c JOIN job AS j ON j.id = c.job_id WHERE json_extract(c.launch, '$.options.apex') = 1 AND NOT COALESCE(json_extract(c.launch, '$.bounded'), 0) AND COALESCE(j.parent_job_id, '') = '' AND (COALESCE(json_extract(c.launch, '$.started_by'), '') = '' OR (json_extract(c.launch, '$.started_by') = :mcp_owner AND json_extract(c.launch, '$.created_by') IS NULL));", {"mcp_owner": mcp_owner}, lambda _r: ApexConversationsRow(job_id=_r["job_id"]), ("job_id", ))
 
     def conversations(self) -> AsyncResult[ConversationsRow]:
         return AsyncResult(self._conn, "SELECT c.id, c.job_id, c.project, c.forge, c.mode, c.storm_id, c.created_at, j.title, j.title_pinned, j.star_order, j.state, j.parent_job_id FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id ORDER BY c.created_at DESC, c.id ASC;", {}, lambda _r: ConversationsRow(id=_r["id"], job_id=_r["job_id"], project=_r["project"], forge=_r["forge"], mode=_r["mode"], storm_id=_r["storm_id"], created_at=_r["created_at"], title=_r["title"], title_pinned=_r["title_pinned"], star_order=_r["star_order"], state=_r["state"], parent_job_id=_r["parent_job_id"]), ("id", "job_id", "project", "forge", "mode", "storm_id", "created_at", "title", "title_pinned", "star_order", "state", "parent_job_id", ))
@@ -3997,9 +3998,9 @@ being delivered. A decision applies when it is made, so a resolved one holds not
         return AsyncResult(self._conn, "SELECT j.id FROM job AS j WHERE j.tracker LIKE 'goal:%' AND NOT EXISTS (SELECT 1 FROM conversation AS c WHERE c.job_id = j.id);", {}, lambda _r: LegacyGoalJobsRow(id=_r["id"]), ("id", ))
 
     async def conversation_launch(self, *, job_id: Any) -> ConversationLaunchRow | None:
-        _cur = await self._conn.execute("SELECT launch FROM conversation WHERE job_id = :job_id AND launch IS NOT NULL;", {"job_id": job_id})
+        _cur = await self._conn.execute("SELECT c.launch, j.parent_job_id FROM conversation AS c JOIN job AS j ON j.id = c.job_id WHERE c.job_id = :job_id AND c.launch IS NOT NULL;", {"job_id": job_id})
         _row = await _cur.fetchone()
-        return ConversationLaunchRow(launch=_row["launch"]) if _row is not None else None
+        return ConversationLaunchRow(launch=_row["launch"], parent_job_id=_row["parent_job_id"]) if _row is not None else None
 
     async def attach_conversation(self, *, storm_id: str | None, id: str) -> int:
         _cur = await self._conn.execute("UPDATE conversation SET storm_id = :storm_id WHERE id = :id;", {"storm_id": storm_id, "id": id})
