@@ -29,6 +29,17 @@ from firestorm.watch.forgejo import parse_pull
 
 FAKE_PI = Path(__file__).with_name("fake_pi.py")
 IDENTITY = ("-c", "user.name=Firestorm", "-c", "user.email=firestorm@example.invalid")
+DRM_SYSFS = ("/sys/class/drm", "/sys/dev/char", "/sys/devices", "/sys/bus/pci")
+HOST_RUNTIME = "/run/user/12345"
+
+
+def _mock_sysfs(monkeypatch: pytest.MonkeyPatch, paths: tuple[str, ...]) -> None:
+    exists = Path.exists
+
+    def path_exists(path: Path) -> bool:
+        return str(path) in paths if path.is_relative_to("/sys") else exists(path)
+
+    monkeypatch.setattr(Path, "exists", path_exists)
 
 
 @pytest.mark.parametrize("source", [None, "", "explicit"])
@@ -60,6 +71,8 @@ def test_sandbox_inherits_only_compaction_reserves(tmp_path, monkeypatch, isolat
     config.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/true")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", HOST_RUNTIME)
+    _mock_sysfs(monkeypatch, DRM_SYSFS)
     (tmp_path / "tattle/pi/src").mkdir(parents=True)
     (tmp_path / "tattle/pi/src/extension.ts").touch()
     extension = tmp_path / "firestorm/pi/src" / ("tank-files.ts" if isolated else "index.ts")
@@ -88,6 +101,9 @@ def test_sandbox_inherits_only_compaction_reserves(tmp_path, monkeypatch, isolat
     ) if kind == "--ro-bind"}
     filtered = bindings[str(dest)]
     assert filtered != settings
+    assert not any(Path(arg).is_relative_to("/sys") for arg in sandbox.prefix)
+    assert "/tmp/xdg-runtime" not in sandbox.prefix
+    assert "XDG_RUNTIME_DIR" not in sandbox.env
     assert json.loads(filtered.read_text()) == {"compaction": {"modelOverrides": {model: {"reserveTokens": 500_000}}}}
     if not isolated:
         assert json.loads(bindings[str(config / "other.json")].read_text()) == {}
@@ -112,6 +128,77 @@ def forge(tmp_path: Path) -> Path:
     git(upstream, "update-ref", "refs/pull/7/head", "HEAD")
     git(upstream, "checkout", "-q", "trunk")
     return upstream
+
+
+@pytest.fixture
+def graphics_worker(tmp_path: Path, forge: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", HOST_RUNTIME)
+    worktree = tmp_path / "worker"
+    git(forge, "worktree", "add", "--detach", str(worktree), "trunk")
+
+    def prepare(factory):
+        return factory(
+            tmp_path / "runner/pi-session",
+            str(FAKE_PI),
+            worktree=worktree,
+            bazel_cache_dir=tmp_path / "bazel-cache",
+            artifact_dir=tmp_path / "artifacts",
+        )
+
+    return prepare
+
+
+@pytest.mark.parametrize("factory", [prepare_mender_sandbox, prepare_critic_sandbox], ids=["mender", "critic"])
+@pytest.mark.parametrize("present", [DRM_SYSFS, ("/sys/devices",), ()], ids=["all", "partial", "none"])
+def test_worker_graphics_mounts(graphics_worker, monkeypatch, factory, present):
+    _mock_sysfs(monkeypatch, present)
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: "/unused/bwrap" if name == "bwrap" else which(name))
+    sandbox = graphics_worker(factory)
+    args = sandbox.prefix
+    mounts = {
+        (kind, source, target)
+        for kind, source, target in zip(args, args[1:], args[2:])
+        if kind in {"--bind", "--dev-bind", "--ro-bind"} and Path(target).is_relative_to("/sys")
+    }
+    assert mounts == {("--ro-bind", path, path) for path in present}
+    tmpfs = args.index("--tmpfs")
+    assert args[tmpfs : tmpfs + 6] == ("--tmpfs", "/tmp", "--perms", "0700", "--dir", "/tmp/xdg-runtime")
+    assert sandbox.env["XDG_RUNTIME_DIR"] == "/tmp/xdg-runtime"
+    assert HOST_RUNTIME not in args
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="worker graphics namespace requires bubblewrap")
+def test_worker_graphics_namespace(graphics_worker, tmp_path, monkeypatch):
+    # Use a writable fixture as the bind source so no GPU or host sysfs is needed.
+    # Keep the generated mount type and destination intact and test what bwrap applies.
+    drm = tmp_path / "drm"
+    drm.mkdir()
+    (drm / "metadata").write_text("render node")
+    target = "/sys/class/drm"
+    _mock_sysfs(monkeypatch, (target,))
+    sandbox = graphics_worker(prepare_mender_sandbox)
+    args = list(sandbox.prefix)
+    args[args.index(target)] = str(drm)
+    probe = """
+import os
+import stat
+from pathlib import Path
+
+runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+assert runtime == Path("/tmp/xdg-runtime")
+assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
+assert runtime.stat().st_uid == os.getuid()
+(runtime / "socket-probe").touch()
+drm = Path("/sys/class/drm")
+assert (drm / "metadata").read_text() == "render node"
+assert os.statvfs(drm).f_flag & os.ST_RDONLY
+"""
+    result = subprocess.run(
+        [*args, "/usr/bin/python3", "-c", probe], env=sandbox.env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_checkout_pins_the_three_commits_and_reuses_a_slot_without_losing_its_build_outputs(
