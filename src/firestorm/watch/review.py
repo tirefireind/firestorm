@@ -83,6 +83,8 @@ from firestorm.watch.review_publication import (
 from firestorm.watch.review_publication import load as load_publication
 from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs
 from firestorm.watch.review_replay import ReplayObservations, ReplaySweep
+from firestorm.watch.review_retention import CIRCUIT, RETENTION
+from firestorm.watch.review_retention import load as load_retention
 from firestorm.watch.review_snapshot import (
     legacy_base_matches,
     patch_endpoint_matches,
@@ -96,6 +98,7 @@ from firestorm.watch.sources import SnapshotPoll, read_snapshot
 EVENTS = {"approve": "APPROVED", "request_changes": "REQUEST_CHANGES"}
 READY_CONTEXT = "firestorm/ready"
 _REPLAY_PUBLICATION_PENDING = "Waiting for the pull head to match its branch after replay"
+CIRCUIT_PAUSE_DETAIL = "review-repair circuit open"
 ACCEPTANCE_CONTEXT = "firestorm/acceptance"
 REVIEW_STATES = {"approve": "success", "request_changes": "failure", "no_verdict": "error"}
 REVIEW_DESCRIPTIONS = {
@@ -233,29 +236,83 @@ class Reviewing(ReplayObservations):
         retire = []
         for case in self.running():
             pr = opened.get(case.pr)
-            reason = self.snapshot_change(pr, case) or self.workflows.inactive_reason(case.activation_id)
-            if reason and reason != "review_repair_circuit_open":
-                retire.append(self._preempt(
-                    case, now, requests.pop(case.pr, None), reason=reason, current=pr or closed.get(case.pr),
-                ))
-            elif case.pr in paused:
-                retire.append(self._preempt(case, now, reason="review-repair circuit open", state="held"))
-            elif pr and hold(pr, now=now, policy=self.config.policy)[1]:
-                retire.append(self._preempt(case, now, reason="publication_held", current=pr))
-            elif pr and pr.wip:
-                retire.append(self._preempt(case, now, reason="review_no_longer_eligible", current=pr))
-            elif (
-                pr
-                and not self.cases.q.workflow_future(activation_id=case.activation_id)
-                and self.patch_changed(pr, case)
-            ):
-                retire.append(self._preempt(case, now, requests.pop(case.pr, None), reason="patch_changed", current=pr))
+            reason = self.snapshot_change(pr, case)
+            future = self.cases.q.workflow_future(activation_id=case.activation_id)
+            if reason is None and future:
+                reason = self.workflows.inactive_reason(case.activation_id)
+            if reason is None and pr and not future and self.patch_changed(pr, case):
+                reason = "patch_changed"
+            if reason is not None:
+                if reason == CIRCUIT and case.pr in paused:
+                    retire.append(self._preempt(case, now, reason=CIRCUIT_PAUSE_DETAIL, state="held"))
+                else:
+                    retire.append(self._preempt(
+                        case, now, requests.pop(case.pr, None), reason=reason, current=pr or closed.get(case.pr),
+                    ))
+                continue
+            if pr is None:
+                continue
+            reason = self.retention_reason(
+                pr, now, kind="lens" if future else "critic", circuit_paused=case.pr in paused,
+                run_id=case.activation_id,
+            )
+            if reason == CIRCUIT:
+                retire.append(self._preempt(case, now, reason=CIRCUIT_PAUSE_DETAIL, state="held"))
+            elif reason is not None:
+                retire.append(self._preempt(case, now, reason=reason, current=pr))
         outcomes = await asyncio.gather(*retire)
         if stopping:
             for activation_id in await self.service.reap(only=stopping):
                 if activation_id in self.service.unreleased:
                     self.service.release_resources(activation_id)
         return outcomes
+
+    def retention_reason(
+        self,
+        pr: PullRequest,
+        now: datetime,
+        *,
+        kind: str,
+        circuit_paused: bool,
+        run_id: str,
+        manifest_id: str | None = None,
+    ) -> str | None:
+        """Return a discretionary retirement reason, never a publication grant."""
+        facts = {
+            "kind": kind,
+            "circuit_paused": circuit_paused,
+            "human_hold": bool(hold(pr, now=now, policy=self.config.policy)[1]),
+            "wip": pr.wip,
+        }
+        if not (facts["circuit_paused"] or facts["human_hold"] or facts["wip"]):
+            return None
+        if kind != "panel":
+            actor = (self.cases.packet(run_id) or {}).get("actor", {})
+            manifest_id = actor.get("manifest_id")
+        try:
+            policy = load_retention(self.service.instance_root, manifest_id, self.config.id)
+        except FlowError as exc:
+            target, definition = {}, {"manifest_id": manifest_id}
+            outcome = {"action": "refused", "reason": str(exc)}
+        else:
+            target, definition = policy.target, policy.definition
+            outcome = policy.evaluate(facts)
+        serialized = json.dumps(definition, sort_keys=True)
+        self.cases.record_decision(
+            self.config.id,
+            f"retention:{run_id}",
+            manifest_id or pr.head_sha,
+            DecisionTrace(
+                RETENTION, digest(serialized), serialized, (RETENTION,), "function", outcome["action"],
+                json.dumps({"version": 1, "facts": facts, "outcome": outcome, "policy": definition}),
+            ),
+            now,
+            phase=RETENTION,
+            decision_slot=RETENTION,
+            invoked_from=target.get("invoked_from") or target.get("name"),
+            target_scope=target_scope(target),
+        )
+        return outcome["reason"] if outcome["action"] == "retire" else None
 
     def _turn_slot(self, phase: str) -> str:
         bound = self.service.bound
@@ -2486,7 +2543,13 @@ class Reviewing(ReplayObservations):
         """Fence provably stale verdicts before asking whether to attempt publication."""
         released = []
         for case in self.cases.held(self.config.id):
+            # Circuit retirement records a held activation, not a held verdict.
+            # A raced submission must not revive it, or publish a lens as a critic.
             review = self.result(case.activation_id)
+            if review and (
+                case.detail == CIRCUIT_PAUSE_DETAIL or self.cases.q.workflow_future(activation_id=case.activation_id)
+            ):
+                review = None
             pr = self._observed_pulls.get(case.pr)
             change = self.snapshot_change(pr, case) if pr is not None else None
             if pr is not None and not change and self.patch_changed(pr, case):

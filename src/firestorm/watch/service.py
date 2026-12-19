@@ -81,7 +81,7 @@ from firestorm.watch.mend import Mending
 from firestorm.watch.midden import Midden, MiddenError
 from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
 from firestorm.watch.pull_hold import VisiblePullHold
-from firestorm.watch.review import Reviewing
+from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
 from firestorm.watch.review_continuation import ContinuationPolicy
 from firestorm.watch.review_reactor import REACTOR, ReviewReactor
 from firestorm.watch.scheduler import Request, Scheduler
@@ -1884,7 +1884,7 @@ class WatchService:
             and case.watch_id == self.job_id
             and (
                 case.state in {"stale", "expired"}
-                or (case.state == "held" and case.detail == "review-repair circuit open")
+                or (case.state == "held" and case.detail == CIRCUIT_PAUSE_DETAIL)
                 or self.superseded_review_child(activation_id)
             )
         )
