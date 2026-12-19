@@ -5,6 +5,8 @@ record. The [working-branch handoff][original] (#1258, `36f96ca7ca`) described
 `df008f66d7`. Its [decision inventory and blob-match receipt][inventory] record
 the historical inputs. The policy/host map below was checked separately against
 `arrdem/source` trunk at `2b5c3fb25b`; the scratch receipt was not rerun there.
+The [trunk reconciliation](review-trunk-reconciliation.md) tracks which #1202 and
+#1259 changes, including integration replay and museum tests, actually landed.
 
 - **Trusted Contact Light trunk [`ac70896bb`](https://git.tirefireind.us/contact-light/source/src/commit/ac70896bb165e2028d8e835a06d188db17415e5e):** no `.firestorm`. Its trusted review instructions wait for finished CI; its Bazel job runs Midden toss/sift. `ci/forgiven` is an annotation, not the test result or approval.
 - **[Installed Contact Light snapshot](../storms/contact-light.Stormfile#L47-L82), preserved in `7ce4d5f8`:** critic adapter, timer and PR/review webhooks; director delivery, no catch-up or investigator opt-in. The [installed source-review example](../storms/source-review.Stormfile#L25-L52) uses working-branch integration, not protected-trunk authority. These are snapshots, not observations of present live configuration.
