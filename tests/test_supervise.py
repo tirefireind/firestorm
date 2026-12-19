@@ -635,6 +635,55 @@ def pi_snapshot():
     return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n"
 
 
+@pytest.mark.parametrize("imported", [False, True], ids=["fresh", "imported"])
+def test_apex_head_does_not_consume_worker_capacity(tmp_path: Path, pi_snapshot: str, imported: bool) -> None:
+    rig = Rig(tmp_path)
+    storm = rig.service.job_id
+    cfg = rig.web.storm_configuration(storm)
+    rig.web.revise_storm_configuration(
+        storm, expected_revision=cfg["revision"], options={**cfg["options"], "slots": 1}, note="One worker slot",
+    )
+    head = rig.start()
+    rig.settle(head)
+    for title in ("Occupy the slot", "Wait for the slot"):
+        rig.ask(head, "spawn_task", title=title, brief="Read the project.", base="trunk")
+
+    snapshots = []
+    scheduler = Scheduler(
+        policy_source=lambda: (1, "capacity(compute = 1)"),
+        record=lambda state, waiting: snapshots.append((state, waiting)),
+    )
+    services = {storm: rig.service}
+    rig.service.scheduler, rig.service.own_scheduler = scheduler, False
+    rig.tick(1)
+    [worker] = asyncio.run(scheduler.grant(services, NOW + timedelta(seconds=1)))
+    assert worker["job"] == storm and worker["activation_id"]
+    assert rig.service.free_slots() == []
+
+    if imported:
+        added = commands.import_pi_conversation(
+            rig.web, project=DEFAULT_PROJECT["name"], session_jsonl=pi_snapshot, instance_root=tmp_path, apex=True,
+        )
+        apex = added["conversation_id"]
+        rig.web.queue_session_message(apex, added["session_id"], "wake", "Continue.", [])
+    else:
+        apex = commands.create_agent(rig.web, mode="summit", task="Check capacity.")["conversation_id"]
+    service = services[apex] = rig.make(apex)
+    service.scheduler, service.own_scheduler = scheduler, False
+    rig.tick(2, service)
+    [admitted] = asyncio.run(scheduler.grant(services, NOW + timedelta(seconds=2)))
+    assert admitted["job"] == apex and admitted["key"] == "head" and admitted["activation_id"]
+    assert service.occupied_slots() == set()
+
+    # Check both the immediate charge and the next tick's reconstruction from running cases.
+    assert asyncio.run(scheduler.grant(services, NOW + timedelta(seconds=3))) == []
+    assert snapshots[-1][0]["activity"]["active"] == 2  # The worker and the Apex head.
+    for state, waiting in snapshots:
+        assert (state["slots_used"], state["compute_used"]) == (1, 1)
+        [queued] = waiting
+        assert queued["job"] == storm and queued["held"] == "no free slot"
+
+
 @pytest.mark.parametrize(("mode", "apex"), [("implementer", True), ("investigate", False), ("summit", True)])
 def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monkeypatch, pi_snapshot, mode, apex):
     rig = Rig(tmp_path)
