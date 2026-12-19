@@ -11,7 +11,6 @@ import socket
 import struct
 import tempfile
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -19,7 +18,7 @@ from typing import Sequence
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, LEDGER_ROLES, SEARCH, SOURCE_ROLES
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
-from firestorm.runtime.paths import driver_directory
+from firestorm.runtime.paths import driver_directory, valid_pi_session_id
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
 from firestorm.runtime.roles import RUNNER_ROLES, TANK_READER, TANK_ROLES, TANK_WRITER
 from firestorm.runtime.suspension import resume_activation, suspend_activation
@@ -292,7 +291,7 @@ class ActivationManager:
             if (
                 role not in {"mender", "supervisor", INTERACTIVE_IMPLEMENTER}
                 or worker_session_root == activation_id
-                or str(uuid.UUID(worker_pi_session_id or "")) != worker_pi_session_id
+                or not valid_pi_session_id(worker_pi_session_id)
             ):
                 raise ValueError("invalid worker session continuation")
             self.tmux.session_name(worker_session_root)

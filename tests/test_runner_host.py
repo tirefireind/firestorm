@@ -754,6 +754,57 @@ def test_interrupt_stops_an_active_critic_pi_turn(tmp_path: Path, monkeypatch: p
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("opened_saved_file", [True, False])
+def test_exact_pi_resume_requires_the_saved_file_even_when_the_id_matches(tmp_path, monkeypatch, opened_saved_file):
+    session_dir = tmp_path / "previous" / "pi-session"
+    session_dir.mkdir(parents=True)
+    saved = session_dir / "imported_local_pi-123.jsonl"
+    saved.write_text('{"type":"session","version":3,"id":"local_pi-123"}\n')
+    blank = session_dir / "fresh_local_pi-123.jsonl"
+    rpc_calls, listeners = [], []
+
+    class Pi:
+        process = SimpleNamespace(wait=lambda: asyncio.Event().wait())
+
+        async def command(self, kind, **_fields):
+            if kind == "set_session_name":
+                return {"success": True}
+            assert kind == "get_state"
+            return {"success": True, "data": {
+                "isStreaming": False, "sessionId": "local_pi-123",
+                "sessionFile": str(saved if opened_saved_file else blank),
+            }}
+
+        async def close(self, **_kwargs):
+            pass
+
+    async def start_pi(**options):
+        rpc_calls.append((options["session_dir"], options["extra_args"]))
+        return Pi()
+
+    async def start_server(_handler, *, path, limit):
+        listeners.append(path)
+        path.touch()
+
+    monkeypatch.setattr(PiRpcProcess, "start", start_pi)
+    monkeypatch.setattr(asyncio, "start_unix_server", start_server)
+    host = RunnerHost(
+        activation_id="resumed", cwd=tmp_path, session_dir=session_dir, journal_path=tmp_path / "events.jsonl",
+        control_socket=tmp_path / "c", events_socket=tmp_path / "e", driver_socket=tmp_path / "d",
+        extra_args=("--session-id", "local_pi-123"), start_idle=True, idle_compaction_seconds=0,
+    )
+    if opened_saved_file:
+        asyncio.run(host.start())
+        assert host.snapshot()["pi_session_file"] == str(saved)
+        assert len(listeners) == 3
+    else:
+        with pytest.raises(RuntimeError, match="did not open the selected saved transcript"):
+            asyncio.run(host.start())
+        assert not listeners
+        assert not any(event["type"] == "runner_ready" for event in host.journal.iter_after(0))
+    assert rpc_calls == [(session_dir, ("--session-id", "local_pi-123"))]
+
+
 def test_a_restored_runner_waits_for_the_wake_message_without_a_model_turn(tmp_path: Path) -> None:
     async def exercise() -> None:
         root = tmp_path / "resumed"

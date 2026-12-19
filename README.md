@@ -26,6 +26,36 @@ to resume the saved Pi session; a watch trigger or requested-changes review
 can also wake it. A checkout that cannot be reopened safely (for example,
 while Git is stopped on a rebase conflict) keeps its runner available.
 
+### Continue a local Pi session in Firestorm
+
+Upload a local Pi `.jsonl` file from any client with access to the console:
+
+```sh
+bazel run //projects/firestorm:firestorm -- import-session path/to/session.jsonl \
+  --project arrdem/source --title 'Efficacy follow-up' --apex
+```
+
+The command prints the conversation ID and console URL. Set `--url` or
+`FIRESTORM_URL` to select an instance (default `http://127.0.0.1:8766`).
+`--apex` grants director-level Firestorm tools; omit it for an ordinary
+conversation. `--mode investigate` gives a read-only checkout, and
+`--mode summit --apex` gives a read-only Apex conversation.
+
+The import copies the transcript, not the local checkout, credentials, or Pi
+configuration. Firestorm leaves the source file alone. It displays the readable
+history from the active branch immediately and starts no model turn until the
+conversation is woken. To keep the two transcripts from diverging, send future
+messages in Firestorm rather than in the original local session. Only upload
+transcripts you are comfortable storing on the Firestorm instance: the copy
+includes raw tool results and other context, not just the text shown in the console.
+
+The CLI uses `POST /api/conversations/import` with JSON fields `project` and
+`session_jsonl`, plus optional `title`, `mode` (default `implementer`), and
+`apex` (default `false`). The endpoint accepts an upload up to 24 MiB, not a
+server-side path, and returns `201` with `conversation_id`, `session_id`, and `url`.
+
+### Workspace retention
+
 Closed or stopped implementer conversations retain their workspaces for 24
 hours by default (`FIRESTORM_DONE_WORKTREE_TTL_SECONDS`). The dispatcher
 collects archived conversation workspaces on its next pass, without a retention

@@ -1,8 +1,22 @@
-"""Find the bounded driver records for new and legacy activation layouts."""
+"""Paths and filename components used by runner and Pi activations."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+# Pi's CLI session ID grammar, bounded to fit a filename component.
+_PI_SESSION_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?")
+
+
+def valid_pi_session_id(value: object) -> bool:
+    """Accept only IDs safe to use in Pi's CLI and transcript filenames/globs."""
+    return isinstance(value, str) and _PI_SESSION_ID.fullmatch(value) is not None
+
+
+def control_cwd(session_dir: Path) -> Path:
+    """Private cwd shared by read-only activations that use the same Pi session directory."""
+    return session_dir.parent / "control-cwd"
 
 
 def driver_directory(runner_root: Path, activation_id: str) -> Path:
