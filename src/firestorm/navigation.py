@@ -7,8 +7,8 @@ from typing import Any
 from urllib.parse import quote
 
 from firestorm.activity import SIDEBAR_PHASE_LABELS, sidebar_activity
+from firestorm.plugins.agent import conversation_display, session_display
 from firestorm.storms import ARCHIVED, DONE, STOPPED
-from firestorm.watch.config import TEXT_ONLY_MODE
 
 
 def _opened_at(row: dict[str, Any], sessions: list[dict[str, Any]]) -> str:
@@ -125,16 +125,6 @@ def _badge_fields(badges: dict[str, dict[str, str]]) -> dict[str, Any]:
 #: A flow's family by its tracker's kind, in the order the sidebar lists them.
 FAMILIES = {"goal": "Goals", "forgejo": "Review", "midden": "Mending", "sinbin": "Burndowns", "chit": "Delivery"}
 OTHER = "Other"
-#: The roles that coordinate a flow: its other agents work under them.
-COORDINATORS = ("supervisor", "orchestrator")
-#: What a role is called where people read it: prime -> minion -> daemon. Stored roles are unchanged.
-ROLE_NAMES = {"supervisor": "prime"}
-CONVERSATION_NAMES = {
-    "implementer": "Implementer",
-    "summit": "Apex",
-    "investigate": "Investigate",
-    TEXT_ONLY_MODE: "Text-only",
-}
 CONVERSATION_END_STATES = {ARCHIVED, DONE, STOPPED}
 #: Work that has ended: closed, stopped, finished or archived. The sidebar leaves it out (but for the one open, so the
 #: director keeps their place); the archive page (/archive) finds it. What has not ended but has nothing live, a
@@ -220,22 +210,21 @@ def navigation(
             else str(state).replace("_", " ")
         )
         flow["active"] = bool(flow["live"] or flow["attention"] or flow["selected"])
-        # The rows under the storm are its agents: its prime first (its chat is the storm's Prime tab),
-        # then the workers, by role.
+        # Coordinators first, then other agents. Keep the historical order by stored class, not display label.
         ordered = sorted(
-            live,
-            key=lambda s: (s["persona"] not in COORDINATORS, s["persona"], str(s["started_at"])),
+            ((s, session_display(s["persona"])) for s in live),
+            key=lambda pair: (not pair[1].coordinates, pair[0]["persona"], str(pair[0]["started_at"])),
         )
         flow["agents"] = [
             {
                 "id": session["id"],
                 "name": session["display_name"],
                 "persona": session["persona"],
-                "role": ROLE_NAMES.get(session["persona"], session["persona"]),
+                "role": display.label,
                 # A prime's row is marked: a crown if it is the director's own apex session, else the prime's flag.
                 "glyph": (
                     ("apex" if job["id"] in apex and not job.get("parent_job_id") else "prime")
-                    if session["persona"] in COORDINATORS
+                    if display.coordinates
                     else None
                 ),
                 "summary": session.get("tasking"),
@@ -243,7 +232,7 @@ def navigation(
                 "badge": badges[session["id"]],
                 "selected": session["id"] == session_id,
             }
-            for session in ordered
+            for session, display in ordered
         ]
         group(home)["flows"].append(flow)
         entries_all.append(flow)
@@ -276,7 +265,7 @@ def navigation(
             **conversation,
             "kind": "conversation",
             "children": [],
-            "role": CONVERSATION_NAMES[conversation["mode"]],
+            "role": conversation_display(conversation["mode"]).label,
             "glyph": "apex" if owner in apex and not conversation.get("parent_job_id") else None,
             "live": live,
             **_badge_fields(_session_badges(store, live_sessions, state)),

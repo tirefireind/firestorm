@@ -1445,6 +1445,29 @@ def test_starred_tucks_away_hibernated_work_under_it_and_leaves_ended_work_to_th
         assert [item["url"] for item in found] == [f"/conversations/{chat['conversation_id']}"]
 
 
+@pytest.mark.parametrize(
+    ("mode", "label"),
+    [
+        ("implementer", "Implementer"),
+        ("summit", "Apex"),
+        ("investigate", "Investigate"),
+        (TEXT_ONLY_MODE, "Text-only"),
+        ("retired-mode", "Chat"),
+    ],
+)
+def test_persisted_conversation_labels_agree_between_sidebar_and_archive(console, mode: str, label: str) -> None:
+    _app, runtime, _question = console
+    store = runtime.store
+    add_job(store, "chat", "Old conversation", "goal:arrdem/source")
+    store.q.insert_conversation(id="chat", job_id="chat", project="arrdem/source", forge="", mode=mode, launch=None)
+    project = next(section for section in navigation(store)["projects"] if section["name"] == "arrdem/source")
+    [chat] = project["entries"]
+    assert chat["role"] == label
+    store.set_job_state("chat", "done")
+    [item] = archived_work(store, label)["items"]
+    assert (item["id"], item["kind"]) == ("chat", label)
+
+
 def test_ended_work_leaves_the_sidebar_for_the_archive_and_hibernated_work_is_inactive(console, tmp_path: Path) -> None:
     app, runtime, _question = console
     store = runtime.store
@@ -2317,20 +2340,70 @@ def test_session_counts_and_folds_pending_tools_during_replay_and_live_feed(cons
 
 
 def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_feed(console) -> None:
-    """A storm opened as it starts has no prime yet; its Prime tab, the only way to the prime's chat, must
-    arrive with the prime on the live sessions feed, not on a reload."""
     app, runtime, _question = console
-    add_job(runtime.store, "sv-new", "Just started", "goal:arrdem/source")
-    page = _get(app.job_view, "/jobs/sv-new", {}, job_id="sv-new").body.decode()
-    tabs = page.split('<nav class="masthead-nav storm-tabs"', 1)[1].split("</nav>", 1)[0]
-    assert "data-prime-tab" not in tabs and ">Prime<" not in tabs
-    # The live feed adding it is test_session_browser's; here, the tab logic itself (storm_tabs.mjs).
-    # The demo storm's prime is registered: the server draws its tab, marked so the feed adds no second.
-    drawn = _get(app.job_view, "/jobs/demo-job", {}, job_id="demo-job").body.decode()
-    assert re.search(r'<a href="/jobs/demo-job\?session=[^"]+" data-prime-tab>Prime</a>', drawn)
+    store = runtime.store
+    job = "sv-new"
+    url = f"/jobs/{job}"
+    add_job(store, job, "Just started", "goal:arrdem/source")
+
+    def seed(session_id: str, role: str, day: int) -> None:
+        # Historical classes still exist in SQLite even if they cannot be dispatched now.
+        with store.q.transaction(mode="IMMEDIATE") as tx:
+            tx.register_session(
+                id=session_id, job_id=job, persona=role, status="running", daemon="Agent", task_ref="", tasking=""
+            )
+            store.db.execute(
+                "UPDATE agent_session SET started_at=? WHERE id=?", (f"2026-12-{day:02} 00:00:00", session_id)
+            )
+
+    seed("worker", "implementer", 19)
+    seed("unknown", "legacy-helper", 20)
+    with TestClient(Starlette(routes=app.app.routes)) as client:
+        assert "data-prime-tab" not in client.get(url).text
+        with client.websocket_connect(f"/ws/jobs/{job}/sessions") as ws:
+            assert ws.receive_json()["coordinator_tab"] is None
+            seed("old-coordinator", "orchestrator", 17)
+            ws.send_text("poll")
+            assert ws.receive_json()["coordinator_tab"] == {"ref": "old-coordinator", "label": "Orchestrator"}
+            seed("new-coordinator", "supervisor", 18)
+            ws.send_text("poll")
+            packet = ws.receive_json()
+        tab = packet["coordinator_tab"]
+        assert tab == {"ref": "new-coordinator", "label": "Prime"}
+        drawn = client.get(url, params={"session": tab["ref"]}).text
+        assert f'<a href="{url}?session={tab["ref"]}" data-prime-tab aria-current="page">Prime</a>' in drawn
+        initial = json.loads(
+            re.search(r'<script id="initial-sessions" type="application/json">(.*?)</script>', drawn)[1]
+        )
+        labels = {row["id"]: row["summary_label"] for row in packet["sessions"]}
+        assert (
+            labels
+            == {row["id"]: row["summary_label"] for row in initial}
+            == {
+                "new-coordinator": "prime",
+                "old-coordinator": "orchestrator",
+                "unknown": "legacy-helper",
+                "worker": "interactive implementer",
+            }
+        )
+        assert [row["id"] for row in packet["sessions"] if row["interactive"]] == ["worker"]
+    project = next(section for section in navigation(store)["projects"] if section["name"] == "arrdem/source")
+    [storm] = project["flows"]
+    assert [(row["id"], row["role"], row["glyph"]) for row in storm["agents"]] == [
+        ("old-coordinator", "orchestrator", "prime"),
+        ("new-coordinator", "prime", "prime"),
+        ("worker", "implementer", None),
+        ("unknown", "legacy-helper", None),
+    ]
+
     script = Path(app.__file__).with_name("static") / "storm_tabs.js"
     result = subprocess.run(
-        [os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("storm_tabs.mjs")), str(script)],
+        [
+            os.environ["FIRESTORM_TEST_NODE"],
+            str(Path(__file__).with_name("storm_tabs.mjs")),
+            str(script),
+            json.dumps(tab),
+        ],
         capture_output=True,
         timeout=10,
         check=False,

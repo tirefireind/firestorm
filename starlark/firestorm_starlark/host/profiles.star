@@ -4,6 +4,22 @@
 def host_policy():
     return {
       "model_tiers": ["classical", "fast", "workhorse", "apex"],
+      # Display metadata for persisted sessions and conversations. These entries
+      # do not define capabilities; even historical classes with no profile can appear here.
+      "console": {
+        "sessions": {
+          "supervisor": {"label": "prime", "coordinates": True},
+          "orchestrator": {"coordinates": True},
+          "implementer": {"summary_label": "interactive implementer", "interactive": True},
+        },
+        "conversation_default": {"label": "Chat", "session_class": "supervisor"},
+        "conversations": {
+          "implementer": {"label": "Implementer", "session_class": "implementer"},
+          "summit": {"label": "Apex"},
+          "investigate": {"label": "Investigate"},
+          "text-only": {"label": "Text-only"},
+        },
+      },
       "profiles": {
         "critic": {
           "label": "critic",

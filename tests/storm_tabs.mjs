@@ -20,20 +20,16 @@ const tabs = new Element('nav');
 for (const label of ['Overview', 'Events', 'Effectiveness', 'Settings']) {
   const tab = new Element('a'); tab.textContent = label; tabs.append(tab);
 }
-const ensure = sessions => window.FirestormStormTabs.ensurePrime(tabs, sessions, '/jobs/sv-new');
+const ensure = coordinator => window.FirestormStormTabs.ensurePrime(tabs, coordinator, '/jobs/sv-new');
 const labels = () => tabs.children.map(tab => tab.textContent);
 
-// Just created: no sessions yet, then only a worker. No prime, no tab.
-assert.equal(ensure([]), null);
-assert.equal(ensure([{id: 'w1', persona: 'mender', started_at: '2026-12-18T05:00:00'}]), null);
+assert.equal(ensure(null), null);
 assert.deepEqual(labels(), ['Overview', 'Events', 'Effectiveness', 'Settings']);
-// The prime registers: its tab follows Overview, linked by its agent.
-const prime = ensure([
-  {id: 'w1', persona: 'mender', started_at: '2026-12-18T05:00:00'},
-  {id: 'p1', persona: 'supervisor', agent_id: 'head:sv-new', agent_name: 'malphas-1', started_at: '2026-12-18T05:01:00'},
-]);
-assert.deepEqual(labels(), ['Overview', 'Prime', 'Events', 'Effectiveness', 'Settings']);
-assert.equal(prime.href, '/jobs/sv-new?session=head%3Asv-new');
+// The tab honors the reference and label sent by the server.
+const coordinator = JSON.parse(process.argv[3]);
+const tab = ensure(coordinator);
+assert.deepEqual(labels(), ['Overview', coordinator.label, 'Events', 'Effectiveness', 'Settings']);
+assert.equal(tab.href, `/jobs/sv-new?${new URLSearchParams({session: coordinator.ref})}`);
 // Later updates, and a page the server drew with the tab, add no second one.
-assert.equal(ensure([{id: 'p2', persona: 'supervisor', started_at: '2026-12-18T06:00:00'}]), null);
-assert.equal(labels().filter(label => label === 'Prime').length, 1);
+assert.equal(ensure(coordinator), null);
+assert.equal(labels().filter(label => label === coordinator.label).length, 1);

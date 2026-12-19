@@ -57,10 +57,10 @@ from firestorm.instance import load_policy
 from firestorm.labels import FINDING_QUALITY_NAMESPACE, LABEL_FILTERS, QUALITY_LABELS
 from firestorm.lookout import Lookout
 from firestorm.mailbox_view import snapshot as mailbox_snapshot
-from firestorm.navigation import CONVERSATION_END_STATES, COORDINATORS, ROLE_NAMES, navigation, project_home_url
+from firestorm.navigation import CONVERSATION_END_STATES, navigation, project_home_url
 from firestorm.overview import render_task_graph, sparkline
 from firestorm.overview import task_queue as build_task_queue
-from firestorm.plugins.agent import session_allows
+from firestorm.plugins.agent import conversation_display, session_allows, session_display
 from firestorm.runtime.attachments import (
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
@@ -1867,16 +1867,18 @@ def _standalone_url(job_id: str) -> str | None:
     return f"/conversations/{quote(conversation['id'], safe='')}" if conversation else None
 
 
-def _storm_prime(job_id: str) -> dict[str, str] | None:
-    """The storm's coordinator, for its own tab: the sidebar's storm entry stands for it, so it gets
-    no row there. Linked by its agent, which follows it through restarts, else by its session."""
-    coordinators = [s for s in runtime.store.sessions(job_id) if s["persona"] in COORDINATORS]
-    if not coordinators:
+def _coordinator_tab(sessions: list[dict[str, Any]]) -> dict[str, str] | None:
+    """Link the newest coordinator by its agent (stable across restarts), or else by its session."""
+    newest = max(
+        (s for s in sessions if session_display(s["persona"]).coordinates),
+        key=lambda s: str(s["started_at"] or ""),
+        default=None,
+    )
+    if newest is None:
         return None
-    newest = max(coordinators, key=lambda s: str(s["started_at"] or ""))
     return {
         "ref": newest["agent_id"] or newest["agent_name"] or newest["id"],
-        "label": ROLE_NAMES.get(newest["persona"], newest["persona"]).capitalize(),
+        "label": session_display(newest["persona"]).label.capitalize(),
     }
 
 
@@ -1885,13 +1887,16 @@ def _storm_sidebar(job_id: str) -> dict[str, Any]:
     return {
         "nav": navigation(runtime.store, job_id=job_id),
         "sidebar_context": {"job": job_id},
-        "prime": _storm_prime(job_id),
+        "prime": _coordinator_tab(runtime.store.sessions(job_id)),
     }
 
 
 def _sidebar_job_sessions(job_id: str, job_state: str | None) -> list[dict[str, Any]]:
     rows = runtime.store.sessions_with_activity(job_id)
     for row in rows:
+        display = session_display(row["persona"])
+        row["summary_label"] = display.summary_label
+        row["interactive"] = display.interactive
         if row["status"] == "running" and runtime.session_paused(row["id"], job_state=job_state):
             row["activity"] = {**row["activity"], "phase": "paused", "label": "Paused", "since": None}
         row["sidebar_badge"] = sidebar_activity(row["activity"]) if row["status"] != "archived" else None
@@ -2340,8 +2345,8 @@ def _conversation_query(request: Request, session_id: str | None) -> dict[str, s
 
 def _conversation_session(conversation: dict[str, Any], sessions: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Pick the present runner, or the latest transcript after a conversation ends."""
-    role = "implementer" if conversation["mode"] == "implementer" else "supervisor"
-    primary = [s for s in sessions if s["persona"] == role]
+    session_class = conversation_display(conversation["mode"]).session_class
+    primary = [s for s in sessions if s["persona"] == session_class]
     return max(
         primary or sessions,
         key=lambda s: (s["status"] in ("running", "unknown"), s["started_at"], s["id"]),
@@ -2517,6 +2522,7 @@ async def _session_pane(
         label_subjects.extend(review_subjects(review))
     return {
         "session": session,
+        "coordinates": session_display(session["persona"]).coordinates,
         "job_id": job["id"],
         "label_subjects": label_subjects,
         "label_namespace": FINDING_QUALITY_NAMESPACE,
@@ -3126,6 +3132,8 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                     "agent_id",
                     "started_at",
                     "persona",
+                    "summary_label",
+                    "interactive",
                     "tasking",
                     "task_ref",
                     "status",
@@ -3146,6 +3154,8 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
             (
                 row["id"],
                 row["agent_name"],
+                row["summary_label"],
+                row["interactive"],
                 row["status"],
                 row["ended_epoch"],
                 row["last_event_seq"],
@@ -3156,6 +3166,8 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
             )
             for row in rows
         ]
+        tab = _coordinator_tab(rows) if not conversation else None
+        fingerprint.append(("coordinator_tab", tab))
         queue = runtime.task_queue(job_id, rows) if not conversation else None
         if queue:
             fingerprint.append(
@@ -3197,6 +3209,7 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                 "current_session_id": current["id"] if current else None,
                 "server_epoch": time.time(),
                 "sessions": sessions,
+                "coordinator_tab": tab,
                 "task_queue": queue,
                 "goal_loop": loop,
                 **({"wakes": waits} if include_wakes else {}),

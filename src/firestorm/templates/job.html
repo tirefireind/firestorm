@@ -1,6 +1,6 @@
 {% extends "shell.html" %}
 {#- The overview, the prime's chat (its own tab), or a worker's chat (no tab: its row in the sidebar). -#}
-{% set storm_tab = (prime['label'] if prime and session_pane.session['persona'] in ('supervisor', 'orchestrator') else none) if session_pane else "Overview" %}
+{% set storm_tab = (prime['label'] if prime and session_pane.coordinates else none) if session_pane else "Overview" %}
 {% block title %}{{ job['title'] }} · Firestorm{% endblock %}
 {% block head %}{% include "session_assets.html" %}{% endblock %}
 {% block session_gear %}{% set star_job = job %}{% include "session_gear.html" %}{% endblock %}
@@ -130,7 +130,6 @@ function linkRef(s){if(!s?.agent_name)return s?.id;const newest=currentSessions.
 const overviewUrl=`/jobs/${encodeURIComponent(jobId)}`;
 function conversationUrl(sessionId,questionId){const query=new URLSearchParams({session:sessionId});if(questionId)query.set('question',questionId);return `${overviewUrl}?${query}`}
 // What a role is called where people read it: prime -> minion -> daemon. Stored roles are unchanged.
-function roleName(persona){return persona==='supervisor'?'prime':persona==='implementer'?'interactive implementer':persona}
 function renderOverviewAttention(){
   const target=document.querySelector('#overview-attention');
   const items=notificationItems===null?currentSessions.filter(s=>s.attention_count).map(s=>({url:conversationUrl(linkRef(s),s.attention_question_id),session_id:s.id,consultation_id:s.attention_question_id,title:(s.display_name||s.daemon)})):notificationItems.filter(item=>item.job_id===jobId);
@@ -198,7 +197,6 @@ function closeChat(){location.assign(overviewUrl)}
 function renderSessions(sessions){
   const selectedWasLive=currentSessions.some(s=>s.id===selected&&s.status!=='archived');
   currentSessions=sessions;renderOverviewAttention();
-  window.FirestormStormTabs?.ensurePrime(document.querySelector('.storm-tabs'),sessions,overviewUrl);
   const archiveButton=document.querySelector('.storm-archive'),stormState=archiveButton?.parentElement.dataset.state;
   const running=sessions.filter(s=>s.status==='running'||s.status==='unknown').length;
   document.querySelector('#storm-live-count').textContent=`${running} live`;
@@ -211,7 +209,7 @@ function renderSessions(sessions){
     else if(status.textContent===stopping)status.textContent='';
   }
   if(openInteractive){
-    const implementer=sessions.find(session=>session.persona==='implementer'&&session.status==='running');
+    const implementer=sessions.find(session=>session.interactive&&session.status==='running');
     if(implementer){
       openInteractive=false;
       location.replace(conversationUrl(linkRef(implementer),implementer.attention_question_id));
@@ -226,10 +224,10 @@ function renderSessions(sessions){
     const needsYou=notificationItems===null?s.attention_count:notificationItems.some(item=>item.session_id===s.id);
     a.className='agent-row'+(s.id===selected?' selected':'')+(needsYou?' needs-attention':'');
     a.href=conversationUrl(linkRef(s),s.attention_question_id);
-    a.dataset.search=`${s.display_name||s.daemon} ${s.persona} ${roleName(s.persona)} ${s.tasking}`.toLowerCase();
+    a.dataset.search=`${s.display_name||s.daemon} ${s.persona} ${s.summary_label} ${s.tasking}`.toLowerCase();
     if(s.id===selected)a.setAttribute('aria-current','page');
     const head=document.createElement('div');head.className='agent-row-head';
-    const name=document.createElement('strong');name.textContent=roleName(s.persona);head.append(name);
+    const name=document.createElement('strong');name.textContent=s.summary_label;head.append(name);
     if(s.attention_count){const badge=document.createElement('span');badge.className='agent-attention';badge.textContent=`Needs you · ${s.attention_count}`;head.append(badge)}
     const role=document.createElement('small');role.textContent=`${(s.display_name||s.daemon)} · ${s.tasking}`;
     a.append(head,role);
@@ -367,6 +365,7 @@ liveFeed(`/ws/jobs/${encodeURIComponent(jobId)}/sessions`, {
     sessionPane.updateActivity(current.activity);
     {% endif %}
     clockOffset=packet.server_epoch*1000-Date.now();
+    window.FirestormStormTabs?.ensurePrime(document.querySelector('.storm-tabs'),packet.coordinator_tab,overviewUrl);
     renderSessions(packet.sessions);
     renderTaskQueue(packet.task_queue);
     updateGoalLoop(packet.goal_loop);
