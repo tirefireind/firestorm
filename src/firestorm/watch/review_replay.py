@@ -187,7 +187,7 @@ class ReplayObservations:
                 continue
             authors.add(settings.login)
             if settings.kind == SUPERVISE:
-                branches.update(row.branch for row in self.cases.q.supervisor_branches(watch_id=job["id"]))
+                branches.update(row.branch for row in self.cases.q.dispatch_branches(watch_id=job["id"]))
                 if settings.rebase and "mend" in settings.minions and job["state"] not in (*storms.HELD, storms.DONE):
                     restacks.append(settings)
         branches.discard(self.config.trusted_ref)
@@ -215,7 +215,7 @@ class ReplayObservations:
             row = self.cases.q.rebase_at_head(**key)
             if row and (row.state == "running" or (row.state == "pending" and self.cases.q.rebase_requested(**key))):
                 return True, set()
-            if not storm.rebase.automatic or not self.cases.q.assigned_supervisor_pull(
+            if not storm.rebase.automatic or not self.cases.q.assigned_dispatch_pull(
                 watch_id=storm.id, pr=pr.number, base=pr.base_ref
             ):
                 continue
@@ -263,7 +263,7 @@ class ReplayObservations:
                 "state": row.state if row else None,
                 "same_base": bool(row and row.base_ref == pr.base_ref),
                 "legacy": bool(row and row.base_ref is None),
-                "assigned": bool(self.cases.q.assigned_supervisor_pull(watch_id=storm.id, pr=pr.number, base=pr.base_ref)),
+                "assigned": bool(self.cases.q.assigned_dispatch_pull(watch_id=storm.id, pr=pr.number, base=pr.base_ref)),
             })
         return queues
 

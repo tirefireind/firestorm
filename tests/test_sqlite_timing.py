@@ -35,12 +35,12 @@ def test_all_mode_names_generated_and_filtered_queries_without_values(tmp_path, 
         caplog.clear()
         assert web.q.session(id=secret) is None
         assert web.q.jobs(include_conversations=0).filter(id=secret).fetchall()[0].id == secret
-        assert not WatchQueries(ro).all_supervisor_branches().fetchall()
+        assert not WatchQueries(ro).all_dispatch_branches().fetchall()
 
     records = _records(caplog)
     assert {(r["database"], r["query"], r["phase"], r["outcome"]) for r in records} == {
         (database, query, phase, "ok")
-        for database, query in [("web", "session"), ("web", "jobs"), ("dispatch", "all_supervisor_branches")]
+        for database, query in [("web", "session"), ("web", "jobs"), ("dispatch", "all_dispatch_branches")]
         for phase in ("execute", "fetch")
     }
     for record in records:

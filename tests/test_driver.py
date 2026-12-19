@@ -336,7 +336,7 @@ def test_restart_only_recovers_done_conversations_that_are_not_drained(tmp_path:
             # Simulate a dispatcher crash at different points in retirement.
             if remaining != "case":
                 with rig.store.db:
-                    rig.store.watches.q.finish_supervisor_head(
+                    rig.store.watches.q.finish_dispatch_head(
                         activation_id=sid, state="finished", detail="", finished_at=NOW.isoformat()
                     )
             audit = ResourceAudit(rig.store.watches, job)

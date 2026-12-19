@@ -1351,7 +1351,7 @@ def test_apex_send_during_fork_publication(tmp_path: Path, monkeypatch, timeout:
             assert endpoints_ready.wait(15)
             # The console fork worker publishes in this order on independent connections.
             with fork_dispatch.watches.q.transaction(mode="IMMEDIATE") as tx:
-                tx.insert_supervisor_branch(
+                tx.insert_dispatch_branch(
                     watch_id="fork-race",
                     branch="arrdem/fork-race",
                     base="trunk",

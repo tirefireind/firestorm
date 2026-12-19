@@ -1118,6 +1118,6 @@ def test_an_up_to_date_push_from_a_second_clone_does_not_claim_a_pr(tmp_path: Pa
     assert watch.observe_pr_owner(web, repo, project, pr) is None
     assert web.q.pr_owner(repo=repo, pr_number=pr.number) is None
     with watch.db:
-        watch.q.insert_supervisor_branch(watch_id="owner", branch=branch, base="trunk", sha=head,
+        watch.q.insert_dispatch_branch(watch_id="owner", branch=branch, base="trunk", sha=head,
                                          created_at="2026-01-01T00:00:00+00:00")
     assert watch.observe_pr_owner(web, repo, project, pr) == "owner"

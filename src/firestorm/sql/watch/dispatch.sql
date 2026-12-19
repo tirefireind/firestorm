@@ -291,7 +291,7 @@ WITH watch_items AS (
     SELECT watch_id, 'tickets' AS item_kind, turn FROM ticket_observation
     WHERE watch_id IN (SELECT value FROM json_each(:jobs))
     UNION ALL
-    SELECT watch_id, 'tasks' AS item_kind, state AS turn FROM supervisor_task
+    SELECT watch_id, 'tasks' AS item_kind, state AS turn FROM dispatch_task
     WHERE closed_at IS NULL AND watch_id IN (SELECT value FROM json_each(:jobs))
 )
 SELECT watch_id, item_kind, turn, COUNT(*) AS total FROM watch_items
@@ -486,29 +486,29 @@ VALUES (
     :observed_at
 );
 
--- name: supervisor-heads
-SELECT * FROM supervisor_head
+-- name: dispatch-heads
+SELECT * FROM dispatch_head
 WHERE watch_id = :watch_id
 ORDER BY started_at;
 
--- name: supervisor-head?
-SELECT * FROM supervisor_head
+-- name: dispatch-head?
+SELECT * FROM dispatch_head
 WHERE activation_id = :activation_id;
 
--- name: insert-supervisor-head!
-INSERT INTO supervisor_head (activation_id, watch_id, state, session_root, started_at, goal_digest)
+-- name: insert-dispatch-head!
+INSERT INTO dispatch_head (activation_id, watch_id, state, session_root, started_at, goal_digest)
 VALUES (:activation_id, :watch_id, 'running', :session_root, :started_at, :goal_digest);
 
--- name: finish-supervisor-head!
-UPDATE supervisor_head SET state = :state, detail = :detail, finished_at = :finished_at
+-- name: finish-dispatch-head!
+UPDATE dispatch_head SET state = :state, detail = :detail, finished_at = :finished_at
 WHERE activation_id = :activation_id AND state = 'running';
 
 -- name: discard-import-head!
 -- The import owns this staged row; it never launched a runner or acquired a slot.
-DELETE FROM supervisor_head
+DELETE FROM dispatch_head
 WHERE activation_id = :activation_id AND watch_id = :watch_id AND state = 'hibernated';
 
--- name: supervisor-allocation-usage
+-- name: dispatch-allocation-usage
 -- An open task drafting a new pull request holds an implementer token. One handed a pull request, or
 -- whose own pull request needs a follow-up, holds a finisher token. A pull request simply waiting on
 -- CI or a review holds none, and neither does an assignment parked with the director.
@@ -521,7 +521,7 @@ SELECT
         THEN 'implementer'
     ELSE 'finisher' END AS bucket,
     COUNT(*) AS used
-FROM supervisor_task AS t
+FROM dispatch_task AS t
 LEFT JOIN mend_observation AS o ON t.watch_id = o.watch_id AND t.task = o.span
 WHERE
     t.watch_id = :watch_id AND t.state = 'open'
@@ -535,106 +535,106 @@ UNION ALL
 SELECT
     'supervisor' AS bucket,
     COUNT(*) AS used
-FROM supervisor_child
+FROM dispatch_child
 WHERE watch_id = :watch_id AND state = 'running';
 
--- name: supervisor-tasks
+-- name: dispatch-tasks
 SELECT
     task.*,
     policy.task IS NOT NULL AS allow_new_tests
-FROM supervisor_task AS task
-LEFT JOIN supervisor_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task
+FROM dispatch_task AS task
+LEFT JOIN dispatch_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task
 WHERE task.watch_id = :watch_id
 ORDER BY task.task;
 
--- name: supervisor-task?
+-- name: dispatch-task?
 SELECT
     task.*,
     policy.task IS NOT NULL AS allow_new_tests
-FROM supervisor_task AS task
-LEFT JOIN supervisor_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task
+FROM dispatch_task AS task
+LEFT JOIN dispatch_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task
 WHERE task.watch_id = :watch_id AND task.task = :task;
 
--- name: insert-supervisor-task!
-INSERT INTO supervisor_task (watch_id, task, title, brief, base, state, created_at, pr, plan_root_id)
+-- name: insert-dispatch-task!
+INSERT INTO dispatch_task (watch_id, task, title, brief, base, state, created_at, pr, plan_root_id)
 VALUES (:watch_id, :task, :title, :brief, :base, 'open', :created_at, :pr, :plan_root_id);
 
--- name: allow-supervisor-task-tests!
-INSERT INTO supervisor_task_test_policy (watch_id, task) VALUES (:watch_id, :task);
+-- name: allow-dispatch-task-tests!
+INSERT INTO dispatch_task_test_policy (watch_id, task) VALUES (:watch_id, :task);
 
--- name: set-supervisor-task-pr!
-UPDATE supervisor_task SET pr = :pr
+-- name: set-dispatch-task-pr!
+UPDATE dispatch_task SET pr = :pr
 WHERE watch_id = :watch_id AND task = :task AND pr IS NULL;
 
--- name: close-supervisor-task!
-UPDATE supervisor_task SET state = :state, detail = :detail, closed_at = :closed_at
+-- name: close-dispatch-task!
+UPDATE dispatch_task SET state = :state, detail = :detail, closed_at = :closed_at
 WHERE watch_id = :watch_id AND task = :task AND state = 'open';
 
--- name: merge-closed-supervisor-task!
+-- name: merge-closed-dispatch-task!
 -- A task closed before its pull request merged: the merge is still the task's outcome.
-UPDATE supervisor_task SET state = 'merged', detail = :detail, closed_at = :closed_at
+UPDATE dispatch_task SET state = 'merged', detail = :detail, closed_at = :closed_at
 WHERE watch_id = :watch_id AND task = :task AND state NOT IN ('open', 'merged');
 
--- name: supervisor-branches
-SELECT * FROM supervisor_branch
+-- name: dispatch-branches
+SELECT * FROM dispatch_branch
 WHERE watch_id = :watch_id
 ORDER BY created_at, branch;
 
--- name: supervisor-branch-owners
-SELECT watch_id FROM supervisor_branch WHERE branch = :branch ORDER BY watch_id;
+-- name: dispatch-branch-owners
+SELECT watch_id FROM dispatch_branch WHERE branch = :branch ORDER BY watch_id;
 
--- name: insert-supervisor-branch!
-INSERT OR IGNORE INTO supervisor_branch (watch_id, branch, base, sha, created_at)
+-- name: insert-dispatch-branch!
+INSERT OR IGNORE INTO dispatch_branch (watch_id, branch, base, sha, created_at)
 VALUES (:watch_id, :branch, :base, :sha, :created_at);
 
--- name: supervisor-events
-SELECT * FROM supervisor_event
+-- name: dispatch-events
+SELECT * FROM dispatch_event
 WHERE watch_id = :watch_id
 ORDER BY seq;
 
--- name: last-actionable-supervisor-event?
-SELECT text FROM supervisor_event
+-- name: last-actionable-dispatch-event?
+SELECT text FROM dispatch_event
 WHERE watch_id = :watch_id AND ambient = 0
 ORDER BY seq DESC LIMIT 1;
 
--- name: undelivered-supervisor-events
-SELECT * FROM supervisor_event
+-- name: undelivered-dispatch-events
+SELECT * FROM dispatch_event
 WHERE watch_id = :watch_id AND delivered_at IS NULL
 ORDER BY seq;
 
--- name: pending-supervisor-wake?
-SELECT 1 AS found FROM supervisor_event
+-- name: pending-dispatch-wake?
+SELECT 1 AS found FROM dispatch_event
 WHERE watch_id = :watch_id AND delivered_at IS NULL AND ambient = 0
 LIMIT 1;
 
--- name: insert-supervisor-event!
-INSERT INTO supervisor_event (watch_id, seq, at, text, ambient, plan_root_id)
+-- name: insert-dispatch-event!
+INSERT INTO dispatch_event (watch_id, seq, at, text, ambient, plan_root_id)
 VALUES (
     :watch_id, (
-        SELECT COALESCE(MAX(seq), 0) + 1 FROM supervisor_event
+        SELECT COALESCE(MAX(seq), 0) + 1 FROM dispatch_event
         WHERE watch_id = :watch_id
     ), :at, :text, :ambient, :plan_root_id
 );
 
--- name: deliver-supervisor-events!
-UPDATE supervisor_event SET delivered_at = :at
+-- name: deliver-dispatch-events!
+UPDATE dispatch_event SET delivered_at = :at
 WHERE watch_id = :watch_id AND seq <= :seq AND delivered_at IS NULL;
 
--- name: supervisor-pull?
-SELECT * FROM supervisor_pull
+-- name: dispatch-pull?
+SELECT * FROM dispatch_pull
 WHERE watch_id = :watch_id AND pr = :pr;
 
--- name: put-supervisor-pull!
-INSERT INTO supervisor_pull (watch_id, pr, signature) VALUES (:watch_id, :pr, :signature)
+-- name: put-dispatch-pull!
+INSERT INTO dispatch_pull (watch_id, pr, signature) VALUES (:watch_id, :pr, :signature)
 ON CONFLICT (watch_id, pr) DO UPDATE SET signature = excluded.signature;
 
--- name: supervisor-children
-SELECT * FROM supervisor_child
+-- name: dispatch-children
+SELECT * FROM dispatch_child
 WHERE watch_id = :watch_id
 ORDER BY created_at, child;
 
--- name: put-supervisor-child!
-INSERT INTO supervisor_child (watch_id, child, created_at, state) VALUES (:watch_id, :child, :created_at, :state)
+-- name: put-dispatch-child!
+INSERT INTO dispatch_child (watch_id, child, created_at, state) VALUES (:watch_id, :child, :created_at, :state)
 ON CONFLICT (watch_id, child) DO UPDATE SET state = excluded.state;
 
 -- name: watch-case?
@@ -1040,8 +1040,8 @@ FROM ledger_sample
 WHERE watch_id = :watch_id AND ref = :ref AND name = :name AND sha = :sha AND definition_digest = :definition_digest;
 
 -- name: followed-pulls
--- The pull requests a supervisor has told its head about; a negated number holds a refusal instead.
-SELECT pr FROM supervisor_pull
+-- Pull requests already reported to the head; a negated number holds a refusal instead.
+SELECT pr FROM dispatch_pull
 WHERE watch_id = :watch_id AND pr > 0
 ORDER BY pr;
 
@@ -1262,11 +1262,11 @@ WHERE finished_at IS NULL;
 
 -- name: pipeline-tasks
 SELECT *
-FROM supervisor_task
+FROM dispatch_task
 WHERE
     watch_id = :watch_id AND (
         state = 'open' OR task IN (
-            SELECT merged.task FROM supervisor_task AS merged
+            SELECT merged.task FROM dispatch_task AS merged
             WHERE merged.watch_id = :watch_id AND merged.state = 'merged'
             ORDER BY merged.closed_at DESC, merged.task DESC LIMIT 20
         )
@@ -1275,7 +1275,7 @@ ORDER BY state = 'merged', task DESC;
 
 -- name: pipeline-merged-since?
 SELECT COUNT(*) AS total
-FROM supervisor_task
+FROM dispatch_task
 WHERE watch_id = :watch_id AND state = 'merged' AND closed_at >= :since;
 
 -- name: pipeline-phases
@@ -1334,7 +1334,7 @@ WHERE
 SELECT sha FROM branch_lineage
 WHERE repo_key = :repo_key AND branch = :branch
 UNION
-SELECT sha FROM supervisor_branch
+SELECT sha FROM dispatch_branch
 WHERE watch_id = :watch_id AND branch = :branch
 UNION
 SELECT sha FROM ledger_ref_head
@@ -1365,14 +1365,14 @@ ON CONFLICT (watch_id, pr, head_sha, base_sha) DO UPDATE SET fork_sha = excluded
 SELECT fork_sha FROM rebase_fork
 WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_sha = :base_sha;
 
--- name: retarget-supervisor-tasks!
-UPDATE supervisor_task SET base = :base, pr = :pr
+-- name: retarget-dispatch-tasks!
+UPDATE dispatch_task SET base = :base, pr = :pr
 WHERE
     watch_id = :watch_id AND state = 'open' AND base = :previous
     AND (pr = :pr OR (pr IS NULL AND task = :task));
 
--- name: assigned-supervisor-pull?
-SELECT task FROM supervisor_task
+-- name: assigned-dispatch-pull?
+SELECT task FROM dispatch_task
 WHERE watch_id = :watch_id AND pr = :pr AND base = :base AND state = 'open' LIMIT 1;  -- noqa: AM09
 
 -- name: latest-lookout-rebase?
@@ -1403,12 +1403,12 @@ CREATE TABLE supervisor_ci_rerun (
     PRIMARY KEY (watch_id, pr, head_sha)
 );
 
--- name: supervisor-ci-rerun?
-SELECT run_ids FROM supervisor_ci_rerun
+-- name: dispatch-ci-rerun?
+SELECT run_ids FROM dispatch_ci_rerun
 WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha;
 
--- name: reserve-supervisor-ci-rerun!
-INSERT OR IGNORE INTO supervisor_ci_rerun (watch_id, pr, head_sha, run_ids, reason, created_at)
+-- name: reserve-dispatch-ci-rerun!
+INSERT OR IGNORE INTO dispatch_ci_rerun (watch_id, pr, head_sha, run_ids, reason, created_at)
 VALUES (:watch_id, :pr, :head_sha, :run_ids, :reason, :created_at);
 
 -- name: migration_0025_requested_rebases#
@@ -1532,7 +1532,7 @@ UPDATE external_incident SET task = :task
 WHERE
     watch_id = :watch_id AND id = :id AND (
         task IS NULL OR task NOT IN (
-            SELECT st.task FROM supervisor_task AS st
+            SELECT st.task FROM dispatch_task AS st
             WHERE st.watch_id = :watch_id AND st.state = 'open'
         )
     );
@@ -1543,11 +1543,11 @@ CREATE UNIQUE INDEX supervisor_open_incident ON supervisor_task (watch_id, incid
 WHERE state = 'open' AND incident_identity <> '';
 
 -- name: mark-task-incident!
-UPDATE supervisor_task SET incident_identity = :identity
+UPDATE dispatch_task SET incident_identity = :identity
 WHERE watch_id = :watch_id AND task = :task;
 
 -- name: open-task-for-incident?
-SELECT * FROM supervisor_task
+SELECT * FROM dispatch_task
 WHERE watch_id = :watch_id AND incident_identity = :identity AND state = 'open'
 ORDER BY task LIMIT 1;
 
@@ -1593,7 +1593,7 @@ CREATE INDEX prime_decision_span_by_watch_end ON prime_decision_span (watch_id, 
 
 -- name: prime-duty-heads
 SELECT activation_id
-FROM supervisor_head
+FROM dispatch_head
 WHERE watch_id = :watch_id AND (finished_at IS NULL OR finished_at >= :since)
 ORDER BY started_at DESC;
 
@@ -1800,9 +1800,9 @@ CREATE TABLE review_merge (
 );
 
 -- name: recorded-pull-owners
-SELECT watch_id FROM supervisor_branch WHERE branch = :branch
+SELECT watch_id FROM dispatch_branch WHERE branch = :branch
 UNION
-SELECT watch_id FROM supervisor_task WHERE pr = :pr;
+SELECT watch_id FROM dispatch_task WHERE pr = :pr;
 
 -- name: record-review-merge!
 INSERT INTO review_merge (watch_id, pr, head_sha, base_ref, observed_at, method, title, opened_at, merged_at)
@@ -2139,6 +2139,694 @@ UNION ALL
 SELECT activation_id, watch_id, state, finished_at FROM mend_case
 UNION ALL
 SELECT activation_id, watch_id, state, finished_at FROM supervisor_head WHERE state <> 'hibernated'
+UNION ALL
+SELECT activation_id, watch_id, state, finished_at FROM watchdog_audit
+UNION ALL
+SELECT activation_id, watch_id, outcome, finished_at FROM spare_search
+UNION ALL
+SELECT activation_id, watch_id, outcome, finished_at FROM scout_request WHERE activation_id IS NOT NULL
+UNION ALL
+SELECT activation_id, watch_id, CASE WHEN retired_at IS NULL THEN 'running' ELSE 'retired' END, retired_at
+FROM trusted_refresh WHERE activation_id IS NOT NULL AND (state = 'resolving' OR retired_at IS NOT NULL);
+
+-- name: migration_0055_dispatch_bookkeeping#
+-- An older dispatcher may resume after a failed release activation. Keep both sets of tables
+-- writable by their respective binaries, with paired triggers keeping each write atomic.
+-- Retire the bridge only when releases using the old names are no longer rollback targets.
+-- Leave the transaction open: Queries.migrate records the migration and commits it together
+-- with the new schema and rows. The first CREATE acquires the write lock before the copy.
+BEGIN;
+
+CREATE TABLE dispatch_head (
+    activation_id TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    session_root TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    goal_digest TEXT
+);
+
+CREATE TABLE dispatch_task (
+    watch_id TEXT NOT NULL,
+    task INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    base TEXT NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    closed_at TEXT,
+    pr INTEGER,
+    incident_identity TEXT NOT NULL DEFAULT '',
+    plan_root_id TEXT,
+    PRIMARY KEY (watch_id, task)
+);
+
+CREATE TABLE dispatch_branch (
+    watch_id TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (watch_id, branch)
+);
+
+CREATE TABLE dispatch_event (
+    watch_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    "text" TEXT NOT NULL,
+    delivered_at TEXT,
+    ambient INTEGER NOT NULL DEFAULT 0,
+    plan_root_id TEXT,
+    PRIMARY KEY (watch_id, seq)
+);
+
+CREATE TABLE dispatch_pull (
+    watch_id TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    signature TEXT NOT NULL,
+    PRIMARY KEY (watch_id, pr)
+);
+
+CREATE TABLE dispatch_child (
+    watch_id TEXT NOT NULL,
+    child TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (watch_id, child)
+);
+
+CREATE TABLE dispatch_task_test_policy (
+    watch_id TEXT NOT NULL,
+    task INTEGER NOT NULL,
+    PRIMARY KEY (watch_id, task),
+    FOREIGN KEY (watch_id, task) REFERENCES dispatch_task (watch_id, task) ON DELETE CASCADE
+);
+
+CREATE TABLE dispatch_task_slice (
+    watch_id TEXT NOT NULL,
+    task INTEGER NOT NULL,
+    item TEXT NOT NULL,
+    row_label TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    PRIMARY KEY (watch_id, task, item, row_label)
+);
+
+CREATE TABLE dispatch_ci_rerun (
+    watch_id TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    run_ids TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (watch_id, pr, head_sha)
+);
+
+CREATE UNIQUE INDEX dispatch_open_incident ON dispatch_task (watch_id, incident_identity)
+WHERE state = 'open' AND incident_identity <> '';
+
+CREATE INDEX dispatch_task_slice_by_watch_base ON dispatch_task_slice (watch_id, base_ref, item);
+
+INSERT INTO dispatch_head (
+    rowid, activation_id, watch_id, state, session_root, detail, started_at, finished_at, goal_digest
+)
+SELECT
+    rowid,
+    activation_id,
+    watch_id,
+    state,
+    session_root,
+    detail,
+    started_at,
+    finished_at,
+    goal_digest
+FROM supervisor_head;
+
+INSERT INTO dispatch_task (
+    watch_id, task, title, brief, base, state, detail, created_at, closed_at, pr, incident_identity, plan_root_id
+)
+SELECT
+    watch_id,
+    task,
+    title,
+    brief,
+    base,
+    state,
+    detail,
+    created_at,
+    closed_at,
+    pr,
+    incident_identity,
+    plan_root_id
+FROM supervisor_task;
+
+INSERT INTO dispatch_branch (watch_id, branch, base, sha, created_at)
+SELECT
+    watch_id,
+    branch,
+    base,
+    sha,
+    created_at
+FROM supervisor_branch;
+
+INSERT INTO dispatch_event (watch_id, seq, at, "text", delivered_at, ambient, plan_root_id)
+SELECT
+    watch_id,
+    seq,
+    at,
+    "text",
+    delivered_at,
+    ambient,
+    plan_root_id
+FROM supervisor_event;
+
+INSERT INTO dispatch_pull (watch_id, pr, signature)
+SELECT
+    watch_id,
+    pr,
+    signature
+FROM supervisor_pull;
+
+INSERT INTO dispatch_child (watch_id, child, created_at, state)
+SELECT
+    watch_id,
+    child,
+    created_at,
+    state
+FROM supervisor_child;
+
+INSERT INTO dispatch_task_test_policy (watch_id, task)
+SELECT
+    watch_id,
+    task
+FROM supervisor_task_test_policy;
+
+INSERT INTO dispatch_task_slice (watch_id, task, item, row_label, base_ref)
+SELECT
+    watch_id,
+    task,
+    item,
+    row_label,
+    base_ref
+FROM supervisor_task_slice;
+
+INSERT INTO dispatch_ci_rerun (watch_id, pr, head_sha, run_ids, reason, created_at)
+SELECT
+    watch_id,
+    pr,
+    head_sha,
+    run_ids,
+    reason,
+    created_at
+FROM supervisor_ci_rerun;
+
+-- Paired writes stop when the counterpart is already present, current, or gone. This
+-- works with recursive triggers on or off, including deletes cascading through task policy.
+-- Use INSERT/UPSERT, UPDATE, and DELETE, not REPLACE (which can skip delete triggers).
+-- The head uses rowid to mirror even historical rows with SQLite's nullable TEXT primary key.
+CREATE TRIGGER dispatch_bridge_head_to_current_insert AFTER INSERT ON supervisor_head
+BEGIN
+    INSERT INTO dispatch_head (
+        rowid, activation_id, watch_id, state, session_root, detail, started_at, finished_at, goal_digest
+    )
+    VALUES (
+        NEW.rowid, NEW.activation_id, NEW.watch_id, NEW.state, NEW.session_root, NEW.detail, NEW.started_at,
+        NEW.finished_at, NEW.goal_digest
+    )
+    ON CONFLICT (rowid) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_head_to_current_update AFTER UPDATE ON supervisor_head
+BEGIN
+    UPDATE dispatch_head
+    SET (rowid, activation_id, watch_id, state, session_root, detail, started_at, finished_at, goal_digest) =
+        (
+            NEW.rowid, NEW.activation_id, NEW.watch_id, NEW.state, NEW.session_root, NEW.detail, NEW.started_at,
+            NEW.finished_at, NEW.goal_digest
+        )
+    WHERE rowid = OLD.rowid
+        AND (rowid, activation_id, watch_id, state, session_root, detail, started_at, finished_at, goal_digest) IS NOT
+        (
+            NEW.rowid, NEW.activation_id, NEW.watch_id, NEW.state, NEW.session_root, NEW.detail, NEW.started_at,
+            NEW.finished_at, NEW.goal_digest
+        );
+END;
+
+CREATE TRIGGER dispatch_bridge_head_to_current_delete AFTER DELETE ON supervisor_head
+BEGIN
+    DELETE FROM dispatch_head
+    WHERE rowid = OLD.rowid;
+END;
+
+CREATE TRIGGER dispatch_bridge_head_to_previous_insert AFTER INSERT ON dispatch_head
+BEGIN
+    INSERT INTO supervisor_head (
+        rowid, activation_id, watch_id, state, session_root, detail, started_at, finished_at, goal_digest
+    )
+    VALUES (
+        NEW.rowid, NEW.activation_id, NEW.watch_id, NEW.state, NEW.session_root, NEW.detail, NEW.started_at,
+        NEW.finished_at, NEW.goal_digest
+    )
+    ON CONFLICT (rowid) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_head_to_previous_update AFTER UPDATE ON dispatch_head
+BEGIN
+    UPDATE supervisor_head
+    SET (rowid, activation_id, watch_id, state, session_root, detail, started_at, finished_at, goal_digest) =
+        (
+            NEW.rowid, NEW.activation_id, NEW.watch_id, NEW.state, NEW.session_root, NEW.detail, NEW.started_at,
+            NEW.finished_at, NEW.goal_digest
+        )
+    WHERE rowid = OLD.rowid
+        AND (rowid, activation_id, watch_id, state, session_root, detail, started_at, finished_at, goal_digest) IS NOT
+        (
+            NEW.rowid, NEW.activation_id, NEW.watch_id, NEW.state, NEW.session_root, NEW.detail, NEW.started_at,
+            NEW.finished_at, NEW.goal_digest
+        );
+END;
+
+CREATE TRIGGER dispatch_bridge_head_to_previous_delete AFTER DELETE ON dispatch_head
+BEGIN
+    DELETE FROM supervisor_head
+    WHERE rowid = OLD.rowid;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_to_current_insert AFTER INSERT ON supervisor_task
+BEGIN
+    INSERT INTO dispatch_task (
+        watch_id, task, title, brief, base, state, detail, created_at, closed_at, pr, incident_identity,
+        plan_root_id
+    )
+    VALUES (
+        NEW.watch_id, NEW.task, NEW.title, NEW.brief, NEW.base, NEW.state, NEW.detail, NEW.created_at,
+        NEW.closed_at, NEW.pr, NEW.incident_identity, NEW.plan_root_id
+    )
+    ON CONFLICT (watch_id, task) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_to_current_update AFTER UPDATE ON supervisor_task
+BEGIN
+    UPDATE dispatch_task
+    SET (
+        watch_id, task, title, brief, base, state, detail, created_at, closed_at, pr, incident_identity,
+        plan_root_id
+    ) =
+        (
+            NEW.watch_id, NEW.task, NEW.title, NEW.brief, NEW.base, NEW.state, NEW.detail, NEW.created_at,
+            NEW.closed_at, NEW.pr, NEW.incident_identity, NEW.plan_root_id
+        )
+    WHERE watch_id = OLD.watch_id AND task = OLD.task
+        AND (
+            watch_id, task, title, brief, base, state, detail, created_at, closed_at, pr, incident_identity,
+            plan_root_id
+        ) IS NOT
+        (
+            NEW.watch_id, NEW.task, NEW.title, NEW.brief, NEW.base, NEW.state, NEW.detail, NEW.created_at,
+            NEW.closed_at, NEW.pr, NEW.incident_identity, NEW.plan_root_id
+        );
+END;
+
+CREATE TRIGGER dispatch_bridge_task_to_current_delete AFTER DELETE ON supervisor_task
+BEGIN
+    DELETE FROM dispatch_task
+    WHERE watch_id = OLD.watch_id AND task = OLD.task;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_to_previous_insert AFTER INSERT ON dispatch_task
+BEGIN
+    INSERT INTO supervisor_task (
+        watch_id, task, title, brief, base, state, detail, created_at, closed_at, pr, incident_identity,
+        plan_root_id
+    )
+    VALUES (
+        NEW.watch_id, NEW.task, NEW.title, NEW.brief, NEW.base, NEW.state, NEW.detail, NEW.created_at,
+        NEW.closed_at, NEW.pr, NEW.incident_identity, NEW.plan_root_id
+    )
+    ON CONFLICT (watch_id, task) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_to_previous_update AFTER UPDATE ON dispatch_task
+BEGIN
+    UPDATE supervisor_task
+    SET (
+        watch_id, task, title, brief, base, state, detail, created_at, closed_at, pr, incident_identity,
+        plan_root_id
+    ) =
+        (
+            NEW.watch_id, NEW.task, NEW.title, NEW.brief, NEW.base, NEW.state, NEW.detail, NEW.created_at,
+            NEW.closed_at, NEW.pr, NEW.incident_identity, NEW.plan_root_id
+        )
+    WHERE watch_id = OLD.watch_id AND task = OLD.task
+        AND (
+            watch_id, task, title, brief, base, state, detail, created_at, closed_at, pr, incident_identity,
+            plan_root_id
+        ) IS NOT
+        (
+            NEW.watch_id, NEW.task, NEW.title, NEW.brief, NEW.base, NEW.state, NEW.detail, NEW.created_at,
+            NEW.closed_at, NEW.pr, NEW.incident_identity, NEW.plan_root_id
+        );
+END;
+
+CREATE TRIGGER dispatch_bridge_task_to_previous_delete AFTER DELETE ON dispatch_task
+BEGIN
+    DELETE FROM supervisor_task
+    WHERE watch_id = OLD.watch_id AND task = OLD.task;
+END;
+
+CREATE TRIGGER dispatch_bridge_branch_to_current_insert AFTER INSERT ON supervisor_branch
+BEGIN
+    INSERT INTO dispatch_branch (watch_id, branch, base, sha, created_at)
+    VALUES (NEW.watch_id, NEW.branch, NEW.base, NEW.sha, NEW.created_at)
+    ON CONFLICT (watch_id, branch) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_branch_to_current_update AFTER UPDATE ON supervisor_branch
+BEGIN
+    UPDATE dispatch_branch
+    SET (watch_id, branch, base, sha, created_at) =
+        (NEW.watch_id, NEW.branch, NEW.base, NEW.sha, NEW.created_at)
+    WHERE watch_id = OLD.watch_id AND branch = OLD.branch
+        AND (watch_id, branch, base, sha, created_at) IS NOT
+        (NEW.watch_id, NEW.branch, NEW.base, NEW.sha, NEW.created_at);
+END;
+
+CREATE TRIGGER dispatch_bridge_branch_to_current_delete AFTER DELETE ON supervisor_branch
+BEGIN
+    DELETE FROM dispatch_branch
+    WHERE watch_id = OLD.watch_id AND branch = OLD.branch;
+END;
+
+CREATE TRIGGER dispatch_bridge_branch_to_previous_insert AFTER INSERT ON dispatch_branch
+BEGIN
+    INSERT INTO supervisor_branch (watch_id, branch, base, sha, created_at)
+    VALUES (NEW.watch_id, NEW.branch, NEW.base, NEW.sha, NEW.created_at)
+    ON CONFLICT (watch_id, branch) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_branch_to_previous_update AFTER UPDATE ON dispatch_branch
+BEGIN
+    UPDATE supervisor_branch
+    SET (watch_id, branch, base, sha, created_at) =
+        (NEW.watch_id, NEW.branch, NEW.base, NEW.sha, NEW.created_at)
+    WHERE watch_id = OLD.watch_id AND branch = OLD.branch
+        AND (watch_id, branch, base, sha, created_at) IS NOT
+        (NEW.watch_id, NEW.branch, NEW.base, NEW.sha, NEW.created_at);
+END;
+
+CREATE TRIGGER dispatch_bridge_branch_to_previous_delete AFTER DELETE ON dispatch_branch
+BEGIN
+    DELETE FROM supervisor_branch
+    WHERE watch_id = OLD.watch_id AND branch = OLD.branch;
+END;
+
+CREATE TRIGGER dispatch_bridge_event_to_current_insert AFTER INSERT ON supervisor_event
+BEGIN
+    INSERT INTO dispatch_event (watch_id, seq, at, "text", delivered_at, ambient, plan_root_id)
+    VALUES (NEW.watch_id, NEW.seq, NEW.at, NEW."text", NEW.delivered_at, NEW.ambient, NEW.plan_root_id)
+    ON CONFLICT (watch_id, seq) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_event_to_current_update AFTER UPDATE ON supervisor_event
+BEGIN
+    UPDATE dispatch_event
+    SET (watch_id, seq, at, "text", delivered_at, ambient, plan_root_id) =
+        (NEW.watch_id, NEW.seq, NEW.at, NEW."text", NEW.delivered_at, NEW.ambient, NEW.plan_root_id)
+    WHERE watch_id = OLD.watch_id AND seq = OLD.seq
+        AND (watch_id, seq, at, "text", delivered_at, ambient, plan_root_id) IS NOT
+        (NEW.watch_id, NEW.seq, NEW.at, NEW."text", NEW.delivered_at, NEW.ambient, NEW.plan_root_id);
+END;
+
+CREATE TRIGGER dispatch_bridge_event_to_current_delete AFTER DELETE ON supervisor_event
+BEGIN
+    DELETE FROM dispatch_event
+    WHERE watch_id = OLD.watch_id AND seq = OLD.seq;
+END;
+
+CREATE TRIGGER dispatch_bridge_event_to_previous_insert AFTER INSERT ON dispatch_event
+BEGIN
+    INSERT INTO supervisor_event (watch_id, seq, at, "text", delivered_at, ambient, plan_root_id)
+    VALUES (NEW.watch_id, NEW.seq, NEW.at, NEW."text", NEW.delivered_at, NEW.ambient, NEW.plan_root_id)
+    ON CONFLICT (watch_id, seq) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_event_to_previous_update AFTER UPDATE ON dispatch_event
+BEGIN
+    UPDATE supervisor_event
+    SET (watch_id, seq, at, "text", delivered_at, ambient, plan_root_id) =
+        (NEW.watch_id, NEW.seq, NEW.at, NEW."text", NEW.delivered_at, NEW.ambient, NEW.plan_root_id)
+    WHERE watch_id = OLD.watch_id AND seq = OLD.seq
+        AND (watch_id, seq, at, "text", delivered_at, ambient, plan_root_id) IS NOT
+        (NEW.watch_id, NEW.seq, NEW.at, NEW."text", NEW.delivered_at, NEW.ambient, NEW.plan_root_id);
+END;
+
+CREATE TRIGGER dispatch_bridge_event_to_previous_delete AFTER DELETE ON dispatch_event
+BEGIN
+    DELETE FROM supervisor_event
+    WHERE watch_id = OLD.watch_id AND seq = OLD.seq;
+END;
+
+CREATE TRIGGER dispatch_bridge_pull_to_current_insert AFTER INSERT ON supervisor_pull
+BEGIN
+    INSERT INTO dispatch_pull (watch_id, pr, signature)
+    VALUES (NEW.watch_id, NEW.pr, NEW.signature)
+    ON CONFLICT (watch_id, pr) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_pull_to_current_update AFTER UPDATE ON supervisor_pull
+BEGIN
+    UPDATE dispatch_pull
+    SET (watch_id, pr, signature) =
+        (NEW.watch_id, NEW.pr, NEW.signature)
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr
+        AND (watch_id, pr, signature) IS NOT
+        (NEW.watch_id, NEW.pr, NEW.signature);
+END;
+
+CREATE TRIGGER dispatch_bridge_pull_to_current_delete AFTER DELETE ON supervisor_pull
+BEGIN
+    DELETE FROM dispatch_pull
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr;
+END;
+
+CREATE TRIGGER dispatch_bridge_pull_to_previous_insert AFTER INSERT ON dispatch_pull
+BEGIN
+    INSERT INTO supervisor_pull (watch_id, pr, signature)
+    VALUES (NEW.watch_id, NEW.pr, NEW.signature)
+    ON CONFLICT (watch_id, pr) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_pull_to_previous_update AFTER UPDATE ON dispatch_pull
+BEGIN
+    UPDATE supervisor_pull
+    SET (watch_id, pr, signature) =
+        (NEW.watch_id, NEW.pr, NEW.signature)
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr
+        AND (watch_id, pr, signature) IS NOT
+        (NEW.watch_id, NEW.pr, NEW.signature);
+END;
+
+CREATE TRIGGER dispatch_bridge_pull_to_previous_delete AFTER DELETE ON dispatch_pull
+BEGIN
+    DELETE FROM supervisor_pull
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr;
+END;
+
+CREATE TRIGGER dispatch_bridge_child_to_current_insert AFTER INSERT ON supervisor_child
+BEGIN
+    INSERT INTO dispatch_child (watch_id, child, created_at, state)
+    VALUES (NEW.watch_id, NEW.child, NEW.created_at, NEW.state)
+    ON CONFLICT (watch_id, child) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_child_to_current_update AFTER UPDATE ON supervisor_child
+BEGIN
+    UPDATE dispatch_child
+    SET (watch_id, child, created_at, state) =
+        (NEW.watch_id, NEW.child, NEW.created_at, NEW.state)
+    WHERE watch_id = OLD.watch_id AND child = OLD.child
+        AND (watch_id, child, created_at, state) IS NOT
+        (NEW.watch_id, NEW.child, NEW.created_at, NEW.state);
+END;
+
+CREATE TRIGGER dispatch_bridge_child_to_current_delete AFTER DELETE ON supervisor_child
+BEGIN
+    DELETE FROM dispatch_child
+    WHERE watch_id = OLD.watch_id AND child = OLD.child;
+END;
+
+CREATE TRIGGER dispatch_bridge_child_to_previous_insert AFTER INSERT ON dispatch_child
+BEGIN
+    INSERT INTO supervisor_child (watch_id, child, created_at, state)
+    VALUES (NEW.watch_id, NEW.child, NEW.created_at, NEW.state)
+    ON CONFLICT (watch_id, child) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_child_to_previous_update AFTER UPDATE ON dispatch_child
+BEGIN
+    UPDATE supervisor_child
+    SET (watch_id, child, created_at, state) =
+        (NEW.watch_id, NEW.child, NEW.created_at, NEW.state)
+    WHERE watch_id = OLD.watch_id AND child = OLD.child
+        AND (watch_id, child, created_at, state) IS NOT
+        (NEW.watch_id, NEW.child, NEW.created_at, NEW.state);
+END;
+
+CREATE TRIGGER dispatch_bridge_child_to_previous_delete AFTER DELETE ON dispatch_child
+BEGIN
+    DELETE FROM supervisor_child
+    WHERE watch_id = OLD.watch_id AND child = OLD.child;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_test_policy_to_current_insert AFTER INSERT ON supervisor_task_test_policy
+BEGIN
+    INSERT INTO dispatch_task_test_policy (watch_id, task)
+    VALUES (NEW.watch_id, NEW.task)
+    ON CONFLICT (watch_id, task) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_test_policy_to_current_update AFTER UPDATE ON supervisor_task_test_policy
+BEGIN
+    UPDATE dispatch_task_test_policy
+    SET (watch_id, task) =
+        (NEW.watch_id, NEW.task)
+    WHERE watch_id = OLD.watch_id AND task = OLD.task
+        AND (watch_id, task) IS NOT
+        (NEW.watch_id, NEW.task);
+END;
+
+CREATE TRIGGER dispatch_bridge_task_test_policy_to_current_delete AFTER DELETE ON supervisor_task_test_policy
+BEGIN
+    DELETE FROM dispatch_task_test_policy
+    WHERE watch_id = OLD.watch_id AND task = OLD.task;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_test_policy_to_previous_insert AFTER INSERT ON dispatch_task_test_policy
+BEGIN
+    INSERT INTO supervisor_task_test_policy (watch_id, task)
+    VALUES (NEW.watch_id, NEW.task)
+    ON CONFLICT (watch_id, task) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_test_policy_to_previous_update AFTER UPDATE ON dispatch_task_test_policy
+BEGIN
+    UPDATE supervisor_task_test_policy
+    SET (watch_id, task) =
+        (NEW.watch_id, NEW.task)
+    WHERE watch_id = OLD.watch_id AND task = OLD.task
+        AND (watch_id, task) IS NOT
+        (NEW.watch_id, NEW.task);
+END;
+
+CREATE TRIGGER dispatch_bridge_task_test_policy_to_previous_delete AFTER DELETE ON dispatch_task_test_policy
+BEGIN
+    DELETE FROM supervisor_task_test_policy
+    WHERE watch_id = OLD.watch_id AND task = OLD.task;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_slice_to_current_insert AFTER INSERT ON supervisor_task_slice
+BEGIN
+    INSERT INTO dispatch_task_slice (watch_id, task, item, row_label, base_ref)
+    VALUES (NEW.watch_id, NEW.task, NEW.item, NEW.row_label, NEW.base_ref)
+    ON CONFLICT (watch_id, task, item, row_label) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_slice_to_current_update AFTER UPDATE ON supervisor_task_slice
+BEGIN
+    UPDATE dispatch_task_slice
+    SET (watch_id, task, item, row_label, base_ref) =
+        (NEW.watch_id, NEW.task, NEW.item, NEW.row_label, NEW.base_ref)
+    WHERE watch_id = OLD.watch_id AND task = OLD.task AND item = OLD.item AND row_label = OLD.row_label
+        AND (watch_id, task, item, row_label, base_ref) IS NOT
+        (NEW.watch_id, NEW.task, NEW.item, NEW.row_label, NEW.base_ref);
+END;
+
+CREATE TRIGGER dispatch_bridge_task_slice_to_current_delete AFTER DELETE ON supervisor_task_slice
+BEGIN
+    DELETE FROM dispatch_task_slice
+    WHERE watch_id = OLD.watch_id AND task = OLD.task AND item = OLD.item AND row_label = OLD.row_label;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_slice_to_previous_insert AFTER INSERT ON dispatch_task_slice
+BEGIN
+    INSERT INTO supervisor_task_slice (watch_id, task, item, row_label, base_ref)
+    VALUES (NEW.watch_id, NEW.task, NEW.item, NEW.row_label, NEW.base_ref)
+    ON CONFLICT (watch_id, task, item, row_label) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_task_slice_to_previous_update AFTER UPDATE ON dispatch_task_slice
+BEGIN
+    UPDATE supervisor_task_slice
+    SET (watch_id, task, item, row_label, base_ref) =
+        (NEW.watch_id, NEW.task, NEW.item, NEW.row_label, NEW.base_ref)
+    WHERE watch_id = OLD.watch_id AND task = OLD.task AND item = OLD.item AND row_label = OLD.row_label
+        AND (watch_id, task, item, row_label, base_ref) IS NOT
+        (NEW.watch_id, NEW.task, NEW.item, NEW.row_label, NEW.base_ref);
+END;
+
+CREATE TRIGGER dispatch_bridge_task_slice_to_previous_delete AFTER DELETE ON dispatch_task_slice
+BEGIN
+    DELETE FROM supervisor_task_slice
+    WHERE watch_id = OLD.watch_id AND task = OLD.task AND item = OLD.item AND row_label = OLD.row_label;
+END;
+
+CREATE TRIGGER dispatch_bridge_ci_rerun_to_current_insert AFTER INSERT ON supervisor_ci_rerun
+BEGIN
+    INSERT INTO dispatch_ci_rerun (watch_id, pr, head_sha, run_ids, reason, created_at)
+    VALUES (NEW.watch_id, NEW.pr, NEW.head_sha, NEW.run_ids, NEW.reason, NEW.created_at)
+    ON CONFLICT (watch_id, pr, head_sha) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_ci_rerun_to_current_update AFTER UPDATE ON supervisor_ci_rerun
+BEGIN
+    UPDATE dispatch_ci_rerun
+    SET (watch_id, pr, head_sha, run_ids, reason, created_at) =
+        (NEW.watch_id, NEW.pr, NEW.head_sha, NEW.run_ids, NEW.reason, NEW.created_at)
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr AND head_sha = OLD.head_sha
+        AND (watch_id, pr, head_sha, run_ids, reason, created_at) IS NOT
+        (NEW.watch_id, NEW.pr, NEW.head_sha, NEW.run_ids, NEW.reason, NEW.created_at);
+END;
+
+CREATE TRIGGER dispatch_bridge_ci_rerun_to_current_delete AFTER DELETE ON supervisor_ci_rerun
+BEGIN
+    DELETE FROM dispatch_ci_rerun
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr AND head_sha = OLD.head_sha;
+END;
+
+CREATE TRIGGER dispatch_bridge_ci_rerun_to_previous_insert AFTER INSERT ON dispatch_ci_rerun
+BEGIN
+    INSERT INTO supervisor_ci_rerun (watch_id, pr, head_sha, run_ids, reason, created_at)
+    VALUES (NEW.watch_id, NEW.pr, NEW.head_sha, NEW.run_ids, NEW.reason, NEW.created_at)
+    ON CONFLICT (watch_id, pr, head_sha) DO NOTHING;
+END;
+
+CREATE TRIGGER dispatch_bridge_ci_rerun_to_previous_update AFTER UPDATE ON dispatch_ci_rerun
+BEGIN
+    UPDATE supervisor_ci_rerun
+    SET (watch_id, pr, head_sha, run_ids, reason, created_at) =
+        (NEW.watch_id, NEW.pr, NEW.head_sha, NEW.run_ids, NEW.reason, NEW.created_at)
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr AND head_sha = OLD.head_sha
+        AND (watch_id, pr, head_sha, run_ids, reason, created_at) IS NOT
+        (NEW.watch_id, NEW.pr, NEW.head_sha, NEW.run_ids, NEW.reason, NEW.created_at);
+END;
+
+CREATE TRIGGER dispatch_bridge_ci_rerun_to_previous_delete AFTER DELETE ON dispatch_ci_rerun
+BEGIN
+    DELETE FROM supervisor_ci_rerun
+    WHERE watch_id = OLD.watch_id AND pr = OLD.pr AND head_sha = OLD.head_sha;
+END;
+
+-- Use neutral storage for recovery; heads written by the previous binary are mirrored too.
+DROP VIEW watch_activation;
+CREATE VIEW watch_activation (activation_id, watch_id, state, finished_at) AS
+SELECT activation_id, watch_id, state, finished_at FROM watch_case
+UNION ALL
+SELECT activation_id, watch_id, state, finished_at FROM mend_case
+UNION ALL
+SELECT activation_id, watch_id, state, finished_at FROM dispatch_head WHERE state <> 'hibernated'
 UNION ALL
 SELECT activation_id, watch_id, state, finished_at FROM watchdog_audit
 UNION ALL

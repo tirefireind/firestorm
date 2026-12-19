@@ -134,7 +134,7 @@ def read_cross_storm_claims(path: Path | None, store: Any, *, watch_ids: set[str
     with closing(read_only(path, database="dispatch")) as db:
         try:
             q = WatchQueries(db)
-            branch_rows = [r for r in q.all_supervisor_branches().fetchall() if r.watch_id in active]
+            branch_rows = [r for r in q.all_dispatch_branches().fetchall() if r.watch_id in active]
             slice_rows = [r for r in q.all_open_task_slices().fetchall() if r.watch_id in active]
         except sqlite3.OperationalError:
             return empty
