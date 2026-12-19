@@ -53,6 +53,8 @@ def test_receipt(storm_flow):
 
 The [shipped review panel scenario](../../tests/test_starlark_flow_harness.py) runs the same log through `@firestorm//defs:review.star` and a Stormfile-bound host reopened by `ReviewWorkflow`. Its alternate policy is a `storm_library` fixture, not a historical Stormfile. Use the applied path to check that a target selects the intended implementation and binds its actors and resources. Keep adapter tests for live checks and writes.
 
+The [review, recovery and delivery scenarios](scenarios) reopen captured pins and compare ordered decisions on the same observations. At the first changed request, stop or supply a new simulated history; never feed a counterfactual the old request's receipt. An asserted request is not proof of a Git push, Forgejo write, actor launch or Midden report.
+
 ```sh
 # Run the shipped review scenario and the pinned flow checks in its target.
 bazel test //projects/firestorm:test_starlark_flow_harness
