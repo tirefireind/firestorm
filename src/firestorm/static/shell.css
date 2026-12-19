@@ -1969,3 +1969,21 @@ select.composer-chip {
   .tank-messages { max-height: min(36dvh, 24rem); }
   .tank-actions button { min-height: 44px; }
 }
+
+/* The archive (archive.html): ended storms and chats, a search over them, one line each with where it was from. */
+.archive-search { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .5rem 0 1rem; }
+.archive-search input[type="search"] {
+  flex: 1 1 18rem;
+  min-width: 0;
+  font: inherit;
+  font-size: 16px;  /* under 16px iOS zooms the page when the field takes focus */
+  padding: .4rem .6rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 6px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+}
+.archive-list { list-style: none; padding: 0; margin: 0; }
+.archive-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .75rem; padding: .45rem 0; border-bottom: 1px solid var(--tfi-light-grey); }
+.archive-list li::before { content: none; }
+.archive-meta { color: var(--tfi-dark-grey); font-size: .8rem; }

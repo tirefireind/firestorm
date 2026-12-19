@@ -26,6 +26,7 @@ from starlette.testclient import TestClient
 from firestorm import app as app_module
 from firestorm import flow_page
 from firestorm.app import Runtime
+from firestorm.archive import archived_work
 from firestorm.chat_models import PiModelCatalog
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.flow_page import working_refs
@@ -458,6 +459,7 @@ def test_storm_pages_share_the_shell_and_tabs(console, route, tab, body_marker) 
         ("/projects", "Projects", "Add a project"),
         ("/jobs", "Storms", "Job instances"),
         ("/events", "Events", "Event stream"),
+        ("/archive", "Archive", "Search ended storms and chats"),
         ("/tanks", "Fish tanks", "Start a fish tank"),
         ("/instance", "Instance", "Admission queue"),
     ],
@@ -477,6 +479,7 @@ def test_global_pages_share_the_sidebar_footer(console, path, current, body_mark
         ("/projects", "Projects"),
         ("/jobs", "Storms"),
         ("/events", "Events"),
+        ("/archive", "Archive"),
         ("/tanks", "Fish tanks"),
         ("/instance", "Instance"),
     ]
@@ -829,10 +832,15 @@ def test_terminal_storm_badge_stays_inactive_while_the_runner_drains(console, st
     project = next(project for project in navigation(store)["projects"] if project["name"] == "o/r")
     [flow] = project["flows"]
     assert flow["activity"] == state and flow["badge"] is None
-    assert not flow["active"] and not flow["agents"] and project["live"] == 0 and project["inactive"] == 1
+    assert not flow["active"] and not flow["agents"] and project["live"] == 0
     assert flow["has_live_sessions"]  # Archiving must still be gated on the actual live runners.
-
-    page = _get(app.sidebar_fragment, "/api/sidebar", {}).body.decode()
+    # Ended, it is the archive's, not the sidebar's: not even behind "Show inactive", which is for hibernated work.
+    assert project["entries"] == [] and project["inactive"] == 0
+    assert "sv-ended" not in _get(app.sidebar_fragment, "/api/sidebar", {}).body.decode()
+    # But for the storm open: the sidebar keeps the director's place, and its row says how it ended.
+    opened = next(project for project in navigation(store, job_id="sv-ended")["projects"] if project["name"] == "o/r")
+    assert [entry["id"] for entry in opened["entries"]] == ["sv-ended"]
+    page = _get(app.sidebar_fragment, "/api/sidebar", {"job": "sv-ended"}).body.decode()
     assert f'activity-{state}" data-connected="false" title="Goals · {state}">{state}</span>' in page
 
 
@@ -1395,6 +1403,125 @@ def test_a_starred_child_from_another_project_keeps_counting_where_its_tree_is(c
     assert live() == unstarred
 
 
+def test_starred_tucks_away_hibernated_work_under_it_and_leaves_ended_work_to_the_archive(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "star_inactive_repo")))
+    storm = create_agent(store, task="Ship the adapter", mode="prime")["job_id"]
+    working = create_agent(store, task="Still exploring", mode="implementer")
+    parked = create_agent(store, task="Parked exploring", mode="implementer")
+    finished = create_agent(store, task="Done exploring", mode="implementer")
+    pinned_parked = create_agent(store, task="Parked and starred", mode="implementer")
+    pinned_done = create_agent(store, task="Done and starred", mode="implementer")
+    for chat, session in ((working, "still-runner"), (parked, "parked-runner"), (pinned_parked, "pinned-runner")):
+        store.register_activation(
+            activation_id=session, job_id=chat["job_id"], role="implementer", task_ref="prompt", tasking="Look"
+        )
+    for session in ("parked-runner", "pinned-runner"):
+        store.set_session_status(session, "hibernated")
+    for chat in (working, parked, finished):
+        store.attach_conversation(chat["conversation_id"], storm)
+    for chat in (finished, pinned_done):
+        commands.close_conversation(store, chat["job_id"])
+    for job in (storm, pinned_parked["job_id"], pinned_done["job_id"]):
+        store.set_job_starred(job, True)
+    html = _sidebar(app)
+    starred = html[html.index('<section class="sidebar-project sidebar-starred') : html.index("</section>")]
+    # Starred tucks away what is hibernated under its rows, as a project's tree does, behind its own toggle.
+    assert '<section class="sidebar-project sidebar-starred open" aria-label="Starred" data-project="Starred">' in starred
+    assert 'data-count="1">Show 1 inactive</button>' in starred
+
+    def row(conversation_id: str) -> str:
+        link = starred.index(f'href="/conversations/{conversation_id}"')
+        return starred[starred.rindex("<li ", 0, link) : link]
+
+    assert "inactive" in row(parked["conversation_id"]) and "inactive" not in row(working["conversation_id"])
+    # A starred row shows even hibernated: the director chose to keep it in view.
+    assert "inactive" not in row(pinned_parked["conversation_id"])
+    # What has ended is the archive's, starred or not, under a starred storm or not.
+    for chat in (finished, pinned_done):
+        assert f'href="/conversations/{chat["conversation_id"]}"' not in html
+        found = archived_work(store, chat["conversation_id"])["items"]
+        assert [item["url"] for item in found] == [f"/conversations/{chat['conversation_id']}"]
+
+
+def test_ended_work_leaves_the_sidebar_for_the_archive_and_hibernated_work_is_inactive(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "archive_repo")))
+    live = create_agent(store, task="Adapter work in hand", mode="implementer")
+    parked = create_agent(store, task="Adapter work parked", mode="implementer")
+    closed = create_agent(store, task="Adapter rollout notes", mode="implementer")
+    stopped = create_agent(store, task="Flaky shard sweep", mode="implementer")
+    add_job(store, "sv-retired", "Retired adapter storm", "goal:arrdem/source")
+    for chat, session in ((live, "live-head"), (parked, "parked-head")):
+        store.register_activation(activation_id=session, job_id=chat["job_id"], role="implementer", task_ref="p", tasking="t")
+    store.set_session_status("parked-head", "hibernated")
+    commands.close_conversation(store, closed["job_id"])
+    store.set_job_state(stopped["job_id"], "stopped")
+    store.set_job_state("sv-retired", "archived")
+    # When each ended, so the archive's order (most recently ended first) is the test's, not the clock's.
+    for job, ended in ((closed["job_id"], "2026-12-01T10:00:00"), (stopped["job_id"], "2026-12-03T10:00:00"), ("sv-retired", "2026-12-02T10:00:00")):
+        store.db.execute("UPDATE job SET state_changed_at = ? WHERE id = ?", (ended, job))
+    store.db.commit()
+
+    # The sidebar: the live chat shows, the hibernated one is inactive (behind the toggle), and nothing ended is there.
+    html = _sidebar(app)
+    assert f'href="/conversations/{live["conversation_id"]}"' in html
+    parked_row = html[html.rindex("<li ", 0, html.index(f'href="/conversations/{parked["conversation_id"]}"')) :]
+    assert parked_row.startswith('<li class="sidebar-entry sidebar-conversation inactive"')
+    for url in (f"/conversations/{closed['conversation_id']}", f"/conversations/{stopped['conversation_id']}", "/jobs/sv-retired"):
+        assert f'href="{url}"' not in html
+
+    # The archive: only what ended, most recently ended first, each with where it was from and how it ended.
+    everything = archived_work(store)
+    assert everything["total"] == 3
+    assert [(item["id"], item["kind"], item["state"]) for item in everything["items"]] == [
+        (stopped["job_id"], "Implementer", "stopped"),
+        ("sv-retired", "Goals", "archived"),
+        (closed["job_id"], "Implementer", "done"),
+    ]
+    # A search needs every word, in any order, in a title, id, project or kind; the cap says how many more there are.
+    assert [item["id"] for item in archived_work(store, "ROLLOUT adapter")["items"]] == [closed["job_id"]]
+    assert [item["id"] for item in archived_work(store, "adapter")["items"]] == ["sv-retired", closed["job_id"]]
+    assert archived_work(store, "goals")["items"][0]["id"] == "sv-retired"
+    capped = archived_work(store, limit=1)
+    assert capped["total"] == 3 and [item["id"] for item in capped["items"]] == [stopped["job_id"]]
+
+    page = _get(app.archive_view, "/archive", {"q": "adapter"}).body.decode()
+    assert 'value="adapter"' in page and "2 matches for “adapter”." in page
+    assert page.index('href="/jobs/sv-retired"') < page.index(f'href="/conversations/{closed["conversation_id"]}"')
+    assert "arrdem/source · Goals · archived · <time" in page
+    assert f'href="/conversations/{stopped["conversation_id"]}"' not in page
+    assert "Nothing ended matches “nothing-like-it”." in _get(app.archive_view, "/archive", {"q": "nothing-like-it"}).body.decode()
+
+
+def test_work_under_an_ended_parent_moves_up_to_its_nearest_listed_ancestor(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "ended_parent_repo")))
+    apex = create_agent(store, task="Apex", mode="summit")["job_id"]
+    closed = create_agent(store, task="Closed child", parent_job_id=apex)["job_id"]
+    ended = create_agent(store, task="Ended grandchild", parent_job_id=closed)["job_id"]
+    working = create_agent(store, task="Working great-grandchild", parent_job_id=ended)["job_id"]
+    for owner, session in ((apex, "apex-runner"), (working, "working-runner")):
+        store.register_activation(activation_id=session, job_id=owner, role="implementer", task_ref="p", tasking="t")
+    for owner in (closed, ended):
+        store.close_conversation(owner)
+    # Two ended levels between them: the working chat is the apex's child in the tree, not a root of the project.
+    [root] = _project_tree(store)["entries"]
+    assert root["id"] == apex and [child["id"] for child in root["children"]] == [working]
+    # Starred, the apex takes it along under Starred, and the project's tree has neither.
+    store.set_job_starred(apex, True)
+    nav = navigation(store)
+    [pinned] = nav["starred"]
+    assert pinned["id"] == apex and [child["id"] for child in pinned["children"]] == [working]
+    assert _project_tree(store)["entries"] == []
+    html = _sidebar(app)
+    starred = html[html.index('<section class="sidebar-project sidebar-starred') : html.index("</section>")]
+    assert f'href="/conversations/{working}"' in starred and html.count(f'href="/conversations/{working}"') == 1
+
+
 def test_the_director_renames_storms_and_chats_from_the_gear(console, tmp_path: Path, monkeypatch) -> None:
     app, runtime, _question = console
     store = runtime.store
@@ -1599,11 +1726,15 @@ def test_sidebar_keeps_inactive_ancestors_visible_for_live_selected_or_awaiting_
     app, runtime, _question = console
     store = runtime.store
     store.add_project(path=str(_checkout(tmp_path / "tree")))
-    apex = create_agent(store, task="Closed Apex", mode="summit")["job_id"]
-    child = create_agent(store, task="Closed child", parent_job_id=apex)["job_id"]
+    apex = create_agent(store, task="Parked Apex", mode="summit")["job_id"]
+    child = create_agent(store, task="Parked child", parent_job_id=apex)["job_id"]
     leaf = create_agent(store, task="Leaf chat", parent_job_id=child)["job_id"]
+    # The ancestors are hibernated: inactive, tucked away, unless what is under them is live, waits or is open.
     for owner in (apex, child):
-        store.close_conversation(owner)
+        store.register_activation(
+            activation_id=f"{owner}-head", job_id=owner, role="implementer", task_ref="goal", tasking="Park"
+        )
+        store.set_session_status(f"{owner}-head", "hibernated")
 
     def branches(**selection):
         [root] = _project_tree(store, **selection)["entries"]
@@ -1636,16 +1767,22 @@ def test_sidebar_keeps_inactive_ancestors_visible_for_live_selected_or_awaiting_
     assert mixed.count('>1 model working · 1 live &amp; idle</span>') == 2
     store.append("leaf-runner", leaf, "agent_settled", {"type": "agent_settled"})
     assert all(ancestor["tree_badge"]["label"] == "2 live & idle" for ancestor in branches())
+    # A sibling that ends leaves the sidebar for the archive: it is not inactive, only gone from here.
     store.close_conversation(sibling)
     store.set_session_status("sibling-runner", "archived")
-    assert _project_tree(store)["inactive"] == 1
-    assert "Show 1 inactive" in _sidebar(app)
+    assert _project_tree(store)["inactive"] == 0
+    assert f'data-flow-id="{sibling}"' not in _sidebar(app)
+    assert [item["id"] for item in archived_work(store, sibling)["items"]] == [sibling]
 
     store.close_conversation(leaf)
     store.set_session_status("leaf-runner", "archived")
+    # Nothing live under them now: the hibernated ancestors are inactive, the two behind "Show 2 inactive".
     assert all(not item["expanded"] and not item["active"] for item in branches())
-    assert _project_tree(store)["inactive"] == 4
-    assert _project_tree(store, conversation_id=leaf)["inactive"] == 1
+    assert branches()[1]["children"] == []
+    assert _project_tree(store)["inactive"] == 2
+    assert "Show 2 inactive" in _sidebar(app)
+    # The ended leaf, open: the sidebar keeps the director's place, and its ancestors show above it.
+    assert _project_tree(store, conversation_id=leaf)["inactive"] == 0
     assert all(item["active"] and item["expanded"] for item in branches(conversation_id=leaf))
     selected = _sidebar(app, conversation=leaf)
     assert f'href="/conversations/{leaf}" aria-current="page"' in selected
@@ -1718,7 +1855,7 @@ def test_sidebar_breaks_cycles_and_recency_sorts_each_level() -> None:
         conversations=lambda: [
             chat("cycle-a", "01", parent="cycle-b"),
             chat("cycle-b", "02", "paused", parent="cycle-a"),
-            chat("self", "00", "done", parent="self"),
+            chat("self", "00", "paused", parent="self"),
             chat("orphan", "03", parent="missing"),
             chat("queue-old", "10", parent="cycle-a"),
             chat("queue-new", "11", parent="cycle-a"),
@@ -1728,7 +1865,8 @@ def test_sidebar_breaks_cycles_and_recency_sorts_each_level() -> None:
     )
     roots = _project_tree(store)["entries"]
     assert [row["id"] for row in roots] == ["orphan", "cycle-a", "cycle-b", "self"]
-    assert [row["id"] for row in roots[1]["children"]] == ["queue-new", "queue-old", "paused-newer", "closed-newest"]
+    # The closed one, newest of all, has ended: the archive's, not the tree's.
+    assert [row["id"] for row in roots[1]["children"]] == ["queue-new", "queue-old", "paused-newer"]
     assert all(not row["children"] for row in roots[1]["children"])
 
 
@@ -1737,11 +1875,15 @@ def test_sidebar_search_reveals_matching_descendant_and_restores_folds(console, 
     store = runtime.store
     store.add_project(path=str(_checkout(tmp_path / "tree")))
     apex = create_agent(store, task="Top-level Apex", mode="summit")["job_id"]
-    child = create_agent(store, task="Closed intermediate", parent_job_id=apex)["job_id"]
+    child = create_agent(store, task="Parked intermediate", parent_job_id=apex)["job_id"]
     leaf = create_agent(store, task="Needle grandchild", parent_job_id=child)["job_id"]
     sibling = create_agent(store, task="Unrelated sibling", parent_job_id=apex)["job_id"]
+    # Hibernated, the branch is inactive and folded away; search still finds what is in it.
     for owner in (apex, child, leaf):
-        store.close_conversation(owner)
+        store.register_activation(
+            activation_id=f"{owner}-head", job_id=owner, role="implementer", task_ref="goal", tasking="Park"
+        )
+        store.set_session_status(f"{owner}-head", "hibernated")
     tree = _SidebarMarkup(_sidebar(app)).root
     subprocess.run(
         [
@@ -1968,7 +2110,8 @@ def test_sidebar_fragment_tracks_agent_and_storm_lifecycle(console, tmp_path: Pa
     store.set_session_status("fresh-runner", "archived")
     closed = fragment({"conversation": conversation})
     assert link + current in closed and b'activity-done" data-connected="false"' in closed
-    assert b"sidebar-conversation inactive" in fragment()
+    # Closed and not open, it is the archive's: gone from the sidebar, not tucked behind "Show inactive".
+    assert link not in fragment()
 
 
 def test_sidebar_storm_rows_show_one_status_mark_and_list_the_prime_first(console) -> None:
@@ -2009,18 +2152,21 @@ def test_sidebar_crowns_apex_sessions_and_flags_primes_left_of_their_names(conso
     store.add_project(path=str(_checkout(tmp_path / "glyph_repo")))
     apex = create_agent(store, task="Steer the storms", mode="implementer")
     looking = create_agent(store, task="Look into the flake", mode="investigate")
+    # A chat the apex spawned runs with apex options too (an implementer's), but is its descendant: no crown.
+    spawned = create_agent(store, task="Spawned helper", mode="implementer", parent_job_id=apex["job_id"])
     add_job(store, "sv-flagged", "Burn down known failures", "goal:arrdem/source")
     for session, role in (("flag-prime", "supervisor"), ("flag-worker", "mender")):
         store.register_activation(
             activation_id=session, job_id="sv-flagged", role=role, task_ref=f"goal:{session}", tasking=session
         )
-    assert store.apex_jobs() >= {apex["job_id"]} and looking["job_id"] not in store.apex_jobs()
+    assert store.apex_jobs() >= {apex["job_id"], spawned["job_id"]} and looking["job_id"] not in store.apex_jobs()
     page = _sidebar(app, job="sv-flagged")
     crown = '<svg class="role-glyph role-apex" viewBox="0 0 16 16" role="img" aria-label="Apex"><title>Apex</title>'
     pennant = '<svg class="role-glyph role-prime" viewBox="0 0 16 16" role="img" aria-label="Prime"><title>Prime</title>'
     # The apex chat's crown is the first thing in its name, left of it; a chat that is not apex has none.
     assert re.search(rf'<span class="flow-title">{re.escape(crown)}.*?</svg>Steer the storms</span>', page)
     assert '<span class="flow-title">Look into the flake</span>' in page
+    assert '<span class="flow-title">Spawned helper</span>' in page
     # The storm's prime carries the pennant left of its summary; its worker, nothing; the storm's own row, nothing.
     assert re.search(rf'<span class="agent-summary">{re.escape(pennant)}.*?</svg>flag-prime</span>', page)
     assert '<span class="agent-summary">flag-worker</span>' in page

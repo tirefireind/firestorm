@@ -12,7 +12,7 @@
 </nav>
 <footer class="sidebar-foot">
   <nav class="sidebar-foot-nav" aria-label="Console pages">
-    {% for label, url in [('Scoreboard', '/scoreboard'), ('Projects', '/projects'), ('Storms', '/jobs'), ('Events', '/events'), ('Fish tanks', '/tanks'), ('Instance', '/instance')] %}
+    {% for label, url in [('Scoreboard', '/scoreboard'), ('Projects', '/projects'), ('Storms', '/jobs'), ('Events', '/events'), ('Archive', '/archive'), ('Fish tanks', '/tanks'), ('Instance', '/instance')] %}
     <a href="{{ url }}"{% if sidebar_page == label %} aria-current="page"{% endif %}>{{ label }}</a>
     {% endfor %}
   </nav>
