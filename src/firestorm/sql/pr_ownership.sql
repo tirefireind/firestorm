@@ -300,7 +300,9 @@ WHERE r.repo = :repo AND r.pr_number = :pr_number AND r.publication = :publicati
 -- name: replace-legacy-conflict-decision!
 UPDATE pr_repair_decision SET watch_id = :watch_id, requires_standing_target = :requires_standing_target,
     policy_revision = :policy_revision, facts = :facts, decision = :decision
-WHERE repo = :repo AND publication = :publication AND json_extract(facts, '$.conflict_selection') IS NULL;
+WHERE repo = :repo AND publication = :publication
+    AND (json_extract(facts, '$.conflict_selection.kind') IS NULL
+        OR json_extract(facts, '$.conflict_selection.kind') = 'review_repair_v1');
 
 -- name: pending-review-routes
 SELECT * FROM pr_repair_decision

@@ -58,8 +58,8 @@ from firestorm.watch.review_continuation import (
 from firestorm.watch.review_publication import PUBLICATION, PublicationPolicy
 from firestorm.watch.review_publication import bind as bind_publication
 from firestorm.watch.review_reactor import REACTOR, ReviewReactor
+from firestorm.watch.review_replay import PICKUP, MissingReplayEvidence, shadow_replay
 from firestorm.watch.review_replay import SLOT as INTEGRATION_REPLAY
-from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
 from firestorm.watch.sources import ForgejoPulls
 
 CATEGORIES = ("unchanged", "newly_dispatched", "newly_suppressed", "outcome_changed")
@@ -531,6 +531,12 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     elif slot == INTEGRATION_REPLAY:
                         if not isinstance(policy, StateChart) or policy.arity != 1 or "integration_replay" not in observation:
                             raise _UnavailableObservation("missing compatible ordered integration replay evidence")
+                        if observation["integration_replay"].get("pickup"):
+                            key.update(
+                                before_policy=observation["policy"], delivery_id=observation["delivery_id"],
+                                required_approval=observation["required_approval"],
+                                recorded_host_disposition=observation["host_disposition"],
+                            )
                         try:
                             after = shadow_replay(policy, observation["integration_replay"])
                         except MissingReplayEvidence as exc:
@@ -620,7 +626,7 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     continue
                 except Exception as exc:
                     raise ValueError(f"cannot replay observation {row.id} ({row.watch_id}/{row.entity_key}): {exc}") from exc
-                classify_dispatch = not gates
+                classify_dispatch = not gates and row.phase != PICKUP
                 before_dispatch = classify_dispatch and before.get("dispatch", False) and not before.get("host_disposition")
                 after_dispatch = classify_dispatch and after.get("dispatch", False) and not after.get("host_disposition")
                 if row.phase == "review_select":

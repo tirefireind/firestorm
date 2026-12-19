@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from firestorm._queries import PendingPrRepairMessagesRow
+from starlark import StarlarkError
 
 from firestorm import storms
 from firestorm.bundles.binding import target_scope
@@ -47,6 +48,7 @@ from firestorm.watch.review_snapshot import base_advance_matches
 log = logging.getLogger(__name__)
 
 REVIEW_CONTEXT = "firestorm/review"
+CONFLICT_SELECTING_CHART = "auto_rebase_v1"
 
 
 def decide_repair(facts: dict[str, Any], policy: Any = None) -> dict[str, Any]:
@@ -221,12 +223,23 @@ class ReviewRepairDelivery:
             return
         conflict_ineligible = False
         if item.publication.startswith(CONFLICT_REBASE_PREFIX):
-            if pr.base_ref not in config.auto_rebase_bases or not has_rebase_conflict(self.cases, item.repo, pr):
+            if (
+                pr.base_sha != item.base_sha
+                or pr.base_ref not in config.auto_rebase_bases
+                or not has_rebase_conflict(self.cases, item.repo, pr)
+            ):
                 refuse("conflict_obsolete")
                 self.web.reconcile_pr_repair(item, None)
                 return
             try:
                 refusal = await self._conflict_pickup_refusal(forge, config, route, item, pr, now or datetime.now(UTC))
+            except StarlarkError:
+                # A broken selecting pin must not claim this lease or block later outbox rows.
+                refuse("conflict_policy_error")
+                log.warning(
+                    "Cannot evaluate pinned conflict pickup policy for %s#%s", item.repo, item.pr_number, exc_info=True,
+                )
+                return
             except (CheckoutError, ForgejoError, OSError, ValueError, KeyError):
                 refuse("conflict_observation_unavailable")
                 log.warning("Cannot verify conflict approval or branch eligibility for %s#%s", item.repo, item.pr_number)
@@ -280,10 +293,16 @@ class ReviewRepairDelivery:
         self, forge: Forgejo, config: WatchConfig, route: Any, item: PendingPrRepairMessagesRow,
         pr: PullRequest, now: datetime,
     ) -> str | None:
-        selection = json.loads(route.facts).get("conflict_selection")
-        if not selection or selection.get("kind") != "review_repair_v1":
-            # A new selection must replace this prompt, not authorize its delivery.
-            return "conflict_selection_missing"
+        from firestorm.watch.review_replay import approval_evidence, conflict_pickup_refusal  # noqa: PLC0415
+
+        selection = json.loads(route.facts).get("conflict_selection") or {}
+        pinned = selection.get("kind") == CONFLICT_SELECTING_CHART
+        if not pinned:
+            # An unsent legacy prompt needs a new selection. Preserve only the
+            # old idempotent delivery protocol for commands already claimed.
+            claimed = self.web.q.repair_at_pickup(message_key=item.message_key)
+            if selection.get("kind") != "review_repair_v1" or not claimed or not claimed.dispatched:
+                return "conflict_selection_missing"
         pulls = await asyncio.to_thread(forge.open_pulls)
         live = next((pull for pull in pulls if pull.number == pr.number), None)
         if (
@@ -293,13 +312,27 @@ class ReviewRepairDelivery:
         ):
             return "conflict_live_pull_ineligible"
         reviews = await asyncio.to_thread(forge.reviews, pr.number)
-        _, contexts = await asyncio.to_thread(forge.ci, live.head_sha)
+        ci, contexts = await asyncio.to_thread(forge.ci, live.head_sha)
         approval = conflict_approval(live, config.login, reviews, contexts)
         if not _approval_matches_route(route, approval):
-            return "conflict_approval_changed"
+            approval = None
         owner = self.web.q.pr_owner(repo=item.repo, pr_number=live.number)
         if not owner or owner.state != "open" or owner.owner_job_id != item.owner_job_id:
             return "conflict_owner_changed"
+        if pinned:
+            observed = approval_evidence(reviews, ci, contexts)
+            refusal = conflict_pickup_refusal(
+                self.instance_root, self.web, self.cases, config, live, pulls, owner.owner_job_id,
+                approval, observed, selection, now, delivery_id=item.message_key,
+            )
+            if refusal:
+                return refusal
+            fresh_reviews = await asyncio.to_thread(forge.reviews, live.number)
+            fresh_ci, fresh_contexts = await asyncio.to_thread(forge.ci, live.head_sha)
+            if approval_evidence(fresh_reviews, fresh_ci, fresh_contexts) != observed:
+                return "conflict_evidence_changed"
+        elif approval is None:
+            return "conflict_approval_changed"
         if (
             await asyncio.to_thread(forge.branch_head, live.base_ref) != live.base_sha
             or await asyncio.to_thread(forge.unprotected_branch_head, live.head_ref) != live.head_sha
@@ -411,7 +444,7 @@ class ReviewRepairs:
             log.warning("Cannot validate published review %s#%s; validation is inconclusive", snapshot.repo, snapshot.pr_number)
             return None, True
 
-    def route_conflict(self, pr: PullRequest, owner: str, approval: str) -> bool:
+    def route_conflict(self, pr: PullRequest, owner: str, approval: str, selection: dict[str, Any]) -> bool:
         config, web = self.watch.config, self.service.web_store
         # The owner uses a different identity, but even a push-capable owner
         # should not be told to rewrite a protected or unverified branch.
@@ -423,7 +456,7 @@ class ReviewRepairs:
             return False
         publication = f"{CONFLICT_REBASE_PREFIX}{pr.number}:{pr.head_sha}:{pr.base_sha}"
         route = web.q.repair_decision(repo=config.repo_key, publication=publication)
-        if route and json.loads(route.facts).get("conflict_selection") is not None:
+        if route and (json.loads(route.facts).get("conflict_selection") or {}).get("kind") == CONFLICT_SELECTING_CHART:
             return _approval_matches_route(route, approval)
         prompt = step(self._repair_policy(), "conflict", pr=pr.number, head_ref=pr.head_ref, base_ref=pr.base_ref)
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32768:
@@ -435,7 +468,7 @@ class ReviewRepairs:
                 "pr": pr.number,
                 "verdict": "approve",
                 "approval_source": approval,
-                "conflict_selection": {"kind": "review_repair_v1", "revision": revision},
+                "conflict_selection": selection,
                 "repair_step": reference,
                 "head_sha": pr.head_sha,
                 "head_ref": pr.head_ref,
