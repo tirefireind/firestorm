@@ -11,7 +11,10 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
+import tempfile
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -42,6 +45,7 @@ from firestorm.runtime.control_sandbox import (
     prepare_supervisor_sandbox,
 )
 from firestorm.runtime.journal import EventJournal
+from firestorm.runtime.paths import worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.roles import RUNNER_ROLES, TANK_READER, TANK_ROLES
 from firestorm.runtime.suspension import suspension_clock
@@ -162,6 +166,32 @@ def sandbox_kind(role: str) -> str | None:
     return None
 
 
+def _rebind_transcript_cwd(transcript: Path, session_id: str, cwd: Path) -> None:
+    """Pi opens an explicit file in its stored cwd, not the subprocess cwd."""
+    with transcript.open("rb") as source:
+        try:
+            header = json.loads(source.readline())
+        except ValueError:
+            raise ValueError("saved Pi transcript has an invalid header") from None
+        if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != session_id:
+            raise ValueError("saved Pi transcript header does not match the selected session ID")
+        if header.get("cwd") == str(cwd):
+            return
+        # Only the header changes; keep every history entry and the selected path.
+        # Replace atomically so an interruption cannot leave a partial transcript.
+        header["cwd"] = str(cwd)
+        with tempfile.NamedTemporaryFile(dir=transcript.parent, prefix=".pi-cwd-", delete=False) as target:
+            staging = Path(target.name)
+            try:
+                target.write(json.dumps(header, separators=(",", ":")).encode() + b"\n")
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+                staging.replace(transcript)
+            finally:
+                staging.unlink(missing_ok=True)
+
+
 class RunnerHost:
     """Own one Pi child, journal its events, and expose separate local APIs."""
 
@@ -179,6 +209,7 @@ class RunnerHost:
         activation_token_file: Path | None = None,
         executable: str = "pi",
         extra_args: tuple[str, ...] = (),
+        resume_pi_session_id: str | None = None,
         request_parameters_json: str = "{}",
         budget_json: str = "{}",
         tool_timeouts_json: str = "{}",
@@ -212,6 +243,7 @@ class RunnerHost:
         self.session_dir = session_dir
         self.executable = executable
         self.extra_args = extra_args
+        self.resume_pi_session_id = resume_pi_session_id
         self.request_parameters_json = request_parameters_json
         self.budget = json.loads(budget_json)
         self.tool_timeouts = json.loads(tool_timeouts_json)
@@ -612,6 +644,26 @@ class RunnerHost:
         self.control_socket.unlink(missing_ok=True)
         self.events_socket.unlink(missing_ok=True)
         self.driver_socket.unlink(missing_ok=True)
+        self.driver_socket.with_name("failure.json").unlink(missing_ok=True)
+        try:
+            await self._start()
+        except BaseException as exc:
+            self._phase = "failed"
+            if isinstance(exc, Exception):
+                # Report a bounded startup diagnosis, not Pi stderr or a traceback.
+                detail = str(exc).splitlines()
+                with suppress(OSError):
+                    self._write_failure(startup_error=(detail[0] if detail else type(exc).__name__)[:240])
+            for server in (self.control_server, self.events_server, self.driver_server):
+                if server:
+                    server.close()
+            if self.rpc:
+                await self.rpc.close(timeout=1)
+                self.rpc = None
+            raise
+        self._process_monitor = asyncio.create_task(self._watch_pi_process())
+
+    async def _start(self) -> None:
         extension_path = firestorm_extension(self.extra_args)
         kind = None if self.unsandboxed else sandbox_kind(self.role)
         if kind == "tank":
@@ -655,17 +707,11 @@ class RunnerHost:
             )
         else:
             sandbox = None
-        transcript_files = list(self.session_dir.glob("*.jsonl"))
-        resume_session = self._ever_started and bool(transcript_files)
-        expected_id = (
-            self.extra_args[self.extra_args.index("--session-id") + 1] if "--session-id" in self.extra_args else None
-        )
-        # A new activation continuing a shared session uses --session-id, not
-        # --continue. Pi may start blank with that exact ID if discovery missed
-        # the existing file, so keep the file identity as well as the ID.
-        expected_files = {
-            path.resolve() for path in transcript_files if path.stem.partition("_")[2] == expected_id
-        }
+        resume_session = self._ever_started and any(self.session_dir.glob("*.jsonl"))
+        expected_id = self.resume_pi_session_id
+        # Pi's ID lookup is scoped to the transcript header's cwd. Pass an
+        # absolute file path, which also works inside the sandbox's same-path bind.
+        transcript = worker_pi_transcript(self.session_dir, expected_id) if expected_id is not None else None
         started = self.journal.append({"type": "runner_started", "cwd": str(self.cwd)}, durable=True)
         write_birth_marker(
             self.driver_socket.parent / "birth.json",
@@ -674,11 +720,13 @@ class RunnerHost:
             replace_stopped=self.allow_restart,
         )
         self._ever_started = True
-        resume_args = (
-            ("--continue", *self.extra_args)
-            if resume_session and expected_id is None
-            else self.extra_args
-        )
+        pi_cwd = sandbox.cwd if sandbox else self.cwd.resolve()
+        resume_args = self.extra_args
+        if transcript is not None and expected_id is not None:
+            _rebind_transcript_cwd(transcript, expected_id, pi_cwd)
+            resume_args = (*resume_args, "--session", str(transcript))
+        elif resume_session:
+            resume_args = ("--continue", *resume_args)
         base_env = None
         if sandbox is not None:
             base_env = {**self.credential_env, **sandbox.env}
@@ -688,7 +736,7 @@ class RunnerHost:
             if self.ledger_home is not None:
                 base_env["TATTLE_HOME"] = str(self.ledger_home.resolve())
         self.rpc = await PiRpcProcess.start(
-            cwd=sandbox.cwd if sandbox else self.cwd,
+            cwd=pi_cwd,
             session_dir=self.session_dir.resolve() if sandbox else self.session_dir,
             on_event=self._on_pi_event,
             executable=sandbox.executable if sandbox else self.executable,
@@ -697,65 +745,57 @@ class RunnerHost:
             base_env=base_env,
             env_overrides=self.pi_environment(),
         )
-        self._process_monitor = asyncio.create_task(self._watch_pi_process())
-        try:
-            response = await self.rpc.command("get_state")
-            if not response.get("success"):
-                raise RuntimeError(response.get("error", "Pi RPC get_state failed"))
-            self._state = response.get("data", {})
-            if expected_id is not None and self._state.get("sessionId") != expected_id:
-                raise RuntimeError("Pi opened a different session ID")
-            opened = self._state.get("sessionFile")
-            if expected_files and (not isinstance(opened, str) or Path(opened).resolve() not in expected_files):
-                raise RuntimeError("Pi did not open the selected saved transcript")
-            self._phase = "running"
-            phase = (
-                "running" if self._state.get("isStreaming") else "settled" if self._last_settled_sequence else "idle"
-            )
-            self._summary.update(
-                {
-                    "phase": "running",
-                    "agent_phase": phase,
-                    "pi_session_id": self._state.get("sessionId"),
-                    "is_streaming": bool(self._state.get("isStreaming", False)),
-                }
-            )
-            ready = {"type": "runner_ready", "pi": self._state}
-            if self.start_idle:
-                ready["start_idle"] = True
-            ready_event = self.journal.append(ready, durable=True)
-            if self.start_idle and phase == "idle":
-                self._last_settled_sequence = ready_event["sequence"]
-            await self._name_agent()
-            if resume_session and self._recovered_unsettled_turn and not self._state.get("isStreaming"):
-                # The previous runner stopped mid-turn. Pi has resumed idle, so
-                # give the dispatcher a durable settlement to drive forward.
-                await self._on_pi_event({"type": "agent_settled", "aborted": True, "source": "runner_recovery"})
-            self._reach_budget()
-            if not self.start_idle:
-                if self._activation_started_at is None:
-                    started_at = datetime.fromisoformat(started["recorded_at"])
-                    self._unprompted_watchdog = asyncio.create_task(self._watch_unprompted(started_at))
-                elif "max_elapsed_seconds" in self.budget:
-                    self._budget_watchdog = asyncio.create_task(self._watch_budget_elapsed())
-            self.control_server = await asyncio.start_unix_server(
-                self._control_client, path=self.control_socket, limit=MAX_COMMAND_BYTES + 1
-            )
-            self.events_server = await asyncio.start_unix_server(
-                self._events_client, path=self.events_socket, limit=MAX_COMMAND_BYTES + 1
-            )
-            self.driver_server = await asyncio.start_unix_server(
-                self._driver_client, path=self.driver_socket, limit=MAX_DRIVER_COMMAND_BYTES
-            )
-            for path in (self.control_socket, self.events_socket, self.driver_socket):
-                os.chmod(path, 0o600)
-            self._arm_idle_compaction()
-        except BaseException:
-            if self.rpc:
-                await self.rpc.close(timeout=1)
-                self.rpc = None
-            self._phase = "failed"
-            raise
+        response = await self.rpc.command("get_state")
+        if not response.get("success"):
+            raise RuntimeError("Pi RPC get_state failed")
+        self._state = response.get("data", {})
+        if expected_id is not None and self._state.get("sessionId") != expected_id:
+            raise RuntimeError("Pi opened a different session ID")
+        opened = self._state.get("sessionFile")
+        if transcript is not None and (not isinstance(opened, str) or Path(opened).resolve() != transcript):
+            raise RuntimeError("Pi did not open the selected saved transcript")
+        self._phase = "running"
+        phase = (
+            "running" if self._state.get("isStreaming") else "settled" if self._last_settled_sequence else "idle"
+        )
+        self._summary.update(
+            {
+                "phase": "running",
+                "agent_phase": phase,
+                "pi_session_id": self._state.get("sessionId"),
+                "is_streaming": bool(self._state.get("isStreaming", False)),
+            }
+        )
+        ready = {"type": "runner_ready", "pi": self._state}
+        if self.start_idle:
+            ready["start_idle"] = True
+        ready_event = self.journal.append(ready, durable=True)
+        if self.start_idle and phase == "idle":
+            self._last_settled_sequence = ready_event["sequence"]
+        await self._name_agent()
+        if resume_session and self._recovered_unsettled_turn and not self._state.get("isStreaming"):
+            # The previous runner stopped mid-turn. Pi has resumed idle, so
+            # give the dispatcher a durable settlement to drive forward.
+            await self._on_pi_event({"type": "agent_settled", "aborted": True, "source": "runner_recovery"})
+        self._reach_budget()
+        if not self.start_idle:
+            if self._activation_started_at is None:
+                started_at = datetime.fromisoformat(started["recorded_at"])
+                self._unprompted_watchdog = asyncio.create_task(self._watch_unprompted(started_at))
+            elif "max_elapsed_seconds" in self.budget:
+                self._budget_watchdog = asyncio.create_task(self._watch_budget_elapsed())
+        self.control_server = await asyncio.start_unix_server(
+            self._control_client, path=self.control_socket, limit=MAX_COMMAND_BYTES + 1
+        )
+        self.events_server = await asyncio.start_unix_server(
+            self._events_client, path=self.events_socket, limit=MAX_COMMAND_BYTES + 1
+        )
+        self.driver_server = await asyncio.start_unix_server(
+            self._driver_client, path=self.driver_socket, limit=MAX_DRIVER_COMMAND_BYTES
+        )
+        for path in (self.control_socket, self.events_socket, self.driver_socket):
+            os.chmod(path, 0o600)
+        self._arm_idle_compaction()
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -973,6 +1013,32 @@ class RunnerHost:
                     self._arm_idle_compaction()
         return result
 
+    def _write_failure(self, **fields: Any) -> None:
+        initial = self._commands.get(f"initial:{self.activation_id}")
+        marker = self.driver_socket.with_name("failure.json")
+        temporary = marker.with_name(f".failure.{os.getpid()}.json")
+        with temporary.open("w") as stream:
+            json.dump(
+                {
+                    "activation_id": self.activation_id,
+                    "journal_sequence": self.journal.sequence,
+                    "initial_status": initial["status"] if initial else "absent",
+                    "runner_pid": os.getpid(),
+                    **fields,
+                },
+                stream,
+                separators=(",", ":"),
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, marker)
+        directory = os.open(marker.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
     async def _watch_pi_process(self) -> None:
         if not self.rpc:
             return
@@ -981,32 +1047,9 @@ class RunnerHost:
         if self._phase not in {"stopping", "exited"}:
             self._phase = "unknown"
             self._summary["phase"] = "unknown"
-            record = self.journal.append({"type": "pi_process_exited", "return_code": return_code}, durable=True)
-            initial = self._commands.get(f"initial:{self.activation_id}")
-            marker = self.driver_socket.with_name("failure.json")
-            temporary = marker.with_name(f".failure.{os.getpid()}.json")
+            self.journal.append({"type": "pi_process_exited", "return_code": return_code}, durable=True)
             try:
-                with temporary.open("w") as stream:
-                    json.dump(
-                        {
-                            "activation_id": self.activation_id,
-                            "journal_sequence": record["sequence"],
-                            "pi_returncode": return_code,
-                            "initial_status": initial["status"] if initial else "absent",
-                            "runner_pid": os.getpid(),
-                        },
-                        stream,
-                        separators=(",", ":"),
-                    )
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.chmod(temporary, 0o600)
-                os.replace(temporary, marker)
-                directory = os.open(marker.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                self._write_failure(pi_returncode=return_code)
             finally:
                 async with self._event_condition:
                     self._event_condition.notify_all()

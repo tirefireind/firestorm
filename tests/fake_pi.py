@@ -40,11 +40,12 @@ def main():
             },
         }
     )
+    session_file = sys.argv[sys.argv.index("--session") + 1] if "--session" in sys.argv else "/fake/session.jsonl"
     for line in sys.stdin.buffer:
         request = json.loads(line)
         command = request.get("type")
         if command == "get_state":
-            data = {"isStreaming": streaming, "sessionId": "fake-session", "sessionFile": "/fake/session.jsonl"}
+            data = {"isStreaming": streaming, "sessionId": "fake-session", "sessionFile": session_file}
             if name:
                 data["sessionName"] = name
             emit({"id": request["id"], "type": "response", "command": command, "success": True, "data": data})

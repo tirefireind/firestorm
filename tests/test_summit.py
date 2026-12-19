@@ -459,18 +459,28 @@ def test_legacy_retirement_refuses_claimed_open_pull(tmp_path: Path, monkeypatch
     assert "unfinished owned pull request" in call()["blockers"]
 
 
-def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stalled", [False, True], ids=["idle", "summary-timeout"])
+def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path, stalled: bool) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)["job_id"]
     rig.tick(0, rig.make(job))
     [sid] = rig.web.active_conversation_sessions(job)
     rig.web.append_runner_event(sid, {"activation_id": sid, "sequence": 1, "type": "agent_settled"})
-    probing, checked = Event(), Event()
+
+    # Run connection setup before retirement takes the writer lock. Then probe on a
+    # separate connection at the exact point of contention, without waiting for
+    # another thread to open the database or signal the async driver.
+    other = Store(rig.web.path, migrate=False)
+    probed = False
 
     class Driver:
         async def summary(self):
-            probing.set()
-            assert checked.wait(timeout=2)
+            nonlocal probed
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.queue_director_message(job, sid, "racing-input", "New work.")
+            probed = True
+            if stalled:
+                await asyncio.Future()  # the real probe deadline must cancel this
             return {
                 "phase": "running",
                 "agent_phase": "settled",
@@ -479,16 +489,6 @@ def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path) -
                 "active_tools": 0,
                 "pending_messages": False,
             }
-
-    def admit_input():
-        other = Store(rig.web.path, migrate=False)
-        with closing(other.db):
-            assert probing.wait(timeout=5)
-            # This separate connection cannot admit input during the final probe.
-            other.db.execute("PRAGMA busy_timeout = 0")
-            with pytest.raises(sqlite3.OperationalError, match="locked"):
-                other.queue_director_message(job, sid, "racing-input", "New work.")
-            checked.set()
 
     def retire():
         return asyncio.run(
@@ -504,12 +504,17 @@ def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path) -
             )
         )
 
-    with ThreadPoolExecutor() as threads:
-        admission = threads.submit(admit_input)
-        assert retire()["state"] == "done"
-        admission.result(timeout=10)
-    with pytest.raises(ValueError, match="closed"):
-        rig.web.queue_director_message(job, sid, "racing-input", "New work.")
+    with closing(other.db):
+        other.db.execute("PRAGMA busy_timeout = 0")
+        if stalled:
+            with pytest.raises(ValueError, match="live runner could not confirm idleness"):
+                retire()
+            assert other.queue_director_message(job, sid, "racing-input", "New work.")["status"] == "queued"
+        else:
+            assert retire()["state"] == "done"
+            with pytest.raises(ValueError, match="closed"):
+                other.queue_director_message(job, sid, "racing-input", "New work.")
+        assert probed
 
 
 def test_implementer_can_finish_only_its_own_conversation(tmp_path: Path, monkeypatch) -> None:
