@@ -25,6 +25,8 @@ stops, but the conversation stays open and keeps its checkout. Send a message
 to resume the saved Pi session; a watch trigger or requested-changes review
 can also wake it. A checkout that cannot be reopened safely (for example,
 while Git is stopped on a rebase conflict) keeps its runner available.
+The conversation's scrollback includes earlier activations after a wake. To
+inspect just one activation, open it from **Actions → Sessions**.
 
 ### Continue a local Pi session in Firestorm
 

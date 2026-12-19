@@ -2310,6 +2310,14 @@ def _conversation_session(conversation: dict[str, Any], sessions: list[dict[str,
     )
 
 
+def _conversation_history_sessions(session: dict[str, Any], sessions: list[dict[str, Any]]) -> list[str]:
+    """Only the conversation's own goal runners share a transcript, not its other agents."""
+    goal = f"goal:{session['job_id']}"
+    if session["task_ref"] != goal:
+        return [session["id"]]
+    return [s["id"] for s in sessions if s["task_ref"] == goal]
+
+
 async def conversation_view(request: Request) -> HTMLResponse:
     conversation = runtime.store.conversation(request.path_params["conversation_id"])
     if not conversation:
@@ -2327,7 +2335,14 @@ async def conversation_view(request: Request) -> HTMLResponse:
     focused_session = next((s for s in sessions if s["id"] == focus), None)
     session = focused_session or _conversation_session(conversation, sessions)
     job = runtime.store.job(owner)
-    pane = await _session_pane(job, session, question=question_id, focus_event=focus_event) if job and session else None
+    pane = None
+    if job and session:
+        history = None
+        if not focused_session and not focus_event:
+            scope = _conversation_history_sessions(session, sessions)
+            if len(scope) > 1:
+                history = (f"/api/conversations/{quote(conversation['id'], safe='')}/events", scope)
+        pane = await _session_pane(job, session, question=question_id, focus_event=focus_event, history_scope=history)
     nav = navigation(runtime.store, conversation_id=conversation["id"])
     instance = _instance()
     templates = (
@@ -2383,7 +2398,12 @@ async def session_view(request: Request) -> HTMLResponse:
 
 
 async def _session_pane(
-    job: dict[str, Any], session: dict[str, Any], *, question: str | None, focus_event: int | None
+    job: dict[str, Any],
+    session: dict[str, Any],
+    *,
+    question: str | None,
+    focus_event: int | None,
+    history_scope: tuple[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Load the transcript, composer and live status for one inline session pane."""
     session_id = session["id"]
@@ -2409,7 +2429,8 @@ async def _session_pane(
     # A question is a message like any other: its link opens the log where it was asked.
     if focused and focus_event is None:
         focus_event = runtime.store.consultation_event_seq(session_id, focused["id"], focused["revision"])
-    history = runtime.store.console_events_page(session_id, before=focus_event + 1 if focus_event else None)
+    history_url, session_ids = history_scope or (f"/api/sessions/{quote(session_id, safe='')}/events", [session_id])
+    history = runtime.store.console_history_page(session_ids, before=focus_event + 1 if focus_event else None)
     if focus_event and not any(item["seq"] == focus_event for item in history["items"]):
         focus_event, history = None, runtime.store.console_events_page(session_id)
     pending_question = runtime.store.consultation_for_session(session_id)
@@ -2464,6 +2485,7 @@ async def _session_pane(
             session_id if runtime.store.conversation_for_job(job["id"]) else session["agent_name"] or session_id,
         ),
         "events": history["items"],
+        "history_url": history_url,
         "next_before": history["next_before"],
         "has_earlier": history["has_earlier"],
         "latest_seq": history["latest_seq"],
@@ -2520,6 +2542,27 @@ async def delete_session_label(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def _history_before(raw_before: str | None) -> int | None:
+    before = int(raw_before) if raw_before is not None else None
+    if before is not None and not 1 <= before < 2**63:
+        raise ValueError("before must be a positive event sequence")
+    return before
+
+
+async def conversation_events(request: Request) -> JSONResponse:
+    conversation = runtime.store.conversation(request.path_params["conversation_id"])
+    if not conversation:
+        return JSONResponse({"error": "conversation not found"}, status_code=404)
+    try:
+        before = _history_before(request.query_params.get("before"))
+    except ValueError:
+        return JSONResponse({"error": "before must be a positive event sequence"}, status_code=400)
+    sessions = runtime.store.sessions(conversation["job_id"])
+    session = _conversation_session(conversation, sessions)
+    scope = _conversation_history_sessions(session, sessions) if session else []
+    return JSONResponse(runtime.store.console_history_page(scope, before=before))
+
+
 async def session_events(request: Request) -> JSONResponse:
     session_id = request.path_params["session_id"]
     if not runtime.store.session(session_id):
@@ -2539,9 +2582,7 @@ async def session_events(request: Request) -> JSONResponse:
         items = runtime.store.console_events_after(session_id, after, limit=page_size + 1)
         return JSONResponse({"items": items[:page_size], "has_more": len(items) > page_size})
     try:
-        before = int(raw_before) if raw_before is not None else None
-        if before is not None and not 1 <= before < 2**63:
-            raise ValueError
+        before = _history_before(raw_before)
     except ValueError:
         return JSONResponse({"error": "before must be a positive event sequence"}, status_code=400)
     return JSONResponse(runtime.store.console_events_page(session_id, before=before))
@@ -3330,6 +3371,7 @@ app = Starlette(
         Route("/jobs/{job_id}/workflow", workflow_view),
         Route("/jobs/{job_id}/activations/{activation_id}", activation_view),
         Route("/conversations/{conversation_id}", conversation_view),
+        Route("/api/conversations/{conversation_id}/events", conversation_events),
         Route("/api/conversations/{conversation_id}/wakes", conversation_wakes),
         Route("/sessions/{session_id}", session_view),
         Route("/api/sessions/{session_id}/context-usage", session_context_usage),

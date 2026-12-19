@@ -1161,7 +1161,17 @@ class Store:
         limit: int = HISTORY_CHUNK_SIZE,
         min_displayable: int = HISTORY_MIN_DISPLAYABLE,
     ) -> dict[str, Any]:
-        """Read a bounded window of history, returning only events the console can render.
+        return self.console_history_page([session_id], before=before, limit=limit, min_displayable=min_displayable)
+
+    def console_history_page(
+        self,
+        session_ids: list[str],
+        *,
+        before: int | None = None,
+        limit: int = HISTORY_CHUNK_SIZE,
+        min_displayable: int = HISTORY_MIN_DISPLAYABLE,
+    ) -> dict[str, Any]:
+        """Read a bounded window of displayable history ordered by the global event sequence.
 
         The exclusive backfill cursor can cross suppressed rows but never a renderable event.
         The forward cursor covers the newest raw row even if it wasn't sent to the console.
@@ -1171,6 +1181,7 @@ class Store:
         ):
             raise ValueError("invalid session history cursor or page size")
         through = min(before - 1, 2**63 - 1) if before is not None else 2**63 - 1
+        scope = json.dumps(session_ids)
         remaining = HISTORY_SCAN_CAP
         items: list[dict[str, Any]] = []
         latest_seq = 0
@@ -1178,11 +1189,11 @@ class Store:
 
         while remaining:
             chunk_size = min(limit, remaining)
-            window = self.q.console_history_window(session_id=session_id, through=through, chunk_size=chunk_size)
+            window = self.q.console_history_window(session_ids=scope, through=through, chunk_size=chunk_size)
             if not window.scanned:
                 break
             latest_seq = latest_seq or window.newest
-            rows = self.q.console_events_page(session_id=session_id, oldest=window.oldest, newest=window.newest)
+            rows = self.q.console_events_page(session_ids=scope, oldest=window.oldest, newest=window.newest)
             for row in rows:
                 event = self._console_event(asdict(row))
                 if not _history_event_is_displayable(event):
@@ -1198,7 +1209,7 @@ class Store:
             through = window.oldest - 1
         else:
             # At the cap, only test whether any raw history remains, without reading its bodies.
-            if self.q.console_history_window(session_id=session_id, through=through, chunk_size=1).scanned:
+            if self.q.console_history_window(session_ids=scope, through=through, chunk_size=1).scanned:
                 next_before = through + 1
 
         items.reverse()

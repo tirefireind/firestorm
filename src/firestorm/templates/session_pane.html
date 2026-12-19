@@ -445,15 +445,16 @@ function markdown(el) {
 function messageText(message){if(typeof message==='string')return message;if(!message)return '';if(typeof message.content==='string')return message.content;if(Array.isArray(message.content))return message.content.map(part=>part.type==='text'?part.text||'':part.type==='image'?'[image attachment]':'').filter(Boolean).join('\n\n');return ''}
 function collapsedEvent(label,detail){const node=document.createElement('details');node.className='event-status tool-event';const summary=document.createElement('summary');summary.textContent=label;const output=document.createElement('pre');output.textContent=detail;node.append(summary,output);return node}
 const conversationLink={{ session_pane.permalink|tojson }},activationId={{ session_pane.session['id']|tojson }},focusEvent={{ session_pane.focus_event|tojson }};
-function permalink(seq){
+function permalink(event){
   const url=new URL(conversationLink,location.origin);
-  url.searchParams.set('event',String(seq));
+  if(event.session_id&&event.session_id!==activationId)url.searchParams.set('session',event.session_id);
+  url.searchParams.set('event',String(event.seq));
   return url.pathname+url.search;
 }
 function stamp(e){
- const link=document.createElement('a'),when=e?.recorded_at?new Date(e.recorded_at):null;link.className='msg-stamp';link.href=permalink(e.seq);
+ const link=document.createElement('a'),when=e?.recorded_at?new Date(e.recorded_at):null;link.className='msg-stamp';link.href=permalink(e);
  link.textContent=when&&!isNaN(when)?when.toLocaleString(undefined,{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):`#${e.seq}`;
- link.title=`${when&&!isNaN(when)?when.toISOString():''} · link to this message · point read: /api/sessions/${activationId}/events/${e.seq}`;
+ link.title=`${when&&!isNaN(when)?when.toISOString():''} · link to this message · point read: /api/sessions/${encodeURIComponent(e.session_id||activationId)}/events/${e.seq}`;
  return link}
 let holdFocus=false;
 function keepFocus(){const linked=focusEvent&&document.getElementById(`event-${focusEvent}`);if(linked)box.scrollTop=Math.max(0,linked.offsetTop-56);updateJump()}  // below the jump button
@@ -549,7 +550,7 @@ async function loadHistory(openAtBottom=false){
  loadEarlier.textContent='Loading earlier events…';
  try{
    while(oldest!==null){
-     const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events?before=${oldest}`);
+     const response=await fetch({{ session_pane.history_url|tojson }}+`?before=${oldest}`);
      if(!response.ok)throw new Error('history unavailable');
      const page=await response.json();
      const next=page.next_before;
@@ -580,7 +581,8 @@ box.addEventListener('scroll',updateJump,{passive:true});
 const atTop=()=>box.scrollTop<=threshold&&!loadEarlier.hidden&&!loadEarlier.disabled;
 box.addEventListener('scroll',()=>{const rising=box.scrollTop<lastTop;lastTop=box.scrollTop;if(rising&&atTop())loadEarlier.click()},{passive:true});
 box.addEventListener('wheel',event=>{if(event.deltaY<0&&atTop())loadEarlier.click()},{passive:true});
-// A history scan can contain no displayable entries; resume from its newest raw sequence then.
+// Sequence numbers are global: the newest rendered row is a valid cutoff even if it belongs
+// to an earlier activation. If no rows were rendered, resume from the newest raw sequence.
 let last=initialEvents.at(-1)?.seq??{{ session_pane.latest_seq }};
 function appendNewEvent(event){
  const seq=Number(event.seq);

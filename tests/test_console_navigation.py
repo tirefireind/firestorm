@@ -1536,7 +1536,7 @@ def test_conversation_masthead_groups_secondary_actions(console, tmp_path: Path,
     assert '<div id="tools-mode" class="tools-mode" role="group" aria-label="Tool calls"' in primary
     assert "<summary>Actions</summary>" in actions
     assert 'id="conversation-promote"' in actions and "Promote to storm" in actions
-    assert "<h2>Sessions</h2>" in actions and "Latest session" in actions
+    assert "<h2>Sessions</h2>" in actions and "Full conversation" in actions
     assert f'href="{url}?session=previous-runner"' in actions
     assert actions.count("</details>") == 1
     assert 'id="fork-conversation"' in actions and 'id="fork-conversation"' not in primary
@@ -1657,6 +1657,52 @@ def test_sidebar_fragment_tracks_agent_and_storm_lifecycle(console, tmp_path: Pa
     closed = fragment({"conversation": conversation})
     assert link + current in closed and b'activity-done" data-connected="false"' in closed
     assert b"sidebar-conversation inactive" in fragment()
+
+
+def test_conversation_history_backfills_across_goal_runners_without_other_agents(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "history_repo", default="trunk")))
+    made = create_agent(store, task="Keep the history", mode="implementer")
+    owner = made["job_id"]
+    expected = []
+    for session_id, size in (("first", 29), ("second", 28), ("current", 27)):
+        store.register_activation(
+            activation_id=session_id, job_id=owner, role="implementer", task_ref=f"goal:{owner}", tasking="Chat"
+        )
+        for i in range(size):
+            event = store.append(session_id, owner, "message_end", {"message": {"role": "user", "content": str(i)}})
+            expected.append(event["seq"])
+        if session_id != "current":
+            store.set_session_status(session_id, "archived")
+    store.register_activation(
+        activation_id="helper", job_id=owner, role="implementer", task_ref="task:1", tasking="Other transcript"
+    )
+    store.append("helper", owner, "message_end", {"message": {"role": "assistant", "content": "Do not stitch"}})
+    store.set_session_status("helper", "archived")
+
+    conversation = made["conversation_id"]
+    path = f"/api/conversations/{conversation}/events"
+    page = _get(app.conversation_view, made["url"], {}, conversation_id=conversation)
+    assert path.encode() in page.body
+    cursor = int(re.search(rb"let oldest=(\d+)", page.body)[1])
+    shown = [event["seq"] for event in _initial_events(page)]
+    assert shown == expected[-25:]
+    with TestClient(Starlette(routes=app.app.routes)) as client:
+        while cursor is not None:
+            response = client.get(path, params={"before": cursor})
+            assert response.status_code == 200
+            history = response.json()
+            shown[:0] = [event["seq"] for event in history["items"]]
+            next_cursor = history["next_before"]
+            assert next_cursor is None or next_cursor < cursor
+            cursor = next_cursor
+        assert shown == expected
+
+        focus = client.get(made["url"], params={"session": "current"})
+        assert "/api/sessions/current/events" in focus.text and path not in focus.text
+        single = client.get("/api/sessions/current/events", params={"before": shown[-25]})
+        assert [event["seq"] for event in single.json()["items"]] == expected[-27:-25]
 
 
 def test_loose_conversation_keeps_its_bookmarks_after_its_runner_changes(console, tmp_path: Path) -> None:
