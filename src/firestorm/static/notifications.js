@@ -40,8 +40,12 @@
   const list = document.createElement('div');
   list.className = 'notification-list';
   panel.append(heading, list);
-  anchor.append(toggle, panel);
+  anchor.append(toggle);
   nav.append(anchor);
+  // Beside the gear's sheet, not inside the header: a sheet hangs from the window (sheets.js), wherever its button
+  // is moved to (the header on a desktop, the phone's top bar).
+  const gearSheet = document.querySelector('.page-sheet');
+  if (gearSheet) gearSheet.after(panel); else document.body.append(panel);
 
   const announcement = document.createElement('p');
   announcement.className = 'visually-hidden';

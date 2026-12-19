@@ -25,6 +25,7 @@ SELECT
     c.created_at,
     j.title,
     j.title_pinned,
+    j.star_order,
     j.state,
     j.parent_job_id
 FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id
@@ -41,6 +42,7 @@ SELECT
     c.created_at,
     j.title,
     j.title_pinned,
+    j.star_order,
     j.state,
     j.parent_job_id
 FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id
@@ -57,6 +59,7 @@ SELECT
     c.created_at,
     j.title,
     j.title_pinned,
+    j.star_order,
     j.state,
     j.parent_job_id
 FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id

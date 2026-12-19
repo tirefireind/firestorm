@@ -8,6 +8,8 @@ CREATE TABLE job (
     project TEXT, project_forge TEXT,
     parent_job_id TEXT,
     title_pinned INTEGER NOT NULL DEFAULT 0,
+    -- Its place in the sidebar's Starred section, in the order the director starred them; NULL when unstarred.
+    star_order INTEGER,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     state_changed_at TEXT,
     worktree_collected_at TEXT

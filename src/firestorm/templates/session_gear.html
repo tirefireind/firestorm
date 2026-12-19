@@ -1,0 +1,18 @@
+{#- The top of the gear, the row nearest the tap that opened it: what is most often wanted of a storm or a chat.
+    Star keeps it in the sidebar's Starred section; Rename… puts the gear away and asks for a name in a dialog,
+    a name automatic retitles then leave alone. -#}
+<div class="session-gear" data-page-control data-gear-order="10" role="group" aria-label="Star or rename">
+  <button type="button" class="star-toggle" data-job-id="{{ star_job['id'] }}" aria-pressed="{{ 'true' if star_job['star_order'] else 'false' }}">{{ '★ Starred' if star_job['star_order'] else '☆ Star' }}</button>
+  <button type="button" class="rename-open" aria-haspopup="dialog" aria-controls="rename-dialog">Rename…</button>
+</div>
+<dialog class="rename-dialog" id="rename-dialog" aria-labelledby="rename-dialog-title">
+  <form class="name-control">
+    <h2 id="rename-dialog-title">Rename</h2>
+    <input type="text" name="rename" autocomplete="off" autocapitalize="sentences" value="{{ star_job['title'] }}" maxlength="120" required aria-label="New name for this session" data-job-id="{{ star_job['id'] }}">
+    <p class="name-status" role="status"></p>
+    <div class="rename-actions">
+      <button type="button" class="rename-cancel">Cancel</button>
+      <button type="submit" class="rename-save">Rename</button>
+    </div>
+  </form>
+</dialog>

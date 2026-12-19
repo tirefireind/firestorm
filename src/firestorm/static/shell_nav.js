@@ -94,13 +94,15 @@
     const bell = document.querySelector('.pane-head .notification-anchor');
     if (bell && phone.matches) move(bell, sidebar, sidebar.querySelector('.sidebar-new'));
     else if (bell && head) move(bell, head);
-    // The header's controls, and anything else a page marks for the gear (a storm's Pause/Stop).
-    // An open chat's own groups come first (data-page-control="first"), in page order, then the page's.
+    // The header's controls, and anything else a page marks for the gear (a storm's Pause/Stop), by how often
+    // they are wanted: a group's data-gear-order, lowest first, nearest the gear. The most used sit where the
+    // tap that opened the menu was; the rare and the destructive sink to the bottom. Ties keep page order.
+    const order = node => Number(node.dataset.gearOrder || (node.dataset.pageControl === 'first' ? 20 : 50));
     const controls = [
       ...[...document.querySelectorAll('.pane-head .masthead-nav')]
         .filter(nav => nav.children.length && !nav.matches('.storm-tabs')),
       ...document.querySelectorAll('.pane [data-page-control]'),
-    ].sort((a, b) => (b.dataset.pageControl === 'first') - (a.dataset.pageControl === 'first'));
+    ].sort((a, b) => order(a) - order(b));
     for (const node of controls) move(node, sheet);
     gear.hidden = !controls.length;
     if (controls.length && head && !phone.matches) move(gear, head, bell?.parentNode === head ? bell : null);

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from contextlib import closing
 from datetime import UTC, datetime
@@ -101,7 +102,7 @@ def _assert_inline_session(page: str, session: str) -> None:
     for element_id in ("events", "composer", "tools-mode", "reply", "attachment-files", "context-ring", "live-state"):
         assert len(re.findall(rf'<[^>]+\sid="{element_id}"', page)) == 1
     assert f'data-slash-url="/api/commands?session_id={session}"' in page
-    assert 'src="/app/slash_complete.js"' in page
+    assert 'src="/app/slash_complete.js?v=' in page
     assert f"/ws/sessions/{session}?after=" in page
 
 
@@ -158,7 +159,7 @@ def test_home_lists_pending_questions_across_projects_under_the_prompt(console, 
     questions = page[section : page.index("</section>", section)]
     assert page.index("</form>", start) < section
     assert "data-slash-url=" not in page
-    assert 'src="/app/slash_complete.js"' not in page
+    assert 'src="/app/slash_complete.js' not in page
     assert f'href="{made["url"]}?session={session}&amp;question={question}"' in questions
     assert f'href="/jobs/demo-job?session=buer-001&amp;question={storm_question}"' in questions
     assert "Choose the &lt;adapter&gt;" in questions and "Adapter contract" in questions
@@ -485,11 +486,15 @@ def test_storm_renders_the_session_inline_with_its_controls_for_the_gear(console
     app, _runtime, _question = console
     page = _get(app.job_view, "/jobs/demo-job", {"session": "buer-001"}, job_id="demo-job").body.decode()
     header = page.split('<div class="chat-head">', 1)[1].split('<p id="close-chat-status"', 1)[0]
-    # The chat's title alone over the log; its controls are gear sections, Details and Close first.
-    first = header.split('<div class="chat-controls" data-page-control="first"', 1)[1].split("</div>", 1)[0]
-    assert 'aria-controls="drawer">Details</button>' in first
-    assert '<button id="close-chat" class="chat-close" type="button">Close chat</button>' in first
-    tools = header.split('<div class="chat-tools" data-page-control="first" data-gear-title="Tool calls">', 1)[1]
+    # The chat's title alone over the log; its controls are gear sections: Details and the tool calls near the top,
+    # Close chat last, far from the tap that opened the gear.
+    controls_start = '<div class="chat-controls" data-page-control data-gear-order="20"'
+    first = header.split(controls_start, 1)[1].split("</div>", 1)[0]
+    assert 'aria-controls="drawer">Details</button>' in first and "close-chat" not in first
+    end = header.split('<div class="chat-end" data-page-control data-gear-order="90"', 1)[1].split("</div>", 1)[0]
+    assert '<button id="close-chat" class="chat-close gear-danger" type="button">Close chat</button>' in end
+    tools_start = '<div class="chat-tools" data-page-control data-gear-order="20" data-gear-title="Tool calls">'
+    tools = header.split(tools_start, 1)[1]
     assert re.findall(r'data-mode="(\w+)" aria-pressed="(\w+)">', tools.split("</div>", 1)[0]) == [
         ("hidden", "false"), ("count", "true"), ("shown", "false"),
     ]
@@ -1151,6 +1156,126 @@ def test_project_sidebar_opens_storms_and_conversations_directly(console, tmp_pa
     assert b'id="conversation-storm"' not in attached.body
 
 
+def test_storm_gear_lets_its_buttons_say_its_state(console) -> None:
+    app, runtime, _question = console
+    page = _get(app.job_view, "/jobs/demo-job", {}, job_id="demo-job").body.decode()
+    start = page.index('<div class="storm-controls"')
+    controls = page[start : page.index("</div>", start)]
+    # Ⅱ Pause already says it is running: no "Storm running" note under the buttons.
+    assert ">Ⅱ Pause</button>" in controls
+    assert "Storm running" not in controls and "storm-state" not in controls
+    assert '<span id="storm-status" class="muted" role="status"></span>' in controls
+
+
+def test_a_send_that_fails_unexpectedly_still_answers_in_json(console, monkeypatch) -> None:
+    """The composer shows a send's error text: a busy store or an unexpected failure must not answer with a bare
+    text 500 the composer cannot read."""
+    app, runtime, _question = console
+    body = {"message": "can `$(op)` for these values", "idempotency_key": "k1"}
+
+    async def locked(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(runtime, "message", locked)
+    busy = _post(app.send_message, "/api/sessions/buer-001/messages", body, session_id="buer-001")
+    assert busy.status_code == 503
+    assert json.loads(busy.body) == {"error": "Could not record the message, try again: database is locked"}
+
+    async def broken(*_args):
+        raise RuntimeError("runner went away")
+
+    monkeypatch.setattr(runtime, "message", broken)
+    failed = _post(app.send_message, "/api/sessions/buer-001/messages", body, session_id="buer-001")
+    assert failed.status_code == 500
+    assert json.loads(failed.body) == {"error": "Sending failed: RuntimeError: runner went away"}
+
+
+def test_starred_storms_and_chats_head_the_sidebar(console, tmp_path: Path, monkeypatch) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "star_repo")))
+    chat = create_agent(store, task="Explore the adapter", mode="implementer")
+    storm = create_agent(store, task="Ship the adapter", mode="prime")["job_id"]
+    monkeypatch.setattr(app, "_instance", lambda: tmp_path)
+    monkeypatch.setattr(app, "available_templates", lambda *_args, **_kwargs: [])
+
+    # Nothing starred: no section, and each page's gear offers the star.
+    assert "sidebar-starred" not in _sidebar(app)
+    chat_page = _get(app.conversation_view, chat["url"], {}, conversation_id=chat["conversation_id"]).body.decode()
+    assert f'data-job-id="{chat["job_id"]}" aria-pressed="false">☆ Star</button>' in chat_page
+    storm_page = _get(app.job_view, f"/jobs/{storm}", {}, job_id=storm).body.decode()
+    assert f'data-job-id="{storm}" aria-pressed="false">☆ Star</button>' in storm_page
+    # Star is the gear's first row, nearest the tap that opened it.
+    assert '<div class="session-gear" data-page-control data-gear-order="10" role="group"' in storm_page
+
+    before = store.sidebar_entries()
+    updated = {row["id"]: row["updated_at"] for row in store.jobs(include_conversations=True)}
+    for job in (storm, chat["job_id"], "demo-job"):
+        response = _post(app.star_job, f"/api/jobs/{job}/star", {"starred": True}, job_id=job)
+        assert response.status_code == 200 and json.loads(response.body) == {"ok": True, "starred": True}
+    # Open tabs hear of it, and a star is no activity: the jobs keep their places.
+    assert store.sidebar_entries() != before
+    assert {row["id"]: row["updated_at"] for row in store.jobs(include_conversations=True)} == updated
+
+    html = _sidebar(app)
+    starred = html[html.index('<section class="sidebar-project sidebar-starred open"') : html.index("</section>")]
+    assert html.index("sidebar-starred") < html.index('data-project="arrdem/source"')
+    links = re.findall(r'href="([^"]+)"', starred)
+    assert set(links) == {f"/jobs/{storm}", f"/conversations/{chat['conversation_id']}", "/jobs/demo-job"}
+    # Each starred row says which project it is from, in its visible text, not only a tooltip; the project trees
+    # still list them too.
+    assert '<span class="flow-context">arrdem/source · Implementer</span>' in starred
+    assert f'data-job-id="{chat["job_id"]}"' in starred
+    assert html.count(f'href="/conversations/{chat["conversation_id"]}"') == 2
+    chat_page = _get(app.conversation_view, chat["url"], {}, conversation_id=chat["conversation_id"]).body.decode()
+    assert 'aria-pressed="true">★ Starred</button>' in chat_page
+
+    # In the order they were starred; starring again keeps the first star's place; unstarring takes it out.
+    order = [item["job_id"] for item in navigation(store)["starred"]]
+    assert order == [storm, chat["job_id"], "demo-job"]
+    _post(app.star_job, f"/api/jobs/{storm}/star", {"starred": True}, job_id=storm)
+    assert [item["job_id"] for item in navigation(store)["starred"]] == order
+    _post(app.star_job, f"/api/jobs/{storm}/star", {"starred": False}, job_id=storm)
+    assert [item["job_id"] for item in navigation(store)["starred"]] == [j for j in order if j != storm]
+
+    assert _post(app.star_job, "/api/jobs/x/star", {"starred": "yes"}, job_id=storm).status_code == 400
+    assert _post(app.star_job, "/api/jobs/nope/star", {"starred": True}, job_id="nope").status_code == 404
+
+
+def test_the_director_renames_storms_and_chats_from_the_gear(console, tmp_path: Path, monkeypatch) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "rename_repo")))
+    chat = create_agent(store, task="Explore the adapter", mode="implementer")
+    storm = create_agent(store, task="Ship the adapter", mode="prime")["job_id"]
+    monkeypatch.setattr(app, "_instance", lambda: tmp_path)
+    monkeypatch.setattr(app, "available_templates", lambda *_args, **_kwargs: [])
+
+    storm_page = _get(app.job_view, f"/jobs/{storm}", {}, job_id=storm).body.decode()
+    # Rename… is a button beside Star; the name is asked for in a dialog, not a field in the gear.
+    rename = '<button type="button" class="rename-open" aria-haspopup="dialog" aria-controls="rename-dialog">'
+    assert rename + "Rename…</button>" in storm_page
+    assert '<dialog class="rename-dialog" id="rename-dialog" aria-labelledby="rename-dialog-title">' in storm_page
+    assert "data-page-control" not in storm_page.split('<dialog class="rename-dialog"', 1)[1].split("</dialog>", 1)[0]
+    assert f'value="Ship the adapter" maxlength="120" required aria-label="New name for this session" data-job-id="{storm}">' in storm_page
+    chat_page = _get(app.conversation_view, chat["url"], {}, conversation_id=chat["conversation_id"]).body.decode()
+    assert f'aria-label="New name for this session" data-job-id="{chat["job_id"]}">' in chat_page
+
+    for job, name in ((storm, "  Adapter   rollout "), (chat["job_id"], "Adapter spike")):
+        response = _post(app.rename_job, f"/api/jobs/{job}/title", {"title": name}, job_id=job)
+        assert response.status_code == 200
+        assert json.loads(response.body) == {"ok": True, "title": " ".join(name.split())}
+    # The director's name sticks: automatic retitling leaves it alone, and the sidebar shows it.
+    assert not store.set_job_title(storm, "Something the prime decided")
+    assert store.job(storm)["title"] == "Adapter rollout"
+    assert store.conversation(chat["conversation_id"])["title_pinned"]
+    sidebar = _sidebar(app)
+    assert ">Adapter rollout</span>" in sidebar and ">Adapter spike</span>" in sidebar
+
+    assert _post(app.rename_job, f"/api/jobs/{storm}/title", {"title": "   "}, job_id=storm).status_code == 400
+    assert _post(app.rename_job, "/api/jobs/nope/title", {"title": "Name"}, job_id="nope").status_code == 404
+
+
 class _SidebarMarkup(HTMLParser):
     """Parse the fragment into a tree, also used by the sidebar JavaScript fixture."""
 
@@ -1503,26 +1628,54 @@ def test_conversation_loads_with_an_unresponsive_runner(console, tmp_path: Path,
     assert _initial_events(page)[-1]["message"] == message
 
 
-def test_conversation_masthead_groups_secondary_actions(console, tmp_path: Path, monkeypatch) -> None:
+def _arranged_gear(page: str) -> list[str]:
+    """The page's gear groups in the order shell_nav.js puts them in the gear's sheet (tests/gear_order.mjs)."""
+    groups = [
+        {
+            "className": re.search(r'class="([^"]*)"', tag).group(1),
+            "attrs": dict(re.findall(r'(data-[\w-]+)(?:="([^"]*)")?', tag)),
+        }
+        for tag in re.findall(r"<(?:div|form|section)\b[^>]*\bdata-page-control\b[^>]*>", page)
+    ]
+    result = subprocess.run(
+        [os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("gear_order.mjs"))],
+        input=json.dumps(groups),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def test_conversation_gear_is_ordered_by_use(console, tmp_path: Path, monkeypatch) -> None:
     app, runtime, _question = console
     store = runtime.store
     store.add_project(path=str(_checkout(tmp_path / "conversation_repo")))
     made = create_agent(store, task="Explore the adapter", mode="implementer")
     conversation, owner, url = made["conversation_id"], made["job_id"], made["url"]
 
+    pages: dict[str, str] = {}
+
     def masthead(query: dict[str, str]) -> str:
         response = _get(app.conversation_view, url, query, conversation_id=conversation)
         assert response.status_code == 200
-        header = response.body.decode().split('<header class="masthead pane-head">', 1)[1].split("</header>", 1)[0]
+        page = response.body.decode()
+        header = page.split('<header class="masthead pane-head">', 1)[1].split("</header>", 1)[0]
         assert '<h1 class="masthead-title">Explore the adapter</h1>' in header
-        assert '<nav class="masthead-nav"' in header and "conversation-state" not in header
+        assert "conversation-state" not in header and "<nav" not in header
+        pages[header] = page
         return header
+
+    def gear(header: str) -> list[str]:
+        """The gear's groups, top to bottom, as shell_nav.js arranges the page that header came from."""
+        return _arranged_gear(pages[header])
 
     monkeypatch.setattr(app, "_instance", lambda: None)
     queued = masthead({})
-    assert "End chat" in queued and 'id="fork-conversation"' in queued
-    assert "conversation-promote" not in queued and "<h2>Sessions</h2>" not in queued
-    assert 'id="tools-mode"' not in queued
+    # Star and Rename… first, nearest the tap that opened the gear; End chat last, far from it.
+    assert gear(queued) == ["session-gear", "chat-actions", "chat-end"]
+    assert 'id="close-conversation" class="gear-danger"' in queued.split('class="chat-end"', 1)[1]
+    assert 'id="tools-mode"' not in queued and "conversation-promote" not in queued
 
     for session in ("previous-runner", "current-runner"):
         store.register_activation(
@@ -1531,15 +1684,19 @@ def test_conversation_masthead_groups_secondary_actions(console, tmp_path: Path,
     monkeypatch.setattr(app, "_instance", lambda: tmp_path)
     monkeypatch.setattr(app, "available_templates", lambda *_a, **_kw: [{"name": "prime", "scope": "global"}])
     focused = masthead({"session": "current-runner"})
-    primary, actions = focused.split('<details class="conversation-actions">', 1)
-    assert "End chat" in primary and "conversation-promote" not in primary
-    assert '<div id="tools-mode" class="tools-mode" role="group" aria-label="Tool calls"' in primary
-    assert "<summary>Actions</summary>" in actions
-    assert 'id="conversation-promote"' in actions and "Promote to storm" in actions
-    assert "<h2>Sessions</h2>" in actions and "Full conversation" in actions
-    assert f'href="{url}?session=previous-runner"' in actions
-    assert actions.count("</details>") == 1
-    assert 'id="fork-conversation"' in actions and 'id="fork-conversation"' not in primary
+    # Each is its own titled group, no menu in the menu: tool calls, promotion, then the rarely used fork and past
+    # sessions, and End chat.
+    assert gear(focused) == [
+        "session-gear",
+        "chat-tools",
+        "conversation-promote",
+        "chat-actions",
+        "chat-sessions",
+        "chat-end",
+    ]
+    assert "<details" not in focused and "<summary>Actions</summary>" not in focused
+    assert 'data-gear-title="Promote to storm"' in focused and 'data-gear-title="Past sessions"' in focused
+    assert "Full conversation" in focused and f'href="{url}?session=previous-runner"' in focused
     with monkeypatch.context() as fork_ui:
         fork_ui.setattr(store, "fork_metadata", lambda job: {"parent_job_id": "parent"} if job == owner else {})
         forked = masthead({"session": "current-runner"})
@@ -1549,8 +1706,9 @@ def test_conversation_masthead_groups_secondary_actions(console, tmp_path: Path,
 
     store.close_conversation(conversation)
     closed = masthead({})
-    assert "Reopen" in closed and "End chat" not in closed
-    assert "<h2>Sessions</h2>" in closed and "conversation-promote" not in closed
+    # A closed chat's first thing is Reopen.
+    assert gear(closed)[:2] == ["session-gear", "chat-end"] and "Reopen" in closed and "End chat" not in closed
+    assert 'data-gear-title="Past sessions"' in closed and "conversation-promote" not in closed
 
 
 @pytest.mark.parametrize(

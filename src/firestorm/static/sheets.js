@@ -2,7 +2,7 @@
 // controls: one open at a time; its button's aria-expanded follows it; Escape (focus back to the
 // button), a tap outside it or a link inside it puts it away; while one is open <html> carries
 // .sheet-open (the stylesheet dims the page behind it on a phone), --sheet-top, the edge it hangs
-// from (the bottom of the phone top bar if its button lives there, else of the button), and
+// from (the bottom of the phone top bar or the page header its button lives in, else of the button), and
 // --sheet-right, the gap from its button's right edge to the window's, to line a dropdown up with.
 //
 //   const sheet = FirestormSheet.attach(button, panel);   // panel starts hidden
@@ -14,7 +14,9 @@
   let current = null;
 
   function hang(entry) {
-    const edge = entry.toggle.closest('.sidebar') || entry.toggle;
+    // The phone's top bar, or the page header the button sits in, so a sheet hangs below the header's rule rather
+    // than over it; a button elsewhere is its own edge.
+    const edge = entry.toggle.closest('.sidebar, .pane-head') || entry.toggle;
     root.style.setProperty('--sheet-top', `${Math.round(edge.getBoundingClientRect().bottom)}px`);
     const right = root.clientWidth - entry.toggle.getBoundingClientRect().right;
     root.style.setProperty('--sheet-right', `${Math.max(8, Math.round(right))}px`);

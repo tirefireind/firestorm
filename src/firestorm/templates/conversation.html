@@ -1,42 +1,46 @@
 {% extends "shell.html" %}
 {% block title %}{{ conversation['title'] }} · Firestorm{% endblock %}
 {% block head %}{% if session_pane %}{% include "session_assets.html" %}{% endif %}{% endblock %}
+{% block session_gear %}{% set star_job = {'id': conversation['job_id'], 'title': conversation['title'], 'star_order': conversation['star_order']} %}{% include "session_gear.html" %}{% endblock %}
 {% block head_title %}
 <h1 class="masthead-title">{{ conversation['title'] }}</h1>
-<nav class="masthead-nav" aria-label="Conversation controls">
-  {% if session_pane %}{% include "session_tools.html" %}{% endif %}
-  {% if not closed %}<button type="button" id="close-conversation" title="End this conversation and return home">End chat</button>{% else %}<button type="button" id="reopen-conversation" title="Reopen this conversation">Reopen</button>{% endif %}
-  <details class="conversation-actions">
-    <summary>Actions</summary>
-    <div class="conversation-actions-panel">
-      <button type="button" id="fork-conversation"{% if text_only %} disabled title="Text-only conversations cannot be forked"{% elif fork %} disabled title="Nested forks are unavailable until Git snapshot operations are isolated"{% endif %}>Fork into chat</button>
-      {% if not closed and templates and not fork and not text_only %}
-      <form id="conversation-promote" class="conversation-promote">
-        <label for="promote-template">Promote to storm</label>
-        <div class="conversation-promote-controls">
-          <select id="promote-template" name="template">
-            {% for tpl in templates %}
-            <option value="{{ tpl['name'] }}">{{ tpl['name'] }} ({{ tpl['scope'] }})</option>
-            {% endfor %}
-          </select>
-          <button type="submit">Promote</button>
-        </div>
-      </form>
-      {% endif %}
-      {% if history or focused_session %}
-      <section aria-label="Session history">
-        <h2>Sessions</h2>
-        <ul>
-          {% if focused_session %}<li><a href="/conversations/{{ conversation['id']|urlencode }}">Full conversation</a></li>{% endif %}
-          {% for activation in history %}<li>
-            <a href="/conversations/{{ conversation['id']|urlencode }}?{{ {'session': activation['id']}|urlencode }}">{{ activation['started_at'] }} · {{ activation['status'] }}</a>
-          </li>{% endfor %}
-        </ul>
-      </section>
-      {% endif %}
-    </div>
-  </details>
-</nav>
+{#- The chat's gear, by how often each is wanted (data-gear-order, shell_nav.js): Star and Rename… are first (10,
+    session_gear.html), then how tool calls show, promotion, the rarely used fork and past sessions, and last, far
+    from the tap that opened the menu, End chat. A closed chat's Reopen is its first thing instead. -#}
+{% if closed %}
+<div class="chat-end" data-page-control data-gear-order="15" role="group" aria-label="Reopen">
+  <button type="button" id="reopen-conversation" title="Reopen this conversation">Reopen</button>
+</div>
+{% endif %}
+{% if session_pane %}<div class="chat-tools" data-page-control data-gear-order="20" data-gear-title="Tool calls">{% include "session_tools.html" %}</div>{% endif %}
+{% if not closed and templates and not fork and not text_only %}
+<form id="conversation-promote" class="conversation-promote" data-page-control data-gear-order="40" data-gear-title="Promote to storm">
+  <select id="promote-template" name="template" aria-label="Storm template">
+    {% for tpl in templates %}
+    <option value="{{ tpl['name'] }}">{{ tpl['name'] }} ({{ tpl['scope'] }})</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Promote</button>
+</form>
+{% endif %}
+<div class="chat-actions" data-page-control data-gear-order="60" data-gear-title="Fork">
+  <button type="button" id="fork-conversation"{% if text_only %} disabled title="Text-only conversations cannot be forked"{% elif fork %} disabled title="Nested forks are unavailable until Git snapshot operations are isolated"{% endif %}>Fork into chat</button>
+</div>
+{% if history or focused_session %}
+<section class="chat-sessions" data-page-control data-gear-order="70" data-gear-title="Past sessions" aria-label="Session history">
+  <ul>
+    {% if focused_session %}<li><a href="/conversations/{{ conversation['id']|urlencode }}">Full conversation</a></li>{% endif %}
+    {% for activation in history %}<li>
+      <a href="/conversations/{{ conversation['id']|urlencode }}?{{ {'session': activation['id']}|urlencode }}">{{ activation['started_at'] }} · {{ activation['status'] }}</a>
+    </li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% if not closed %}
+<div class="chat-end" data-page-control data-gear-order="90" role="group" aria-label="End chat">
+  <button type="button" id="close-conversation" class="gear-danger" title="End this conversation and return home">End chat</button>
+</div>
+{% endif %}
 {% endblock %}
 {% block main %}
   {% if fork %}

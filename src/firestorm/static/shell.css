@@ -222,6 +222,17 @@ body.shell {
   font-size: .85rem;
 }
 
+/* A starred row's project and kind, under its title. */
+.flow-context {
+  grid-column: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: .72rem;
+  color: var(--tfi-dark-grey);
+}
+
 .sidebar-entry > a > .live-indicator {
   grid-column: 1;
   font-size: .72rem;
@@ -402,59 +413,18 @@ body.shell {
   padding: .15rem .3rem;
 }
 
-.conversation-actions {
-  position: relative;
-}
-
-.conversation-actions summary {
-  padding: .25rem .45rem;
-  border: 1px solid var(--tfi-light-grey);
-  border-radius: 4px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.conversation-actions-panel {
-  position: absolute;
-  inset: calc(100% + .25rem) 0 auto auto;
-  z-index: 15;
-  display: grid;
-  gap: .65rem;
-  box-sizing: border-box;
-  width: min(20rem, calc(100vw - 7rem));
-  max-height: min(22rem, 55vh);
-  overflow: auto;
-  padding: .65rem;
-  background: var(--tfi-white);
-  border: 1px solid var(--tfi-light-grey);
-  border-radius: 6px;
-  box-shadow: 0 6px 18px rgb(0 0 0 / 12%);
-}
-
-.conversation-promote-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: .35rem;
-  margin-top: .25rem;
-}
-
-.conversation-promote-controls select {
+.conversation-promote select {
   max-width: 100%;
 }
 
-.conversation-actions-panel h2 {
+.chat-sessions ul {
+  flex-basis: 100%;
   margin: 0;
-  font: inherit;
-}
-
-.conversation-actions-panel ul {
-  margin: .25rem 0 0;
   padding: 0;
   overflow-wrap: anywhere;
 }
 
-.conversation-actions-panel li::before {
+.chat-sessions li::before {
   content: none;
 }
 
@@ -473,6 +443,32 @@ body.shell {
 }
 
 .conversation-waits > summary { cursor: pointer; }
+
+/* In a chat's log it is the last thing: a full-width band in the log's own shade, held to its bottom just above
+   the message box, pushed down when the log is short and kept in view when it is scrolled up. The log fades out
+   above it rather than meeting a rule. No list ticks: each line is a link and its phase. */
+.session-pane .chat-log > .conversation-waits {
+  position: sticky;
+  bottom: -.9rem;  /* over the log's bottom padding, so nothing shows beneath it */
+  z-index: 1;
+  align-self: stretch;
+  margin: auto -.6rem -.9rem;
+  padding: .4rem 1rem .5rem;
+  border: 0;
+  background: var(--tfi-white);
+  box-shadow: 0 -.9rem .9rem -.3rem var(--tfi-white);
+}
+.session-pane .chat-log > .conversation-waits ul { padding: 0 0 0 1.1rem; list-style: none; }
+.session-pane .chat-log > .conversation-waits li::before { content: none; }
+/* The jump-to-bottom arrow rises over the band rather than hiding behind it. */
+.session-pane .log-shell:has(> .chat-log > .conversation-waits:not([hidden])) > .jump-bottom { bottom: 2.6rem; }
+@media (max-width: 760px) {
+  .session-pane .chat-log > .conversation-waits { bottom: -.4rem; margin: auto -.4rem -.4rem; padding-inline: .7rem; }
+  /* Each row is thumb-tall and its link's tap padding fits inside it, so the list does not scroll by a sliver. */
+  .session-pane .chat-log > .conversation-waits li { padding-block: .45rem; }
+  body.shell .pane .chat-log > .conversation-waits li > a { padding-block: .45rem; margin-block: -.45rem; }
+}
+
 
 .conversation-waits ul {
   margin: .35rem 0 0;
@@ -502,6 +498,8 @@ body.shell {
 }
 
 .chat-head { flex-wrap: nowrap; }
+/* On a phone the chat's shade is a rounded card under the title (session.css), so no rule between them. */
+@media (max-width: 760px) { .chat-head { border-bottom: 0; } }
 #chat-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* The new-session composer: a question, and the box to answer it in. */
@@ -941,28 +939,10 @@ body.shell .page-sheet {
 body.shell .page-sheet:not([hidden]) {
   display: flex;
   flex-direction: column;
-  gap: .7rem;
+  gap: 1.1rem;
 }
 
-@media (min-width: 761px) {
-  body.shell .page-sheet:not([hidden]) {
-    position: fixed;
-    z-index: 100;
-    top: calc(var(--sheet-top, 3rem) + .35rem);
-    right: var(--sheet-right, 1.5rem);
-    width: max-content;
-    min-width: 16rem;
-    max-width: min(26rem, calc(100vw - 2rem));
-    max-height: calc(100dvh - var(--sheet-top, 3rem) - 2rem);
-    overflow: auto;
-    box-sizing: border-box;
-    padding: .8rem 1rem;
-    border: 1px solid var(--tfi-light-grey);
-    border-radius: 8px;
-    background: var(--tfi-cream);
-    box-shadow: 0 8px 24px rgb(0 0 0 / 20%);
-  }
-}
+/* Where it hangs and how it looks on a wide screen are layout.css's, shared with the bell's notifications. */
 
 .page-sheet .masthead-nav {
   display: flex;
@@ -976,25 +956,15 @@ body.shell .page-sheet:not([hidden]) {
 .page-sheet .storm-controls {
   margin: 0;
   gap: .5rem;
-  padding-top: .7rem;
-  border-top: 1px solid var(--tfi-light-grey);
 }
 
-.page-sheet > .storm-controls:first-child {
-  padding-top: 0;
-  border-top: 0;
-}
-
-.page-sheet .storm-controls .storm-state {
+.page-sheet .storm-controls #storm-status:not(:empty) {
   flex-basis: 100%;
 }
 
-/* The gear is one kind of thing throughout: sections under a hairline, each titled the same small way,
-   every control the same outlined button. One fill: an open chat's Close, pinned right of its Details. */
-.page-sheet > :is(.chat-controls, .chat-tools, .session-labels):not(:first-child) {
-  padding-top: .7rem;
-  border-top: 1px solid var(--tfi-light-grey);
-}
+/* The gear is one kind of thing throughout: sections set apart by space alone (the sheet's gap), no rules
+   between them, each titled the same small way, every control the same outlined button, the destructive ones
+   outlined in red at the bottom. */
 .page-sheet [data-gear-title]::before,
 .page-sheet .session-labels > summary {
   flex-basis: 100%;
@@ -1005,17 +975,73 @@ body.shell .page-sheet:not([hidden]) {
   color: var(--tfi-dark-grey);
 }
 .page-sheet [data-gear-title]::before { content: attr(data-gear-title); display: block; }
-.page-sheet :is(.chat-controls, .chat-tools) { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
-.page-sheet .chat-controls > .chat-close { margin-left: auto; }
-.chat-controls > .chat-close {
-  border-color: var(--tfi-orange-dark);
-  background: var(--tfi-orange-dark);
-  color: var(--tfi-white);
+.page-sheet :is(.session-gear, .chat-controls, .chat-tools, .session-labels, .conversation-promote, .chat-actions, .chat-sessions, .chat-end) { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+/* Only ever shown in the gear (shell_nav.js moves them there); never stray buttons under the header or the page. */
+.pane-head > [data-page-control], .pane > .session-gear { display: none; }
+/* Every gear group's buttons are the same outlined button. Starred is marked the way a chosen tool mode is; the
+   destructive ones at the bottom (End chat, Close chat, Stop, Archive) are outlined in red, never a fill. */
+:is(.session-gear, .chat-actions, .chat-end, .conversation-promote) > button {
+  min-height: 2rem;
+  padding: .3rem .7rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 4px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+  font: 600 .85rem/1.25 var(--mono);
 }
-.chat-controls > .chat-close:hover:not(:disabled) {
-  border-color: transparent;
-  background: color-mix(in srgb, var(--tfi-orange-dark), var(--tfi-black) 20%);
+.session-gear > .star-toggle[aria-pressed="true"] { border-color: var(--tfi-orange); background: var(--tfi-cream); color: var(--tfi-orange-dark); }
+:is(.chat-end, .chat-controls) > .gear-danger {
+  border-color: color-mix(in srgb, var(--tfi-red) 30%, var(--tfi-light-grey));
+  background: var(--tfi-white);
+  color: var(--tfi-red);
 }
+:is(.chat-end, .chat-controls) > .gear-danger:hover:not(:disabled) {
+  border-color: var(--tfi-red);
+  background: color-mix(in srgb, var(--tfi-red) 8%, var(--tfi-white));
+}
+
+/* Rename…'s dialog: the name, the reason if it is refused, Cancel and Rename. */
+.rename-dialog {
+  box-sizing: border-box;
+  width: min(28rem, calc(100vw - 2rem));
+  margin: 12vh auto auto;  /* centred across, high enough that a phone's keyboard leaves it in view */
+  padding: 1rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 10px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
+}
+.rename-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.rename-dialog h2 { margin: 0 0 .7rem; padding: 0; border: 0; font-size: 1rem; text-decoration: none; }
+.rename-dialog input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  padding: .4rem .6rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 6px;
+  background: var(--tfi-cream-2, var(--tfi-cream));
+  color: inherit;
+  font: inherit;
+  font-size: max(16px, 1em);  /* under 16px iOS zooms the page when the field takes focus */
+}
+.rename-dialog input:focus { outline: none; border-color: var(--tfi-orange); }
+.rename-dialog .name-status { margin: .4rem 0 0; font-size: .8rem; color: var(--tfi-red); }
+.rename-dialog .name-status:empty { display: none; }
+.rename-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: .9rem; }
+.rename-actions > button {
+  min-height: 44px;
+  padding: .3rem .9rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 6px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+  font: 600 .85rem/1.25 var(--mono);
+}
+.rename-actions > .rename-save { border-color: var(--tfi-orange-dark); background: var(--tfi-orange-dark); color: var(--tfi-white); }
+/* Starred storms and chats head the sidebar, set off from the projects below. */
+.sidebar-starred { padding-bottom: .4rem; border-bottom: 1px solid var(--tfi-light-grey); }
 /* In the gear, Pause is one storm control among others, not a second fill beside the chat's Close. */
 .page-sheet .storm-controls > .storm-control-primary {
   border-color: var(--tfi-light-grey);
@@ -1034,17 +1060,6 @@ body.shell .page-sheet:not([hidden]) {
   border-color: var(--tfi-orange);
   background: var(--tfi-cream);
   box-shadow: inset 0 -2px var(--tfi-orange);
-}
-
-.page-sheet .conversation-actions,
-.page-sheet .conversation-actions-panel {
-  position: static;
-  width: 100%;
-}
-
-.page-sheet .conversation-actions-panel {
-  margin-top: .5rem;
-  box-shadow: none;
 }
 
 /* Graphviz draws black strokes and labels (and pastel node fills) for a light page. In the dark
@@ -1242,7 +1257,7 @@ body.shell .page-sheet:not([hidden]) {
   }
 
   .page-sheet .masthead-nav :is(a, button, select, summary, label),
-  .page-sheet :is(.storm-controls, .chat-controls, .tools-mode, .session-label-grades) > button {
+  .page-sheet :is(.storm-controls, .chat-controls, .tools-mode, .session-label-grades, .session-gear, .chat-actions, .chat-end, .conversation-promote) > :is(button, select) {
     min-height: 44px;
     box-sizing: border-box;
   }

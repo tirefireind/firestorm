@@ -54,6 +54,7 @@ search.value = '';
 const document = {
   querySelector: selector => ({'.sidebar-projects': sidebar, '.sidebar-search': search})[selector],
   getElementById: id => [...sidebar.descendants()].find(element => element.attrs.id === id),
+  addEventListener() {},  // The gear's star listens on the page; this fixture never clicks it.
 };
 const window = {addEventListener() {}};
 const storage = new Map();

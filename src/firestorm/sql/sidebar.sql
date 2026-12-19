@@ -2,7 +2,7 @@
 -- The durable inputs to the sidebar. Only live sessions in open, unpaused jobs need activity projected.
 -- Sort so storage order and repeated writes of identical data cannot invalidate the sidebar.
 SELECT
-    JSON_ARRAY('job', id, title, tracker, state, project, project_forge, parent_job_id) AS entry,
+    JSON_ARRAY('job', id, title, tracker, state, project, project_forge, parent_job_id, star_order) AS entry,
     NULL AS activity_session_id,
     NULL AS activity_session_status
 FROM job

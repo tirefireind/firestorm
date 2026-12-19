@@ -98,14 +98,56 @@ export function attachSlashComplete(field, menu) {
   };
 }
 
+// One attempt at a send: its reply, and whether a failure is the backend blipping (worth sending again) rather
+// than a refusal. A failure in front of Firestorm (a proxy's error page, a timeout) is not JSON: report its status
+// and first line, not a JSON parse error that hides what went wrong.
+async function postOnce(sessionId, message, attachments, idempotencyKey, request) {
+  let response;
+  try {
+    response = await request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({message, idempotency_key: idempotencyKey, attachments}),
+    });
+  } catch (error) {
+    return {ok: false, transient: true, body: {error: `Network error: ${error.message || error}`}};
+  }
+  const blip = response.status >= 500 || response.status === 408 || response.status === 429;
+  let text;
+  try {
+    text = await response.text();
+  } catch (error) {
+    // The connection dropped after the headers: an accepted message may have landed, so send it again with the same
+    // key rather than call it not sent. A refusal (any other 4xx) is still final.
+    return {ok: false, transient: response.ok || blip, body: {error: `Reply cut off (HTTP ${response.status}): ${error.message || error}`}};
+  }
+  try {
+    return {ok: response.ok, transient: !response.ok && blip, body: JSON.parse(text)};
+  } catch {
+    // Not JSON: a proxy's error page. Its 5xx is a blip worth resending; its 4xx (a 413, say) is a refusal.
+    const line = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+    return {ok: false, transient: response.ok || blip, body: {error: `HTTP ${response.status}${line ? `: ${line}` : ` ${response.statusText}`}`}};
+  }
+}
+
+// How long to wait before each resend of a message the backend failed to take: about 15 s in all.
+export const RETRY_DELAYS = [1000, 2000, 4000, 8000];
+
 // Keep dispatch on the host. In particular, don't rewrite commands, split out a client-only
 // route, or fall back to a plain prompt when the host cannot run one.
-export async function sendSessionMessage(sessionId, message, attachments, idempotencyKey, request = fetch) {
-  const response = await request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
-    method: 'POST', headers: {'content-type': 'application/json'},
-    body: JSON.stringify({message, idempotency_key: idempotencyKey, attachments}),
-  });
-  return {ok: response.ok, body: await response.json()};
+// Send a message, sending it again while the backend blips (a network error, a 5xx, a reply that is not JSON).
+// The same idempotency key every time, so a send that did land is not taken twice. A refusal (a 4xx) is final.
+// Slash commands are not retried: the host runs one each time it is asked.
+export async function sendSessionMessage(sessionId, message, attachments, idempotencyKey, request = fetch, {
+  delays = message.startsWith('/') ? [] : RETRY_DELAYS,
+  onRetry = () => {},
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const result = await postOnce(sessionId, message, attachments, idempotencyKey, request);
+    if (result.ok || !result.transient || attempt >= delays.length) return {ok: result.ok, body: result.body};
+    onRetry(attempt + 1, delays.length, result.body.error);
+    await sleep(delays[attempt]);
+  }
 }
 
 if (typeof document !== 'undefined') {

@@ -126,6 +126,6 @@ def test_the_console_restates_a_primes_goal_and_subgoals(tmp_path: Path, monkeyp
             )
         ).body.decode()
         assert 'data-slash-url="/api/commands?session_id=sv-head-1"' in page
-        assert 'src="/app/slash_complete.js"' in page
+        assert 'src="/app/slash_complete.js?v=' in page
     finally:
         runtime.store.db.close()

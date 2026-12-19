@@ -196,6 +196,7 @@ def navigation(
             "children": [],
             "project": home,
             "forge": job.get("project_forge"),
+            "star_order": job.get("star_order"),
         }
         # How active it is: agents live in it, it needs you, it sits idle, or how it ended. Nothing live and
         # nothing for you is inactive; the sidebar tucks those away, except the flow that is open.
@@ -319,9 +320,20 @@ def navigation(
         _sort_sidebar_entries(section["flows"])
         _sort_sidebar_entries(section["conversations"])
     return {
+        "starred": starred(entries.values()),
         "projects": sorted(projects.values(), key=lambda section: (section["name"] == OTHER, section["name"])),
         "current_project": current_project,
     }
+
+
+def starred(entries: Any) -> list[dict[str, Any]]:
+    """The director's starred storms and conversations, wherever they sit in a project's tree.
+
+    In the order they were starred, so a star's place does not move as its work comes and goes."""
+    return sorted(
+        (item for item in entries if item.get("star_order")),
+        key=lambda item: item["star_order"],
+    )
 
 
 def project_home_url(name: str) -> str:

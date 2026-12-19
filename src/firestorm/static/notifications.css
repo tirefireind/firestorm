@@ -1,4 +1,4 @@
-.notification-anchor{position:relative;margin-left:auto}
+.notification-anchor{margin-left:auto}
 /* The kit's bell (tfi.css .tfi-bell) with a counter that shows only while something waits. Like the
    menu button and the gear it doesn't shade: the bell goes from grey to colour (and rings) instead. */
 .notification-toggle{position:relative;display:inline-flex;align-items:center;justify-content:center;min-width:2.25rem;min-height:2.25rem;border:0;background:transparent;color:var(--tfi-black);font:inherit;font-weight:bold;padding:0;cursor:pointer;-webkit-tap-highlight-color:transparent}
@@ -7,9 +7,11 @@
 .notification-toggle>span:not(.notification-count,.tfi-bell){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
 .notification-count{position:absolute;top:-.1rem;right:-.2rem;min-width:1.1rem;box-sizing:border-box;padding:0 .25rem;border-radius:1rem;background:var(--tfi-orange);color:var(--tfi-white);text-align:center;font-size:.7rem;line-height:1.1rem}
 .notification-toggle:not([data-pending="true"]) .notification-count{display:none}
-.notification-panel{position:absolute;right:0;top:calc(100% + .55rem);z-index:100;width:min(34rem,calc(100vw - 2rem));max-height:70vh;overflow:auto;box-sizing:border-box;padding:.7rem 1rem;background:var(--tfi-cream);box-shadow:0 8px 24px #0003;text-align:left}
+/* The panel is a sheet like the gear's (layout.css .page-sheet, .notification-panel; static/sheets.js). */
+.notification-panel{text-align:left}
 .notification-panel[hidden]{display:none}
-.notification-panel h2{margin:.1rem 0 .65rem;font-size:1rem}
+/* Titled the way the gear titles its groups (shell.css [data-gear-title]). */
+.notification-panel h2{margin:0 0 .4rem;font-size:.72rem;font-weight:600;letter-spacing:.04em;text-transform:uppercase;text-decoration:none;color:var(--tfi-dark-grey)}
 .attention-row{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;padding:.75rem 0;border-top:1px solid var(--tfi-light-grey)}
 .attention-row>div{min-width:0;display:flex;flex-direction:column;gap:.25rem}
 .attention-row>.attention-actions{flex:none;flex-direction:row;align-items:center;gap:.6rem}
@@ -17,4 +19,4 @@
 .attention-row p{margin:.15rem 0;font-size:.8rem}
 .attention-row small{color:var(--tfi-dark-grey);overflow-wrap:anywhere}
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-@media(max-width:600px){.attention-row{flex-direction:column;gap:.35rem}.notification-panel{right:-.4rem}}
+@media(max-width:600px){.attention-row{flex-direction:column;gap:.35rem}}

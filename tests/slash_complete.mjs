@@ -4,7 +4,7 @@ import {test} from 'node:test';
 
 // Browser ES module, loaded without a package.json or npm dependencies in the test runfiles.
 const js = await readFile(new URL('../src/firestorm/static/slash_complete.js', import.meta.url));
-const {attachSlashComplete, filterCommands, sendSessionMessage, slashToken} = await import(`data:text/javascript;base64,${js.toString('base64')}`);
+const {RETRY_DELAYS, attachSlashComplete, filterCommands, sendSessionMessage, slashToken} = await import(`data:text/javascript;base64,${js.toString('base64')}`);
 const catalog = [
   {name: '/clear', insert: '/clear ', kind: 'command', description: 'Clear the conversation'},
   {name: '/compact', insert: '/compact ', kind: 'command', description: 'Compress context history'},
@@ -138,7 +138,7 @@ test('the composer sends every command unchanged to one host endpoint and preser
   const attempts = [];
   const request = async (url, init) => {
     attempts.push([url, init]);
-    return {ok: false, json: async () => ({error: 'Pi is busy', chat_model: {model: 'old'}})};
+    return {ok: false, text: async () => JSON.stringify({error: 'Pi is busy', chat_model: {model: 'old'}})};
   };
   for (const message of ['/compact', '/clear', '/model openai/new', '/status', '/help', '/goal new',
     '/subgoal list', '/inspect', '/skill:triage', '//model literal', 'ordinary chat']) {
@@ -150,4 +150,71 @@ test('the composer sends every command unchanged to one host endpoint and preser
     assert.deepEqual(result, {ok: false, body: {error: 'Pi is busy', chat_model: {model: 'old'}}});
     assert.equal(attempts.length, 0); // No fallback after rejection.
   }
+});
+
+test('a failure that is not JSON reports its status and first line, not a parse error', async () => {
+  const page = '<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>';
+  const proxy = async () => ({ok: false, status: 502, statusText: 'Bad Gateway', text: async () => page});
+  const result = await sendSessionMessage('sess', 'can `$(op)` for these', [], 'key', proxy);
+  assert.equal(result.ok, false);
+  assert.match(result.body.error, /^HTTP 502: 502 Bad Gateway/);
+  const bare = async () => ({ok: false, status: 500, statusText: 'Internal Server Error', text: async () => ''});
+  assert.deepEqual((await sendSessionMessage('sess', 'x', [], 'key', bare)).body, {error: 'HTTP 500 Internal Server Error'});
+});
+
+test('a message the backend blips on is sent again with the same key until it lands', async () => {
+  const replies = [
+    () => { throw new TypeError('Failed to fetch'); },
+    () => ({ok: false, status: 503, text: async () => JSON.stringify({error: 'Could not record the message, try again'})}),
+    () => ({ok: false, status: 502, statusText: 'Bad Gateway', text: async () => '<h1>502 Bad Gateway</h1>'}),
+    () => ({ok: true, status: 200, text: async () => JSON.stringify({status: 'queued', duplicate: false})}),
+  ];
+  const keys = [], retries = [], waits = [];
+  const request = async (_url, init) => { keys.push(JSON.parse(init.body).idempotency_key); return replies.shift()(); };
+  const result = await sendSessionMessage('sess', 'can `$(op)`', [], 'k1', request, {
+    onRetry: (n, of, error) => retries.push([n, of, error]),
+    sleep: async ms => { waits.push(ms); },
+  });
+  assert.deepEqual(result, {ok: true, body: {status: 'queued', duplicate: false}});
+  assert.deepEqual(keys, ['k1', 'k1', 'k1', 'k1']);
+  assert.deepEqual(waits, RETRY_DELAYS.slice(0, 3));
+  assert.deepEqual(retries, [
+    [1, 4, 'Network error: Failed to fetch'],
+    [2, 4, 'Could not record the message, try again'],
+    [3, 4, 'HTTP 502: 502 Bad Gateway'],
+  ]);
+});
+
+test('a refusal is final, retries run out, and slash commands are never sent twice', async () => {
+  let calls = 0;
+  const refuse = async () => { calls++; return {ok: false, status: 409, text: async () => JSON.stringify({error: 'conversation is closed'})}; };
+  assert.deepEqual(await sendSessionMessage('sess', 'hello', [], 'k', refuse, {sleep: async () => {}}),
+    {ok: false, body: {error: 'conversation is closed'}});
+  assert.equal(calls, 1);
+  calls = 0;
+  const down = async () => { calls++; return {ok: false, status: 503, text: async () => JSON.stringify({error: 'down'})}; };
+  assert.deepEqual(await sendSessionMessage('sess', 'hello', [], 'k', down, {sleep: async () => {}}),
+    {ok: false, body: {error: 'down'}});
+  assert.equal(calls, RETRY_DELAYS.length + 1);
+  calls = 0;
+  await sendSessionMessage('sess', '/clear', [], 'k', down, {sleep: async () => {}});
+  assert.equal(calls, 1);
+});
+
+test('a reply whose body is cut off is resent with the same key; a refusal that is not JSON stays final', async () => {
+  const keys = [];
+  const replies = [
+    () => ({ok: true, status: 200, text: async () => { throw new TypeError('network connection was lost'); }}),
+    () => ({ok: true, status: 200, text: async () => JSON.stringify({status: 'queued', duplicate: true})}),
+  ];
+  const request = async (_url, init) => { keys.push(JSON.parse(init.body).idempotency_key); return replies.shift()(); };
+  const result = await sendSessionMessage('sess', 'hello', [], 'k9', request, {sleep: async () => {}});
+  assert.deepEqual(result, {ok: true, body: {status: 'queued', duplicate: true}});
+  assert.deepEqual(keys, ['k9', 'k9']);
+
+  let calls = 0;
+  const tooLarge = async () => { calls++; return {ok: false, status: 413, statusText: 'Payload Too Large', text: async () => '<h1>413 Request Entity Too Large</h1>'}; };
+  const refused = await sendSessionMessage('sess', 'hello', [], 'k', tooLarge, {sleep: async () => {}});
+  assert.equal(calls, 1);
+  assert.deepEqual(refused, {ok: false, body: {error: 'HTTP 413: 413 Request Entity Too Large'}});
 });

@@ -45,6 +45,11 @@ body.standalone-session {
 }
 .session-label-existing button { padding: 0 .3rem; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 
+/* The log's shade is the pane's: it runs down and around the message box, which sits in it as an inset well,
+   so the log reads as the whole height of the pane even though only the part above the box scrolls. */
+.session-pane:has(> .log-shell) { background: var(--tfi-white); }
+.session-pane:has(> .log-shell) > :not(.log-shell) { margin-inline: .6rem; }
+.session-pane .composer-box:not(.dragging) { background: var(--tfi-cream-2, var(--tfi-cream)); }
 .session-pane .log-shell {
   position: relative;
   display: flex;
@@ -63,9 +68,7 @@ body.standalone-session {
   overflow: auto;
   scrollbar-gutter: stable;
   box-sizing: border-box;
-  background: var(--tfi-white);
   padding: .9rem .6rem;
-  margin-bottom: 1rem;
 }
 
 .session-pane .chat-log > * { flex-shrink: 0; }
@@ -74,7 +77,7 @@ body.standalone-session {
   margin-bottom: 1rem;
   display: flex;
   flex-direction: column;
-  max-width: 80%;
+  max-width: min(80%, 60em);  /* a readable measure on a wide screen */
   align-self: flex-start;
   text-align: left;
 }
@@ -99,6 +102,35 @@ body.standalone-session {
 .session-pane .msg-error .content { border-color: var(--tfi-red); background: var(--tfi-cream); }
 .session-pane .content p, .session-pane .content ol, .session-pane .content ul { margin: .4rem 0; }
 .session-pane .content pre { overflow: auto; background: var(--tfi-cream); padding: .6rem; }
+/* Tables: the bubble may shrink below a table's width, and the table then scrolls in its own box. Cells break only
+   between words, and headings not at all, so short columns keep their words whole and the long one wraps. */
+.session-pane .msg .content { min-width: 0; }
+.session-pane .content .table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: .5rem 0;
+  /* A shadow on an edge with more table past it: covers that scroll with the box (local) and shadows that stay put
+     (scroll), so a table cut off at the bubble's edge says so. */
+  background:
+    linear-gradient(to right, var(--table-cover, var(--tfi-white)) 30%, transparent) left / 2rem 100% no-repeat local,
+    linear-gradient(to left, var(--table-cover, var(--tfi-white)) 30%, transparent) right / 2rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, rgb(0 0 0 / 35%), transparent) left / .8rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, rgb(0 0 0 / 35%), transparent) right / .8rem 100% no-repeat scroll;
+}
+.session-pane .content .table-scroll th { background: transparent; }
+.session-pane .msg-user .content { --table-cover: var(--tfi-cream); }  /* the cover matches the bubble it is in */
+/* A real table inside its scroll box, at every width: not the phone's block-level table (shell.css), which clips. */
+.session-pane .content .table-scroll > table { display: table; max-width: none; overflow: visible; margin: 0; }
+.session-pane .content :is(th, td) { overflow-wrap: normal; word-break: normal; vertical-align: top; }
+.session-pane .content th { white-space: nowrap; }
+/* Columns as markdown() sized them: short values stay on one line, however wide that makes the table; a column of
+   sentences takes at least 26ch on a wide screen and 65vw on a phone, and wraps there. */
+.session-pane .content :is(th, td).short { white-space: nowrap; }
+.session-pane .content :is(th, td).prose { min-width: 26ch; }
+@media (max-width: 760px) {
+  .session-pane .content :is(th, td).prose { min-width: 65vw; }
+}
+.session-pane .content td code { white-space: nowrap; }
 .session-pane .content code { font-size: .9em; }
 .session-pane .notice {
   align-self: stretch;
@@ -170,62 +202,129 @@ body.standalone-session {
 }
 .session-pane .attachment span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-pane .tool-event pre { max-height: 40vh; overflow: auto; }
-.session-pane .firestorm-update pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+/* One compact line for a run of tool calls and for what Firestorm sent the agent (an exogenous result): muted text
+   and a chevron, "Ran 4 commands (1 failed) ›", opening to a rounded box with a row per call or update, each row
+   opening to its detail. The run still going is #tool-count over its running commands (#pending-tools), in the same
+   box. */
+.session-pane .log-summary { align-self: stretch; margin: .1rem 0 .55rem; color: var(--tfi-dark-grey); font-size: .85rem; }
+.session-pane :is(.log-summary, .log-summary-row) > summary { width: max-content; max-width: 100%; cursor: pointer; list-style: none; }
+.session-pane :is(.log-summary, .log-summary-row) > summary::-webkit-details-marker { display: none; }
+.session-pane :is(.log-summary, .log-summary-row) > summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
+.session-pane :is(.log-summary, .log-summary-row)[open] > summary::after { transform: rotate(90deg); }
+.session-pane :is(.log-summary-list, #pending-tools:not([hidden])) {
+  margin-top: .45rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.session-pane :is(.log-summary-row, .pending-tool) { padding: .45rem .75rem; overflow-wrap: anywhere; }
+.session-pane :is(.log-summary-row, .pending-tool) + :is(.log-summary-row, .pending-tool) { border-top: 1px solid var(--tfi-light-grey); }
+.session-pane .log-summary-row pre {
+  margin: .4rem 0 .1rem;
   max-height: 40vh;
   overflow: auto;
+  padding: .5rem .6rem;
+  border-radius: 6px;
+  background: var(--tfi-cream-2, var(--tfi-cream));
+  color: var(--tfi-black);
+  white-space: pre-wrap;
+  font-size: .78rem;
 }
+.session-pane div.log-summary-row { white-space: pre-wrap; }
 .session-pane .consultation-card {
   align-self: stretch;
+  max-width: min(100%, 60em);
+  box-sizing: border-box;
   text-align: left;
-  border-left: 4px solid var(--tfi-yellow);
-  padding: .75rem 1rem;
+  padding: .8rem 1rem .6rem;
   margin: .6rem 0;
-  background: var(--tfi-cream);
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 10px;
+  background: var(--tfi-white);
   overflow-wrap: anywhere;
 }
-.session-pane .question-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: start;
-  gap: 1rem;
-  margin-bottom: .5rem;
+/* Whose move: orange while it waits on the director, quiet while it is routed, muted once it is closed. */
+.session-pane .consultation-card[data-tone="you"] { border-color: var(--tfi-orange); box-shadow: 0 0 0 1px var(--tfi-orange) inset; }
+.session-pane .consultation-card[data-tone="closed"] { background: transparent; }
+.session-pane .consultation-card[data-tone="closed"] :is(.question-title, .consultation-body, .question-facts h4, .question-facts .markdown) { color: var(--tfi-dark-grey); }
+.session-pane .question-header { display: flex; flex-direction: column; gap: .15rem; margin-bottom: .55rem; }
+.session-pane .question-kicker {
+  font-size: .72rem;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--tfi-dark-grey);
 }
-.session-pane .question-header button { flex: none; }
-.session-pane .question-header strong { display: block; flex: 1; }
-.session-pane .consultation-card p { margin: .45rem 0; }
-.session-pane .consultation-card textarea {
-  display: block;
-  width: 100%;
-  font: inherit;
-  padding: .5rem;
-  border: 1px solid var(--tfi-light-grey);
-  background: var(--tfi-white);
-}
-.session-pane .question-options { margin: .65rem 0; }
+.session-pane .consultation-card[data-tone="you"] .question-kicker { color: var(--tfi-orange-dark); }
+.session-pane .question-title { font-size: 1rem; line-height: 1.35; }
+.session-pane .consultation-card .consultation-body { margin: 0 0 .6rem; padding: 0; border: 0; }
+.session-pane .question-facts { display: grid; gap: .6rem; margin: 0 0 .8rem; }
+.session-pane .question-facts h4 { margin: 0 0 .2rem; padding: 0; border: 0; font-size: .9rem; font-weight: 700; text-decoration: none; color: var(--tfi-black); }
+.session-pane .question-facts .markdown { font-size: .88rem; }
+.session-pane .question-facts .markdown > :first-child { margin-top: 0; }
+.session-pane .question-facts .markdown > :last-child { margin-bottom: 0; }
+.session-pane .consultation-card p { margin: .3rem 0; }
+.session-pane .question-options { display: grid; gap: .45rem; margin: 0 0 .7rem; }
 .session-pane .question-option {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding: .55rem 0;
-  border-top: 1px solid var(--tfi-light-grey);
+  gap: .8rem;
+  padding: .55rem .7rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 8px;
+  background: var(--tfi-cream-2, var(--tfi-cream));
 }
-.session-pane .question-option p { font-size: .85rem; color: var(--tfi-dark-grey); }
-.session-pane .question-option button { flex: none; white-space: nowrap; }
-.session-pane .question-actions {
-  display: flex;
-  align-items: flex-end;
-  gap: .75rem;
-  margin-top: .5rem;
+.session-pane .question-option.recommended { border-color: var(--tfi-orange); }
+.session-pane .question-option p { margin: .2rem 0 0; font-size: .82rem; color: var(--tfi-dark-grey); }
+.session-pane .question-suggested {
+  display: block;
+  margin-bottom: .1rem;
+  font-size: .68rem;
+  font-weight: 700;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  color: var(--tfi-orange-dark);
 }
-.session-pane .question-actions textarea { flex: 1; min-width: 0; }
-.session-pane .question-actions button { flex: none; }
-.session-pane .question-feedback { color: var(--tfi-red); }
+.session-pane .question-actions-bar button {
+  flex: none;
+  min-height: 2rem;
+  padding: .3rem .8rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 6px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+  font: 600 .85rem/1.25 var(--mono);
+  white-space: nowrap;
+}
+/* The suggested choice's check is filled like Send; the others are outlined. */
+.session-pane .question-option:not(.recommended) .question-choose { border: 1px solid var(--tfi-light-grey); background: transparent; color: var(--tfi-black); }
+.session-pane .question-actions { display: grid; gap: .45rem; margin: 0; }
+.session-pane .consultation-card textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+  padding: .5rem .6rem;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 10px;
+  background: var(--tfi-cream-2, var(--tfi-cream));
+  color: inherit;
+  resize: vertical;
+}
+.session-pane .consultation-card textarea:focus { outline: none; border-color: var(--tfi-orange); }
+.session-pane .question-actions-bar { display: flex; align-items: center; gap: .5rem; }
+.session-pane .question-actions-bar > .muted { flex: 1; min-width: 0; font-size: .78rem; }
+.session-pane .question-actions-bar .question-dismiss { border-color: transparent; background: transparent; color: var(--tfi-dark-grey); }
+.session-pane .question-closed { font-size: .8rem; }
+.session-pane .question-feedback { margin: .3rem 0 0; color: var(--tfi-red); }
+.session-pane .question-feedback:empty { display: none; }
 /* Your messages Pi has not logged yet: themselves, ghosted, at the foot of the log. */
 .session-pane #pending-sends { display: contents; }
 .session-pane .msg-pending { opacity: .6; }
+.session-pane .msg-head[hidden] { display: none; }
+/* A run of messages waiting alike sits together under the first one's header. */
+.session-pane .msg-pending:has(> .msg-head[hidden]) { margin-top: -.5rem; }
 .session-pane .msg-pending .content { border-style: dashed; }
 .session-pane .msg-pending .role { flex: none; }
 .session-pane .msg-pending .pending-label { min-width: 0; font-size: .75rem; color: var(--tfi-dark-grey); }
@@ -247,35 +346,39 @@ body.standalone-session {
 .session-pane .send-status:empty { display: none; }
 .session-pane .suggestion-summary { font-weight: 600; }
 .session-pane .suggestion-summary.recommended { color: var(--tfi-orange-dark); font-weight: 700; }
-.session-pane #tool-count, .session-pane #pending-tools { font-size: .8rem; color: var(--tfi-dark-grey); }
+.session-pane #tool-count, .session-pane #pending-tools { font-size: .85rem; color: var(--tfi-dark-grey); }
 .session-pane #tool-count[hidden], .session-pane #pending-tools[hidden] { display: none; }
-.session-pane #tool-count { margin: .1rem 0; }
-/* A finished run of tool calls, by its count, where it ran; only Count mode shows them. */
-.session-pane .tool-run { margin: .1rem 0; font-size: .8rem; color: var(--tfi-dark-grey); }
+.session-pane #tool-count { margin: .1rem 0 0; }
+/* A finished run of tool calls, where it ran; only Count mode shows them (Shown shows the calls themselves). */
 .session-pane .chat-log:not(.count-tools) .tool-run { display: none; }
-.session-pane #pending-tools {
-  flex: none;
-  align-self: stretch;
-  overflow-wrap: anywhere;
-  margin: 0 0 .35rem;
-  padding: 0 .25rem .2rem;
-}
-.session-pane .pending-tool {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
-  gap: .55rem;
-  margin-top: .2rem;
-}
-.session-pane .pending-tool summary { cursor: pointer; }
+.session-pane #pending-tools { flex: none; align-self: stretch; margin: .45rem 0 .55rem; }
+/* A running command: its name and time, opening to its arguments, with Cancel. */
+.session-pane .pending-tool { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .55rem; }
+.session-pane .pending-tool summary { cursor: pointer; list-style: none; }
+.session-pane .pending-tool summary::-webkit-details-marker { display: none; }
+.session-pane .pending-tool summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
+.session-pane .pending-tool details[open] > summary::after { transform: rotate(90deg); }
 .session-pane .pending-tool pre { max-height: 8rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
-.session-pane .pending-tool button { font: inherit; padding: .1rem .35rem; }
+.session-pane .pending-tool button { font: inherit; padding: .1rem .5rem; border: 1px solid var(--tfi-light-grey); border-radius: 6px; background: transparent; color: var(--tfi-dark-grey); }
 
 @media (max-width: 760px) {
   /* Keep the state text accessible while showing only its dot in the phone toolbar. */
   .session-pane .composer-toolbar .live-indicator { font-size: 0; gap: 0; }
   .session-pane .composer-toolbar .live-indicator::before { width: .75rem; height: .75rem; }
-  .session-pane .chat-log { padding: .6rem .4rem; margin-bottom: .4rem; }
+  /* The log's inset is the same on every side, and its first entry sits on it, so a card at the top of the log is
+     concentric with the rounded shade around it: the shade's curve less the .4rem inset. */
+  .session-pane .chat-log { padding: .4rem; }
+  .session-pane .chat-log > #load-earlier[hidden] + * { margin-top: 0; }
+  .session-pane .consultation-card { border-radius: 14px; }
+  /* A question's facts stack, each label over its value; its card runs the log's width. */
+  .session-pane .consultation-card { padding: .7rem .75rem .5rem; }
+  .session-pane:has(> .log-shell) > :not(.log-shell) { margin-inline: .4rem; }
+  /* On a phone the shade is a rounded card: its corners follow the message box's own curve (its 14px plus the gap
+     around it), so the edges run parallel, top and bottom alike. The chat's title above it loses its rule
+     (shell.css .chat-head): the card's own edge sets it apart. */
+  .session-pane:has(> .log-shell) { border-radius: calc(14px + .4rem); }
+  /* The log scrolls inside that card: its top corners clip to the same curve, so nothing scrolls past them square. */
+  .session-pane:has(> .log-shell) .chat-log { border-radius: calc(14px + .4rem) calc(14px + .4rem) 0 0; }
   .session-pane .chat-log .msg { max-width: 100%; margin-bottom: .7rem; }
   .session-pane .chat-log .msg-user { max-width: 88%; }
 }

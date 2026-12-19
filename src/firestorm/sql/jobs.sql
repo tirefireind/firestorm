@@ -19,6 +19,13 @@ WHERE id = :job_id AND NOT title_pinned AND title != :title;
 UPDATE job SET title = COALESCE(:title, title), title_pinned = :pinned, updated_at = CURRENT_TIMESTAMP
 WHERE id = :job_id AND (title != COALESCE(:title, title) OR title_pinned != :pinned);
 
+-- name: set-job-starred!
+-- A star is the director's bookmark, not activity: it leaves updated_at alone so the job keeps its place.
+UPDATE job SET star_order = CASE
+    WHEN :starred THEN COALESCE(star_order, (SELECT COALESCE(MAX(star_order), 0) + 1 FROM job))
+END
+WHERE id = :job_id AND substr(tracker, 1, 5) != 'tank:';
+
 -- name: set-job-state!
 UPDATE job SET
     state = :state,

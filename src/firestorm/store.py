@@ -1677,6 +1677,20 @@ class Store:
         with self.q.transaction(mode="IMMEDIATE") as tx:
             return bool(tx.set_job_title(job_id=job_id, title=title))
 
+    def rename_job(self, job_id: str, title: object) -> str:
+        """The director names a storm or conversation; the name is pinned so no automatic retitle replaces it."""
+        title = normalize_job_title(title)
+        if not self.job(job_id):
+            raise LookupError(f"there is no storm or conversation {job_id}")
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            tx.set_owner_job_title(job_id=job_id, title=title, pinned=1)
+        return title
+
+    def set_job_starred(self, job_id: str, starred: bool) -> bool:
+        """Star or unstar a storm or conversation for the sidebar; False when there is no such job."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            return bool(tx.set_job_starred(job_id=job_id, starred=int(starred)))
+
     def attach_conversation(self, conversation_id: str, storm_id: str | None) -> dict[str, Any]:
         return self.update_conversation(conversation_id, {"storm_id": storm_id})
 

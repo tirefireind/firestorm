@@ -4,7 +4,7 @@
 <div class="log-shell">
   <div id="events" class="chat-log" aria-label="Conversation" aria-live="polite">
     <button id="load-earlier" type="button" {% if not session_pane.has_earlier %}hidden{% endif %}>↑ Load earlier events</button>
-    <p id="tool-count" class="delivery" hidden></p>
+    <details id="tool-count" class="log-summary tool-count" hidden></details>
     <div id="pending-tools" aria-label="Pending tool calls" hidden></div>
     {# Your messages Pi has not logged yet, ghosted; then the composer's other notices. Both stay in the log, never in the box, where they would move its buttons. #}
     <div id="pending-sends" aria-label="Messages not yet logged"></div>
@@ -57,7 +57,7 @@
   <button id="session-catch-up-retry" type="button" hidden>Retry transcript catch-up</button>
 </p>
 </section>
-{% if session_pane.messageable %}<script type="module" src="/app/slash_complete.js"></script><script src="/app/composer_files.js?v={{ app_asset_version }}"></script><script src="/app/sheets.js?v={{ app_asset_version }}"></script><script src="/app/chat_settings.js?v={{ app_asset_version }}"></script>{% endif %}
+{% if session_pane.messageable %}<script type="module" src="/app/slash_complete.js?v={{ app_asset_version }}"></script><script src="/app/composer_files.js?v={{ app_asset_version }}"></script><script src="/app/sheets.js?v={{ app_asset_version }}"></script><script src="/app/chat_settings.js?v={{ app_asset_version }}"></script>{% endif %}
 <script id="session-pane-script">
 const sessionPane = (() => {
 const pane = document.querySelector('#session-pane');
@@ -104,29 +104,30 @@ if(contextRing){void refreshContextUsage();setInterval(refreshContextUsage,15000
 let currentQuestion=JSON.parse(pane.querySelector('#current-consultation').textContent);
 const focusedQuestion={{ session_pane.focused_consultation|tojson }};
 function questionLine(parent,label,value){if(!value)return;const line=document.createElement('p');const strong=document.createElement('strong');strong.textContent=label+' ';line.append(strong,document.createTextNode(value));parent.append(line)}
+// An agent's question: a rounded card whose edge says whose move it is (orange while it waits on the director), a
+// small kicker for its state over its title, the question itself, what the agent knows as a short labelled list,
+// its choices as rows with Choose, and a reply box like the composer with Ignore beside Reply.
+const QUESTION_KICKERS={awaiting_owner:'Needs your decision',awaiting_lead:'Lead is reviewing',awaiting_orchestrator:'Orchestrator is reviewing',response_queued:'Reply queued for the agent',delivering:'Delivering your reply',discussing:'Answered'};
+const CLOSED_KICKERS={expired:'Expired',ignored:'Ignored',applied:'Answered',resolved:'Answered',discussing:'Answered',response_queued:'Reply queued',delivering:'Delivering reply'};
 function questionCard(q, active) {
+ const state = q.current_state || q.state;
  const article = document.createElement('article');
  article.className = 'consultation-card';
  article.dataset.consultationId = q.id || q.consultation_id;
  article.dataset.revision = q.revision;
-
- const header = document.createElement('div');
- header.className = 'question-header';
- const title = document.createElement('strong');
- title.textContent = 'Agent question · ' + (q.title || '');
- header.append(title);
-
  const canAnswer = active && ['awaiting_owner', 'discussing'].includes(q.state);
- if (canAnswer) {
-  const dismiss = document.createElement('button');
-  dismiss.type = 'button';
-  dismiss.className = 'pane-close question-dismiss';
-  dismiss.textContent = 'X';
-  dismiss.title = 'Ignore question';
-  dismiss.setAttribute('aria-label', 'Ignore question');
-  dismiss.addEventListener('click', () => ignoreQuestion(q, dismiss));
-  header.append(dismiss);
- }
+ article.dataset.tone = canAnswer && q.state === 'awaiting_owner' ? 'you' : active ? 'routing' : 'closed';
+
+ const header = document.createElement('header');
+ header.className = 'question-header';
+ const kicker = document.createElement('span');
+ kicker.className = 'question-kicker';
+ kicker.textContent = (active ? QUESTION_KICKERS[state] || 'Agent question' : CLOSED_KICKERS[state] || 'Earlier question')
+  + (Number(q.revision) > 1 ? ` · revision ${q.revision}` : '');
+ const title = document.createElement('strong');
+ title.className = 'question-title';
+ title.textContent = q.title || 'Agent question';
+ header.append(kicker, title);
  article.append(header);
 
  if (q.question) {
@@ -136,36 +137,56 @@ function questionCard(q, active) {
   markdown(body);
   article.append(body);
  }
- questionLine(article, 'Decision needed:', q.decision_needed);
- questionLine(article, 'Current understanding:', q.understanding);
- questionLine(article, 'Why the agent is asking:', q.unresolved_reason);
- if (active && q.state === 'awaiting_lead') {
-  questionLine(article, 'Routing:', 'Workstream lead is reviewing this question. You can still message the agent directly.');
- }
- if (active && q.state === 'awaiting_orchestrator') {
-  questionLine(article, 'Routing:', 'Orchestrator is reviewing the dependency or assignment decision.');
- }
+ // What the agent knows, a heading over each part: agents write at length here, so each is Markdown under its own
+ // heading rather than a label squeezed beside it.
+ const facts = document.createElement('div');
+ facts.className = 'question-facts';
+ const fact = (label, value) => {
+  if (!value) return;
+  const section = document.createElement('section'), heading = document.createElement('h4'), body = document.createElement('div');
+  heading.textContent = label;
+  body.className = 'markdown';
+  body.textContent = value;
+  markdown(body);
+  section.append(heading, body);
+  facts.append(section);
+ };
+ fact('Decision needed', q.decision_needed);
+ fact('Current understanding', q.understanding);
+ fact('Why the agent is asking', q.unresolved_reason);
+ if (active && q.state === 'awaiting_lead') fact('Routing', 'Workstream lead is reviewing this question. You can still message the agent directly.');
+ if (active && q.state === 'awaiting_orchestrator') fact('Routing', 'Orchestrator is reviewing the dependency or assignment decision.');
+ if (facts.children.length) article.append(facts);
 
  if (canAnswer) {
   const options = document.createElement('div');
   options.className = 'question-options';
   for (const option of q.options || []) {
    const row = document.createElement('div');
-   row.className = 'question-option';
+   row.className = 'question-option' + (option.recommended ? ' recommended' : '');
    const description = document.createElement('div');
+   if (option.recommended) {
+    // The agent's pick says so over its title, not as a tag wrapped beside it.
+    const suggested = document.createElement('span');
+    suggested.className = 'question-suggested';
+    suggested.textContent = 'Suggested';
+    description.append(suggested);
+   }
    const label = document.createElement('span');
    label.className = 'suggestion-summary' + (option.recommended ? ' recommended' : '');
    label.textContent = option.label;
-   if (option.recommended) {
-    label.title = 'Suggested by agent';
-    label.setAttribute('aria-label', option.label + ' — suggested by agent');
-   }
+   if (option.recommended) label.setAttribute('aria-label', option.label + ' — suggested by agent');
+   description.append(label);
    const consequence = document.createElement('p');
    consequence.textContent = option.consequence;
-   description.append(label, consequence);
+   description.append(consequence);
+   // Choose is a round check like Send: small, and out of the way of a thumb scrolling past.
    const choose = document.createElement('button');
    choose.type = 'button';
-   choose.textContent = 'Choose';
+   choose.className = 'composer-send question-choose';
+   choose.setAttribute('aria-label', 'Choose: ' + option.label);
+   choose.title = 'Choose this';
+   choose.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10.5 8 14l7.5-8"/></svg>';
    choose.addEventListener('click', () => answerQuestion(q, option.id, article));
    row.append(description, choose);
    options.append(row);
@@ -178,6 +199,17 @@ function questionCard(q, active) {
   reply.rows = 2;
   reply.placeholder = 'Write a reply or add a note to a choice…';
   reply.setAttribute('aria-label', 'Reply to question');
+  const bar = document.createElement('div');
+  bar.className = 'question-actions-bar';
+  const hint = document.createElement('span');
+  hint.className = 'muted';
+  if (q.state === 'awaiting_owner') hint.textContent = 'Unanswered questions may expire.';
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'question-dismiss';
+  dismiss.textContent = 'Ignore';
+  dismiss.title = 'Ignore question';
+  dismiss.addEventListener('click', () => ignoreQuestion(q, dismiss));
   const submit = document.createElement('button');
   submit.type = 'submit';
   submit.textContent = 'Reply';
@@ -187,22 +219,20 @@ function questionCard(q, active) {
    event.preventDefault();
    void answerQuestion(q, null, article);
   });
-  actions.append(reply, submit);
+  bar.append(hint, dismiss, submit);
+  actions.append(reply, bar);
   article.append(actions);
-  if (q.state === 'awaiting_owner') {
-   const hint = document.createElement('p');
-   hint.className = 'muted';
-   hint.textContent = 'Unanswered questions may expire.';
-   article.append(hint);
-  }
  } else if (!active) {
   const closed = document.createElement('p');
-  closed.className = 'muted';
-  closed.textContent = q.current_state === 'ignored'
-   ? 'Ignored by you. The conversation continues below.'
-   : ['applied', 'resolved'].includes(q.current_state)
-    ? 'Answered. The decision is recorded below.'
-    : 'Earlier question. See the later conversation for its disposition.';
+  closed.className = 'muted question-closed';
+  closed.textContent = state === 'expired'
+   ? 'It expired while awaiting a decision. The agent can ask again if it still needs one.'
+   : state === 'ignored' ? 'Ignored by you. The conversation continues below.'
+   : ['applied', 'resolved'].includes(state) ? 'Answered. The decision is recorded below.'
+   : state === 'discussing' ? 'Answered; the conversation continues below.'
+   : state === 'delivering' ? 'Your reply is being delivered to the agent.'
+   : state === 'response_queued' ? 'Your reply is queued for the agent.'
+   : 'Earlier question. See the later conversation for its disposition.';
   article.append(closed);
  }
 
@@ -246,16 +276,6 @@ async function answerQuestion(q, optionId, article) {
   restore();
  }
 }
-const makeQuestionCard=questionCard;
-questionCard=(q,active)=>{
- const card=makeQuestionCard(q,active);
- const state=q.current_state||q.state;
- const heading=active?({awaiting_owner:'Decision needed from you',awaiting_lead:'Lead reviewing question',awaiting_orchestrator:'Orchestrator reviewing question',response_queued:'Reply queued for agent',delivering:'Delivering reply to agent'}[state]||'Agent question'):state==='expired'?'Expired question':'Earlier question';
- card.querySelector('.question-header strong').textContent=`${heading} · revision ${q.revision} · ${q.title||''}`;
- if(!active){const note=card.querySelector('.muted');if(note&&['response_queued','delivering','discussing'].includes(state))note.textContent=state==='discussing'?'Answered; the conversation continues below.':state==='delivering'?'Reply is being delivered to the agent.':'Reply is queued for the agent.'}
- if(!active&&state==='expired')card.querySelector('.muted').textContent='The question expired while awaiting a decision. The agent can ask again if it still needs one.';
- return card
-};
 async function ignoreQuestion(q, button) {
  const article = button.closest('.consultation-card');
  const feedback = article.querySelector('.question-feedback');
@@ -306,55 +326,122 @@ function withLogScroll(update){
 const initialToolActivity=JSON.parse(pane.querySelector('#tool-activity').textContent);
 const toolCancelAvailable={{ session_pane.tool_cancel_available|tojson }};
 const toolTimeouts={{ session_pane.tool_timeouts|tojson }};
-let trailingToolCalls=0;
+let trailingToolCalls=0,trailingFailed=0;
+// A compact, expandable line in the log, the same for a run of tool calls and for Firestorm's updates:
+// "Ran 4 commands (1 failed) ›", opening to a rounded box of rows. Rows are drawn on first opening.
+function logSummary(className,label,fill){
+ const node=document.createElement('details');node.className=`log-summary ${className}`;
+ const summary=document.createElement('summary');summary.textContent=label;node.append(summary);
+ let filled=false;
+ node.addEventListener('toggle',()=>{if(!node.open||filled)return;filled=true;const list=document.createElement('div');list.className='log-summary-list';fill(list);node.append(list)});
+ return node}
+function summaryRow(list,label,detail){
+ const row=document.createElement(detail?'details':'div');row.className='log-summary-row';
+ if(detail){const summary=document.createElement('summary');summary.textContent=label;const pre=document.createElement('pre');pre.textContent=detail;row.append(summary,pre)}
+ else row.textContent=label;
+ list.append(row);return row}
+const runLabel=(calls,failed)=>`Ran ${calls} command${calls===1?'':'s'}${failed?` (${failed} failed)`:''}`;
+// The run still going is the same line, at the foot over its running commands; opened, its rows follow it.
+const toolCountLabel=document.createElement('summary');toolCount.append(toolCountLabel);
+// Its rows are kept, not redrawn: a new call adds a row, and an open row stays open as its count or outcome changes.
+// Closing the line only hides its list, so reopening shows the same rows; the rows are let go (unregistered from
+// callRows as well as removed) only when the run ends or a new one begins.
+let trailingList=null,trailingListed=new Set(),trailingEntries=[];
+function dropTrailingRows(){
+ for(const [id,entry] of trailingEntries){const rows=callRows.get(id);rows?.delete(entry);if(rows&&!rows.size)callRows.delete(id)}
+ trailingEntries=[];trailingListed=new Set();trailingList?.replaceChildren()
+}
+function fillTrailingRun(){
+ if(!toolCount.open)return;
+ const run=trailingRun();
+ if(!trailingList){trailingList=document.createElement('div');trailingList.className='log-summary-list';toolCount.append(trailingList)}
+ // A new run has begun (an entry ended the last one): start its list afresh.
+ if([...trailingListed].some(start=>!run.includes(start)))dropTrailingRows();
+ const fresh=run.filter(node=>node.dataset.toolStart!==undefined&&!trailingListed.has(node));
+ for(const node of fresh)trailingListed.add(node);
+ trailingEntries.push(...fillRun(trailingList,fresh))
+}
+toolCount.addEventListener('toggle',fillTrailingRun);
 function renderToolCount(){
+ // A run that ended is a finished run's line now: the foot's line closes and lets its rows go; the next run's starts
+ // closed.
+ if(trailingToolCalls===0&&trailingList){toolCount.open=false;dropTrailingRows();trailingList.remove();trailingList=null}
  toolCount.hidden=toolsMode.value!=='count'||trailingToolCalls===0;
- const label=trailingToolCalls?`${trailingToolCalls} tool call${trailingToolCalls===1?'':'s'}`:'';
- if(toolCount.textContent!==label)toolCount.textContent=label
+ const label=trailingToolCalls?runLabel(trailingToolCalls,trailingFailed):'';
+ if(toolCountLabel.textContent!==label){toolCountLabel.textContent=label;if(toolCount.open)fillTrailingRun()}
 }
-// Each run of tool calls between two entries keeps its count where it ran ("4 tool calls"), shown in
-// Count mode; the run still going is #tool-count, at the foot. The same technical entries are hidden
-// in both Count and Hidden. Keep counting in every mode so switching back to Count needs no replay.
-function toolRunMarker(calls){
- const marker=document.createElement('p');marker.className='delivery tool-run';
- marker.textContent=`${calls} tool call${calls===1?'':'s'}`;return marker
+// What each tool call was, for its row: its start's name and arguments, and its output, by call id.
+const toolCalls=new WeakMap(),toolOutcomes=new Map();
+// A call's outcome, from its end event or its result message, whichever carries more: its text and whether it failed.
+function noteOutcome(id,text,error){if(!id)return;const prior=toolOutcomes.get(id)||{};const outcome={text:text||prior.text||'',error:!!(error||prior.error)};toolOutcomes.set(id,outcome);refreshCallRows(id,outcome)}
+// A call's row: its tool's name (and whether it failed), opening to its arguments and output.
+const callLabel=(call,outcome)=>`${call.name||'tool'}${outcome?.error?' · failed':''}`;
+const callDetail=(call,outcome)=>[call.args&&`Arguments\n${call.args}`,outcome?.text&&`Output\n${outcome.text}`].filter(Boolean).join('\n\n')||'No details recorded.';
+// Rows drawn for each call, so an open row takes its call's outcome when it arrives without being redrawn (and closed).
+const callRows=new Map();
+function refreshCallRows(id,outcome){
+ const rows=callRows.get(id);if(!rows)return;
+ for(const entry of [...rows]){
+  if(entry.row.isConnected===false){rows.delete(entry);continue}
+  entry.row.querySelector('summary').textContent=callLabel(entry.call,outcome);
+  entry.row.querySelector('pre').textContent=callDetail(entry.call,outcome);
+ }
 }
+const failedCalls=nodes=>nodes.filter(node=>node.dataset.toolStart!==undefined&&toolOutcomes.get(toolCalls.get(node)?.id)?.error).length;
+// Each run of tool calls between two entries keeps its line where it ran, shown in Count mode; the run
+// still going is #tool-count, at the foot. The same technical entries are hidden in both Count and
+// Hidden. Keep counting in every mode so switching back to Count needs no replay.
+// A row per call in a run: the tool's name (and whether it failed), opening to its arguments and output.
+function fillRun(list,nodes){
+ const entries=[];  // [call id, its row's entry in callRows], for a caller that lets the rows go
+ for(const start of nodes.filter(node=>node.dataset.toolStart!==undefined)){
+  const call=toolCalls.get(start)||{},outcome=call.id?toolOutcomes.get(call.id):null;
+  const row=summaryRow(list,callLabel(call,outcome),callDetail(call,outcome));
+  if(call.id){const entry={row,call};if(!callRows.has(call.id))callRows.set(call.id,new Set());callRows.get(call.id).add(entry);entries.push([call.id,entry])}
+ }
+ return entries
+}
+function toolRunMarker(nodes){
+ const starts=nodes.filter(node=>node.dataset.toolStart!==undefined).length;
+ const failed=failedCalls(nodes);
+ return logSummary('tool-run',runLabel(starts,failed),list=>fillRun(list,nodes))}
+// The run going on at the foot of the log: its technical entries since the last real entry.
+function trailingRun(){const nodes=[];for(let node=toolCount.previousElementSibling;node?.classList.contains('event-status');node=node.previousElementSibling)nodes.unshift(node);return nodes}
 function insertLogEntry(node,before=null,toolStart=false){
  // Keep counts and pending calls after all transcript entries, including the streaming reply.
  box.insertBefore(node,before??toolCount);
  if(toolStart)node.dataset.toolStart='';
  if(before!==null||initializing)return;
- if(toolStart)trailingToolCalls++;
- else if(!node.classList.contains('event-status')){
-   // This entry ends the run: its count stays behind, between the run and the entry.
-   if(trailingToolCalls)box.insertBefore(toolRunMarker(trailingToolCalls),node);
-   trailingToolCalls=0
- }
- else return;
- renderToolCount()
+ if(node.classList.contains('event-status')){recountToolCalls();return}
+ // This entry ends the run: its line takes the run's place, before its first entry.
+ const run=[];for(let prior=node.previousElementSibling;prior?.classList.contains('event-status');prior=prior.previousElementSibling)run.unshift(prior);
+ // A run already lined (its streaming reply was replaced by the reply itself) gets its line redrawn, not a second.
+ const lead=run[0]?.previousElementSibling;if(lead?.classList.contains('tool-run'))lead.remove();
+ if(run.some(entry=>entry.dataset.toolStart!==undefined))box.insertBefore(toolRunMarker(run),run[0]);
+ recountToolCalls()
 }
-// Draw every finished run's marker from the log itself: after the first load, and after a history
+// Draw every finished run's line from the log itself: after the first load, and after a history
 // page, which can join a run already on screen.
 function markToolRuns(){
  for(const old of box.querySelectorAll('.tool-run'))old.remove();
- let calls=0;
+ let run=[];
  for(let node=box.firstElementChild;node&&node!==toolCount;node=node.nextElementSibling){
-   if(node.classList.contains('event-status')){if(node.dataset.toolStart!==undefined)calls++;continue}
-   if(calls){box.insertBefore(toolRunMarker(calls),node);calls=0}
+   if(node.classList.contains('event-status')){run.push(node);continue}
+   if(run.some(entry=>entry.dataset.toolStart!==undefined))box.insertBefore(toolRunMarker(run),run[0]);
+   run=[]
  }
  recountToolCalls()
 }
 function recountToolCalls(){
- trailingToolCalls=0;
- for(let node=toolCount.previousElementSibling;node?.classList.contains('event-status');node=node.previousElementSibling){
-   if(node.dataset.toolStart!==undefined)trailingToolCalls++
- }
+ const run=trailingRun();
+ trailingToolCalls=run.filter(node=>node.dataset.toolStart!==undefined).length;
+ trailingFailed=failedCalls(run);
  renderToolCount()
 }
 const pendingToolCalls=new Map(initialToolActivity.pending.filter(item=>item.id).map(item=>[item.id,{name:item.name||'Tool',started:item.started_epoch*1000,seq:item.seq}]));
 function formatToolDuration(seconds){seconds=Math.max(0,Math.floor(seconds));return seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${String(seconds%60).padStart(2,'0')}s`}
 function toolDuration(started){return formatToolDuration((Date.now()-started)/1000)}
-function pendingToolLabel(item){const elapsed=toolDuration(item.started),limit=toolTimeouts[item.name]??toolTimeouts.default;if(!limit)return `Waiting on ${item.name} · ${elapsed} elapsed · no timeout`;const remaining=(item.started+limit*1000-Date.now())/1000;return `Waiting on ${item.name} · ${elapsed} / ${formatToolDuration(limit)} timeout${remaining>0?` · ${formatToolDuration(remaining)} left`:' · overdue'}`}
+function pendingToolLabel(item){const elapsed=toolDuration(item.started),limit=toolTimeouts[item.name]??toolTimeouts.default;if(!limit)return `${item.name} · running ${elapsed} · no timeout`;const remaining=(item.started+limit*1000-Date.now())/1000;return `${item.name} · running ${elapsed} / ${formatToolDuration(limit)}${remaining>0?'':' · overdue'}`}
 async function cancelPendingTool(id){const item=pendingToolCalls.get(id);if(!item||item.cancelling)return;item.cancelling=true;withLogScroll(renderToolActivity);try{const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/tools/cancel`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({idempotency_key:crypto.getRandomValues(new Uint32Array(4)).join('-'),tool_call_id:id})});const result=await response.json();if(!response.ok)throw new Error(result.error||'cancel failed');if(result.status==='confirmed'||result.status==='already_finished')pendingToolCalls.delete(id);else item.cancelError='Cancellation uncertain; inspect the session before retrying'}catch(error){item.cancelError=error.message}finally{item.cancelling=false;withLogScroll(renderToolActivity)}}
 function pendingToolRow(id,item){
  const line=document.createElement('div');line.className='pending-tool';line.dataset.toolCallId=id;
@@ -425,14 +512,36 @@ setInterval(()=>{
    if(item.label.textContent!==text)item.label.textContent=text
  }
 },1000);
-function markdown(el) {
+// What the director typed is just their Markdown: a raw `<proxy>` in it is shown as typed, its angle brackets escaped,
+// rather than parsed as a tag and dropped.
+let typedRenderer;
+function markdown(el, {typed = false} = {}) {
  if (!window.marked || !window.DOMPurify?.isSupported) return;
- const html = window.marked.parse(el.textContent, {gfm: true, breaks: true});
+ if (typed && !typedRenderer) {
+  typedRenderer = new window.marked.Renderer();
+  typedRenderer.html = ({text}) => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+ }
+ const html = window.marked.parse(el.textContent, {gfm: true, breaks: true, ...(typed && {renderer: typedRenderer})});
  // Message markup must not style the console or opt into behavior in the surrounding document.
  el.innerHTML = window.DOMPurify.sanitize(html, {
   USE_PROFILES: {html: true}, ALLOW_DATA_ATTR: false,
   FORBID_TAGS: ['style', 'link'], FORBID_ATTR: ['id', 'name', 'target', 'style'],
  });
+ // A table scrolls sideways in its own box rather than squeezing its columns to fit the bubble.
+ for (const table of el.querySelectorAll('table')) {
+  const scroll = document.createElement('div');
+  scroll.className = 'table-scroll';
+  table.replaceWith(scroll);
+  scroll.append(table);
+  // Balance the columns by their widest cell: a column of short values (32 characters, about 65vw on a phone)
+  // never wraps, and a column of sentences takes a capped width (session.css), so the table scrolls before anything
+  // is squeezed. Classes only: message markup never carries a style attribute.
+  const widest = [];
+  for (const row of table.rows) for (const cell of row.cells) {
+   widest[cell.cellIndex] = Math.max(widest[cell.cellIndex] || 0, cell.textContent.trim().length);
+  }
+  for (const row of table.rows) for (const cell of row.cells) cell.classList.add(widest[cell.cellIndex] <= 32 ? 'short' : 'prose');
+ }
  for (const link of el.querySelectorAll('a[href]')) {
   let url;
   try { url = new URL(link.href); } catch { continue; }
@@ -443,6 +552,15 @@ function markdown(el) {
  }
 }
 function messageText(message){if(typeof message==='string')return message;if(!message)return '';if(typeof message.content==='string')return message.content;if(Array.isArray(message.content))return message.content.map(part=>part.type==='text'?part.text||'':part.type==='image'?'[image attachment]':'').filter(Boolean).join('\n\n');return ''}
+// What Firestorm told the agent since it last heard: the same compact line as a run of tool calls,
+// "Firestorm sent 3 updates ›", opening to them with their times. The tool-call ids in them are the agent's
+// bookkeeping, not the director's.
+function firestormUpdate(message){
+ const lines=String(message||'').replace(/^Firestorm, since you last heard:\n/,'').split('\n').map(line=>line.replace(/^\s*-\s*/,'').trim()).filter(Boolean);
+ const items=lines.map(line=>{const m=line.match(/^\[(\d{4}-\d\d-\d\d)T(\d\d:\d\d)[^\]]*\]\s*(.*)$/s);return {time:m?.[2],text:(m?m[3]:line).replace(/\s*\((?:call|fc)_[^)]*\)/g,'')}});
+ return logSummary('firestorm-update',`Firestorm sent ${items.length} update${items.length===1?'':'s'}`,list=>{
+  for(const item of items)summaryRow(list,item.time?`${item.time}  ${item.text}`:item.text);
+ })}
 function collapsedEvent(label,detail){const node=document.createElement('details');node.className='event-status tool-event';const summary=document.createElement('summary');summary.textContent=label;const output=document.createElement('pre');output.textContent=detail;node.append(summary,output);return node}
 const conversationLink={{ session_pane.permalink|tojson }},activationId={{ session_pane.session['id']|tojson }},focusEvent={{ session_pane.focus_event|tojson }};
 function permalink(event){
@@ -459,7 +577,7 @@ function stamp(e){
 let holdFocus=false;
 function keepFocus(){const linked=focusEvent&&document.getElementById(`event-${focusEvent}`);if(linked)box.scrollTop=Math.max(0,linked.offsetTop-56);updateJump()}  // below the jump button
 function markFocused(seq){box.querySelectorAll('.permalinked').forEach(node=>node.classList.remove('permalinked'));document.getElementById(`event-${seq}`)?.classList.add('permalinked')}
-function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body);renderAttachments(body,attachments);return node}
+function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body,{typed:role!=='assistant'});renderAttachments(body,attachments);return node}
 function renderAttachments(parent,attachments){
   for(const item of attachments||[]){
     if(!item.url)continue;
@@ -481,7 +599,10 @@ function renderAttachments(parent,attachments){
 const deliveryProgress=new Set(['queued','sending','saved','accepted','observed']);
 const pendingSends=pane.querySelector('#pending-sends');
 const sendLabels={queued:'Queued until the storm resumes',sending:'Sending…',saved:'Sent',accepted:'Sent',observed:'Sent',uncertain:'Delivery uncertain · check before retrying'};
-function labelGhost(node,status,detail=''){node.querySelector('.pending-label').textContent=detail||sendLabels[status]||status;node.classList.toggle('msg-error',status==='failed')}
+function labelGhost(node,status,detail=''){node.querySelector('.pending-label').textContent=detail||sendLabels[status]||status;node.classList.toggle('msg-error',status==='failed');groupGhosts()}
+// Messages waiting alike say so once: a ghost whose label repeats the one before it drops its "You · …" header.
+function groupGhosts(){let prior=null;for(const node of pendingSends.children){const head=node.querySelector('.msg-head'),label=node.querySelector('.pending-label')?.textContent;if(head)head.hidden=prior!==null&&label===prior;prior=label??null}}
+if(typeof MutationObserver!=='undefined')new MutationObserver(groupGhosts).observe(pendingSends,{childList:true});
 // A send's ghost is keyed by the send's own idempotency key. The runner logs every prompt it hands Pi
 // (owner_message for a send, from any tab; activation_prompt for the first) with its command_id, and
 // Pi logs their user messages in that order. So each user message settles the oldest prompt seen,
@@ -525,11 +646,11 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
      if(body)node=chatMessage('assistant',body,failed,e.attachments,e);
      const calls=Array.isArray(m?.content)?m.content.filter(part=>part?.type==='toolCall'):[];
      if(calls.length){const names=calls.map(part=>part.name||part.toolName||'tool');const detail=calls.map(part=>`${part.name||part.toolName||'tool'}\n${JSON.stringify(part.arguments||part.args||{},null,2)}`).join('\n\n');const tools=collapsedEvent(`Agent used ${names.join(', ')}`,detail);insertLogEntry(tools,before)}
-   }else if(role==='toolResult')node=collapsedEvent(`${m?.toolName||'Tool'} output${m?.isError?' · error':''}`,messageText(e.message));
+   }else if(role==='toolResult'){node=collapsedEvent(`${m?.toolName||'Tool'} output${m?.isError?' · error':''}`,messageText(e.message));noteOutcome(m?.toolCallId,messageText(e.message),m?.isError)}
    else node=collapsedEvent(`${role||'Session'} message`,messageText(e.message));
  }
- else if(e.type==='firestorm_notice'){node=collapsedEvent('Firestorm update',e.message.replace(/^Firestorm, since you last heard:\n/,''));node.className='notice firestorm-update'}
- else if(e.type==='consultation'){if(e.question){if(before===null&&!initializing)currentQuestion={...e,id:e.consultation_id,attention_unread:true};const active=currentQuestion?.id===e.consultation_id&&Number(currentQuestion?.revision)===Number(e.revision);node=questionCard(active?currentQuestion:e,active)}else{node=document.createElement('p');node.className='delivery';node.textContent=`Question ${(e.state||'updated').replaceAll('_',' ')}`;if(before===null&&!initializing&&currentQuestion?.id===e.consultation_id){currentQuestion.state=e.state||currentQuestion.state;const old=[...box.querySelectorAll('.consultation-card')].reverse().find(card=>card.dataset.consultationId===e.consultation_id&&Number(card.dataset.revision)===Number(currentQuestion.revision));if(old)old.replaceWith(questionCard({...currentQuestion,current_state:e.state},['awaiting_lead','awaiting_orchestrator','awaiting_owner'].includes(e.state)));if(!['awaiting_lead','awaiting_orchestrator','awaiting_owner','response_queued','delivering'].includes(e.state))currentQuestion=null}}}
+ else if(e.type==='firestorm_notice'){node=firestormUpdate(e.message)}
+ else if(e.type==='consultation'){if(e.question){if(before===null&&!initializing)currentQuestion={...e,id:e.consultation_id,attention_unread:true};const active=currentQuestion?.id===e.consultation_id&&Number(currentQuestion?.revision)===Number(e.revision);node=questionCard(active?currentQuestion:e,active)}else{if(![...box.querySelectorAll('.consultation-card')].some(card=>card.dataset.consultationId===e.consultation_id)){node=document.createElement('p');node.className='delivery';node.textContent=`Question ${(e.state||'updated').replaceAll('_',' ')}`}/* its card, on screen, shows the state itself */if(before===null&&!initializing&&currentQuestion?.id===e.consultation_id){currentQuestion.state=e.state||currentQuestion.state;const old=[...box.querySelectorAll('.consultation-card')].reverse().find(card=>card.dataset.consultationId===e.consultation_id&&Number(card.dataset.revision)===Number(currentQuestion.revision));if(old)old.replaceWith(questionCard({...currentQuestion,current_state:e.state},['awaiting_lead','awaiting_orchestrator','awaiting_owner'].includes(e.state)));if(!['awaiting_lead','awaiting_orchestrator','awaiting_owner','response_queued','delivering'].includes(e.state))currentQuestion=null}}}
  else if(e.type==='lead_disposition'){node=document.createElement('article');node.className='notice';const heading=document.createElement('strong');heading.textContent=`Lead ${String(e.disposition||'decision').replaceAll('_',' ')}: `;node.append(heading,document.createTextNode(e.summary||''));if(e.answer)questionLine(node,'Direction:',e.answer);if(e.authority)questionLine(node,'Authority:',e.authority)}
  else if(e.type==='delivery'&&deliveryProgress.has(e.status)){}
  else if(e.type==='delivery'){node=document.createElement('p');node.className='delivery';node.textContent=`Reply ${e.status||''}: ${e.detail||''}`}
@@ -538,6 +659,8 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
  else if(e.type==='budget_policy_replaced'){node=document.createElement('p');node.className='delivery';node.textContent='Activation limits updated; this session can continue.'}
  else if(e.type==='large_event'){node=collapsedEvent(`${e.original_type||'event'} · ${(e.body_bytes/1024).toFixed(1)} KiB`,e.preview+'…');const link=document.createElement('a');link.href=e.url;link.textContent='Open full event →';link.target='_blank';link.rel='noreferrer';node.append(link)}
  else {node=document.createElement('details');node.className='event-status';const summary=document.createElement('summary');summary.textContent=`${e.type||'event'}${e.toolName?' · '+e.toolName:''}`;const detail=document.createElement('pre');detail.textContent=JSON.stringify(e,null,2);node.append(summary,detail)}
+ if((e.original_type||e.type)==='tool_execution_end')noteOutcome(e.toolCallId,e.type==='large_event'?`${e.preview||''}…`:messageText(e.result),e.isError);
+ if(node&&(e.original_type||e.type)==='tool_execution_start')toolCalls.set(node,{id:e.toolCallId,name:e.toolName,args:e.args??e.arguments?JSON.stringify(e.args??e.arguments,null,2):''});
  if(node){if(e.seq)node.id=`event-${e.seq}`;insertLogEntry(node,before,(e.original_type||e.type)==='tool_execution_start')}}
 const initialEvents=JSON.parse(pane.querySelector('#initial-events').textContent);
 initialEvents.forEach(e=>appendEvent(e));initializing=false;
@@ -664,12 +787,19 @@ form.addEventListener('submit',async event=>{
   const sent=message.startsWith('/')?null:ghostSend(message||files.names().join(', '),'sending',key,message);
   send.disabled=true;labelSend('Sending…');
   try{
-    const attachments=await files.encoded();
-    const {sendSessionMessage}=await import('/app/slash_complete.js');
-    const {ok,body}=await sendSessionMessage(sessionId,message,attachments,key);
+    // The send owns what it took, not the box: the director may keep writing, or attach more, while it retries.
+    const sentFiles=files.snapshot();
+    const attachments=await files.encoded(sentFiles);
+    // The same versioned URL as the module tag above: one module, and never a stale copy from before a release.
+    const {sendSessionMessage}=await import('/app/slash_complete.js?v={{ app_asset_version }}');
+    // While the backend blips the send is tried again, the ghost saying so, with the same key: never taken twice.
+    const retrying=(n,of,error)=>{const note=`Retrying (${n}/${of}) · ${error}`;if(sent)labelGhost(sent,'sending',note);else feedback.textContent=note};
+    const {ok,body}=await sendSessionMessage(sessionId,message,attachments,key,undefined,{onRetry:retrying});
     if(body.chat_model){++contextRevision;showChatModel(body.chat_model);showContextUsage(null);void refreshContextUsage()}
     if(!ok)throw new Error(body.error||'Request failed.');
-    textarea.value='';files.clear();textarea.focus();
+    // Clear only what this send took: a draft edited, or a file added, while it retried stays in the box.
+    if(textarea.value.trim()===message){textarea.value='';textarea.focus()}
+    files.forget(sentFiles);
     if(sent)labelGhost(sent,body.status);
     if(body.feedback)feedback.textContent=body.feedback;
   }catch(error){if(sent)labelGhost(sent,'failed',`Not sent · ${error.message}`);else feedback.textContent=error.message}

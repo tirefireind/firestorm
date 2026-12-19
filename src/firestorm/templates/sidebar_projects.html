@@ -2,10 +2,11 @@
 {% set label = badge['label'] if badge else 'No live agents' if activity == 'idle' else activity -%}
 <span class="live-indicator activity activity-{{ ('paused' if badge['phase'] == 'paused' else 'live') if badge else activity|replace(' ', '-') }}" data-connected="{{ 'true' if badge else 'false' }}"{% if badge %} data-phase="{{ badge['phase'] }}"{% endif %} title="{% if kind %}{{ kind }} · {% endif %}{{ badge['detail'] if badge else label }}">{{ label }}</span>
 {%- endmacro %}
-{% macro entry(item, kind, href) -%}
+{% macro entry(item, kind, href, context='') -%}
 {% set attention = item['tree_attention'] %}
 <a href="{{ href }}"{% if item['selected'] %} aria-current="page"{% endif %}>
   <span class="flow-title">{{ item['title'] }}</span>
+  {% if context %}<span class="flow-context">{{ context }}</span>{% endif %}
   {{ presence(item['tree_badge'], item['activity'], kind) }}
   <span class="flow-attention" title="Needs you"{% if not attention %} hidden{% endif %}>{{ attention or '' }}</span>
 </a>
@@ -52,6 +53,23 @@
   {% endif %}
 </li>
 {%- endmacro %}
+{% if nav['starred'] %}
+{#- Starred storms and chats, kept to hand from any project; each also stays in its project's tree. -#}
+<section class="sidebar-project sidebar-starred open" aria-label="Starred">
+  <h2><span>Starred</span></h2>
+  <ul>
+    {% for item in nav['starred'] %}
+    {% set storm = item['kind'] == 'flow' %}
+    {% set label = item['family'] if storm else item['role'] %}
+    {#- A starred row says which project it is from, in its text: the same title can come from two projects. -#}
+    <li class="sidebar-entry sidebar-{{ item['kind'] }}{% if item['selected'] %} selected{% endif %}" data-job-id="{{ item['job_id'] }}"
+        data-search="{{ (item['title'] ~ ' ' ~ item['id'] ~ ' ' ~ label ~ ' ' ~ item['project'])|lower }}">
+      {{ entry(item, item['project'] ~ ' · ' ~ label, ('/jobs/' if storm else '/conversations/') ~ item['id']|urlencode, item['project'] ~ ' · ' ~ label) }}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% for project in nav['projects'] %}
 <section class="sidebar-project{% if project['selected'] %} open{% endif %}" data-project="{{ project['name'] }}">
   <h2>{% if project['url'] %}<a href="{{ project['url'] }}"{% if project['home_selected'] %} aria-current="page"{% endif %}>{{ project['name'] }}</a>{% else %}<span>{{ project['name'] }}</span>{% endif %}{% if project['live'] %}<span class="live-dot" title="{{ project['live'] }} live agents"></span>{% endif %}</h2>
