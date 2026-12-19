@@ -1627,6 +1627,35 @@ def test_hibernation_does_not_take_another_jobs_branch(tmp_path: Path, conflict:
         assert rig.dispatch.watches.branch_owner(rig.web, repo, PROJECT, branch) == other
 
 
+@pytest.mark.parametrize("merged", [False, True])
+def test_direct_conversation_publication_is_tracked_before_review(tmp_path: Path, merged: bool) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    worker = rig.make(owner)
+    branch = "arrdem/custom-topic"
+    rig.ask(sid, "create_branch", branch=branch)
+    _tick_detached_owner(rig, worker, 1)
+
+    # PRs created in Forgejo directly, not via a Firestorm open/register command.
+    pr = _merge_pull(31, head_ref=branch, draft=True)
+    other = _merge_pull(32, head_ref=branch, author="another-author", draft=True)
+    rig.forgejo.pulls.update({pr.number: pr, other.number: other})
+    rig.settle(sid)
+    _tick_detached_owner(rig, worker, 2)
+    repo = worker.config.repo_key
+    assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number).owner_job_id == owner
+
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=merged)
+    rig.settle(sid)
+    rig.tick(3, service=watch)
+    assert not rig.web.q.pr_owner(repo=repo, pr_number=other.number)
+    assert rig.web.conversation(owner)["state"] == "done"
+    [event] = _auto_close_events(rig, owner)
+    assert event["detail"]["merged_prs"] == ([pr.number] if merged else [])
+    if not merged:
+        assert event["detail"]["closed_prs"] == [pr.number]
+
+
 @pytest.mark.parametrize("second_pr", [False, True])
 def test_closed_owned_pull_allows_auto_close_only_when_every_pull_is_terminal(tmp_path: Path, second_pr: bool) -> None:
     rig, watch = _merge_watch(tmp_path)

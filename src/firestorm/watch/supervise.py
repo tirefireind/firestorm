@@ -1246,6 +1246,12 @@ class Supervising:
                 await self._wake(now)
             head = self._head_request(now)
             self.service.offer([head] if head else [], now)
+            if (
+                self.service.conversation
+                and self.service.conversation["mode"] == "implementer"
+                and self._heads_running()
+            ):
+                self.observe_conversation_publications()
             return
         if self.storm_root != self.root:
             self.checkout.import_wip_once(self.root / "repo.git", f"refs/firestorm/wip/{config.id}/")
@@ -1682,6 +1688,30 @@ class Supervising:
             pr, protected, pulls, now,
         )
         return "next_sweep" if effect.head_sha and effect.head_sha != pr.head_sha else "follow"
+
+    def observe_conversation_publications(self) -> None:
+        """Bind direct publications on assigned branches and refresh existing ownership rows."""
+        config, web = self.config, self.service.web_store
+        if web.fork_metadata(config.id):
+            return  # A local-only fork cannot publish.
+        branches = self._own_branches()
+        owned = {
+            row.pr_number: row.state
+            for row in web.q.owned_pr_states(repo=config.repo_key, owner_job_id=config.id)
+        }
+        if not branches and not owned:
+            return
+        unseen_open = {number for number, state in owned.items() if state == "open"}
+        for pr in self.forgejo.open_pulls():
+            if pr.number in owned or (pr.head_ref in branches and pr.author == config.login):
+                if self.service.store.observe_pr_owner(web, config.repo_key, config.repo, pr) == config.id:
+                    unseen_open.discard(pr.number)
+        for number in sorted(unseen_open):
+            # Absence from the open list is not proof of closure. Look up the
+            # previously owned PR, even when no review watch serves this repo.
+            pr = self.forgejo.pull(number)
+            if self.service.store.observe_pr_owner(web, config.repo_key, config.repo, pr) != config.id:
+                raise ForgejoError(f"could not verify ownership state of PR #{number}")
 
     async def _follow_pulls(self, now: datetime) -> None:
         """Tell the head what changed on every pull request it has a stake in, and merge
@@ -2559,7 +2589,7 @@ class Supervising:
             web = self.service.web_store
             if self.service.store.branch_owner(web, config.repo_key, config.repo, pr.head_ref) != config.id:
                 raise ValueError(f"#{pr.number} must be on a branch assigned to this job")
-            if pr.state != "open" or pr.author != config.login:
+            if pr.state != "open" or pr.merged or pr.author != config.login:
                 raise ValueError(f"#{pr.number} must be an open PR authored by {config.login}")
             self.service.web_store.register_pr_ownership(config.repo_key, pr, config.id)
             self._link_plan_pull(pr.number, root_id)

@@ -103,9 +103,16 @@ class WatchStore:
         if known:
             web.observe_owned_pr(repo_key, pr)
             return known.owner_job_id
-        if owner := self.branch_owner(web, repo_key, project, pr.head_ref):
-            return web.register_pr_ownership(repo_key, pr, owner)
-        return None
+        owner = self.branch_owner(web, repo_key, project, pr.head_ref)
+        if not owner:
+            return None
+        if web.conversation_for_job(owner):
+            # The conversation owns the branch because Firestorm assigned or created it,
+            # not because the latest worktree checkpoint happens to point to it.
+            launch = web.conversation_configuration(owner) or {}
+            if pr.state != "open" or pr.merged or pr.author != launch.get("options", {}).get("login"):
+                return None
+        return web.register_pr_ownership(repo_key, pr, owner)
 
     def pull_held(self, repo_key: str, number: int, *, except_activation: str | None = None) -> bool:
         return self.q.active_pull_hold(resource=pull_resource(repo_key, number), holder=except_activation) is not None

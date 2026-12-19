@@ -1554,11 +1554,18 @@ class Store:
                 return False
             if auto_close_at is not None:
                 bounded = (self.conversation_configuration(job_id) or {}).get("bounded", False)
+                implementer = conversation.mode == "implementer"
+                self_finish = finished_head is not None and implementer and not bounded
+                if finished_head is None:
+                    if bounded or not implementer:
+                        return False
+                elif not (bounded or implementer) or idle_sessions or conversation.state != "running":
+                    return False
+                # An explicit implementer finish retires scheduled timers, but never
+                # discards pending input, a consultation, or owned work.
                 if (
                     idle_sessions is None
-                    or (finished_head is None and (bounded or conversation.mode != "implementer"))
-                    or (finished_head is not None and (not bounded or idle_sessions or conversation.state != "running"))
-                    or tx.has_pending_agent_wakes(job_id=job_id)
+                    or (not self_finish and tx.has_pending_agent_wakes(job_id=job_id))
                     or tx.conversation_wake_pending(job_id=job_id).pending
                     or tx.conversation_has_pending_consultation(job_id=job_id)
                     or tx.conversation_has_pending_repair(job_id=job_id)
@@ -1588,7 +1595,7 @@ class Store:
                         return False
                     request = json.loads(receipt.body)
                     outcome = {
-                        "reason": "helper_finished",
+                        "reason": "implementer_finished" if self_finish else "helper_finished",
                         "command_id": request["command_id"],
                         "summary": request["summary"],
                     }
