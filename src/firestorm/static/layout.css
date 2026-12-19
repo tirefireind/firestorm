@@ -69,7 +69,9 @@ ol {
   background: var(--tfi-dark-grey);
 }
 
-.live-indicator[data-connected="false"]:not([data-phase])::before,
+/* Not connected, and no phase: a hollow ring. :where() keeps it no stronger than an activity's own mark below
+   (queued, paused, needs you, ended), which the sidebar draws with no phase either. */
+.live-indicator[data-connected="false"]:where(:not([data-phase]))::before,
 .live-indicator[data-phase="idle"]::before,
 .live-indicator.activity-idle::before {
   background: transparent;

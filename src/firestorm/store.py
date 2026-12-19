@@ -4246,6 +4246,11 @@ class Store:
             self.wq.insert_instance_bundle(revision=expected_revision + 1, source=source, note=note.strip())
         return {"revision": expected_revision + 1}
 
+    def apex_jobs(self) -> set[str]:
+        """The jobs whose head is an apex session (a storm's or a chat's options set `apex`), for the sidebar's crown."""
+        storms = self.wq.apex_storms().fetchall()
+        return {row.job_id for row in storms} | {row.job_id for row in self.q.apex_conversations().fetchall()}
+
     def storm_configuration(self, job_id: str) -> dict[str, Any] | None:
         row = self.wq.storm_configuration(job_id=job_id)
         if row is None:

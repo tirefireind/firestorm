@@ -170,7 +170,8 @@
     button.textContent = starred ? '★ Starred' : '☆ Star';
   };
   function syncStars() {
-    const starred = new Set([...sidebar.querySelectorAll('.sidebar-starred .sidebar-entry')].map(row => row.dataset.jobId));
+    // The starred rows themselves, not the agents, storms and chats under them.
+    const starred = new Set([...sidebar.querySelectorAll('.sidebar-starred > ul > .sidebar-entry')].map(row => row.dataset.jobId));
     for (const button of document.querySelectorAll?.('.star-toggle') || []) {
       if (!button.disabled) setStar(button, starred.has(button.dataset.jobId));
     }

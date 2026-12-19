@@ -234,6 +234,10 @@ SELECT
 FROM storm_configuration
 WHERE job_id = :job_id;
 
+-- name: apex-storms
+-- The storms whose head is an apex session: the director's own, which may act on other storms.
+SELECT job_id FROM storm_configuration WHERE json_extract(options, '$.apex') = 1;
+
 -- name: legacy-storm-parents
 SELECT job_id, json_extract(options, '$.parent') AS parent_job_id
 FROM storm_configuration

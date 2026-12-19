@@ -1,11 +1,21 @@
+{#- Every status in the sidebar is the same mark: a dot or diamond, its words its tooltip and what a screen reader says. -#}
 {% macro presence(badge, activity='live', kind='') -%}
 {% set label = badge['label'] if badge else 'No live agents' if activity == 'idle' else activity -%}
-<span class="live-indicator activity activity-{{ ('paused' if badge['phase'] == 'paused' else 'live') if badge else activity|replace(' ', '-') }}" data-connected="{{ 'true' if badge else 'false' }}"{% if badge %} data-phase="{{ badge['phase'] }}"{% endif %} title="{% if kind %}{{ kind }} · {% endif %}{{ badge['detail'] if badge else label }}">{{ label }}</span>
+<span class="live-indicator status-mark activity activity-{{ ('paused' if badge['phase'] == 'paused' else 'live') if badge else activity|replace(' ', '-') }}" data-connected="{{ 'true' if badge else 'false' }}"{% if badge %} data-phase="{{ badge['phase'] }}"{% endif %} title="{% if kind %}{{ kind }} · {% endif %}{{ label }}{% if badge and badge['detail'] and badge['detail'] != label %} · {{ badge['detail'] }}{% endif %}">{{ label }}</span>
+{%- endmacro %}
+{#- Left of a name: a crown for an apex session, the director's own; a pennant for a storm's prime, who carries its
+    storm's colours. -#}
+{% macro role_glyph(glyph) -%}
+{% if glyph == 'apex' -%}
+<svg class="role-glyph role-apex" viewBox="0 0 16 16" role="img" aria-label="Apex"><title>Apex</title><path d="M1.5 4.5 5 7.5 8 2.5l3 5 3.5-3-1 7.5h-11z"/><rect x="2.5" y="13" width="11" height="1.5" rx=".5"/></svg>
+{%- elif glyph == 'prime' -%}
+<svg class="role-glyph role-prime" viewBox="0 0 16 16" role="img" aria-label="Prime"><title>Prime</title><rect x="2.5" y="1.5" width="1.5" height="13" rx=".5"/><path d="M4 2.5h9.5L11 6l2.5 3.5H4z"/></svg>
+{%- endif %}
 {%- endmacro %}
 {% macro entry(item, kind, href, context='') -%}
 {% set attention = item['tree_attention'] %}
 <a href="{{ href }}"{% if item['selected'] %} aria-current="page"{% endif %}>
-  <span class="flow-title">{{ item['title'] }}</span>
+  <span class="flow-title">{{ role_glyph(item.get('glyph')) }}{{ item['title'] }}</span>
   {% if context %}<span class="flow-context">{{ context }}</span>{% endif %}
   {{ presence(item['tree_badge'], item['activity'], kind) }}
   <span class="flow-attention" title="Needs you"{% if not attention %} hidden{% endif %}>{{ attention or '' }}</span>
@@ -17,21 +27,23 @@
       data-search="{{ (agent['name'] ~ ' ' ~ agent['persona'] ~ ' ' ~ agent['role'] ~ ' ' ~ (agent['summary'] or ''))|lower }}">
     {#- What it is doing, on one line that clips; who and which role are its tooltip and its search. -#}
     <a class="agent-line" href="/jobs/{{ flow['id']|urlencode }}?session={{ agent['id']|urlencode }}"{% if agent['selected'] %} aria-current="page"{% endif %} title="{{ agent['name'] }} · {{ agent['role'] }}{% if agent['summary'] %} · {{ agent['summary'] }}{% endif %}">
-      <span class="agent-summary">{{ agent['summary'] or agent['name'] }}</span>{% if agent['attention'] %}<span class="flow-attention" title="Needs you">{{ agent['attention'] }}</span>{% endif %}{{ presence(agent['badge']) }}
+      <span class="agent-summary">{{ role_glyph(agent['glyph']) }}{{ agent['summary'] or agent['name'] }}</span>{% if agent['attention'] %}<span class="flow-attention" title="Needs you">{{ agent['attention'] }}</span>{% endif %}{{ presence(agent['badge']) }}
     </a>
   </li>{% endfor %}
 </ul>{% endif %}
 {%- endmacro %}
-{% macro row(item) -%}
+{#- A row of a tree: a storm or chat, the agents and storms and chats under it. A starred row, at the head of the
+    sidebar, says which project it is from (context), in its text: the same title can come from two projects. -#}
+{% macro row(item, context='') -%}
 {% set storm = item['kind'] == 'flow' %}
-{% set label = item['family'] if storm else item['role'] %}
+{% set label = (context ~ ' · ' if context else '') ~ (item['family'] if storm else item['role']) %}
 {% set href = ('/jobs/' if storm else '/conversations/') ~ item['id']|urlencode %}
 {% set sessions = storm and (item['selected'] or item['agents']) %}
 {% set expandable = item['children'] or sessions %}
 <li class="sidebar-entry sidebar-{{ item['kind'] }}{% if item['selected'] %} selected{% endif %}{% if not item['active'] %} inactive{% endif %}"
     {% if item['children'] and not sessions and not (item['children']|selectattr('active')|first) %}data-history-only{% endif %}
-    data-flow-id="{{ item['job_id'] }}" data-search="{{ (item['title'] ~ ' ' ~ item['id'] ~ ' ' ~ label)|lower }}">
-  {{ entry(item, label, href) }}
+    data-flow-id="{{ item['job_id'] }}"{% if context %} data-job-id="{{ item['job_id'] }}"{% endif %} data-search="{{ (item['title'] ~ ' ' ~ item['id'] ~ ' ' ~ label)|lower }}">
+  {{ entry(item, label, href, label if context else '') }}
   {% if expandable %}
   <button type="button" class="sidebar-expander" aria-label="Children of {{ item['title'] }}"
           aria-expanded="{{ 'true' if item['expanded'] else 'false' }}" aria-controls="agents-{{ item['job_id'] }}">
@@ -54,19 +66,12 @@
 </li>
 {%- endmacro %}
 {% if nav['starred'] %}
-{#- Starred storms and chats, kept to hand from any project; each also stays in its project's tree. -#}
-<section class="sidebar-project sidebar-starred open" aria-label="Starred">
+{#- Starred storms and chats, kept to hand from any project, with what runs under them. Each is listed only here:
+    its project's tree leaves it out. Starred is what the director chose to keep in view, so its inactive rows show. -#}
+<section class="sidebar-project sidebar-starred open show-inactive" aria-label="Starred">
   <h2><span>Starred</span></h2>
   <ul>
-    {% for item in nav['starred'] %}
-    {% set storm = item['kind'] == 'flow' %}
-    {% set label = item['family'] if storm else item['role'] %}
-    {#- A starred row says which project it is from, in its text: the same title can come from two projects. -#}
-    <li class="sidebar-entry sidebar-{{ item['kind'] }}{% if item['selected'] %} selected{% endif %}" data-job-id="{{ item['job_id'] }}"
-        data-search="{{ (item['title'] ~ ' ' ~ item['id'] ~ ' ' ~ label ~ ' ' ~ item['project'])|lower }}">
-      {{ entry(item, item['project'] ~ ' · ' ~ label, ('/jobs/' if storm else '/conversations/') ~ item['id']|urlencode, item['project'] ~ ' · ' ~ label) }}
-    </li>
-    {% endfor %}
+    {% for item in nav['starred'] %}{{ row(item, item['project']) }}{% endfor %}
   </ul>
 </section>
 {% endif %}

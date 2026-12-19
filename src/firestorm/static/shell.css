@@ -173,9 +173,10 @@ body.shell {
   align-items: start;
 }
 
+/* One line: the title, then any needs-you count, then the status mark; a starred row's context goes under its title. */
 .sidebar-projects .sidebar-entry > a {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: .1rem .35rem;
   padding: .35rem .5rem;
@@ -233,6 +234,7 @@ body.shell {
 
 .flow-title {
   grid-column: 1;
+  grid-row: 1;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -252,8 +254,8 @@ body.shell {
 }
 
 .sidebar-entry > a > .live-indicator {
-  grid-column: 1;
-  font-size: .72rem;
+  grid-column: 3;
+  grid-row: 1;
 }
 
 /* Live but settled: a steady, hollow green dot, unlike either pulsing working phase. */
@@ -275,7 +277,7 @@ body.shell {
 .sidebar { --status-mark: .8rem; }
 .flow-attention {
   grid-column: 2;
-  grid-row: 1 / span 2;
+  grid-row: 1;
   align-self: center;
   justify-self: center;
   box-sizing: border-box;
@@ -308,8 +310,8 @@ body.shell {
   color: var(--tfi-dark-grey);
 }
 
-/* One line per agent, the same under every storm: what it is doing, clipped, then its status dot. The
-   status's words stay in its title and for screen readers; the agent's name and role are the row's title. */
+/* One line per agent, the same under every storm: what it is doing, clipped, then its status mark. The agent's
+   name and role are the row's title. */
 .sidebar-agents:not(.sidebar-attached) > li > a.agent-line {
   display: flex;
   align-items: center;
@@ -319,10 +321,15 @@ body.shell {
   white-space: nowrap;
 }
 .agent-line .agent-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.agent-line .live-indicator { flex: none; font-size: 0; gap: 0; }
-.agent-line .live-indicator::before { width: var(--status-mark); height: var(--status-mark); }
+/* Every status in the sidebar, on a storm, a chat or an agent: the mark alone. Its words stay in its title and for
+   screen readers. */
+.sidebar .status-mark { flex: none; font-size: 0; gap: 0; }
+.sidebar .status-mark::before { width: var(--status-mark); height: var(--status-mark); }
+/* Left of a name: an apex session's crown, a prime's pennant (sidebar_projects.html's role_glyph), in the text's
+   colour, as tall as its capitals. */
+.sidebar .role-glyph { width: .9em; height: .9em; margin-right: .35em; vertical-align: -.1em; fill: currentColor; }
 /* The model's diamond is a turned square: shrink it by 1/√2 so its corners span the mark, as a circle does. */
-.agent-line .live-indicator:is([data-phase="model"], [data-phase="waiting"], [data-phase="thinking"], [data-phase="responding"])::before { scale: .71; }
+.sidebar .status-mark:is([data-phase="model"], [data-phase="waiting"], [data-phase="thinking"], [data-phase="responding"])::before { scale: .71; }
 /* The storm row's needs-you counter, drawn the same, for the agent that asked: just before its status. */
 .agent-line .flow-attention { flex: none; }
 

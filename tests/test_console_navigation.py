@@ -33,7 +33,7 @@ from firestorm.mailbox_host import MailboxHost
 from firestorm.navigation import navigation
 from firestorm.projects import forge_of
 from firestorm.store import HISTORY_SCAN_CAP, Store
-from firestorm.watch import cross_storm
+from firestorm.watch import commands, cross_storm
 from firestorm.watch.commands import create_agent, create_supervisor, job_settings
 from firestorm.watch.config import TEXT_ONLY_MODE
 
@@ -442,10 +442,10 @@ def test_storm_pages_share_the_shell_and_tabs(console, route, tab, body_marker) 
     sidebar = page.split('<aside class="sidebar"', 1)[1].split("</aside>", 1)[0]
     assert f'data-refresh="/api/sidebar?job={job_id}"' in sidebar
     assert f'href="/jobs/{job_id}" aria-current="page"' in sidebar
-    # Every tab, the open storm included, draws its agents as the sidebar's own one-line rows. The
-    # storm's entry stands for its prime: no second row for it under the storm.
+    # Every tab, the open storm included, draws its agents as the sidebar's own one-line rows: its prime
+    # first, then its workers.
     assert 'id="active-list"' not in sidebar
-    assert "?session=buer-001" not in sidebar
+    assert re.findall(rf'href="/jobs/{job_id}\?session=([\w-]+)"', sidebar)[:2] == ["buer-001", "worker-001"]
     # A worker that asked carries its own needs-you count, as the storm row carries the storm's.
     row = sidebar.split(f'href="/jobs/{job_id}?session=worker-001"', 1)[1].split("</a>", 1)[0]
     assert '<span class="agent-summary">Fix the adapter</span><span class="flow-attention" title="Needs you">1</span>' in row
@@ -796,6 +796,7 @@ def test_working_refs_and_navigation_activity_summary() -> None:
             {"phase": "idle", "label": "Idle"} if session == "a" else {"phase": "tool", "label": "Running bash"}
         ),
         needs_attention=lambda: [{"job_id": "sv-asks"}],
+        apex_jobs=set,
         projects=list,
         conversations=list,
     )
@@ -809,8 +810,12 @@ def test_working_refs_and_navigation_activity_summary() -> None:
     }
     assert project["inactive"] == 1
     assert flows["sv-live"]["badge"]["label"] == "1 working · 1 live & idle"
-    # The storm's entry stands for its prime (a); the rows under it are its workers.
-    assert [(row["id"], row["badge"]["phase"]) for row in flows["sv-live"]["agents"]] == [("b", "tool")]
+    # The rows under the storm are its agents, its prime (a) first, though its worker (b) sorts before it by role.
+    # Its prime's row carries the prime's pennant; a worker's, nothing.
+    assert [(row["id"], row["role"], row["glyph"], row["badge"]["phase"]) for row in flows["sv-live"]["agents"]] == [
+        ("a", "prime", "prime", "idle"),
+        ("b", "mender", None, "tool"),
+    ]
     assert flows["sv-idle"]["badge"] is None  # An idle job without any live agent is not "Live & idle".
 
 
@@ -1211,7 +1216,7 @@ def test_project_sidebar_opens_storms_and_conversations_directly(console, tmp_pa
     )
     store.append("exploring", owner, "turn_start", {"type": "turn_start"})
     working = _get(app.sidebar_fragment, "/api/sidebar", {"project": project}).body.decode()
-    assert 'data-phase="model" title="Implementer · Waiting for model…">Model working</span>' in working
+    assert 'data-phase="model" title="Implementer · Model working · Waiting for model…">Model working</span>' in working
 
     store.attach_conversation(conversation, storm)
     store.append("exploring", owner, "agent_settled", {"type": "agent_settled"})
@@ -1225,7 +1230,7 @@ def test_project_sidebar_opens_storms_and_conversations_directly(console, tmp_pa
     assert child["badge"]["phase"] == "idle"
     attached = _get(app.conversation_view, made["url"], {}, conversation_id=conversation)
     assert f'id="agents-{storm}"'.encode() in attached.body
-    assert 'data-phase="idle" title="Implementer · Idle">Live &amp; idle</span>'.encode() in attached.body
+    assert 'data-phase="idle" title="Implementer · Live &amp; idle · Idle">Live &amp; idle</span>'.encode() in attached.body
     assert b'id="conversation-storm"' not in attached.body
 
 
@@ -1290,16 +1295,28 @@ def test_starred_storms_and_chats_head_the_sidebar(console, tmp_path: Path, monk
     assert store.sidebar_entries() != before
     assert {row["id"]: row["updated_at"] for row in store.jobs(include_conversations=True)} == updated
 
-    html = _sidebar(app)
-    starred = html[html.index('<section class="sidebar-project sidebar-starred open"') : html.index("</section>")]
+    html = _sidebar(app, job="demo-job")
+    starred = html[html.index('<section class="sidebar-project sidebar-starred open') : html.index("</section>")]
     assert html.index("sidebar-starred") < html.index('data-project="arrdem/source"')
     links = re.findall(r'href="([^"]+)"', starred)
-    assert set(links) == {f"/jobs/{storm}", f"/conversations/{chat['conversation_id']}", "/jobs/demo-job"}
-    # Each starred row says which project it is from, in its visible text, not only a tooltip; the project trees
-    # still list them too.
+    # The starred storms and chats, and the prime under the starred storm: it is listed with what runs under it.
+    assert set(links) == {
+        f"/jobs/{storm}",
+        f"/conversations/{chat['conversation_id']}",
+        "/jobs/demo-job",
+        "/jobs/demo-job?session=buer-001",
+    }
+    # Each starred row says which project it is from, in its visible text, not only a tooltip.
     assert '<span class="flow-context">arrdem/source · Implementer</span>' in starred
-    assert f'data-job-id="{chat["job_id"]}"' in starred
-    assert html.count(f'href="/conversations/{chat["conversation_id"]}"') == 2
+    # Only the starred rows are the list's own rows, each with its job id; the gear's star reads those.
+    [section] = [
+        node for node in _SidebarMarkup(html).root["children"] if "sidebar-starred" in node["attrs"].get("class", "")
+    ]
+    [rows] = [node["children"] for node in section["children"] if node["tag"] == "ul"]
+    assert [row["attrs"]["data-job-id"] for row in rows] == [storm, chat["job_id"], "demo-job"]
+    # It is listed only there: the project trees leave a starred storm or chat, and its agents, out.
+    for link in links:
+        assert html.count(f'href="{link}"') == 1, link
     chat_page = _get(app.conversation_view, chat["url"], {}, conversation_id=chat["conversation_id"]).body.decode()
     assert 'aria-pressed="true">★ Starred</button>' in chat_page
 
@@ -1313,6 +1330,69 @@ def test_starred_storms_and_chats_head_the_sidebar(console, tmp_path: Path, monk
 
     assert _post(app.star_job, "/api/jobs/x/star", {"starred": "yes"}, job_id=storm).status_code == 400
     assert _post(app.star_job, "/api/jobs/nope/star", {"starred": True}, job_id="nope").status_code == 404
+
+
+def test_a_starred_chat_leaves_its_storms_tree_and_a_starred_storm_brings_its_chats(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "star_tree_repo")))
+    chat = create_agent(store, task="Explore the adapter", mode="implementer")
+    storm = create_agent(store, task="Ship the adapter", mode="prime")["job_id"]
+    store.register_activation(
+        activation_id="star-chat-runner", job_id=chat["job_id"], role="implementer", task_ref="prompt", tasking="Explore"
+    )
+    store.attach_conversation(chat["conversation_id"], storm)
+    tree = _project_tree(store)
+    [storm_row] = [item for item in tree["entries"] if item["id"] == storm]
+    assert [child["id"] for child in storm_row["children"]] == [chat["conversation_id"]]
+
+    # The chat starred: it is listed under Starred, not under its storm, and its project still counts its agent.
+    store.set_job_starred(chat["job_id"], True)
+    nav = navigation(store)
+    tree = next(row for row in nav["projects"] if row["name"] == "arrdem/source")
+    [storm_row] = [item for item in tree["entries"] if item["id"] == storm]
+    assert storm_row["children"] == [] and not storm_row["tree_live"]
+    assert [item["id"] for item in nav["starred"]] == [chat["conversation_id"]]
+    assert nav["starred"][0]["tree_badge"]["phase"] and tree["live"] == 1
+
+    # The storm starred instead: it is listed under Starred with its chat, and neither is in the project's tree.
+    store.set_job_starred(chat["job_id"], False)
+    store.set_job_starred(storm, True)
+    nav = navigation(store)
+    tree = next(row for row in nav["projects"] if row["name"] == "arrdem/source")
+    [pinned] = nav["starred"]
+    assert pinned["id"] == storm and [child["id"] for child in pinned["children"]] == [chat["conversation_id"]]
+    assert pinned["tree_live"] == 1 and tree["live"] == 1
+    assert {storm, chat["conversation_id"]}.isdisjoint(item["id"] for item in tree["entries"])
+
+
+def test_a_starred_child_from_another_project_keeps_counting_where_its_tree_is(console) -> None:
+    """A chat spawned from a storm counts in the storm's project's header, where its tree is; starring it moves
+    its row to Starred, not its count to the project the chat itself works in."""
+    _app, runtime, _question = console
+    store = runtime.store
+    add_job(store, "sv-parent", "Parent storm", "goal:arrdem/source")
+    options = commands._supervisor_options(
+        job_id="conv-elsewhere",
+        title="Elsewhere",
+        goal="Look elsewhere",
+        project={"name": "other/repo", "forge": "https://forge.test"},
+    )
+    store.register_conversation_config(
+        "conv-elsewhere", "Elsewhere", "implementer", options=options, defaults={}, parent_job_id="sv-parent"
+    )
+    store.register_activation(
+        activation_id="elsewhere-head", job_id="conv-elsewhere", role="implementer", task_ref="prompt", tasking="Look"
+    )
+
+    def live() -> dict[str, int]:
+        projects = navigation(store)["projects"]
+        return {row["name"]: row["live"] for row in projects if row["name"] in ("arrdem/source", "other/repo")}
+
+    unstarred = live()
+    assert unstarred["other/repo"] == 0 and unstarred["arrdem/source"] >= 1
+    store.set_job_starred("conv-elsewhere", True)
+    assert live() == unstarred
 
 
 def test_the_director_renames_storms_and_chats_from_the_gear(console, tmp_path: Path, monkeypatch) -> None:
@@ -1633,6 +1713,7 @@ def test_sidebar_breaks_cycles_and_recency_sorts_each_level() -> None:
         jobs=list,
         sessions=lambda _owner: [],
         needs_attention=list,
+        apex_jobs=set,
         projects=list,
         conversations=lambda: [
             chat("cycle-a", "01", parent="cycle-b"),
@@ -1888,6 +1969,63 @@ def test_sidebar_fragment_tracks_agent_and_storm_lifecycle(console, tmp_path: Pa
     closed = fragment({"conversation": conversation})
     assert link + current in closed and b'activity-done" data-connected="false"' in closed
     assert b"sidebar-conversation inactive" in fragment()
+
+
+def test_sidebar_storm_rows_show_one_status_mark_and_list_the_prime_first(console) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    add_job(store, "sv-marks", "Burn down known failures", "goal:arrdem/source")
+    for session, role, tasking in (
+        ("marks-worker", "implementer", "Follow up the walk timeout"),
+        ("marks-mender", "mender", "Recover the certified fixture"),
+        ("marks-prime", "supervisor", "Coordinate the burndown"),
+    ):
+        store.register_activation(
+            activation_id=session, job_id="sv-marks", role=role, task_ref=f"goal:{session}", tasking=tasking
+        )
+    store.append("marks-prime", "sv-marks", "agent_settled", {"type": "agent_settled"})
+    store.append("marks-mender", "sv-marks", "tool_execution_start", {"type": "tool_execution_start", "toolName": "bash"})
+    store.append("marks-worker", "sv-marks", "turn_start", {"type": "turn_start"})
+    page = _sidebar(app, job="sv-marks")
+    start = page.index('data-flow-id="sv-marks"')
+    storm = page[start : page.index("</li>\n</ul>", start)]
+    # The storm's line is its title, then one mark: the busiest phase, its count of each phase in its title.
+    line = storm[: storm.index("</a>")]
+    assert re.findall(r'<span class="([^"]*)"', line) == [
+        "flow-title",
+        "live-indicator status-mark activity activity-live",
+        "flow-attention",
+    ]
+    assert 'data-phase="tool" title="Goals · 1 working · 1 model working · 1 live &amp; idle"' in line
+    # Under it, its prime first, then its workers; each with the same mark.
+    rows = re.findall(r'href="/jobs/sv-marks\?session=([\w-]+)"', storm)
+    assert rows == ["marks-prime", "marks-worker", "marks-mender"]
+    assert storm.count("live-indicator status-mark") == 4
+
+
+def test_sidebar_crowns_apex_sessions_and_flags_primes_left_of_their_names(console, tmp_path: Path) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "glyph_repo")))
+    apex = create_agent(store, task="Steer the storms", mode="implementer")
+    looking = create_agent(store, task="Look into the flake", mode="investigate")
+    add_job(store, "sv-flagged", "Burn down known failures", "goal:arrdem/source")
+    for session, role in (("flag-prime", "supervisor"), ("flag-worker", "mender")):
+        store.register_activation(
+            activation_id=session, job_id="sv-flagged", role=role, task_ref=f"goal:{session}", tasking=session
+        )
+    assert store.apex_jobs() >= {apex["job_id"]} and looking["job_id"] not in store.apex_jobs()
+    page = _sidebar(app, job="sv-flagged")
+    crown = '<svg class="role-glyph role-apex" viewBox="0 0 16 16" role="img" aria-label="Apex"><title>Apex</title>'
+    pennant = '<svg class="role-glyph role-prime" viewBox="0 0 16 16" role="img" aria-label="Prime"><title>Prime</title>'
+    # The apex chat's crown is the first thing in its name, left of it; a chat that is not apex has none.
+    assert re.search(rf'<span class="flow-title">{re.escape(crown)}.*?</svg>Steer the storms</span>', page)
+    assert '<span class="flow-title">Look into the flake</span>' in page
+    # The storm's prime carries the pennant left of its summary; its worker, nothing; the storm's own row, nothing.
+    assert re.search(rf'<span class="agent-summary">{re.escape(pennant)}.*?</svg>flag-prime</span>', page)
+    assert '<span class="agent-summary">flag-worker</span>' in page
+    assert '<span class="flow-title">Burn down known failures</span>' in page
+    assert page.count(crown) == 1  # Only the apex chat; the fixture's demo storm's prime has its own pennant.
 
 
 def test_conversation_history_backfills_across_goal_runners_without_other_agents(console, tmp_path: Path) -> None:

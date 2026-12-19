@@ -165,6 +165,7 @@ def navigation(
             asking[item["session_id"]] = asking.get(item["session_id"], 0) + 1
     entries: dict[str, dict[str, Any]] = {}
     projects: dict[str, dict[str, Any]] = {}
+    apex = store.apex_jobs()
     current_project = project
 
     def group(name: str) -> dict[str, Any]:
@@ -212,11 +213,11 @@ def navigation(
             else str(state).replace("_", " ")
         )
         flow["active"] = bool(flow["live"] or flow["attention"] or flow["selected"])
-        # The storm's entry stands for its coordinator (whose chat is the storm's Prime tab); the
-        # rows under it are the workers, by role.
+        # The rows under the storm are its agents: its prime first (its chat is the storm's Prime tab),
+        # then the workers, by role.
         ordered = sorted(
-            (s for s in live if s["persona"] not in COORDINATORS),
-            key=lambda s: (s["persona"], str(s["started_at"])),
+            live,
+            key=lambda s: (s["persona"] not in COORDINATORS, s["persona"], str(s["started_at"])),
         )
         flow["agents"] = [
             {
@@ -224,6 +225,8 @@ def navigation(
                 "name": session["display_name"],
                 "persona": session["persona"],
                 "role": ROLE_NAMES.get(session["persona"], session["persona"]),
+                # A prime's row is marked: a crown if it is an apex session, else the prime's flag.
+                "glyph": ("apex" if job["id"] in apex else "prime") if session["persona"] in COORDINATORS else None,
                 "summary": session.get("tasking"),
                 "attention": asking.get(session["id"], 0),
                 "badge": badges[session["id"]],
@@ -261,6 +264,7 @@ def navigation(
             "kind": "conversation",
             "children": [],
             "role": CONVERSATION_NAMES[conversation["mode"]],
+            "glyph": "apex" if owner in apex else None,  # An apex chat wears a crown.
             "live": live,
             **_badge_fields(_session_badges(store, live_sessions, state)),
             "opened_at": _opened_at(conversation, live_sessions or all_sessions),
@@ -292,7 +296,18 @@ def navigation(
             current_project = item["project"]
 
     _break_parent_cycles(parents, attached)
+    # A starred storm or chat is listed once, under Starred, with what runs under it: the project trees leave it out.
+    # Its live agents still count for the project whose tree it would be in (its root's), as they did unstarred,
+    # though a child spawned from another project's storm is from a project of its own.
+    credited: dict[str, str] = {}
     for owner, item in entries.items():
+        if item.get("star_order"):
+            root = owner
+            while root in parents:
+                root = parents[root]
+            credited[owner] = entries[root]["project"]
+            group(credited[owner])
+            continue
         if owner in parents:
             entries[parents[owner]]["children"].append(item)
         else:
@@ -304,6 +319,8 @@ def navigation(
         group(name)
         if not registered.get("error"):
             mounted.add(name)
+    pinned = starred(entries.values())
+    _summarize_tree(list(pinned))
     # Spawned children may appear under another repo's sidebar root. Keep the main-pane
     # catalogs and the selected job's composer scoped to the repo where the work happens.
     for name, section in projects.items():
@@ -313,14 +330,16 @@ def navigation(
             url=project_home_url(name) if name in mounted else None,
             home_selected=name in mounted and name == project_home,
             selected=name in (project, project_home) or any(item["tree_selected"] for item in roots),
-            live=sum(item["tree_live"] for item in roots),
+            # Its live agents count those of the starred storms and chats from its tree, though Starred lists them.
+            live=sum(item["tree_live"] for item in roots)
+            + sum(item["tree_live"] for item in pinned if credited[item["job_id"]] == name),
             inactive=inactive,
         )
     for section in projects.values():
         _sort_sidebar_entries(section["flows"])
         _sort_sidebar_entries(section["conversations"])
     return {
-        "starred": starred(entries.values()),
+        "starred": pinned,
         "projects": sorted(projects.values(), key=lambda section: (section["name"] == OTHER, section["name"])),
         "current_project": current_project,
     }

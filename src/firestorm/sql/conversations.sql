@@ -48,6 +48,10 @@ SELECT
 FROM conversation AS c INNER JOIN job AS j ON c.job_id = j.id
 WHERE c.job_id = :job_id;
 
+-- name: apex-conversations
+-- The chats whose head is an apex session, by their launch's options (promoting a chat deletes its row here).
+SELECT job_id FROM conversation WHERE json_extract(launch, '$.options.apex') = 1;
+
 -- name: conversations
 SELECT
     c.id,
