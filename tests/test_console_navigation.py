@@ -946,6 +946,78 @@ def test_composer_modes_apex_prompt_and_model_selection(
         create_agent(runtime.store, task="x", mode="wizard")
 
 
+def test_the_model_picker_is_offered_recently_chosen_models_first(console, tmp_path: Path, monkeypatch) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "recent_repo", default="trunk")))
+    catalog = [
+        {"provider": "openai", "model": "gpt-6.2-sol"},
+        {"provider": "openai", "model": "gpt-6.3-astra"},
+        {"provider": "google", "model": "gemini-4-neon"},
+        {"provider": "anthropic", "model": "claude-opus-5-5"},
+    ]
+    monkeypatch.setattr(runtime.pi_models, "available", _async_value(catalog))
+    routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
+    models = lambda: json.loads(_get(routes["/api/models"], "/api/models", {}).body)  # noqa: E731
+
+    # Nothing noted yet: a chat started with a chosen model before noting existed still counts, from its settings.
+    legacy = create_agent(store, task="Older chat", mode="implementer", chat_model={**catalog[2], "thinking": "high"})
+    assert legacy["job_id"] and models()["recent"] == [catalog[2]]
+
+    # A new session's chosen model, then a live switch on a head: newest first, each once.
+    start = routes["/api/agents"]
+    chosen = {**catalog[0], "thinking": "medium"}
+    body = {"task": "Pick sol", "project": "arrdem/source", "chat_model": chosen}
+    made = json.loads(_post(start, "/api/agents", body).body)
+    assert models()["recent"][0] == catalog[0]
+    store.register_activation(
+        activation_id="recent-head", job_id=made["job_id"], role="implementer", task_ref="prompt", tasking="Chat"
+    )
+    store.append_runner_event(
+        "recent-head",
+        {
+            "type": "chat_model_changed",
+            "activation_id": "recent-head",
+            "sequence": 1,
+            "chat_model": {**catalog[1], "thinking": "low"},
+        },
+    )
+    assert models()["recent"][:2] == [catalog[1], catalog[0]]
+    assert models()["models"] == catalog
+
+    # A start that is refused promotes nothing: its model is noted only once the session exists.
+    refused = {"task": "Bad project", "project": "nobody/nothing", "chat_model": {**catalog[3], "thinking": "high"}}
+    assert _post(start, "/api/agents", refused).status_code == 409
+    assert catalog[3] not in models()["recent"]
+
+    # Models Pi has retired give their places to older choices it still offers: the five are counted after filtering.
+    # Chosen sol, astra, then neon: newest first is neon, astra, sol, which is neither name order.
+    retired = [{"provider": "retired", "model": f"old-{n}"} for n in range(5)]
+    for chosen in (catalog[0], catalog[1], catalog[2], *retired):
+        with store.db:
+            store.note_chat_model_choice({**chosen, "thinking": "high"})
+    assert models()["recent"] == [catalog[2], catalog[1], catalog[0]]
+
+    # Only what Pi can still run is offered.
+    monkeypatch.setattr(runtime.pi_models, "available", _async_value(catalog[:1]))
+    assert models()["recent"] == [catalog[0]]
+
+
+def test_model_choices_made_in_the_same_instant_keep_the_order_they_were_made(console) -> None:
+    store = console[1].store
+    sol, astra = {"provider": "openai", "model": "gpt-6.2-sol"}, {"provider": "openai", "model": "gpt-6.3-astra"}
+    for chosen in (sol, astra):  # astra chosen last, though sol sorts first by name
+        with store.db:
+            store.note_chat_model_choice({**chosen, "thinking": "high"})
+    with store.db:
+        store.db.execute("UPDATE chat_model_choice SET chosen_at = '2026-12-19T09:23:53.254Z'")  # one instant
+    assert store.recent_chat_models(limit=2) == [astra, sol]
+
+
+def test_the_model_chip_lists_recent_models_first_then_a_divider_then_the_rest() -> None:
+    subprocess.run([os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("chat_settings.mjs"))], check=True)
+
+
 def test_a_new_session_box_is_a_chat_box_and_takes_files_and_a_compaction_threshold(
     console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
