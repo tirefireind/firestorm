@@ -134,6 +134,7 @@ class Bound:
     turn_baseline_chart: StateChart | None = None
     turn_compat_chart: StateChart | None = None
     review_sweep_chart: StateChart | None = None
+    auto_rebase_chart: StateChart | None = None
     landing_chart: StateChart | None = None
     review_continuation: ContinuationPolicy | None = None
     review_reactor: ReviewReactor | None = None
@@ -460,6 +461,10 @@ class WatchService:
         turn_compat_chart = applied_chart(found["bundle"], compat) if compat else None
         sweep = review_decisions.get("review_sweep")
         review_sweep_chart = applied_chart(found["bundle"], sweep) if sweep else None
+        replay = review_decisions.get("auto_rebase")
+        auto_rebase_chart = applied_chart(found["bundle"], replay) if replay else None
+        if auto_rebase_chart is not None and auto_rebase_chart.arity != 1:
+            raise ValueError("a pinned auto_rebase must decide on one facts record")
         if turn_compat_chart is not None and (
             turn_compat_chart.arity != 3 or not {"observe_review", "admit_offer"}.issubset(turn_compat_chart.entries)
         ):
@@ -518,6 +523,7 @@ class WatchService:
             turn_compat_chart=turn_compat_chart,
             review_sweep_chart=review_sweep_chart,
             landing_chart=landing_chart,
+            auto_rebase_chart=auto_rebase_chart,
             review_continuation=ContinuationPolicy.bind(found["bundle"] if found else None, policy_target)
             if config.kind == REVIEW
             else None,

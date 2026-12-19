@@ -716,6 +716,7 @@ def test_review_watch_binds_auto_rebase_opt_in(tmp_path: Path) -> None:
     rig, watch = _merge_watch(tmp_path, auto_rebase=True)
     rig.tick(0, service=watch)
     assert watch.config.auto_rebase_bases == (INTEGRATION,)
+    assert watch.bound.auto_rebase_chart.name == "auto_rebase_v1"
 
 
 def _merge_pull(number: int, **changes):
