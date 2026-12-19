@@ -34,6 +34,7 @@ def applied(tmp_path_factory):
         ("review", "turn_baseline"),
         ("review", "turn_compat"),
         ("review", "review_sweep"),
+        ("review", "auto_rebase"),
         ("review", "review_continuation"),
         ("review", "landing"),
         ("review", "review_status"),

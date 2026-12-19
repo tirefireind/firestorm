@@ -40,7 +40,6 @@ from firestorm.watch.audit import PULL_HOLD, pull_resource
 from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
 from firestorm.watch.checkout import CheckoutError, Fetched, ReviewCheckout
 from firestorm.watch.forgejo import Forgejo, ForgejoError, PullRequest
-from firestorm.watch.review import Reviewing
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_repair import ReviewRepairDelivery, decide_repair
 from firestorm.watch.service import WatchService
@@ -3537,6 +3536,7 @@ def _apply_review_admission(
     managed: str,
     followup: bool = False,
     sweep_source: str | None = None,
+    replay_source: str | None = None,
 ) -> None:
     fixtures = Path(__file__).parent / "fixtures" / "stormfile"
     project = instance / "project"
@@ -3563,6 +3563,9 @@ def _apply_review_admission(
     if sweep_source is not None:
         (project / "sweep.star").write_text(sweep_source)
         other_refs += ', "review_sweep": storm.machine_ref(":sweep.star", "review_sweep")'
+    if replay_source is not None:
+        (project / "integration.star").write_text(replay_source)
+        other_refs += ', "auto_rebase": storm.machine_ref(":integration.star", "integrate")'
     rule = 'load("@firestorm//defs:minions.star", review_rule = "review_minion")'
     if flow == "custom":
         (project / "flow.star").write_text(
@@ -4064,6 +4067,83 @@ def test_shadow_selection_uses_candidate_offers(tmp_path: Path, monkeypatch, cha
         )
 
 
+def _integration_reads(*actions: str) -> str:
+    return """
+def assess(pull):
+    if pull["phase"] == "before_review":
+        for action in ACTIONS:
+            if action not in pull["effects"]:
+                return step.classical(action = action)
+    return step.done(action = "continue")
+integrate = storm.machine(name = "integrate", entry = assess, args = [dict], decision = True)
+""".replace("ACTIONS", json.dumps(actions))
+
+
+def test_shadow_selection_refuses_reordered_integration_receipts(tmp_path: Path) -> None:
+    pr = pull(31)
+    rig = Rig(tmp_path, [pr])
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no",
+                            replay_source=_integration_reads("observe_approval", "observe_git"))
+    rig.service.refresh(NOW)
+    scheduler = rig.service.scheduler
+    scheduler.policy = replace(scheduler.policy, compute=0)
+    assert rig.tick(400)["sweep"]["error"] is None
+    assert ("cl-review", "pr:31") in scheduler.waiting
+    project = tmp_path / "project"
+    since = NOW.isoformat()
+    recorded = rig.dispatch.watches.q.replay_decision_observations(since=since).fetchall()
+    (project / "integration.star").write_text(_integration_reads("observe_git", "observe_approval"))
+    report = replay_stormfile(project / "Stormfile", tmp_path, since=since)
+    refused = [row for row in report["unavailable_samples"] if row["phase"] in {"before_review", "review_select"}]
+    assert {row["phase"] for row in refused} == {"before_review", "review_select"}
+    assert all("no next recorded observe_git receipt" in row["reason"] for row in refused)
+    assert ("cl-review", "pr:31") in scheduler.waiting and not rig.runners.launched
+    assert rig.dispatch.watches.q.replay_decision_observations(since=since).fetchall() == recorded
+
+
+@pytest.mark.parametrize("case", ["no-pin", "empty", "keep", "skip", "stop"])
+def test_shadow_selection_requires_recorded_integration_before_admission(tmp_path: Path, case: str) -> None:
+    pr = pull(31)
+    rig = Rig(tmp_path, [pr])
+    source = DEFS.joinpath("review_sweep.star").read_text()
+    actions = () if case == "empty" else ("observe_restack",)
+    replay_source = None if case == "no-pin" else _integration_reads(*actions)
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=source,
+                            replay_source=replay_source)
+    rig.service.refresh(NOW)
+    scheduler = rig.service.scheduler
+    scheduler.policy = replace(scheduler.policy, compute=0)
+    assert rig.tick(400)["sweep"]["error"] is None
+    assert ("cl-review", "pr:31") in scheduler.waiting
+
+    # A restack read need not change the checks or Git inputs, but it is still
+    # part of the causal path that justified admission of the recorded offer.
+    project = tmp_path / "project"
+    selector = source.replace("priority = 0", "priority = 7")
+    candidate = selector
+    if case != "keep":
+        stop = ('    if facts.pull.number == 31:\n'
+                '        return step.wait(turn = "director", reason = "stop before admission")\n')
+        candidate = selector.replace(
+            '    if not facts.grant and not hasattr(effects, "before_review"):\n'
+            '        return step.classical(action = "before_review")\n',
+            stop if case == "stop" else "",
+        )
+    (project / "sweep.star").write_text(candidate)
+    report = replay_stormfile(project / "Stormfile", tmp_path, since=NOW.isoformat())
+    unavailable = [row for row in report["unavailable_samples"] if row["phase"] == "review_select"]
+    if case == "skip":
+        [selection] = unavailable
+        assert selection["reason"] == "PR #31 candidate skipped recorded integration replay effects before admission"
+        assert not any(row["phase"] == "review_select" for rows in report["samples"].values() for row in rows)
+    else:
+        assert not unavailable
+        category = "newly_suppressed" if case == "stop" else "outcome_changed"
+        [selection] = [row for row in report["samples"][category] if row["phase"] == "review_select"]
+        assert selection["after"]["offers"] == ([] if case == "stop" else [{"key": "pr:31", "priority": 7}])
+    assert ("cl-review", "pr:31") in scheduler.waiting and not rig.runners.launched
+
+
 @pytest.mark.parametrize("nested_git", [False, True])
 def test_shadow_before_review_only_restores_git_it_requested(tmp_path: Path, monkeypatch, nested_git: bool) -> None:
     pr = pull(31)
@@ -4081,15 +4161,12 @@ def test_shadow_before_review_only_restores_git_it_requested(tmp_path: Path, mon
         '    if not facts.grant and not hasattr(effects, "probe_git"):\n'
         '        return step.classical(action = "probe_git")\n',
     )
-    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=original)
+    replay_source = _integration_reads("observe_git") if nested_git else None
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=original,
+                            replay_source=replay_source)
     project = tmp_path / "project"
     rig.service.refresh(NOW)
 
-    def before_review(evidence):
-        if nested_git:
-            evidence.probe_before_review_git()
-
-    monkeypatch.setattr(Reviewing, "_before_review", lambda _, evidence: before_review(evidence))
     stormfile = project / "Stormfile"
     scheduler = rig.service.scheduler
     scheduler.policy = replace(scheduler.policy, compute=0)
@@ -4116,7 +4193,8 @@ def test_shadow_selection_requires_preloaded_checks_seen_by_observe_review(tmp_p
     pr = pull(31)
     rig = Rig(tmp_path, [pr])
     source = DEFS.joinpath("review_sweep.star").read_text()
-    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="observe", sweep_source=source)
+    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="observe", sweep_source=source,
+                            replay_source=_integration_reads("observe_approval"))
     project = tmp_path / "project"
     baseline = project / "baseline.star"
     baseline.write_text(baseline.read_text().replace(
@@ -4136,11 +4214,6 @@ def test_shadow_selection_requires_preloaded_checks_seen_by_observe_review(tmp_p
         reads.append(head)
         return "success" if checks else "none", checks
 
-    def before_review(watch, evidence):
-        evidence.reviews = watch.forgejo.reviews(evidence.pr.number)
-        evidence.ci_state, evidence.checks = watch.forgejo.ci(evidence.pr.head_sha)
-
-    monkeypatch.setattr(Reviewing, "_before_review", before_review)
     monkeypatch.setattr(rig.forgejo, "ci", ci)
     assert rig.tick(400)["sweep"]["error"] is None
     assert ("cl-review", "pr:31") in scheduler.waiting and reads == [pr.head_sha]
@@ -4153,7 +4226,7 @@ def test_shadow_selection_requires_preloaded_checks_seen_by_observe_review(tmp_p
     ))
     replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
     [selection] = [row for row in replay["unavailable_samples"] if row["phase"] == "review_select"]
-    assert selection["reason"] == "PR #31 needs unrecorded downstream offer inputs for selection"
+    assert selection["reason"] == "PR #31 candidate skipped recorded integration replay effects before admission"
     assert ("cl-review", "pr:31") in scheduler.waiting and reads == [pr.head_sha]
 
     install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})

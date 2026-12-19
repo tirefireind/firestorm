@@ -496,6 +496,17 @@ class ReplayPublicationDeferred(RebaseRefused):
     """Publication did not start a push; the exact pair can be tried again."""
 
 
+class ReplaySnapshotChanged(RebaseRefused):
+    """The previously selected head/base snapshot no longer exists."""
+
+
+class ReplayPushUnconfirmed(CheckoutError):
+    """A push started, but we cannot use the selecting snapshot again this sweep."""
+
+
+ReauthorizeReplay = Callable[[PullRequest, list[PullRequest]], Callable[[], None]]
+
+
 def _approval(pr: PullRequest, reviews: list[Review], login: str) -> Review | None:
     """Do not resurrect a prior approval behind a newer negative, unknown, or dismissed one."""
     latest = max(
@@ -558,13 +569,35 @@ class HostAutoRebase:
             and not hold(pr, now=now, policy=config.policy)[1]
         )
 
-    def attempt(self, pr: PullRequest, protected: set[str], now: datetime) -> bool:
-        """Return true only when this sweep has replaced the head it observed."""
-        if not self.eligible(pr, protected, now) or self._active_repair(pr.head_ref):
+    def publication_blocks_review(self, pr: PullRequest) -> bool:
+        """A PR ref can lag a direct push; reconcile against the actual branch."""
+        review = self.review
+        if pr.head_repo != review.config.repo:
             return False
-        return self._apply(pr, protected, now).outcome == "rebased"
+        attempt = review.service.store.q.auto_rebase_push_for_head(
+            repo=review.config.repo_key, pr=pr.number, head_sha=pr.head_sha,
+        )
+        if attempt is None:
+            return False
+        if not attempt.finished_at:
+            return True  # The push may still be in flight (or its worker crashed).
+        try:
+            return review.checkout.remote_branch(pr.head_ref) != pr.head_sha
+        except (CheckoutError, OSError):
+            return True  # No actual ref observation to clear the fence for this poll.
 
-    def _apply(self, pr: PullRequest, protected: set[str], now: datetime) -> AutoRebaseResult:
+    def replay(
+        self, pr: PullRequest, protected: set[str], now: datetime, *,
+        carry_approval: bool, reauthorize: ReauthorizeReplay,
+    ) -> AutoRebaseResult:
+        if not self.eligible(pr, protected, now) or self._active_repair(pr.head_ref):
+            return AutoRebaseResult("refused", "No host authority to rewrite this head")
+        return self._apply(pr, protected, now, carry_approval=carry_approval, reauthorize=reauthorize)
+
+    def _apply(
+        self, pr: PullRequest, protected: set[str], now: datetime, *,
+        carry_approval: bool = False, reauthorize: ReauthorizeReplay | None = None,
+    ) -> AutoRebaseResult:
         store, config = self.review.service.store, self.review.config
         # Claims are repo-wide, so two opted-in watches cannot both try the same snapshot.
         with store.db:
@@ -581,22 +614,33 @@ class HostAutoRebase:
             [row] = claims
             store.q.set_auto_rebase_feed_base(id=row.id, base_ref=pr.base_ref)
         try:
-            result = self._run(pr, protected, now)
+            result = (
+                self._run(pr, protected, now)
+                if reauthorize is None  # TaskCatchUp supplies its own publication protocol.
+                else self._run(pr, protected, now, carry_approval=carry_approval, reauthorize=reauthorize, claim_id=row.id)
+            )
         except ForgejoError as exc:
             # Leave authenticated remote response bodies out of the public event feed.
             status = f" (HTTP {exc.status})" if exc.status else ""
             result = AutoRebaseResult("failed", f"Forgejo could not verify the pull or branches{status}")
         except ReplayPublicationDeferred as exc:
             result = AutoRebaseResult("deferred", str(exc))
+        except ReplaySnapshotChanged as exc:
+            result = AutoRebaseResult("snapshot_changed", str(exc))
         except RebaseRefused as exc:
             result = AutoRebaseResult("refused", str(exc))
+        except ReplayPushUnconfirmed as exc:
+            result = AutoRebaseResult("push_unconfirmed", str(exc))
         except (CheckoutError, OSError, ValueError) as exc:
             result = AutoRebaseResult("failed", str(exc)[:400])
+        durable_outcome = {
+            "refused": "failed", "push_unconfirmed": "failed", "snapshot_changed": "failed", "deferred": "noop",
+        }.get(result.outcome, result.outcome)
         with store.db:
             store.q.finish_auto_rebase(
                 id=row.id,
                 at=now.isoformat(),
-                outcome={"refused": "failed", "deferred": "noop"}.get(result.outcome, result.outcome),
+                outcome=durable_outcome,
                 detail=result.detail,
                 new_head_sha=result.head_sha,
             )
@@ -723,26 +767,48 @@ class HostAutoRebase:
 
     @contextmanager
     def _publication(self, pr: PullRequest, protected: set[str]) -> Iterator[PullRequest]:
-        yield self.review.forgejo.pull(pr.number)
+        yield self._replay_read(lambda: self.review.forgejo.pull(pr.number))
 
     def _check_publication(self, live: PullRequest, protected: set[str], now: datetime) -> None:
+        config = self.review.config
+        if live.state == "open" and not live.merged and (
+            live.wip or self.review.cases.pull_held(config.repo_key, live.number) or hold(live, now=now, policy=config.policy)[1]
+        ):
+            raise ReplayPublicationDeferred("the pull is draft or held")
         if not self.eligible(live, protected, now):
             raise RebaseRefused("rewrite eligibility changed before publication")
+        if self.review._review_scope(live, now, phase="replay_scope") is not None:
+            raise ReplayPublicationDeferred("the pull is outside review scope at publication")
 
     @staticmethod
     def _replay_read[T](read: Callable[[], T]) -> T:
-        return read()
+        """Defer only transient failures from read-only calls before publication."""
+        try:
+            return read()
+        except ForgejoError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, URLError):
+                cause = cause.reason
+            if exc.status in (408, 429, 500, 502, 503, 504) or (
+                exc.status is None and isinstance(cause, (TimeoutError, ConnectionError))
+            ):
+                raise ReplayPublicationDeferred("Forgejo observations were temporarily unavailable before push") from exc
+            raise
 
     def _fence_before_push(self, live: PullRequest, protected: set[str]) -> None:
         forge = self.review.forgejo
         if self._replay_read(lambda: forge.branch_head(live.base_ref)) != live.base_sha:
-            raise RebaseRefused("head or base moved before publication")
+            raise ReplaySnapshotChanged("head or base moved before publication")
         if shares_open_branch(live, self._replay_read(forge.open_pulls)):
             raise RebaseRefused("the branch is shared with another open pull")
         if self._replay_read(lambda: forge.writable_branch_head(live.head_ref)) != live.head_sha:
             raise RebaseRefused("head is protected, non-writable or no longer current")
 
-    def _run(self, pr: PullRequest, protected: set[str], now: datetime) -> AutoRebaseResult:
+    def _run(
+        self, pr: PullRequest, protected: set[str], now: datetime, *,
+        carry_approval: bool = False, reauthorize: ReauthorizeReplay | None = None,
+        claim_id: int | None = None,
+    ) -> AutoRebaseResult:
         config, checkout, forge = self.review.config, self.review.checkout, self.review.forgejo
         if not self.review.token:
             raise CheckoutError("no Forgejo push credential")
@@ -814,24 +880,51 @@ class HostAutoRebase:
             git.run("merge-base", "--is-ancestor", pr.base_sha, candidate)
             if candidate == pr.head_sha or not git.paths(pr.base_sha, candidate):
                 return AutoRebaseResult("noop", "rebase did not produce a new head with pull request changes")
-            handoff = self._validate_replay(pr, protected, now, git, merge_base, candidate)
+            handoff = None
+            if reauthorize is None or carry_approval:
+                handoff = self._validate_replay(pr, protected, now, git, merge_base, candidate)
             with self._publication(pr, protected) as live:
                 if _pins(live) != _pins(pr):
-                    raise RebaseRefused("head or base moved before publication")
+                    raise ReplaySnapshotChanged("head or base moved before publication")
                 self._check_publication(live, protected, now)
+                verify_evidence = None
+                if reauthorize is not None:
+                    opened = self._replay_read(forge.open_pulls)
+                    try:
+                        verify_evidence = self._replay_read(lambda: reauthorize(live, opened))
+                    except (FlowError, StarlarkError, ValueError) as exc:
+                        raise RebaseRefused("the pinned replay policy could not authorize publication") from exc
                 self._fence_before_push(live, protected)
+                if verify_evidence is not None:
+                    self._replay_read(verify_evidence)
+                    # The Git lease fences the ref, not Forgejo metadata such as consent.
+                    current = self._replay_read(lambda: forge.pull(pr.number))
+                    if _pins(current) != _pins(live):
+                        raise ReplaySnapshotChanged("head or base moved before publication")
+                    _, current_protected, restacks = self.review._managed_scope()
+                    self._check_publication(current, current_protected, now)
+                    if self.review._awaiting_rebase(current, restacks, managed=False):
+                        raise ReplayPublicationDeferred("the pinned replay policy declined publication")
+                    if current != live:
+                        raise ReplayPublicationDeferred("the pull changed during replay reauthorization")
                 # Repair activation and this synchronous publication run in the dispatcher.
                 if self._active_repair(pr.head_ref):
                     raise RebaseRefused("an active repair took ownership of the branch before publication")
-                pushed = git.run(
-                    "push",
-                    "--porcelain",
-                    "--no-verify",
-                    f"--force-with-lease={branch}:{pr.head_sha}",
-                    url,
-                    f"{candidate}:{branch}",
-                    credentials=account,
-                )
+                if claim_id is not None:
+                    # Commit the write fence before Git can change the branch, even if the worker dies.
+                    store = self.review.service.store
+                    with store.db:
+                        store.q.mark_auto_rebase_push_started(id=claim_id)
+                try:
+                    pushed = git.run(
+                        "push", "--porcelain", "--no-verify",
+                        f"--force-with-lease={branch}:{pr.head_sha}", url, f"{candidate}:{branch}",
+                        credentials=account,
+                    )
+                except (CheckoutError, ForgejoError, OSError, ValueError) as exc:
+                    if reauthorize is None:
+                        raise  # TaskCatchUp has its own effect completion protocol.
+                    raise ReplayPushUnconfirmed("Git could not confirm replay publication") from exc
             # Git can exit zero without checking the lease if another pusher has
             # already written the exact deterministic output. That is not our push.
             if not any(line.startswith(f"+\t{candidate}:{branch}\t") for line in pushed.splitlines()):
@@ -854,21 +947,6 @@ class TaskCatchUp(HostAutoRebase):
         super().__init__(tasks)
         self.authorize_publication = authorize_publication
         self.verify_evidence = verify_evidence
-
-    @staticmethod
-    def _replay_read[T](read: Callable[[], T]) -> T:
-        """Defer only transient failures from read-only calls before topic publication."""
-        try:
-            return read()
-        except ForgejoError as exc:
-            cause = exc.__cause__
-            if isinstance(cause, URLError):
-                cause = cause.reason
-            if exc.status in (408, 429, 500, 502, 503, 504) or (
-                exc.status is None and isinstance(cause, (TimeoutError, ConnectionError))
-            ):
-                raise ReplayPublicationDeferred("Forgejo observations were temporarily unavailable before push") from exc
-            raise
 
     def _fence_before_push(self, live: PullRequest, protected: set[str]) -> None:
         if (verify_evidence := self.verify_evidence) is not None:
