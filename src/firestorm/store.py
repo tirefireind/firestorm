@@ -875,6 +875,7 @@ class Store:
             for row in self.sessions(job_id)
         ):
             return  # A late replay from a replaced head is historical evidence only.
+        self.note_chat_model_choice(choice)  # in the caller's transaction, with the change itself
         if launch := self.conversation_configuration(job_id):
             if launch["options"].get("chat_model") != choice:
                 conversation = self.conversation_for_job(job_id)
@@ -4326,6 +4327,49 @@ class Store:
         if row is None:
             return None
         return {**asdict(row), "options": json.loads(row.options), "defaults": json.loads(row.defaults)}
+
+    def note_chat_model_choice(self, choice: Any) -> None:
+        """Remember that a model was chosen for a chat or a storm's head, for the picker's recently used models.
+
+        Writes in the caller's transaction; a caller outside one commits it."""
+        try:
+            choice = validate_chat_model(choice)
+        except ValueError:
+            return
+        self.q.note_chat_model_choice(provider=choice["provider"], model=choice["model"])
+
+    def recent_chat_models(
+        self, *, limit: int = 5, scan: int = 80, offered: list[dict[str, str]] | None = None
+    ) -> list[dict[str, str]]:
+        """The models most recently chosen for a chat or a storm's head, newest first, each once, at most `limit`.
+
+        The choices noted as they are made come first. Before any were noted (an instance older than the noting),
+        the most recently updated jobs' settings fill in: a chat's or storm's settings hold a model only when one
+        was picked for it. Given `offered` (Pi's catalog), only those models count, and older choices fill the
+        places of any it no longer offers."""
+
+        def wanted(model: dict[str, str]) -> bool:
+            return model not in recent and (offered is None or model in offered)
+
+        recent: list[dict[str, str]] = []
+        for row in self.q.recent_chat_model_choices(limit=scan).fetchall():
+            model = {"provider": row.provider, "model": row.model}
+            if wanted(model):
+                recent.append(model)
+                if len(recent) == limit:
+                    return recent
+        for job in self.jobs(include_conversations=True)[:scan]:
+            settings = self.conversation_configuration(job["id"]) or self.storm_configuration(job["id"])
+            try:
+                choice = validate_chat_model((settings or {}).get("options", {}).get("chat_model"))
+            except ValueError:
+                continue
+            model = {"provider": choice["provider"], "model": choice["model"]}
+            if wanted(model):
+                recent.append(model)
+                if len(recent) == limit:
+                    break
+        return recent
 
     def keep_chat_settings(self, job_id: str, settings: dict[str, Any]) -> bool:
         """Keep a head's compaction threshold (or other launch option) in its chat or storm settings, as a new

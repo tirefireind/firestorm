@@ -357,3 +357,16 @@ WHERE status = 'queued' AND consultation_id IN (
     SELECT id FROM consultation
     WHERE job_id = :job_id AND json_extract(evidence_refs, '$[2]') IS NOT 'firestorm/acceptance'
 );
+
+-- name: note-chat-model-choice!
+INSERT INTO chat_model_choice (provider, model, chosen_at, turn)
+VALUES (
+    :provider, :model, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+    (SELECT coalesce(max(turn), 0) + 1 FROM chat_model_choice)
+)
+ON CONFLICT (provider, model) DO UPDATE SET chosen_at = excluded.chosen_at, turn = excluded.turn;
+
+-- name: recent-chat-model-choices
+SELECT provider, model FROM chat_model_choice
+ORDER BY turn DESC, chosen_at DESC
+LIMIT :limit;

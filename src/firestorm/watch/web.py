@@ -609,6 +609,11 @@ def watch_routes(
                 compact_at_tokens=body.get("compact_at_tokens"),
                 attachments=attachments,
             )
+            # The model the new session was started with leads the picker's recent models from now on; noted only
+            # once the session exists, so a start that is refused promotes nothing.
+            if chat_model is not None:
+                with app.store.db:
+                    app.store.note_chat_model_choice(chat_model)
             # The console serves a chat's attachments by artifact rows; the session that sends them is not
             # running yet, so they are the chat's own.
             if attachments:
@@ -647,7 +652,11 @@ def watch_routes(
         return JSONResponse({"ok": True, "report": result})
 
     async def available_models(request: Request) -> JSONResponse:
-        return JSONResponse({"models": await runtime().pi_models.available()})
+        """Pi's catalog, and the models lately chosen from it (newest first) for the picker to offer first."""
+        models = await runtime().pi_models.available()
+        # Only what Pi can still run, the newest five of those; with no catalog, the newest five chosen.
+        recent = runtime().store.recent_chat_models(offered=models or None)
+        return JSONResponse({"models": models, "recent": recent})
 
     async def close_conversation(request: Request) -> JSONResponse:
         store = runtime().store
