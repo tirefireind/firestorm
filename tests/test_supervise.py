@@ -25,6 +25,7 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 from firestorm import app as app_module
 from firestorm import storms
 from firestorm.app import Runtime
+from firestorm.bundles.follow import FOLLOW, SupervisorFollow
 from firestorm.bundles.manifest import build_stormfile, digest, install
 from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _config
@@ -78,6 +79,7 @@ class Rig:
         apex: bool = False,
         web_state: Path | None = None,
         visible_hold: bool = False,
+        resolver: bool = True,
     ) -> None:
         self.web = Store(web_state if web_state is not None else tmp_path / "web.sqlite3")
         register_test_project(self.web, tmp_path / "test_project_checkout")
@@ -88,7 +90,7 @@ class Rig:
         self.checkout = FakeCheckout(self.forgejo, tmp_path)
         self.runners = Runners(tmp_path)
         if visible_hold:
-            _apply_bundle(tmp_path, tmp_path, "netauth", visible_hold=True)
+            _apply_bundle(tmp_path, tmp_path, "netauth", visible_hold=True, resolver=resolver)
         made = commands.create_supervisor(
             self.web,
             name="netauth",
@@ -2577,8 +2579,8 @@ def test_supervisor_retargets_a_child_after_its_parent_merges_and_restacks_only_
     )
 
 
-def _opened(rig: Rig, head: str) -> None:
-    """Task 1's implementer opened #1401 into the working branch, and the head has heard."""
+def _opened(rig: Rig, head: str, number: int = 1401) -> None:
+    """Task 1's implementer opened a PR into the working branch, and the head has heard."""
     rig.ask(head, "create_branch", branch=WORKING)
     rig.ask(head, "spawn_task", title="Task", brief="b", base=WORKING)
     tick = rig.tick(60)
@@ -2586,21 +2588,21 @@ def _opened(rig: Rig, head: str) -> None:
     assert len(implementers) == 1, [row["reason"] for row in tick.get("admission_failed", [])]
     [implementer] = implementers
     repo = rig.service.config.repo
-    rig.forgejo.pulls[1401] = pull(
-        1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude", head_repo=repo, base_repo=repo
+    rig.forgejo.pulls[number] = pull(
+        number, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude", head_repo=repo, base_repo=repo
     )
     rig.web.record_repair(
         command_id="r1",
         activation_id=implementer,
         span=1,
         outcome="pull_request",
-        pr=1401,
+        pr=number,
         summary="s",
         root_cause="c",
         evidence=[],
     )
     rig.tick(70, sweep=False)
-    assert rig.service.work.records.task("sv-netauth", 1).pr == 1401
+    assert rig.service.work.records.task("sv-netauth", 1).pr == number
     rig.tick(80)
     rig.settle(head)
     rig.tick(90)
@@ -2828,6 +2830,127 @@ def _assert_reuses_delivery_slot(rig: Rig, head: str, slot: int, after: int, *, 
     case = rig.service.work.tasks.cases.case(activation)
     assert (case.span, case.slot, case.state) == (span, slot, "running")
     assert slot not in rig.service.free_slots()
+
+
+def _replay_museum_follow(rig: Rig, pr: int, phase: str, head_sha: str) -> dict:
+    trace = rig.dispatch.watches.q.latest_decision_trace(
+        watch_id=rig.service.job_id, chart=FOLLOW, entity_key=f"pr:{pr}", phase=phase,
+    )
+    assert trace is not None and trace.revision == head_sha
+    evidence = json.loads(trace.observation_json)
+    bound = rig.service.bound
+    assert evidence["policy"]["applied_manifest_id"] == bound.manifest_id
+    follow = SupervisorFollow(bound.bundle, bound.target, bound.rebase_conflict_phase, bound.manifest_id)
+    outcome, calls = follow.decide(evidence["facts"])
+    assert outcome == evidence["outcome"] and calls == evidence["calls"]
+    return outcome
+
+
+def test_museum_1192_conflict_recovery_reuses_the_host_slot(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path, visible_hold=True, resolver=False)
+    commands.attach_minion(
+        rig.web, rig.service.job_id, "rebase", note="Enable managed restacks", instance_root=tmp_path
+    )
+    head = rig.start()
+    assert "resolver" not in rig.service.bound.actors
+    _opened(rig, head, 1192)
+    config, work = rig.service.config, rig.service.work
+    old = rig.forgejo.pulls[1192]
+    blocked = replace(old, base_sha=sha(92), mergeable=False)
+    rig.forgejo.pulls[1192] = blocked
+    rig.forgejo.branches[WORKING] = blocked.base_sha
+    rig.forgejo.review(1192, "claude-reviewer", "APPROVED", old.head_sha)
+    monkeypatch.setattr(GitRebase, "prepare", lambda *_: ["conflict.md"])
+    rig.tick(120)
+    assert rig.forgejo.merge_styles == []
+    assert work.records.task(config.id, 1).state == "open"
+
+    [escalated] = rig.dispatch.watches.status(config.id)["rebases"]
+    assert escalated["pr"] == 1192 and escalated["state"] == "escalated"
+    assert _replay_museum_follow(rig, 1192, "prepared", old.head_sha)["effects"] == ["escalate"]
+    rig.tick(125)
+    [repair] = work.tasks.running()
+    assert (repair.pr, repair.kind) == (1192, "follow_up")
+    assert rig.service.store.pull_held(config.repo_key, 1192)
+    assert repair.slot not in rig.service.free_slots()
+
+    # Take the owner-repair path after a durable escalation. The publication
+    # supersedes the failed pair; simply retrying its preparation would not.
+    recovered = replace(rig.forgejo.pulls[1192], head_sha=sha(93), mergeable=True)
+    rig.forgejo.pulls[1192] = recovered
+    rig.checkout.descends.update({(old.base_sha, blocked.base_sha), (blocked.base_sha, recovered.head_sha)})
+    rig.web.record_repair(
+        command_id="museum-1192-repair",
+        activation_id=repair.activation_id,
+        span=1,
+        outcome="pull_request",
+        pr=1192,
+        summary="Published a conflict resolution",
+        root_cause="Working base moved",
+        evidence=[],
+    )
+    rig.tick(126, sweep=False)
+    assert not rig.service.store.pull_held(config.repo_key, 1192)
+    # Green CI alone cannot carry the previous head's approval through the repair.
+    rig.forgejo.ci_states[recovered.head_sha] = "success"
+    rig.tick(130)
+    assert rig.forgejo.merge_styles == []
+    rig.forgejo.ci_states[recovered.head_sha] = "pending"
+    rig.forgejo.review(1192, "claude-reviewer", "APPROVED", recovered.head_sha)
+    rig.tick(140)
+    assert rig.forgejo.merge_styles == []
+    rig.forgejo.ci_states[recovered.head_sha] = "success"
+    rig.tick(150)
+    assert rig.forgejo.merged == [(1192, recovered.head_sha)]
+    assert work.records.task(config.id, 1).state == "merged"
+    assert not rig.service.store.pull_held(config.repo_key, 1192)
+    _assert_reuses_delivery_slot(rig, head, repair.slot, 160)
+    assert rig.forgejo.merge_styles == ["squash"]
+
+
+def test_museum_1182_veto_allows_one_squash_then_reuses_the_host_slot(tmp_path: Path):
+    rig = Rig(tmp_path, visible_hold=True)
+    head = rig.start()
+    _opened(rig, head, 1182)
+    config, work = rig.service.config, rig.service.work
+    old = rig.forgejo.pulls[1182]
+    rig.forgejo.review(1182, "claude-reviewer", "APPROVED", old.head_sha)
+    rig.forgejo.review(1182, "arrdem", "REQUEST_CHANGES", old.head_sha)
+    [follow_up] = rig.tick(120)["sweep"]["dispatched"]
+    case = work.tasks.cases.case(follow_up)
+    assert rig.service.store.pull_held(config.repo_key, 1182)
+    assert case.slot not in rig.service.free_slots()
+    assert rig.forgejo.merge_styles == []
+
+    rig.forgejo.review(1182, "arrdem", "COMMENT", old.head_sha)
+    rig.tick(130)
+    assert rig.forgejo.merge_styles == []
+    fresh = replace(rig.forgejo.pulls[1182], head_sha=sha(82))
+    rig.forgejo.pulls[1182] = fresh
+    rig.web.record_repair(
+        command_id="museum-1182-repair",
+        activation_id=follow_up,
+        span=1,
+        outcome="pull_request",
+        pr=1182,
+        summary="Published an update",
+        root_cause="Addressed review",
+        evidence=[],
+    )
+    rig.tick(140, sweep=False)
+    assert not rig.service.store.pull_held(config.repo_key, 1182)
+    rig.forgejo.review(1182, "claude-reviewer", "APPROVED", fresh.head_sha)
+    rig.tick(150)
+    assert "land" not in _replay_museum_follow(rig, 1182, "landing", fresh.head_sha)["effects"]
+    assert rig.forgejo.merge_styles == []
+    assert work.records.task(config.id, 1).state == "open"
+
+    rig.forgejo.review(1182, "arrdem", "APPROVED", fresh.head_sha)
+    rig.tick(160)
+    assert rig.forgejo.merged == [(1182, fresh.head_sha)]
+    assert work.records.task(config.id, 1).state == "merged"
+    _assert_reuses_delivery_slot(rig, head, case.slot, 170)
+    assert rig.forgejo.merge_styles == ["squash"]
 
 
 def test_external_merge_reconciles_reassigned_pull_after_observed_close(tmp_path: Path):
@@ -3713,7 +3836,7 @@ def test_a_failed_pr_status_decision_leaves_the_update_available_for_retry(tmp_p
     assert "CI failure" in event.text and not event.ambient
 
 
-def _apply_bundle(instance: Path, tmp_path: Path, prime: str, *, visible_hold: bool = False) -> None:
+def _apply_bundle(instance: Path, tmp_path: Path, prime: str, *, visible_hold: bool = False, resolver: bool = True) -> None:
     """The Contact Light bundle applied to an instance: the job under test is a storm invoked from its prime."""
 
     project = tmp_path / f"stormfile-{prime}"
@@ -3725,6 +3848,10 @@ def _apply_bundle(instance: Path, tmp_path: Path, prime: str, *, visible_hold: b
         source = "\n".join(line for line in stormfile.read_text().splitlines() if '"EMB_TOKEN"' not in line)
         stormfile.write_text(
             source.replace('name = "cl-tasks",', 'name = "cl-tasks",\n    visible_follow_up_hold = True,') + "\n"
+        )
+    if not resolver:
+        stormfile.write_text(
+            stormfile.read_text().replace('name = "cl-rebase",', 'name = "cl-rebase",\n    resolver = None,')
         )
     install(
         build_stormfile(stormfile),
