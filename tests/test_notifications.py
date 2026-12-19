@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
+import subprocess
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.resources import files
 from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
@@ -21,6 +24,7 @@ from firestorm.app import Runtime
 from firestorm.driver.main import _config
 from firestorm.driver.notifications import NotificationDelivery
 from firestorm.store import Store
+from firestorm.version import SERVER_VERSION, content_version
 from firestorm.watch import commands
 
 
@@ -126,7 +130,7 @@ def test_conversation_close_retires_notifications(runtime, auto_close):
                 commands.close_conversation(store, job)
             assert store.conversation(job)["state"] == "done"
             _assert_retired(store, job, session)
-            assert await receive() == {"type": "notifications", "items": []}
+            assert await receive() == {"type": "notifications", "items": [], "version": SERVER_VERSION}
             assert await receive() == {"type": "sidebar_changed"}
 
     asyncio.run(exercise())
@@ -635,3 +639,65 @@ def test_notifications_ws_projects_action_needed(runtime):
     assert by_id[with_action]["action_needed"] == "Restart bazel-warm runner"
     assert by_id[with_action]["severity"] == "warning"
     assert "action_needed" not in by_id[without_action]
+
+
+def test_the_console_version_is_a_digest_of_what_it_is_made_from(tmp_path):
+    root = tmp_path / "pkg"
+    (root / "static").mkdir(parents=True)
+    (root / "app.py").write_text("x = 1\n")
+    (root / "static" / "page.js").write_text("go()\n")
+    first = content_version(root)
+    assert first == content_version(root) and len(first) == 12
+    # A restart on the same code keeps it: bytecode and caches are not what a page depends on.
+    (root / "__pycache__").mkdir()
+    (root / "__pycache__" / "app.cpython-314.pyc").write_bytes(b"compiled")
+    (root / "static" / "stale.pyc").write_bytes(b"compiled")
+    assert content_version(root) == first
+    # A change to any file, or to where one is, changes it.
+    (root / "static" / "page.js").write_text("go(2)\n")
+    changed = content_version(root)
+    assert changed != first
+    (root / "static" / "page.js").rename(root / "page.js")
+    assert content_version(root) not in (first, changed)
+    assert SERVER_VERSION == content_version(files("firestorm"))
+
+
+def test_pages_and_the_notifications_feed_report_the_console_version(runtime):
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""})
+    page = asyncio.run(app_module.index(request)).body.decode()
+    head = page.split("</head>", 1)[0]
+    assert f'<meta name="firestorm-version" content="{SERVER_VERSION}">' in head
+    # The version script runs before the feed that reports the console's version is opened.
+    assert head.index("/app/version.js?v=") < head.index("/app/notifications.js?v=")
+
+    async def exercise():
+        async with _notifications_socket() as receive:
+            # The inbox is the first frame on connect (online_restart checks it); the version rides along.
+            first = await receive()
+            assert first["type"] == "notifications" and first["version"] == SERVER_VERSION
+
+    asyncio.run(exercise())
+
+
+def test_a_page_reloads_when_the_console_changes_under_it_but_keeps_unsent_work(tmp_path):
+    """The shipped version.js, notifications.js delivering the feed's frames to it, and home's role picker beside it
+    (version_reload.mjs)."""
+    static = Path(app_module.__file__).with_name("static")
+    # Home's script as it ships: the template's own, which has no template expressions in it.
+    template = (Path(app_module.__file__).with_name("templates") / "home.html").read_text()
+    start = template.index("<script>\n(() => {\n  const coldForm")
+    home = tmp_path / "home.js"
+    home.write_text(template[start + len("<script>") : template.index("</script>", start)])
+    result = subprocess.run(
+        [
+            os.environ["FIRESTORM_TEST_NODE"],
+            str(Path(__file__).with_name("version_reload.mjs")),
+            str(static / "version.js"),
+            str(static / "notifications.js"),
+            str(home),
+        ],
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode()

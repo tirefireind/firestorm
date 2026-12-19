@@ -77,6 +77,7 @@ from firestorm.scoreboard import DEFAULT_WINDOW, read_scoreboard, waited
 from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, PR_REPAIR_MESSAGE_PREFIX, Store, TankBusy, watched
 from firestorm.trackers.tattle import TattleError, packaged_tracker
+from firestorm.version import SERVER_VERSION
 from firestorm.watch.briefings import BriefingQuery, read_briefing
 from firestorm.watch.cases import (
     read_burndown,
@@ -1151,6 +1152,9 @@ _TEMPLATES.globals["app_asset_version"] = hashlib.sha256(
         if path.name.endswith((".js", ".css"))
     )
 ).hexdigest()[:12]
+# What this console is made from: an open page compares it with the version its feed reports, and reloads when the
+# console has changed under it (static/version.js).
+_TEMPLATES.globals["server_version"] = SERVER_VERSION
 # The livery's stylesheet is served unversioned at /static/tfi.css; without this a browser keeps
 # yesterday's kit (and, say, an unstyled menu button) until its cache gives up.
 _TEMPLATES.globals["livery_css_version"] = hashlib.sha256(
@@ -3224,7 +3228,9 @@ async def notifications_websocket(ws: WebSocket) -> None:
         frames = []
         if fingerprint != previous:
             previous = fingerprint
-            frames.append({"type": "notifications", "items": items})
+            # The inbox is the first frame on every connect, and every page with the bell holds this feed: the
+            # console's version rides along, so a page reconnecting after a deploy learns it is stale.
+            frames.append({"type": "notifications", "items": items, "version": SERVER_VERSION})
         if sidebar:
             # By agent, not only by storm: each agent's row carries its own count.
             attention = Counter((item["job_id"], item["session_id"]) for item in items)
