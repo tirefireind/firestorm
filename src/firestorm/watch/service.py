@@ -588,7 +588,7 @@ class WatchService:
                     observation_error = exc
         result["collected"] += await self._collect(now)
         if self.conversation and state == "running":
-            self._retire_finished_helper(now)
+            self._retire_finished_conversation(now)
         fired, needs_head = self.web_store.fire_due_agent_wakes(self.job_id, now)
         if fired:
             result["agent_wakes_fired"] = fired
@@ -652,14 +652,25 @@ class WatchService:
                 result["started"] = started
         return result
 
-    def _retire_finished_helper(self, now: datetime) -> None:
+    def _retire_finished_conversation(self, now: datetime) -> None:
         """Close through the normal conversation path, only after the runner has durably parked."""
         web, job = self.web_store, self.job_id
-        if not (web.conversation_configuration(job) or {}).get("bounded"):
+        if not commands.conversation_can_finish(web, self.conversation):
             return
         parked = web.q.hibernated_conversation_head(job_id=job)
         if not parked or not (receipt := web.q.conversation_finish_request(session_id=parked.id, parked=True)):
             return
+        if self.conversation["mode"] == "implementer":
+            # A direct PR publication and finish can happen in the same turn.
+            # Once parked the runner cannot publish another PR, so read the forge
+            # now, before the transaction checks for unfinished owned work.
+            if web.q.conversation_has_open_children(job_id=job) or not isinstance(self.work, Supervising):
+                return
+            try:
+                self.work.observe_conversation_publications()
+            except ForgejoError as exc:
+                log.warning("deferring finish of %s: cannot verify pull request state: %s", job, exc)
+                return
 
         if web.close_conversation(
             self.conversation["id"],
@@ -669,7 +680,8 @@ class WatchService:
             has_pending_mail=self._conversation_has_pending_mail,
         ):
             parent = self.conversation["parent_job_id"]
-            if parent and (web.job(parent) or {}).get("state") == "running":
+            bounded = (web.conversation_configuration(job) or {}).get("bounded")
+            if bounded and parent and (web.job(parent) or {}).get("state") == "running":
                 summary = json.loads(receipt.body)["summary"]
                 self.work.records.event(parent, f"Helper {job} finished: {summary}", now)
                 web.submit_watch_trigger(parent, source="watchdog", reason=f"helper {job} finished")
@@ -1354,10 +1366,7 @@ class WatchService:
             self._idle_heads[sid] = (sequence, since)
         if (
             (now - since).total_seconds() < self.idle_hibernate_seconds
-            and not (
-                (self.web_store.conversation_configuration(self.job_id) or {}).get("bounded")
-                and self.web_store.q.conversation_finish_request(session_id=sid, parked=False)
-            )
+            and not self.web_store.q.conversation_finish_request(session_id=sid, parked=False)
         ):
             return
         try:

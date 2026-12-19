@@ -17,6 +17,11 @@ Minimal high-signal invariants for ad-hoc apex/operator diagnostics against a li
   - `watch`, `watch_sweep_event`, `watch_observation`, `watch_case`, `supervisor_task`, `supervisor_head`, `supervisor_event`, `efficacy_finding`, `watchdog_audit`.
   - `decision_chart_trace`: timestamp column is `observed_at` (not `at`).
 
+## Completing Implementer Conversations
+- To publish with `fj` or the Forgejo API, push to the branch assigned to your conversation or run `firestorm_supervise(action="create_branch", branch="arrdem/topic")` **before** pushing to a custom branch. Review and conversation sweeps can bind a PR from a recorded branch when the PR author matches the conversation's forge login; `register_pr` binds it explicitly without waiting for a sweep.
+- Checking out a PR or pushing to an unrecorded branch does not register ownership. Discovery only sees open PRs: a PR that opens and reaches a terminal state between observations needs explicit registration while it is open. Do not infer ownership of existing terminal PRs from a checkout.
+- When all owned PRs are merged or closed, Firestorm can close the idle conversation. If no review outcome will do that, use `firestorm_supervise(action="finish", summary="...")` and let the turn settle. This targets only the calling conversation and will not interrupt active children, open owned PRs, or pending input.
+
 ## HTTP API Quirks
 - `POST /api/consultations/{id}/reply`: requires `expected_revision` (integer) and `idempotency_key` (string), plus `option_id` for a structured choice and/or `message` for free text (`message` may accompany `option_id`; `note` is ignored).
 - `POST /api/jobs/{id}/goal`: body `{"goal": "..."}`.

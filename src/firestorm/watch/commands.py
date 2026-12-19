@@ -186,6 +186,12 @@ def conversation_allows_action(mode: str, action: str) -> bool:
     )
 
 
+def conversation_can_finish(store: Any, conversation: dict[str, Any]) -> bool:
+    return conversation["mode"] == "implementer" or bool(
+        (store.conversation_configuration(conversation["job_id"]) or {}).get("bounded")
+    )
+
+
 def assignment_bucket(action: str, payload: dict[str, Any]) -> str | None:
     if action == "spawn_task":
         if "incident_key" in payload:
@@ -437,7 +443,7 @@ def submit(
     action = actions.aliases.get(action, action)
     if conversation and not (
         conversation_allows_action(conversation["mode"], action)
-        or action == "finish" and (store.conversation_configuration(job_id) or {}).get("bounded")
+        or action == "finish" and conversation_can_finish(store, conversation)
     ):
         raise ValueError(f"{action} is unavailable in this conversation")
     if store.fork_metadata(job_id) and action not in {"finish", "set_title", "grade_turn", "record_negative_finding"}:
@@ -523,10 +529,11 @@ def _queue(
             payload=json.dumps(payload),
             payload_hash=digest,
         )
-        if action == "finish" and (store.conversation_configuration(job_id) or {}).get("bounded"):
+        conversation = store.conversation_for_job(job_id) if action == "finish" else None
+        if conversation and conversation_can_finish(store, conversation):
             # Commit the typed receipt with command deduplication, before the runner can take more input.
             if store.session(activation_id)["status"] != "running":
-                raise ValueError("the helper's activation is no longer running")
+                raise ValueError("the conversation's activation is no longer running")
             store.q.insert_event(
                 job_id=job_id,
                 session_id=activation_id,
@@ -540,7 +547,7 @@ def _queue(
                     }
                 ),
             )
-            # No result prompt back to the helper: it would start another turn after finish.
+            # No result prompt back to the conversation: it would start another turn after finish.
             store.wq.take_supervisor_command(id=command_id)
             return {"command_id": command_id, "duplicate": False}
     store.submit_watch_trigger(job_id, source=trigger, reason=action)

@@ -279,7 +279,7 @@ PRIME_ACTIONS = [
         "title": _line("one line"),
         "body": _text("the pull request description"),
     }),
-    _runtime_action("register_pr", _register_pr_impl, doc = "register an open pull request on your branch for this session", args = {
+    _runtime_action("register_pr", _register_pr_impl, doc = "register an open PR you published (including via fj/API) from a branch Firestorm assigned to this job", args = {
         "pr": _number("the pull request to register"),
     }),
     _runtime_action("edit_pull", _edit_pull_impl, doc = "change the title, the body or both of a pull request you opened", args = {
@@ -481,7 +481,7 @@ PRIME_ACTIONS = [
         "allow_new_tests": attr.bool(doc = "mend: permit new regression or unit tests when this task requires them"),
         "note": _text("review: your account for the reviewer", mandatory = False),
     }),
-    _runtime_action("finish", _finish_impl, doc = "explicitly complete a prime goal or bounded Apex helper assignment", args = {
+    _runtime_action("finish", _finish_impl, doc = "complete a prime goal, a bounded Apex assignment, or your own implementer conversation after the turn settles", args = {
         "summary": _text("what you achieved and what is left, for whoever you answer to"),
     }),
 ]

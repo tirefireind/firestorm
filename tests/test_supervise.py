@@ -2064,6 +2064,7 @@ def test_chat_register_pr_requires_an_authoritative_branch_assignment(tmp_path: 
     rig.forgejo.pulls[registered.number] = registered
     rig.ask(session, "register_pr", pr=registered.number)
     rig.tick(30, service)
+    assert f"registered #{registered.number} for {owner}" in rig.told(session)
     assert rig.web.q.pr_owner(repo=config.repo_key, pr_number=registered.number).owner_job_id == owner
 
 

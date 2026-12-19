@@ -73,6 +73,9 @@ SELECT * FROM pr_ownership WHERE repo = :repo AND pr_number = :pr_number;
 -- name: open-owned-prs
 SELECT pr_number FROM pr_ownership WHERE repo = :repo AND state = 'open';
 
+-- name: owned-pr-states
+SELECT pr_number, state FROM pr_ownership WHERE repo = :repo AND owner_job_id = :owner_job_id;
+
 -- name: terminal-owned-prs
 -- The legacy column name also covers closures without a merge.
 SELECT pr_number, state, merge_acknowledged AS acknowledged FROM pr_ownership

@@ -9,6 +9,7 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -23,6 +24,7 @@ from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox_host import MailboxHost
 from firestorm.store import Store
 from firestorm.watch import commands
+from firestorm.watch.forgejo import ForgejoError
 from firestorm.watch.legacy_retirement import legacy_retirement
 from firestorm.workflow import packaged_chart
 
@@ -510,6 +512,111 @@ def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path) -
         rig.web.queue_director_message(job, sid, "racing-input", "New work.")
 
 
+def test_implementer_can_finish_only_its_own_conversation(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setitem(commands.AGENT_MODES, "implementer", {**commands.AGENT_MODES["implementer"], "apex": False})
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, task="Fix one adapter.")["job_id"]
+    other = commands.create_agent(rig.web, task="Check another adapter.")["job_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(owner)
+    _saved_chat(tmp_path, sid)
+
+    with pytest.raises(ValueError, match="director's apex"):
+        rig.ask(sid, "close_conversation", job=other, force=True)
+    with pytest.raises(ValueError, match="takes only .*summary"):
+        rig.ask(sid, "finish", summary="Close the other one.", job=other)
+    rig.web.post_agent_notification(sid, "notice", "An old status update", "No action needed.")
+    rig.web.schedule_agent_wake(sid, "follow-up", 60, "Check again.", now=NOW)
+    assert rig.web.q.unread_agent_notifications().fetchall()
+    assert rig.web.q.has_pending_agent_wakes(job_id=owner)
+
+    rig.ask(sid, "finish", summary="Adapter fixed.")
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.job(owner)["state"] == "running"
+    record_helper_exit(rig, sid)
+    rig.tick(2, service, sweep=False)
+
+    assert rig.web.job(owner)["state"] == "done"
+    assert rig.web.job(other)["state"] == "running"
+    assert not rig.web.q.unread_agent_notifications().fetchall()
+    assert not rig.web.q.has_pending_agent_wakes(job_id=owner)
+    [receipt] = [event for event in rig.web.events(sid) if event["type"] == "conversation_auto_closed"]
+    assert receipt["reason"] == "implementer_finished"
+
+
+@pytest.mark.parametrize("forge_available", [True, False])
+def test_finish_checks_for_directly_published_prs_after_parking(tmp_path: Path, monkeypatch, forge_available: bool) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, task="Fix one adapter.")["job_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(owner)
+    _saved_chat(tmp_path, sid)
+    repo = service.config.repo
+    pr = pull(91, head_ref=f"arrdem/{owner}-work", head_repo=repo, base_repo=repo)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.ask(sid, "finish", summary="Adapter fixed.")  # Same turn as the direct publication.
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    assert not rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=pr.number)
+    record_helper_exit(rig, sid)
+
+    def unavailable():
+        raise ForgejoError("Forgejo unavailable")
+
+    with monkeypatch.context() as patch:
+        if not forge_available:
+            patch.setattr(rig.forgejo, "open_pulls", unavailable)
+        rig.tick(2, service, sweep=False)
+    assert rig.web.job(owner)["state"] == "running"
+    if not forge_available:
+        assert not rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=pr.number)
+        rig.tick(3, service, sweep=False)
+    assert rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=pr.number).owner_job_id == owner
+    assert rig.web.job(owner)["state"] == "running"
+
+
+def test_finish_refreshes_owned_pr_state_without_a_review_watch(tmp_path: Path, monkeypatch) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, task="Fix one adapter.")["job_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(owner)
+    _saved_chat(tmp_path, sid)
+    repo = service.config.repo
+    pr = pull(91, head_ref=f"arrdem/{owner}-work", head_repo=repo, base_repo=repo)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.tick(1, service)
+    assert rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=pr.number).state == "open"
+
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed")
+    rig.ask(sid, "finish", summary="The PR was closed.")
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    record_helper_exit(rig, sid)
+
+    def unavailable(number):
+        assert number == pr.number
+        raise ForgejoError("Forgejo cannot verify the PR yet")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.forgejo, "pull", unavailable)
+        rig.tick(3, service, sweep=False)
+    assert rig.web.job(owner)["state"] == "running"
+    assert rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=pr.number).state == "open"
+    rig.tick(4, service, sweep=False)
+    assert rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=pr.number).state == "closed"
+    assert rig.web.job(owner)["state"] == "done"
+
+
 def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     apex = commands.create_agent(rig.web, task="Supervise.", mode="summit")["job_id"]
@@ -904,11 +1011,14 @@ def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_
         assert not rig.web.conversation_wake_pending(job)
 
 
-@pytest.mark.parametrize("blocker", ["input", "mail", "wake", "pr", "consultation", "child", "later_turn"])
-def test_apex_bounded_finish_keeps_pending_work(tmp_path: Path, blocker: str) -> None:
+@pytest.mark.parametrize("bounded,blocker", [
+    *[(True, blocker) for blocker in ("input", "mail", "wake", "pr", "consultation", "child", "later_turn")],
+    (False, "child"),
+])
+def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, blocker: str) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX, bounded=True
+        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX if bounded else None, bounded=bounded
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)

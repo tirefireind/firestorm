@@ -553,7 +553,7 @@
      "values": []
     }
    },
-   "doc": "explicitly complete a prime goal or bounded Apex helper assignment"
+   "doc": "complete a prime goal, a bounded Apex assignment, or your own implementer conversation after the turn settles"
   },
   "grade_turn": {
    "aliases": [],
@@ -1040,7 +1040,7 @@
      "type": "int"
     }
    },
-   "doc": "register an open pull request on your branch for this session"
+   "doc": "register an open PR you published (including via fj/API) from a branch Firestorm assigned to this job"
   },
   "request_review": {
    "aliases": [],
