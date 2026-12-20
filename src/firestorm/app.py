@@ -1576,7 +1576,7 @@ async def revise_bundle_capacity(request: Request) -> JSONResponse:
             instance,
             group_name=body["flowset"],
             target=target,
-            slots=body["slots"],
+            slots=body.get("slots"),
             note=body["note"],
             expected_manifest_id=body["expected_manifest_id"],
             max_open=body.get("max_open"),

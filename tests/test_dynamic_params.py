@@ -245,7 +245,10 @@ class Rig:
             route
             for route in console.app.routes
             if isinstance(route, Route)
-            and (route.path.startswith("/api/jobs/{job_id}/params") or route.path == "/jobs/{job_id}/settings")
+            and (
+                route.path.startswith("/api/jobs/{job_id}/params")
+                or route.path in {"/jobs/{job_id}/settings", "/api/bundles/capacity"}
+            )
         ]
         return TestClient(Starlette(routes=routes))
 
@@ -342,6 +345,41 @@ def test_prime_invocation_tunes_its_own_allocation_and_attached_minion(rig: Rig)
     assert config.slots == 7 and config.allocation.tokens == 6
     assert rig.resolve().target["attr"]["slots"] == 3
     assert rig.client().get(f"/api/jobs/{job}/params").json()["params"]["tokens"]["effective"] == 6
+
+
+def test_live_allocation_revision_leaves_durable_task_capacity_alone(rig: Rig) -> None:
+    # Like the source bundle, task slots are tunable, but the allocation is static.
+    rig.commit(STORMFILE.replace("storm.allocation(TOKENS, finisher = 2)", "storm.allocation(4, finisher = 2)"))
+    rig.reconcile()
+    job = commands.create_supervisor(
+        rig.store,
+        name="allocation",
+        title="Allocation",
+        goal="Example",
+        project=rig.project,
+        template="prime",
+        instance_root=rig.instance,
+    )["job_id"]
+    pin = rig.resolve(job, invoke=True, template="prime")
+    schemas = {name: state["schema"] for name, state in pin.param_states({}).items()}
+    rig.store.set_tunable_overrides(job, schemas, {"slots": 7}, updated_by="tester", reason="Adjust workers")
+
+    request = {"flowset": "example", "target": job, "expected_manifest_id": pin.manifest_id, "note": "Add a token"}
+    endpoint = "/api/bundles/capacity"
+    allocation = {"tokens": 5, "implementer": 3, "finisher": 2, "prime": 1}
+    with rig.client() as client:
+        refused = client.post(endpoint, json={**request, "slots": 7, "allocation": allocation})
+        assert refused.status_code == 409 and "Dynamic parameters" in refused.json()["error"]
+        incomplete = client.post(endpoint, json={**request, "allocation": {"finisher": 2}})
+        assert incomplete.status_code == 409 and "explicit tokens" in incomplete.json()["error"]
+        revised = client.post(endpoint, json={**request, "allocation": allocation})
+    assert revised.status_code == 200, revised.json()
+    bound = rig.resolve(job, invoke=True, template="prime")
+    assert bound.bundle.manifest["invocations"][job].keys() == {"allocation"}
+    config = commands.job_settings(rig.store, job, instance_root=rig.instance)
+    assert config.slots == 7
+    assert config.allocation.tokens == 5
+    assert config.allocation.limits == {"implementer": 3, "finisher": 2, "supervisor": 1}
 
 
 def test_dispatch_rebinds_on_write_expiry_and_reset_without_bundle_revision(rig: Rig, monkeypatch) -> None:

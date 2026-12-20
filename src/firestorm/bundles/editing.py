@@ -145,14 +145,14 @@ def revise_capacity(
     *,
     group_name: str,
     target: str,
-    slots: int,
     note: str,
     expected_manifest_id: str,
+    slots: int | None = None,
     max_open: int | None = None,
     allocation: dict[str, int] | None = None,
     now: datetime | None = None,
 ) -> Bundle:
-    """Revise one standing minion or one prime invocation, with native capacity fields."""
+    """Revise only supplied capacity fields on a standing minion or prime invocation."""
     active = _active(instance)
     manifest_id = active.get(group_name)
     if manifest_id is None:
@@ -161,18 +161,18 @@ def revise_capacity(
         raise BundleError(["the applied bundle changed; read its current manifest before revising"])
     if not isinstance(note, str) or not note.strip():
         raise BundleError(["a revision says why it was made: give a note"])
-    if type(slots) is not int or slots < 1:
+    if slots is not None and (type(slots) is not int or slots < 1):
         raise BundleError(["slots must be a positive integer"])
     if max_open is not None and (type(max_open) is not int or max_open < 0):
         raise BundleError(["max_open must be a nonnegative integer"])
+    capacity = {key: value for key, value in (("slots", slots), ("max_open", max_open)) if value is not None}
+    if not capacity and allocation is None:
+        raise BundleError(["capacity revision requires slots, max_open, or allocation"])
     parent = bundle(instance, manifest_id)
     manifest = copy.deepcopy(parent.manifest)
     targets = {entry["name"]: entry for entry in _targets(manifest, group_name)}
     target_data = targets.get(target)
     capability = adapter(target_data) if target_data else None
-    capacity = {"slots": slots}
-    if max_open is not None:
-        capacity["max_open"] = max_open
     if capability in ("review", "mend"):
         if allocation is not None or (capability == "review" and max_open is not None):
             raise BundleError([f"{target_data['rule']} {target} does not take those capacity settings"])
@@ -194,8 +194,10 @@ def revise_capacity(
         if allocation is not None:
             if not isinstance(allocation, dict) or set(allocation) - {"tokens", "implementer", "finisher", "prime"}:
                 raise BundleError(["allocation takes tokens, implementer, finisher and prime"])
+            if slots is None and "tokens" not in allocation:
+                raise BundleError(["allocation requires explicit tokens when slots is omitted"])
             values = {"supervisor" if key == "prime" else key: value for key, value in allocation.items()}
-            checked = supervisor_allocation(values, slots)
+            checked = supervisor_allocation(values, slots or 0)
             buckets = {"prime" if key == "supervisor" else key: value for key, value in checked.limits.items()}
             capacity["allocation"] = {"kind": "allocation", "tokens": checked.tokens, "buckets": buckets}
         invocations = manifest.setdefault("invocations", {})
