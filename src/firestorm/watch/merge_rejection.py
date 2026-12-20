@@ -7,8 +7,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest
-from firestorm.plugins.git import CheckoutError
-from firestorm.watch.rebase import GitRebase
+from firestorm.plugins.git import CheckoutError, GitRebase
 
 if TYPE_CHECKING:
     from firestorm.watch.review import Reviewing

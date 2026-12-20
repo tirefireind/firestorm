@@ -10,8 +10,7 @@ from typing import Any
 
 from firestorm import storms
 from firestorm.plugins.forgejo import ForgejoError, PullRequest
-from firestorm.plugins.git import CheckoutError, legacy_refresh_branch
-from firestorm.watch.rebase import GitRebase
+from firestorm.plugins.git import CheckoutError, GitRebase, legacy_refresh_branch
 
 PENDING = frozenset({"queued", "prepared"})
 LEGACY_PENDING = frozenset({"prepare", "publish", "review", "policy"})
