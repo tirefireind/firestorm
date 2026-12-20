@@ -560,8 +560,8 @@ class ReviewRepairs:
             bundle = pinned_bundle(instance, revision)
             config = self.watch.config
             targets = [
-                target for flowset in bundle.manifest["flowsets"] for target in flowset["flows"]
-                if target["name"] == row.watch_id and target_scope(target) == (config.forgejo_url, config.repo)
+                target for target in bundle.named_targets(row.watch_id)
+                if target_scope(target) == (config.forgejo_url, config.repo)
             ]
             if len(targets) != 1 or not (reference := targets[0]["attr"].get("on_verdict")):
                 raise ValueError("cannot identify the original on_verdict policy in the recorded bundle")

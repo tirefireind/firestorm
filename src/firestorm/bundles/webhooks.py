@@ -95,13 +95,12 @@ def find_webhook(
 ) -> tuple[WebhookBinding, dict[str, Any]] | None:
     """Resolve only the declaration for this exact repository, forge and source."""
     expected_path = webhook_path(project, name)
-    for flowset in bundle.manifest["flowsets"]:
-        targets = {target["name"]: target for target in flowset["flows"]}
-        for trigger in flowset["triggers"]:
-            source = trigger["source"]
-            if source.get("kind") != WEBHOOK_SOURCE_KIND or source.get("path") != expected_path:
-                continue
-            target = targets[trigger["target"]]
+
+    def matches(source: dict[str, Any]) -> bool:
+        return source.get("kind") == WEBHOOK_SOURCE_KIND and source.get("path") == expected_path
+
+    for deployment in bundle.iter_deployments():
+        for trigger, target in deployment.triggered_targets(matches, required=True):
             bound = bind_webhook(target, trigger, bundle.manifest_id)
             if (bound.project, bound.forge, bound.source) == (project, forge, name):
                 return bound, target
