@@ -236,6 +236,7 @@ def test_prime_replays_only_approved_failed_topics_even_after_no_change(
         "late_hold",
         "protected",
         "lease_lost",
+        "phased_granted",
         "phased_late_ci",
         "phased_late_hold",
         "phased_late_draft",
@@ -266,14 +267,11 @@ def test_supervisor_replays_topics_with_applied_catch_up_pin(tmp_path: Path, mon
     path = tmp_path / "stormfile" / "Stormfile"
     grants = "[]" if case == "ungranted" else '["sv-netauth"]'
     export = "catch_up_v2" if phased else "retry_red_topic" if case == "custom_export" else "catch_up"
+    override = "" if phased else f'decisions = {{"catch_up": storm.machine_ref(":_pinned_catch_up.star", "{export}")}},'
     path.write_text(
-        path.read_text().replace(
-            "cl_prime = prime(",
-            f"cl_prime = prime(catch_up_jobs = {grants}, "
-            f'decisions = {{"catch_up": storm.machine_ref(":_pinned_catch_up.star", "{export}")}},',
-        )
+        path.read_text().replace("cl_prime = prime(", f"cl_prime = prime(catch_up_jobs = {grants}, {override}")
     )
-    # Preserve the applied policy across supervisor startup rather than resolving it from the host.
+    # Use the stock graph for phased cases, a saved custom machine for legacy cases.
     pin = path.parent / "_pinned_catch_up.star"
     source = '''\
 """Refresh a reviewed topic when newer trusted code may fix its failing checks."""
@@ -298,9 +296,11 @@ catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], deci
         source = source.replace("catch_up", export)
     if case == "pin_veto":
         source = source.replace('action = "rebase"', 'action = "follow"')
-    pin.write_text(source)
+    if not phased:
+        pin.write_text(source)
     install(build_stormfile(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
-    pin.unlink()
+    if not phased:
+        pin.unlink()
     _register_applied_jobs(rig.web, tmp_path)
     job = rig.service.job_id
     commands.attach_minion(rig.web, job, "rebase", note="Enable safe topic rewrites", instance_root=tmp_path)
@@ -506,7 +506,9 @@ catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], deci
         record(watch, entity, revision, trace, now, **kwargs)
 
     monkeypatch.setattr(store, "record_decision", record_decision)
-    assert rig.service.bound.target["decisions"]["catch_up"]["name"] == export
+    ref = rig.service.bound.target["decisions"]["catch_up"]
+    assert ref["name"] == export
+    assert ref["kind"] == ("graph_ref" if phased else "machine_ref")
     sweep = rig.tick(1)
     assert not sweep.get("fault"), sweep
     expected = [] if case == "ungranted" else [("settled", "follow" if case == "pin_veto" else "rebase")]
@@ -517,7 +519,7 @@ catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], deci
             ("scope", "observe"),
             ("settled", "rebase"),
             publication_step,
-            ("result", "next_sweep" if case == "cleanup_unavailable" else "follow"),
+            ("result", "next_sweep" if case in ("granted", "cleanup_unavailable") else "follow"),
         ]
     elif case not in ("ungranted", "pin_veto", "ci_changed"):
         expected.append(("publication", "rebase"))
