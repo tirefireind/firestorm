@@ -249,6 +249,88 @@ def _pi_slice(store, path, sid, *messages):
     return original
 
 
+@pytest.mark.parametrize(
+    ("case", "failure"),
+    [
+        ("complete", None),
+        ("missing-call", "native slice does not resolve tool_execution_start"),
+        ("missing-result", "native slice does not resolve tool_execution_start"),
+        ("outside-slice", "native slice does not resolve tool_execution_start"),
+        ("wrong-tool", "native slice does not resolve tool_execution_start"),
+        ("invalid-suffix", "native slice does not resolve tool_execution_start"),
+        ("wrong-parent", "native slice does not resolve tool_execution_start"),
+        ("unrelated-end", "native slice does not resolve tool_execution_end"),
+        ("unrelated-update", "no native representation for tool_execution_update"),
+        ("top-level-start", "native slice does not resolve tool_execution_start"),
+        ("top-level-end", "native slice does not resolve tool_execution_end"),
+        ("top-level-update", "no native representation for tool_execution_update"),
+    ],
+)
+def test_native_slice_covers_codemode_subcalls(instance, case, failure):
+    root, _ = instance
+    sid, parent = "with-codemode", "call_outer|ctc_outer"
+    tool = "bash" if case == "wrong-tool" else "codemode"
+    args = {"code": "await tools.bash({command: 'pwd'});"}
+    result = {"content": [{"type": "text", "text": "codemode output"}]}
+    call_message = {
+        "role": "assistant",
+        "content": [{"type": "toolCall", "id": parent, "name": tool, "arguments": args}],
+    }
+    result_message = {"role": "toolResult", "toolCallId": parent, "toolName": tool, **result}
+    journal = EventJournal(root / "activations" / sid / "events.jsonl", sid)
+    child = {"toolCallId": f"{parent}/1", "toolName": "bash"}  # Older RPC records lacked parentToolCallId.
+    grandchild = {"toolCallId": f"{parent}/1/2", "toolName": "read", "parentToolCallId": f"{parent}/1"}
+    if case == "invalid-suffix":
+        child["toolCallId"] = f"{parent}/0"
+    elif case == "wrong-parent":
+        child["parentToolCallId"] = "call_other"
+    outer = {"toolCallId": parent, "toolName": tool}
+    start = {"type": "tool_execution_start", **outer, "args": args}
+    end = {"type": "tool_execution_end", **outer, "result": result}
+    if case == "top-level-start":
+        start["args"] = {"code": "different"}
+    elif case == "top-level-end":
+        end["result"] = {"content": [{"type": "text", "text": "different"}]}
+    if case not in {"missing-call", "missing-result", "outside-slice"}:
+        journal.append(start)
+    journal.append({"type": "tool_execution_start", **child, "args": {"command": "pwd"}})
+    journal.append({"type": "tool_execution_start", **grandchild, "args": {"path": "README.md"}})
+    unrelated = {**child, "toolCallId": "call_other/1"}
+    update = {"type": "tool_execution_update", "partialResult": {"content": [{"type": "text", "text": "progress"}]}}
+    journal.append({**update, **{"top-level-update": outer, "unrelated-update": unrelated}.get(case, grandchild)})
+    for nested in (grandchild, unrelated if case == "unrelated-end" else child):
+        journal.append({"type": "tool_execution_end", **nested, "result": {"content": []}})
+    if case not in {"missing-call", "missing-result", "outside-slice"}:
+        journal.append(end)
+
+    path = root / "native_pi-id.jsonl"
+    store = Store(root / "state.sqlite3", migrate=False)
+    with closing(store.db):
+        _register(store, sid)
+        messages = [call_message, result_message]
+        if case == "missing-call":
+            messages.remove(call_message)
+        elif case == "missing-result":
+            messages.remove(result_message)
+        original = _pi_slice(store, path, sid, *messages)
+        if case == "outside-slice":
+            # The call is in the same file but before this activation's slice.
+            store.db.execute(
+                "UPDATE activation_transcript_slice SET start_offset = ? WHERE activation_id = ?",
+                (len(b"".join(original.splitlines(keepends=True)[:2])), sid),
+            )
+            store.db.commit()
+    for command in ("export-legacy", "purge-db"):
+        if failure:
+            with pytest.raises(ValueError, match=f"activation {sid}: {failure}"):
+                run(_args(instance, command))
+        else:
+            report = run(_args(instance, command))
+            assert (report.archived_checked, report.pi_slices, report.legacy_segments) == (1, 1, 0)
+    assert path.read_bytes() == original
+    assert not (root / "legacy-transcripts").exists()
+
+
 @pytest.mark.parametrize("second", ["attached", "different-ref", "duplicate", "two-identical", "wrong-echo", "exact"])
 def test_native_slice_proves_each_delivery_before_reclaim(instance, second):
     root, _ = instance
