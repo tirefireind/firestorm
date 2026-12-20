@@ -85,6 +85,10 @@ class Reachability:
                 raise PermissionError(f"{effect}: {exc}") from exc
 
 
+class InvalidRuleSelector(ValueError):
+    """A supplied argument did not match any case of a rule selector."""
+
+
 class RuleGraph:
     def __init__(self, ref: dict[str, str], loader: Any, registry: PluginRegistry = PLUGINS) -> None:
         label, name = function_parts(ref)
@@ -168,6 +172,10 @@ class RuleGraph:
             visit(root)
         return Reachability(frozenset(visited), frozenset(edges), effects)
 
+    def selector_cases(self, name: str) -> frozenset[str]:
+        """Return the declared input domain at a node (empty for non-selectors)."""
+        return frozenset(self._nodes[name].get("cases", {}))
+
     def evaluate(
         self, args: list[Any], record_paths: list[list[int | str]], *, start: str | None = None
     ) -> tuple[Any, list[str]]:
@@ -183,7 +191,7 @@ class RuleGraph:
             if node["kind"] == "select":
                 key = args[node["argument"]]
                 if type(key) is not str or key not in node["cases"]:
-                    raise ValueError(f"{self.name}: invalid selector {key!r} at {name}")
+                    raise InvalidRuleSelector(f"{self.name}: invalid selector {key!r} at {name}")
                 name = node["cases"][key]
             elif node["kind"] == "compute":
                 result = self._module.call("compute", name, args, record_paths)
