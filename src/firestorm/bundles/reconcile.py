@@ -22,14 +22,25 @@ import tempfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, cast
 
 from firestorm import storms
-from firestorm.bundles.manifest import BundleError, build_stormfile, deactivate, digest, install, op_read
-from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, is_stormfile_name
+from firestorm.bundles.binding import active_storms, bundle_targets, target_scope
+from firestorm.bundles.manifest import (
+    Bundle,
+    BundleError,
+    DeploymentPublication,
+    build_stormfile,
+    deactivate,
+    deployment_publications,
+    digest,
+    install,
+    op_read,
+    read,
+)
+from firestorm.bundles.stormfile import is_stormfile_name
 from firestorm.directions import DirectionProject, DirectionSource
 from firestorm.watch.commands import _project_repo_spec
-from firestorm.watch.timer import TimerSource
 
 _LOG = logging.getLogger(__name__)
 
@@ -244,49 +255,108 @@ def _state_file(instance_root: Path) -> Path:
     return instance_root / "bundles" / "project_reconcile.json"
 
 
-def reconcile_status(instance_root: Path) -> dict[str, dict[str, Any]]:
-    """Return the last recorded reconcile status for every project."""
+class ReconcileRecord(TypedDict, total=False):
+    """Last reconcile outcome, including any retained publication after an error.
+
+    Records can be sparse (for example, the first reconcile may fail).
+    """
+
+    status: str
+    commit: str | None
+    forge: str
+    clone_id: str
+    trusted_ref: str
+    source: str
+    stormfile_path: str
+    deployments: list[str]
+    published_deployments: list[str]
+    targets: list[str]
+    standing_targets: list[str]
+    manifest_id: str | None
+    error: str | None
+    reconciled_at: str
+
+
+# The same record format is used on disk and in the reconcile API response.
+# Rename keys without filling in missing fields or discarding additional ones.
+_RECONCILE_WIRE_KEYS = {"deployments": "flowsets", "published_deployments": "published_flowsets"}
+_RECONCILE_RECORD_KEYS = {wire: field for field, wire in _RECONCILE_WIRE_KEYS.items()}
+
+
+def _reconcile_wire(record: ReconcileRecord) -> dict[str, Any]:
+    return {_RECONCILE_WIRE_KEYS.get(key, key): value for key, value in record.items()}
+
+
+def read_reconcile_state(instance_root: Path) -> dict[str, ReconcileRecord]:
+    """Read the last recorded reconcile projection for every project."""
     path = _state_file(instance_root)
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text())
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        project: cast(ReconcileRecord, {_RECONCILE_RECORD_KEYS.get(key, key): value for key, value in record.items()})
+        for project, record in data.items()
+        if isinstance(record, dict)
+    }
 
 
-def _save_state(instance_root: Path, state: dict[str, dict[str, Any]]) -> None:
+def _save_state(instance_root: Path, state: Mapping[str, ReconcileRecord]) -> None:
     path = _state_file(instance_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f".{path.name}.{os.getpid()}")
-    partial.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    wire = {project: _reconcile_wire(record) for project, record in state.items()}
+    partial.write_text(json.dumps(wire, indent=1, sort_keys=True) + "\n")
     partial.replace(path)
 
 
-def _retire_standing_jobs(web_store: Any, retired: list[str]) -> None:
-    if web_store is None:
+def _standing_job_scopes(bundle: Bundle) -> dict[str, tuple[str, str]]:
+    targets, _ = bundle_targets(bundle)
+    return {
+        name: scope
+        for publication in deployment_publications(bundle)
+        for name in publication.standing_targets
+        if (scope := target_scope(targets.get(name))) is not None
+    }
+
+
+def _retire_standing_jobs(web_store: Any, instance: Path, retired: set[str], *, previous_pin: str) -> None:
+    if web_store is None or not retired:
         return
-    for job_id in retired:
+    # The dispatch row belongs to the target's repository, not necessarily the publisher's.
+    try:
+        previous = read(instance / "bundles" / previous_pin.removeprefix("sha256:"), allow_missing_layers=True)
+        if previous.manifest_id != previous_pin:
+            raise BundleError(["manifest does not match the reconcile pin"])
+        prior_scopes = _standing_job_scopes(previous)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        _LOG.warning("Cannot verify standing jobs for retired bundle %s: %s", previous_pin, exc)
+        return
+    # A replacement publisher may bind the same ID to the same repo. Look at surviving
+    # deployment pointers, not sibling deployments carried incidentally by their bundles.
+    live_bindings = {
+        (job_id, scope)
+        for bundle, deployment in active_storms(instance, inspection=True)
+        for job_id, scope in _standing_job_scopes(bundle.deployment_view([deployment])).items()
+        if job_id in retired
+    }
+    for job_id in sorted(retired & prior_scopes.keys()):
+        scope = prior_scopes[job_id]
         job = web_store.job(job_id)
-        if job and job["state"] not in (storms.STOPPED, storms.ARCHIVED, storms.DONE):
+        if (
+            job
+            and (job.get("project_forge"), job.get("project")) == scope
+            and (job_id, scope) not in live_bindings
+            and job["state"] not in (storms.STOPPED, storms.ARCHIVED, storms.DONE)
+        ):
             try:
                 storms.stop(web_store, job_id)
             except ValueError:
                 pass
-
-
-def _needs_active_pointer(flowset: dict[str, Any]) -> bool:
-    """A webhook-only flowset is reached by the project snapshot, not a global name.
-
-    Preserve publication for mixed flowsets and untriggered targets (e.g. templates).
-    """
-    triggers = flowset["triggers"]
-    return (
-        not triggers
-        or any(trigger["source"]["kind"] != WEBHOOK_SOURCE_KIND for trigger in triggers)
-        or {trigger["target"] for trigger in triggers} != {flow["name"] for flow in flowset["flows"]}
-    )
 
 
 def reconcile_project_stormfile(
@@ -341,8 +411,8 @@ def reconcile_project_stormfile(
         if tip:
             web_store.topics.observe_trusted_ref(project.get("forge", ""), name, project["trusted_ref"], tip, now)
 
-    state = reconcile_status(instance_root)
-    prev = state.get(name, {})
+    state = read_reconcile_state(instance_root)
+    prev = state.get(name, ReconcileRecord())
     forge = project["forge"].rstrip("/")
     clone_id = project_clone_id(project)
 
@@ -360,7 +430,8 @@ def reconcile_project_stormfile(
 
     env = os.environ if environ is None else environ
     bundle = None
-    published_flowsets: set[str] = set()
+    publications: tuple[DeploymentPublication, ...] = ()
+    published_deployments: set[str] = set()
     try:
         path = Path(rel_stormfile)
         entrypoints = _trusted_stormfiles(repo_dir, commit, path) if commit and rel_stormfile else []
@@ -377,36 +448,28 @@ def reconcile_project_stormfile(
                 if missing:
                     raise BundleError(["git archive omitted committed Stormfile entrypoints: " + ", ".join(missing)])
                 bundle = build_stormfile(source, current_repo=_project_repo_spec(project), repo_root=staged)
-                published_flowsets = {
-                    flowset["name"] for flowset in bundle.manifest["flowsets"] if _needs_active_pointer(flowset)
-                }
+                publications = deployment_publications(bundle)
+                published_deployments = {item.name for item in publications if item.needs_active_pointer}
                 install(
                     bundle,
                     instance_root,
                     environ=env,
                     read_1password=read_1password,
-                    publish_flowsets=published_flowsets,
+                    publish_deployments=published_deployments,
                 )
 
         # An unset or missing path, or a directory without entrypoints, means zero storms.
-        applied = bundle.manifest["flowsets"] if bundle is not None else []
-        flowsets = [entry["name"] for entry in applied]
-        targets = [flow["name"] for entry in applied for flow in entry["flows"]]
-        # Timers and webhook consumers have receipts, not standing watch job rows to retire.
-        standing = [
-            trigger["target"]
-            for entry in applied
-            for trigger in entry["triggers"]
-            if trigger["source"]["kind"] not in {TimerSource.kind, WEBHOOK_SOURCE_KIND}
-        ]
+        targets = [target for item in publications for target in item.targets]
+        standing = [target for item in publications for target in item.standing_targets]
         if previous_manifest := prev.get("manifest_id"):
-            previous_publications = prev.get("published_flowsets", prev.get("flowsets") or [])
-            for old_flowset in previous_publications:
-                if old_flowset not in published_flowsets:
-                    deactivate(instance_root, old_flowset, expected=previous_manifest)
-        retired = [job_id for job_id in (prev.get("standing_targets") or []) if job_id not in standing]
-        _retire_standing_jobs(web_store, retired)
-        record = {
+            # Older records predate project-only publication and published every deployment.
+            previous_publications = prev.get("published_deployments", prev.get("deployments") or [])
+            for deployment in previous_publications:
+                if deployment not in published_deployments:
+                    deactivate(instance_root, deployment, expected=previous_manifest)
+            retired = set(prev.get("standing_targets") or []).difference(standing)
+            _retire_standing_jobs(web_store, instance_root, retired, previous_pin=previous_manifest)
+        record: ReconcileRecord = {
             "status": "installed" if bundle is not None else "absent",
             "commit": commit,
             "forge": forge,
@@ -414,8 +477,8 @@ def reconcile_project_stormfile(
             "trusted_ref": project["trusted_ref"],
             "source": source_kind,
             "stormfile_path": rel_stormfile,
-            "flowsets": flowsets,
-            "published_flowsets": sorted(published_flowsets),
+            "deployments": [item.name for item in publications],
+            "published_deployments": sorted(published_deployments),
             "targets": targets,
             "standing_targets": standing,
             "manifest_id": bundle.manifest_id if bundle is not None else None,
@@ -424,7 +487,7 @@ def reconcile_project_stormfile(
         }
         state[name] = record
         _save_state(instance_root, state)
-        return {"project": name, **record}
+        return {"project": name, **_reconcile_wire(record)}
     except (BundleError, OSError, ValueError) as exc:
         record = {
             **prev,
@@ -437,7 +500,7 @@ def reconcile_project_stormfile(
         }
         state[name] = record
         _save_state(instance_root, state)
-        return {"project": name, **record}
+        return {"project": name, **_reconcile_wire(record)}
 
 
 def reconcile_projects(
@@ -451,7 +514,7 @@ def reconcile_projects(
 ) -> list[dict[str, Any]]:
     """Reconcile every registered project's trunk Stormfile (or one named project) into `instance_root`."""
     results: list[dict[str, Any]] = []
-    previous = reconcile_status(instance_root)
+    previous = read_reconcile_state(instance_root)
     for project in web_store.projects():
         name = project["name"]
         if project_name is not None and name != project_name:
@@ -459,7 +522,7 @@ def reconcile_projects(
         # Preserve the meaningful last outcome from before the journal existed, even if the
         # first new reconcile only reports that the installed commit is unchanged.
         if (prior := previous.get(name)) and prior.get("status"):
-            web_store.record_project_reconcile({**prior, "project": name}, seed=True)
+            web_store.record_project_reconcile({**_reconcile_wire(prior), "project": name}, seed=True)
         outcome = reconcile_project_stormfile(
             project,
             instance_root,

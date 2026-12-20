@@ -150,7 +150,7 @@ def test_apply_inspect_exact_pin_without_running_policy_or_effect(
     monkeypatch.setattr(Effect, "run", run_forbidden)
     bundle = build_stormfile(write_policy(tmp_path))
     instance = tmp_path / "instance"
-    stored = install(bundle, instance, environ={}, publish_flowsets={"active"})
+    stored = install(bundle, instance, environ={}, publish_deployments={"active"})
     # The working source changed after install. Inspection must not consult it, even via an alias.
     (tmp_path / "logic.star").write_text('fail("analysis read the checkout rather than the bundle")')
     topology = analyze_bundle(bundle)

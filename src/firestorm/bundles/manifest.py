@@ -591,6 +591,42 @@ def provisioned_secrets(instance: Path) -> set[str]:
     return {name for name in names if isinstance(name, str)}
 
 
+@dataclass(frozen=True)
+class DeploymentPublication:
+    name: str
+    targets: tuple[str, ...]
+    standing_targets: tuple[str, ...]
+    needs_active_pointer: bool
+
+
+def deployment_publications(bundle: Bundle) -> tuple[DeploymentPublication, ...]:
+    """Project reconcile's publication view, without changing the manifest or its pin."""
+    from firestorm.watch.timer import TimerSource  # noqa: PLC0415 -- use the dispatcher's source kind
+
+    publications = []
+    for deployment in bundle.deployments:
+        targets = tuple(target["name"] for target in deployment["flows"])
+        routes = [(trigger["target"], trigger["source"]["kind"]) for trigger in deployment["triggers"]]
+        # A webhook-only deployment is reached by the project snapshot. Mixed deployments
+        # and untriggered targets (e.g. templates) still need global publication.
+        needs_pointer = (
+            not routes
+            or any(kind != WEBHOOK_SOURCE_KIND for _, kind in routes)
+            or {target for target, _ in routes} != set(targets)
+        )
+        publications.append(
+            DeploymentPublication(
+                name=deployment["name"],
+                targets=targets,
+                standing_targets=tuple(
+                    target for target, kind in routes if kind not in {TimerSource.kind, WEBHOOK_SOURCE_KIND}
+                ),
+                needs_active_pointer=needs_pointer,
+            )
+        )
+    return tuple(publications)
+
+
 def install(
     bundle: Bundle,
     instance: Path,
@@ -598,9 +634,9 @@ def install(
     environ: Mapping[str, str],
     read_1password: Callable[[str], bool] | None = op_read,
     now: datetime | None = None,
-    publish_flowsets: set[str] | None = None,
+    publish_deployments: set[str] | None = None,
 ) -> Path:
-    """Store a bundle and publish the selected flowsets (all by default) after checking secrets.
+    """Store a bundle and publish the selected deployments (all by default) after checking secrets.
     Secrets used outside ingress must resolve on the host or be provisioned for its services.
     `read_1password=None` leaves 1Password references unchecked."""
     problems = []
@@ -609,8 +645,8 @@ def install(
     # install its policy before provisioning; receive() still fails closed.
     references = Counter(_strings(bundle.deployments))
     ingress = set()
-    for flowset in bundle.deployments:
-        for trigger in flowset["triggers"]:
+    for deployment in bundle.deployments:
+        for trigger in deployment["triggers"]:
             source = trigger["source"]
             if source.get("kind") == WEBHOOK_SOURCE_KIND:
                 secret = source["secret_ref"]
@@ -629,39 +665,41 @@ def install(
     store = instance / "bundles"
     destination = write(bundle, store / bundle.manifest_id.removeprefix("sha256:"))
     at = (now or datetime.now(UTC)).isoformat()
-    for flowset in bundle.deployments:
-        name = flowset["name"]
-        if publish_flowsets is None or name in publish_flowsets:
+    for deployment in bundle.deployments:
+        name = deployment["name"]
+        if publish_deployments is None or name in publish_deployments:
             activate(instance, name, bundle.manifest_id, at)
     return destination
 
 
-def activate(instance: Path, flowset: str, manifest_id: str, at: str, *, expected: str | None = None) -> None:
-    """Point one flowset at an installed bundle, serializing concurrent publishers."""
+def _pointer_manifest_id(pointer: Path) -> str:
+    return json.loads(pointer.read_text())["manifest_id"]
+
+
+def activate(instance: Path, deployment: str, manifest_id: str, at: str, *, expected: str | None = None) -> None:
+    """Point one deployment at an installed bundle, serializing concurrent publishers."""
     active = instance / "bundles" / "active"
     active.mkdir(parents=True, exist_ok=True)
-    pointer = active / f"{flowset}.json"
+    pointer = active / f"{deployment}.json"
     with (active / ".publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if expected is not None and (
-            not pointer.is_file() or json.loads(pointer.read_text())["manifest_id"] != expected
-        ):
+        if expected is not None and (not pointer.is_file() or _pointer_manifest_id(pointer) != expected):
             raise BundleError(["the applied bundle changed; read its current manifest before revising"])
         _write_atomically(pointer, json.dumps({"manifest_id": manifest_id, "installed_at": at}, sort_keys=True) + "\n")
 
 
-def deactivate(instance: Path, flowset: str, *, expected: str) -> None:
+def deactivate(instance: Path, deployment: str, *, expected: str) -> None:
     """Retire a publisher's pointer (including live revisions), not a replacement publisher's."""
     store = instance / "bundles"
     active = store / "active"
     if not active.is_dir():
         return
-    pointer = active / f"{flowset}.json"
+    pointer = active / f"{deployment}.json"
     with (active / ".publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not pointer.is_file():
             return
-        current = json.loads(pointer.read_text())["manifest_id"]
+        current = _pointer_manifest_id(pointer)
         if current != expected:
             bundle = read(store / current.removeprefix("sha256:"))
             revisions = bundle.manifest.get("revisions", [])
