@@ -138,7 +138,7 @@ body.standalone-session {
   .session-pane .content :is(th, td).prose { min-width: 65vw; }
 }
 .session-pane .content td code { white-space: nowrap; }
-.session-pane .content code { font-size: .9em; }
+.session-pane .content :not(pre) > code { font-size: .9em; }  /* inline code only: a block's code is its block's size */
 .session-pane .notice {
   align-self: stretch;
   border-left: 4px solid var(--tfi-yellow);
@@ -154,23 +154,16 @@ body.standalone-session {
   margin-inline: 0;
 }
 .session-pane .budget-notice { color: var(--tfi-red); }
-/* The agent's narration between its replies and runs: muted, a thin rule to its left, quieter than a reply. A long
-   thought is one line, its first paragraph, with the run line's chevron, opening to the rest. */
-.session-pane .thought {
-  align-self: flex-start;
-  margin: .1rem 0 .45rem;
-  padding-left: .6rem;
-  border-left: 2px solid var(--tfi-light-grey);
-  color: var(--tfi-dark-grey);
-  font-size: .85rem;
-  font-style: italic;
-}
-.session-pane .thought .content p, .session-pane .thought .content :is(ol, ul) { margin: .15rem 0; }
-.session-pane .thought strong { font-weight: inherit; }  /* OpenAI sends its narration as bold headings: muted, all thoughts read alike */
-.session-pane .thought > summary { width: max-content; max-width: 100%; cursor: pointer; list-style: none; }
-.session-pane .thought > summary::-webkit-details-marker { display: none; }
-.session-pane .thought > summary::after { content: " ›"; display: inline-block; margin-left: .25rem; font-style: normal; transition: transform .12s; }
-.session-pane .thought[open] > summary::after { transform: rotate(90deg); }
+/* The agent's narration between its replies and runs is a message of its own, ghosted (see .msg-pending): the same
+   bubble, dashed and faded. A long thought is one line, with the run line's chevron, opening to the rest. */
+.session-pane .msg-thought strong { font-weight: inherit; }  /* OpenAI sends its narration as bold headings */
+.session-pane .msg-thought summary { cursor: pointer; list-style: none; }
+.session-pane .msg-thought summary::-webkit-details-marker { display: none; }
+.session-pane .msg-thought summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
+.session-pane .msg-thought details[open] > summary::after { transform: rotate(90deg); }
+.session-pane .msg-thought .markdown > :first-child { margin-top: 0; }
+.session-pane .msg-thought .markdown > :last-child { margin-bottom: 0; }
+.session-pane .msg-thought details[open] > .markdown { margin-top: .4rem; }
 .session-pane .event-status pre {
   max-width: 100%;
   overflow: auto;
@@ -359,11 +352,12 @@ body.standalone-session {
 .session-pane .question-feedback:empty { display: none; }
 /* Your messages Pi has not logged yet: themselves, ghosted, at the foot of the log. */
 .session-pane #pending-sends { display: contents; }
-.session-pane .msg-pending { opacity: .6; }
+/* Ghosted: a send not yet logged, and the agent's thinking. */
+.session-pane :is(.msg-pending, .msg-thought) { opacity: .6; }
 .session-pane .msg-head[hidden] { display: none; }
 /* A run of messages waiting alike sits together under the first one's header. */
 .session-pane .msg-pending:has(> .msg-head[hidden]) { margin-top: -.5rem; }
-.session-pane .msg-pending .content { border-style: dashed; }
+.session-pane :is(.msg-pending, .msg-thought) .content { border-style: dashed; }
 .session-pane .msg-pending .role { flex: none; }
 .session-pane .msg-pending .pending-label { min-width: 0; font-size: .75rem; color: var(--tfi-dark-grey); }
 .session-pane .msg-pending.msg-error { opacity: 1; }
