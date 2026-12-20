@@ -19,6 +19,7 @@ from firestorm.events_view import EventFilters, read_events
 from firestorm.statechart import DEFS
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_retention import RETENTION
+from firestorm.watch.review_workflow import ReviewFlow
 
 _ALWAYS = ["correctness_and_races", "reward_hack_and_tests"]
 _STORMFILE = """
@@ -59,7 +60,7 @@ def _bundle(
 def _setup_flow(tmp_path, **kwargs):
     bundle = _bundle(tmp_path, **kwargs)
     [target] = bundle.manifest["flowsets"][0]["flows"]
-    return FlowHost(bundle, target["attr"]["workflow"]), target["attr"]
+    return ReviewFlow(bundle, target, FlowHost(bundle, target["attr"]["workflow"]))
 
 
 def _patch(*paths, old_path=None):
@@ -109,8 +110,8 @@ def _report(lens, *findings, hint="approve"):
     ],
 )
 def test_default_matrix_routes_full_patch(tmp_path: Path, patch, extra_lenses) -> None:
-    host, attrs = _setup_flow(tmp_path)
-    plan = host.replay(_event(patch), attrs, {})
+    flow = _setup_flow(tmp_path)
+    plan = flow.plan(_event(patch), {})
     assert plan["suspended"]
     assert list(plan["actors"]) == _ALWAYS + extra_lenses
     assert not plan["publications"]
@@ -118,7 +119,7 @@ def test_default_matrix_routes_full_patch(tmp_path: Path, patch, extra_lenses) -
 
 
 def test_combiner_deduplicates_ranks_and_renders_one_review(tmp_path: Path) -> None:
-    host, attrs = _setup_flow(tmp_path)
+    flow = _setup_flow(tmp_path)
     event = _event(_patch("worker.py"))
     first, second = _ALWAYS
     primary = _finding(severity="P0", reproduction=None)
@@ -130,13 +131,13 @@ def test_combiner_deduplicates_ranks_and_renders_one_review(tmp_path: Path) -> N
         first: {"state": "reported", "report": _report(first, primary, advisory)},
         second: {"state": "reported", "report": _report(second, nearby, same_line, unverified)},
     }
-    assert host.replay(event, attrs, {second: reports[second]})["publications"] == []
-    [publication] = host.replay(event, attrs, reports)["publications"]
+    assert flow.plan(event, {second: reports[second]})["publications"] == []
+    [publication] = flow.plan(event, reports)["publications"]
     reordered = {
         key: {"state": "reported", "report": {**value["report"], "findings": value["report"]["findings"][::-1]}}
         for key, value in reversed(reports.items())
     }
-    assert host.replay(event, attrs, reordered)["publications"] == [publication]
+    assert flow.plan(event, reordered)["publications"] == [publication]
     assert publication["publish"] is True
     result = publication["result"]
     assert result["verdict"] == "request_changes"
@@ -162,11 +163,11 @@ def test_combiner_deduplicates_ranks_and_renders_one_review(tmp_path: Path) -> N
     ],
 )
 def test_combiner_verdict_depends_on_evidenced_severity(tmp_path: Path, severity, reproduction, verdict) -> None:
-    host, attrs = _setup_flow(tmp_path)
+    flow = _setup_flow(tmp_path)
     reports = {name: {"state": "reported", "report": _report(name, hint="request_changes")} for name in _ALWAYS}
     finding = _finding(severity=severity, reproduction=reproduction, title="@alice <img> [x](url)\n### Spoof")
     reports[_ALWAYS[0]]["report"]["findings"].append(finding)
-    [publication] = host.replay(_event(_patch("worker.py")), attrs, reports)["publications"]
+    [publication] = flow.plan(_event(_patch("worker.py")), reports)["publications"]
     assert publication["result"]["verdict"] == verdict
     body = publication["result"]["body"]
     if verdict == "request_changes":
@@ -176,15 +177,15 @@ def test_combiner_verdict_depends_on_evidenced_severity(tmp_path: Path, severity
 
 
 def test_stormfile_override_and_failure_policy(tmp_path: Path) -> None:
-    host, attrs = _setup_flow(
+    flow = _setup_flow(
         tmp_path,
         options='lenses = [review_lens("strict", "Check logic", critic, paths = ["*.py"]), '
         'review_lens("optional", "Check cleanup", critic, paths = ["*.py"], required = False)]',
     )
-    no_match = host.replay(_event(_patch("index.html")), attrs, {})["publications"][0]
+    no_match = flow.plan(_event(_patch("index.html")), {})["publications"][0]
     assert no_match["result"]["verdict"] == "no_verdict" and not no_match["publish"]
     event = _event(_patch("worker.py"))
-    plan = host.replay(event, attrs, {})
+    plan = flow.plan(event, {})
     assert list(plan["actors"]) == ["strict", "optional"]
     actor = plan["actors"]["strict"]["actor"]
     assert actor["model"]["tier"] == "fast"
@@ -197,14 +198,14 @@ def test_stormfile_override_and_failure_policy(tmp_path: Path) -> None:
         (None, "no_verdict"),
     ]:
         reports = {"strict": {"state": "reported", "report": report} if report else failure, "optional": failure}
-        [publication] = host.replay(event, attrs, reports)["publications"]
+        [publication] = flow.plan(event, reports)["publications"]
         assert publication["result"]["verdict"] == verdict
         assert publication["publish"] == (verdict == "approve")
         assert publication["result"]["missing"] == (["strict"] if verdict == "no_verdict" else [])
 
     # Incomplete coverage must not suppress an actual blocking finding.
-    [publication] = host.replay(
-        event, attrs, {"strict": failure, "optional": {"state": "reported", "report": _report("optional", _finding())}}
+    [publication] = flow.plan(
+        event, {"strict": failure, "optional": {"state": "reported", "report": _report("optional", _finding())}}
     )["publications"]
     assert publication["publish"] and publication["result"]["verdict"] == "request_changes"
     assert publication["result"]["missing"] == ["strict"]
@@ -683,6 +684,109 @@ def test_review_runs_pin_the_model_used_to_launch_each_lens(tmp_path: Path) -> N
         assert retry["model_config"][key] == launch["model_config"][key]
     assert watch.work.workflows.run(candidate).id == pinned.id
     assert watch.work.workflows.run(other).manifest_id == pinned.manifest_id
+
+
+@pytest.mark.parametrize(("phase", "effect"), [("offer", "spawn_actor"), ("aggregate", "post")])
+def test_panel_executes_only_handoffs_from_the_evaluated_node(tmp_path: Path, phase: str, effect: str) -> None:
+    (tmp_path / "panel.star").write_text(f"""
+load("@firestorm//defs:review_panel.star", "panel_workflow")
+original = panel_workflow.nodes[{json.dumps(phase)}]
+
+def route(_phase, _patch, _reviewers, _results):
+    return original.run
+
+nodes = dict(panel_workflow.nodes)
+nodes[{json.dumps(phase)}] = storm.node(route, original.returns, next = ["unbound"], handoffs = original.handoffs)
+nodes["unbound"] = storm.node(original.run, original.returns)
+panel = storm.rule(name = "test_panel", arguments = panel_workflow.arguments, graph = nodes)
+""")
+    rig = Rig(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        target="review_minion",
+        options='workflow = storm.graph_ref(":panel.star", "panel"), '
+        'workflow_options = struct(reviewers = [review_lens("logic", "Check logic", critic)])',
+    )
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.tick(0, watch)
+    if phase == "aggregate":
+        [launch] = rig.runners.launched
+        rig.web.record_pr_review(
+            command_id="panel-handoff",
+            activation_id=launch["activation_id"],
+            pr=candidate.number,
+            head_sha=candidate.head_sha,
+            checks=[],
+            verdict="no_verdict",
+            body="Report.",
+            summary="Report.",
+            report=_report("logic"),
+        )
+        rig.tick(6, watch)
+    else:
+        assert not rig.runners.launched
+
+    assert not rig.forgejo.posted
+    run = watch.work.workflows.run(candidate)
+    assert run.state == "failed"
+    assert f"unbound.{effect} does not bind" in json.loads(run.result_json)["error"]
+    assert (
+        rig.dispatch.watches.q.latest_decision_trace(
+            watch_id="matrix",
+            chart=PUBLICATION,
+            entity_key=f"publication:{run.id}",
+            phase="write",
+        )
+        is None
+    )
+
+
+def test_running_coroutine_replays_its_pin_after_rebind_to_graph(tmp_path: Path) -> None:
+    (tmp_path / "coroutine.star").write_text("""
+def run(ctx):
+    lens = ctx.attr.workflow_options.reviewers[0]
+    future = ctx.actions.spawn_actor(key = lens.name, actor = lens.actor, deadline = duration.hours(2))
+    [settled] = ctx.actions.await_all([future])
+    verdict = "approve" if settled["state"] == "reported" else "no_verdict"
+    ctx.item.post(dict(verdict = verdict, body = "Coroutine result.", summary = "Coroutine result."),
+                  publish = verdict == "approve")
+""")
+    rig = Rig(tmp_path)
+    lens = 'review_lens("logic", "Check logic", critic)'
+    historic = _bundle(
+        tmp_path,
+        target="review_minion",
+        options=f'workflow = storm.function(":coroutine.star", "run"), workflow_options = struct(reviewers = [{lens}])',
+    )
+    watch, candidate = _installed_review(rig, historic, _patch("worker.py"))
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    run = watch.work.workflows.run(candidate)
+    assert run.manifest_id == historic.manifest_id
+
+    graph = _bundle(tmp_path, options=f"lenses = [{lens}]")
+    install(graph, rig.runners.root, environ={"FIRESTORM_AUTHOR_TOKEN": "author-secret"})
+    _register_applied_jobs(rig.web, rig.runners.root)
+    watch = rig.make("matrix")
+    rig.web.record_pr_review(
+        command_id="pinned-coroutine",
+        activation_id=launch["activation_id"],
+        pr=candidate.number,
+        head_sha=candidate.head_sha,
+        checks=[],
+        verdict="no_verdict",
+        body="Report.",
+        summary="Report.",
+        report=_report("logic"),
+    )
+    rig.tick(6, watch)
+    assert watch.bound.manifest_id == graph.manifest_id
+    [posted] = rig.forgejo.posted
+    assert (posted["event"], posted["commit_id"]) == ("APPROVED", candidate.head_sha)
+    assert posted["body"].startswith("Coroutine result.")
+    assert rig.runners.launched == [launch]
+    settled = watch.work.workflows.run(candidate)
+    assert (settled.id, settled.state) == (run.id, "posted")
 
 
 @pytest.mark.parametrize("handoff", [True, False])

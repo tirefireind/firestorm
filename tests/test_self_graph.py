@@ -24,6 +24,37 @@ def test_native_adapter_semantics_are_unknown_even_with_declared_policy_slots() 
     assert review.document()["unknown"] in render_ascii(bundle, "cl-review")
 
 
+def test_panel_graph_exposes_phase_local_requirements(tmp_path: Path) -> None:
+    stormfile = tmp_path / "Stormfile"
+    stormfile.write_text("""
+load("@firestorm//defs:review_panel.star", "review_panel")
+identity = storm.identity(login = "critic", token = storm.env_secret("TEST_TOKEN"))
+storm.apply([storm.flowset(name = "reviews", flows = [review_panel(name = "matrix", identity = identity)])])
+""")
+    bundle = build_stormfile(stormfile)
+    [slot] = [slot for slot in analyze_bundle(bundle).targets["matrix"].slots if slot.path == ("attr", "workflow")]
+    assert slot.unknown is None and slot.kind == "graph_ref"
+    graph = slot.graph
+    assert graph is not None
+    assert graph.analysis.effects.keys() == {"spawn_actor", "post"}
+
+    offers = graph.reachable(cases={0: "offer"})
+    assert offers.states == {"run", "offer", "launch_lens"}
+    assert {(edge.source, edge.action, edge.target, edge.effect) for edge in offers.handoffs} == {
+        ("offer", "spawn_actor", "launch_lens", "spawn_actor"),
+    }
+    spawn = offers.effects["spawn_actor"]
+    assert (spawn.plugin, spawn.signature.grant, spawn.signature.lease) == ("agent", "launch_session", "workspace")
+
+    aggregate = graph.reachable(cases={0: "aggregate"})
+    assert aggregate.states == {"run", "aggregate", "publish"}
+    assert {(edge.source, edge.action, edge.target, edge.effect) for edge in aggregate.handoffs} == {
+        ("aggregate", "post", "publish", "post"),
+    }
+    post = aggregate.effects["post"]
+    assert (post.plugin, post.signature.grant, post.signature.lease) == ("forgejo", "publish_review", "review_head")
+
+
 def test_a_prime_sees_itself_and_every_minion_it_reaches() -> None:
     text = render_ascii(build_stormfile(STORMFILE), "cl-prime")
     lines = text.splitlines()

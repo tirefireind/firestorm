@@ -271,8 +271,8 @@ def _checked_static(target, rule, field, spec, value, legacy = False):
             if type(value) != "function" or str(value).split(".")[-1].startswith("_"):
                 fail("%s must be a public Starlark function" % where)
             return str(value)
-        if _kind_of(value) != "function":
-            fail("%s must be a storm.function reference" % where)
+        if _kind_of(value) not in ("function", "graph_ref"):
+            fail("%s must be a storm.function or storm.graph_ref reference" % where)
     elif type(value) != kind:
         fail("%s must be a %s" % (where, kind))
     return value

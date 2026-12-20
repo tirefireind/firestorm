@@ -72,7 +72,7 @@ def review_panel(name, lenses = None, slots = 5, report_protocol = storm.prompt(
     return review_minion(
         name = name,
         slots = slots,
-        workflow = storm.function("@firestorm//defs:review_panel.star", "run_panel"),
+        workflow = storm.graph_ref("@firestorm//defs:review_panel.star", "panel_workflow"),
         workflow_options = struct(reviewers = DEFAULT_LENSES if lenses == None else lenses),
         report_protocol = report_protocol,
         **kwargs
@@ -165,7 +165,8 @@ def combine_reports(lenses, results):
     """Fold technical evidence and an optional independent acceptance gate into one publication."""
     findings, missing, coverage, abstentions = [], [], [], []
     acceptance, acceptance_required, technical = None, False, False
-    for lens, result in zip(lenses, results):
+    for lens in lenses:
+        result = results[lens.name]
         report, state = result.get("report"), result["state"]
         is_acceptance = lens.actor["name"] == _ACCEPTANCE_ACTOR
         if is_acceptance:
@@ -230,19 +231,38 @@ def combine_reports(lenses, results):
         result["acceptance"] = acceptance
     return result
 
-def run_panel(ctx):
+def _offer(_phase, patch, roster, _results):
     # Review the whole pinned PR diff, not just the changes since the last review.
-    patch = ctx.event["change"]["patch"]
-    lenses = select_reviewers(ctx.attr.workflow_options.reviewers, patch)
-    futures = [
-        ctx.actions.spawn_actor(
+    return [
+        dict(
             key = lens.name,
             actor = lens.actor,
             deadline = getattr(lens, "deadline", None) or duration.hours(2),
             retry = getattr(lens, "retry", None) or struct(attempts = 2, initial = duration.minutes(1), cap = duration.minutes(5)),
             inputs = {"patch": patch, "novelty": dict(patch, full = True), "instructions": lens.instructions},
         )
-        for lens in lenses
+        for lens in select_reviewers(roster.reviewers, patch)
     ]
-    result = combine_reports(lenses, ctx.actions.await_all(futures))
-    ctx.item.post(result, publish = result["verdict"] != "no_verdict", max_body_chars = 59000)
+
+def _aggregate(_phase, patch, roster, results):
+    result = combine_reports(select_reviewers(roster.reviewers, patch), results)
+    return dict(result = result, publish = result["verdict"] != "no_verdict", max_body_chars = 59000)
+
+_Phase = storm.provider("string")
+_Patch = storm.provider("dict")
+_Roster = storm.provider("struct")
+_LensResults = storm.provider("dict")
+_LensOffers = storm.provider("list")
+_Publication = storm.provider("dict")
+
+panel_workflow = storm.rule(
+    name = "review_panel",
+    arguments = [_Phase, _Patch, _Roster, _LensResults],
+    graph = {
+        "run": storm.select(0, {"offer": "offer", "aggregate": "aggregate"}),
+        "offer": storm.node(_offer, _LensOffers, handoffs = {"spawn_actor": "launch_lens"}),
+        "launch_lens": storm.effect("spawn_actor"),
+        "aggregate": storm.node(_aggregate, _Publication, handoffs = {"post": "publish"}),
+        "publish": storm.effect("post"),
+    },
+)
