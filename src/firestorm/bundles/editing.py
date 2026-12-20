@@ -17,7 +17,16 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.binding import adapter, is_template
-from firestorm.bundles.manifest import Bundle, BundleError, _contract_problems, activate, digest, read, write
+from firestorm.bundles.manifest import (
+    Bundle,
+    BundleError,
+    Deployment,
+    _contract_problems,
+    activate,
+    digest,
+    read,
+    write,
+)
 from firestorm.bundles.stormfile import MODEL_TIERS, model_ref
 from firestorm.watch.config import supervisor_allocation
 
@@ -32,14 +41,9 @@ def bundle(instance: Path, manifest_id: str) -> Bundle:
     return read(instance / "bundles" / manifest_id.removeprefix("sha256:"))
 
 
-def _groups(manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    # These keys are part of the saved, content-addressed manifest format.
-    return manifest["flowsets"]
-
-
-def _targets(manifest: dict[str, Any], group_name: str) -> list[dict[str, Any]]:
-    [group] = [entry for entry in _groups(manifest) if entry["name"] == group_name]
-    return group["flows"]
+def _deployment(bundle: Bundle, group_name: str) -> Deployment:
+    [deployment] = bundle.iter_deployments(group_name)
+    return deployment
 
 
 def applied(instance: Path) -> dict[str, dict[str, Any]]:
@@ -48,7 +52,7 @@ def applied(instance: Path) -> dict[str, dict[str, Any]]:
     for name, manifest_id in _active(instance).items():
         current = bundle(instance, manifest_id)
         actors = []
-        for target_data in _targets(current.manifest, name):
+        for target_data in _deployment(current, name).targets:
             for field, value in target_data["attr"].items():
                 if isinstance(value, dict) and value.get("kind") == "actor_bundle":
                     template = value["template"]
@@ -97,7 +101,7 @@ def _revise(
         layers[key] = text
         return key
 
-    targets = {entry["name"]: entry for entry in _targets(manifest, group_name)}
+    targets = _deployment(Bundle(manifest), group_name).target_index()
     if target not in targets:
         raise BundleError([f"flowset {group_name} has no target {target}"])
     target_data = targets[target]
@@ -129,7 +133,7 @@ def _publish_revision(
         *manifest.get("revisions", []),
         {"at": at, "parent": parent.manifest_id, "target": target, "attr": attr, "note": note.strip()[:500]},
     ]
-    manifest["layers"] = sorted({key for key in layers if key in _referenced(manifest)})
+    manifest["layers"] = sorted(layers.keys() & _referenced(Bundle(manifest))) if layers else []
     revised = Bundle(manifest=manifest, layers={key: layers[key] for key in manifest["layers"]})
     write(revised, instance / "bundles" / revised.manifest_id.removeprefix("sha256:"))
     activate(instance, group_name, revised.manifest_id, at, expected=parent.manifest_id)
@@ -170,7 +174,7 @@ def revise_capacity(
         raise BundleError(["capacity revision requires slots, max_open, or allocation"])
     parent = bundle(instance, manifest_id)
     manifest = copy.deepcopy(parent.manifest)
-    targets = {entry["name"]: entry for entry in _targets(manifest, group_name)}
+    targets = _deployment(Bundle(manifest), group_name).target_index()
     target_data = targets.get(target)
     capability = adapter(target_data) if target_data else None
     if capability in ("review", "mend"):
@@ -207,8 +211,9 @@ def revise_capacity(
     return _publish_revision(instance, group_name, parent, manifest, parent.layers, target, "capacity", note, now)
 
 
-def _referenced(manifest: dict[str, Any]) -> set[str]:
+def _referenced(bundle: Bundle) -> set[str]:
     """Every layer digest the manifest names."""
+    manifest = bundle.manifest
     found = set(manifest["modules"].values())
     found.update(manifest[key] for key in ("prelude", "machine_prelude") if key in manifest)
     found.update(manifest.get("prompt_fragments", {}).values())
@@ -223,7 +228,7 @@ def _referenced(manifest: dict[str, Any]) -> set[str]:
             for value in node:
                 walk(value)
 
-    walk(_groups(manifest))
+    walk(bundle.deployments)
     return found
 
 

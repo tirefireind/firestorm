@@ -1,4 +1,4 @@
-"""A built bundle: a Stormfile's flowsets as one hermetic, content-addressed manifest.
+"""A built bundle: a Stormfile's deployments as one hermetic, content-addressed manifest.
 
 Building resolves what the Stormfile only named. Every prompt and module source becomes a
 layer addressed by its SHA-256. Every secret becomes a marker (`<SECRET:env:NAME>`,
@@ -7,7 +7,7 @@ and cache. Every actor bundle's prompt is checked against the inputs its rule de
 The manifest's id is the SHA-256 of its canonical bytes: the same Stormfile and prompts
 always build the same id.
 
-Installing writes a bundle into an instance's store and points its flowsets at it after checking
+Installing writes a bundle into an instance's store and points its deployments at it after checking
 its launch credentials. Ingress-only secrets are resolved at receipt time; no value is ever written.
 """
 
@@ -20,7 +20,7 @@ import os
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -51,6 +51,7 @@ from firestorm.plugins.saved import target_binding
 #: Traversable, as every packaged file is read: firestorm is a namespace package.
 TEMPLATES = files("firestorm").joinpath("templates")
 _JINJA = jinja2.Environment(autoescape=False)
+_DEPLOYMENTS_KEY = "flowsets"  # Part of the digest-bearing manifest format.
 
 
 class BundleError(ValueError):
@@ -73,6 +74,37 @@ def marker(secret: Mapping[str, Any]) -> str:
     return f"<SECRET:{secret['source']}:{secret['ref']}>"
 
 
+@dataclass(frozen=True)
+class Deployment:
+    """Ordered traversal of a saved deployment, borrowing its declarations without rewriting them."""
+
+    _data: dict[str, Any]
+
+    @property
+    def name(self) -> str:
+        return self._data["name"]
+
+    @property
+    def targets(self) -> Sequence[dict[str, Any]]:
+        return self._data["flows"]
+
+    def target_index(self) -> dict[str, dict[str, Any]]:
+        """Local reference lookup; as in the saved runtime, the last duplicate wins."""
+        return {target["name"]: target for target in self.targets}
+
+    def triggers(self, *, required: bool = False) -> Iterable[dict[str, Any]]:
+        return self._data["triggers"] if required else self._data.get("triggers", ())
+
+    def triggered_targets(
+        self, matches: Callable[[dict[str, Any]], bool], *, required: bool = False
+    ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+        """Resolve matching trigger edges locally; a matching dangling edge is an error."""
+        targets = self.target_index()
+        for trigger in self.triggers(required=required):
+            if matches(trigger["source"]):
+                yield trigger, targets[trigger["target"]]
+
+
 @dataclass
 class Bundle:
     manifest: dict[str, Any]
@@ -85,11 +117,31 @@ class Bundle:
 
     @property
     def deployments(self) -> list[dict[str, Any]]:
-        return self.manifest["flowsets"]
+        return self.manifest[_DEPLOYMENTS_KEY]
 
-    def deployment_view(self, deployments: list[dict[str, Any]]) -> Bundle:
+    def iter_deployments(self, name: str | None = None) -> Iterator[Deployment]:
+        """Visit declarations in manifest order without replacing this bundle or changing its pin."""
+        for data in self.deployments:
+            deployment = Deployment(data)
+            if name is None or deployment.name == name:
+                yield deployment
+
+    def named_targets(self, name: str) -> Iterator[dict[str, Any]]:
+        """Yield every match in stored order; callers decide whether the first or only match is valid."""
+        for deployment in self.iter_deployments():
+            for target in deployment.targets:
+                if target["name"] == name:
+                    yield target
+
+    def deployment_view(self, deployments: Sequence[Deployment]) -> Bundle:
         """An inspection view, not the original manifest to persist or execute."""
-        return Bundle({**self.manifest, "flowsets": deployments}, self.layers)
+        selected = [deployment._data for deployment in deployments]
+        return Bundle({**self.manifest, _DEPLOYMENTS_KEY: selected}, self.layers)
+
+    @classmethod
+    def module_snapshot(cls, modules: Mapping[str, str], layers: dict[str, str]) -> Bundle:
+        """Encode a pinned policy snapshot that has no deployments or secrets."""
+        return cls({"layers": sorted(layers), "modules": dict(modules), _DEPLOYMENTS_KEY: [], "secrets": []}, layers)
 
 
 def _pins(pins: Mapping[str, str]) -> dict[str, dict[str, Any]]:
@@ -253,7 +305,7 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
         "modules": {label: layer(text) for label, text in sorted(evaluation.modules.items())},
         "prelude": layer(PRELUDE),
         "prompt_fragments": {name: layer(text) for name, text in packaged_fragments().items()},
-        "flowsets": flowsets,
+        _DEPLOYMENTS_KEY: flowsets,
         "secrets": secrets,
         **({"params": schemas} if schemas else {}),
         **({"bounded_params": bounded_params} if bounded_params else {}),

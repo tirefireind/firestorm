@@ -11,7 +11,7 @@ from typing import Any
 
 from firestorm.bundles import params
 from firestorm.bundles.execution import PinnedRules
-from firestorm.bundles.manifest import Bundle, BundleError, read
+from firestorm.bundles.manifest import Bundle, BundleError, Deployment, read
 from firestorm.plugins.saved import actor_paths, source_sessions, target_binding
 from firestorm.plugins.saved import adapter as adapter
 from firestorm.statechart import StateChart
@@ -41,7 +41,7 @@ def is_template(target: dict[str, Any]) -> bool:
 
 
 def active_bundles(instance: Path) -> list[Bundle]:
-    """Every bundle the instance's flowsets point at, oldest pointer first."""
+    """Every bundle the instance's deployments point at, oldest pointer first."""
     store = instance / "bundles"
     bundles, seen = [], set()
     for pointer in sorted((store / "active").glob("*.json")):
@@ -58,7 +58,7 @@ def active_bundles(instance: Path) -> list[Bundle]:
     return bundles
 
 
-def active_storms(instance: Path, *, inspection: bool = False) -> Iterator[tuple[Bundle, dict[str, Any]]]:
+def active_storms(instance: Path, *, inspection: bool = False) -> Iterator[tuple[Bundle, Deployment]]:
     """Yield only each pointer's own storm, not siblings pinned incidentally by its bundle."""
     store = instance / "bundles"
     loaded: dict[str, Bundle | None] = {}
@@ -75,15 +75,14 @@ def active_storms(instance: Path, *, inspection: bool = False) -> Iterator[tuple
             except (BundleError, OSError, KeyError, ValueError):
                 loaded[manifest_id] = None
         if (bundle := loaded[manifest_id]) is not None and bundle.manifest_id == manifest_id:
-            for storm in bundle.deployments:
-                if storm["name"] == pointer.stem:
-                    yield bundle, storm
-                    break
+            deployment = next(bundle.iter_deployments(pointer.stem), None)
+            if deployment is not None:
+                yield bundle, deployment
 
 
 def _inspection_bundles(instance: Path) -> Iterator[tuple[str, Bundle]]:
     """An inspection view contains only the deployments actively pointing at that exact bundle."""
-    deployments: dict[str, tuple[Bundle, list[dict[str, Any]]]] = {}
+    deployments: dict[str, tuple[Bundle, list[Deployment]]] = {}
     for bundle, deployment in active_storms(instance, inspection=True):
         _, applied = deployments.setdefault(bundle.manifest_id, (bundle, []))
         applied.append(deployment)
@@ -117,7 +116,7 @@ class Resolved:
         )
 
     def _param_targets(self) -> Iterator[dict[str, Any]]:
-        """The job and its dependencies, not unrelated jobs from the same flowset."""
+        """The job and its dependencies, not unrelated jobs from the same deployment."""
         pending = [self.target]
         visited = set()
         while pending:
@@ -207,13 +206,13 @@ def bundle_targets(
     bundle: Bundle, *, reject_ambiguous: bool = False
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     targets, triggers = {}, []
-    for group in bundle.deployments:
-        for target in group["flows"]:
+    for deployment in bundle.iter_deployments():
+        for target in deployment.targets:
             name = target["name"]
             if reject_ambiguous and name in targets and targets[name] != target:
                 raise ValueError(f"ambiguous candidate target {name!r}")
             targets[name] = target
-        triggers.extend(group.get("triggers", []))
+        triggers.extend(deployment.triggers())
     return targets, triggers
 
 
@@ -226,12 +225,12 @@ def _instantiate(
     project_repo: dict[str, Any] | None = None,
 ) -> Bundle:
     """The bundle with `template` invoked as the storm `job_id`, in place of the template."""
-    manifest = copy.deepcopy(bundle.manifest)
-    for flowset in manifest["flowsets"]:
-        flows = {flow["name"]: flow for flow in flowset["flows"]}
-        if template["name"] not in flows:
+    invoked = Bundle(copy.deepcopy(bundle.manifest), bundle.layers)
+    for deployment in invoked.iter_deployments():
+        targets = deployment.target_index()
+        if template["name"] not in targets:
             continue
-        storm = flows[template["name"]]
+        storm = targets[template["name"]]
         storm["name"] = job_id
         storm["invoked_from"] = template["name"]
         # Retain declared authority before binding a global template to a project.
@@ -240,7 +239,7 @@ def _instantiate(
             storm["attr"]["title"] = title
         if project_repo is not None and storm["attr"].get("repo") is None:
             storm["attr"]["repo"] = dict(project_repo)
-        capacity = manifest.get("invocations", {}).get(job_id, {})
+        capacity = invoked.manifest.get("invocations", {}).get(job_id, {})
         if "allocation" in capacity:
             storm["attr"]["allocation"] = capacity["allocation"]
         attachments = storm.get("attachments", target_binding(storm).attachments)
@@ -257,23 +256,23 @@ def _instantiate(
             ]
             while queue:
                 ref_name = queue.pop(0)
-                if ref_name in seen_refs or ref_name not in flows:
+                if ref_name in seen_refs or ref_name not in targets:
                     continue
                 seen_refs.add(ref_name)
-                ref_flow = flows[ref_name]
-                if "repo" in ref_flow["attr"] and ref_flow["attr"].get("repo") is None:
-                    ref_flow["attr"]["repo"] = dict(project_repo)
-                for value in ref_flow["attr"].values():
+                attrs = targets[ref_name]["attr"]
+                if "repo" in attrs and attrs.get("repo") is None:
+                    attrs["repo"] = dict(project_repo)
+                for value in attrs.values():
                     if isinstance(value, dict) and isinstance(value.get("ref"), str):
                         queue.append(value["ref"])
         tasks = (storm["attr"].get("minion_ref") or {}).get("ref")
-        if tasks in flows:
-            attributes = flows[tasks]["attr"]
+        if tasks in targets:
+            attributes = targets[tasks]["attr"]
             if not attributes.get("branch_prefix"):
                 prefix = storm["attr"].get("branch_prefix", "arrdem/{job}-")
                 attributes["branch_prefix"] = prefix.replace("{job}", job_id)
             attributes.update({key: capacity[key] for key in ("slots", "max_open") if key in capacity})
-    return Bundle(manifest=manifest, layers=bundle.layers)
+    return invoked
 
 
 def _repo_key(repository: tuple[str, str] | None) -> tuple[str, str] | None:

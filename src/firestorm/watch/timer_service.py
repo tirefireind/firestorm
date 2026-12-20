@@ -59,12 +59,8 @@ class TimerService:
     def refresh(self) -> None:
         """Rebind trusted policy on pointer changes, not on every poll."""
         bindings = {}
-        for bundle, flowset in active_storms(self.instance):
-            targets = {target["name"]: target for target in flowset["flows"]}
-            for trigger in flowset.get("triggers", ()):
-                if trigger["source"]["kind"] != TimerSource.kind:
-                    continue
-                target = targets[trigger["target"]]
+        for bundle, deployment in active_storms(self.instance):
+            for trigger, target in deployment.triggered_targets(lambda source: source["kind"] == TimerSource.kind):
                 repo = target["attr"]["repo"]
                 scope = f"{repo['forge']}/{repo['repo']}:{target['name']}"
                 if scope not in bindings:

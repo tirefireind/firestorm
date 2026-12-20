@@ -50,15 +50,7 @@ def installed_policy() -> Bundle:
             raise ValueError(f"Frozen repair module {filename} changed")
         sources[f"{REPOSITORY_DEFS_LABEL}:{filename}"] = text
     layers = {digest(text): text for text in sources.values()}
-    return Bundle(
-        {
-            "layers": sorted(layers),
-            "modules": {label: digest(text) for label, text in sources.items()},
-            "flowsets": [],
-            "secrets": [],
-        },
-        layers,
-    )
+    return Bundle.module_snapshot({label: digest(text) for label, text in sources.items()}, layers)
 
 
 def pin_fallback(instance: Path) -> str:

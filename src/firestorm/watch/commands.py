@@ -286,14 +286,13 @@ def _bundle_minions(instance_root: Path | None) -> list[dict[str, Any]]:
     from firestorm.bundles.editing import _active, bundle  # noqa: PLC0415 -- bundles are optional here
 
     found = []
-    for flowset, manifest_id in _active(instance_root).items():
-        for entry in bundle(instance_root, manifest_id).manifest["flowsets"]:
-            if entry["name"] == flowset:
-                found.extend(
-                    {"name": flow["name"], "kind": kind, "flowset": flowset}
-                    for flow in entry["flows"]
-                    if (kind := adapter(flow)) in MINION_KINDS
-                )
+    for name, manifest_id in _active(instance_root).items():
+        for deployment in bundle(instance_root, manifest_id).iter_deployments(name):
+            found.extend(
+                {"name": target["name"], "kind": kind, "deployment": name}
+                for target in deployment.targets
+                if (kind := adapter(target)) in MINION_KINDS
+            )
     return found
 
 
@@ -316,7 +315,7 @@ def minion_catalog(store: Any, job_id: str, instance_root: Path | None = None) -
             "name": target["name"],
             "rule": MINION_KINDS[target["kind"]]["rule"],
             "kind": target["kind"],
-            "flowset": target["flowset"],
+            "flowset": target["deployment"],
             "attached": target["kind"] in attached,
             "does": MINION_KINDS[target["kind"]]["does"],
         }

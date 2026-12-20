@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 from test_supervise import WORKING, Rig, pull
 
 from firestorm import app as app_module
+from firestorm.bundles.manifest import Bundle, activate, write
 from firestorm.watch import commands
 
 
@@ -53,6 +54,31 @@ def test_a_bare_prime_reads_its_catalog_and_attaches_a_minion_without_losing_its
     rig.ask(head, "invoke_minion", minion="mend", title="Task", brief="b", base=WORKING)
     rig.tick(60)
     assert [launch["role"] for launch in rig.runners.launched].count("mender") == 1
+
+
+def test_catalog_enumerates_only_pointer_deployments_in_order(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+
+    def publish(deployments: dict[str, str], active: str) -> None:
+        bundle = Bundle(
+            {
+                "layers": [],
+                "flowsets": [
+                    {"name": name, "flows": [{"name": target, "adapter": "review"}]}
+                    for name, target in deployments.items()
+                ],
+            }
+        )
+        write(bundle, tmp_path / "bundles" / bundle.manifest_id.removeprefix("sha256:"))
+        activate(tmp_path, active, bundle.manifest_id, "2026-12-20T00:00:00+00:00")
+
+    publish({"b": "review-b", "a": "retired-a"}, active="b")
+    publish({"a": "review-a", "c": "unpublished-c"}, active="a")
+    entries = commands.minion_catalog(rig.web, "sv-netauth", tmp_path)
+    assert [(entry["name"], entry["flowset"]) for entry in entries if "kind" in entry] == [
+        ("review-a", "a"),
+        ("review-b", "b"),
+    ]
 
 
 def test_a_minion_is_invoked_only_once_attached_and_review_always_serves(tmp_path: Path) -> None:

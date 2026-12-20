@@ -253,7 +253,7 @@ def replay_review_continuation(
     """Compare intent only. Recorded acknowledgments and refusals never turn into simulated writes."""
     if candidate is not None:
         name = target_name or watch_id
-        targets = [flow for fs in candidate.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == name]
+        targets = list(candidate.named_targets(name))
         if len(targets) != 1:
             raise ValueError(f"Expected exactly one candidate review target {name}")
         target = targets[0]

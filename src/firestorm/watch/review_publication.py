@@ -120,9 +120,7 @@ def load(instance: Path, revision: str, watch_id: str) -> PublicationPolicy:
         raise PublicationError(f"cannot load pinned review publication bundle {revision}: {exc}") from exc
     if bundle.manifest_id != revision:
         raise PublicationError("review publication bundle does not match its recorded revision")
-    target = next(
-        (flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch_id), None
-    )
+    target = next(bundle.named_targets(watch_id), None)
     if target is None:
         raise PublicationError(f"pinned review publication bundle has no target {watch_id}")
     return bind(bundle, target)
