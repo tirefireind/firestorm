@@ -633,6 +633,13 @@ PLUGIN = NativePlugin("git", facts={
     "checkout": lambda **spec: {"kind": "checkout", **spec},
     "tempdir": lambda: {"kind": "tempdir"},
 }, effects={
+    "follow_prepare": Effect(EffectSignature(
+        ("pull", "head", "base"), "rebase_candidate", "prepare_checkout", filesystems=frozenset({"host_workspace"})
+    )),
+    "follow_publish": Effect(EffectSignature(
+        ("pull", "head", "base", "candidate"), "push_receipt", "publish_owned_branch", "pull_head",
+        frozenset({"host_workspace"}),
+    )),
     "checkout_slot": Effect(
         EffectSignature(("slot", "commit"), "workspace", "prepare_checkout", "slot", frozenset({"host_workspace"})),
         lambda checkout, slot, commit: checkout.prepare_slot(slot, commit),

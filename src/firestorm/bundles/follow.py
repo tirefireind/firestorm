@@ -1,44 +1,58 @@
-"""The pure supervisor follow ABI shared by live dispatch and shadow replay."""
+"""Pinned follow decisions shared by live dispatch and shadow replay."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from typing import Any
 
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowHost, record
-from firestorm.bundles.stormfile import DEFS
+from firestorm.bundles.stormfile import DEFS, PRELUDE
 from firestorm.statechart import DecisionTrace
 
 FOLLOW = "supervisor_follow"
-SUPERVISION = "@firestorm//defs:supervision.star"
+AMBIENT = "prime_event_ambient"
+_POLICY = "@firestorm//defs:supervision.star"
 _LEGACY_LABEL = "//projects/firestorm/defs:supervision_v1.star"
 _LEGACY_DIGEST = "sha256:f6cfae29cf17f8edcf553f85cb3dbc732bb0b57afc32aaa2655afa25587a82da"
 _LEGACY_REF = {"kind": "function", "label": _LEGACY_LABEL, "name": "supervisor_follow_v1"}
+_VALUE_STAGES = frozenset({"parent", "scope", "snapshot", "managed"})
 _MERGE_FIELDS = ("mode", "open", "owned_base", "mergeable", "held", "restacking", "approved", "ci")
 
 
+@dataclass(frozen=True)
+class _Pin:
+    bundle: Bundle
+    manifest_id: str | None
+
+    @cached_property
+    def host(self) -> FlowHost:
+        return FlowHost(self.bundle)
+
+
 @lru_cache(maxsize=1)
-def legacy_follow() -> tuple[Bundle, FlowHost]:
+def legacy_follow() -> _Pin:
     # Pre-follow manifests have no slot to pin. Their compatibility revision is fixed, not
     # the current stock export. Ship this exact module on upgrades; never edit it in place.
     source = DEFS.joinpath("follow_decision.star").read_text()
     if digest(source) != _LEGACY_DIGEST:
         raise ValueError("the immutable supervisor follow v1 compatibility module has changed")
     bundle = Bundle({"modules": {_LEGACY_LABEL: _LEGACY_DIGEST}}, {_LEGACY_DIGEST: source})
-    return bundle, FlowHost(bundle)
+    return _Pin(bundle, bundle.manifest_id)
 
 
 @lru_cache(maxsize=1)
-def packaged_supervision() -> tuple[Bundle, FlowHost]:
-    # Ship the existing ambient wake fallback alongside the frozen follow adapter.
-    legacy, _ = legacy_follow()
+def _packaged_wake() -> _Pin:
     source = DEFS.joinpath("supervision.star").read_text()
-    layer = digest(source)
-    modules = {"@firestorm//defs:follow_decision.star": _LEGACY_DIGEST, SUPERVISION: layer}
-    bundle = Bundle({"modules": modules}, legacy.layers | {layer: source})
-    return bundle, FlowHost(bundle)
+    layer, prelude = digest(source), digest(PRELUDE)
+    bundle = Bundle({"modules": {_POLICY: layer}, "prelude": prelude}, {layer: source, prelude: PRELUDE})
+    return _Pin(bundle, bundle.manifest_id)
+
+
+def _wake_ref(name: str) -> dict[str, str]:
+    return {"kind": "graph_ref", "label": _POLICY, "name": name}
 
 
 def conflict_phase(target: dict[str, Any], targets: dict[str, Any]) -> dict[str, str] | None:
@@ -48,8 +62,8 @@ def conflict_phase(target: dict[str, Any], targets: dict[str, Any]) -> dict[str,
     return rebase.get("decisions", {}).get("conflict_phase")
 
 
-def _effects(stage: str, result: Any) -> list[str]:
-    """Describe the existing return ABI, not whether the host will authorize a request."""
+def _legacy_effects(stage: str, result: Any) -> list[str]:
+    """Decode historical function pins; typed rules select their own handoffs."""
     if stage == "observe":
         # Unselected pulls can return a raw refusal; the host does not read its fields.
         # Describe recognizable requests without imposing a new result contract here.
@@ -78,44 +92,103 @@ def _effects(stage: str, result: Any) -> list[str]:
     return []
 
 
+@dataclass(frozen=True)
+class FollowDecision:
+    value: Any
+    actions: tuple[str, ...] = ()
+
+    def requests(self, action: str) -> bool:
+        return action in self.actions
+
+    def outcome(self) -> dict[str, Any]:
+        # The journal compares intent rather than graph traversal. Use the same
+        # projection for graph and historical function pins.
+        return {"result": self.value, "effects": list(self.actions)}
+
+
 class SupervisorFollow:
     def __init__(
         self, bundle: Bundle | None, target: dict[str, Any], conflict: dict[str, str] | None, manifest_id: str | None
     ) -> None:
-        self.bundle = bundle
+        self.applied = _Pin(bundle, manifest_id) if bundle is not None else None
         self.manifest_id = manifest_id
         self.decisions = target.get("decisions", {})
         self.conflict = conflict
 
-    @cached_property
-    def host(self) -> FlowHost:
-        if self.bundle is None:
-            raise ValueError("a pinned supervisor follow hook requires a bundle")
-        return FlowHost(self.bundle)
-
-    def decide(self, facts: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def decide(self, facts: dict[str, Any]) -> tuple[FollowDecision, list[dict[str, Any]]]:
         calls = []
 
-        def call(ref: dict[str, str], fields: dict[str, Any], *, fallback: str | None = None) -> Any:
-            if fallback:
-                bundle, host = legacy_follow() if fallback == "legacy" else packaged_supervision()
-                pin = bundle.manifest_id
+        def call(
+            ref: dict[str, str],
+            fields: dict[str, Any],
+            *,
+            packaged: _Pin | None = None,
+            follow_stage: str | None = None,
+        ) -> Any:
+            pin = packaged or self.applied
+            if pin is None:
+                raise ValueError("a pinned follow decision requires a bundle")
+            host = pin.host
+            receipt = {
+                "policy": {
+                    "manifest_id": pin.manifest_id,
+                    "ref": ref,
+                    "layer": host.modules[ref["label"]],
+                },
+                "facts": fields,
+            }
+            if ref["kind"] == "graph_ref":
+                args = (follow_stage, fields) if follow_stage is not None else (fields,)
+                result, path = host.evaluate(ref, *args)
+                receipt["path"] = path
+                if follow_stage is not None and follow_stage not in _VALUE_STAGES:
+                    if not isinstance(result, dict) or set(result) != {"result", "actions"}:
+                        raise ValueError(f"missing {follow_stage} handoff result")
+                    actions = result["actions"]
+                    if (
+                        not isinstance(actions, list)
+                        or any(type(action) is not str for action in actions)
+                        or len(set(actions)) != len(actions)
+                    ):
+                        raise ValueError(f"invalid {follow_stage} handoff result")
+                    graph = host.graph(ref)
+                    effects = ["follow_" + action for action in actions]
+                    for action, effect in zip(actions, effects, strict=True):
+                        graph.resolve_handoff(path[-1], action, effect)
+                    receipt["handoffs"] = effects
             else:
-                bundle, host, pin = self.bundle, self.host, self.manifest_id
-                assert bundle is not None
-            result = host.call(ref, record(**fields))
-            calls.append(
-                {
-                    "policy": {"manifest_id": pin, "ref": ref, "layer": bundle.manifest["modules"][ref["label"]]},
-                    "facts": fields,
-                    "result": result,
-                }
-            )
+                result = host.call(ref, record(**fields))
+            calls.append(receipt | {"result": result})
             return result
 
+        def ambient(fields: dict[str, Any]) -> bool:
+            if ref := self.decisions.get(AMBIENT):
+                return call(ref, fields)
+            return call(_wake_ref(AMBIENT), fields, packaged=_packaged_wake())
+
         stage = facts["stage"]
-        fields = {k: v for k, v in facts.items() if k not in {"has_free_slot", "idle"}} if stage == "notice" else facts
+        if stage == AMBIENT:
+            return FollowDecision(ambient({k: v for k, v in facts.items() if k != "stage"})), calls
+
         follow = self.decisions.get("follow")
+        if follow and follow["kind"] == "graph_ref":
+            result = call(follow, {k: v for k, v in facts.items() if k != "stage"}, follow_stage=stage)
+            if stage in _VALUE_STAGES:
+                return FollowDecision(result), calls
+            value, actions = result["result"], tuple(result["actions"])
+            if stage in {"observe", "landing"}:
+                value = value | {"effects": list(actions)}
+            if stage == "notice" and value is not None:
+                if not {"record_signature", "notify"}.issubset(actions):
+                    raise ValueError("a notice must record its signature and enqueue its event together")
+                value = {k: v for k, v in value.items() if k != "activity"} | {
+                    "ambient": ambient(value["activity"]),
+                    "close_tasks": "close_tasks" in actions,
+                }
+            return FollowDecision(value, actions), calls
+
+        # Applied function pins retain their original ABI and fallback semantics.
+        fields = {k: v for k, v in facts.items() if k not in {"has_free_slot", "idle"}} if stage == "notice" else facts
         if follow:
             result = call(follow, fields)
         elif stage == "hold" and (ref := self.decisions.get("release_orphan_hold")):
@@ -123,27 +196,16 @@ class SupervisorFollow:
         elif stage == "prepared" and facts["lane"] == "managed" and self.conflict:
             result = call(self.conflict, {k: facts[k] for k in ("conflicts", "resolver_available")})
         else:
-            effective = fields
             if stage == "landing" and (ref := self.decisions.get("merge_phase")):
                 phase = call(ref, {k: facts[k] for k in _MERGE_FIELDS})
-                effective = fields | {"legacy": True, "legacy_phase": phase}
-            result = call(_LEGACY_REF, effective, fallback="legacy")
-        if stage == "notice" and result is not None and (not follow or "prime_event_ambient" in self.decisions):
-            # Keep the independently pinned prime wake hook and its original facts schema.
-            activity = call(
-                {"kind": "function", "label": SUPERVISION, "name": "notice_activity"},
-                {"has_free_slot": False, "idle": False} | facts | {"alert": result["alert"]},
-                fallback="packaged",
-            )
-            ambient = self.decisions.get("prime_event_ambient")
-            treated_as_ambient = call(ambient, activity) if ambient else call(
-                {"kind": "function", "label": SUPERVISION, "name": "prime_event_ambient"}, activity,
-                fallback="packaged",
-            )
-            result = result | {"ambient": treated_as_ambient}
-        return {"result": result, "effects": _effects(stage, result)}, calls
+                fields = fields | {"legacy": True, "legacy_phase": phase}
+            result = call(_LEGACY_REF, fields, packaged=legacy_follow())
+        if stage == "notice" and result is not None and (not follow or AMBIENT in self.decisions):
+            activity = call(_wake_ref("notice_activity"), facts | {"alert": result["alert"]}, packaged=_packaged_wake())
+            result = result | {"ambient": ambient(activity)}
+        return FollowDecision(result, tuple(_legacy_effects(stage, result))), calls
 
-    def trace(self, facts: dict[str, Any], outcome: dict[str, Any], calls: list[dict[str, Any]]) -> DecisionTrace:
+    def trace(self, facts: dict[str, Any], decision: FollowDecision, calls: list[dict[str, Any]]) -> DecisionTrace:
         provenance = {"applied_manifest_id": self.manifest_id, "functions": [call["policy"] for call in calls]}
         definition = json.dumps(provenance, separators=(",", ":"), sort_keys=True)
         observation = json.dumps(
@@ -154,7 +216,7 @@ class SupervisorFollow:
                 "prior_state": {},
                 "additional_args": [],
                 "start": None,
-                "outcome": outcome,
+                "outcome": decision.outcome(),
                 "policy": provenance,
                 "calls": calls,
             },
@@ -165,8 +227,8 @@ class SupervisorFollow:
             FOLLOW,
             digest(definition),
             definition,
-            (facts["stage"],),
-            "function",
-            ",".join(outcome["effects"]),
+            tuple(calls[0].get("path", [facts["stage"]])),
+            "graph" if "path" in calls[0] else "function",
+            ",".join(decision.actions),
             observation,
         )

@@ -32,7 +32,7 @@ from firestorm.bundles.continuation_replay import (
     recorded_review_refusal,
     replay_review_intent,
 )
-from firestorm.bundles.follow import SupervisorFollow, conflict_phase
+from firestorm.bundles.follow import AMBIENT, SupervisorFollow, conflict_phase
 from firestorm.bundles.manifest import Bundle, build_stormfile, bundle_loader
 from firestorm.bundles.repair import bind_step, pinned_bundle
 from firestorm.bundles.rule_graph import RuleGraph
@@ -139,15 +139,16 @@ def _decisions(
         scope = target_scope(target)
         if capability in {"mend", "prime"}:
             menders.add((scope, name))
-        if capability == "prime":
-            tasks = targets.get((target["attr"].get("minion_ref") or {}).get("ref"), {})
-            decisions.pop("turn", None)
-            if turn := tasks.get("decisions", {}).get("turn"):
-                decisions["turn"] = turn
         if capability in {"prime", "mend"}:
             by_target[scope, name, "follow"] = SupervisorFollow(
                 bundle, target, conflict_phase(target, targets), bundle.manifest_id
             )
+        if capability == "prime":
+            by_target[scope, name, AMBIENT] = by_target[scope, name, "follow"]
+            tasks = targets.get((target["attr"].get("minion_ref") or {}).get("ref"), {})
+            decisions.pop("turn", None)
+            if turn := tasks.get("decisions", {}).get("turn"):
+                decisions["turn"] = turn
         if capability == "review" or (name in review_sources and target.get("implementation")):
             by_target[scope, name, OWNER_CI_WAKE] = OwnerCIWakePolicy.bind(bundle, target)
             by_target[scope, name, RETENTION] = RetentionPolicy.bind(bundle, target)
@@ -563,8 +564,12 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         except MissingReplayEvidence as exc:
                             raise _UnavailableObservation(str(exc)) from exc
                     elif isinstance(policy, SupervisorFollow):
-                        after, calls = policy.decide(*args)
+                        decision, calls = policy.decide(*args)
+                        after = decision.outcome()
                         key.update(before_policy=observation["policy"], after_policy=[call["policy"] for call in calls])
+                        for side, evaluated in (("before", observation["calls"]), ("after", calls)):
+                            if handoffs := [call["handoffs"] for call in evaluated if "handoffs" in call]:
+                                key[f"{side}_handoffs"] = [effect for selected in handoffs for effect in selected]
                     elif isinstance(policy, ReviewReactor):
                         after = policy.evaluate(row.phase, *args, allowed=observation["allowed"])
                         key.update(before_policy=observation["policy"], after_policy=policy.policy)
