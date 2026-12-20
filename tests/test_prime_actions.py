@@ -15,7 +15,8 @@ MANIFEST = Path(__file__).resolve().parents[1] / "pi" / "actions.json"
 
 
 def test_the_pi_tool_reads_the_manifest_the_starlark_declares() -> None:
-    assert json.loads(MANIFEST.read_text()) == prime_actions().manifest_document(), (
+    rendered = json.dumps(prime_actions().manifest_document(), indent=1, sort_keys=True) + "\n"
+    assert MANIFEST.read_bytes() == rendered.encode(), (
         "pi/actions.json is stale: bazel run //projects/firestorm:write_actions_manifest"
     )
 

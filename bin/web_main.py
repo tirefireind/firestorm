@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from firestorm.ops.transcript_cli import add_commands
+from firestorm.plugins.agent import DEFAULT_CONVERSATION_MODE, conversation_modes
 
 
 def _import_session(args: argparse.Namespace) -> None:
@@ -48,7 +49,7 @@ def main() -> None:
     importer.add_argument("--project", required=True, help="mounted Firestorm project, e.g. arrdem/source")
     importer.add_argument("--url", default=os.environ.get("FIRESTORM_URL", "http://127.0.0.1:8766"))
     importer.add_argument("--title")
-    importer.add_argument("--mode", choices=("implementer", "investigate", "summit"), default="implementer")
+    importer.add_argument("--mode", choices=conversation_modes("import"), default=DEFAULT_CONVERSATION_MODE)
     importer.add_argument("--apex", action="store_true", help="enable director-level Firestorm tools")
     transcript = commands.add_parser("transcript", help="export and reclaim legacy transcript storage")
     add_commands(transcript)

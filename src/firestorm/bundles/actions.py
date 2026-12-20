@@ -24,6 +24,7 @@ from typing import Any
 import starlark as sl
 
 from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, new_module
+from firestorm.plugins.agent import conversation_modes
 
 #: Each harness binding on `ctx`, and the dispatcher's action that carries it out.
 BINDINGS = {
@@ -88,6 +89,7 @@ def _limits() -> dict[str, Any]:
         "MAX_GOAL": MAX_GOAL,
         "MAX_JOB_TITLE": MAX_JOB_TITLE,
         "GRADES": list(GRADES),
+        "START_CONVERSATION_MODES": list(conversation_modes("action_start_conversation")),
         "MAX_FOCUS_LEDGERS": MAX_FOCUS_LEDGERS,
         "MAX_FOCUS_ITEMS": MAX_FOCUS_ITEMS,
     }

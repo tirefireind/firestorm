@@ -332,6 +332,8 @@ _lifecycle = {
         "launch": _named_modes + ["text-only"],
         "named_storm": _named_modes,
         "import": ["implementer", "investigate", "summit"],
+        # Keep the Pi enum's own wire order; this does not grant launch authority.
+        "action_start_conversation": ["implementer", "investigate", "summit", "prime"],
         "mcp_conversation": _chat_modes,
         "mcp_lifecycle": _named_modes,
     },

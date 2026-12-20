@@ -372,7 +372,7 @@ PRIME_ACTIONS = [
         "ttl_seconds": _number("seconds to wait for acknowledgement before dead-lettering (default 3600)", mandatory = False),
     }),
     _runtime_action("start_conversation", _start_conversation_impl, doc = "the director's apex session only: start a conversation, delegate a bounded helper, or start a prime storm", args = {
-        "mode": attr.string(mandatory = True, values = ["implementer", "investigate", "summit", "prime"], kind = "mode", doc = "conversation or storm mode; use investigate for read-only helpers (summit is director-started only)"),
+        "mode": attr.string(mandatory = True, values = _LIMITS["START_CONVERSATION_MODES"], kind = "mode", doc = "conversation or storm mode; use investigate for read-only helpers (summit is director-started only)"),
         "task": _goal("opening task or prompt for the conversation/storm"),
         "bounded": attr.bool(doc = "delegate a finite assignment; the helper calls finish and retires once safely idle"),
         "project": _line("repository owner/name, defaulting to this session's project", mandatory = False),
