@@ -442,6 +442,8 @@ def replay_stormfile(
 def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict[str, Any]:
     """Compare recorded decisions against a built bundle; differences are successful data.
 
+    Coverage counts retained runs with an observation at or after the inclusive cutoff,
+    not sweeps. Timestamped delivery receipts still count individually.
     `counts` partitions replayed observations into four exclusive categories. `samples` holds
     at most ten ordered examples per category (entity keys and before/after reasons/outcomes).
     `unavailable` counts pruned/legacy history, incompatible input protocols, and opened gates lacking downstream inputs;
@@ -471,12 +473,15 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
         with db:
             q = Queries(db)
             q.begin_replay_snapshot()
-            coverage = q.replay_observation_coverage(since=cutoff)
+            runs = q.has_decision_trace_runs().present
+            observations = q.replay_decision_observations if runs else q.replay_legacy_decision_observations
+            count = q.replay_observation_coverage if runs else q.replay_legacy_observation_coverage
+            coverage = count(since=cutoff)
             report["total"] = coverage.total
             report["unavailable"] = coverage.total - coverage.replayable
             delivery: dict[tuple[str, str], DeliveryReplay] = {}
             observed_at = None
-            for row in q.replay_decision_observations(since=cutoff):
+            for row in observations(since=cutoff):
                 if row.observed_at != observed_at:
                     observed_at = row.observed_at
                     delivery.clear()
@@ -485,6 +490,8 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     "entity_key": row.entity_key, "revision": row.revision, "phase": row.phase,
                     "observed_at": row.observed_at,
                 }
+                if row.last_seen_at is not None:
+                    key["last_seen_at"] = row.last_seen_at
                 try:
                     # Older v2 snapshots came exclusively from the review/mend turn
                     # recording interface, whose default slot is explicitly 'turn'.

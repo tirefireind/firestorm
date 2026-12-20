@@ -830,7 +830,12 @@ mend_turn = storm.machine(
         'storm.machine_ref(":legacy-mend.star"', 'storm.graph_ref(":replacement-mend.star"',
     ))
     changed = replay_bundle(build_stormfile(replacement_path), tmp_path, since=NOW.isoformat())
-    assert changed["replayed"] == same["replayed"] + ci["replayed"]
+    # The interval report includes a run anchored in the earlier sweep when
+    # the CI sweep observed it again; overlapping windows are not additive.
+    earlier_ids = {sample["id"] for sample in same["samples"]["unchanged"]}
+    ci_ids = {sample["id"] for sample in ci["samples"]["unchanged"]}
+    assert len(earlier_ids & ci_ids) == 1
+    assert changed["replayed"] == len(earlier_ids | ci_ids)
     [route] = [sample for sample in changed["samples"]["newly_suppressed"] if sample["phase"] == "execute_follow_up"]
     assert route["before"]["action"] == "start_follow_up" and not route["after"].get("action")
     [result] = [sample for sample in changed["samples"]["outcome_changed"] if sample["phase"] == "follow_up_result"]

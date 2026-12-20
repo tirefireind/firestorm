@@ -58,8 +58,20 @@ SELECT 1 AS changed FROM state_transition_event
 WHERE watch_id = :watch_id AND id > :transition_id LIMIT 1;
 
 -- name: insert-watch-sweep-event!
-INSERT INTO watch_sweep_event (watch_id, at, reason, error, noop, triggers, first_trace, last_trace)
-VALUES (:watch_id, :at, :reason, :error, :noop, :triggers, :first_trace, :last_trace);
+INSERT INTO watch_sweep_event (watch_id, at, reason, error, noop, triggers, first_trace, last_trace, sweep_token)
+VALUES (:watch_id, :at, :reason, :error, :noop, :triggers, :first_trace, :last_trace, :sweep_token);
+
+-- Freeze the observed decision and the triggering sweep at dispatch. A missing
+-- or negative predecessor still gets a marker so later rows cannot invent a cause.
+-- name: record-dispatch-decision-cause!
+INSERT INTO dispatch_decision_cause (activation_id, trace_id, sweep_token)
+SELECT :activation_id, d.id,
+       CASE WHEN d.exit_kind = 'active' AND d.effect = '' THEN d.latest_sweep ELSE '' END
+FROM (SELECT 1) LEFT JOIN decision_chart_trace AS d ON d.id = (
+    SELECT id FROM decision_chart_trace WHERE watch_id = :watch_id AND entity_key = :entity_key
+        AND revision = :revision AND phase = 'settled' AND observed_at <= :at
+    ORDER BY id DESC LIMIT 1
+);
 
 -- name: migration_0049_pr_dispatch_feed#
 -- Share the normalized PR results with routine briefings, without changing the raw feed.
@@ -239,7 +251,7 @@ feed_labels AS (
            'mender' AS repair_label
 ),
 sweeps AS NOT MATERIALIZED (
-    SELECT *, 'sweep:' || id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', at), '') AS at_key,
+    SELECT id, watch_id, reason, error, noop, triggers, last_trace, 'sweep:' || id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', at), '') AS at_key,
         CASE WHEN error IS NULL THEN 'trigger' ELSE 'error' END AS kind,
         CASE WHEN reason = 'workflow_binding' THEN '[]' ELSE json_array('trigger', 'trigger:' || watch_id) END AS nodes
     FROM watch_sweep_event
@@ -259,7 +271,7 @@ sweeps AS NOT MATERIALIZED (
         ORDER BY at_key DESC, feed_id DESC LIMIT :limit
     )
 ), decisions AS NOT MATERIALIZED (
-    SELECT *, 'decision:' || id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', observed_at), '') AS at_key,
+    SELECT id, watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, 'decision:' || id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', observed_at), '') AS at_key,
         chart NOT IN ('supervisor_follow', 'review_reactor') AND exit_kind != 'out_of_scope' AND effect != 'observe' AS has_activity,
         CASE WHEN chart = 'review_turn' OR entity_key LIKE 'pr:%' THEN 'actor:review'
              WHEN chart = 'mend_turn' OR entity_key LIKE 'span:%' THEN 'actor:mend' END AS actor_node
@@ -289,7 +301,11 @@ sweeps AS NOT MATERIALIZED (
         CASE WHEN reason = 'workflow_binding' THEN 'Workflow binding' ELSE '$0 sweep · ' || reason END
             || COALESCE(' · ' || error, '') AS summary,
         NULL AS session_id, NULL AS pr, noop, nodes,
-        json_object('reason', reason, 'error', error, 'triggers', json(triggers), 'last_trace', last_trace) AS detail
+        -- Sweep endpoints are historical ID bounds, not foreign keys. Don't
+        -- expose a link to a decision that offline retention removed.
+        json_object('reason', reason, 'error', error, 'triggers', json(triggers), 'last_trace', (
+            SELECT id FROM decision_chart_trace WHERE id = top_sweeps.last_trace
+        )) AS detail
     FROM top_sweeps
     UNION ALL
     SELECT * FROM (
@@ -327,15 +343,17 @@ sweeps AS NOT MATERIALIZED (
         ORDER BY ws.last_trace LIMIT 1
     )
     UNION ALL
+    -- Offline trace retention pins the same review/repair predecessors, including
+    -- negative ones, so removing redundant traces cannot change a dispatch's cause.
     SELECT
         'review-start:' || c.activation_id, c.at_key, c.watch_id, 'dispatch', 'review_dispatch',
         'Review dispatched · PR #' || c.pr, c.activation_id, c.pr, 0, c.nodes,
-        json_object('tier', 'llm', 'revision', c.head_sha, 'base', c.base_ref, 'decision', (
+        json_object('tier', 'llm', 'revision', c.head_sha, 'base', c.base_ref, 'decision', CASE WHEN cause.activation_id IS NOT NULL THEN CASE WHEN witness.exit_kind = 'active' AND witness.effect = '' THEN cause.trace_id END ELSE (
             SELECT CASE WHEN d.exit_kind = 'active' AND d.effect = '' THEN d.id END FROM decision_chart_trace AS d
             WHERE d.watch_id = c.watch_id AND d.entity_key = 'pr:' || c.pr AND d.revision = c.head_sha
             AND d.phase = 'settled' AND d.observed_at <= c.started_at
             ORDER BY d.id DESC LIMIT 1
-        ))
+        ) END, 'triggers', json(CASE WHEN cause.sweep_token IS NOT NULL THEN COALESCE(sweep.triggers, '[]') END))
     FROM (
         SELECT *, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', started_at), '') AS at_key, json_array((SELECT review_label FROM feed_labels), 'actor:review', 'pr:' || pr) AS nodes
         FROM watch_case
@@ -346,17 +364,20 @@ sweeps AS NOT MATERIALIZED (
         AND (:node IS NULL OR EXISTS (SELECT 1 FROM json_each(nodes) WHERE value = :node))
         ORDER BY at_key DESC, 'review-start:' || activation_id DESC LIMIT :limit
     ) AS c
+    LEFT JOIN dispatch_decision_cause AS cause ON cause.activation_id = c.activation_id
+    LEFT JOIN decision_chart_trace AS witness ON witness.id = cause.trace_id
+    LEFT JOIN watch_sweep_event AS sweep ON sweep.sweep_token = cause.sweep_token AND sweep.watch_id = c.watch_id
     UNION ALL
     SELECT
         'repair-start:' || c.activation_id, c.at_key, c.watch_id, 'dispatch', 'repair_dispatch',
         'Repair dispatched · span #' || c.span || ' · ' || c.label, c.activation_id, c.pr, 0, c.nodes,
-        json_object('tier', 'llm', 'assignment', c.kind, 'span', c.span, 'revision', NULLIF(c.head_sha, ''), 'decision', (
+        json_object('tier', 'llm', 'assignment', c.kind, 'span', c.span, 'revision', NULLIF(c.head_sha, ''), 'decision', CASE WHEN cause.activation_id IS NOT NULL THEN CASE WHEN witness.exit_kind = 'active' AND witness.effect = '' THEN cause.trace_id END ELSE (
             SELECT CASE WHEN d.exit_kind = 'active' AND d.effect = '' THEN d.id END FROM decision_chart_trace AS d
             WHERE c.kind = 'follow_up' AND c.head_sha != '' AND d.watch_id = c.watch_id
             AND d.entity_key = 'span:' || c.span AND d.revision = c.head_sha
             AND d.phase = 'settled' AND d.observed_at <= c.started_at
             ORDER BY d.id DESC LIMIT 1
-        ))
+        ) END, 'triggers', json(CASE WHEN cause.sweep_token IS NOT NULL THEN COALESCE(sweep.triggers, '[]') END))
     FROM (
         SELECT *, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', started_at), '') AS at_key,
             json_array((SELECT repair_label FROM feed_labels), CASE WHEN kind = 'rebase' THEN 'actor:rebase' ELSE 'actor:mend' END, 'span:' || span, 'pr:' || pr) AS nodes
@@ -368,6 +389,9 @@ sweeps AS NOT MATERIALIZED (
         AND (:node IS NULL OR EXISTS (SELECT 1 FROM json_each(nodes) WHERE value = :node))
         ORDER BY at_key DESC, 'repair-start:' || activation_id DESC LIMIT :limit
     ) AS c
+    LEFT JOIN dispatch_decision_cause AS cause ON cause.activation_id = c.activation_id
+    LEFT JOIN decision_chart_trace AS witness ON witness.id = cause.trace_id
+    LEFT JOIN watch_sweep_event AS sweep ON sweep.sweep_token = cause.sweep_token AND sweep.watch_id = c.watch_id
     UNION ALL
     -- These projections match pr_dispatch_feed; use the backing tables here so
     -- SQLite can rank each stream by its own index without materializing the view.

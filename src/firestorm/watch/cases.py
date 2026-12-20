@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from firestorm._watch_queries import MendCase, PrStatusProjection, Queries, WatchCase
 
@@ -21,6 +23,12 @@ from firestorm.pr_events import exact_sha, location, revision
 from firestorm.statechart import DecisionTrace
 from firestorm.watch.audit import ResourceAudit, pull_resource
 from firestorm.watch.config import SUPERVISOR_BUCKETS
+from firestorm.watch.decision_history import (
+    OBSERVATION_RETENTION,
+    intern_trace_payload,
+    is_delivery_receipt,
+    pack_trace_payload,
+)
 from firestorm.watch.finding_similarity import Finding, FindingMatch, PriorFinding
 from firestorm.watch.ledger_tracking import LedgerTracking
 from firestorm.watch.mend_policy import MendView
@@ -59,6 +67,14 @@ def _forge_stamp(value: datetime | None) -> str | None:
 
 def _when(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
+
+
+_FEED_SWEEP: ContextVar[tuple[str, str] | None] = ContextVar("feed_sweep", default=None)
+
+
+def _sweep_token(watch_id: str) -> str | None:
+    active = _FEED_SWEEP.get()
+    return active[1] if active and active[0] == watch_id else None
 
 
 class WatchStore:
@@ -283,14 +299,20 @@ class WatchStore:
             observation_json = json.dumps(observation, separators=(",", ":"))
         path = json.dumps(trace.path, separators=(",", ":"))
         key = {"watch_id": watch_id, "chart": trace.chart, "entity_key": entity_key, "phase": phase}
-        # A snapshot is an observation at this time, even when its inputs/outcome repeat.
-        # Deduplicating it would leave holes in --since windows and retention coverage.
-        if trace.observation_json is None:
+        sweep_token = (_sweep_token(watch_id) or "") if phase == "settled" else None
+        if not is_delivery_receipt(trace.chart, decision_slot):
             before = self.q.latest_decision_trace(**key)
             if before and (
                 before.revision, before.digest, before.path, before.exit_kind, before.effect, before.observation_json
-            ) == (revision, trace.digest, path, trace.exit, trace.action, None):
+            ) == (revision, trace.digest, path, trace.exit, trace.action, observation_json):
+                self.q.extend_decision_trace(id=before.id, stamp=stamp, sweep_token=sweep_token)
                 return
+        payload_id = None
+        if observation_json is not None:
+            packed = pack_trace_payload(trace.chart, entity_key, observation_json)
+            if packed is not None:
+                template, observation_json = packed
+                payload_id = intern_trace_payload(self.q, template)
         self.q.insert_decision_definition(chart=trace.chart, digest=trace.digest, definition_json=trace.definition)
         self.q.insert_decision_trace(
             **key,
@@ -300,15 +322,17 @@ class WatchStore:
             exit_kind=trace.exit,
             effect=trace.action,
             observed_at=stamp,
-            observation_json=observation_json,
+            observation_json=observation_json, payload_id=payload_id, latest_sweep=sweep_token,
         )
 
-    def prune_observations(self, now: datetime, *, retention: timedelta = timedelta(days=30)) -> int:
+    def prune_observations(self, now: datetime, *, retention: timedelta = OBSERVATION_RETENTION) -> int:
         """Expire replay inputs, not the existing path/exit telemetry or its definitions."""
         if retention <= timedelta(0):
             raise ValueError("observation retention must be positive")
         with self.db:
-            return self.q.prune_decision_observations(before=_stamp(now - retention))
+            removed = self.q.prune_decision_observations(before=_stamp(now - retention))
+            self.q.prune_unreferenced_decision_payloads()
+            return removed
 
     def ensure(self, watch_id: str) -> None:
         with self.db:
@@ -321,6 +345,15 @@ class WatchStore:
     def sweep_watermark(self) -> tuple[int, int]:
         row = self.q.feed_watermark()
         return row.trace_id, row.transition_id
+
+    @contextmanager
+    def feed_sweep(self, watch_id: str):
+        """Share an exact identity between observations and their enclosing sweep."""
+        context = _FEED_SWEEP.set((watch_id, uuid4().hex))
+        try:
+            yield
+        finally:
+            _FEED_SWEEP.reset(context)
 
     def record_sweep(
         self,
@@ -350,6 +383,7 @@ class WatchStore:
                 triggers=json.dumps(triggers),
                 first_trace=traces.first_trace,
                 last_trace=traces.last_trace,
+                sweep_token=_sweep_token(watch_id),
             )
 
     def observe_head(self, watch_id: str, pr: int, head_sha: str, now: datetime) -> datetime:
@@ -430,6 +464,9 @@ class WatchStore:
                 slot=slot,
                 started_at=stamp,
             )
+            self.q.record_dispatch_decision_cause(
+                activation_id=activation_id, watch_id=watch_id, entity_key=f"pr:{pr}", revision=head_sha, at=stamp,
+            )
             if future is not None:
                 run_id, future_key, request_hash = future
                 self.q.insert_review_run_future(
@@ -467,7 +504,7 @@ class WatchStore:
             if error:
                 self.q.insert_watch_sweep_event(
                     watch_id=watch_id, at=_stamp(now), reason="workflow_binding", error=error,
-                    noop=0, triggers="[]", first_trace=None, last_trace=None,
+                    noop=0, triggers="[]", first_trace=None, last_trace=None, sweep_token=None,
                 )
 
     def finish_case(
@@ -880,6 +917,10 @@ class MendCases:
                 needs=",".join(needs),
                 session_root=session_root or activation_id,
             )
+            if kind == "follow_up" and head_sha:
+                self.q.record_dispatch_decision_cause(
+                    activation_id=activation_id, watch_id=watch_id, entity_key=f"span:{span}", revision=head_sha, at=stamp,
+                )
             self.q.insert_packet(
                 activation_id=activation_id,
                 graph_revision=graph_revision,

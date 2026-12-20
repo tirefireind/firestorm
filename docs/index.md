@@ -28,6 +28,7 @@ Use this index as the entrypoint to Firestorm's documentation. Each page covers 
 
 - **[Operator Guide & Online Restart Contract](operator-guide.md)** — Instance layout, systemd units, SQLite database split, zero-downtime release staging/cutover, trunk auto-deploy, recovery invariants, and landing grant rules.
 - **[Legacy Transcript Maintenance](transcript-maintenance.md)** — Verify and export archived history, then safely purge redundant SQLite bodies and reclaim fully consumed journals.
+- **[Dispatch Database Maintenance](dispatch-maintenance.md)** — Plan, back up, prune, and compact decision trace storage.
 - **[Native Plugins](plugins.md)** — Host integration registry, effect signatures, and agent capability profiles.
 - **[Pi Filesystem Boundary](isolation.md)** — Bubblewrap mount/PID namespaces, credential mounts, scratch directories, and same-user boundary limits.
 - **[Owner Notifications & Wakes](notifications.md)** — Consultation inbox, `firestorm_notify`, PR status wakes, scheduled self-wakes, and external notification webhooks.

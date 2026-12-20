@@ -301,47 +301,108 @@ VALUES (:chart, :digest, :definition_json);
 -- name: migration_0037_decision_observations#
 ALTER TABLE decision_chart_trace ADD COLUMN observation_json TEXT;
 
--- WatchStore normalizes observed_at and these cutoffs to UTC ISO-8601. Lexical comparisons
--- preserve microsecond boundaries and use decision_trace_observed without a function scan.
+-- name: migration_0058_decision_trace_runs#
+-- NULL means a single observation at observed_at. Widening a run does not move
+-- its first event (used by the live feed and publication journal).
+ALTER TABLE decision_chart_trace ADD COLUMN last_seen_at TEXT;
+-- Payload refs share exact continuation inputs or a review snapshot template.
+-- If both payload_id and observation_json are set, observation_json is a clock
+-- vector of exact JSON number tokens, interleaved with the template chunks.
+-- Otherwise either field contains a complete input.
+CREATE TABLE decision_trace_payload (
+    id INTEGER PRIMARY KEY,
+    digest TEXT NOT NULL UNIQUE,
+    observation_json TEXT NOT NULL
+);
+ALTER TABLE decision_chart_trace ADD COLUMN payload_id INTEGER REFERENCES decision_trace_payload(id);
+CREATE INDEX decision_trace_payload_ref ON decision_chart_trace(payload_id) WHERE payload_id IS NOT NULL;
+-- NULL = legacy first-sweep range; empty = explicitly outside a sweep.
+ALTER TABLE decision_chart_trace ADD COLUMN latest_sweep TEXT;
+ALTER TABLE watch_sweep_event ADD COLUMN sweep_token TEXT;
+CREATE UNIQUE INDEX watch_sweep_token ON watch_sweep_event(sweep_token) WHERE sweep_token IS NOT NULL;
+CREATE TABLE dispatch_decision_cause (
+    activation_id TEXT NOT NULL PRIMARY KEY,
+    trace_id INTEGER REFERENCES decision_chart_trace(id),
+    sweep_token TEXT
+);
+CREATE INDEX dispatch_cause_trace ON dispatch_decision_cause(trace_id) WHERE trace_id IS NOT NULL;
+CREATE INDEX decision_trace_last_seen ON decision_chart_trace (last_seen_at) WHERE last_seen_at IS NOT NULL;
+
+-- WatchStore normalizes timestamps to UTC ISO-8601. Lexical comparisons preserve
+-- microsecond boundaries. A run's input expires after its last actual observation.
 -- name: prune-decision-observations!
-UPDATE decision_chart_trace SET observation_json = NULL
-WHERE observed_at < :before AND observation_json IS NOT NULL;
+UPDATE decision_chart_trace SET observation_json = NULL, payload_id = NULL
+WHERE observed_at < :before AND (last_seen_at IS NULL OR last_seen_at < :before)
+  AND (observation_json IS NOT NULL OR payload_id IS NOT NULL);
+
+-- name: prune-unreferenced-decision-payloads!
+DELETE FROM decision_trace_payload AS p
+WHERE NOT EXISTS (SELECT 1 FROM decision_chart_trace AS t WHERE t.payload_id = p.id);
+
+-- name: intern-decision-payload!
+INSERT INTO decision_trace_payload (digest, observation_json) VALUES (:digest, :observation_json)
+ON CONFLICT (digest) DO NOTHING;
+
+-- name: decision-payload-id?
+SELECT id FROM decision_trace_payload WHERE digest = :digest AND observation_json = :observation_json;
+
+-- name: has-decision-trace-runs?
+SELECT EXISTS (SELECT 1 FROM pragma_table_info('decision_chart_trace') WHERE name = 'last_seen_at') AS present;
+
+-- name: replay-legacy-decision-observations
+SELECT id, watch_id, entity_key, revision, phase, chart, digest, observed_at, NULL AS last_seen_at, observation_json
+FROM decision_chart_trace
+WHERE observed_at >= :since AND observation_json IS NOT NULL
+ORDER BY observed_at, id;
+
+-- name: replay-legacy-observation-coverage?
+SELECT COUNT(*) AS total, COUNT(observation_json) AS replayable
+FROM decision_chart_trace WHERE observed_at >= :since;
 
 -- name: replay-decision-observations
-SELECT id, watch_id, entity_key, revision, phase, chart, digest, observed_at, observation_json
-FROM decision_chart_trace
-WHERE observed_at >= :since
-  AND observation_json IS NOT NULL
-ORDER BY observed_at, id;
+SELECT t.id, t.watch_id, t.entity_key, t.revision, t.phase, t.chart, t.digest, t.observed_at, t.last_seen_at,
+       CASE WHEN t.observation_json IS NOT NULL AND t.payload_id IS NOT NULL
+            THEN (SELECT group_concat(part.value || COALESCE(json_extract(t.observation_json, '$[' || part.key || ']'), ''),
+                                      '' ORDER BY part.key)
+                  FROM json_each(p.observation_json) AS part)
+            ELSE COALESCE(t.observation_json, p.observation_json) END AS observation_json
+FROM decision_chart_trace AS t LEFT JOIN decision_trace_payload AS p ON p.id = t.payload_id
+WHERE (t.observed_at >= :since OR t.last_seen_at >= :since)
+  AND (t.observation_json IS NOT NULL OR t.payload_id IS NOT NULL)
+ORDER BY t.observed_at, t.id;
 
 -- name: begin-replay-snapshot!
 BEGIN;
 
 -- name: replay-observation-coverage?
-SELECT COUNT(*) AS total, COUNT(observation_json) AS replayable
+SELECT COUNT(*) AS total, COUNT(COALESCE(payload_id, observation_json)) AS replayable
 FROM decision_chart_trace
-WHERE observed_at >= :since;
+WHERE observed_at >= :since OR last_seen_at >= :since;
 
 -- name: latest-decision-trace?
-SELECT
-    revision,
-    digest,
-    path,
-    exit_kind,
-    effect,
-    observed_at,
-    observation_json
-FROM decision_chart_trace
-WHERE watch_id = :watch_id AND chart = :chart AND entity_key = :entity_key AND phase = :phase
-ORDER BY id DESC
+SELECT t.id, t.revision, t.digest, t.path, t.exit_kind, t.effect, t.observed_at,
+       CASE WHEN t.observation_json IS NOT NULL AND t.payload_id IS NOT NULL
+            THEN (SELECT group_concat(part.value || COALESCE(json_extract(t.observation_json, '$[' || part.key || ']'), ''),
+                                      '' ORDER BY part.key)
+                  FROM json_each(p.observation_json) AS part)
+            ELSE COALESCE(t.observation_json, p.observation_json) END AS observation_json
+FROM decision_chart_trace AS t LEFT JOIN decision_trace_payload AS p ON p.id = t.payload_id
+WHERE t.watch_id = :watch_id AND t.chart = :chart AND t.entity_key = :entity_key AND t.phase = :phase
+ORDER BY t.id DESC
 LIMIT 1;
+
+-- name: extend-decision-trace!
+UPDATE decision_chart_trace
+SET last_seen_at = CASE WHEN :stamp > COALESCE(last_seen_at, observed_at) THEN :stamp ELSE last_seen_at END,
+    latest_sweep = :sweep_token
+WHERE id = :id AND :stamp >= COALESCE(last_seen_at, observed_at);
 
 -- name: insert-decision-trace!
 INSERT INTO decision_chart_trace (
-    watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, observed_at, observation_json
+    watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, observed_at, observation_json, payload_id, latest_sweep
 )
 VALUES (
-    :watch_id, :entity_key, :revision, :phase, :chart, :digest, :path, :exit_kind, :effect, :observed_at, :observation_json
+    :watch_id, :entity_key, :revision, :phase, :chart, :digest, :path, :exit_kind, :effect, :observed_at, :observation_json, :payload_id, :latest_sweep
 );
 
 -- name: oplog-decision-definitions
@@ -352,6 +413,10 @@ SELECT
 FROM decision_chart_definition;
 
 -- name: oplog-decision-traces
+SELECT watch_id, entity_key, revision, phase, chart, digest, path, exit_kind, effect, observed_at
+FROM decision_chart_trace WHERE observed_at >= :since OR last_seen_at >= :since ORDER BY id;
+
+-- name: oplog-legacy-decision-traces
 SELECT
     watch_id,
     entity_key,
@@ -373,6 +438,18 @@ FROM sqlite_master
 WHERE type = 'table' AND name = 'decision_chart_trace';
 
 -- name: review-continuation-receipts
+SELECT t.phase, t.chart, t.observed_at, COALESCE(t.observation_json, p.observation_json) AS observation_json, d.definition_json
+FROM decision_chart_trace AS t
+JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest
+LEFT JOIN decision_trace_payload AS p ON p.id = t.payload_id
+WHERE t.watch_id = :watch_id AND t.entity_key = :entity_key
+  AND (t.observation_json IS NOT NULL OR t.payload_id IS NOT NULL)
+  AND (t.chart = 'review_continuation'
+       OR (t.chart = 'review_publication' AND t.phase IN ('plan', 'settle'))
+       OR json_extract(t.observation_json, '$.decision_slot') = 'landing')
+ORDER BY t.id;
+
+-- name: review-continuation-legacy-receipts
 SELECT t.phase, t.chart, t.observed_at, t.observation_json, d.definition_json
 FROM decision_chart_trace AS t
 JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest

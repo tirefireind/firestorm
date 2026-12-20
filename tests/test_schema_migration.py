@@ -273,8 +273,12 @@ def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.Monkey
             )
             migrate_databases(tmp_path, web_path)
         _seed_dispatch(dispatch_path, "supervisor")
-        with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks dispatch_head"):
+        with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks ") as error:
             DispatchStore(dispatch_path, migrate=False)
+        # This fixture predates both the bookkeeping cutover and the trace schema.
+        # Check membership, not the order in which missing schema items are reported.
+        missing_items = str(error.value).split("it lacks ", 1)[1].split(";", 1)[0]
+        assert "dispatch_head" in missing_items.removesuffix(" and more").split(", ")
 
         _interrupt_dispatch_migration(tmp_path, web_path, monkeypatch)
         with closing(sqlite3.connect(dispatch_path)) as db:

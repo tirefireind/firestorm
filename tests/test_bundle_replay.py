@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -143,29 +144,78 @@ def test_legacy_sorted_snapshots_are_unavailable_not_behavioral_differences(tmp_
         store.db.close()
 
 
-def test_same_outcome_different_facts_and_identical_repeats_are_all_observations(tmp_path):
+def test_repeat_extends_replay_coverage_without_moving_the_event(tmp_path):
     store = DispatchStore(tmp_path / "dispatch.sqlite3")
     _record(store, item="same", entity="item:1")
-    _record(store, item="wake", entity="item:1", now=NOW + timedelta(seconds=1))
-    _record(store, item="wake", entity="item:1", now=NOW + timedelta(seconds=2))
+    first = NOW + timedelta(seconds=1)
+    last = NOW + timedelta(seconds=2)
+    _record(store, item="wake", entity="item:1", now=first)
+    _record(store, item="wake", entity="item:1", now=last)
     rows = _rows(store)
-    assert len(rows) == 3
-    assert [json.loads(row.observation_json)["facts"]["item"] for row in rows] == ["same", "wake", "wake"]
+    assert [json.loads(row.observation_json)["facts"]["item"] for row in rows] == ["same", "wake"]
     assert len({json.loads(row.observation_json)["outcome"]["reason"] for row in rows}) == 1
-    assert len(_rows(store, (NOW + timedelta(seconds=2)).isoformat())) == 1
+    [anchor] = _rows(store, last.isoformat())
+    assert (anchor.id, anchor.observed_at, anchor.last_seen_at) == (rows[1].id, first.isoformat(), last.isoformat())
+    candidate = _candidate(tmp_path / "candidate", SOURCE)
+    report = replay_stormfile(candidate, tmp_path, since=last.isoformat())
+    assert report["total"] == report["replayed"] == 1
+    assert report["unavailable"] == 0
+    assert replay_stormfile(candidate, tmp_path, since=(last + timedelta(microseconds=1)).isoformat())["total"] == 0
+    assert store.maintenance(now=last + timedelta(days=30)) == 1
+    assert _rows(store, last.isoformat())[0].id == anchor.id
+    assert store.maintenance(now=last + timedelta(days=30, microseconds=1)) == 1
+    report = replay_stormfile(candidate, tmp_path, since=last.isoformat())
+    assert (report["total"], report["replayed"], report["unavailable"]) == (1, 0, 1)
     store.db.close()
+
+
+@pytest.mark.parametrize("chart,slot", [("review_publication", "review_publication"),
+                                       ("review_continuation", "review_continuation"), ("custom", "landing")])
+def test_equal_delivery_receipts_keep_individual_invocation_times(tmp_path, chart, slot):
+    store = DispatchStore(tmp_path / "dispatch.sqlite3")
+    trace = replace(_record(store), chart=chart)
+    for now in (NOW, NOW + timedelta(seconds=1)):
+        store.watches.record_decision("watch", "publication:one", "sha", trace, now,
+                                      phase="plan", decision_slot=slot)
+    rows = store.watches.q.review_continuation_receipts(watch_id="watch", entity_key="publication:one").fetchall()
+    assert [row.observed_at for row in rows] == [NOW.isoformat(), (NOW + timedelta(seconds=1)).isoformat()]
+    store.db.close()
+
+
+
+def test_replay_reads_pre_run_schema_without_modifying_database(tmp_path):
+    source = DispatchStore(tmp_path / "source.sqlite3")
+    _record(source)
+    [row] = _rows(source)
+    source.db.close()
+    state = tmp_path / "dispatch.sqlite3"
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("""CREATE TABLE decision_chart_trace (
+            id INTEGER PRIMARY KEY, watch_id TEXT, entity_key TEXT, revision TEXT,
+            phase TEXT, chart TEXT, digest TEXT, observed_at TEXT, observation_json TEXT)""")
+        db.execute("INSERT INTO decision_chart_trace VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+            row.id, row.watch_id, row.entity_key, row.revision, row.phase, row.chart, row.digest,
+            row.observed_at, row.observation_json,
+        ))
+    before = state.read_bytes()
+    report = replay_stormfile(_candidate(tmp_path / "candidate", SOURCE), tmp_path, since=row.observed_at)
+    assert report["total"] == report["replayed"] == report["counts"]["unchanged"] == 1
+    assert state.read_bytes() == before
 
 
 def test_legacy_traces_remain_readable_and_are_reported_unavailable(tmp_path):
     store = DispatchStore(tmp_path / "dispatch.sqlite3")
     trace = replace(_record(store), observation_json=None)
+    last = NOW + timedelta(seconds=1)
     store.watches.record_decision("watch", "legacy", "sha", trace, NOW)
-    store.watches.record_decision("watch", "legacy", "sha", trace, NOW)
+    store.watches.record_decision("watch", "legacy", "sha", trace, last)
     assert len(store.watches.q.oplog_decision_traces(since=SINCE).fetchall()) == 2
     report = replay_stormfile(_candidate(tmp_path / "source", SOURCE), tmp_path, since=SINCE)
     assert report["total"] == 2
     assert report["unavailable"] == 1
     assert report["replayed"] == 1
+    assert store.watches.q.replay_observation_coverage(since=last.isoformat()).total == 1
+    assert store.watches.q.replay_observation_coverage(since=last.isoformat()).replayable == 0
     store.db.close()
 
 
@@ -588,7 +638,7 @@ def test_legacy_observation_without_declared_scope_is_unavailable_not_guessed(tm
                 watch_id="watch", entity_key="legacy", revision="sha", phase="settled",
                 chart=trace.chart, digest=trace.digest, path=json.dumps(trace.path),
                 exit_kind=trace.exit, effect=trace.action, observed_at=NOW.isoformat(),
-                observation_json=trace.observation_json,
+                observation_json=trace.observation_json, payload_id=None, latest_sweep=None,
             )
         candidate = _candidate(tmp_path / "candidate", SOURCE)
         report = replay_stormfile(candidate, tmp_path, since=SINCE)
