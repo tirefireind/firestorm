@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -53,18 +54,25 @@ class PiRpcProcess:
         env_overrides: dict[str, str] | None = None,
         command_prefix: tuple[str, ...] = (),
         base_env: dict[str, str] | None = None,
+        resume_in_cwd: Path | None = None,
     ) -> "PiRpcProcess":
         session_dir.mkdir(parents=True, exist_ok=True)
         child_env = pi_subprocess_environment(base_env)
         child_env.update(env_overrides or {})
+        args = ("--mode", "rpc", "--session-dir", str(session_dir), *extra_args)
+        command = (executable, *args)
+        if resume_in_cwd is not None:
+            # Like sandbox launches, use system Pi rather than a PATH-level agent wrapper
+            # for this SDK entry. Read the launcher here so bwrap need not mount runner code.
+            pi = shutil.which("/usr/bin/pi" if executable == "pi" else executable, path=child_env.get("PATH"))
+            cli = Path(pi).resolve() if pi is not None else None
+            if cli is None or cli.name != "cli.js":
+                raise ValueError("cross-checkout resume requires a Pi Node CLI with a session cwd override")
+            launcher = Path(__file__).with_name("pi_resume.mjs").read_text()
+            command = ("/usr/bin/node", "--input-type=module", "--eval", launcher, "--", str(cli), str(resume_in_cwd), *args)
         proc = await asyncio.create_subprocess_exec(
             *command_prefix,
-            executable,
-            "--mode",
-            "rpc",
-            "--session-dir",
-            str(session_dir),
-            *extra_args,
+            *command,
             cwd=cwd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,

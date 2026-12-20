@@ -11,9 +11,7 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
-import tempfile
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -162,30 +160,20 @@ def sandbox_kind(role: str) -> str | None:
     return {"room": "tank", "host": "supervisor", "source": "source"}[profile.filesystem_family]
 
 
-def _rebind_transcript_cwd(transcript: Path, session_id: str, cwd: Path) -> None:
-    """Pi opens an explicit file in its stored cwd, not the subprocess cwd."""
+def _saved_transcript_cwd(transcript: Path, session_id: str) -> str | None:
+    """Validate an exact resume without changing any indexed byte offsets."""
     with transcript.open("rb") as source:
         try:
             header = json.loads(source.readline())
         except ValueError:
             raise ValueError("saved Pi transcript has an invalid header") from None
-        if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != session_id:
-            raise ValueError("saved Pi transcript header does not match the selected session ID")
-        if header.get("cwd") == str(cwd):
-            return
-        # Only the header changes; keep every history entry and the selected path.
-        # Replace atomically so an interruption cannot leave a partial transcript.
-        header["cwd"] = str(cwd)
-        with tempfile.NamedTemporaryFile(dir=transcript.parent, prefix=".pi-cwd-", delete=False) as target:
-            staging = Path(target.name)
-            try:
-                target.write(json.dumps(header, separators=(",", ":")).encode() + b"\n")
-                shutil.copyfileobj(source, target)
-                target.flush()
-                os.fsync(target.fileno())
-                staging.replace(transcript)
-            finally:
-                staging.unlink(missing_ok=True)
+    if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != session_id:
+        raise ValueError("saved Pi transcript header does not match the selected session ID")
+    # Pi migrates older versions in place on open. An exact resume must not do that.
+    if header.get("version") != 3:
+        raise ValueError("saved Pi transcript is not in append-only Pi session format (version 3)")
+    cwd = header.get("cwd")
+    return cwd if isinstance(cwd, str) else None
 
 
 class RunnerHost:
@@ -727,9 +715,13 @@ class RunnerHost:
         self._ever_started = True
         pi_cwd = sandbox.cwd if sandbox else self.cwd.resolve()
         resume_args = self.extra_args
+        resume_in_cwd = None
         if transcript is not None and expected_id is not None:
-            _rebind_transcript_cwd(transcript, expected_id, pi_cwd)
-            resume_args = (*resume_args, "--session", str(transcript))
+            saved_cwd = _saved_transcript_cwd(transcript, expected_id)
+            if saved_cwd and saved_cwd != str(pi_cwd):
+                resume_in_cwd = transcript
+            else:
+                resume_args = (*resume_args, "--session", str(transcript))
         elif resume_session:
             resume_args = ("--continue", *resume_args)
         base_env = None
@@ -749,6 +741,7 @@ class RunnerHost:
             command_prefix=sandbox.prefix if sandbox else (),
             base_env=base_env,
             env_overrides=self.pi_environment(),
+            resume_in_cwd=resume_in_cwd,
         )
         response = await self.rpc.command("get_state")
         if not response.get("success"):

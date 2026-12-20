@@ -291,3 +291,42 @@ def test_worktree_gc_indexes_on_existing_database_preserve_retention(tmp_path: P
         assert any(line.startswith("SEARCH e ") and "event_conversation_retention" in line for line in plan), plan
         assert any(line.startswith("SEARCH s ") and "agent_session_by_job_status" in line for line in plan), plan
         assert not any(line.startswith(("SCAN e ", "SCAN s ")) or line in ("SCAN e", "SCAN s") for line in plan), plan
+
+
+def test_transcript_slices_migrate_with_old_web_open_and_survive_restart(tmp_path: Path) -> None:
+    web_state = tmp_path / "state.sqlite3"
+    old_web = Store(web_state)
+    with closing(old_web.db):
+        old_web.db.execute("DROP TABLE IF EXISTS activation_transcript_slice")
+        old_web.db.execute("DROP TABLE IF EXISTS transcript_segment")
+        add_job(old_web, "job", "Transcript job", "forgejo:owner/repo")
+        old_web.q.register_session(
+            id="activation", job_id="job", persona="implementer", daemon="pi", tasking="", task_ref="", status="running"
+        )
+        old_web.append("job", "activation", "runner_ready", {})
+        old_web.db.commit()
+
+        migrate_databases(tmp_path, web_state)
+        assert old_web.db.execute("SELECT kind FROM event").fetchall()[0][0] == "runner_ready"
+        assert old_web.db.execute("SELECT COUNT(*) FROM activation_transcript_slice").fetchone()[0] == 0
+        old_web.q.insert_transcript_segment(
+            segment_id="segment",
+            session_id="activation",
+            harness="pi",
+            native_session_id="native",
+            path="/not-scanned/pi-session/time_native.jsonl",
+        )
+        slice_key = {"activation_id": "activation", "segment_id": "segment"}
+        old_web.q.insert_activation_transcript_slice(**slice_key, start_offset=100, end_offset=None)
+        old_web.q.advance_transcript_segment(segment_id="segment", committed_bytes=180, entry_count=3)
+        old_web.q.close_activation_transcript_slice(**slice_key, end_offset=180)
+        old_web.db.commit()
+
+    migrate_databases(tmp_path, web_state)
+    restarted = Store(web_state, migrate=False)
+    with closing(restarted.db):
+        segment = restarted.q.transcript_segment(segment_id="segment")
+        assert (segment.native_session_id, segment.storage_tier) == ("native", "local")
+        assert (segment.committed_bytes, segment.entry_count) == (180, 3)
+        (slice_row,) = restarted.q.activation_transcript_slices(activation_id="activation").fetchall()
+        assert (slice_row.segment_id, slice_row.start_offset, slice_row.end_offset) == ("segment", 100, 180)
