@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from firestorm.pi_jsonl import LegacyJsonlAdapter
+from firestorm.store import CONSOLE_EVENT_BYTES, console_message_event
 from firestorm.transcript import TranscriptEntry, TranscriptSnapshot, TranscriptStore
 
 if TYPE_CHECKING:
@@ -84,19 +85,27 @@ def _project(
     if event is None:
         return None
     identity = {"seq": slice_.key(entry.seq), "session_id": slice_.activation_id, "job_id": slice_.job_id}
-    if preview and entry.record.byte_len > 65536:
-        encoded = json.dumps(event, ensure_ascii=False)
-        if len(encoded) > 65536 or len(encoded.encode()) > 65536:
-            return {
-                **identity,
-                "type": "large_event",
-                "original_type": event["type"],
-                "recorded_at": event.get("recorded_at"),
-                "body_bytes": entry.record.byte_len,
-                "preview": encoded[:512],
-                "url": f"/api/sessions/{quote(slice_.activation_id, safe='')}/events/{identity['seq']}",
-            }
-    return {**identity, **event}
+    if preview and event.get("type") == "message_end":
+        # As the operational feed shows a message: its thinking without signatures, the reply before long thinking.
+        shown = console_message_event(event)
+        fits, event = shown is not None, shown or event
+    else:
+        fits = (
+            not preview
+            or entry.record.byte_len <= CONSOLE_EVENT_BYTES
+            or len(json.dumps(event, ensure_ascii=False).encode()) <= CONSOLE_EVENT_BYTES
+        )
+    if fits:
+        return {**identity, **event}
+    return {
+        **identity,
+        "type": "large_event",
+        "original_type": event["type"],
+        "recorded_at": event.get("recorded_at"),
+        "body_bytes": entry.record.byte_len,
+        "preview": json.dumps(event, ensure_ascii=False)[:512],
+        "url": f"/api/sessions/{quote(slice_.activation_id, safe='')}/events/{identity['seq']}",
+    }
 
 
 def native_point(slices: list[NativeSlice], key: str) -> dict[str, Any] | None:
@@ -263,6 +272,23 @@ def history(
     }
 
 
+def interleave(operations: list[dict[str, Any]], native: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge a live batch oldest-first, in the order history() gives the same events.
+
+    Each source keeps its own order, even if its clock moved; on a tie the native event goes first, as in history,
+    so a message is drawn ahead of the tool call it made (the runner records the call's start just after).
+    """
+    items, i, j = [], 0, 0
+    while i < len(operations) or j < len(native):
+        if i == len(operations) or (j < len(native) and event_time(native[j]) <= event_time(operations[i])):
+            items.append(native[j])
+            j += 1
+        else:
+            items.append(operations[i])
+            i += 1
+    return items
+
+
 def forward(store: Store, session_id: str, after: int, native_after: int | None) -> dict[str, Any]:
     slices = native_slices(store, [session_id]) if native_after is not None else []
     ops = store.console_events_after(session_id, after, limit=PAGE_SIZE + 1, native=bool(slices))
@@ -272,7 +298,7 @@ def forward(store: Store, session_id: str, after: int, native_after: int | None)
         return {"items": items, "has_more": more}
     page = native_forward(slices[0], native_after)
     return {
-        "items": [*items, *page["items"]],
+        "items": interleave(items, page["items"]),
         "has_more": more or page["more"],
         "native_after": page["after"],
         "committed_offset": page["committed_offset"],

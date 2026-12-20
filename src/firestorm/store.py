@@ -91,6 +91,12 @@ HISTORY_MIN_DISPLAYABLE = 25
 DELIVERY_PROGRESS = frozenset({"queued", "sending", "saved", "accepted", "observed"})
 
 
+def _shows_thought(part: dict[str, Any]) -> bool:
+    """A thinking block with narration: not blank, and not redacted (Pi gives those a placeholder in its place)."""
+    text = part.get("thinking")
+    return part.get("type") == "thinking" and not part.get("redacted") and isinstance(text, str) and bool(text.strip())
+
+
 def _history_event_is_displayable(event: dict[str, Any]) -> bool:
     """Match the no-entry cases in session.html's appendEvent for historical events."""
     kind = event["type"]
@@ -114,9 +120,49 @@ def _history_event_is_displayable(event: dict[str, Any]) -> bool:
         return bool(content)
     return isinstance(content, list) and any(
         isinstance(part, dict)
-        and (part.get("type") in {"image", "toolCall"} or (part.get("type") == "text" and part.get("text")))
+        and (
+            part.get("type") in {"image", "toolCall"}
+            or (part.get("type") == "text" and part.get("text"))
+            or _shows_thought(part)
+        )
         for part in content
     )
+
+
+CONSOLE_EVENT_BYTES = 65536
+_CONSOLE_PARTS = frozenset({"thinking", "text", "image", "toolCall"})
+
+
+def _console_size(payload: dict[str, Any]) -> int:
+    """The bytes the console is sent: UTF-8 JSON, not ASCII escapes, which triple the size of CJK text."""
+    return len(json.dumps(payload, ensure_ascii=False).encode())
+
+
+def console_message_event(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """A ``message_end`` as the console shows it, from SQLite or a native Pi transcript; None if it cannot fit.
+
+    The thinking keeps its narration but not the provider's signature (OpenAI's encrypted reasoning, Anthropic's
+    verification blob): often many kilobytes, it is only for sending the turn back to the model, and the console never
+    reads it. A message still too large to send keeps only the parts the console draws, and then thinking long enough
+    to bury the reply gives way to it: the reply and the calls are what the turn did. The full event keeps everything.
+    """
+    message = payload.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return payload if _console_size(payload) <= CONSOLE_EVENT_BYTES else None
+    parts = [
+        {key: value for key, value in part.items() if key != "thinkingSignature"} if isinstance(part, dict) else part
+        for part in content
+    ]
+    for keep in (
+        lambda part: True,
+        lambda part: isinstance(part, dict) and part.get("type") in _CONSOLE_PARTS,
+        lambda part: isinstance(part, dict) and part.get("type") in _CONSOLE_PARTS - {"thinking"},
+    ):
+        shown = {**payload, "message": {**message, "content": [part for part in parts if keep(part)]}}
+        if _console_size(shown) <= CONSOLE_EVENT_BYTES:
+            return shown
+    return None
 
 
 TANK_TRACKER = "tank"
@@ -1516,23 +1562,10 @@ class Store:
 
     def _large_assistant_preview(self, sequence: int) -> dict[str, Any] | None:
         row = self.q.assistant_event_body(seq=sequence)
-        if row is None:
-            return None
-        payload = json.loads(row.body)
-        message = payload["message"]
-        content = message.get("content")
-        if isinstance(content, list):
-            # Pi embeds large reasoning signatures alongside short final replies.
-            # The console renders the reply and tool calls from these blocks.
-            message["content"] = [
-                part for part in content if isinstance(part, dict) and part.get("type") in {"text", "image", "toolCall"}
-            ]
-        if len(json.dumps(payload).encode()) <= 65536:
-            return payload
-        return None
+        return console_message_event(json.loads(row.body)) if row is not None else None
 
     def _console_event(self, row: dict[str, Any], *, include_clock: bool = False) -> dict[str, Any]:
-        if row["body_bytes"] <= 65536:
+        if row["body_bytes"] <= CONSOLE_EVENT_BYTES:
             payload = json.loads(row["body_preview"])
         elif row["kind"] == "message_end":
             payload = self._large_assistant_preview(row["seq"])
@@ -1556,6 +1589,8 @@ class Store:
             if include_clock:
                 large["recorded_at"] = row["created_at"]
             return large
+        if row["kind"] == "message_end":
+            payload = console_message_event(payload) or payload  # it fit whole, so it fits without its signatures
         event = {"seq": row["seq"], "job_id": row["job_id"], "session_id": row["session_id"], **payload}
         self._legacy_supervisor_notice(event)
         if include_clock:
@@ -1679,7 +1714,9 @@ class Store:
             .limit(limit)
             .fetchall()
         )
-        return [self._console_event(asdict(row)) for row in rows]
+        # A native session's feed is merged with its transcript by time (session_transcript.interleave): every event
+        # carries its clock, as in history.
+        return [self._console_event(asdict(row), include_clock=native) for row in rows]
 
     def console_event_detail(self, session_id: str, sequence: int) -> dict[str, Any] | None:
         row = self.q.console_event_detail(session_id=session_id, seq=sequence)
