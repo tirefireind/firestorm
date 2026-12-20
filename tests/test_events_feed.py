@@ -452,7 +452,7 @@ def test_replay_receipts_do_not_turn_an_idle_sweep_into_activity(instance):
     reactor = ReviewReactor.bind(None, {})
     phase, allowed = "runner", ["wait"]
     facts = {"present": False, "past_startup_grace": False}
-    trace, effect = reactor.trace(phase, facts, allowed, reactor.evaluate(phase, facts, allowed)), "wait"
+    trace, effect = reactor.trace(facts, allowed, reactor.evaluate(phase, facts, allowed)), "wait"
     watch.record_decision(JOB, "pr:12", "abcdef12", trace, now, phase=phase, decision_slot="review_reactor")
     watch.record_sweep(JOB, reason="interval", error=None, now=now, watermark=watermark)
 

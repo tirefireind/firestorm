@@ -88,7 +88,7 @@ from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
 from firestorm.watch.review_continuation import ContinuationPolicy
-from firestorm.watch.review_reactor import REACTOR, ReviewReactor
+from firestorm.watch.review_reactor import REACTOR, ReactorDecision, ReactorError, ReviewReactor
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
@@ -784,13 +784,13 @@ class WatchService:
         reactor = self.bound.review_reactor
         pending = self.web_store.watch_triggers(self.job_id)
         try:
-            plan = self._review_decision(
+            decision = self._review_decision(
                 now,
                 reactor,
                 "before_collect",
                 self._review_schedule_facts(now, freed=stopped, triggers=pending),
             )
-        except FlowError:
+        except ReactorError:
             # A bad schedule must not strand exhausted runners. Fence before
             # reading results, but do not authorize any discretionary effect.
             try:
@@ -800,10 +800,14 @@ class WatchService:
             else:
                 await self._collect_reviews(now, None, result)
             raise
+        plan = decision.outcome
         reason, triggers, dropped = plan["reason"], tuple(plan["triggers"]), plan["drop_triggers"]
-        webhook_pulls = self._take_review_triggers(pending, triggers, dropped)
+        webhook_pulls = (
+            self._take_review_triggers(pending, triggers, dropped)
+            if "review_take_triggers" in decision.handoffs else frozenset()
+        )
         pulls, observation_error = None, None
-        if reason or bundle_changed:
+        if "review_sweep" in decision.handoffs or bundle_changed:
             # A due sweep or a changed bundle must fence the observed revision before report reads
             # or timeouts, regardless of what the reactor chooses to do with that report.
             try:
@@ -813,16 +817,16 @@ class WatchService:
             except (ForgejoError, CheckoutError) as exc:
                 observation_error = exc
         needs_head = False
-        for effect in plan["effects"]:
-            if effect == "collect" and observation_error is None:
+        for effect in decision.handoffs:
+            if effect == "review_collect" and observation_error is None:
                 await self._collect_reviews(now, reactor, result)
-            elif effect == "fire_wakes":
+            elif effect == "review_fire_wakes":
                 needs_head = self._fire_wakes(now, result)
         self._observe_prime_duty(now, "unknown")
         # A collection can free a slot or make a flow runnable within the same tick.
         if not reason:
             deferred = [t for t in pending if t["id"] not in dropped]
-            plan = self._review_decision(
+            decision = self._review_decision(
                 now,
                 reactor,
                 "after_collect",
@@ -834,14 +838,16 @@ class WatchService:
                     "bundle_changed": bundle_changed,
                 },
             )
+            plan = decision.outcome
             reason, triggers = plan["reason"], tuple(plan["triggers"])
-            webhook_pulls = self._take_review_triggers(deferred, triggers, plan["drop_triggers"])
+            if "review_take_triggers" in decision.handoffs:
+                webhook_pulls = self._take_review_triggers(deferred, triggers, plan["drop_triggers"])
             if triggers:
                 # The bundle fence may have polled while these triggers were still pending
                 # and able to coalesce. Sweep from a new observation after taking them.
                 pulls, observation_error = None, None
         if observation_error is not None and not reason:
-            raise FlowError(str(observation_error))
+            raise ReactorError(str(observation_error))
         return reason, triggers, webhook_pulls, pulls, observation_error
 
     def _take_review_triggers(
@@ -1476,7 +1482,7 @@ class WatchService:
 
     # -- collecting ---------------------------------------------------------
 
-    def _review_fault(self, now: datetime, result: dict[str, Any], exc: FlowError) -> None:
+    def _review_fault(self, now: datetime, result: dict[str, Any], exc: ValueError) -> None:
         result["fault"] = str(exc)[:300]
         self.store.record_error(self.job_id, result["fault"], now)
 
@@ -1489,8 +1495,8 @@ class WatchService:
         *,
         allowed: list[str] | None = None,
         activation_id: str | None = None,
-    ) -> dict[str, Any]:
-        outcome = reactor.evaluate(phase, facts, allowed)
+    ) -> ReactorDecision:
+        decision = reactor.evaluate(phase, facts, allowed)
         activation_id = activation_id or facts.get("activation_id")
         if activation_id:
             entity = f"activation:{activation_id}"
@@ -1503,14 +1509,14 @@ class WatchService:
             self.job_id,
             entity,
             reactor.policy["manifest_id"],
-            reactor.trace(phase, facts, allowed, outcome),
+            reactor.trace(facts, allowed, decision),
             now,
             phase=phase,
             decision_slot=REACTOR,
             invoked_from=target.get("invoked_from"),
             target_scope=target_scope(target),
         )
-        return outcome
+        return decision
 
     def _review_choice(
         self,
@@ -1524,8 +1530,9 @@ class WatchService:
         activation_id: str | None = None,
     ) -> str | None:
         try:
-            return self._review_decision(now, reactor, phase, facts, allowed=allowed, activation_id=activation_id)["action"]
-        except FlowError as exc:
+            decision = self._review_decision(now, reactor, phase, facts, allowed=allowed, activation_id=activation_id)
+            return decision.outcome["action"]
+        except ReactorError as exc:
             self._review_fault(now, result, exc)
             return None
 
