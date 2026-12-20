@@ -53,16 +53,12 @@ from firestorm.watch.landing import ProtectedLanding
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
 from firestorm.watch.owner_ci_wake import compatibility_policy as compatibility_owner_ci_wake
 from firestorm.watch.policy import (
-    REVIEW_SWEEP_RECEIPT_VERSION,
     Decision,
     admit_offer,
     decide,
     hold,
     observe_review,
-    review_sweep_observation,
-    review_sweep_path,
     scope,
-    sweep_effect,
     unavailable_offer_trace,
 )
 from firestorm.watch.pr_outcomes import record_host_merge
@@ -93,6 +89,7 @@ from firestorm.watch.review_snapshot import (
     review_base_matches,
     reviewed_patch_changed,
 )
+from firestorm.watch.review_sweep import REVIEW_SWEEP_RECEIPT_VERSION, SELECT, SWEEP, review_sweep_observation
 from firestorm.watch.review_workflow import ReviewWorkflow, render_actor
 from firestorm.watch.scheduler import Request
 from firestorm.watch.sources import SnapshotPoll, read_snapshot
@@ -345,11 +342,11 @@ class Reviewing(ReplayObservations):
             if selection_turns is not None:
                 self._capture_selection_turn(selection_turns, phase, trace)
             slot = (
-                "review_sweep"
+                SWEEP
                 if phase in {"review_sweep", "review_sweep_grant", "review_select"}
                 else self._turn_slot(phase)
             )
-            if slot != "review_sweep" and chart and chart.arity != 3 and trace.digest != chart.digest:
+            if slot != SWEEP and chart and chart.arity != 3 and trace.digest != chart.digest:
                 slot = "turn_compat"
             self.cases.record_decision(
                 self.config.id,
@@ -423,7 +420,7 @@ class Reviewing(ReplayObservations):
         bound, policy = self.service.bound, self.config.policy
         chart = bound.turn_chart
         compat = getattr(bound, "turn_compat_chart", None)
-        sweep_chart = getattr(bound, "review_sweep_chart", None)
+        sweep_policy = getattr(bound, "review_sweep", None)
         target = bound.target or {}
         intake = {
             "custom_flow": bool(bound.rule_workflow and target.get("implementation") and not target.get("adapter"))
@@ -434,12 +431,12 @@ class Reviewing(ReplayObservations):
         if self.auto_rebase.publication_blocks_review(pr):
             replay.stopped = True
             return Decision("author", _REPLAY_PUBLICATION_PENDING), None, intake
-        if sweep_chart is None and not grant:
+        if sweep_policy is None and not grant:
             # Compatibility for applied bundles predating the sweep effect protocol.
             if gate := replay.run("before_review"):
                 return gate, None, intake
 
-        if sweep_chart is None:
+        if sweep_policy is None:
             continuation = {
                 "restack_pending": self._awaiting_rebase(pr, replay.restacks, managed=False),
                 "checks": replay.checks,
@@ -483,7 +480,7 @@ class Reviewing(ReplayObservations):
                 return receipt
 
             record = self._turn_trace(pr, now, "review_sweep_grant" if grant else "review_sweep")
-            result, effects = review_sweep_path(sweep_chart, facts, perform, record)
+            result, effects = sweep_policy.run(facts, perform, record)
             observed = result is not None and result.get("action") == "observe_turn"
             continuation = review_sweep_observation(facts, effects, observed_checks=replay.checks) if observed else None
             if sweep_paths is not None:
@@ -580,14 +577,14 @@ class Reviewing(ReplayObservations):
         admissions: dict,
         selection_turns: dict,
     ) -> list[Request]:
-        chart = getattr(self.service.bound, "review_sweep_chart", None)
-        if chart is None or not (offers or sweep_paths):
+        sweep_policy = getattr(self.service.bound, "review_sweep", None)
+        if sweep_policy is None or not (offers or sweep_paths):
             return offers
         candidates = {item.key: item for item in offers}
         record = self._turn_trace(None, now, "review_select")
         try:
-            result = sweep_effect(
-                chart, "select_review",
+            result = sweep_policy.evaluate(
+                SELECT,
                 {"candidates": [{"key": item.key, "requested": item.requested} for item in offers]},
                 lambda trace: record(
                     trace.with_evidence(
@@ -630,7 +627,7 @@ class Reviewing(ReplayObservations):
         sweep_paths: dict[int, dict] = {}
         admissions: dict[int, dict] = {}
         selection_turns: dict[int, list[dict]] = {}
-        capture_turns = getattr(self.service.bound, "review_sweep_chart", None) is not None
+        capture_turns = getattr(self.service.bound, "review_sweep", None) is not None
         for pr in pulls:
             upstream = selection_turns.setdefault(pr.number, []) if capture_turns else None
             gate = self._review_scope(pr, now, phase="scope", selection_turns=upstream)

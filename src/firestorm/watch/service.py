@@ -89,6 +89,7 @@ from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
 from firestorm.watch.review_continuation import ContinuationPolicy
 from firestorm.watch.review_reactor import REACTOR, ReactorDecision, ReactorError, ReviewReactor
+from firestorm.watch.review_sweep import SWEEP, ReviewSweep
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
@@ -140,7 +141,7 @@ class Bound:
     turn_offer_chart: StateChart | None = None
     turn_baseline_chart: StateChart | None = None
     turn_compat_chart: StateChart | None = None
-    review_sweep_chart: StateChart | None = None
+    review_sweep: ReviewSweep | None = None
     auto_rebase_chart: StateChart | None = None
     landing_chart: StateChart | None = None
     review_continuation: ContinuationPolicy | None = None
@@ -467,8 +468,8 @@ class WatchService:
         review_decisions = policy_target.get("decisions", {}) if config.kind == REVIEW else {}
         compat = review_decisions.get("turn_compat")
         turn_compat_chart = applied_chart(found["bundle"], compat) if compat else None
-        sweep = review_decisions.get("review_sweep")
-        review_sweep_chart = applied_chart(found["bundle"], sweep) if sweep else None
+        sweep = review_decisions.get(SWEEP)
+        review_sweep = ReviewSweep(found["bundle"], sweep) if sweep else None
         replay = review_decisions.get("auto_rebase")
         auto_rebase_chart = applied_chart(found["bundle"], replay) if replay else None
         if auto_rebase_chart is not None and auto_rebase_chart.arity != 1:
@@ -477,10 +478,6 @@ class WatchService:
             turn_compat_chart.arity != 3 or not {"observe_review", "admit_offer"}.issubset(turn_compat_chart.entries)
         ):
             raise ValueError("a pinned review turn_compat must support v2 observation and admission")
-        if review_sweep_chart is not None and (
-            review_sweep_chart.arity != 1 or not {"review_sweep_turn", "select_review"}.issubset(review_sweep_chart.entries)
-        ):
-            raise ValueError("a pinned review_sweep must support sweep and selection on one facts record")
         landing = (
             policy_target.get("decisions", {}).get("landing")
             if config.kind == REVIEW and config.trigger_bound
@@ -530,7 +527,7 @@ class WatchService:
             turn_offer_chart=turn_offer_chart,
             turn_baseline_chart=turn_baseline_chart,
             turn_compat_chart=turn_compat_chart,
-            review_sweep_chart=review_sweep_chart,
+            review_sweep=review_sweep,
             landing_chart=landing_chart,
             auto_rebase_chart=auto_rebase_chart,
             review_continuation=ContinuationPolicy.bind(found["bundle"] if found else None, policy_target)
