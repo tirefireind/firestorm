@@ -7,9 +7,12 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from firestorm.watch.sources import EventRecord
+
+if TYPE_CHECKING:
+    from firestorm.bundles.rule_graph import RuleGraph
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SECOND = timedelta(seconds=1)
@@ -110,6 +113,15 @@ class TimerSource:
             for slot in range(latest - count + 1, latest + 1)
         ]
         return TimerBatch(checkpoint, records)
+
+
+def check_timer_graph(graph: RuleGraph) -> None:
+    """Timers have no handoff authority, including on alternate branches or entries."""
+    if graph.arity != 2:
+        raise ValueError(f"{graph.name}: a timer graph takes the timer event and bound attributes")
+    if graph.analysis.effects:
+        effects = ", ".join(sorted(graph.analysis.effects))
+        raise ValueError(f"{graph.name}: a timer graph must be completion-only; declared effects: {effects}")
 
 
 def bind_timer(target: Mapping[str, Any], trigger: Mapping[str, Any]) -> TimerSource:

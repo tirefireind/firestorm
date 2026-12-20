@@ -82,7 +82,7 @@ Load and instantiate `pull_snapshot` in your `Stormfile`, then attach a `storm.t
 
 ## Declarative decision graphs (`storm.rule`, `storm.provider`)
 
-A rule with `graph = {name: node, ...}` defines a program rather than a target constructor. Bind an exported program into a target's decision slot with `storm.graph_ref(label, name)`. The bundle pins both the program and its libraries. Review admission, publication, readiness and protected landing use these graphs.
+A rule with `graph = {name: node, ...}` defines a program rather than a target constructor. Bind an exported program into a target's decision or supported implementation slot with `storm.graph_ref(label, name)`. The bundle pins both the program and its libraries. Review admission, publication, readiness and protected landing use these graphs.
 
 - `arguments` is a list of providers, one per input. `storm.provider("dict")` describes a value type; `storm.provider(record = PullObservation)` validates and normalizes a fact record using its `storm.record` constructor. Providers may allow multiple kinds or `nullable = True` where a host contract permits it.
 - `storm.node(run, returns, next = [], handoffs = {})` computes a typed result. A node may return one of its declared successor functions instead. `storm.select(argument, cases)` chooses a node by a string input, such as the review phase. `entry` defaults to `"run"`; `entries` may expose additional starts for the host, such as observing Git state separately from offering work.
@@ -92,6 +92,11 @@ A rule with `graph = {name: node, ...}` defines a program rather than a target c
 - Set `decision = True` for a `step.*` decision with the same traced results and observation records as saved charts.
 - `watchdog_minion` pins score, priority-stall, cooldown, wake and severity separately. A typed wake that returns fresh causes for a configured auditor must declare an `audit` handoff to `spawn_actor` on its final node. This is only a request: sample and finding receipts, durable handoff queuing, and auditor admission remain host-owned. Saved function slots keep their positional arguments, and each omitted slot uses its installed graph.
 
+### Durable timer graphs
+
+For a standing target triggered by `source.timer(name, every, payload, policy = "coalesce", max_catch_up = 10)`, omit `on` and bind the target's `implementation` to a `storm.graph_ref`. A timer graph takes two arguments: the timer event dictionary (`kind`, `source`, `key`, `observed_at`, `payload`, `manifest_id`) and the bound attribute dictionary. Return the JSON-compatible completion value directly through the final node's `returns` provider. The bundle rejects declared effects from any graph entry, and the timer runner gives the graph no actor, publication, or other host capabilities.
+
+Timer receipts and the schedule checkpoint commit together. If evaluation or result serialization fails, the batch does not advance the checkpoint. Existing `storm.function` timer implementations still replay from their pinned bundles.
 The installed consultation rule (`defs/consultation.star`) selects by stored state and event. An outcome is the next state for a **later** call, so each evaluation is acyclic even when the lifecycle can revisit a state. Inter-call reachability follows those same declared outcomes without running policy functions. The rule declares no effects; the host still authorizes events and owns database transactions and delivery.
 
 ## Trampolined state machines (`storm.machine`, `storm.record`, `step.*`)
