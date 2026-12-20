@@ -38,7 +38,6 @@ rebase_minion = storm.rule(
     ]},
     roles = {"resolver": ["resolver"]},
     decisions = {
-        "conflict_phase": storm.function("@firestorm//defs:supervision.star", "rebase_conflict_phase"),
     },
 )
 
@@ -193,7 +192,7 @@ mend_minion = storm.rule(
     roles = {"mender": ["mender"], "resolver": ["rebase_ref", "resolver"]},
     decisions = {
         "turn": storm.machine_ref("@firestorm//defs:mend_turn.star", "mend_turn"),
-        "follow": storm.function("@firestorm//defs:supervision.star", "supervisor_follow_v1"),
+        "follow": storm.graph_ref("@firestorm//defs:supervision.star", "follow"),
     },
 )
 
@@ -242,10 +241,8 @@ prime = storm.rule(
     template = True,
     decisions = {
         "catch_up": storm.machine_ref("@firestorm//defs:catch_up.star", "catch_up_v2"),
-        "follow": storm.function("@firestorm//defs:supervision.star", "supervisor_follow_v1"),
-        "merge_phase": storm.function("@firestorm//defs:supervision.star", "merge_phase"),
-        "prime_event_ambient": storm.function("@firestorm//defs:supervision.star", "prime_event_ambient"),
-        "release_orphan_hold": storm.function("@firestorm//defs:supervision.star", "release_orphan_hold"),
+        "follow": storm.graph_ref("@firestorm//defs:supervision.star", "follow"),
+        "prime_event_ambient": storm.graph_ref("@firestorm//defs:supervision.star", "prime_event_ambient"),
     },
 )
 

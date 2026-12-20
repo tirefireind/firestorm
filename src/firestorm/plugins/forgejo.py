@@ -603,6 +603,9 @@ def forgejo_pulls(repo: Any, identity: Any, active_within: Any = None, exclude_l
 
 PLUGIN = NativePlugin("forgejo", facts={"forge_identity": forge_identity, "forgejo_pulls": forgejo_pulls}, effects={
     "observe_pulls": Effect(EffectSignature(("cursor", "now"), "pull_snapshot", "read_pulls"), ForgejoPulls.poll),
+    "follow_land": Effect(EffectSignature(("pull", "head", "base"), "merge_receipt", "merge_working_branch")),
+    "follow_retarget": Effect(EffectSignature(("parent", "child", "head", "base"), "retarget_receipt", "retarget_pull")),
+    "follow_release_hold": Effect(EffectSignature(("pull", "label"), "label_receipt", "release_owned_hold")),
     "post_review": Effect(
         EffectSignature(("number", "event", "commit_id", "body"), "review_receipt", "publish_review", "review_head"),
         lambda forge, number, **inputs: forge.post_review(number, **inputs),

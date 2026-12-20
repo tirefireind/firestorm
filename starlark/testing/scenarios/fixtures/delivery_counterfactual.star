@@ -1,12 +1,12 @@
 """Two test-only pins; neither grants a host effect."""
 
-load("@firestorm//defs:supervision.star", "supervisor_follow_v1")
+load("@firestorm//defs:supervision.star", "follow_rule")
 
-# A project can request a combined follow-up instead of a resolver-first turn.
-def combined_follow(facts):
-    if facts.stage == "follow_up" and "changes_requested" in facts.needs:
-        return "mend"
-    return supervisor_follow_v1(facts)
+# A project can send overlapping findings to a single repair turn.
+def mend_first(facts):
+    return dict(result = "mend", actions = ["mend"])
+
+combined_follow = follow_rule(overrides = {"follow_up": mend_first})
 
 # #1186: the readiness override looks valid but its evidence index does not.
 def invalid_readiness(reviews, _author, _critic, technical, description, _ci, _acceptance, _reviewable):

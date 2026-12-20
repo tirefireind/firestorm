@@ -207,6 +207,12 @@ PLUGIN = NativePlugin(
     "agent",
     facts={"ModelRef": model_ref, "actor_bundle": actor_bundle},
     effects={
+        "follow_resolve": Effect(EffectSignature(
+            ("pull", "workspace", "conflicts"), "activation", "launch_session", "workspace"
+        )),
+        "follow_mend": Effect(EffectSignature(
+            ("pull", "workspace"), "activation", "launch_session", "workspace"
+        )),
         "spawn_actor": Effect(
             EffectSignature(
                 ("key", "actor", "inputs", "deadline", "retry"), "actor_future", "launch_session", "workspace"
