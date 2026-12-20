@@ -216,7 +216,7 @@ def seed_graph_job(
         tx.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=int(dispatch_managed))
         for role in workflow.roles:
             config, template = default_persona(role, workflow.persona_templates.get(role))
-            tx.insert_persona_bundle(
+            tx.insert_actor_bundle(
                 job_id=job_id,
                 role=role,
                 revision=1,
@@ -224,11 +224,11 @@ def seed_graph_job(
                 template_source=template,
                 note="Baseline",
             )
-        tx.insert_graph_bundle(
+        tx.insert_graph_revision(
             job_id=job_id,
             revision=1,
             source=source,
-            persona_refs=json.dumps(dict.fromkeys(workflow.roles, 1), sort_keys=True),
+            actor_refs=json.dumps(dict.fromkeys(workflow.roles, 1), sort_keys=True),
             note="Baseline",
         )
         if len(workflow.sources) == 1:

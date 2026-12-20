@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -7,12 +8,14 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from job_fixtures import add_job
+from job_fixtures import add_job, review_graph, review_source
 
-from firestorm import _watch_queries, _watch_web_queries
+from firestorm import _queries, _watch_queries, _watch_web_queries
+from firestorm.bundles.personas import default_persona
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops import migrate
 from firestorm.ops.migrate import migrate_databases
+from firestorm.schema import prepare
 from firestorm.store import Store
 
 
@@ -92,6 +95,122 @@ def test_managed_migration_rekeys_legacy_repair_receipts(tmp_path: Path) -> None
             ("owner/repo", 42, "publication-a", ""),
             ("owner/repo", 42, "publication-a", "refused-command"),
         ]
+
+
+def test_saved_revision_cutover_keeps_mixed_version_edits(tmp_path: Path) -> None:
+    path = tmp_path / "web.sqlite3"
+    job = "cl-review"
+    role = "critic"
+    config, template = default_persona(role)
+    config_text = json.dumps(config, indent=2) + "\n"
+    source = review_graph(review_source()) + "# Keep this comment and trailing whitespace.  \n"
+    timestamp = "2026-12-18 14:30:00"
+
+    with closing(sqlite3.connect(path)) as old:
+        # Keep an old connection using the old physical tables and their original column order.
+        old.executescript("""
+            CREATE TABLE persona_bundle (
+                job_id TEXT NOT NULL, role TEXT NOT NULL, revision INTEGER NOT NULL,
+                config TEXT NOT NULL, template_source TEXT NOT NULL,
+                note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (job_id, role, revision)
+            );
+            CREATE TABLE graph_bundle (
+                job_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                source TEXT NOT NULL, persona_refs TEXT NOT NULL,
+                note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (job_id, revision)
+            );
+        """)
+        with old:
+            old.executemany(
+                "INSERT INTO persona_bundle VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (job, role, rev, config_text, template + f"\nRevision {rev} — review.\n", " old ", timestamp)
+                    for rev in (4, 2)
+                ],
+            )
+            old.executemany(
+                "INSERT INTO graph_bundle VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (job, rev, source, f'{{ "{role}" : {pin} }}\n', " old graph ", timestamp)
+                    for rev, pin in [(9, 2), (3, 4)]
+                ],
+            )
+
+        # Reconciled tables alone are not a prepared database: the bridge must also be installed.
+        prepare(old, _queries.SCHEMA, migrate=True, store="web")
+        _watch_web_queries.Queries(old).migrate()
+        with pytest.raises(RuntimeError, match="lacks the saved revision bridge"):
+            Store(path, migrate=False)
+        store = Store(path)
+        with closing(store.db):
+            add_job(store, job, "Review", "forgejo:o/r")
+        with closing(Store(path, migrate=False).db) as db:
+            assert [tuple(row) for row in db.execute("SELECT * FROM actor_bundle ORDER BY revision")] == (
+                old.execute("SELECT * FROM persona_bundle ORDER BY revision").fetchall()
+            )
+            assert [tuple(row) for row in db.execute("SELECT * FROM graph_revision ORDER BY revision")] == (
+                old.execute("SELECT * FROM graph_bundle ORDER BY revision").fetchall()
+            )
+
+        web = Store(path, migrate=False)
+        with closing(web.db):
+            assert [row["revision"] for row in web.persona_bundle_history(job, role)] == [4, 2]
+            assert [row["revision"] for row in web.persona_bundle_history(job, role, before=4)] == [2]
+            assert web.resolved_graph_bundle(job, 3)["personas"][role]["revision"] == 4
+            assert web.current_graph_bundle(job)["personas"][role]["revision"] == 2
+
+            # An old writer's actor + graph edit is invisible to the new reader until commit.
+            old.execute("PRAGMA recursive_triggers = ON")
+            with old:
+                old.execute(
+                    "INSERT INTO persona_bundle (job_id, role, revision, config, template_source, note) "
+                    "VALUES (?, ?, 5, ?, ?, 'old edit')",
+                    (job, role, config_text, template),
+                )
+                assert web.persona_bundle(job, role)["revision"] == 4
+                old.execute(
+                    "INSERT INTO graph_bundle (job_id, revision, source, persona_refs, note) "
+                    "VALUES (?, 10, ?, ?, 'old pin')",
+                    (job, source, '{"critic":5}'),
+                )
+                assert web.graph_bundle(job)["revision"] == 9
+            assert web.current_graph_bundle(job)["personas"][role]["revision"] == 5
+
+            # The new writer advances both histories; the old reader sees the exact same rows.
+            web.db.execute("PRAGMA recursive_triggers = ON")
+            saved = web.add_persona_bundle(
+                job, role, expected_revision=5, config=config, template_source=template, note="new edit"
+            )
+            assert saved == {"persona_revision": 6, "graph_revision": 11}
+            assert old.execute("SELECT * FROM persona_bundle WHERE revision = 6").fetchone() == tuple(
+                web.db.execute("SELECT * FROM actor_bundle WHERE revision = 6").fetchone()
+            )
+            assert old.execute("SELECT * FROM graph_bundle WHERE revision = 11").fetchone() == tuple(
+                web.db.execute("SELECT * FROM graph_revision WHERE revision = 11").fetchone()
+            )
+
+            # A graph-only edit can still select a historical actor, not the latest revision.
+            restored = web.add_graph_bundle(
+                job, expected_revision=11, source=source, persona_refs={role: 2}, note="restore pin"
+            )
+            assert restored == {"graph_revision": 12}
+            assert old.execute("SELECT persona_refs FROM graph_bundle WHERE revision = 12").fetchone() == (
+                '{"critic": 2}',
+            )
+
+    Store(path).db.close()  # A later migrating restart must not recopy or change any edits.
+    reopened = Store(path, migrate=False)
+    with closing(reopened.db):
+        assert [row["revision"] for row in reopened.persona_bundle_history(job, role)] == [6, 5, 4, 2]
+        assert reopened.graph_bundle(job)["revision"] == 12
+        assert reopened.current_graph_bundle(job)["personas"][role]["revision"] == 2
+        assert reopened.resolved_graph_bundle(job, 11)["personas"][role]["revision"] == 6
+
+    reader = Store.open_read_only(path)
+    with closing(reader.db):
+        assert reader.current_graph_bundle(job)["personas"][role]["revision"] == 2
 
 
 _DISPATCH_CUTOVER = "migration_0055_dispatch_bookkeeping"
