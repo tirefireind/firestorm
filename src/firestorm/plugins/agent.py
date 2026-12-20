@@ -30,10 +30,6 @@ class CapabilityProfile:
     def allows(self, grant: str) -> bool:
         return grant in self.grants
 
-    @property
-    def filesystem_family(self) -> str:
-        return self.filesystem.partition("_")[0]
-
 
 def _load_host_policy() -> dict[str, Any]:
     """Load only the installed policy, without Stormfile builtins or a module loader."""
@@ -73,7 +69,8 @@ def fallback_actor_config(session_class: str) -> dict[str, Any] | None:
 
 
 RUNNER_DEFAULT_SESSION_CLASS = _HOST["runner_default"]
-if RUNNER_DEFAULT_SESSION_CLASS not in admitted_session_classes("runner"):
+RUNNER_HOST_DEFAULT_SESSION_CLASS = _HOST["runner_host_default"]
+if not {RUNNER_DEFAULT_SESSION_CLASS, RUNNER_HOST_DEFAULT_SESSION_CLASS} <= set(admitted_session_classes("runner")):
     raise ValueError("installed runner default is not admitted")
 
 

@@ -8,10 +8,14 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from firestorm.runtime.paths import control_cwd
 from firestorm.runtime.roles import TANK_CONTEXT_FILE
+
+if TYPE_CHECKING:
+    from firestorm.plugins.agent import CapabilityProfile
 
 
 @dataclass(frozen=True)
@@ -72,7 +76,7 @@ def prepare_control_sandbox(
     cache_root: Path | None = None,
     isolated_worktree: bool = False,
 ) -> ControlSandbox:
-    """Expose Pi, its session, and only the worktree access allowed for this role."""
+    """Expose Pi, its session, and only the requested worktree access."""
     if isolated_worktree and (
         extra_readable or git_store_readonly or ledger_home or cache_root or bazel_cache_dir or artifact_dir
     ):
@@ -211,7 +215,7 @@ def prepare_control_sandbox(
                 raise RuntimeError("a local-only fork must use its independent Git store")
         mounts.append((writable_worktree, writable_worktree, "--bind"))
         if git_store_readonly:
-            # A critic reads history and keeps its own index; it never moves a ref.
+            # A reviewer reads history and keeps its own index; it never moves a ref.
             try:
                 private = Path(
                     subprocess.check_output(
@@ -369,82 +373,56 @@ def prepare_control_sandbox(
     return ControlSandbox(tuple(args), str(pi), cwd, env)
 
 
-def prepare_critic_sandbox(
+def prepare_session_sandbox(
+    profile: CapabilityProfile,
     session_dir: Path,
     executable: str,
     *,
     worktree: Path,
-    bazel_cache_dir: Path,
-    artifact_dir: Path,
-    readable_paths: tuple[Path, ...] = (),
-    extension_path: Path | None = None,
-    cache_root: Path | None = None,
-    local_only: bool = False,
-) -> ControlSandbox:
-    """Let a reviewing Pi build and test one checkout without moving any Git ref."""
-    return prepare_control_sandbox(
-        session_dir,
-        executable,
-        writable_worktree=worktree,
-        bazel_cache_dir=bazel_cache_dir,
-        artifact_dir=artifact_dir,
-        extension_path=extension_path,
-        git_store_readonly=True,
-        local_only=local_only,
-        extra_readable=readable_paths,
-        cache_root=cache_root,
-    )
-
-
-def prepare_mender_sandbox(
-    session_dir: Path,
-    executable: str,
-    *,
-    worktree: Path,
-    bazel_cache_dir: Path,
-    artifact_dir: Path,
+    bazel_cache_dir: Path | None = None,
+    artifact_dir: Path | None = None,
     readable_paths: tuple[Path, ...] = (),
     extension_path: Path | None = None,
     ledger_home: Path | None = None,
     cache_root: Path | None = None,
     local_only: bool = False,
 ) -> ControlSandbox:
-    """Let a repairing Pi commit in one checkout of its watch's own clone. The clone is
-    writable, as a worker's is: a commit and a branch are objects and refs in it."""
-    return prepare_control_sandbox(
-        session_dir,
-        executable,
-        writable_worktree=worktree,
-        bazel_cache_dir=bazel_cache_dir,
-        artifact_dir=artifact_dir,
-        extension_path=extension_path,
-        extra_readable=readable_paths,
-        ledger_home=ledger_home,
-        cache_root=cache_root,
-        local_only=local_only,
-    )
-
-
-def prepare_supervisor_sandbox(
-    session_dir: Path,
-    executable: str,
-    *,
-    worktree: Path,
-    readable_paths: tuple[Path, ...] = (),
-    extension_path: Path | None = None,
-    ledger_home: Path | None = None,
-) -> ControlSandbox:
-    """Let a supervisor's head read one checkout and its readable paths, and write nothing
-    but its own session and its job's ledgers: it implements nothing, so it needs no build
-    cache and no Git store."""
-    return prepare_control_sandbox(
-        session_dir,
-        executable,
-        readable_worktree=worktree,
-        extension_path=extension_path,
-        extra_readable=readable_paths,
-        ledger_home=ledger_home,
-    )
+    """Translate installed filesystem policy into the mounts for this session."""
+    filesystem = profile.filesystem
+    if filesystem in {"room_read_only", "room_writable"}:
+        return prepare_control_sandbox(
+            session_dir,
+            executable,
+            readable_worktree=worktree if filesystem == "room_read_only" else None,
+            writable_worktree=worktree if filesystem == "room_writable" else None,
+            extension_path=extension_path,
+            isolated_worktree=True,
+        )
+    if filesystem == "host_read_only":
+        return prepare_control_sandbox(
+            session_dir,
+            executable,
+            readable_worktree=worktree,
+            extension_path=extension_path,
+            extra_readable=readable_paths,
+            ledger_home=ledger_home,
+        )
+    if filesystem in {"source_read_only", "source_writable"}:
+        # Both can build and test in the checkout. Only the writable policy can move Git refs.
+        return prepare_control_sandbox(
+            session_dir,
+            executable,
+            writable_worktree=worktree,
+            bazel_cache_dir=bazel_cache_dir,
+            artifact_dir=artifact_dir,
+            extension_path=extension_path,
+            git_store_readonly=filesystem == "source_read_only",
+            local_only=local_only,
+            extra_readable=readable_paths,
+            ledger_home=ledger_home if filesystem == "source_writable" else None,
+            cache_root=cache_root,
+        )
+    raise ValueError(f"unknown sandbox filesystem policy: {filesystem}")
 
 
 def _forge_ssh_origin(worktree: Path, host: str, repo: str) -> str | None:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
-import functools
 import hashlib
 import json
 import math
@@ -21,7 +20,7 @@ from typing import Any
 from firestorm.activity import activity_for_event
 from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
 from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
-from firestorm.plugins.agent import PROFILES, profile_for
+from firestorm.plugins.agent import RUNNER_HOST_DEFAULT_SESSION_CLASS, profile_for
 from firestorm.runtime.attachments import (
     ATTACHED_FILE_END,
     IMAGE_SIZE_ERROR,
@@ -38,13 +37,7 @@ from firestorm.runtime.attachments import (
 )
 from firestorm.runtime.boot_identity import write_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
-from firestorm.runtime.control_sandbox import (
-    forge_environment,
-    prepare_control_sandbox,
-    prepare_critic_sandbox,
-    prepare_mender_sandbox,
-    prepare_supervisor_sandbox,
-)
+from firestorm.runtime.control_sandbox import forge_environment, prepare_session_sandbox
 from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, durable_runner_event, is_assistant_delta
 from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
 from firestorm.runtime.paths import valid_pi_session_id, worker_pi_transcript
@@ -153,14 +146,6 @@ def firestorm_extension(pi_args: list[str]) -> Path | None:
     return Path(paths[0]) if paths else None
 
 
-def sandbox_kind(role: str) -> str | None:
-    """Runner sandbox family; retain the existing names for callers and recovery."""
-    profile = PROFILES.get(role)
-    if profile is None:
-        return None
-    return {"room": "tank", "host": "supervisor", "source": "source"}[profile.filesystem_family]
-
-
 def _saved_transcript_cwd(transcript: Path, session_id: str) -> str | None:
     """Validate an exact resume without changing any indexed byte offsets."""
     with transcript.open("rb") as source:
@@ -245,7 +230,7 @@ class RunnerHost:
         ):
             raise ValueError("invalid activation budget")
         explicit_role = role is not None
-        role = role or "supervisor"
+        role = role or RUNNER_HOST_DEFAULT_SESSION_CLASS
         profile = profile_for(role)
         if unsandboxed and (not profile.allows("unsandboxed") or local_only):
             raise ValueError("only a director's head can run unsandboxed")
@@ -658,48 +643,21 @@ class RunnerHost:
 
     async def _start(self) -> None:
         extension_path = firestorm_extension(self.extra_args)
-        kind = None if self.unsandboxed else sandbox_kind(self.role)
-        if kind == "tank":
-            writable = self.profile.filesystem == "room_writable"
-            sandbox = prepare_control_sandbox(
-                self.session_dir,
-                self.executable,
-                readable_worktree=None if writable else self.cwd,
-                writable_worktree=self.cwd if writable else None,
-                extension_path=extension_path,
-                isolated_worktree=True,
-            )
-        elif kind == "supervisor":
-            sandbox = prepare_supervisor_sandbox(
-                self.session_dir,
-                self.executable,
-                worktree=self.cwd,
-                readable_paths=self.readable_paths,
-                extension_path=extension_path,
-                ledger_home=self.ledger_home,
-            )
-        elif kind == "source":
-            # The checkout and Bazel cache belong to the watch, which reuses them
-            # across activations so the next one in the slot starts warm.
-            artifact_dir = self.artifact_root / hashlib.sha256(self.activation_id.encode()).hexdigest()[:16]
-            prepare = (
-                prepare_critic_sandbox
-                if self.profile.filesystem == "source_read_only"
-                else functools.partial(prepare_mender_sandbox, ledger_home=self.ledger_home)
-            )
-            sandbox = prepare(
+        sandbox = None
+        if not self.unsandboxed:
+            sandbox = prepare_session_sandbox(
+                self.profile,
                 self.session_dir,
                 self.executable,
                 worktree=self.cwd,
                 bazel_cache_dir=self.bazel_cache_dir,
-                artifact_dir=artifact_dir,
+                artifact_dir=self.artifact_root / hashlib.sha256(self.activation_id.encode()).hexdigest()[:16],
                 readable_paths=self.readable_paths,
                 extension_path=extension_path,
+                ledger_home=self.ledger_home,
                 cache_root=self.cache_root,
-                **({"local_only": True} if self.local_only else {}),
+                local_only=self.local_only,
             )
-        else:
-            sandbox = None
         resume_session = self._ever_started and any(self.session_dir.glob("*.jsonl"))
         expected_id = self.resume_pi_session_id
         # Pi's ID lookup is scoped to the transcript header's cwd. Pass an
