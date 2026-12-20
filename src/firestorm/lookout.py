@@ -40,7 +40,7 @@ from firestorm.connections import read_only
 from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.mailbox_view import snapshots as mailbox_snapshots
 from firestorm.plugins.forgejo import Forgejo, ForgejoError
-from firestorm.session_transcript import native_mcp_page, native_slices
+from firestorm.session_transcript import legacy_mcp_page, native_mcp_page, native_slices
 from firestorm.statechart import StateChart
 from firestorm.store import watched
 from firestorm.watch import commands, duty_records
@@ -253,8 +253,20 @@ def _native_transcript_item(event: dict[str, Any], maximum: int) -> dict[str, An
             )
         else:
             item.update(kind=role or kind, text=_clip(text, maximum))
-    elif kind == "firestorm_notice":
-        item["text"] = _clip(event["message"], maximum)
+    elif kind in {"activation_prompt", "owner_message", "firestorm_notice"}:
+        item["text"] = _clip(event.get("message") or "", maximum)
+    elif kind == "tool_execution_end":
+        # Exported legacy events keep their original shape. Match the SQLite
+        # transcript tool's first result block rather than omitting its output.
+        result = event.get("result")
+        content = result.get("content") if isinstance(result, dict) else None
+        first = content[0] if isinstance(content, list) and content else None
+        item.update(
+            kind="tool_result",
+            tool=event.get("toolName"),
+            failed=bool(event.get("isError")),
+            output=_clip((first.get("text") if isinstance(first, dict) else None) or "", maximum),
+        )
     elif "summary" in event:
         item["summary"] = _clip(event["summary"], maximum)
     return item
@@ -677,7 +689,9 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         store = current.store
         if prepare := getattr(current, "prepare_transcript", None):
             prepare([session_id])
-        if slices := native_slices(store, [session_id]):
+        slices = native_slices(store, [session_id])
+        exported = bool(slices and slices[0].harness == "legacy")
+        if slices and not exported:
             slice_ = slices[0]
             page = await asyncio.to_thread(native_mcp_page, slice_, after, limit)
             items = [_native_transcript_item(event, max_chars) for event in page["items"]]
@@ -687,20 +701,29 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
                 "more": page["more"],
                 "next_after": slice_.key(page["after"]),
             }
-        if after is None:
-            after = store.recent_transcript_cursor(session_id, limit)
-        if not isinstance(after, int):
+        latest = after is None
+        native_items = []
+        if exported:
+            sqlite_after, native_items = await asyncio.to_thread(legacy_mcp_page, slices[0], after, limit + 1)
+        elif after is None:
+            sqlite_after = 0
+        elif isinstance(after, int):
+            sqlite_after = max(after, 0)
+        else:
             raise ValueError("a legacy transcript requires an integer cursor")
+        if latest:
+            sqlite_after = store.recent_transcript_cursor(session_id, limit, operations_only=exported)
         # Bodies run to megabytes (a tool's output, a whole conversation): the query cuts them.
         rows = [
             asdict(row)
-            for row in runtime()
-            .store.q.transcript_items(max_chars=max_chars + 1, session_id=session_id, after=max(after, 0))
+            for row in store.q.transcript_items(
+                max_chars=max_chars + 1, session_id=session_id, after=sqlite_after, operations_only=int(exported)
+            )
             .limit(limit + 1)
             .fetchall()
         ]
         items = []
-        for row in rows[:limit]:
+        for row in rows:
             item: dict[str, Any] = {"seq": row["seq"], "at": row["created_at"], "kind": row["kind"]}
             if row["kind"] in ("activation_prompt", "owner_message", "firestorm_notice"):
                 item["text"] = _clip(row["prompt"] or "", max_chars)
@@ -734,11 +757,15 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
             else:
                 item.update({key: row[key] for key in ("verdict", "outcome", "summary") if row[key] is not None})
             items.append(item)
+        ordered = [((item["seq"], 0), item) for item in items]
+        ordered.extend((key, _native_transcript_item(event, max_chars)) for key, event in native_items)
+        ordered.sort(key=lambda pair: pair[0])
+        selected = ordered[-limit:] if latest else ordered[:limit]
         return {
             "session_id": session_id,
-            "items": items,
-            "more": len(rows) > limit,
-            "next_after": items[-1]["seq"] if items else max(after, 0),
+            "items": [item for _, item in selected],
+            "more": not latest and len(ordered) > limit,
+            "next_after": selected[-1][1]["seq"] if selected else (after if after is not None else 0),
         }
 
     @mcp.tool()

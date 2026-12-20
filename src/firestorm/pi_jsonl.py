@@ -61,6 +61,35 @@ def _public_user_message(message: dict[str, Any]) -> list[dict[str, Any]]:
     return references or attachments
 
 
+def fork_message_fingerprint(message: dict[str, Any]) -> dict[str, Any]:
+    """Apply the old journal's user-image redaction; all other fields still match."""
+    fingerprint = deepcopy(message)
+    if fingerprint.get("role") == "user" and isinstance(fingerprint.get("content"), list):
+        for part in fingerprint["content"]:
+            if isinstance(part, dict) and part.get("type") == "image":
+                part.pop("data", None)
+    return fingerprint
+
+
+def fork_cutoff_digest(kind: str, value: object) -> str | None:
+    """Fingerprint a legacy fork marker without retaining its transcript body in SQLite."""
+    if not isinstance(value, dict):
+        return None
+    if kind == "message_end":
+        value = fork_message_fingerprint(value)
+    elif kind == "compaction_end":
+        if (
+            not isinstance(value.get("summary"), str)
+            or not isinstance(value.get("firstKeptEntryId"), str)
+            or type(value.get("tokensBefore")) is not int
+        ):
+            return None
+        value = {key: value[key] for key in ("summary", "firstKeptEntryId", "tokensBefore")}
+    else:
+        return None
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 class PiJsonlAdapter:
     """Translate native entries into Firestorm presentation events (or hide them)."""
 
@@ -118,3 +147,29 @@ class PiJsonlAdapter:
         else:
             return None
         return {**event, "recorded_at": entry.get("timestamp")}
+
+
+class LegacyJsonlAdapter(PiJsonlAdapter):
+    """A sealed Firestorm export, not a file that can be resumed by Pi."""
+
+    @staticmethod
+    def decode(line: bytes) -> dict[str, Any]:
+        raw = PiJsonlAdapter.decode(line)
+        if raw["type"] == "session" and raw.get("format") == "firestorm-legacy-v1":
+            return raw
+        event = raw.get("event")
+        if raw["type"] == "legacy_event" and isinstance(event, dict) and isinstance(event.get("type"), str):
+            return raw
+        raise ValueError("invalid legacy transcript entry")
+
+    def project(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+        event = entry.get("event")
+        if event is None:
+            return None
+        projection = {k: v for k, v in event.items() if k not in {"seq", "job_id", "session_id"}}
+        message = projection.get("message")
+        if isinstance(message, dict) and message.get("role") == "user":
+            projection["message"] = message = deepcopy(message)
+            if attachments := _public_user_message(message):
+                projection.setdefault("attachments", attachments)
+        return projection

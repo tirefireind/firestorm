@@ -38,6 +38,7 @@ from firestorm.bundles.binding import (
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.chat_models import validate_chat_model
 from firestorm.envelopes import command_cause
+from firestorm.pi_jsonl import fork_cutoff_digest, fork_message_fingerprint
 from firestorm.pi_session_import import parse_pi_session
 from firestorm.plugins.agent import (
     CONTROL_ACTIONS,
@@ -1251,20 +1252,6 @@ def _fork_git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _fork_message_fingerprint(message: dict[str, Any]) -> dict[str, Any]:
-    """Apply the runner journal's user-image redaction, without weakening other fields.
-
-    Image bytes remain only in Pi JSONL. Timestamps, text, MIME type, content order,
-    and all other metadata still participate; multiple matches fail closed.
-    """
-    fingerprint = json.loads(json.dumps(message))
-    if fingerprint.get("role") == "user" and isinstance(fingerprint.get("content"), list):
-        for part in fingerprint["content"]:
-            if isinstance(part, dict) and part.get("type") == "image":
-                part.pop("data", None)
-    return fingerprint
-
-
 def _compact_fork_boundary(events: list[dict[str, Any]], ready_index: int) -> int:
     """Resolve the pinned compact receipts without borrowing a fence from an earlier turn."""
     ready = events[ready_index]["body"].get("transcript")
@@ -1374,14 +1361,16 @@ def _fork_transcript(
         else None
     )
     compaction = marker["body"].get("result") if marker and marker["kind"] == "compaction_end" else None
-    if marker and marker["kind"] == "compaction_end":
+    marker_kind = marker["kind"] if marker else None
+    digest = marker["body"].get("fork_cutoff_digest") if marker_kind in {"message_end", "compaction_end"} else None
+    if marker_kind == "compaction_end" and digest is None:
         if (not isinstance(compaction, dict) or not isinstance(compaction.get("summary"), str)
                 or not isinstance(compaction.get("firstKeptEntryId"), str)
                 or type(compaction.get("tokensBefore")) is not int):
             raise ValueError("the compaction cutoff has no complete persisted-entry mapping")
-    elif marker and cutoff is None and not isinstance(message_cutoff, dict):
+    elif marker and cutoff is None and digest is None and not isinstance(message_cutoff, dict) and compaction is None:
         raise ValueError("the transcript cutoff has no entry ID or complete message")
-    if message_cutoff is not None or compaction is not None:
+    if digest is not None or message_cutoff is not None or compaction is not None:
         matches = []
         for line in lines[1:]:
             if not line.endswith(b"\n"):
@@ -1392,14 +1381,22 @@ def _fork_transcript(
                 break  # A live writer's incomplete tail is not part of this snapshot.
             if not isinstance(candidate, dict):
                 continue
-            if compaction is not None:
+            if digest is not None:
+                if marker_kind == "compaction_end":
+                    matched = (
+                        candidate.get("type") == "compaction"
+                        and fork_cutoff_digest("compaction_end", candidate) == digest
+                    )
+                else:
+                    matched = fork_cutoff_digest("message_end", candidate.get("message")) == digest
+            elif compaction is not None:
                 matched = candidate.get("type") == "compaction" and all(
                     candidate.get(field) == compaction[field] for field in ("summary", "firstKeptEntryId", "tokensBefore")
                 )
             else:
                 message = candidate.get("message")
                 matched = isinstance(message, dict) and (
-                    _fork_message_fingerprint(message) == _fork_message_fingerprint(message_cutoff)
+                    fork_message_fingerprint(message) == fork_message_fingerprint(message_cutoff)
                 )
             if matched:
                 matches.append(candidate.get("id"))

@@ -85,6 +85,7 @@ from firestorm.runtime.attachments import (
 )
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, runner_pid_absent
 from firestorm.runtime.journal import LIVE_ONLY_EVENTS, last_complete_line, runner_journal_path
+from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
@@ -128,6 +129,11 @@ from tfi_livery.statics import app as livery_statics
 _LOG = logging.getLogger(__name__)
 
 
+def _web_state_path() -> Path:
+    workspace = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY", Path.cwd()))
+    return workspace / Path(os.environ.get("FIRESTORM_STATE", ".tmp/firestorm-prototype-v6/state.sqlite3"))
+
+
 class Runtime:
     """Simulated agent producer; PiRpcProcess is the real RPC adapter module."""
 
@@ -141,11 +147,8 @@ class Runtime:
         self.workflow = SavedGraph()
         self.workflow.load()
         workspace_root = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY", Path.cwd()))
-        state_path = Path(os.environ.get("FIRESTORM_STATE", ".tmp/firestorm-prototype-v6/state.sqlite3"))
-        if not state_path.is_absolute():
-            state_path = workspace_root / state_path
         self.store = Store(
-            state_path,
+            _web_state_path(),
             migrate=os.environ.get("FIRESTORM_SCHEMA_MANAGED") != "1",
         )
         instance_root = (
@@ -3456,19 +3459,24 @@ async def notifications_websocket(ws: WebSocket) -> None:
 @asynccontextmanager
 async def lifespan(_: Starlette):
     global runtime
-    runtime = Runtime()
-    runtime.expire_owner_questions()
-    runtime.settle_owner_waits()
-    await runtime.start_runner_tails()
-    expiration = asyncio.create_task(runtime.sweep_owner_questions())
-    try:
-        async with lookout.running():
-            yield
-    finally:
-        expiration.cancel()
-        await asyncio.gather(expiration, return_exceptions=True)
-        await runtime.stop_runner_tails()
-        runtime.store.db.close()
+    state = _web_state_path()
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with owner_lock(web_owner_path(state), shared=True):
+        runtime = Runtime()
+        try:
+            runtime.expire_owner_questions()
+            runtime.settle_owner_waits()
+            await runtime.start_runner_tails()
+            expiration = asyncio.create_task(runtime.sweep_owner_questions())
+            try:
+                async with lookout.running():
+                    yield
+            finally:
+                expiration.cancel()
+                await asyncio.gather(expiration, return_exceptions=True)
+                await runtime.stop_runner_tails()
+        finally:
+            runtime.store.db.close()
 
 
 # Firestorm over MCP, for other agents (firestorm.lookout). An ASGI endpoint, so it
