@@ -36,7 +36,7 @@ from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
-from firestorm.runtime.runner_host import RunnerHost, run_host
+from firestorm.runtime.runner_host import RunnerHost, _queue_entries, _queued_prompts, run_host
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
 from firestorm.store import Store
@@ -1683,6 +1683,11 @@ def test_queued_mixed_uploads_keep_their_own_transcript_attachments(
                 assert result["status"] == "accepted"
             assert len(queued) == 2
             await host._on_pi_event({"type": "queue_update", "steering": [fields["message"] for fields in queued]})
+            # A page opened now draws what Pi holds as the director typed it, not its attachment markers.
+            # A page opened now draws what Pi holds as the director typed it, each with its send's key.
+            assert host.snapshot()["queued_prompts"] == [
+                {"key": screenshot["name"], "text": "Review this", "truncated": False} for screenshot in screenshots
+            ]
             for fields, screenshot in zip(queued, screenshots, strict=True):
                 assert base64.b64decode(fields["images"][0]["data"]) == (artifacts / screenshot["id"]).read_bytes()
                 # Pi can resize screenshots before echoing the prompt back.
@@ -1701,6 +1706,15 @@ def test_queued_mixed_uploads_keep_their_own_transcript_attachments(
                     [notes["id"], screenshot["id"]] for screenshot in screenshots
                 ]
                 assert all(e["message"]["content"][0]["text"] == "Review this" for e in echoes)
+            await host._on_pi_event({"type": "queue_update", "steering": [queued[1]["message"]]})
+            # A turn aborted by a cancelled tool settles with steering still held: settling lets nothing go.
+            await host._on_pi_event({"type": "agent_settled", "aborted": True})
+            assert [item["key"] for item in host.snapshot()["queued_prompts"]] == [screenshots[1]["name"]]
+            await host._on_pi_event({"type": "queue_update", "steering": []})
+            assert host.snapshot()["queued_prompts"] == []
+            # Each change to what Pi holds is journaled by send key: a page settles a held send as its key leaves.
+            held = [e["command_ids"] for e in host.journal.read_after(0) if e["type"] == "pi_queue"]
+            assert held == [[s["name"] for s in screenshots], [screenshots[1]["name"]], []]
         finally:
             await host.close()
 
@@ -2575,3 +2589,72 @@ def test_compact_runner_hands_off_live_text_and_recovers_budget_from_native_byte
         assert RunnerHost(**options).driver_summary()["usage"]["input"] == 42
 
     asyncio.run(exercise())
+
+
+def test_pi_queue_lists_steering_then_follow_ups_without_firestorm_notices() -> None:
+    steered = {
+        "send-1": "Stop and check shard 4.",
+        "send-2": "Then write it up.",
+        "send-3": "Continue.",
+        "send-4": "Continue.",
+    }
+    event = {
+        "type": "queue_update",
+        "steering": ["Stop and check shard 4.", '/firestorm-notice "CI passed"', "Continue.", "Continue."],
+        "followUp": ["Then write it up.", 7, "Typed elsewhere."],
+    }
+    queues = _queue_entries(event, steered, {})
+    # Each held prompt is the send the runner steered Pi with, by its exact text; two alike are taken oldest first.
+    assert [send for send, _ in queues["steering"]] == ["send-1", "send-3", "send-4"]
+    assert queues["followUp"] == [("send-2", "Then write it up."), (None, "Typed elsewhere.")]
+    assert _queue_entries({"type": "queue_update"}, steered, {}) == {"steering": [], "followUp": []}
+    # Pi takes from the front: the prompts still held keep their keys. Of two sends alike, taking the first leaves the
+    # second its own key, not the first's again.
+    taken = _queue_entries({"type": "queue_update", "steering": ["Continue.", "Continue."]}, steered, queues)
+    assert [send for send, _ in taken["steering"]] == ["send-3", "send-4"]
+    steered.pop("send-1")  # the host lets a send's text go once Pi has taken it (RunnerHost._held)
+    one_left = _queue_entries({"type": "queue_update", "steering": ["Continue."]}, steered, taken)
+    assert one_left["steering"] == [("send-4", "Continue.")]
+    steered.pop("send-3")
+    # A prompt added behind them that no send still waiting has the text of is nobody's to settle.
+    again = _queue_entries(
+        {"type": "queue_update", "steering": ["Continue.", "Stop and check shard 4."]}, steered, one_left
+    )
+    assert [send for send, _ in again["steering"]] == ["send-4", None]
+
+
+def test_held_prompts_keep_the_snapshot_inside_its_line() -> None:
+    """A 70 KiB log pasted into a busy chat, held by Pi, must not push the control snapshot past RunnerClient's line."""
+    pasted = "E   assert response.status == 200\n" * 2200
+    entries = [("paste", pasted), ("retry", "Then retry."), *(((None, "é" * 5000),) * 20)]
+    previews = _queued_prompts(entries)
+    assert previews[0] == {"key": "paste", "text": pasted[:1000], "truncated": True}
+    assert previews[1] == {"key": "retry", "text": "Then retry.", "truncated": False}
+    # Non-ASCII text escapes to six bytes a character; the previews still stop inside their budget.
+    assert len(json.dumps(previews)) <= 16 << 10
+    assert len(json.dumps({"ok": True, "snapshot": {"queued_prompts": previews}})) < 65536
+
+
+def test_an_aborted_settlement_leaves_held_sends_held(tmp_path: Path) -> None:
+    """Cancelling a tool aborts Pi's turn but not its queue: a send still held stays held until Pi lets it go."""
+    host = RunnerHost(
+        activation_id="activation-held-abort",
+        cwd=tmp_path,
+        session_dir=tmp_path / "pi-session",
+        journal_path=tmp_path / "events.jsonl",
+        control_socket=tmp_path / "control.sock",
+        events_socket=tmp_path / "events.sock",
+        executable=str(FAKE_PI),
+    )
+    host._steered.update({"send-a": "First.", "send-b": "Second."})
+
+    async def exercise() -> None:
+        await host._on_pi_event({"type": "queue_update", "steering": ["First.", "Second."]})
+        await host._on_pi_event({"type": "queue_update", "steering": ["Second."]})
+        await host._on_pi_event({"type": "agent_settled", "aborted": True})
+        assert [item["key"] for item in host.snapshot()["queued_prompts"]] == ["send-b"]
+        await host._on_pi_event({"type": "queue_update", "steering": []})
+
+    asyncio.run(exercise())
+    held = [e["command_ids"] for e in host.journal.read_after(0) if e["type"] == "pi_queue"]
+    assert held == [["send-a", "send-b"], ["send-b"], []], "the settlement journals nothing; Pi's own update does"

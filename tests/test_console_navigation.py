@@ -664,6 +664,11 @@ def test_transcript_history_crosses_streamed_deltas_in_one_request(console) -> N
     assert b"let oldest=null" in page.body
 
 
+
+def _pending_sends(page: str) -> list[dict]:
+    """The director's messages a page draws as pending when it opens (session_pane.html's queued_sends)."""
+    return json.loads(re.search(r"for\(const queued of (\[.*?\])\)\{", page).group(1))
+
 def test_delivery_progress_is_a_ghosted_message_not_a_log_row(console) -> None:
     app, runtime, _question = console
     store = runtime.store
@@ -681,8 +686,7 @@ def test_delivery_progress_is_a_ghosted_message_not_a_log_row(console) -> None:
     store.db.commit()
     page = _get(app.session_view, "/sessions/noted", {"embed": "1"}, session_id="noted").body.decode()
     # Re-ghosted by its own key, so Pi's copy settles it even if it has no text to match.
-    assert """for(const queued of [{"key": "held", "text": "later"}])""" in page
-    assert "ghostSend(queued.text||'Attached files','queued',queued.key,queued.text)" in page
+    assert _pending_sends(page) == [{"key": "held", "text": "later", "status": "queued"}]
 
 
 def test_transcript_history_cursors_preserve_every_displayable_event(console) -> None:
@@ -1971,6 +1975,44 @@ def test_conversation_loads_with_an_unresponsive_runner(console, tmp_path: Path,
     assert _initial_events(page)[-1]["message"] == message
 
 
+
+def test_a_reloaded_chat_still_shows_the_messages_pi_holds_for_the_next_turn(
+    console, tmp_path: Path, monkeypatch
+) -> None:
+    app, runtime, _question = console
+    store = runtime.store
+    store.add_project(path=str(_checkout(tmp_path / "conversation_repo")))
+    made = create_agent(store, task="Find the shard 3 timeouts", mode="implementer")
+    session = "busy-agent"
+    store.register_activation(
+        activation_id=session, job_id=made["job_id"], role="implementer", task_ref="goal", tasking="Find timeouts"
+    )
+    # One send still in Firestorm's outbox, and two delivered while the agent worked: Pi holds them for the next turn, so
+    # they are in neither the outbox's queue nor the log. One says what the queued one says; it is its own send all the
+    # same. The long one comes as its start (a runner's preview); an older runner sends bare text.
+    store.queue_session_message(made["job_id"], session, "outbox-key", "Continue.", [])
+
+    async def snapshot():
+        return {
+            "last_sequence": 41,
+            "queued_prompts": [{"key": "paste-key", "text": "Also check shard 4, and", "truncated": True}, "Continue."],
+        }
+
+    monkeypatch.setattr(runtime, "runner_client", lambda _session_id: SimpleNamespace(snapshot=snapshot))
+    page = _get(app.conversation_view, made["url"], {}, conversation_id=made["conversation_id"]).body.decode()
+    assert _pending_sends(page) == [
+        {"key": "outbox-key", "text": "Continue.", "status": "queued"},
+        {"key": "paste-key", "text": "Also check shard 4, and", "status": "accepted", "held": True, "truncated": True},
+        {"key": None, "text": "Continue.", "status": "accepted", "held": True, "truncated": False},
+    ], "each send is drawn, though two say the same"
+    # Where the transcript ended as the queue was read: only an echo logged past it settles a held message.
+    latest = store.q.latest_event_seq(session_id=session).cursor
+    # and the runner's own sequence as it reported the queue: only a queue change journaled after it is newer.
+    assert f'const heldAfter={{"count": 0, "runner_sequence": 41, "segment": null, "seq": {latest}}};' in page
+    # The runner journals what Pi holds as it changes; that is no entry of the log.
+    store.append(session, made["job_id"], "pi_queue", {"command_ids": []})
+    assert all(item["type"] != "pi_queue" for item in store.console_events_page(session)["items"])
+
 def _arranged_gear(page: str) -> list[str]:
     """The page's gear groups in the order shell_nav.js puts them in the gear's sheet (tests/gear_order.mjs)."""
     groups = [
@@ -2365,7 +2407,16 @@ def test_session_counts_and_folds_pending_tools_during_replay_and_live_feed(cons
     session = "tool-count-session"
 
     async def snapshot():
-        return {"capabilities": ["cancel_tool_call"], "tool_timeouts": {"bash": 600}}
+        # Pi holds a message sent before the page was opened, for the agent's next turn.
+        return {
+            "capabilities": ["cancel_tool_call"],
+            "tool_timeouts": {"bash": 600},
+            "last_sequence": 100,
+            "queued_prompts": [
+                {"key": "held-paste", "text": "E   assert response.status == 200", "truncated": True},
+                {"key": None, "text": "Held from before the reload.", "truncated": False},
+            ],
+        }
 
     monkeypatch.setattr(runtime, "runner_client", lambda _session: SimpleNamespace(snapshot=snapshot))
     runtime.store.register_activation(
