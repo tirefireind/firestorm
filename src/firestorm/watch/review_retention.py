@@ -28,8 +28,8 @@ class RetentionPolicy:
         ref = target.get("attr", {}).get(RETENTION)
         if ref is None:
             bundle, ref = _default_module()
-        if bundle is None or ref.get("kind") != "function" or ref.get("label") not in bundle.manifest["modules"]:
-            raise FlowError("review_retention requires a bundled function")
+        if bundle is None or ref.get("kind") not in {"function", "graph_ref"} or ref.get("label") not in bundle.manifest["modules"]:
+            raise FlowError("review_retention requires a bundled decision")
         return cls(bundle, ref, target, revision)
 
     def evaluate(self, facts: dict[str, Any]) -> dict[str, Any]:

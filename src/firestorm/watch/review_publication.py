@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from copy import copy
 from functools import cache
 from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.manifest import Bundle, BundleError, digest, read
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import FlowError as PublicationError
+from firestorm.bundles.runtime import FlowHost
 from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
+from firestorm.plugins.protocol import Effect, HostAccess
+from firestorm.plugins.registry import PLUGINS
 from firestorm.statechart import DecisionTrace
 from firestorm.watch.review_continuation import ContinuationPolicy
 
@@ -60,8 +64,23 @@ class PublicationPolicy:
             "layer": bundle.manifest["modules"][reference["label"]],
         }
 
+    def post_effect(self, trace: DecisionTrace) -> Effect:
+        """Check that a post plan has a host binding, without using live authority."""
+        if self.reference.get("kind") == "graph_ref":
+            try:
+                return self.host.graph(self.reference).resolve_handoff(trace.path[-1], "post", "post_review")
+            except ValueError as exc:
+                raise PublicationError(str(exc)) from exc
+        return PLUGINS.effects["post_review"]
+
+    def bind_post(self, trace: DecisionTrace, forge: Any, **inputs: Any) -> Callable[[HostAccess], Any]:
+        effect = self.post_effect(trace)
+        if inputs.keys() != set(effect.signature.inputs):
+            raise PublicationError("post_review: effect inputs do not match its signature")
+        return lambda access: effect.run(access, forge, **inputs)
+
     def decide(self, phase: str, facts: dict[str, Any]) -> tuple[Any, DecisionTrace]:
-        outcome = self.host.call(self.reference, phase, facts)
+        outcome, path = self.host.evaluate(self.reference, phase, facts)
         definition = json.dumps(self.definition, sort_keys=True)
         action = phase
         if isinstance(outcome, dict):
@@ -72,7 +91,7 @@ class PublicationPolicy:
             PUBLICATION,
             digest(definition),
             definition,
-            (phase,),
+            tuple(path) or (phase,),
             "function",
             str(action)[:80],
             json.dumps({"version": 2, "facts": facts, "outcome": outcome, "policy": self.definition}, allow_nan=False),
@@ -96,14 +115,14 @@ def load(instance: Path, revision: str, watch_id: str) -> PublicationPolicy:
     try:
         bundle = read(instance / "bundles" / revision.removeprefix("sha256:"))
     except (OSError, BundleError) as exc:
-        raise FlowError(f"cannot load pinned review publication bundle {revision}: {exc}") from exc
+        raise PublicationError(f"cannot load pinned review publication bundle {revision}: {exc}") from exc
     if bundle.manifest_id != revision:
-        raise FlowError("review publication bundle does not match its recorded revision")
+        raise PublicationError("review publication bundle does not match its recorded revision")
     target = next(
         (flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch_id), None
     )
     if target is None:
-        raise FlowError(f"pinned review publication bundle has no target {watch_id}")
+        raise PublicationError(f"pinned review publication bundle has no target {watch_id}")
     return bind(bundle, target)
 
 
@@ -111,7 +130,7 @@ def load(instance: Path, revision: str, watch_id: str) -> PublicationPolicy:
 def compatibility_policy() -> PublicationPolicy:
     text = (DEFS / "review_publication.star").read_text()
     if digest(text) != _COMPAT_DIGEST:
-        raise FlowError("immutable review publication v1 module has changed")
+        raise PublicationError("immutable review publication v1 module has changed")
     return PublicationPolicy(
         Bundle({"modules": {_REFERENCE["label"]: _COMPAT_DIGEST}}, {_COMPAT_DIGEST: text}), _REFERENCE
     )

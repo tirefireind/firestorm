@@ -90,4 +90,10 @@ squash_request = _squash_request
 def director(pr):
     return step.done(turn = "director", action = "director", reason = "No automatic landing policy is bound")
 
-director_landing = storm.machine(name = "director_landing", entry = director, args = [Landing], decision = True)
+director_landing = storm.rule(
+    name = "director_landing",
+    entry = "director",
+    arguments = [storm.provider(record = Landing)],
+    graph = {"director": storm.node(director, storm.provider("dict"))},
+    decision = True,
+)

@@ -6,7 +6,8 @@ import pytest
 from firestorm.testing.scenario_log import assert_effects, replay
 from storm_modules.review import review_workflow
 from storm_modules.review_counterfactual import quiet_override
-from storm_modules.review_turn import review_status, scope, verdicts_at_head
+from storm_modules.review_status import review_status
+from storm_modules.review_turn import scope, verdicts_at_head
 
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import read, write

@@ -33,8 +33,9 @@ from firestorm.bundles.continuation_replay import (
     replay_review_intent,
 )
 from firestorm.bundles.follow import SupervisorFollow, conflict_phase
-from firestorm.bundles.manifest import Bundle, build_stormfile
+from firestorm.bundles.manifest import Bundle, build_stormfile, bundle_loader
 from firestorm.bundles.repair import bind_step, pinned_bundle
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import record
 from firestorm.connections import read_only
 from firestorm.plugins.forgejo import ForgejoPulls
@@ -131,6 +132,7 @@ def _decisions(
     by_target: dict[_DecisionKey, _Decision] = {}
     menders: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
+    graph_loader = bundle_loader(bundle)
     for name, target in targets.items():
         decisions = dict(target.get("decisions", {}))
         capability = adapter(target)
@@ -157,7 +159,8 @@ def _decisions(
             by_target[scope, name, STATUS] = continuation.status
             by_target[scope, name, VERDICTS] = continuation.verdicts
         for slot, reference in decisions.items():
-            if reference.get("kind") != "machine_ref":
+            kind = reference.get("kind")
+            if kind != "machine_ref" and not (kind == "graph_ref" and RuleGraph(reference, graph_loader).decision):
                 continue
             key = json.dumps(reference, sort_keys=True)
             if key not in compiled:

@@ -140,4 +140,10 @@ def assess(pull):
         return _effect("route_conflict", "Ask the recorded repair owner to resolve the conflict", approval = approval)
     return _notify(pull, git_conflict)
 
-auto_rebase_v1 = storm.machine(name = "auto_rebase_v1", entry = assess, args = [Replay], decision = True)
+auto_rebase_v1 = storm.rule(
+    name = "auto_rebase_v1",
+    entry = "assess",
+    arguments = [storm.provider(record = Replay)],
+    graph = {"assess": storm.node(assess, storm.provider("dict"))},
+    decision = True,
+)

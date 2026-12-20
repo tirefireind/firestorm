@@ -191,9 +191,9 @@ def test_runtime_policies_are_pinned_with_the_watched_targets() -> None:
     flows = _flows(bundle)
     assert flows["cl-prime"]["attachments"] == {"minion_ref": "mend", "rebase_ref": "rebase"}
     assert flows["cl-mend"]["attr"]["burnin"]["seconds"] == 3 * 86400
-    for flow in (flows["cl-review"], flows["cl-mend"]):
-        turn = flow["decisions"]["turn"]
-        assert turn["kind"] == "machine_ref"
+    for target, kind in (("cl-review", "graph_ref"), ("cl-mend", "machine_ref")):
+        turn = flows[target]["decisions"]["turn"]
+        assert turn["kind"] == kind
         assert bundle.manifest["modules"][turn["label"]] in bundle.layers
     assert bundle.manifest["prelude"] in bundle.layers
     assert "machine_prelude" not in bundle.manifest
@@ -257,6 +257,28 @@ chart = storm.machine(name = "chart", entry = decide, args = [storm.record()], d
     assert replayed.decide({})["reason"] == "saved rule layer: saved chart layer"
     host = FlowHost(saved)
     assert host.call({"kind": "function", "label": helper, "name": "reason"}) == "saved rule layer"
+
+    # Repeat from an independent copy, then change one layer at a time at the same labels.
+    ref = {"kind": "function", "label": module, "name": "decide"}
+    same_pin = FlowHost(Bundle(dict(saved.manifest), dict(saved.layers)))
+    assert same_pin.loader is host.loader
+    assert same_pin.call(ref, {})["reason"] == "saved rule layer: saved chart layer"
+    for layer_key, original, updated, expected in (
+        ("prelude", "saved rule layer", "new rule layer", "new rule layer: saved chart layer"),
+        ("machine_prelude", "saved chart layer", "new chart layer", "saved rule layer: new chart layer"),
+        ("modules", "return saved_reason", 'return "new helper"', "new helper: saved chart layer"),
+    ):
+        altered = Bundle(dict(saved.manifest), dict(saved.layers))
+        if layer_key == "modules":
+            altered.manifest["modules"] = dict(saved.manifest["modules"])
+            refs, key = altered.manifest["modules"], helper
+        else:
+            refs, key = altered.manifest, layer_key
+        text = altered.layers[refs[key]].replace(original, updated)
+        refs[key] = digest(text)
+        altered.layers[refs[key]] = text
+        assert FlowHost(altered).call(ref, {})["reason"] == expected
+        assert FlowHost(saved).call(ref, {})["reason"] == "saved rule layer: saved chart layer"
 
 
 def test_a_stormfile_can_pin_its_own_review_repair_policy(tmp_path: Path) -> None:
