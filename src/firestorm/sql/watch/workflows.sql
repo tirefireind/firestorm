@@ -44,7 +44,7 @@ CREATE TABLE workflow_effect (
     PRIMARY KEY (run_id, future_key)
 );
 
--- name: workflow-run-by-id?
+-- name: review-run-by-id?
 SELECT * FROM workflow_run
 WHERE id = :id;
 
@@ -77,7 +77,7 @@ WHERE watch_id = :watch_id AND pr = :pr AND state = 'posted'
 ORDER BY rowid DESC
 LIMIT 1;
 
--- name: insert-workflow-run!
+-- name: insert-review-run!
 INSERT OR IGNORE INTO workflow_run (
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, flow_key, supersession_group
 )
@@ -91,11 +91,11 @@ WHERE
     watch_id = :watch_id AND supersession_group = :supersession_group AND id <> :id
     AND state IN ('running', 'held');
 
--- name: finish-workflow-run!
+-- name: finish-review-run!
 UPDATE workflow_run SET state = :state, result_json = :result_json
 WHERE id = :id;
 
--- name: workflow-future?
+-- name: review-run-future?
 SELECT * FROM workflow_future
 WHERE activation_id = :activation_id;
 
@@ -116,15 +116,15 @@ ORDER BY c.attempt;
 SELECT * FROM workflow_effect
 WHERE run_id = :run_id;
 
--- name: workflow-effect?
+-- name: review-run-effect?
 SELECT * FROM workflow_effect
 WHERE run_id = :run_id AND future_key = :future_key;
 
--- name: insert-workflow-effect!
+-- name: insert-review-run-effect!
 INSERT OR IGNORE INTO workflow_effect (run_id, future_key, request_hash, expires_at)
 VALUES (:run_id, :future_key, :request_hash, :expires_at);
 
--- name: insert-workflow-future!
+-- name: insert-review-run-future!
 INSERT INTO workflow_future (run_id, future_key, request_hash, activation_id)
 VALUES (:run_id, :future_key, :request_hash, :activation_id);
 
@@ -143,7 +143,7 @@ ORDER BY c.attempt;
 UPDATE workflow_run SET state = 'stale'
 WHERE watch_id = :watch_id AND pr = :pr AND state = 'failed' AND manifest_id <> :manifest_id;
 
--- name: retry-workflow-run!
+-- name: retry-review-run!
 UPDATE workflow_run SET state = 'stale'
 WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld', 'dry_run');
 

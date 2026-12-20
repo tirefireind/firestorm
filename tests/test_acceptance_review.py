@@ -620,7 +620,7 @@ def tier(pr):
     live_pull = rig.forgejo.pull
     monkeypatch.setattr(rig.forgejo, "pull", lambda n: replace(live_pull(n), labels=("strict-review",)))
     _tick(rig, watch, 100)
-    final = rig.dispatch.watches.q.workflow_run_by_id(id=run.id)
+    final = rig.dispatch.watches.q.review_run_by_id(id=run.id)
     assert final.state == "stale"
     assert json.loads(final.result_json)["acceptance_live"] is False
     assert len(rig.forgejo.posted) == int(receipt_exists)
@@ -754,7 +754,7 @@ def test_running_acceptance_panel_restarts_on_an_equivalent_technical_patch(tmp_
     _tick(rig, watch, 12)
     assert set(rig.runners.interrupted) == set(rig.runners.stopped) == set(old)
     assert not rig.forgejo.posted
-    assert rig.dispatch.watches.q.workflow_run_by_id(id=run.id).state == "stale"
+    assert rig.dispatch.watches.q.review_run_by_id(id=run.id).state == "stale"
 
     rig.forgejo.pulls[pr.number] = replace(moved, draft=False)
     _tick(rig, watch, 18)

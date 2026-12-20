@@ -246,7 +246,7 @@ def review_base_matches(
     *, repo_key: str, equivalent_heads: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
     """Native verdicts have no Firestorm snapshot; known publications must still apply."""
-    if (run_id := workflow_publication_id(review)) and (run := cases.q.workflow_run_by_id(id=run_id)):
+    if (run_id := workflow_publication_id(review)) and (run := cases.q.review_run_by_id(id=run_id)):
         if (run.pr, run.head_sha) == (pr.number, review.commit_id):
             event = json.loads(run.event_json)
             if event.get("pr", {}).get("base_repo") in (None, pr.base_repo):
