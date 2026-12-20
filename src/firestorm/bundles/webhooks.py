@@ -1,4 +1,4 @@
-"""Bind ingress declarations to a single project and a pinned Starlark flow."""
+"""Bind ingress declarations to a single project and a pinned Starlark rule."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.manifest import Bundle, BundleError, read
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, valid_key
 from firestorm.plugins.agent import HOST_ONLY_ENV
+from firestorm.plugins.protocol import HostAccess
 
 _SECRET = re.compile(r"<SECRET:(env:[A-Za-z_][A-Za-z0-9_]*|1password:op://[^>\r\n]+)>")
 
@@ -38,7 +40,7 @@ def bind_webhook(target: dict[str, Any], trigger: dict[str, Any], manifest_id: s
     if not target.get("implementation") or any(
         target.get(field) for field in ("adapter", "template", "roles", "resources", "attachments", "actions")
     ):
-        raise ValueError("a webhook requires a completion-only flow implementation, not an adapter or actor")
+        raise ValueError("a webhook requires a completion-only rule implementation, not an adapter or actor")
     if target.get("param_bindings"):
         raise ValueError("webhook targets do not have a runtime parameter store")
     source = trigger["source"]
@@ -53,6 +55,36 @@ def bind_webhook(target: dict[str, Any], trigger: dict[str, Any], manifest_id: s
     if match is None or match[1].removeprefix("env:") in HOST_ONLY_ENV:
         raise ValueError("a webhook credential needs a dedicated env_secret or onepassword reference")
     return WebhookBinding(project, forge, name, manifest_id, match[1].removeprefix("1password:"), verify)
+
+
+_HINT_ACTIONS = frozenset({"trigger_watch", "wake_pr_owner"})
+_INGRESS_ACCESS = HostAccess(frozenset({"queue_ingress_hint"}), holds=lambda _: False)
+
+
+def check_webhook_graph(graph: RuleGraph) -> None:
+    """Ingress has only local hint authority, even on branches the delivery won't take."""
+    if graph.arity != 2:
+        raise ValueError(f"{graph.name}: a webhook graph takes the signed event and bound attributes")
+    graph.analysis.check(_INGRESS_ACCESS)
+
+
+def evaluate_webhook_graph(
+    graph: RuleGraph,
+    event: dict[str, Any],
+    attrs: dict[str, Any],
+) -> tuple[Any, list[dict[str, Any]]]:
+    check_webhook_graph(graph)
+    plan, path = graph.evaluate([event, attrs], [])  # Receipt JSON is data, never a Starlark record.
+    if not isinstance(plan, dict) or plan.keys() != {"completion", "hints"} or not isinstance(plan["hints"], list):
+        raise ValueError("a webhook graph must return one completion and a list of hints")
+    for hint in plan["hints"]:
+        action = hint.get("action") if isinstance(hint, dict) else None
+        if not isinstance(action, str) or action not in _HINT_ACTIONS:
+            raise ValueError("a webhook graph can return only watch hints")
+        handoff = graph.resolve_handoff(path[-1], action, f"ingress_{action}")
+        if hint.keys() - {"action"} != set(handoff.signature.inputs):
+            raise ValueError(f"a webhook graph returned invalid fields for {action}")
+    return plan["completion"], plan["hints"]
 
 
 def read_pinned_bundle(instance: Path, manifest_id: str) -> Bundle:

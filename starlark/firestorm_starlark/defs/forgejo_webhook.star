@@ -59,29 +59,53 @@ def _wake_kind(wire, event, payload, run):
     return None
 
 
-def receive_forgejo(ctx):
-    event = ctx.event
+def _ignore(reason):
+    return {"completion": {"ignored": reason}, "hints": []}
+
+
+def _receive_forgejo(event, attrs):
     headers = event["headers"]
     wire = headers.get("x-forgejo-event") or headers.get("x-gitea-event") or ""
     name = _event_name(wire)
     payload = _map(event["payload"])
     if name not in _EVENTS:
-        ctx.actions.done({"ignored": "unsupported event"})
-        return
+        return _ignore("unsupported event")
     run = _map(payload.get("run")) if name in ["action_run_job", "workflow_run"] else {}
     repo = _map(run.get("repository") if run else payload.get("repository"))
     url = repo.get("html_url")
     if repo.get("full_name") != event["project"] or type(url) != "string" or url.rstrip("/") != event["forge"] + "/" + event["project"]:
-        ctx.actions.done({"ignored": "signed repository does not match the bound project"})
-        return
+        return _ignore("signed repository does not match the bound project")
     context = payload.get("context")
     if name == "status" and type(context) == "string" and context.startswith("firestorm/"):
-        ctx.actions.done({"ignored": "Firestorm projection"})
-        return
+        return _ignore("Firestorm projection")
     pr = _pr(name, payload, run)
     wake = _wake_kind(wire, name, payload, run)
-    if wake:
-        ctx.actions.wake_pr_owner(ctx.attr.watch, wake, pr = pr)
-    else:
-        ctx.actions.trigger_watch(ctx.attr.watch, retry = [pr] if pr != None else [])
-    ctx.actions.done({"event": name, "pr": pr, "wake": wake})
+    watch = attrs["watch"]
+    hint = {"action": "wake_pr_owner", "watch": watch, "event_kind": wake, "pr": pr} if wake else {
+        "action": "trigger_watch",
+        "watch": watch,
+        "retry": [pr] if pr != None else [],
+    }
+    return {"completion": {"event": name, "pr": pr, "wake": wake}, "hints": [hint]}
+
+
+_Dict = storm.provider("dict")
+
+receive_forgejo = storm.rule(
+    name = "receive_forgejo",
+    arguments = [_Dict, _Dict],
+    graph = {
+        "run": storm.node(_receive_forgejo, _Dict, handoffs = {
+            "trigger_watch": "trigger_watch",
+            "wake_pr_owner": "wake_pr_owner",
+        }),
+        "trigger_watch": storm.effect("ingress_trigger_watch"),
+        "wake_pr_owner": storm.effect("ingress_wake_pr_owner"),
+    },
+)
+
+forgejo_receiver = storm.rule(
+    name = "forgejo_receiver",
+    implementation = storm.graph_ref("@firestorm//defs:forgejo_webhook.star", "receive_forgejo"),
+    attrs = {"repo": attr.repo(), "watch": attr.string()},
+)

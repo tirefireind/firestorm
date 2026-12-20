@@ -370,7 +370,7 @@ def flow_rule(
     entries = list(resources.items()) + [("implementation", implementation), ("key", key), ("supersedes", supersedes)]
     for field, reference in entries:
         if reference != None and _kind_of(reference) != "function" and not (
-                field in ["key", "supersedes"] and _kind_of(reference) == "graph_ref"):
+                field in ["implementation", "key", "supersedes"] and _kind_of(reference) == "graph_ref"):
             fail("%s: invalid %s reference" % (rule, field))
     for field, reference in decisions.items():
         if _kind_of(reference) not in ["function", "machine_ref", "graph_ref"]:
