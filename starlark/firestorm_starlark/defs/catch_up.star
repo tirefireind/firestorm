@@ -73,5 +73,12 @@ def assess(topic):
         return step.classical(turn = "author", action = "publish", reason = "Fresh reviews and checks still warrant the prepared topic replay")
     return step.classical(turn = "author", action = "rebase", reason = "Retry failing checks on the newer base")
 
-# The versioned name opts into the phased host protocol at the catch_up slot.
-catch_up_v2 = storm.machine(name = "catch_up_v2", entry = assess, args = [Topic], decision = True)
+# Keep the phased host protocol and its single Topic input. The host feeds each
+# phase back in after the corresponding observation or leased Git operation.
+catch_up_v2 = storm.rule(
+    name = "catch_up_v2",
+    entry = "assess",
+    arguments = [storm.provider(record = Topic)],
+    graph = {"assess": storm.node(assess, storm.provider("dict"))},
+    decision = True,
+)

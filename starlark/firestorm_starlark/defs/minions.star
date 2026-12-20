@@ -240,7 +240,7 @@ prime = storm.rule(
     attachments = {"minion_ref": "mend", "rebase_ref": "rebase"},
     template = True,
     decisions = {
-        "catch_up": storm.machine_ref("@firestorm//defs:catch_up.star", "catch_up_v2"),
+        "catch_up": storm.graph_ref("@firestorm//defs:catch_up.star", "catch_up_v2"),
         "follow": storm.graph_ref("@firestorm//defs:supervision.star", "follow"),
         "prime_event_ambient": storm.graph_ref("@firestorm//defs:supervision.star", "prime_event_ambient"),
     },

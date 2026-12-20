@@ -20,8 +20,8 @@ GREEN = ["success", "Technical review, acceptance (if present), and repository C
 BASE_CONFLICT = ["pending", "Pull request conflicts with its base"]
 
 
-def ref(fn, *, machine=None):
-    return {"kind": "machine_ref" if machine else "function", "label": fn.label, "name": machine or fn.name}
+def ref(fn):
+    return {"kind": "function", "label": fn.label, "name": fn.name}
 
 
 @pytest.fixture
@@ -186,7 +186,9 @@ def test_07_base_only_trunk_advance_revokes_ready(continuation):
 
 @pytest.fixture
 def catch_up(pin):
-    chart = applied_chart(pin(topic_catch_up), ref(topic_catch_up, machine="catch_up_v2"))
+    chart = applied_chart(
+        pin(topic_catch_up), {"kind": "graph_ref", "label": topic_catch_up.label, "name": "catch_up_v2"},
+    )
     job = "sv-andromalius-97a5"
     topic = f"arrdem/{job}-49-topic"
     facts = {

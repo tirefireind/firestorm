@@ -102,5 +102,5 @@ Set `auto_rebase_bases = ["integration"]` (a subset of `auto_merge_bases`) to le
 
 Opt specific prime jobs into `catch_up_jobs = ["job-id"]` alongside `rebase_ref` (and provision the reserved `firestorm:catch-up` label in Forgejo + reviewer `hold_labels`) to replay approved PRs with failing CI on an older base:
 
-- `decisions["catch_up"]` supports a pinned `catch_up_v2` machine tracing four phases: `scope` (`observe`), `settled` (`rebase`), `publication` (`publish`), and `result` (`follow` / `next_sweep`).
+- `decisions["catch_up"]` pins the `catch_up_v2` rule graph. It keeps the same four phases as the older machine pin: `scope` (`observe`), `settled` (`rebase`), `publication` (`publish`), and `result` (`follow` / `next_sweep`).
 - The host independently enforces `catch_up_jobs`, same-repo ownership, protected/shared-ref exclusions, holds, clean merge-tree equivalence, and head leases. Approval and CI never carry to the rebased head.

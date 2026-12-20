@@ -30,7 +30,7 @@ from firestorm.watch.mend_policy import MEND_BRANCH_PREFIX
 from firestorm.watch.source_binding import SOURCE_BY_TRIGGER
 from firestorm.watch.source_binding import bind_event_source as bind_event_source
 
-# This reserved machine name opts the catch_up slot into the phased host protocol.
+# This reserved export opts the catch_up slot into the phased host protocol.
 CATCH_UP_V2 = "catch_up_v2"
 
 _SAMPLING_REF = "watchdog_ref"
@@ -744,7 +744,7 @@ def standing_job_settings(
 
 
 def applied_chart(bundle: Bundle, reference: dict[str, str]) -> StateChart:
-    """Compile one of the bundle's verified machines from its pinned source and libraries."""
+    """Compile a pinned decision graph or historical machine with its saved libraries."""
     label, name = function_parts(reference)
     sources = {key: bundle.layers[layer] for key, layer in bundle.manifest["modules"].items()}
     return StateChart.from_source(
