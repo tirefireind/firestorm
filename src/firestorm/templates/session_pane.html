@@ -65,6 +65,7 @@ const pane = document.querySelector('#session-pane');
 const box=pane.querySelector('#events'), jump=pane.querySelector('#jump-bottom'), loadEarlier=pane.querySelector('#load-earlier');
 const threshold=32, nearBottom=()=>box.scrollHeight-box.scrollTop-box.clientHeight<=threshold;
 let liveBubble=null,liveText='',initializing=true,feedConnected=false;
+const liveTools=new Map(),nativeToolArgs=new Map();
 let archived={{ archived|tojson }};
 let displayedActivity={{ session_pane.activity|tojson }};
 const liveState=pane.querySelector('#live-state');
@@ -551,10 +552,15 @@ function pendingToolRow(id,item){
  const line=document.createElement('div');line.className='log-summary-row live-call';line.dataset.toolCallId=id;
  const fold=collapsedEvent(pendingToolLabel(item),'Loading arguments…');fold.className='live-call-fold';
  const [label,output]=fold.children;
+ const liveOutput=document.createElement('pre');
+ liveOutput.textContent=liveTools.get(id)||'';liveOutput.hidden=!liveOutput.textContent;
+ fold.append(liveOutput);
  let loading=false,loaded=false;
  // Point-read the start on demand: it can predate this transcript page or exceed the feed's size limit.
  fold.addEventListener('toggle',async()=>{
    if(!fold.open||loaded||loading||item.retired)return;
+   if(nativeToolArgs.has(id)){output.textContent=nativeToolArgs.get(id);loaded=true;return}
+   if(nativeActive){output.textContent='Waiting for committed tool arguments…';return}
    loading=true;output.textContent='Loading arguments…';
    try{
      const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events/${item.seq}`);
@@ -572,7 +578,7 @@ function pendingToolRow(id,item){
    button=document.createElement('button');button.type='button';
    button.addEventListener('click',()=>cancelPendingTool(id));line.append(button);
  }
- Object.assign(item,{line,fold,label,button});
+ Object.assign(item,{line,fold,label,button,liveOutput,output});
 }
 function renderToolActivity(){
  for(const [id,item] of pendingToolCalls){
@@ -685,7 +691,7 @@ function markFocused(seq){box.querySelectorAll('.permalinked').forEach(node=>nod
 function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body,{typed:role!=='assistant'});renderAttachments(body,attachments);return node}
 function renderAttachments(parent,attachments){
   for(const item of attachments||[]){
-    if(!item.url)continue;
+    if(!item.url){const chip=document.createElement('span');chip.className='attachment file-chip';chip.textContent=item.name||'Attachment';parent.append(chip);continue}
     const link=document.createElement('a'),caption=document.createElement('span');
     link.href=item.url;link.className='attachment';
     if(item.mime_type?.startsWith('image/')){
@@ -741,6 +747,7 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
    if(e.status!=='rejected')[...pendingSends.children].find(item=>item.dataset.key===e.command_id)?.remove();
  }
  if(e.type==='message_start'&&role==='assistant')return;
+ if(e.native_summary&&['tool_execution_end','activation_prompt','owner_message'].includes(e.type))return;
  if(e.type==='firestorm_notice_echo'||(role==='custom'&&m?.customType==='firestorm_notice'))return;
  if(e.type==='message_update'){const delta=e.assistantMessageEvent?.delta;if(!archived&&before===null&&e.assistantMessageEvent?.type==='text_delta'&&delta){startLiveBubble();if(liveText.length<65536)liveText+=delta.slice(0,65536-liveText.length);liveBubble.querySelector('.content').textContent=liveText}return}
  if(before===null&&(e.type==='message_end'&&role==='assistant'||e.type==='agent_settled'||e.type==='pi_process_exited'))clearLiveBubble();
@@ -750,6 +757,14 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
      const failed=m?.stopReason==='error',body=failed?(m.errorMessage||messageText(e.message)||'Pi reported a model error.'):messageText(e.message);
      if(body)node=chatMessage('assistant',body,failed,e.attachments,e);
      const calls=Array.isArray(m?.content)?m.content.filter(part=>part?.type==='toolCall'):[];
+     if(typeof e.seq==='string')for(const call of calls){
+       if(!call.id)continue;
+       const args=JSON.stringify(call.arguments||call.args||{},null,2);
+       if(nativeToolArgs.size>=512)nativeToolArgs.delete(nativeToolArgs.keys().next().value);
+       nativeToolArgs.set(call.id,args);
+       const pending=pendingToolCalls.get(call.id);
+       if(pending?.fold?.open)pending.output.textContent=args;
+     }
      if(calls.length){const names=calls.map(part=>part.name||part.toolName||'tool');const detail=calls.map(part=>`${part.name||part.toolName||'tool'}\n${JSON.stringify(part.arguments||part.args||{},null,2)}`).join('\n\n');const tools=collapsedEvent(`Agent used ${names.join(', ')}`,detail);insertLogEntry(tools,before)}
    }else if(role==='toolResult'){node=collapsedEvent(`${m?.toolName||'Tool'} output${m?.isError?' · error':''}`,messageText(e.message));noteOutcome(m?.toolCallId,messageText(e.message),m?.isError)}
    else node=collapsedEvent(`${role||'Session'} message`,messageText(e.message));
@@ -767,6 +782,7 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
  if((e.original_type||e.type)==='tool_execution_end')noteOutcome(e.toolCallId,e.type==='large_event'?`${e.preview||''}…`:messageText(e.result),e.isError);
  if(node&&(e.original_type||e.type)==='tool_execution_start'){toolCalls.set(node,{id:e.toolCallId,name:e.toolName,args:e.args??e.arguments?JSON.stringify(e.args??e.arguments,null,2):''});if(e.toolCallId)callStarts.set(e.toolCallId,node)}
  if(node){if(e.seq)node.id=`event-${e.seq}`;insertLogEntry(node,before,(e.original_type||e.type)==='tool_execution_start')}}
+let nativeActive={{ session_pane.native_transcript|default(false)|tojson }};
 const initialEvents=JSON.parse(pane.querySelector('#initial-events').textContent);
 initialEvents.forEach(e=>appendEvent(e));initializing=false;
 for(const queued of {{ session_pane.queued_sends|tojson }})ghostSend(queued.text||'Attached files','queued',queued.key,queued.text);
@@ -778,11 +794,11 @@ async function loadHistory(openAtBottom=false){
  loadEarlier.textContent='Loading earlier events…';
  try{
    while(oldest!==null){
-     const response=await fetch({{ session_pane.history_url|tojson }}+`?before=${oldest}`);
+     const response=await fetch({{ session_pane.history_url|tojson }}+`?before=${encodeURIComponent(oldest)}`);
      if(!response.ok)throw new Error('history unavailable');
      const page=await response.json();
      const next=page.next_before;
-     if(page.has_earlier&&(!Number.isInteger(next)||next<1||next>=oldest))throw new Error('history cursor did not advance');
+     if(page.has_earlier&&(next===null||next===oldest||typeof next==='number'&&typeof oldest==='number'&&next>=oldest))throw new Error('history cursor did not advance');
      oldest=page.has_earlier?next:null;
      // Only an exhausted scan window can be empty with more raw history. Keep searching.
      if(!page.items.length&&oldest!==null)continue;
@@ -809,25 +825,39 @@ box.addEventListener('scroll',updateJump,{passive:true});
 const atTop=()=>box.scrollTop<=threshold&&!loadEarlier.hidden&&!loadEarlier.disabled;
 box.addEventListener('scroll',()=>{const rising=box.scrollTop<lastTop;lastTop=box.scrollTop;if(rising&&atTop())loadEarlier.click()},{passive:true});
 box.addEventListener('wheel',event=>{if(event.deltaY<0&&atTop())loadEarlier.click()},{passive:true});
-// Sequence numbers are global: the newest rendered row is a valid cutoff even if it belongs
-// to an earlier activation. If no rows were rendered, resume from the newest raw sequence.
-let last=initialEvents.at(-1)?.seq??{{ session_pane.latest_seq }};
+// The operational and native cursors advance independently on the same socket.
+let last={{ session_pane.latest_seq }},lastNative={{ session_pane.latest_native|default(0) }};
 function appendNewEvent(event){
- const seq=Number(event.seq);
- if(!Number.isInteger(seq)||seq<=last)return;
- appendEvent(event);
- last=seq;
+ if(typeof event.seq==='string'&&event.seq.startsWith('pi:')){
+   const seq=Number(event.seq.split(':').at(-1));
+   if(!Number.isSafeInteger(seq)||seq<=lastNative)return;
+   nativeActive=true;appendEvent(event);lastNative=seq;
+ }else if(Number.isInteger(event.seq)&&event.seq>last){
+   observeToolEvent(event);appendEvent(event);last=event.seq;
+ }
+}
+function showLiveTranscript(frames){
+ const text=frames.find(frame=>frame.key==='assistant')?.text;
+ if(text){startLiveBubble();liveText=text;liveBubble.querySelector('.content').textContent=text}
+ else clearLiveBubble();
+ liveTools.clear();
+ for(const frame of frames)if(frame.key.startsWith('tool:'))liveTools.set(frame.key.slice(5),frame.text);
+ for(const [id,item] of pendingToolCalls)if(item.liveOutput){
+   item.liveOutput.textContent=liveTools.get(id)||'';item.liveOutput.hidden=!item.liveOutput.textContent;
+ }
 }
 {% if not archived %}
-const sessionFeed=liveFeed(()=>`/ws/sessions/{{ session_pane.session['id']|urlencode }}?after=${last}`,{
+const sessionFeed=liveFeed(()=>`/ws/sessions/{{ session_pane.session['id']|urlencode }}?after=${last}&native_after=${lastNative}`,{
  state:name=>{
   feedConnected=name==='live';
   if(archived&&!feedConnected)sessionFeed?.close();
+  if(!feedConnected)withLogScroll(()=>showLiveTranscript([]));
   renderLiveState();
  },
  message:event=>{
-  if(Number(event.seq)<=last)return;
-  withLogScroll(()=>{observeToolEvent(event);appendNewEvent(event)});
+  if(event.type==='transcript_cursor'){nativeActive=true;lastNative=Math.max(lastNative,event.native_after);return}
+  if(event.type==='live_transcript'){if(!archived)withLogScroll(()=>showLiveTranscript(event.frames));return}
+  withLogScroll(()=>appendNewEvent(event));
   if(!archived&&(event.type==='agent_settled'||event.type==='chat_model_changed'||event.type==='compaction_end'||event.type==='message_end'&&event.message?.role==='assistant'))setTimeout(refreshContextUsage,500);
  },
 });
@@ -841,10 +871,11 @@ async function catchUpArchivedTranscript(){
   // The socket might have missed the whole tail, or overlapped this read. Both use the same sequence cursor.
   let more;
   do{
-   const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events?after=${last}`,{cache:'no-store'});
+   const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events?after=${last}${nativeActive?`&native_after=${lastNative}`:''}`,{cache:'no-store'});
    if(!response.ok)throw new Error('transcript unavailable');
    const page=await response.json();
    withLogScroll(()=>{for(const event of page.items)appendNewEvent(event)});
+   if(Number.isSafeInteger(page.native_after))lastNative=Math.max(lastNative,page.native_after);
    more=page.has_more;
   }while(more);
   archiveStatus.textContent='Archived session. This conversation is read-only.';

@@ -39,9 +39,9 @@ class DriverClient:
     def __init__(self, driver_socket: Path) -> None:
         self.driver_socket = driver_socket
 
-    async def _request(self, socket_path: Path, request: dict[str, Any]) -> dict[str, Any]:
+    async def _request(self, socket_path: Path, request: dict[str, Any], *, limit: int = 65536) -> dict[str, Any]:
         try:
-            reader, writer = await asyncio.open_unix_connection(socket_path)
+            reader, writer = await asyncio.open_unix_connection(socket_path, limit=limit)
         except OSError as exc:
             if request.get("operation") == _CAUSAL_MAILBOX_OPERATION:
                 raise RunnerNotConnected(exc.errno, exc.strerror, exc.filename) from exc
@@ -159,6 +159,10 @@ class RunnerClient(DriverClient):
         if not result.get("ok"):
             raise RuntimeError(result.get("error", "runner snapshot failed"))
         return result["snapshot"]
+
+    async def live_transcript(self) -> dict[str, Any]:
+        # Pre-upgrade hosts answer with unsupported operation; their journal remains readable.
+        return await self._request(self.control_socket, {"operation": "live_transcript"}, limit=512 << 10)
 
     async def commands(self) -> list[Command] | None:
         result = await self._request(self.control_socket, {"operation": "commands"})

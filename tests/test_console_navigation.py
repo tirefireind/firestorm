@@ -29,10 +29,15 @@ from firestorm.app import Runtime
 from firestorm.archive import archived_work
 from firestorm.chat_models import PiModelCatalog
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.events_view import EventFilters, read_events
 from firestorm.flow_page import working_refs
+from firestorm.lookout import build_lookout
 from firestorm.mailbox_host import MailboxHost
 from firestorm.navigation import navigation
 from firestorm.projects import forge_of
+from firestorm.runtime.boot_identity import write_birth_marker
+from firestorm.runtime.journal import EventJournal
+from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import HISTORY_SCAN_CAP, Store
 from firestorm.watch import commands, cross_storm
 from firestorm.watch.commands import create_agent, create_supervisor, job_settings
@@ -2587,3 +2592,278 @@ def test_storms_page_states_dispatch_managed_storms_from_their_rows(console) -> 
     assert rows["Live storm"] == "running"
     assert rows["Quiet storm"] == "idle"
     assert rows["Held storm"] == "paused"
+
+
+def _native_line(path: Path, entry: dict) -> int:
+    with path.open("ab") as file:
+        file.write(json.dumps(entry).encode() + b"\n")
+        return file.tell()
+
+
+def _native_message(text: str) -> dict:
+    return {
+        "type": "message",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+    }
+
+
+def test_native_slices_fence_shared_transcript_and_preserve_legacy_reads(console, tmp_path):
+    app, runtime, _ = console
+    store = runtime.store
+    native = tmp_path / "timestamp_pi-id.jsonl"
+    _native_line(native, {"type": "session", "version": 3, "id": "pi-id"})
+    for i in range(30):
+        _native_line(native, _native_message(f"older body {i}"))
+    split = _native_line(native, _native_message("first activation"))
+    end = _native_line(native, _native_message("resumed activation"))
+
+    def register(sid, start):
+        return {
+            "type": "runner_ready",
+            "activation_id": sid,
+            "sequence": 1,
+            "transcript": {"path": str(native), "native_session_id": "pi-id", "start_offset": start},
+        }
+
+    # An old web stored runner_ready as an ordinary journal event. The new reader
+    # recovers the boundary without needing to rewind the operational cursor.
+    first = "buer-001"
+    store.append(first, "demo-job", "runner_ready", register(first, 0))
+    runtime.prepare_transcript([first])
+    for sid in ("resume", "old-host"):
+        store.register_activation(
+            activation_id=sid, job_id="demo-job", role="supervisor", task_ref="goal:demo-job", tasking=sid
+        )
+    assert store.append_runner_event("resume", register("resume", split))
+    assert not store.append_runner_event("resume", register("resume", split))
+    store.append_runner_event(
+        "resume", {"type": "runner_stopped", "activation_id": "resume", "sequence": 2, "transcript_end_offset": end}
+    )
+    _native_line(native, _native_message("a later writer"))
+    store.append(first, "demo-job", "message_end", {"message": {"role": "assistant", "content": "mirror"}})
+    store.append("old-host", "demo-job", "message_end", {"message": {"role": "assistant", "content": "legacy"}})
+
+    def read(sid, **query):
+        return json.loads(_get(app.session_events, f"/api/sessions/{sid}/events", query, session_id=sid).body)
+
+    older, newer = read(first), read("resume")
+    assert "first activation" in str(older) and "resumed activation" not in str(older) and "mirror" not in str(older)
+    assert "resumed activation" in str(newer) and "first activation" not in str(newer)
+    assert "a later writer" not in str(newer)
+    assert older["has_earlier"]
+    earlier = read(first, before=older["next_before"])
+    assert "older body 0" in str(earlier) and "first activation" not in str(earlier)
+    assert "legacy" in str(read("old-host"))
+    assert str(read("resume", after="0", native_after="0")["items"]).count("resumed activation") == 1
+    key = next(item["seq"] for item in newer["items"] if item["type"] == "message_end")
+    assert _get(app.session_event_detail, "/detail", {}, session_id=first, seq=key).status_code == 404
+    assert _get(app.session_event_detail, "/detail", {}, session_id="resume", seq=key).status_code == 200
+
+    # MCP uses the same slice/point cursor rather than looking up mirrored bodies.
+    lookout = build_lookout(lambda: runtime)
+    mcp = asyncio.run(lookout._tool_manager.call_tool("transcript", {"session_id": "resume", "after": None}))
+    assert [item["text"] for item in mcp["items"]] == ["resumed activation"]
+    assert mcp["next_after"] == key
+
+
+def test_startup_does_not_visit_archives_but_targeted_read_drains_legacy(console, tmp_path, monkeypatch):
+    app, runtime, _ = console
+    roots = tmp_path / "activations"
+    runtime.runner_root = roots
+    sid = "old-offline"
+    runtime.store.register_activation(
+        activation_id=sid, job_id="demo-job", role="supervisor", task_ref="goal:demo-job", tasking="Old"
+    )
+    with runtime.store.db:
+        runtime.store.db.execute("UPDATE agent_session SET status = 'archived' WHERE id = ?", (sid,))
+    journal = EventJournal(roots / sid / "events.jsonl", sid)
+    journal.append({"type": "message_end", "message": {"role": "assistant", "content": "not yet drained"}})
+    original = runtime._replay_runner_journal
+    visited = []
+
+    def drain(session_id):
+        visited.append(session_id)
+        original(session_id)
+
+    monkeypatch.setattr(runtime, "_replay_runner_journal", drain)
+    asyncio.run(runtime._reconcile_runners())
+    assert visited == ["buer-001"]
+    assert runtime.store.session(sid)["runner_cursor"] == 0
+    page = _get(app.session_events, "/history", {}, session_id=sid)
+    assert b"not yet drained" in page.body
+    assert visited == ["buer-001", sid]
+
+
+@pytest.mark.parametrize("exit_mode", ["managed", "orphan", "legacy"])
+def test_archive_drains_observed_runner_through_exit(console, tmp_path, monkeypatch, exit_mode):
+    _, runtime, _ = console
+    sid = "buer-001"
+    roots = tmp_path / "activations"
+    runtime.runner_root = roots
+    journal = EventJournal(roots / sid / "events.jsonl", sid)
+    started = journal.append({"type": "runner_started"})
+    exited = False
+    if exit_mode != "legacy":
+        # Use the current driver layout for managed runners, and the in-place
+        # birth marker for an orphan left behind by an older dispatcher.
+        driver = tmp_path / "driver" / sid if exit_mode == "managed" else roots / sid
+        driver.mkdir(parents=True, exist_ok=True)
+        write_birth_marker(driver / "birth.json", activation_id=sid, runner_sequence=started["sequence"])
+        monkeypatch.setattr(app_module, "runner_pid_absent", lambda pid: exited)
+
+    asyncio.run(runtime._reconcile_runners())
+    with runtime.store.db:
+        runtime.store.db.execute("UPDATE agent_session SET status = 'archived' WHERE id = ?", (sid,))
+    # There are no sockets to reconnect to, but the producer hasn't exited.
+    asyncio.run(runtime._reconcile_runners())
+    assert runtime.store.session(sid)["runner_cursor"] == started["sequence"]
+    assert runtime._retiring_runners == {sid}
+
+    reply = journal.append({"type": "message_end", "message": {"role": "assistant", "usage": {"output": 19}}})
+    if exit_mode == "legacy":
+        journal.append({"type": "runner_stopped"})
+    elif exit_mode == "managed":
+        # Even on graceful shutdown the usage may arrive in a separate tick
+        # from the stop record, without a pane or MCP consumer opening history.
+        asyncio.run(runtime._reconcile_runners())
+        assert runtime.store.session(sid)["runner_cursor"] == reply["sequence"]
+        assert runtime._retiring_runners == {sid}
+        journal.append({"type": "runner_stopped"})
+        asyncio.run(runtime._reconcile_runners())
+        assert runtime._retiring_runners == {sid}
+    last_sequence = journal.sequence
+    exited = True  # A killed orphan may never write runner_stopped.
+    asyncio.run(runtime._reconcile_runners())
+    assert runtime.store.session(sid)["runner_cursor"] == last_sequence
+    assert not runtime._retiring_runners
+    assert sid not in runtime.journal_stamps
+    calls = runtime.store.uq.model_calls_for_activation(activation_id=sid).fetchall()
+    assert [call.output_tokens for call in calls] == [19]
+    feed = read_events(runtime.store, None, EventFilters(job_id="demo-job"))["events"]
+    sources = [event["source"] for event in feed if event["session_id"] == sid]
+    assert sources.count("runner_stopped") == int(exit_mode != "orphan")
+    assert "message_end" not in sources
+
+    def unexpected_replay(*_, **__):
+        pytest.fail("a drained retired runner should not be rediscovered")
+
+    monkeypatch.setattr(runtime, "_replay_runner_journal", unexpected_replay)
+    asyncio.run(runtime._reconcile_runners())
+
+
+@pytest.mark.parametrize("commit_before_final_delta", [True, False], ids=["late-delta", "late-append"])
+def test_native_ws_restart_hands_off_racing_commit_without_replaying_live_frame(
+    console, tmp_path, monkeypatch, commit_before_final_delta
+):
+    app, runtime, _ = console
+    sid = "buer-001"
+    native = tmp_path / "timestamp_pi-id.jsonl"
+    _native_line(native, {"type": "session", "version": 3, "id": "pi-id"})
+    offset = _native_line(native, _native_message("committed before restart"))
+    runtime.store.append_runner_event(
+        sid,
+        {
+            "type": "runner_ready",
+            "activation_id": sid,
+            "sequence": 1,
+            "transcript": {"path": str(native), "native_session_id": "pi-id", "start_offset": 0},
+        },
+    )
+    after = runtime.store.console_events_after(sid, 0)[-1]["seq"]
+
+    host = RunnerHost(
+        activation_id=sid,
+        cwd=tmp_path,
+        session_dir=tmp_path,
+        journal_path=tmp_path / "events.jsonl",
+        control_socket=tmp_path / "control",
+        events_socket=tmp_path / "events",
+        driver_socket=tmp_path / "driver",
+    )
+    host._transcript_path = native
+    completed = _native_message("partial response completed")
+
+    async def text(delta):
+        await host._on_pi_event(
+            {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": delta}}
+        )
+
+    class Runner:
+        commit = False
+
+        async def live_transcript(self):
+            if self.commit:
+                _native_line(native, completed)
+                if commit_before_final_delta:
+                    # Pi's append can beat the runner's read of the final delta from RPC stdout.
+                    await text(" completed")
+                assert host._live_transcript.snapshot() == [
+                    {"key": "assistant", "base_committed_offset": offset, "text": "partial response completed"}
+                ]
+            return {"ok": True, "path": str(native), "frames": host._live_transcript.snapshot()}
+
+    runner = Runner()
+    restarted = Runtime()
+    monkeypatch.setattr(app, "runtime", restarted)
+    monkeypatch.setattr(restarted, "runner_client", lambda _sid: runner)
+    batches = []
+
+    async def one_poll(_ws, poll):
+        frames, more = await poll()
+        assert not more
+        batches.append(frames)
+
+    async def accept():
+        pass
+
+    monkeypatch.setattr(app, "_serve_feed", one_poll)
+    ws = SimpleNamespace(
+        path_params={"session_id": sid}, scope={"query_string": f"after={after}&native_after=1".encode()}, accept=accept
+    )
+
+    async def exercise():
+        await host._on_pi_event({"type": "message_start", "message": {"role": "assistant"}})
+        await text("partial response")
+        await app.websocket(ws)
+        assert [frame["type"] for frame in batches[0]] == ["transcript_cursor", "live_transcript"]
+        assert batches[0][-1]["frames"][0]["text"] == "partial response"
+        if not commit_before_final_delta:
+            await text(" completed")
+            await host._on_pi_event({"type": "message_end", "message": completed["message"]})
+            await app.websocket(ws)
+            assert [frame["type"] for frame in batches[-1]] == ["transcript_cursor", "live_transcript"]
+            assert batches[-1][-1]["frames"][0]["text"] == "partial response completed"
+
+        runner.commit = True
+        await app.websocket(ws)
+        assert [frame["type"] for frame in batches[-1]] == ["message_end", "transcript_cursor"]
+        assert batches[-1][0]["message"] == completed["message"]
+        assert batches[-1][1]["native_after"] == 2
+
+        runner.commit = False
+        if commit_before_final_delta:
+            await host._on_pi_event({"type": "message_end", "message": completed["message"]})
+        tool = {"toolCallId": "slow-tool", "toolName": "bash"}
+        await host._on_pi_event({"type": "tool_execution_start", **tool})
+        await host._on_pi_event(
+            {
+                "type": "tool_execution_update",
+                "partialResult": {"content": [{"type": "text", "text": "still running"}]},
+                **tool,
+            }
+        )
+        # A reader attaching while the tool runs sees the committed answer and only the live tool.
+        await app.websocket(ws)
+        assert [frame["type"] for frame in batches[-1]] == ["message_end", "transcript_cursor", "live_transcript"]
+        assert batches[-1][0]["message"] == completed["message"]
+        assert batches[-1][-1]["frames"] == [
+            {"key": "tool:slow-tool", "base_committed_offset": native.stat().st_size, "text": "still running"}
+        ]
+        await host._on_pi_event({"type": "tool_execution_end", **tool})
+        assert host._live_transcript.snapshot() == []
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        restarted.store.db.close()

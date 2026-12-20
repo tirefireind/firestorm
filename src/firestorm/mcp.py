@@ -376,7 +376,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
 
     @server.tool()
     async def session_transcript(
-        session_id: str, after: int = 0, limit: int = 30, max_chars: int = 1200
+        session_id: str, after: int | str | None = None, limit: int = 30, max_chars: int = 1200
     ) -> dict[str, Any]:
         """Read bounded recent turns and tool calls from a session in this repository."""
         session = store.session(session_id)
@@ -384,8 +384,6 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
             raise ValueError("unknown session")
         scoped_session_owner(session["job_id"])
         # A first read shows the latest page. A cursor continues the same stream forwards.
-        if not after:
-            after = store.recent_transcript_cursor(session_id, max(1, min(limit, 100)))
         return await lookout._tool_manager.call_tool(
             "transcript", {"session_id": session_id, "after": after, "limit": limit, "max_chars": max_chars}
         )

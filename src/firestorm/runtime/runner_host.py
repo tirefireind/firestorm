@@ -17,13 +17,13 @@ from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from firestorm.activity import activity_for_event
 from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
 from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
 from firestorm.plugins.agent import PROFILES, profile_for
 from firestorm.runtime.attachments import (
+    ATTACHED_FILE_END,
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
     MAX_ATTACHMENTS,
@@ -32,7 +32,9 @@ from firestorm.runtime.attachments import (
     MAX_TEXT_BYTES,
     TEXT_SIZE_ERROR,
     TEXT_SUFFIXES,
+    attached_prompt,
     decode_text,
+    prompt_with_attachment_refs,
 )
 from firestorm.runtime.boot_identity import write_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
@@ -44,7 +46,8 @@ from firestorm.runtime.control_sandbox import (
     prepare_supervisor_sandbox,
 )
 from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, durable_runner_event, is_assistant_delta
-from firestorm.runtime.paths import worker_pi_transcript
+from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
+from firestorm.runtime.paths import valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
@@ -54,8 +57,6 @@ MAX_DRIVER_COMMAND_BYTES = 16 << 20
 MAX_TAIL_BATCH = 512
 UNPROMPTED_TIMEOUT_SECONDS = 300
 HARD_DEADLINE_GRACE_SECONDS = 120
-_ATTACHED_FILE_END = "\n</attached_file>"
-_ATTACHMENT_DELIVERY = "\n<!-- firestorm-delivery: "
 IDLE_COMPACTION_SECONDS = 300
 MIN_COMPACTION_TOKENS = 65536
 COMPACTION_TIMEOUT_SECONDS = 180
@@ -332,6 +333,8 @@ class RunnerHost:
         self.driver_server: asyncio.AbstractServer | None = None
         self._event_condition = asyncio.Condition()
         self._live_activity: tuple[int, dict[str, str]] | None = None
+        self._live_transcript = LiveTranscript()
+        self._transcript_path: Path | None = None
         self._first_output_at: str | None = None
         self._state: dict[str, Any] = {}
         self._context_usage: dict[str, Any] | None = None
@@ -364,9 +367,6 @@ class RunnerHost:
         self._phase = "starting"
         self._commands: dict[str, dict[str, Any]] = {}
         self._image_refs: dict[str, dict[str, Any]] = {}
-        # Pi echoes the expanded prompt. Keep only its hash, the visible prefix length and
-        # the artifact references, so the journal can show the original message and file chips.
-        self._attached_prompts: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._seen_response_ids: set[str] = set()
         self._activation_started_at: datetime | None = None
         self._initial_in_flight = False
@@ -705,6 +705,8 @@ class RunnerHost:
         # Pi's ID lookup is scoped to the transcript header's cwd. Pass an
         # absolute file path, which also works inside the sandbox's same-path bind.
         transcript = worker_pi_transcript(self.session_dir, expected_id) if expected_id is not None else None
+        # Capture the shared file boundary before Pi can append any entries for this activation.
+        start_offset = complete_offset(transcript) if transcript is not None else 0
         started = self.journal.append({"type": "runner_started", "cwd": str(self.cwd)}, durable=True)
         write_birth_marker(
             self.driver_socket.parent / "birth.json",
@@ -765,6 +767,21 @@ class RunnerHost:
             }
         )
         ready = {"type": "runner_ready", "pi": self._state}
+        native_id = self._state.get("sessionId")
+        if isinstance(opened, str) and valid_pi_session_id(native_id):
+            path = Path(opened)
+            if (
+                path.is_absolute()
+                and path.parent.resolve() == self.session_dir.resolve()
+                and path.name.partition("_")[2] == f"{native_id}.jsonl"
+                and not path.is_symlink()
+            ):
+                self._transcript_path = path.resolve()
+                ready["transcript"] = {
+                    "path": str(self._transcript_path),
+                    "native_session_id": native_id,
+                    "start_offset": start_offset,
+                }
         if self.start_idle:
             ready["start_idle"] = True
         ready_event = self.journal.append(ready, durable=True)
@@ -803,7 +820,7 @@ class RunnerHost:
             "pi_session_id": self._state.get("sessionId"),
             "pi_session_file": self._state.get("sessionFile"),
             "last_sequence": self.journal.sequence,
-            "capabilities": ["cancel_tool_call"],
+            "capabilities": ["cancel_tool_call"] + (["live_transcript"] if self._transcript_path else []),
             "tool_timeouts": self.tool_timeouts,
             "chat_model": pi_chat_model(self._state),
             "compact_at_tokens": self.compact_at_tokens,
@@ -1079,16 +1096,6 @@ class RunnerHost:
             durable=True,
         )
 
-    def _attached_prompt(self, text: str) -> tuple[str, list[dict[str, Any]]] | None:
-        if not self._attached_prompts:
-            return None
-        # Pi echoes the prompt but can append an image resize hint and change the image bytes.
-        body, marker, suffix = text.rpartition(_ATTACHMENT_DELIVERY)
-        delivery, end, _hint = suffix.partition(" -->")
-        if marker and end and body.endswith(_ATTACHED_FILE_END):
-            return self._attached_prompts.get(delivery)
-        return None
-
     def _public_user_message(self, message: dict[str, Any]) -> list[dict[str, Any]]:
         content = message.get("content")
         if isinstance(content, str):
@@ -1103,7 +1110,7 @@ class RunnerHost:
         image_refs = []
         for part in parts:
             text = part.get(text_key)
-            if isinstance(text, str) and (matched := self._attached_prompt(text)):
+            if isinstance(text, str) and (matched := attached_prompt(text)):
                 part[text_key], expanded_refs = matched
             if part.get("type") == "image" and isinstance(part.get("data"), str):
                 try:
@@ -1120,6 +1127,11 @@ class RunnerHost:
         self._summary["last_event_at"] = now
         if event_type.startswith("tool_execution_"):
             self._summary["last_tool_activity_at"] = now
+        if self._transcript_path is not None:
+            try:
+                self._live_transcript.observe(event, self._transcript_path)
+            except (OSError, UnicodeError):
+                pass  # Disposable updates cannot take the durable runner offline.
         projected = durable_runner_event(event)
         if projected is None:
             if self._first_output_at is None and is_assistant_delta(event):
@@ -1182,7 +1194,7 @@ class RunnerHost:
                 queued = event.get(key)
                 if isinstance(queued, list):
                     for index, text in enumerate(queued):
-                        if isinstance(text, str) and (matched := self._attached_prompt(text)):
+                        if isinstance(text, str) and (matched := attached_prompt(text)):
                             queued[index] = matched[0]
         try:
             record = self.journal.append(event, durable=event_type in _DURABLE_EVENTS)
@@ -1457,6 +1469,10 @@ class RunnerHost:
             operation = request.get("operation")
             if operation == "snapshot":
                 await self._line(writer, {"ok": True, "snapshot": self.snapshot()})
+            elif operation == "live_transcript" and self._transcript_path is not None:
+                await self._line(
+                    writer, {"ok": True, "path": str(self._transcript_path), "frames": self._live_transcript.snapshot()}
+                )
             elif operation == "commands":
                 catalog = []
                 if self.rpc and self._phase == "running":
@@ -1595,7 +1611,7 @@ class RunnerHost:
                 raise ValueError("invalid attachment reference")
             artifact_id = attachment.get("id")
             mime_type = attachment.get("mime_type")
-            name = str(attachment.get("name", "attachment"))[:180]
+            name = str(attachment.get("name", "attachment"))[:180] or "attachment"
             if (
                 not isinstance(artifact_id, str)
                 or Path(artifact_id).name != artifact_id
@@ -1624,7 +1640,7 @@ class RunnerHost:
                 image_total += len(data)
                 images.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime_type})
             else:
-                text_blocks.append(f'<attached_file name="{escape(name)}">\n{decode_text(data)}{_ATTACHED_FILE_END}')
+                text_blocks.append(f'<attached_file name="{escape(name)}">\n{decode_text(data)}{ATTACHED_FILE_END}')
             reference = {
                 "id": artifact_id,
                 "name": name,
@@ -1722,16 +1738,14 @@ class RunnerHost:
         try:
             kind = "steer" if streaming else "prompt"
             fields: dict[str, Any] = {"message": message}
-            if text_blocks:
-                visible = message if message.strip() else ""
-                expanded = "\n\n".join([visible or "Attached files:", *text_blocks])
-                # Identical wording and text files can be queued with different images.
-                # Carry a per-delivery ID through Pi, not a fingerprint of the prompt text.
-                delivery = uuid4().hex
-                self._attached_prompts[delivery] = (visible, public_attachments)
-                fields["message"] = f"{expanded}{_ATTACHMENT_DELIVERY}{delivery} -->"
-            elif images and not message.strip():
-                fields["message"] = "See attached images."
+            if public_attachments:
+                if text_blocks:
+                    visible = message if message.strip() else ""
+                    expanded = "\n\n".join([visible or "Attached files:", *text_blocks])
+                else:
+                    visible = expanded = message if message.strip() else "See attached images."
+                # The original files can differ from Pi's stored payload (e.g. resized images).
+                fields["message"] = prompt_with_attachment_refs(expanded, visible, public_attachments)
             if source == "notice":
                 kind = "prompt"
                 fields["message"] = "/firestorm-notice " + json.dumps(message, ensure_ascii=False)
@@ -2032,9 +2046,13 @@ class RunnerHost:
         if self.driver_server and self._compaction_shutdown:
             self.driver_server.close()
         self._phase = "exited"
-        stopped = self.journal.append(
-            {"type": "runner_stopped", "stop_command_id": self._stop_command_id}, durable=True
-        )
+        exit_event: dict[str, Any] = {"type": "runner_stopped", "stop_command_id": self._stop_command_id}
+        if self._transcript_path is not None:
+            try:
+                exit_event["transcript_end_offset"] = complete_offset(self._transcript_path)
+            except OSError:
+                pass  # The next activation can still close the slice at its starting boundary.
+        stopped = self.journal.append(exit_event, durable=True)
         if self._stop_command_id:
             marker = self.driver_socket.with_name("exit.json")
             temporary = marker.with_name(f".exit.{os.getpid()}.json")

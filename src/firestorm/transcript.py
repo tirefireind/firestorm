@@ -296,6 +296,13 @@ class TranscriptSnapshot:
 
         return self._retry(point)
 
+    def project(self, entry: TranscriptEntry) -> dict[str, Any] | None:
+        return self._store.adapter.project(entry.raw)
+
+    @property
+    def start_seq(self) -> int:
+        return self._first
+
     def page(self, limit: int, *, before: int | None = None, after: int | None = None) -> list[TranscriptEntry]:
         """Return ascending physical rows, with an exclusive cursor or the last N."""
         if not 0 <= limit <= MAX_PAGE_SIZE or (before is not None and after is not None):
