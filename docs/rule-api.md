@@ -92,9 +92,11 @@ A rule with `graph = {name: node, ...}` defines a program rather than a target c
 - Set `decision = True` for a `step.*` decision with the same traced results and observation records as saved charts.
 - `watchdog_minion` pins score, priority-stall, cooldown, wake and severity separately. A typed wake that returns fresh causes for a configured auditor must declare an `audit` handoff to `spawn_actor` on its final node. This is only a request: sample and finding receipts, durable handoff queuing, and auditor admission remain host-owned. Saved function slots keep their positional arguments, and each omitted slot uses its installed graph.
 
+The installed consultation rule (`defs/consultation.star`) selects by stored state and event. An outcome is the next state for a **later** call, so each evaluation is acyclic even when the lifecycle can revisit a state. Inter-call reachability follows those same declared outcomes without running policy functions. The rule declares no effects; the host still authorizes events and owns database transactions and delivery.
+
 ## Trampolined state machines (`storm.machine`, `storm.record`, `step.*`)
 
-Other charts (such as `defs/mend_turn.star` and `defs/consultation.star`) and saved review pins can use ordinary Starlark state functions without explicit edge tables:
+Other charts (such as `defs/mend_turn.star`) and saved review pins can use ordinary Starlark state functions without explicit edge tables:
 
 - **States are functions:** Each phase is `def <state>(...):`.
 - **Transitions are function returns:** Returning another state function jumps on a bounded 64-step trampoline with zero call-stack growth.

@@ -47,6 +47,7 @@ from firestorm.bundles.personas import ALL_ROLES
 from firestorm.bundles.reconcile import reconcile_projects, reconcile_status
 from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
 from firestorm.commands_catalog import Command, console_commands, slash_command
+from firestorm.consultation import advance_consultation, consultation_graph
 from firestorm.events_view import KINDS as EVENT_KINDS
 from firestorm.events_view import EventFilters, read_events
 from firestorm.flow_page import flow_summary, working_refs
@@ -78,7 +79,6 @@ from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.scoreboard import DEFAULT_WINDOW, read_scoreboard, waited
-from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, PR_REPAIR_MESSAGE_PREFIX, Store, TankBusy, watched
 from firestorm.trackers.tattle import TattleError, packaged_tracker
 from firestorm.version import SERVER_VERSION
@@ -124,8 +124,7 @@ class Runtime:
 
     def __init__(self) -> None:
         self.pi_models = PiModelCatalog(os.environ.get("FIRESTORM_PI", "pi"))
-        self.chart = StateChart("defs/consultation.star")
-        self.chart.load()
+        consultation_graph()
         self.owner_question_ttl = int(os.environ.get("FIRESTORM_OWNER_QUESTION_TTL_SECONDS", "3600"))
         if self.owner_question_ttl < 1:
             raise ValueError("FIRESTORM_OWNER_QUESTION_TTL_SECONDS must be positive")
@@ -349,7 +348,7 @@ class Runtime:
             for item in pending:
                 if self.delivery_blocked(session_id):
                     return
-                c = self.store.claim_consultation_reply(session_id, item["idempotency_key"], self.chart)
+                c = self.store.claim_consultation_reply(session_id, item["idempotency_key"])
                 if c is None:
                     continue
                 state = c["state"]
@@ -374,7 +373,7 @@ class Runtime:
                 except (OSError, ConnectionError, RuntimeError):
                     status = "uncertain"
                 if status == "accepted" and state == "delivering":
-                    state = self.chart.advance(state, "delivery_accepted")
+                    state = advance_consultation(state, "delivery_accepted")
                     self.store.q.move_consultation(state=state, id=c["id"])
                     self._resume_job_if_consultations_clear(c["job_id"])
                 self.store.q.set_reply_status(status=status, idempotency_key=item["idempotency_key"])
@@ -698,7 +697,7 @@ class Runtime:
                 cid = open_item["id"]
                 revision = open_item["revision"] + 1
                 state = (
-                    self.chart.advance(open_item["state"], "agent_followup_owner")
+                    advance_consultation(open_item["state"], "agent_followup_owner")
                     if open_item["state"] in {"awaiting_owner", "discussing"}
                     else "awaiting_owner"
                 )
@@ -787,7 +786,7 @@ class Runtime:
         expired = 0
         with self.store.db:
             for question in questions:
-                state = self.chart.advance("awaiting_owner", "timeout")
+                state = advance_consultation("awaiting_owner", "timeout")
                 changed = self.store.q.expire_owner_question(
                     state=state, id=question["id"], revision=question["revision"]
                 )
@@ -891,8 +890,8 @@ class Runtime:
             c["session_id"], "delivery", status="saved", detail="owner reply persisted in the consultation outbox"
         )
         if self.runner_root is None and not self.store.conversation_for_job(job_id):
-            state = self.chart.advance(state, "delivery_started")
-            state = self.chart.advance(state, "delivery_accepted")
+            state = advance_consultation(state, "delivery_started")
+            state = advance_consultation(state, "delivery_accepted")
             self.store.q.move_consultation(state=state, id=c["id"])
             self.store.q.set_reply_status(status="accepted", idempotency_key=key)
             self._resume_job_if_consultations_clear(job_id)

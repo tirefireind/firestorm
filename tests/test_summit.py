@@ -151,8 +151,6 @@ def test_apex_drives_conversations_and_answers_worker_consultations(tmp_path: Pa
     runtime.runner_root = None
     runtime.reply_locks = {}
     runtime.owner_question_ttl = 3600
-    runtime.chart = app_module.StateChart("defs/consultation.star")
-    runtime.chart.load()
     cid = asyncio.run(
         runtime.question(
             conv_job,
@@ -829,8 +827,6 @@ def test_bounded_helper_stays_resident_for_an_applied_consultation_reply(tmp_pat
     runtime.runner_root = None
     runtime.reply_locks = {}
     runtime.owner_question_ttl = 3600
-    runtime.chart = app_module.StateChart("defs/consultation.star")
-    runtime.chart.load()
     cid = asyncio.run(
         runtime.question(
             job,
@@ -1074,7 +1070,7 @@ def test_consultation_reply_after_losing_replacement(tmp_path, monkeypatch, hand
         assert (reply.delivery_session_id, reply.status) == (replacement, "queued")
         assert not rig.web.conversation_wake_pending(job)
         if handoff_status != "queued":
-            assert rig.web.claim_consultation_reply(replacement, key, runtime.chart)
+            assert rig.web.claim_consultation_reply(replacement, key)
             if handoff_status == "uncertain":
                 with rig.web.db:
                     rig.web.q.set_reply_status(idempotency_key=key, status="uncertain")
@@ -1142,7 +1138,7 @@ def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_
         rig.web.answer_consultation_durable(
             job_id=job, consultation_id=cid, expected_revision=1, key="other-answer", option_id="both"
         )
-        assert rig.web.claim_consultation_reply(other, "other-answer", runtime.chart)
+        assert rig.web.claim_consultation_reply(other, "other-answer")
         rig.ask(sid, "finish", summary="Both passed.")
         rig.settle(sid)
         rig.runners.summaries[sid].update(phase="running", settled_sequence=1)

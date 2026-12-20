@@ -10,14 +10,6 @@ from firestorm.statechart import StateChart
 
 
 def test_trampolined_machines_load_verify_complete_and_run() -> None:
-    consult = StateChart("defs/consultation.star")
-    consult.load()
-    assert consult.name == "consultation" and consult.verify_completeness() == []
-    assert consult.advance("awaiting_owner", "structured_option") == "resolved"
-    assert consult.advance("resolved", "assignments_acknowledged") == "applied"
-    with pytest.raises(ValueError, match="not allowed"):
-        consult.advance("applied", "owner_reply")
-
     review = StateChart.from_defs("review_turn.star")
     mend = StateChart.from_defs("mend_turn.star")
     assert review.verify_completeness() == [] and mend.verify_completeness() == []

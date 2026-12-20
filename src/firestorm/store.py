@@ -33,6 +33,7 @@ from firestorm.bundles.repair import step as repair_step
 from firestorm.bundles.review_report import validate_report
 from firestorm.chat_models import validate_chat_model
 from firestorm.connections import read_only, writable
+from firestorm.consultation import advance_consultation
 from firestorm.directions import DirectionStore
 from firestorm.envelopes import PlanEnvelopes, activation_dispatch, input_cause, job_cause, pull_cause, timestamp
 from firestorm.instance import load_policy, packaged_policy
@@ -2031,7 +2032,7 @@ class Store:
         )
 
     def _answer_mailbox(
-        self, c: dict[str, Any], chart: Any, *, key: str, message: str, option_id: str | None, ignore: bool
+        self, c: dict[str, Any], *, key: str, message: str, option_id: str | None, ignore: bool
     ) -> dict[str, Any]:
         """Host-owned acknowledgement: record a decision, never queue a runner reply."""
         body = json.dumps({"message": message, "option_id": option_id, "ignore": ignore}, sort_keys=True)
@@ -2047,9 +2048,9 @@ class Store:
         if not (ignore or option_id or message):
             raise ValueError("reply requires option_id, message, or ignore=True")
         state = (
-            chart.advance(c["state"], "owner_ignore")
+            advance_consultation(c["state"], "owner_ignore")
             if ignore
-            else chart.advance(chart.advance(c["state"], "structured_option"), "assignments_acknowledged")
+            else advance_consultation(advance_consultation(c["state"], "structured_option"), "assignments_acknowledged")
         )
         self.q.insert_consultation_message(
             id=str(uuid.uuid4()),
@@ -2145,10 +2146,6 @@ class Store:
         attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Record an Apex/owner consultation option, free-text reply, or dismissal for outbox delivery."""
-        from firestorm.statechart import StateChart  # noqa: PLC0415
-
-        chart = StateChart("defs/consultation.star")
-        chart.load()
         msg = message.strip()
         attachments = attachments or []
         with self.q.transaction(mode="IMMEDIATE"):
@@ -2160,7 +2157,7 @@ class Store:
             if self.mailbox_question(c):
                 if attachments:
                     raise ValueError("mailbox incidents take owner decisions without attachments")
-                return self._answer_mailbox(c, chart, key=key, message=msg, option_id=option_id, ignore=ignore)
+                return self._answer_mailbox(c, key=key, message=msg, option_id=option_id, ignore=ignore)
             circuit = self.q.pr_repair_circuit_for_consultation(consultation_id=consultation_id)
             acceptance = self.acceptance_question(c)
             if attachments and (circuit or acceptance):
@@ -2187,7 +2184,7 @@ class Store:
             if c["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
                 raise ValueError(f"consultation is {c['state']}, not awaiting a response")
             if ignore:
-                state = chart.advance(c["state"], "owner_ignore")
+                state = advance_consultation(c["state"], "owner_ignore")
                 self.q.move_consultation(state=state, id=consultation_id)
                 if not circuit:
                     self.q.queue_reply_once(
@@ -2204,7 +2201,9 @@ class Store:
                     raise ValueError("option is not part of the current consultation revision")
                 if acceptance and option_id == "clarify" and not msg:
                     raise ValueError("A nonblank owner note is required to save a clarification.")
-                state = chart.advance(chart.advance(c["state"], "structured_option"), "assignments_acknowledged")
+                state = advance_consultation(
+                    advance_consultation(c["state"], "structured_option"), "assignments_acknowledged"
+                )
                 dec_rev = c["decision_revision"] + 1
                 decision = {
                     "revision": dec_rev,
@@ -2244,7 +2243,7 @@ class Store:
                     raise ValueError("choose a structured option for a review-repair circuit")
                 if not msg:
                     raise ValueError("reply requires option_id, message, or ignore=True")
-                state = chart.advance(c["state"], "owner_reply")
+                state = advance_consultation(c["state"], "owner_reply")
                 self.q.queue_reply(
                     idempotency_key=key,
                     consultation_id=c["id"],
@@ -2288,7 +2287,7 @@ class Store:
             "host_owned": bool(circuit),  # Applying a circuit decision can clear its association.
         }
 
-    def claim_consultation_reply(self, session_id: str, key: str, chart: Any) -> dict[str, Any] | None:
+    def claim_consultation_reply(self, session_id: str, key: str) -> dict[str, Any] | None:
         """Serialize the send claim against parking, withdrawal and outbox handoff."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             session = self.session(session_id)
@@ -2299,7 +2298,7 @@ class Store:
                 return None
             c = self.consultation_by_id(reply.consultation_id)
             if c["state"] == "response_queued":
-                c["state"] = chart.advance(c["state"], "delivery_started")
+                c["state"] = advance_consultation(c["state"], "delivery_started")
                 tx.move_consultation(id=c["id"], state=c["state"])
             tx.bind_reply_delivery(idempotency_key=key, session_id=session_id)
             if root := self.envelopes.cause(f"consultation:{c['id']}"):
@@ -2310,12 +2309,8 @@ class Store:
         self, consultation_id: str, expected_revision: int, reason: str, *, source_session: str | None = None
     ) -> dict[str, Any]:
         """Withdraw an obsolete question without sending another turn to the agent."""
-        from firestorm.statechart import StateChart  # noqa: PLC0415
-
         if type(expected_revision) is not int or not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 2000:
             raise ValueError("withdrawal requires the observed revision and a reason")
-        chart = StateChart("defs/consultation.star")
-        chart.load()
         with self.q.transaction(mode="IMMEDIATE") as tx:
             c = self.consultation_by_id(consultation_id)
             if not c or c["revision"] != expected_revision:
@@ -2342,7 +2337,7 @@ class Store:
                 raise ValueError(f"consultation is already {c['state']}")
             if tx.consultation_has_in_flight_reply(consultation_id=consultation_id):
                 raise ValueError("consultation has a reply in flight; wait for its receipt")
-            state = chart.advance(c["state"], "question_superseded")
+            state = advance_consultation(c["state"], "question_superseded")
             tx.move_consultation(state=state, id=consultation_id)
             tx.cancel_queued_consultation_replies(consultation_id=consultation_id)
             self.retire_question_notification(consultation_id, expected_revision)
