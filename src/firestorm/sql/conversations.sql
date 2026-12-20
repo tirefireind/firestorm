@@ -87,7 +87,7 @@ WHERE id = :job_id AND NOT title_pinned AND title != :title
     AND EXISTS (SELECT 1 FROM conversation WHERE job_id = :job_id)
     AND :session_id = (
         SELECT id FROM agent_session
-        WHERE job_id = :job_id AND persona IN ('implementer', 'supervisor')
+        WHERE job_id = :job_id AND session_class IN ('implementer', 'supervisor')
         ORDER BY rowid DESC LIMIT 1
     );
 
@@ -125,8 +125,8 @@ WHERE status = 'queued' AND session_id IN (
     JOIN agent_session AS current ON current.job_id = old.job_id AND current.task_ref = old.task_ref
     JOIN conversation AS c ON c.job_id = current.job_id
     WHERE current.id = :session_id AND current.status = 'running'
-        AND current.persona IN ('supervisor', 'implementer')
-        AND old.persona = current.persona AND old.status IN ('hibernated', 'archived')
+        AND current.session_class IN ('supervisor', 'implementer')
+        AND old.session_class = current.session_class AND old.status IN ('hibernated', 'archived')
 )
 AND idempotency_key NOT GLOB 'agent-wake:*'
 AND NOT EXISTS (SELECT 1 FROM pr_repair WHERE message_key = session_message.idempotency_key);
@@ -141,7 +141,7 @@ WHERE status = 'queued' AND consultation_id IN (
     JOIN agent_session AS current ON current.job_id = c.job_id
     WHERE current.id = :session_id AND current.status = 'running'
         AND current.task_ref = 'goal:' || current.job_id
-        AND current.persona IN ('supervisor', 'implementer')
+        AND current.session_class IN ('supervisor', 'implementer')
         AND (
             c.state IN ('response_queued', 'delivering', 'ignored')
             OR (c.state IN ('resolved', 'applied') AND c.decision_revision > 0)
@@ -150,7 +150,7 @@ WHERE status = 'queued' AND consultation_id IN (
             SELECT 1 FROM agent_session AS old
             WHERE old.id = COALESCE(reply.delivery_session_id, c.session_id)
                 AND old.job_id = current.job_id AND old.task_ref = current.task_ref
-                AND old.persona = current.persona
+                AND old.session_class = current.session_class
                 AND (old.status = 'hibernated' OR (old.status = 'archived' AND old.id != c.session_id))
         )
 );
@@ -248,7 +248,7 @@ LIMIT 1;
 -- Promotion removes the conversation row used to deliver replies to a parked asker.
 SELECT 1 AS found FROM consultation AS c JOIN agent_session AS s ON s.id = c.session_id
 WHERE c.job_id = :job_id AND s.task_ref = 'goal:' || c.job_id
-    AND s.persona IN ('supervisor', 'implementer') AND s.status IN ('hibernating', 'hibernated')
+    AND s.session_class IN ('supervisor', 'implementer') AND s.status IN ('hibernating', 'hibernated')
     AND json_extract(c.evidence_refs, '$[2]') IS NOT 'firestorm/acceptance'
     AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id)
     -- Both current and legacy host mailbox incidents are acknowledged without a runner.
@@ -308,7 +308,7 @@ SELECT EXISTS (
                 -- Match carry-queued-conversation-replies: an archived provisional receiver
                 -- does not consume the wake, but an archived original asker is not a parked head.
                 AND (s.status = 'hibernated' OR (s.status = 'archived' AND s.id != q.session_id))
-                AND s.persona IN ('supervisor', 'implementer')
+                AND s.session_class IN ('supervisor', 'implementer')
                 AND (
                     q.state IN ('response_queued', 'delivering', 'ignored')
                     OR (q.state IN ('resolved', 'applied') AND q.decision_revision > 0)

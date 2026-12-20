@@ -72,19 +72,19 @@ WITH project_jobs AS (
     WHERE c.project = :project AND j.project IS NULL
 ), sessions AS NOT MATERIALIZED (
     SELECT
-        id, job_id, persona, task_ref, tasking, started_at, ended_at,
+        id, job_id, session_class, task_ref, tasking, started_at, ended_at,
         CASE
-            WHEN persona = 'critic' THEN 'review'
-            WHEN persona IN ('rebaser', 'resolver') OR task_ref LIKE 'rebase:%' OR task_ref LIKE 'trusted-refresh:%'
+            WHEN session_class = 'critic' THEN 'review'
+            WHEN session_class IN ('rebaser', 'resolver') OR task_ref LIKE 'rebase:%' OR task_ref LIKE 'trusted-refresh:%'
                 THEN 'rebase'
-            WHEN persona IN ('mender', 'finisher', 'implementer') THEN 'mend'
-            WHEN persona IN ('watchdog', 'search') THEN 'watchdog'
-            ELSE persona
+            WHEN session_class IN ('mender', 'finisher', 'implementer') THEN 'mend'
+            WHEN session_class IN ('watchdog', 'search') THEN 'watchdog'
+            ELSE session_class
         END AS actor
     FROM agent_session
     WHERE (:job_id IS NULL OR job_id = :job_id)
 ), scoped_sessions AS NOT MATERIALIZED (
-    SELECT *, json_array(persona, 'actor:' || actor) AS nodes
+    SELECT *, json_array(session_class, 'actor:' || actor) AS nodes
     FROM sessions
     WHERE (:jobs IS NULL OR job_id IN (SELECT value FROM json_each(:jobs)))
     AND (:project IS NULL OR job_id IN (SELECT id FROM project_jobs))
@@ -101,8 +101,8 @@ WITH project_jobs AS (
         e.job_id, CASE WHEN e.kind IN ('message_end', 'rpc_error', 'pi_process_exited') THEN 'error' ELSE 'lifecycle' END AS kind,
         CASE WHEN e.kind = 'message_end' THEN 'model_error' ELSE e.kind END AS source,
         CASE WHEN e.kind = 'message_end' THEN 'Model error' ELSE replace(e.kind, '_', ' ') END || ' · ' || s.tasking AS summary,
-        s.id AS session_id, NULL AS pr, 0 AS noop, json_array(s.persona, 'actor:' || s.actor) AS nodes,
-        json_object('event_seq', e.seq, 'role', s.persona, 'assignment', s.task_ref,
+        s.id AS session_id, NULL AS pr, 0 AS noop, json_array(s.session_class, 'actor:' || s.actor) AS nodes,
+        json_object('event_seq', e.seq, 'role', s.session_class, 'assignment', s.task_ref,
                     'return_code', json_extract(e.body, '$.return_code'),
                     'message', substr(COALESCE(json_extract(e.body, '$.message.errorMessage'), json_extract(e.body, '$.error')), 1, 600)) AS detail
     -- Walk the event index in feed order, looking up the matching session per candidate.
@@ -115,7 +115,7 @@ WITH project_jobs AS (
             'session:' || id AS id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', started_at), '') AS at_key,
             job_id, 'dispatch' AS kind, 'session_registered' AS source, 'Session registered · ' || tasking AS summary,
             id AS session_id, NULL AS pr, 0 AS noop, nodes,
-            json_object('role', persona, 'assignment', task_ref, 'tier', 'llm') AS detail
+            json_object('role', session_class, 'assignment', task_ref, 'tier', 'llm') AS detail
         FROM scoped_sessions
         WHERE (:kind IS NULL OR :kind = 'dispatch')
         AND at_key >= COALESCE(:since, '') AND (:since IS NULL OR at_key != '')
@@ -127,7 +127,7 @@ WITH project_jobs AS (
         SELECT
             'session-end:' || id AS id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ended_at), '') AS at_key,
             job_id, 'lifecycle' AS kind, 'session_ended' AS source, 'Session archived · ' || tasking AS summary,
-            id AS session_id, NULL AS pr, 0 AS noop, nodes, json_object('role', persona, 'assignment', task_ref) AS detail
+            id AS session_id, NULL AS pr, 0 AS noop, nodes, json_object('role', session_class, 'assignment', task_ref) AS detail
         FROM scoped_sessions
         WHERE (:kind IS NULL OR :kind = 'lifecycle') AND ended_at IS NOT NULL
         AND at_key >= COALESCE(:since, '') AND (:since IS NULL OR at_key != '')
@@ -237,7 +237,7 @@ ORDER BY feed.at_key DESC, feed.id DESC LIMIT :limit;
 SELECT id FROM agent_session WHERE id IN (SELECT value FROM json_each(:ids));
 
 -- name: feed-active-sessions
-SELECT persona, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');
+SELECT session_class AS persona, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');
 
 -- name: feed-reconcile-events
 SELECT

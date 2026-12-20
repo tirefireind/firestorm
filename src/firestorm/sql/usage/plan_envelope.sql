@@ -103,7 +103,7 @@ SELECT
     (SELECT COUNT(*) FROM work WHERE kind = 'message') AS message_fanout,
     (
         SELECT COUNT(*) FROM work AS w INNER JOIN agent_session AS s ON w.activation_id = s.id
-        WHERE w.kind = 'activation' AND s.persona = 'critic'
+        WHERE w.kind = 'activation' AND s.session_class = 'critic'
     ) AS review_activations,
     (SELECT COUNT(*) FROM work WHERE kind = 'review-repair') AS review_repair_turns,
     (SELECT COUNT(*) FROM plan_model_call AS p WHERE p.root_id = root.root_id) AS model_calls,

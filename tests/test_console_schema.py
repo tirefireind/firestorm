@@ -5,13 +5,15 @@ database a migration has not yet brought up to date, naming what is missing."""
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+from firestorm._queries import Queries
 from job_fixtures import add_job
 
+from firestorm.ops.reset_instance import archive_instance
 from firestorm.store import Store
-from firestorm.watch import commands
 
 #: The console as an older Firestorm left it: some tables, some of their columns, its old ladder's mark.
 OLD = """
@@ -67,9 +69,131 @@ def test_a_schema_managed_service_refuses_a_console_not_yet_migrated_and_opens_o
     Store(path, migrate=False).db.close()
 
 
-def test_reset_instance_archives_historical_dbs_and_boots_clean(tmp_path: Path) -> None:
-    from firestorm.ops.reset_instance import archive_instance
+# The old registration query names the required column and changes only mutable fields on retry.
+PREVIOUS_REGISTER = """
+INSERT INTO agent_session (id, job_id, persona, daemon, tasking, task_ref, control, status, ended_at)
+VALUES (?, 'job-a', ?, 'Named', 'Original task', 'span:1', 'canonical', ?,
+        CASE WHEN ? = 'archived' THEN CURRENT_TIMESTAMP END)
+ON CONFLICT (id) DO UPDATE SET status = excluded.status,
+ended_at = CASE
+    WHEN excluded.status != 'archived' THEN NULL
+    WHEN agent_session.status = 'archived' THEN agent_session.ended_at
+    ELSE excluded.ended_at
+END;
+"""
 
+
+def _previous_session_schema(path: Path) -> None:
+    store = Store(path)
+    with closing(store.db) as db:
+        add_job(store, "job-a", "Job A", "goal:o/r")
+        with db:
+            db.execute("DROP TRIGGER mirror_session_class")
+            db.execute("ALTER TABLE agent_session DROP COLUMN session_class")
+
+
+def test_session_classes_preserve_old_rows_and_mix_release_writes(tmp_path: Path) -> None:
+    path = tmp_path / "web.sqlite3"
+    _previous_session_schema(path)
+    with closing(sqlite3.connect(path)) as previous:
+        with previous:
+            previous.execute(PREVIOUS_REGISTER, ("existing", "Unknown.Legacy-Class", "running", "running"))
+            previous.execute("UPDATE agent_session SET runner_cursor = 24 WHERE id = 'existing'")
+            previous.execute(
+                "INSERT INTO event (seq, job_id, session_id, kind, body) VALUES (31, 'job-a', 'existing', 'note', ?)",
+                ('{"type":"note","message":"Previous history"}',),
+            )
+        Store(path).db.close()
+        current = Store(path, migrate=False)
+        with closing(current.db):
+            with previous:
+                previous.execute(PREVIOUS_REGISTER, ("from-previous", "mender", "running", "running"))
+            current.register_activation(
+                activation_id="from-current", job_id="job-a", role="critic", task_ref="span:1", tasking="Review"
+            )
+            with previous:
+                previous.execute(PREVIOUS_REGISTER, ("from-current", "critic", "archived", "archived"))
+            current.register_activation(
+                activation_id="from-previous",
+                job_id="job-a",
+                role="mender",
+                task_ref="span:1",
+                tasking="Retry",
+                status="archived",
+            )
+            expected = {
+                "existing": ("Unknown.Legacy-Class", "running"),
+                "from-previous": ("mender", "archived"),
+                "from-current": ("critic", "archived"),
+            }
+            previous_rows = previous.execute("SELECT id, persona, status FROM agent_session")
+            assert {sid: (cls, status) for sid, cls, status in previous_rows} == expected
+            assert {row["id"]: (row["persona"], row["status"]) for row in current.sessions("job-a")} == expected
+            for session in (current.session("existing"), *current.sessions_with_activity("job-a")):
+                assert session["persona"] == expected[session["id"]][0]
+                assert "session_class" not in session
+            assert current.session("existing")["runner_cursor"] == 24
+            assert current.session("from-previous")["tasking"] == "Original task"
+            assert current.events("existing") == [
+                {"seq": 31, "job_id": "job-a", "session_id": "existing", "type": "note", "message": "Previous history"}
+            ]
+        reader = Store.open_read_only(path)
+        with closing(reader.db):
+            assert reader.session("from-previous")["persona"] == "mender"
+
+
+def test_session_class_upgrade_rolls_back_column_backfill_and_bridge(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "web.sqlite3"
+    _previous_session_schema(path)
+    with closing(sqlite3.connect(path)) as previous:
+        with previous:
+            previous.execute(PREVIOUS_REGISTER, ("before", "mender", "running", "running"))
+        install = Queries.mirror_session_class
+
+        def interrupt(tx):
+            install(tx)
+            assert tx.session(id="before").session_class == "mender"
+            # A reader already using the database does not see a half-installed schema.
+            assert "session_class" not in {row[1] for row in previous.execute("PRAGMA table_info(agent_session)")}
+            raise RuntimeError("interrupted session class upgrade")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(Queries, "mirror_session_class", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted session class upgrade"):
+                Store(path)
+        assert "session_class" not in _columns(path, "agent_session")
+        assert not Queries(previous).session_class_bridge_ready()
+        with previous:
+            previous.execute(PREVIOUS_REGISTER, ("after-failure", "critic", "running", "running"))
+        store = Store(path)
+        with closing(store.db):
+            assert {row["id"]: row["persona"] for row in store.sessions("job-a")} == {
+                "before": "mender",
+                "after-failure": "critic",
+            }
+
+
+def test_non_migrating_session_readers_require_a_completed_bridge(tmp_path: Path) -> None:
+    path = tmp_path / "web.sqlite3"
+    _previous_session_schema(path)
+    with pytest.raises(RuntimeError, match=r"lacks agent_session\.session_class"):
+        Store(path, migrate=False)
+    assert "session_class" not in _columns(path, "agent_session")
+
+    # A column alone is not a readiness receipt: no candidate can read unsynchronized legacy rows.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("ALTER TABLE agent_session ADD COLUMN session_class TEXT")
+        db.execute(PREVIOUS_REGISTER, ("unbridged", "mender", "running", "running"))
+    with pytest.raises(RuntimeError, match="lacks the session class bridge"):
+        Store(path, migrate=False)
+    with pytest.raises(RuntimeError, match="lacks the session class bridge"):
+        Store.open_read_only(path)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT session_class FROM agent_session").fetchone() == (None,)
+        assert not Queries(db).session_class_bridge_ready()
+
+
+def test_reset_instance_archives_historical_dbs_and_boots_clean(tmp_path: Path) -> None:
     instance = tmp_path / "instance"
     instance.mkdir()
     web = instance / "web.sqlite3"
@@ -101,7 +225,13 @@ def test_reset_instance_archives_historical_dbs_and_boots_clean(tmp_path: Path) 
 def test_archived_session_duration_uses_its_first_finish_despite_late_updates(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
     add_job(store, "job-a", "Job A", "goal:o/r")
-    session = dict(activation_id="finished", job_id="job-a", role="mender", task_ref="span:1", tasking="Repair")
+    session = {
+        "activation_id": "finished",
+        "job_id": "job-a",
+        "role": "mender",
+        "task_ref": "span:1",
+        "tasking": "Repair",
+    }
     store.register_activation(**session)
     store.set_session_status("finished", "archived")
     with store.db:

@@ -52,7 +52,7 @@ from firestorm.runtime.journal import (
     retired_command_outcomes,
 )
 from firestorm.runtime.paths import valid_pi_session_id
-from firestorm.schema import prepare, prepare_saved_revisions, upgrade_repair_dispatch
+from firestorm.schema import prepare, prepare_saved_revisions, prepare_session_classes, upgrade_repair_dispatch
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
@@ -164,6 +164,13 @@ def display_name(session: dict[str, Any]) -> str:
     return daemon_for(session.get("agent_id") or session["id"])
 
 
+def _session_record(row: Any) -> dict[str, Any]:
+    """Keep the public session shape independent of its storage column name."""
+    session = asdict(row)
+    session["persona"] = session.pop("session_class")
+    return {**session, "display_name": display_name(session)}
+
+
 class Store:
     def __init__(self, path: Path, *, seed_demo: bool = False, migrate: bool = True) -> None:
         del seed_demo
@@ -177,12 +184,18 @@ class Store:
         try:
             if migrate:
                 upgrade_repair_dispatch(self.q)
+                # Existing tables need the column, backfill and trigger in one transaction.
+                existing_sessions = prepare_session_classes(self.q, migrate=True)
                 prepare(self.db, CONSOLE_SCHEMA, migrate=True, store="web")
+                if not existing_sessions:
+                    prepare_session_classes(self.q, migrate=True)
                 self.uq.migrate()
                 self.wq.migrate()
             else:
                 prepare(self.db, CONSOLE_SCHEMA + "\n" + WATCH_WEB_SCHEMA, migrate=False, store="web")
             prepare_saved_revisions(self.q, migrate=migrate)
+            if not migrate:
+                prepare_session_classes(self.q, migrate=False)
         except Exception:
             self.db.close()
             raise
@@ -201,6 +214,7 @@ class Store:
         store._bind(path, read_only(path.resolve(), database="web"))
         try:
             prepare_saved_revisions(store.q, migrate=False)
+            prepare_session_classes(store.q, migrate=False)
         except Exception:
             store.db.close()
             raise
@@ -484,13 +498,13 @@ class Store:
         # Read and write under the write lock: upgrading a read snapshot another process has written
         # past since fails at once, whatever the busy timeout.
         with self.q.transaction(mode="IMMEDIATE"):
-            row = self.session(activation_id)
-            if row and (row["job_id"], row["persona"], row["task_ref"]) != (job_id, role, task_ref):
+            row = self.q.session(id=activation_id)
+            if row and (row.job_id, row.session_class, row.task_ref) != (job_id, role, task_ref):
                 raise ValueError("activation ID belongs to a different session")
             self.q.register_session(
                 id=activation_id,
                 job_id=job_id,
-                persona=role,
+                session_class=role,
                 daemon=role.title(),
                 tasking=tasking,
                 task_ref=task_ref,
@@ -1894,10 +1908,7 @@ class Store:
         return self.conversation(conversation_id)
 
     def sessions(self, job_id: str) -> list[dict[str, Any]]:
-        return [
-            {**asdict(row), "display_name": display_name(asdict(row))}
-            for row in self.q.job_sessions(job_id=job_id).fetchall()
-        ]
+        return [_session_record(row) for row in self.q.job_sessions(job_id=job_id).fetchall()]
 
     def _record_retry(self, event_seq: int, session: Any, session_id: str, event: dict[str, Any]) -> None:
         """One retry Pi started after a failed provider request, with the status and code that caused it."""
@@ -2110,9 +2121,9 @@ class Store:
 
     def sessions_with_activity(self, job_id: str) -> list[dict[str, Any]]:
         """Return live session state and the timestamp of each last durable event."""
-        rows = [asdict(row) for row in self.q.job_sessions_with_activity(job_id=job_id).fetchall()]
         sessions = []
-        for row in rows:
+        for source in self.q.job_sessions_with_activity(job_id=job_id).fetchall():
+            row = _session_record(source)
             activity = (
                 self.session_activity(row["id"], row["status"])
                 if row["status"] == "running"
@@ -2122,13 +2133,13 @@ class Store:
             question_state = question["state"] if question else None
             activity = display_activity(activity, question_state=question_state)
             sessions.append(
-                {**row, "display_name": display_name(row), "activity": activity, "question_wait_state": question_state}
+                {**row, "activity": activity, "question_wait_state": question_state}
             )
         return sessions
 
     def session(self, session_id: str) -> dict[str, Any] | None:
         row = self.q.session(id=session_id)
-        return {**asdict(row), "display_name": display_name(asdict(row))} if row else None
+        return _session_record(row) if row else None
 
     def resolve_session(self, job_id: str, ref: str | None, event: int | None = None) -> str | None:
         """The session a link names: by its id, or by its agent's name or id. A name covers every
@@ -4691,7 +4702,7 @@ class Store:
             tx.register_session(
                 id=activation_id,
                 job_id=conversation_id,
-                persona="supervisor",
+                session_class="supervisor",
                 daemon="Fork",
                 tasking=title,
                 task_ref=f"goal:{conversation_id}",
@@ -4722,11 +4733,11 @@ class Store:
 
     @staticmethod
     def _record_imported_session(
-        tx: Queries, job_id: str, title: str, persona: str, activation_id: str, session_file: Path,
+        tx: Queries, job_id: str, title: str, session_class: str, activation_id: str, session_file: Path,
         imported: PiSessionImport,
     ) -> None:
         tx.register_session(
-            id=activation_id, job_id=job_id, persona=persona, task_ref=f"goal:{job_id}", tasking=title,
+            id=activation_id, job_id=job_id, session_class=session_class, task_ref=f"goal:{job_id}", tasking=title,
             daemon="Imported Pi session", status="hibernated",
         )
         tx.set_session_status(id=activation_id, status="hibernated", ended_at=None)
@@ -4798,8 +4809,8 @@ class Store:
             if root_id:
                 self.envelopes.link(job_cause(conversation_id), root_id)
             if imported_session is not None:
-                persona = INTERACTIVE_IMPLEMENTER if config.interactive else "supervisor"
-                self._record_imported_session(tx, conversation_id, title, persona, *imported_session)
+                session_class = INTERACTIVE_IMPLEMENTER if config.interactive else "supervisor"
+                self._record_imported_session(tx, conversation_id, title, session_class, *imported_session)
 
     def promote_conversation(
         self,

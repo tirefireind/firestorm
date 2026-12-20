@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS agent_session (
     daemon TEXT NOT NULL, tasking TEXT NOT NULL, task_ref TEXT NOT NULL,
     control TEXT NOT NULL, status TEXT NOT NULL,
     runner_cursor INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ended_at TEXT
+    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ended_at TEXT,
+    session_class TEXT
 );
 CREATE TABLE IF NOT EXISTS event (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
@@ -87,7 +88,7 @@ SELECT
     e.seq,
     e.job_id,
     e.session_id,
-    s.persona,
+    s.session_class,
     s.task_ref,
     json_extract(e.body, '$.message.responseId'),
     COALESCE(json_extract(e.body, '$.recorded_at'), e.created_at),
@@ -435,7 +436,7 @@ SELECT
     id,
     started_at
 FROM agent_session
-WHERE job_id = :job_id AND persona = 'worker' AND task_ref = :task_ref
+WHERE job_id = :job_id AND session_class = 'worker' AND task_ref = :task_ref
 ORDER BY started_at DESC, id DESC LIMIT 12;
 
 -- name: latest-context-estimate?
