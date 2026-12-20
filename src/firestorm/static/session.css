@@ -285,6 +285,17 @@ body.standalone-session {
   font-size: .78rem;
 }
 .session-pane div.log-summary-row { white-space: pre-wrap; }
+/* What a command ran, ahead of its output's box: the command itself, in the log's monospace, unboxed. */
+.session-pane .log-summary-row pre.call-command, .session-pane .live-call pre.call-command {
+  margin: .35rem 0 0;
+  padding: 0;
+  max-height: 12rem;
+  border: 0;
+  box-shadow: none;
+  background: none;
+  color: var(--tfi-black);
+  font-weight: 600;
+}
 .session-pane .consultation-card {
   align-self: stretch;
   text-align: left;
