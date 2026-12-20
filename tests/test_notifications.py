@@ -6,7 +6,7 @@ import os
 import sqlite3
 import subprocess
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -214,6 +214,83 @@ def test_read_notification_pushes_to_connected_consoles(runtime, monkeypatch):
         ):
             [row] = store.db.execute(query).fetchall()
             assert row["read_at"] is not None
+
+    asyncio.run(exercise())
+
+
+_ADAPTER_QUESTION = {
+    "decision_needed": "Choose the adapter scope.",
+    "options": [
+        {"id": "private", "label": "Keep private", "consequence": "No migration.", "recommended": True},
+        {"id": "public", "label": "Make public", "consequence": "Migrate consumers."},
+    ],
+}
+
+
+@pytest.mark.parametrize("claim_before_loss", [False, True])
+def test_sweep_retires_reply_to_archived_asker_without_replaying_it(runtime, claim_before_loss):
+    store = runtime.store
+    _register_demo_job(store)
+    job, asker, key = "demo-job", "buer-001", "saved-answer"
+    cid = asyncio.run(runtime.question(job, "Adapter", "Which scope?", session_id=asker, details=_ADAPTER_QUESTION))
+    store.answer_consultation_durable(
+        job_id=job, consultation_id=cid, expected_revision=1, key=key, message="Keep it internal."
+    )
+    if claim_before_loss:
+        assert store.claim_consultation_reply(asker, key)
+    store.settle_owner_waits()
+    assert store.job(job)["state"] == "needs_owner"
+    store.set_session_status(asker, "archived")
+    store.register_activation(
+        activation_id="replacement", job_id=job, role="mender", task_ref="span:1", tasking="Retry"
+    )
+
+    store.settle_owner_waits()
+    assert store.job(job)["state"] == "running"
+    assert store.consultation_by_id(cid)["state"] == "superseded"
+    saved = store.q.reply(idempotency_key=key)
+    assert (saved.status, saved.message) == ("cancelled", "Keep it internal.")
+    assert not store.q.deliverable_replies(session_id="replacement").fetchall()
+    assert not store.finish_consultation_reply(asker, key, "accepted")  # A late RPC cannot revive it.
+    assert store.q.reply(idempotency_key=key) == saved
+    events = store.console_events_after(asker, 0)
+    assert any(e.get("state") == "superseded" and e.get("consultation_id") == cid for e in events)
+    store.settle_owner_waits()
+    assert store.console_events_after(asker, 0) == events
+
+
+@pytest.mark.parametrize(("receipt", "state"), [("accepted", "discussing"), ("rejected", "superseded")])
+def test_reply_receipt_releases_only_its_own_owner_hold(runtime, receipt, state):
+    store = runtime.store
+    _register_demo_job(store)
+    job, asker, key = "demo-job", "buer-001", "saved-answer"
+    store.register_activation(
+        activation_id="other", job_id=job, role="mender", task_ref="span:2", tasking="Other task"
+    )
+
+    class Receiver:
+        async def send_message(self, command_id, message, attachments):
+            assert (command_id, message, attachments) == (key, "Keep it internal.", [])
+            return {"status": receipt}
+
+    async def exercise():
+        cid = await runtime.question(job, "Adapter", "Which scope?", session_id=asker, details=_ADAPTER_QUESTION)
+        other = await runtime.question(
+            job, "Other adapter", "Which scope?", session_id="other", details=_ADAPTER_QUESTION
+        )
+        store.answer_consultation_durable(
+            job_id=job, consultation_id=cid, expected_revision=1, key=key, message="Keep it internal."
+        )
+        await runtime._deliver_pending_replies(asker, Receiver())
+        assert store.consultation_by_id(cid)["state"] == state
+        assert store.q.reply(idempotency_key=key).status == receipt
+        assert store.job(job)["state"] == "needs_owner"
+        assert store.consultation_by_id(other)["state"] == "awaiting_owner"
+        note = store.needs_attention()[0]
+        assert note["consultation_id"] == other
+        issued = datetime.fromisoformat(note["created_at"]).replace(tzinfo=UTC)
+        assert runtime.expire_owner_questions(now=issued + timedelta(seconds=runtime.owner_question_ttl)) == 1
+        assert store.job(job)["state"] == "running"
 
     asyncio.run(exercise())
 

@@ -1084,6 +1084,13 @@ def test_consultation_reply_after_losing_replacement(tmp_path, monkeypatch, hand
         rig.tick(120, service, sweep=False)
         assert rig.web.session(replacement)["status"] == "archived"
         assert rig.web.conversation_wake_pending(job) == (handoff_status == "queued")
+        runtime.store.settle_owner_waits()
+        if handoff_status == "queued":
+            assert rig.web.job(job)["state"] == "needs_owner"
+            assert rig.web.conversation_wake_pending(job)
+        else:
+            assert rig.web.consultation_by_id(cid)["state"] == "superseded"
+            assert rig.web.job(job)["state"] == "running"
         service = rig.make(job)  # Reconstruct admission using only the persisted wake state.
         rig.tick(121, service, sweep=handoff_status != "queued")
         [fresh] = rig.web.active_conversation_sessions(job)
@@ -1098,7 +1105,7 @@ def test_consultation_reply_after_losing_replacement(tmp_path, monkeypatch, hand
             assert (reply.delivery_session_id, reply.status) == (fresh, "accepted")
         else:
             assert not rig.runners.messages
-            assert (reply.delivery_session_id, reply.status) == (replacement, handoff_status)
+            assert (reply.delivery_session_id, reply.status) == (replacement, "cancelled")
 
 
 def test_host_mailbox_incident_needs_no_parked_reply_route_for_promotion(tmp_path):

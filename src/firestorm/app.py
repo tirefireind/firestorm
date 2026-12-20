@@ -450,12 +450,8 @@ class Runtime:
                     status = "rejected"
                 except (OSError, ConnectionError, RuntimeError):
                     status = "uncertain"
-                if status == "accepted" and state == "delivering":
-                    state = advance_consultation(state, "delivery_accepted")
-                    self.store.q.move_consultation(state=state, id=c["id"])
-                    self._resume_job_if_consultations_clear(c["job_id"])
-                self.store.q.set_reply_status(status=status, idempotency_key=item["idempotency_key"])
-                self.store.db.commit()
+                if not self.store.finish_consultation_reply(session_id, item["idempotency_key"], status):
+                    continue  # The receiver or claim may have been retired during the RPC.
                 if status in {"rejected", "uncertain"}:
                     self.store.record_reply_delivery_incident(session_id, item["idempotency_key"])
                 elif status == "accepted":
@@ -891,28 +887,18 @@ class Runtime:
                 self.store.q.record_consultation_event(
                     job_id=question["job_id"], session_id=question["session_id"], body=json.dumps(event)
                 )
-                self._resume_job_if_consultations_clear(question["job_id"])
+                self.store.q.resume_job_from_owner(job_id=question["job_id"])
                 expired += 1
         return expired
-
-    def settle_owner_waits(self) -> None:
-        """Return every job held for its owner to running once nothing it holds waits on the owner."""
-        with self.store.db:
-            for row in self.store.q.owner_held_jobs().fetchall():
-                self._resume_job_if_consultations_clear(row.id)
 
     async def sweep_owner_questions(self) -> None:
         while True:
             try:
                 self.expire_owner_questions()
-                self.settle_owner_waits()
+                self.store.settle_owner_waits()
             except sqlite3.OperationalError:
-                _LOG.exception("Could not expire owner questions")
+                _LOG.exception("Could not reconcile owner questions")
             await asyncio.sleep(15)
-
-    def _resume_job_if_consultations_clear(self, job_id: str) -> None:
-        if not self.store.q.job_owes_owner(job_id=job_id):
-            self.store.q.resume_job_from_owner(job_id=job_id)
 
     async def reply(
         self,
@@ -979,12 +965,10 @@ class Runtime:
             c["session_id"], "delivery", status="saved", detail="owner reply persisted in the consultation outbox"
         )
         if self.runner_root is None and not self.store.conversation_for_job(job_id):
-            state = advance_consultation(state, "delivery_started")
-            state = advance_consultation(state, "delivery_accepted")
-            self.store.q.move_consultation(state=state, id=c["id"])
-            self.store.q.set_reply_status(status="accepted", idempotency_key=key)
-            self._resume_job_if_consultations_clear(job_id)
-            self.store.db.commit()
+            if not self.store.claim_consultation_reply(c["session_id"], key) or not self.store.finish_consultation_reply(
+                c["session_id"], key, "accepted"
+            ):
+                return {"status": self.store.q.reply(idempotency_key=key).status, "duplicate": False}
             await self.emit(c["session_id"], "message_end", role="user", message=message, attachments=attachments)
             await self.emit(
                 c["session_id"], "delivery", status="accepted", detail="simulated runner accepted owner reply"
@@ -3476,7 +3460,7 @@ async def lifespan(_: Starlette):
         runtime = Runtime()
         try:
             runtime.expire_owner_questions()
-            runtime.settle_owner_waits()
+            runtime.store.settle_owner_waits()
             await runtime.start_runner_tails()
             expiration = asyncio.create_task(runtime.sweep_owner_questions())
             try:

@@ -2634,8 +2634,7 @@ class Store:
             ),
         )
         self.retire_question_notification(c["id"], c["revision"])
-        if not self.q.job_owes_owner(job_id=c["job_id"]):
-            self.q.resume_job_from_owner(job_id=c["job_id"])
+        self.q.resume_job_from_owner(job_id=c["job_id"])
         return {"consultation_id": c["id"], "state": state, "duplicate": False}
 
     def consultation_by_id(self, consultation_id: str) -> dict[str, Any] | None:
@@ -2823,8 +2822,7 @@ class Store:
                 ),
             )
             self.retire_question_notification(c["id"], c["revision"])
-            if not self.q.job_owes_owner(job_id=job_id):
-                self.q.resume_job_from_owner(job_id=job_id)
+            self.q.resume_job_from_owner(job_id=job_id)
         return {
             "consultation_id": consultation_id,
             "state": state,
@@ -2850,6 +2848,50 @@ class Store:
             if root := self.envelopes.cause(f"consultation:{c['id']}"):
                 self.envelopes.link(input_cause(session_id, key), root)
             return c
+
+    def finish_consultation_reply(self, session_id: str, key: str, status: str) -> bool:
+        """Apply a runner receipt only if its send claim survived the outbox sweep."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if not tx.finish_consultation_reply_delivery(idempotency_key=key, session_id=session_id, status=status):
+                return False
+            reply = tx.reply(idempotency_key=key)
+            c = self.consultation_by_id(reply.consultation_id)
+            if c["state"] == "delivering":
+                if status == "accepted":
+                    tx.move_consultation(id=c["id"], state=advance_consultation(c["state"], "delivery_accepted"))
+                elif status == "rejected":
+                    self._retire_consultation_delivery(c, "The receiving runner rejected the reply.")
+            tx.resume_job_from_owner(job_id=c["job_id"])
+            return True
+
+    def _retire_consultation_delivery(self, c: dict[str, Any], reason: str) -> None:
+        """Retain the owner's answer and original routing history without replaying it."""
+        state = advance_consultation(c["state"], "question_superseded")
+        self.q.move_consultation(id=c["id"], state=state)
+        self.q.cancel_orphaned_consultation_replies(consultation_id=c["id"])
+        self.retire_question_notification(c["id"], c["revision"])
+        self.q.record_consultation_event(
+            job_id=c["job_id"],
+            session_id=c["session_id"],
+            body=json.dumps(
+                {
+                    "type": "consultation",
+                    "consultation_id": c["id"],
+                    "revision": c["revision"],
+                    "state": state,
+                    "reason": reason,
+                }
+            ),
+        )
+
+    def settle_owner_waits(self) -> None:
+        """Retire replies with no remaining route, then recover jobs with no owner work."""
+        # Keep selection and retirement atomic against reply claims and queued chat handoffs.
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            for row in tx.orphaned_consultation_deliveries().fetchall():
+                self._retire_consultation_delivery(asdict(row), "The saved reply has no remaining delivery route.")
+            for row in tx.owner_held_jobs().fetchall():
+                tx.resume_job_from_owner(job_id=row.id)
 
     def supersede_agent_question(
         self, consultation_id: str, expected_revision: int, reason: str, *, source_session: str | None = None
@@ -2901,8 +2943,7 @@ class Store:
                     }
                 ),
             )
-            if not tx.job_owes_owner(job_id=job_id):
-                tx.resume_job_from_owner(job_id=job_id)
+            tx.resume_job_from_owner(job_id=job_id)
         return {"ok": True, "question_state": state}
 
     def owns_agent_question(self, c: dict[str, Any], session_id: str) -> bool:
@@ -3565,7 +3606,7 @@ class Store:
             if not owner or owner.owner_job_id != owner_job_id:
                 return None
             while previous := self.consultation_by_id(cid):
-                if previous["state"] != "superseded":
+                if previous["state"] != "superseded" or self.acceptance_clarification(cid, owner_job_id):
                     return cid
                 # A re-opened PR can return to this exact snapshot. Keep the old question and
                 # its notification retired, and deterministically deduplicate the new one.
@@ -3615,7 +3656,9 @@ class Store:
 
     def acceptance_clarification(self, consultation_id: str, owner_job_id: str) -> dict[str, str] | None:
         c = self.consultation_by_id(consultation_id)
-        if not c or c["job_id"] != owner_job_id or c["state"] in {"ignored", "expired", "superseded"}:
+        if not c or c["job_id"] != owner_job_id or not self.acceptance_question(c):
+            return None
+        if c["state"] in {"ignored", "expired"}:
             return None
         decision = json.loads(c["decision"] or "{}")
         answer = None
@@ -3623,9 +3666,10 @@ class Store:
             if decision.get("option_id") == "clarify":
                 answer = decision.get("owner_message")
         else:
-            # Free-text answers remain durable even before a live owner session picks up the reply.
+            # The review consumes the saved answer, not its delivery receipt. Even a superseded
+            # consultation may have a current answer if only its runner delivery was retired.
             for item in reversed(self.consultation_messages(consultation_id)):
-                if item["role"] == "owner" and item["kind"] == "reply":
+                if item["role"] == "owner" and item["kind"] == "reply" and item["revision"] == c["revision"]:
                     answer = json.loads(item["body"]).get("message")
                     break
         return {"id": consultation_id, "question": c["decision_needed"], "answer": answer} if answer else None

@@ -2234,7 +2234,7 @@ def test_a_job_held_for_acknowledgements_nobody_sends_goes_back_to_running(
             VALUES('old',1,'tasks 41, 49','pending')""")
         db.execute("UPDATE job SET state='needs_owner' WHERE id='demo-job'")
         db.commit()
-        runtime.settle_owner_waits()
+        runtime.store.settle_owner_waits()
         assert runtime.store.job("demo-job")["state"] == "running"
     finally:
         runtime.store.db.close()
