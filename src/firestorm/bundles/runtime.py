@@ -137,6 +137,13 @@ def _actor_request(key: str, request: dict[str, Any], *, legacy: bool) -> dict[s
     }
 
 
+def actor_requests(actors: dict[str, Any], *, legacy: bool = False) -> dict[str, Any]:
+    """Normalize future requests identically for graph offers and coroutine replay."""
+    if len(actors) > 32 or any(not isinstance(key, str) or not _KEY.fullmatch(key) for key in actors):
+        raise FlowError("a flow can declare at most 32 actor futures with bounded keys")
+    return {key: _actor_request(key, request, legacy=legacy) for key, request in actors.items()}
+
+
 class FlowHost:
     def __init__(self, bundle: Bundle, implementation: dict[str, str] | str | None = None) -> None:
         self.loader = bundle_loader(bundle)
@@ -214,8 +221,7 @@ class FlowHost:
         finally:
             self._waiting.reset(tracking)
         actors, publications, completions = plan["actors"], plan["publications"], plan["completions"]
-        if len(actors) > 32 or any(not isinstance(key, str) or not _KEY.fullmatch(key) for key in actors):
-            raise FlowError("a flow can declare at most 32 actor futures with bounded keys")
+        actors = actor_requests(actors, legacy=self.legacy)
         if len(publications) + len(completions) > 1:
             raise FlowError("a flow can finish or publish only once")
         if (publications or completions) and set(actors) - results.keys():
@@ -224,6 +230,6 @@ class FlowHost:
             raise FlowError("a flow must complete, publish or wait for effects")
         return {
             **plan,
-            "actors": {key: _actor_request(key, request, legacy=self.legacy) for key, request in actors.items()},
+            "actors": actors,
             "suspended": suspended,
         }
