@@ -24,6 +24,7 @@ _CONTRACTS = {
         "local_only", "director_access",
     }),
     "review_report": ("review_protocol.md.j2", set()),
+    "review_refinement": ("review_refinement.md.j2", {"mode", "files"}),
 }
 _ENVIRONMENT = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
 

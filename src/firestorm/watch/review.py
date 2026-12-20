@@ -90,6 +90,7 @@ from firestorm.watch.review_snapshot import (
     reviewed_patch_changed,
 )
 from firestorm.watch.review_sweep import REVIEW_SWEEP_RECEIPT_VERSION, SELECT, SWEEP, review_sweep_observation
+from firestorm.watch.review_refinement import refinement_pin
 from firestorm.watch.review_workflow import ReviewWorkflow, render_actor
 from firestorm.watch.scheduler import Request
 from firestorm.watch.sources import SnapshotPoll, read_snapshot
@@ -1283,6 +1284,7 @@ class Reviewing(ReplayObservations):
                     "publication_pins": {
                         "head_ref": pr.head_ref, "head_repo": pr.head_repo, "base_repo": pr.base_repo,
                     },
+                    **refinement_pin(self.service.bound.target or {}, worktree, self.checkout.repo),
                 },
                 **packet,
             ),

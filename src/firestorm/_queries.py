@@ -1212,6 +1212,11 @@ class EventsAfterRow:
 
 
 @dataclass(slots=True)
+class ReviewReadPathsRow:
+    path: str
+
+
+@dataclass(slots=True)
 class NoticeOriginRow:
     kind: str
     command_id: str
@@ -2736,6 +2741,9 @@ and auto-close retain the workspace until explicit archive."""
 
     def events_after(self, *, session_id: Any, after: Any) -> Result[EventsAfterRow]:
         return Result(self._conn, "SELECT seq, job_id, session_id, body FROM event WHERE session_id = :session_id AND seq > :after ORDER BY seq;", {"session_id": session_id, "after": after}, lambda _r: EventsAfterRow(seq=_r["seq"], job_id=_r["job_id"], session_id=_r["session_id"], body=_r["body"]), ("seq", "job_id", "session_id", "body", ), name="events_after")
+
+    def review_read_paths(self, *, session_id: Any) -> Result[ReviewReadPathsRow]:
+        return Result(self._conn, "SELECT DISTINCT json_extract(body, '$.args.path') AS path FROM event WHERE session_id = :session_id AND kind = 'tool_execution_start' AND json_extract(body, '$.toolName') = 'read' AND json_type(body, '$.args.path') = 'text';", {"session_id": session_id}, lambda _r: ReviewReadPathsRow(path=_r["path"]), ("path", ), name="review_read_paths")
 
     def notice_origin(self, *, session_id: Any, seq: int, message: str) -> NoticeOriginRow | None:
         """The prompt or owner message a session was given that a later notice echoes."""
@@ -4387,6 +4395,9 @@ and auto-close retain the workspace until explicit archive."""
 
     def events_after(self, *, session_id: Any, after: Any) -> AsyncResult[EventsAfterRow]:
         return AsyncResult(self._conn, "SELECT seq, job_id, session_id, body FROM event WHERE session_id = :session_id AND seq > :after ORDER BY seq;", {"session_id": session_id, "after": after}, lambda _r: EventsAfterRow(seq=_r["seq"], job_id=_r["job_id"], session_id=_r["session_id"], body=_r["body"]), ("seq", "job_id", "session_id", "body", ))
+
+    def review_read_paths(self, *, session_id: Any) -> AsyncResult[ReviewReadPathsRow]:
+        return AsyncResult(self._conn, "SELECT DISTINCT json_extract(body, '$.args.path') AS path FROM event WHERE session_id = :session_id AND kind = 'tool_execution_start' AND json_extract(body, '$.toolName') = 'read' AND json_type(body, '$.args.path') = 'text';", {"session_id": session_id}, lambda _r: ReviewReadPathsRow(path=_r["path"]), ("path", ))
 
     async def notice_origin(self, *, session_id: Any, seq: int, message: str) -> NoticeOriginRow | None:
         """The prompt or owner message a session was given that a later notice echoes."""

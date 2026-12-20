@@ -58,6 +58,7 @@ review_minion = storm.rule(
         "hold_lease": attr.duration(default = duration.hours(12)),
         "max_change_requests": attr.int(default = 3, min = 1, tunable = True),
         "max_repairs": attr.int(default = None, min = 0),
+        "refinement_max_passes": attr.int(default = 1, min = 0, max = 2),
         "on_verdict": attr.function(default = storm.graph_ref("@firestorm//defs:review_rules.star", "on_verdict")),
         "reactor": attr.function(default = storm.graph_ref("@firestorm//defs:review_rules.star", "review_reactor")),
         "review_publication": attr.function(default = storm.graph_ref("@firestorm//defs:review_rules.star", "review_publication")),
@@ -120,6 +121,7 @@ review_minion = storm.rule(
     supersedes = storm.graph_ref("@firestorm//defs:review_rules.star", "review_supersedes"),
     decisions = {
         "turn": storm.graph_ref("@firestorm//defs:review_turn.star", "review_turn"),
+        "on_review_draft": storm.graph_ref("@firestorm//defs:review_refinement.star", "review_refinement"),
         # An offer-only turn can keep the default scope and observations pinned.
         "turn_baseline": storm.graph_ref("@firestorm//defs:review_turn.star", "review_turn"),
         "turn_compat": storm.graph_ref("@firestorm//defs:review_sweep.star", "review_admission"),

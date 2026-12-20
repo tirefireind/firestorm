@@ -14,6 +14,12 @@ FROM event
 WHERE session_id = :session_id AND seq > :after
 ORDER BY seq;
 
+-- name: review-read-paths
+SELECT DISTINCT json_extract(body, '$.args.path') AS path
+FROM event
+WHERE session_id = :session_id AND kind = 'tool_execution_start'
+    AND json_extract(body, '$.toolName') = 'read' AND json_type(body, '$.args.path') = 'text';
+
 -- name: notice-origin?
 -- The prompt or owner message a session was given that a later notice echoes.
 SELECT

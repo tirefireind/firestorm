@@ -112,7 +112,7 @@ A sweep offers; the scheduler admits. Requests from every job wait in one queue 
 
 ### A review
 
-For each admitted PR the watch fetches the head, base and trusted ref, checks out the head in a free slot, and starts a `critic` with the trusted ref's instructions and the review packet. The critic gets the identity's token to read threads and CI logs; the watch does the posting. The critic ends by calling `firestorm_submit_review` with `approve`, `request_changes` or `no_verdict`. A critic that stops without a report is nudged twice, then failed; one that exceeds its budget or loses its runner is failed. `no_verdict` is final for that head.
+For each admitted PR the watch fetches the head, base and trusted ref, checks out the head in a free slot, and starts a `critic` with the trusted ref's instructions and the review packet. The critic gets the identity's token to read threads and CI logs; the watch does the posting. The critic ends by calling `firestorm_submit_review` with `approve`, `request_changes` or `no_verdict`. The same session can be asked to [refine a standalone verdict](review-decisions.md#standalone-review-refinement) before intake records it. A critic that stops without a report is nudged twice, then failed; one that exceeds its budget or loses its runner is failed. `no_verdict` is final for that head.
 
 With `workflow` instead of `critic`, the review is a Starlark pull flow (panels, lenses, acceptance); see [review-workflows.md](review-workflows.md#starlark-review-workflows).
 
@@ -275,6 +275,7 @@ Durations use `duration.minutes/hours/days`. Attributes marked tunable can be ov
 | `hold_labels`, `hold_lease` | `["wip"]`, 12 hours | See [Holds](#holds). |
 | `max_change_requests` | 3 (tunable) | Change requests at distinct heads before the director's turn. |
 | `max_repairs` | `max_change_requests` | Automated repair rounds per PR. |
+| `refinement_max_passes` | 1 | Maximum focused passes before a standalone verdict is accepted (0–2). |
 | `sign`, `dry_run` | `True`, `False` (tunable) | Sign posted reviews; record verdicts without posting. |
 | `auto_merge_bases`, `auto_rebase_bases`, `auto_merge_method` | `[]`, `[]`, `"squash"` | Integration merging; see above. |
 | `on_verdict`, `repair_step`, `repair_arbitrator` | `defs/review_repair.star`, `defs/repair_arbitration.star` | Repair routing policy. |

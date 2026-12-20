@@ -56,6 +56,7 @@ from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
 from firestorm.watch.config import DIRECTOR_MCP_OWNER, SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
+from firestorm.watch.review_refinement import Refinement, blocking_coverage
 from firestorm.watch.review_subjects import review_subjects
 from firestorm.workflow import OrchestrationWorkflow
 
@@ -514,6 +515,16 @@ class Store:
             elif status == "running":
                 self.q.read_runner_loss_incidents(session_id=activation_id)
 
+    def review_refinement_cursor(self, activation_id: str, command_id: str) -> int | None:
+        """Skip optional policy work for retries; the write transaction rechecks these facts."""
+        if (
+            self.wq.pr_review_for_activation(activation_id=activation_id)
+            or self.wq.pr_review_by_command(command_id=command_id)
+            or self.wq.review_refinement_by_command(command_id=command_id)
+        ):
+            return None
+        return len(self.wq.review_refinements_for_activation(activation_id=activation_id).fetchall())
+
     def record_pr_review(
         self,
         *,
@@ -528,8 +539,10 @@ class Store:
         ci_unrelated: list[str] | None = None,
         max_severity: str | None = None,
         report: dict[str, Any] | None = None,
+        expected_passes: int | None = None,
+        refinement: Refinement | None = None,
     ) -> dict[str, Any]:
-        """Keep a critic's one verdict for the head it was assigned; posting is the watch's."""
+        """Keep a critic's one publishable verdict for its assigned head; drafts stay private."""
         if not isinstance(command_id, str) or not 1 <= len(command_id) <= 128:
             raise ValueError("review needs a bounded command ID")
         if verdict not in {"approve", "request_changes", "no_verdict"}:
@@ -568,13 +581,28 @@ class Store:
             if "acceptance_verdict" in report and verdict != "no_verdict":
                 raise ValueError("acceptance reports must use the panel's neutral transport verdict (no_verdict)")
             payload["report"] = report
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        with self.q.transaction(mode="IMMEDIATE"):
+
+        def payload_hash(fields: dict[str, Any]) -> str:
+            return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        digest = payload_hash({**payload, "max_severity": max_severity})
+        with self.q.transaction(mode="IMMEDIATE") as tx:
             prior = self.wq.pr_review_by_command(command_id=command_id)
             if prior:
-                if prior.payload_hash != digest:
+                if prior.payload_hash not in (digest, payload_hash(payload)):
                     raise ValueError("review command ID reused with different content")
                 return {"command_id": command_id, "verdict": prior.verdict, "duplicate": True}
+            draft = self.wq.review_refinement_by_command(command_id=command_id)
+            if draft:
+                if draft.draft_payload_hash != digest:
+                    raise ValueError("review command ID reused with different content")
+                requested = Refinement(draft.mode, json.loads(draft.uncovered_files_json), draft.instruction)
+                return {
+                    "status": "refinement_requested",
+                    "command_id": command_id,
+                    "duplicate": True,
+                    "refinement": requested.response(draft.pass_index),
+                }
             session = self.session(activation_id)
             if not session or session["persona"] != "critic" or session["status"] != "running":
                 raise ValueError("critic activation is not live")
@@ -590,6 +618,57 @@ class Store:
                     "Refused request_changes: only P0 and P1 defects are blocking. "
                     "P2 and P3 findings are non-blocking; submit approve (with non-blocking notes) instead."
                 )
+            passes = self.wq.review_refinements_for_activation(activation_id=activation_id).fetchall()
+            if expected_passes is not None and expected_passes != len(passes):
+                raise ValueError("review advanced while evaluating the draft; retry after reading the previous result")
+            if passes and report is not None:
+                raise ValueError("a standalone review draft requires a standalone final verdict")
+            job_id = session["job_id"]
+            if refinement is not None:
+                if report is not None or verdict == "no_verdict" or not 0 <= len(passes) < 2:
+                    raise ValueError("ineligible review refinement")
+                count, _ = blocking_coverage(body)
+                pass_index = len(passes)
+                self.wq.insert_review_refinement(
+                    activation_id=activation_id,
+                    pass_index=pass_index,
+                    job_id=job_id,
+                    pr=pr,
+                    head_sha=head_sha,
+                    mode=refinement.mode,
+                    uncovered_files_json=json.dumps(refinement.files),
+                    instruction=refinement.instruction,
+                    draft_command_id=command_id,
+                    draft_payload_hash=digest,
+                    draft_verdict=verdict,
+                    draft_blocking_count=count,
+                    draft_body=body,
+                )
+                kind = "review_refinement_requested"
+                tx.insert_event(
+                    job_id=job_id,
+                    session_id=activation_id,
+                    kind=kind,
+                    body=json.dumps(
+                        {
+                            "type": kind,
+                            "pr": pr,
+                            "head_sha": head_sha,
+                            "pass_index": pass_index,
+                            "command_id": command_id,
+                            "mode": refinement.mode,
+                            "uncovered_files": refinement.files,
+                            "draft_verdict": verdict,
+                            "draft_blocking_count": count,
+                        }
+                    ),
+                )
+                return {
+                    "status": "refinement_requested",
+                    "command_id": command_id,
+                    "duplicate": False,
+                    "refinement": refinement.response(pass_index),
+                }
             self.wq.insert_pr_review(
                 command_id=command_id,
                 activation_id=activation_id,
@@ -604,6 +683,39 @@ class Store:
                 payload_hash=digest,
                 report=json.dumps(report, sort_keys=True) if report is not None else None,
             )
+            if passes:
+                final_count, _ = blocking_coverage(body)
+                for draft in passes:
+                    changed = draft.draft_verdict != verdict
+                    self.wq.complete_review_refinement(
+                        activation_id=activation_id,
+                        pass_index=draft.pass_index,
+                        final_verdict=verdict,
+                        final_blocking_count=final_count,
+                        verdict_changed=int(changed),
+                    )
+                    kind = "review_refinement_completed"
+                    tx.insert_event(
+                        job_id=job_id,
+                        session_id=activation_id,
+                        kind=kind,
+                        body=json.dumps(
+                            {
+                                "type": kind,
+                                "pr": pr,
+                                "head_sha": head_sha,
+                                "pass_index": draft.pass_index,
+                                "command_id": command_id,
+                                "draft_command_id": draft.draft_command_id,
+                                "mode": draft.mode,
+                                "draft_verdict": draft.draft_verdict,
+                                "draft_blocking_count": draft.draft_blocking_count,
+                                "final_verdict": verdict,
+                                "final_blocking_count": final_count,
+                                "verdict_changed": changed,
+                            }
+                        ),
+                    )
             return {"command_id": command_id, "verdict": verdict, "duplicate": False}
 
     def pr_review_for_activation(self, activation_id: str) -> dict[str, Any] | None:
