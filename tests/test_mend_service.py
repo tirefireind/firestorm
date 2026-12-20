@@ -744,6 +744,30 @@ def test_a_forge_outage_keeps_the_outcome_and_asks_again(tmp_path: Path) -> None
     assert rig.tick(20)["collected"][0]["state"] == "opened"
 
 
+@pytest.mark.parametrize("driver_outcome", ["model_failure", "disconnected"])
+def test_repair_result_reported_during_the_driver_read_takes_precedence(
+    tmp_path: Path, monkeypatch, driver_outcome: str,
+) -> None:
+    rig = Rig(tmp_path, [span(14, CLOCK)])
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    summary = Runners.Client.summary
+    result = "The recorded failure was an RBE eviction; no patch is needed."
+
+    async def finish_during_read(client):
+        if client.activation_id == sid and not rig.service.work.result(sid):
+            rig.submit(sid, "no_fix", summary=result)
+            if driver_outcome == "disconnected":
+                raise ConnectionRefusedError("runner exited")
+            rig.runners.summaries[sid].update(
+                agent_phase="settled", is_streaming=False, last_sequence=2, settled_model_error_sequence=1,
+            )
+        return await summary(client)
+
+    monkeypatch.setattr(Runners.Client, "summary", finish_during_read)
+    [done] = rig.tick(100)["collected"]
+    assert (done["state"], done["detail"]) == ("no_fix", result)
+
+
 def test_finding_nothing_to_repair_stops_the_span_until_an_operator_retries_it(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(14, CLOCK), span(41, DOCK)], slots=2)
     clock, dock = rig.tick()["sweep"]["dispatched"]

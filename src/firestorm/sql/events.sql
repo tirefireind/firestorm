@@ -95,7 +95,8 @@ SELECT
     json_extract(body, '$.message.role') AS role,
     json_extract(body, '$.assistantMessageEvent.type') AS delta_type,
     json_extract(body, '$.toolName') AS tool_name,
-    json_extract(body, '$.willRetry') AS will_retry
+    json_extract(body, '$.willRetry') AS will_retry,
+    json_extract(body, '$.model_error_sequence') AS model_error_sequence
 FROM event
 WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds))
 ORDER BY seq DESC;

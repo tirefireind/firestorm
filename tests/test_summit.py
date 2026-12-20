@@ -762,7 +762,8 @@ def test_reopening_a_legacy_delegated_conversation_does_not_restore_apex(tmp_pat
         assert not commands.job_settings(rig.web, job).apex
 
 
-def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outcome", ["success", "provider_error", "retries_exhausted", "overflow_exhausted"])
+def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_path: Path, outcome: str) -> None:
     rig = Rig(tmp_path)
     apex = commands.create_agent(rig.web, task="Supervise.", mode="summit")["job_id"]
     parent = rig.make(apex)
@@ -784,11 +785,48 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
     assert not rig.runners.stopped  # An ordinary end of turn is not completion.
 
     rig.runners.summaries[sid].update(agent_phase="running", is_streaming=True)
+    rig.web.append_runner_event(sid, {
+        "type": "agent_start", "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+        "recorded_at": (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+    })
     rig.ask(sid, "finish", summary="Audit complete; no PR needed.")
     rig.tick(4, service)
     assert rig.web.job(job)["state"] == "running" and not rig.runners.stopped
-    rig.settle(sid)
-    rig.runners.summaries[sid].update(phase="running", settled_sequence=2)
+    summary = rig.runners.summaries[sid]
+    if outcome != "success":
+        failed = {"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}
+        events = [failed, {"type": "agent_end"}]
+        if outcome == "retries_exhausted":
+            for attempt in (1, 2):
+                events.extend([
+                    {"type": "auto_retry_start", "attempt": attempt}, {"type": "agent_start"},
+                    failed, {"type": "agent_end"},
+                ])
+            events.append({"type": "auto_retry_end", "success": False})
+        elif outcome == "overflow_exhausted":
+            events.extend([
+                {"type": "compaction_start", "reason": "overflow"},
+                {"type": "compaction_end", "willRetry": True},
+                {"type": "agent_start"}, failed, {"type": "agent_end"},
+            ])
+        first = rig.web.session(sid)["runner_cursor"] + 1
+        error_sequence = first + max(i for i, event in enumerate(events) if event == failed)
+        sequence = first + len(events)
+        events.append({"type": "agent_settled", "model_error_sequence": error_sequence})
+        summary.update(
+            phase="running", agent_phase="settled", is_streaming=False, last_sequence=sequence,
+            settled_sequence=sequence, settled_model_error_sequence=error_sequence,
+        )
+        rig.tick(4, service, sweep=False)
+        assert rig.web.session(sid)["status"] == "running"  # Wait for the finish turn journal.
+        for n, event in enumerate(events, start=first):
+            rig.web.append_runner_event(sid, {
+                **event, "activation_id": sid, "sequence": n, "recorded_at": datetime.now(UTC).isoformat(),
+            })
+        assert rig.web.session_activity(sid, "running")["phase"] == "failed"
+    else:
+        rig.settle(sid)
+        summary.update(phase="running", settled_sequence=summary["last_sequence"])
     rig.tick(5, service, sweep=False)
     assert rig.web.session(sid)["status"] == "hibernating"
 
@@ -1211,23 +1249,50 @@ def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, b
     elif blocker == "child":
         commands.create_agent(rig.web, task="Keep working.", parent_job_id=job)
     elif blocker == "later_turn":
-        # Replayed late, but recorded after the request. Even if the turn already settled,
-        # a receipt from the preceding turn must not close the conversation.
-        rig.web.append_runner_event(
-            sid,
-            {
-                "activation_id": sid,
-                "sequence": rig.web.session(sid)["runner_cursor"] + 1,
-                "type": "agent_start",
-                "recorded_at": (datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
-            },
-        )
+        # Replayed late, but recorded after the request. A new run supersedes it.
+        rig.web.append_runner_event(sid, {
+            "type": "agent_start", "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+            "recorded_at": datetime.now(UTC).isoformat(),
+        })
+        assert rig.web.q.conversation_finish_request(session_id=sid, parked=False) is None
     record_helper_exit(rig, sid)
     rig.tick(2, service, sweep=False)
     assert rig.web.job(job)["state"] == "running"
     assert not any(e["type"] == "conversation_auto_closed" for e in rig.web.events(sid))
     if blocker == "input":
         assert rig.web.q.session_message(idempotency_key="more-work").status == "queued"
+
+
+@pytest.mark.parametrize("blocker", ["new_input", "cancellation", "next_run"])
+def test_an_in_run_retry_does_not_shield_finish_against_later_work(tmp_path: Path, blocker: str) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX, bounded=True,
+    )["job_id"]
+    rig.tick(0, rig.make(job))
+    [sid] = rig.web.active_conversation_sessions(job)
+
+    def record(kind, at=None, **body):
+        rig.web.append_runner_event(sid, {
+            "type": kind, "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+            "recorded_at": (at or datetime.now(UTC)).isoformat(), **body,
+        })
+
+    record("agent_start", at=datetime.now(UTC) - timedelta(seconds=1))
+    rig.ask(sid, "finish", summary="Done with the adapter.")
+    record("agent_end")
+    record("compaction_end", willRetry=True)
+    record("agent_start")
+    assert rig.web.q.conversation_finish_request(session_id=sid, parked=False)
+    if blocker == "new_input":
+        record("owner_message", role="user", message="Keep going.")
+    elif blocker == "cancellation":
+        record("agent_settled", aborted=True)
+    else:
+        record("agent_settled")
+        assert rig.web.q.conversation_finish_request(session_id=sid, parked=False)
+        record("agent_start")
+    assert rig.web.q.conversation_finish_request(session_id=sid, parked=False) is None
 
 
 def test_apex_close_requires_an_idle_child_unless_forced(tmp_path: Path) -> None:

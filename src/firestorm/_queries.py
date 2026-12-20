@@ -868,6 +868,7 @@ class SessionAwaitingOwnerInputRow:
 @dataclass(slots=True)
 class LastSettledSequenceRow:
     sequence: Any
+    model_error_sequence: Any
 
 
 @dataclass(slots=True)
@@ -1298,6 +1299,7 @@ class RecentActivityEventsRow:
     delta_type: Any
     tool_name: Any
     will_retry: Any
+    model_error_sequence: Any
 
 
 @dataclass(slots=True)
@@ -2405,9 +2407,9 @@ Only INSERT needs bridging: both versions treat revisions as immutable and appen
         return SessionAwaitingOwnerInputRow(found=_row["found"]) if _row is not None else None
 
     def last_settled_sequence(self, *, session_id: Any) -> LastSettledSequenceRow | None:
-        _cur = self.__named_query(self._conn, "last_settled_sequence", "execute", "SELECT CAST(json_extract(body, '$.runner_sequence') AS INTEGER) AS sequence FROM event WHERE session_id = :session_id AND kind = 'agent_settled' ORDER BY seq DESC LIMIT 1;", {"session_id": session_id})
+        _cur = self.__named_query(self._conn, "last_settled_sequence", "execute", "SELECT CAST(json_extract(body, '$.runner_sequence') AS INTEGER) AS sequence, json_extract(body, '$.model_error_sequence') AS model_error_sequence FROM event WHERE session_id = :session_id AND kind = 'agent_settled' ORDER BY seq DESC LIMIT 1;", {"session_id": session_id})
         _row = _cur.fetchone()
-        return LastSettledSequenceRow(sequence=_row["sequence"]) if _row is not None else None
+        return LastSettledSequenceRow(sequence=_row["sequence"], model_error_sequence=_row["model_error_sequence"]) if _row is not None else None
 
     def input_after_sequence(self, *, session_id: Any, sequence: Any) -> InputAfterSequenceRow | None:
         _cur = self.__named_query(self._conn, "input_after_sequence", "execute", "SELECT 1 AS found FROM event WHERE session_id = :session_id AND kind IN ('activation_prompt', 'owner_message', 'firestorm_notice') AND CAST(json_extract(body, '$.runner_sequence') AS INTEGER) > :sequence LIMIT 1;", {"session_id": session_id, "sequence": sequence})
@@ -2771,10 +2773,12 @@ A saved acceptance answer belongs to the review workflow. Notifying its runner i
         return LegacyRetirementHeadRow(id=_row["id"], status=_row["status"], runner_cursor=_row["runner_cursor"], other_active=_row["other_active"], parked_and_replayed=_row["parked_and_replayed"]) if _row is not None else None
 
     def conversation_finish_request(self, *, session_id: Any, parked: Any) -> DirectionFts | None:
-        """Only the latest request on this activation counts. A later turn or delivered input supersedes it,
-even if its runner journal reached SQLite after the request did.
+        """Only the latest request on this activation counts. New input, a new run or an aborted run
+supersedes it even if its runner journal reached SQLite after the request did.
+Only the first start before agent_settled opens a Pi run.
+Later starts in that run include provider and overflow recovery.
 Parking has finished AND the journal, including any raced input, has been replayed."""
-        _cur = self.__named_query(self._conn, "conversation_finish_request", "execute", "WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'firestorm_notice', 'agent_start', 'activation_prompt') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
+        _cur = self.__named_query(self._conn, "conversation_finish_request", "execute", "WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'firestorm_notice', 'activation_prompt') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted')) OR (e.kind = 'agent_start' AND (json_extract(e.body, '$.causal_command_id') IS NOT NULL OR (SELECT boundary.kind FROM event AS boundary WHERE boundary.session_id = e.session_id AND boundary.seq < e.seq AND boundary.kind IN ('agent_start', 'agent_settled') ORDER BY boundary.seq DESC LIMIT 1) IS NOT 'agent_start'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
         _row = _cur.fetchone()
         return DirectionFts(body=_row["body"]) if _row is not None else None
 
@@ -2980,7 +2984,7 @@ and auto-close retain the workspace until explicit archive."""
 
     def recent_activity_events(self, *, session_id: Any, kinds: Any) -> Result[RecentActivityEventsRow]:
         """A session's newest events of the kinds its activity is read from (a JSON list), newest first."""
-        return Result(self._conn, "SELECT kind, json_extract(body, '$.message.role') AS role, json_extract(body, '$.assistantMessageEvent.type') AS delta_type, json_extract(body, '$.toolName') AS tool_name, json_extract(body, '$.willRetry') AS will_retry FROM event WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds)) ORDER BY seq DESC;", {"session_id": session_id, "kinds": kinds}, lambda _r: RecentActivityEventsRow(kind=_r["kind"], role=_r["role"], delta_type=_r["delta_type"], tool_name=_r["tool_name"], will_retry=_r["will_retry"]), ("kind", "role", "delta_type", "tool_name", "will_retry", ), name="recent_activity_events")
+        return Result(self._conn, "SELECT kind, json_extract(body, '$.message.role') AS role, json_extract(body, '$.assistantMessageEvent.type') AS delta_type, json_extract(body, '$.toolName') AS tool_name, json_extract(body, '$.willRetry') AS will_retry, json_extract(body, '$.model_error_sequence') AS model_error_sequence FROM event WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds)) ORDER BY seq DESC;", {"session_id": session_id, "kinds": kinds}, lambda _r: RecentActivityEventsRow(kind=_r["kind"], role=_r["role"], delta_type=_r["delta_type"], tool_name=_r["tool_name"], will_retry=_r["will_retry"], model_error_sequence=_r["model_error_sequence"]), ("kind", "role", "delta_type", "tool_name", "will_retry", "model_error_sequence", ), name="recent_activity_events")
 
     def working_since(self, *, session_id: Any) -> WorkingSinceRow | None:
         """When a session's current stretch of work began: its first agent_start since it last settled."""
@@ -4215,9 +4219,9 @@ Only INSERT needs bridging: both versions treat revisions as immutable and appen
         return SessionAwaitingOwnerInputRow(found=_row["found"]) if _row is not None else None
 
     async def last_settled_sequence(self, *, session_id: Any) -> LastSettledSequenceRow | None:
-        _cur = await self._conn.execute("SELECT CAST(json_extract(body, '$.runner_sequence') AS INTEGER) AS sequence FROM event WHERE session_id = :session_id AND kind = 'agent_settled' ORDER BY seq DESC LIMIT 1;", {"session_id": session_id})
+        _cur = await self._conn.execute("SELECT CAST(json_extract(body, '$.runner_sequence') AS INTEGER) AS sequence, json_extract(body, '$.model_error_sequence') AS model_error_sequence FROM event WHERE session_id = :session_id AND kind = 'agent_settled' ORDER BY seq DESC LIMIT 1;", {"session_id": session_id})
         _row = await _cur.fetchone()
-        return LastSettledSequenceRow(sequence=_row["sequence"]) if _row is not None else None
+        return LastSettledSequenceRow(sequence=_row["sequence"], model_error_sequence=_row["model_error_sequence"]) if _row is not None else None
 
     async def input_after_sequence(self, *, session_id: Any, sequence: Any) -> InputAfterSequenceRow | None:
         _cur = await self._conn.execute("SELECT 1 AS found FROM event WHERE session_id = :session_id AND kind IN ('activation_prompt', 'owner_message', 'firestorm_notice') AND CAST(json_extract(body, '$.runner_sequence') AS INTEGER) > :sequence LIMIT 1;", {"session_id": session_id, "sequence": sequence})
@@ -4581,10 +4585,12 @@ A saved acceptance answer belongs to the review workflow. Notifying its runner i
         return LegacyRetirementHeadRow(id=_row["id"], status=_row["status"], runner_cursor=_row["runner_cursor"], other_active=_row["other_active"], parked_and_replayed=_row["parked_and_replayed"]) if _row is not None else None
 
     async def conversation_finish_request(self, *, session_id: Any, parked: Any) -> DirectionFts | None:
-        """Only the latest request on this activation counts. A later turn or delivered input supersedes it,
-even if its runner journal reached SQLite after the request did.
+        """Only the latest request on this activation counts. New input, a new run or an aborted run
+supersedes it even if its runner journal reached SQLite after the request did.
+Only the first start before agent_settled opens a Pi run.
+Later starts in that run include provider and overflow recovery.
 Parking has finished AND the journal, including any raced input, has been replayed."""
-        _cur = await self._conn.execute("WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'firestorm_notice', 'agent_start', 'activation_prompt') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
+        _cur = await self._conn.execute("WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'firestorm_notice', 'activation_prompt') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted')) OR (e.kind = 'agent_start' AND (json_extract(e.body, '$.causal_command_id') IS NOT NULL OR (SELECT boundary.kind FROM event AS boundary WHERE boundary.session_id = e.session_id AND boundary.seq < e.seq AND boundary.kind IN ('agent_start', 'agent_settled') ORDER BY boundary.seq DESC LIMIT 1) IS NOT 'agent_start'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
         _row = await _cur.fetchone()
         return DirectionFts(body=_row["body"]) if _row is not None else None
 
@@ -4790,7 +4796,7 @@ and auto-close retain the workspace until explicit archive."""
 
     def recent_activity_events(self, *, session_id: Any, kinds: Any) -> AsyncResult[RecentActivityEventsRow]:
         """A session's newest events of the kinds its activity is read from (a JSON list), newest first."""
-        return AsyncResult(self._conn, "SELECT kind, json_extract(body, '$.message.role') AS role, json_extract(body, '$.assistantMessageEvent.type') AS delta_type, json_extract(body, '$.toolName') AS tool_name, json_extract(body, '$.willRetry') AS will_retry FROM event WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds)) ORDER BY seq DESC;", {"session_id": session_id, "kinds": kinds}, lambda _r: RecentActivityEventsRow(kind=_r["kind"], role=_r["role"], delta_type=_r["delta_type"], tool_name=_r["tool_name"], will_retry=_r["will_retry"]), ("kind", "role", "delta_type", "tool_name", "will_retry", ))
+        return AsyncResult(self._conn, "SELECT kind, json_extract(body, '$.message.role') AS role, json_extract(body, '$.assistantMessageEvent.type') AS delta_type, json_extract(body, '$.toolName') AS tool_name, json_extract(body, '$.willRetry') AS will_retry, json_extract(body, '$.model_error_sequence') AS model_error_sequence FROM event WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds)) ORDER BY seq DESC;", {"session_id": session_id, "kinds": kinds}, lambda _r: RecentActivityEventsRow(kind=_r["kind"], role=_r["role"], delta_type=_r["delta_type"], tool_name=_r["tool_name"], will_retry=_r["will_retry"], model_error_sequence=_r["model_error_sequence"]), ("kind", "role", "delta_type", "tool_name", "will_retry", "model_error_sequence", ))
 
     async def working_since(self, *, session_id: Any) -> WorkingSinceRow | None:
         """When a session's current stretch of work began: its first agent_start since it last settled."""

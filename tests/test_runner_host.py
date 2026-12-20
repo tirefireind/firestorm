@@ -132,6 +132,107 @@ def test_model_error_summary_survives_runner_journal_reopen_without_transcript(t
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("journal", ["events.jsonl", "lifecycle.jsonl"])
+@pytest.mark.parametrize("retry", ["none", "exhausted", "recovered", "aborted"])
+def test_provider_error_is_terminal_only_at_pi_settlement(tmp_path: Path, journal: str, retry: str) -> None:
+    async def exercise() -> None:
+        options = dict(
+            activation_id="chat",
+            cwd=tmp_path,
+            session_dir=tmp_path / "pi-session",
+            journal_path=tmp_path / journal,
+            control_socket=tmp_path / "control.sock",
+            events_socket=tmp_path / "events.sock",
+            start_idle=True,
+        )
+        host = RunnerHost(**options)
+        host._phase = "running"
+        host.rpc = SimpleNamespace(process=SimpleNamespace(returncode=None))
+        # A tool has already returned. Never replay its input to recover the model call.
+        await host._on_pi_event({"type": "agent_start"})
+        await host._on_pi_event({"type": "tool_execution_end", "toolCallId": "done", "toolName": "bash"})
+        failed = {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "JSON error injected into SSE stream",
+            },
+        }
+        await host._on_pi_event(failed)
+        await host._on_pi_event({"type": "turn_end"})
+        await host._on_pi_event({"type": "agent_end"})
+        assert host.driver_summary().get("settled_model_error_sequence") is None
+        if retry != "none":
+            await host._on_pi_event({"type": "auto_retry_start", "attempt": 1})
+            if retry != "aborted":
+                await host._on_pi_event({"type": "agent_start"})
+                await host._on_pi_event(
+                    failed
+                    if retry == "exhausted"
+                    else {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}}
+                )
+            await host._on_pi_event({"type": "auto_retry_end", "success": retry == "recovered"})
+        await host._on_pi_event({"type": "agent_settled", "aborted": retry == "aborted"})
+        events = host.journal.read_after(0)
+        settled = events[-1]
+        error_sequence = max(e["sequence"] for e in events if e.get("message", {}).get("stopReason") == "error")
+        expected = error_sequence if retry in {"none", "exhausted"} else None
+        assert settled.get("model_error_sequence") == expected
+        for runner in (host, RunnerHost(**options)):
+            summary = runner.driver_summary()
+            assert not summary["is_streaming"]
+            assert summary["settled_model_error_sequence"] == expected
+        if expected is not None:
+            assert host._can_compact(manual=True) and host._idle_timer is None
+            with pytest.raises(RuntimeError, match="model turn failed"):
+                host.request_stop_after_settled("hibernate:chat", hibernate_at=settled["sequence"])
+            with pytest.raises(RuntimeError, match="did not stay idle"):
+                host.request_stop_after_settled(
+                    "hibernate:chat", hibernate_at=settled["sequence"] - 1, finish_handback=True,
+                )
+        # A new successful turn clears the failed outcome (and makes the old idle fence stale).
+        await host._on_pi_event({"type": "agent_start"})
+        await host._on_pi_event({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}})
+        await host._on_pi_event({"type": "agent_settled"})
+        assert host.driver_summary()["settled_model_error_sequence"] is None
+        assert RunnerHost(**options).driver_summary()["settled_model_error_sequence"] is None
+        assert host._idle_timer is not None
+        host._idle_timer.cancel()
+
+    asyncio.run(exercise())
+
+
+def test_failed_finish_handback_can_stop_without_compacting(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        host = RunnerHost(
+            activation_id="chat", cwd=tmp_path, session_dir=tmp_path / "pi-session",
+            journal_path=tmp_path / "lifecycle.jsonl", control_socket=tmp_path / "control.sock",
+            events_socket=tmp_path / "events.sock", start_idle=True,
+        )
+        host._phase = "running"
+        host.rpc = SimpleNamespace(process=SimpleNamespace(returncode=None))
+        await host._on_pi_event({"type": "agent_start"})
+        await host._on_pi_event({"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}})
+        await host._on_pi_event({"type": "agent_settled"})
+        summary = host.driver_summary()
+        assert summary["settled_model_error_sequence"] is not None
+        host._state["pendingMessageCount"] = 1
+        with pytest.raises(RuntimeError, match="message has not settled"):
+            host.request_stop_after_settled(
+                "hibernate:chat", hibernate_at=summary["settled_sequence"], finish_handback=True,
+            )
+        host._state["pendingMessageCount"] = 0
+        result = host.request_stop_after_settled(
+            "hibernate:chat", hibernate_at=summary["settled_sequence"], finish_handback=True,
+        )
+        assert result["status"] == "accepted"
+        assert host.driver_summary()["settled_model_error_sequence"] == summary["settled_model_error_sequence"]
+        assert host.journal.read_after(0)[-1]["type"] == "runner_stop_requested"
+
+    asyncio.run(exercise())
+
+
 def test_runner_metered_budget_checkpoints_and_replays_without_double_counting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

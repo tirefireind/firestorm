@@ -88,7 +88,10 @@ WHERE
 LIMIT 1;  -- noqa: AM09
 
 -- name: last-settled-sequence?
-SELECT CAST(json_extract(body, '$.runner_sequence') AS INTEGER) AS sequence FROM event
+SELECT
+    CAST(json_extract(body, '$.runner_sequence') AS INTEGER) AS sequence,
+    json_extract(body, '$.model_error_sequence') AS model_error_sequence
+FROM event
 WHERE session_id = :session_id AND kind = 'agent_settled'
 ORDER BY seq DESC LIMIT 1;
 

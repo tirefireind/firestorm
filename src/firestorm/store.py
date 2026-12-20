@@ -1319,7 +1319,14 @@ class Store:
                 clear_first_output=assistant_end or event["type"] in CLEAR_FIRST_OUTPUT_EVENTS,
                 id=session_id,
             )
-            if event["type"] == "owner_message" or (event["type"] == "agent_settled" and not event.get("aborted")):
+            if event["type"] == "agent_settled" and not event.get("aborted"):
+                failed_at = event.get("model_error_sequence")
+                tx.read_earlier_model_errors(session_id=session_id, sequence=sequence)
+                if type(failed_at) is int and 0 < failed_at < sequence:
+                    # Commit the notice with the settlement and replay cursor, not
+                    # from a polling snapshot that could miss a short-lived failure.
+                    self._insert_owner_incident(tx, session["job_id"], session_id, "model_error", str(failed_at))
+            elif event["type"] == "owner_message":
                 tx.read_earlier_model_errors(session_id=session_id, sequence=sequence)
             if event["type"] == "agent_start":
                 tx.read_prompt_not_started_incidents(session_id=session_id)
@@ -2368,6 +2375,7 @@ class Store:
                 "assistantMessageEvent": {"type": row.delta_type},
                 "toolName": row.tool_name,
                 "willRetry": row.will_retry,
+                "model_error_sequence": row.model_error_sequence,
             }
             if (activity := activity_for_event(event)) is not None:
                 return activity
@@ -2989,7 +2997,7 @@ class Store:
         if not session or session["runner_cursor"] < runner_last_sequence:
             return None
         row = self.q.last_settled_sequence(session_id=session_id)
-        if not row or not row.sequence:
+        if not row or not row.sequence or row.model_error_sequence is not None:
             return None
         sequence = row.sequence
         input_after = self.q.input_after_sequence(session_id=session_id, sequence=sequence)
@@ -4200,7 +4208,7 @@ class Store:
             with self.db:
                 self.q.set_conversation_hibernation(session_id=session_id, checkout=checkout, blocked_reason=reason)
 
-    def begin_hibernation(self, job_id: str, session_id: str) -> bool:
+    def begin_hibernation(self, job_id: str, session_id: str, *, finish_sequence: int | None = None) -> bool:
         """Fence outbox delivery before asking the runner to stop, without moving in-flight commands."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             session = self.session(session_id)
@@ -4210,6 +4218,11 @@ class Store:
                 or not session
                 or session["job_id"] != job_id
                 or session["status"] != "running"
+            ):
+                return False
+            if finish_sequence is not None and (
+                session["runner_cursor"] < finish_sequence
+                or not tx.conversation_finish_request(session_id=session_id, parked=False)
             ):
                 return False
             # Questions are durable. Only input addressed to this runner can hold its slot.
@@ -4673,14 +4686,16 @@ class Store:
         session = self.session(session_id)
         if not session:
             raise ValueError("owner incident requires a registered session")
+        self._insert_owner_incident(self.q, session["job_id"], session_id, kind, dedupe_key)
+        self.db.commit()
+
+    @staticmethod
+    def _insert_owner_incident(tx: Queries, job_id: str, session_id: str, kind: str, dedupe_key: str) -> None:
         incident_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:{kind}:{session_id}:{dedupe_key}"))
-        self.q.record_owner_incident(
-            id=incident_id, job_id=session["job_id"], session_id=session_id, kind=kind, dedupe_key=dedupe_key
-        )
+        tx.record_owner_incident(id=incident_id, job_id=job_id, session_id=session_id, kind=kind, dedupe_key=dedupe_key)
         if kind != "activation_unknown":
             # The specific incident says what the generic "needs reconciliation" one could not.
-            self.q.read_unknown_activation_incidents(session_id=session_id)
-        self.db.commit()
+            tx.read_unknown_activation_incidents(session_id=session_id)
 
     def mark_notification_read(self, notification_id: str) -> None:
         self.q.read_in_app_notification(id=notification_id)

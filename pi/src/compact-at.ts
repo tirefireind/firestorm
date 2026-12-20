@@ -52,6 +52,7 @@ export default function compactAt(pi: ExtensionAPI, launched = process.env.FIRES
 	let threshold = initial;
 	let armed = true;
 	let compacting = false;
+	let modelError = false;
 
 	const rearm = () => { armed = true; };
 	const failed = (error: Error) => {
@@ -63,6 +64,7 @@ export default function compactAt(pi: ExtensionAPI, launched = process.env.FIRES
 	pi.on("session_start", (_event, ctx) => {
 		armed = true;
 		compacting = false;
+		modelError = false;
 		// The latest setting in this session wins over the launch's: a resume keeps what was chosen.
 		const saved = (ctx.sessionManager.getBranch() as readonly Entry[])
 			.findLast(entry => entry.type === "custom" && entry.customType === COMPACT_AT);
@@ -85,8 +87,14 @@ export default function compactAt(pi: ExtensionAPI, launched = process.env.FIRES
 		},
 	});
 
-	pi.on("agent_settled", (_event, ctx) => {
-		if (threshold === null) return;
+	pi.on("message_end", ({ message }) => {
+		if (message.role === "assistant") modelError = message.stopReason === "error";
+	});
+	pi.on("agent_settled", (event, ctx) => {
+		// A provider error is terminal only once Pi's retry loop settles.
+		const failedTurn = modelError && !event.aborted;
+		modelError = false;
+		if (failedTurn || threshold === null) return;
 		const tokens = ctx.getContextUsage()?.tokens;
 		if (typeof tokens !== "number") return;
 		if (tokens <= threshold) return rearm();

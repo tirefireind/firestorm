@@ -50,7 +50,7 @@ from firestorm.plugins.registry import PLUGINS
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.journal import runner_journal_path
 from firestorm.runtime.paths import driver_directory
-from firestorm.runtime.runner_client import DriverClient, RunnerClient
+from firestorm.runtime.runner_client import DriverClient, RunnerClient, settled_model_failure
 from firestorm.statechart import StateChart
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.trackers.tattle import ensure_plan_default
@@ -1619,6 +1619,8 @@ class WatchService:
                 # delivery decision and retain its lease until the case closes normally.
                 await self.stop(sid)
             return None
+        if not budget_reached and settled_model_failure(summary):
+            return await self.work.abandoned(case, now, f"model turn failed without submitting {self.work.owed}")
         action = None
         if reactor is not None:
             sequence, queued = self._continuations(sid, summary)
@@ -1695,6 +1697,13 @@ class WatchService:
             try:
                 summary = await asyncio.wait_for(self.driver(socket).summary(), timeout=5)
             except (OSError, RuntimeError, TimeoutError):
+                summary = None
+            # A worker can commit its result while the driver read is in flight.
+            # Collect that result before acting on a failed settlement or missing runner.
+            if answer := self.work.result(sid):
+                finished.append(await self.work.deliver(case, answer, now))
+                continue
+            if summary is None:
                 self._idle_heads.pop(sid, None)
                 # The stop protocol closes listeners before it writes the exit receipt.
                 absent_since = (
@@ -1716,8 +1725,15 @@ class WatchService:
                 finished.append(await self.close(sid, "failed", now, detail="runner rejected the initial prompt"))
                 continue
             self.audit.alias(sid, summary.get("agent_name"), now)
+            failed_turn = settled_model_failure(summary)
+            if failed_turn and not is_head and summary["budget"]["state"] == "within":
+                # The worker can be torn down through its normal failure path;
+                # a resident head remains available for a new owner/lead turn.
+                finished.append(await self.work.abandoned(case, now, f"model turn failed without submitting {owed}"))
+                continue
             if (
-                summary.get("role") == HEAD
+                not failed_turn
+                and summary.get("role") == HEAD
                 and summary.get("agent_phase") == "settled"
                 and not summary.get("is_streaming")
                 and not summary.get("execution_suspended")
@@ -1791,15 +1807,23 @@ class WatchService:
         ):
             self._idle_heads.pop(sid, None)
             return
-        observed, since = self._idle_heads.get(sid, (None, now))
-        if observed != sequence:
-            since = now
-            self._idle_heads[sid] = (sequence, since)
-        if (
-            (now - since).total_seconds() < self.idle_hibernate_seconds
-            and not self.web_store.q.conversation_finish_request(session_id=sid, parked=False)
-        ):
-            return
+        failed_turn = settled_model_failure(summary)
+        if failed_turn:
+            self._idle_heads.pop(sid, None)
+            # Only an already accepted, still-current finish handback may park
+            # a failed head. The delivery fence rechecks it after journal replay.
+            if not self.web_store.q.conversation_finish_request(session_id=sid, parked=False):
+                return
+        else:
+            observed, since = self._idle_heads.get(sid, (None, now))
+            if observed != sequence:
+                since = now
+                self._idle_heads[sid] = (sequence, since)
+            if (
+                (now - since).total_seconds() < self.idle_hibernate_seconds
+                and not self.web_store.q.conversation_finish_request(session_id=sid, parked=False)
+            ):
+                return
         try:
             checkout = self.work.hibernation_checkout()
             if not self.saved_session(self.work.session_root_of(sid) or sid):
@@ -1810,11 +1834,15 @@ class WatchService:
         # Persist before the delivery fence and settled stop. A refused park does not use
         # this checkpoint: only a head with a hibernation exit receipt can resume from it.
         self.web_store.record_hibernation(sid, checkout=checkout.checkpoint() if checkout else None)
-        if not self.web_store.begin_hibernation(self.job_id, sid):
+        if not self.web_store.begin_hibernation(
+            self.job_id, sid, finish_sequence=sequence if failed_turn else None,
+        ):
             return
         try:
             # Already-resident runners from before this release still support the settled stop fence.
             guard = {} if legacy else {"hibernate_at": sequence}
+            if failed_turn and not legacy:
+                guard["finish_handback"] = True
             stopped = await asyncio.wait_for(self.driver(socket).stop_after_settled(sid, **guard), timeout=5)
             if stopped["status"] != "accepted":
                 # The runner may first compact. It still owns the session and can take input.

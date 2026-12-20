@@ -390,13 +390,16 @@ class Mailbox:
                     elif event.get("status") == "rejected":
                         self.settle(id, now=now, rejected=True)
             if event["type"] == "agent_settled" and not event.get("aborted"):
+                failed = event.get("model_error_sequence") is not None
                 for item in list(self.q.deliveries(self.db, session_id=session_id)):
                     if (
                         item["input_sequence"] is not None
                         and item["input_sequence"] < sequence
                         and item["settled_sequence"] is None
                     ):
-                        self.settle(item["message_id"], now=now)
+                        self.settle(
+                            item["message_id"], now=now, rejected=failed, reason="model turn failed" if failed else None,
+                        )
                         self.q.settlement_observed(self.db, id=item["message_id"], sequence=sequence, now=now)
             if event["type"] in {"pi_process_exited", "runner_stopped"}:
                 self.q.mark_ended(self.db, session_id=session_id)
