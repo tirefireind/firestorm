@@ -11,9 +11,11 @@ from typing import Any
 from firestorm._watch_queries import Queries
 
 from firestorm.bundles.binding import active_storms
+from firestorm.bundles.manifest import bundle_loader
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.watch.sources import EventRecord
-from firestorm.watch.timer import TimerSource, bind_timer, encode_json
+from firestorm.watch.timer import TimerSource, bind_timer, check_timer_graph, encode_json
 
 
 def _payload(value: Any) -> Any:
@@ -34,7 +36,7 @@ class BoundTimer:
     manifest_id: str
     source: TimerSource
     attrs: dict[str, Any]
-    host: FlowHost
+    host: FlowHost | RuleGraph
 
     def replay(self, record: EventRecord[Any]) -> Any:
         event = {
@@ -42,9 +44,13 @@ class BoundTimer:
             "source": record.source,
             "key": record.key,
             "observed_at": record.observed_at.isoformat(),
-            "payload": _payload(record.payload),
+            "payload": record.payload,
             "manifest_id": self.manifest_id,
         }
+        if isinstance(self.host, RuleGraph):
+            completion, _ = self.host.evaluate([event, self.attrs], [])
+            return completion
+        event["payload"] = _payload(record.payload)
         plan = self.host.replay(event, self.attrs, {})
         if plan["actors"] or plan["publications"] or plan["suspended"] or len(plan["completions"]) != 1:
             raise FlowError("a timer flow must complete without actor or publication effects")
@@ -69,13 +75,14 @@ class TimerService:
                 repo = target["attr"]["repo"]
                 scope = f"{repo['forge']}/{repo['repo']}:{target['name']}"
                 if scope not in bindings:
-                    bindings[scope] = BoundTimer(
-                        scope,
-                        bundle.manifest_id,
-                        bind_timer(target, trigger),
-                        target["attr"],
-                        FlowHost(bundle, target["implementation"]),
-                    )
+                    source = bind_timer(target, trigger)
+                    ref = target["implementation"]
+                    if isinstance(ref, dict) and ref.get("kind") == "graph_ref":
+                        host = RuleGraph(ref, bundle_loader(bundle))
+                        check_timer_graph(host)
+                    else:
+                        host = FlowHost(bundle, ref)
+                    bindings[scope] = BoundTimer(scope, bundle.manifest_id, source, target["attr"], host)
         self.bindings = bindings
 
     def run_once(self, now: datetime) -> list[dict[str, Any]]:

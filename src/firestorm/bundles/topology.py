@@ -199,6 +199,7 @@ def analyze_bundle(bundle: Bundle, *, manifest_id: str | None = None) -> Applied
 def graph_problems(topology: AppliedTopology, *, invalid_triggers: set[str]) -> Iterator[str]:
     """Validate declarations against the same may-reach result the inspector shows."""
     from firestorm.bundles.webhooks import check_webhook_graph  # noqa: PLC0415 -- same ceiling as delivery
+    from firestorm.watch.timer import TimerSource, check_timer_graph  # noqa: PLC0415 -- same contract as delivery
 
     for target in topology.targets.values():
         for slot in target.slots:
@@ -209,8 +210,12 @@ def graph_problems(topology: AppliedTopology, *, invalid_triggers: set[str]) -> 
                 yield f"{context}: {slot.unknown}"
             elif slot.path == ("implementation",) and target.deployment not in invalid_triggers:
                 try:
-                    if not any(trigger["source"]["kind"] == WEBHOOK_SOURCE_KIND for trigger in target.triggers):
-                        raise ValueError("a graph implementation requires source.webhook")
-                    check_webhook_graph(slot.graph)
+                    sources = {trigger["source"]["kind"] for trigger in target.triggers}
+                    if TimerSource.kind in sources:
+                        check_timer_graph(slot.graph)
+                    elif WEBHOOK_SOURCE_KIND in sources:
+                        check_webhook_graph(slot.graph)
+                    else:
+                        raise ValueError("a graph implementation requires source.webhook or source.timer")
                 except (ValueError, PermissionError) as exc:
                     yield f"{context}: {exc}"

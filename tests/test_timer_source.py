@@ -39,6 +39,23 @@ def record_tick(ctx):
     })
 """
 
+GRAPH_REF = 'storm.graph_ref(":clock.star", "tick")'
+GRAPH_RULE = RULE.replace('storm.function(":clock.star", "record_tick")', GRAPH_REF)
+GRAPH = """
+def record_tick(event, attrs):
+    return {
+        "kind": event["kind"], "key": event["key"], "source": event["source"],
+        "value": event["payload"]["value"] + " from " + attrs["repo"]["repo"],
+        "nested": event["payload"]["nested"]["fields"]["x"],
+    }
+
+tick = storm.rule(
+    name = "tick",
+    arguments = [storm.provider("dict"), storm.provider("dict")],
+    graph = {"run": storm.node(record_tick, returns = storm.provider("dict"))},
+)
+"""
+
 
 def install_fixture(tmp_path: Path, *, rule: str = RULE, implementation: str = FLOW) -> str:
     stormfile = tmp_path / "Stormfile"
@@ -110,8 +127,11 @@ def test_timer_cannot_be_given_a_second_schedule(tmp_path: Path) -> None:
         install_fixture(tmp_path, rule=rule)
 
 
-def test_applied_timer_runs_pinned_starlark_and_deduplicates_across_restart(tmp_path: Path) -> None:
-    manifest_id = install_fixture(tmp_path)
+@pytest.mark.parametrize(("rule", "implementation"), [(GRAPH_RULE, GRAPH), (RULE, FLOW)], ids=["graph", "coroutine"])
+def test_applied_timer_runs_pinned_starlark_and_deduplicates_across_restart(
+    tmp_path: Path, rule: str, implementation: str
+) -> None:
+    manifest_id = install_fixture(tmp_path, rule=rule, implementation=implementation)
     # Poll only the installed bundle, not the working copy.
     (tmp_path / "clock.star").write_text('fail("untrusted checkout")\n')
     instance, db = tmp_path / "instance", tmp_path / "dispatch.sqlite3"
@@ -159,7 +179,8 @@ def test_timer_follows_its_own_pointer_when_a_sibling_still_pins_the_old_bundle(
         assert service.run_once(seconds(0)) == []
         assert service.run_once(seconds(60))[0]["ticks"] == ["60"]
 
-        new = install_fixture(tmp_path, rule=RULE.replace('"hello"', '"replacement"'))
+        # Move the timer from a coroutine to a graph without losing the old receipt or cursor.
+        new = install_fixture(tmp_path, rule=GRAPH_RULE.replace('"hello"', '"replacement"'), implementation=GRAPH)
         service.refresh()
         assert service.run_once(seconds(120))[0]["ticks"] == ["120"]
 
@@ -177,7 +198,7 @@ def test_timer_follows_its_own_pointer_when_a_sibling_still_pins_the_old_bundle(
 
 def test_skipped_backlog_is_checkpointed_even_without_a_receipt(tmp_path: Path) -> None:
     instance, db = tmp_path / "instance", tmp_path / "dispatch.sqlite3"
-    install_fixture(tmp_path, rule=RULE.replace('policy = "catch_up"', 'policy = "skip"'))
+    install_fixture(tmp_path, rule=GRAPH_RULE.replace('policy = "catch_up"', 'policy = "skip"'), implementation=GRAPH)
     with closing(DispatchStore(db).db) as conn:
         service = TimerService(conn, instance)
         service.refresh()
@@ -209,15 +230,55 @@ def test_timer_completions_and_cursor_are_atomic_and_capabilities_are_denied(tmp
         assert service.run_once(seconds(120)) == [{"timer": SCOPE, "source": "beat", "ticks": ["60", "120"]}]
 
 
+@pytest.mark.parametrize("effect", ["spawn_actor", "ingress_trigger_watch"])
+def test_timer_graph_rejects_handoffs_even_from_an_unused_entry(tmp_path: Path, effect: str) -> None:
+    graph = GRAPH.replace(
+        '    graph = {"run": storm.node(record_tick, returns = storm.provider("dict"))},',
+        f"""    entries = ["run", "other"],
+    graph = {{
+        "run": storm.node(record_tick, returns = storm.provider("dict")),
+        "other": storm.node(record_tick, returns = storm.provider("dict"), handoffs = {{"request": "effect"}}),
+        "effect": storm.effect("{effect}"),
+    }},""",
+    )
+    with pytest.raises(BundleError, match=f"timer graph must be completion-only; declared effects: {effect}"):
+        install_fixture(tmp_path, rule=GRAPH_RULE, implementation=graph)
+
+
+def test_timer_graph_requires_event_and_attrs(tmp_path: Path) -> None:
+    graph = GRAPH.replace('arguments = [storm.provider("dict"), storm.provider("dict")]', "arguments = []")
+    with pytest.raises(BundleError, match="timer graph takes the timer event and bound attributes"):
+        install_fixture(tmp_path, rule=GRAPH_RULE, implementation=graph)
+
+
+def test_invalid_graph_completion_rolls_back_the_entire_batch(tmp_path: Path) -> None:
+    instance, db = tmp_path / "instance", tmp_path / "dispatch.sqlite3"
+    graph = GRAPH.replace("    return {", '    if event["key"] == "120":\n        return "not a dict"\n    return {')
+    install_fixture(tmp_path, rule=GRAPH_RULE, implementation=graph)
+    with closing(DispatchStore(db).db) as conn:
+        service = TimerService(conn, instance)
+        service.refresh()
+        assert service.run_once(seconds(0)) == []
+        [failed] = service.run_once(seconds(120))
+        assert "provider, got string" in failed["error"]
+        assert list(service.q.timer_receipts(scope=SCOPE, source_name="beat", after_tick=None, limit=10)) == []
+        assert service.q.timer_checkpoint(scope=SCOPE, source_name="beat").through_tick == 0
+        install_fixture(tmp_path, rule=GRAPH_RULE, implementation=GRAPH)
+        service.refresh()
+        assert service.run_once(seconds(120)) == [{"timer": SCOPE, "source": "beat", "ticks": ["60", "120"]}]
+
+
 def test_cadence_change_at_a_rolled_back_clock_does_not_reissue_old_ticks(tmp_path: Path) -> None:
     instance, db = tmp_path / "instance", tmp_path / "dispatch.sqlite3"
-    install_fixture(tmp_path)
+    install_fixture(tmp_path, rule=GRAPH_RULE, implementation=GRAPH)
     with closing(DispatchStore(db).db) as conn:
         service = TimerService(conn, instance)
         service.refresh()
         assert service.run_once(seconds(0)) == []
         assert service.run_once(seconds(120))[0]["ticks"] == ["60", "120"]
-        install_fixture(tmp_path, rule=RULE.replace("duration.minutes(1)", "duration.minutes(0.5)"))
+        install_fixture(
+            tmp_path, rule=GRAPH_RULE.replace("duration.minutes(1)", "duration.minutes(0.5)"), implementation=GRAPH
+        )
         service.refresh()
         assert service.run_once(seconds(15)) == []
         assert service.run_once(seconds(120)) == []
