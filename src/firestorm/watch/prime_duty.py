@@ -54,12 +54,12 @@ class Projection:
             return []
         return [Span(self.phase, self.phase_at, end, self.activation)]
 
-    def observe(self, event: dict[str, Any]) -> list[Span]:
+    def observe(self, event: dict[str, Any], *, sparse: bool = False) -> list[Span]:
         sequence, at, kind = event["sequence"], event["at"], event["kind"]
         if sequence <= self.sequence:
             return []
         spans = []
-        if sequence != self.sequence + 1 or (self.seen is not None and at < self.seen):
+        if (not sparse and sequence != self.sequence + 1) or (self.seen is not None and at < self.seen):
             spans.extend(self.open_spans())
             self.phase = self.phase_at = self.wake = self.call = None
             self.ready = self.retry = self.other_tools = False
@@ -88,6 +88,9 @@ class Projection:
         elif kind == "message_update" and event.get("delta") and self.phase == "before_output":
             spans.extend(self._phase("streaming", at))
         elif kind == "message_end" and event.get("role") == "assistant" and self.call is not None:
+            first_output = event.get("first_output")
+            if self.phase == "before_output" and first_output is not None and self.call <= first_output <= at:
+                spans.extend(self._phase("streaming", first_output))
             duration = event.get("duration_ms")
             reported = duration / 1000 if type(duration) in (float, int) and duration >= 0 else None
             spans.append(Span("call", self.call, at, self.activation, reported_s=reported))

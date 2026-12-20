@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from firestorm.activity import activity_for_event
 from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
 from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
 from firestorm.plugins.agent import PROFILES, profile_for
@@ -44,7 +45,7 @@ from firestorm.runtime.control_sandbox import (
     prepare_mender_sandbox,
     prepare_supervisor_sandbox,
 )
-from firestorm.runtime.journal import EventJournal
+from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, durable_runner_event, is_assistant_delta
 from firestorm.runtime.paths import worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.suspension import suspension_clock
@@ -342,6 +343,8 @@ class RunnerHost:
         self.events_server: asyncio.AbstractServer | None = None
         self.driver_server: asyncio.AbstractServer | None = None
         self._event_condition = asyncio.Condition()
+        self._live_activity: tuple[int, dict[str, str]] | None = None
+        self._first_output_at: str | None = None
         self._state: dict[str, Any] = {}
         self._context_usage: dict[str, Any] | None = None
         self._summary: dict[str, Any] = {
@@ -1120,6 +1123,24 @@ class RunnerHost:
 
     async def _on_pi_event(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type", "unknown"))
+        now = EventJournal._timestamp()
+        self._summary["last_event_at"] = now
+        if event_type.startswith("tool_execution_"):
+            self._summary["last_tool_activity_at"] = now
+        projected = durable_runner_event(event)
+        if projected is None:
+            if self._first_output_at is None and is_assistant_delta(event):
+                self._first_output_at = now
+            # Coalesce to a single body-free activity snapshot. Do not allocate a
+            # journal sequence or make Pi wait for any tail client to drain.
+            if (activity := activity_for_event(event)) is not None:
+                live = (self.journal.sequence, activity)
+                if live != self._live_activity:
+                    self._live_activity = live
+                    async with self._event_condition:
+                        self._event_condition.notify_all()
+            return
+        event = copy.deepcopy(projected)
         if event_type == "session_info_changed":
             name = event.get("name")
             if isinstance(name, str) and name.strip() and name != self._summary.get("agent_name"):
@@ -1128,20 +1149,9 @@ class RunnerHost:
                 self.journal.append(
                     {"type": "agent_named", "name": name, "source": "pi", "agent_id": self.assigned_name}, durable=True
                 )
-        # Earlier assistant snapshots may contain prose or tool arguments that
-        # the Pi extension repairs or discards at message_end.
-        message = event.get("message")
-        if event_type == "message_update":
-            update = event.get("assistantMessageEvent")
-            subtype = update.get("type") if isinstance(update, dict) else None
-            event = {"type": event_type, "assistantMessageEvent": {"type": subtype}}
-        elif event_type == "message_start" and isinstance(message, dict) and message.get("role") == "assistant":
-            event = {"type": event_type, "message": {"role": "assistant"}}
-        else:
-            event = copy.deepcopy(event)
-        now = EventJournal._timestamp()
-        self._summary["last_event_at"] = now
         bothash = None
+        if event_type in CLEAR_FIRST_OUTPUT_EVENTS:
+            self._first_output_at = None
         if event_type == "agent_start":
             self._summary["agent_phase"] = "running"
             event["causal_command_id"] = self._pending_causal_command
@@ -1154,11 +1164,13 @@ class RunnerHost:
             and event["message"].get("role") == "assistant"
         ):
             bothash = _bothash_event(event["message"])
+            if self._first_output_at is not None:
+                # Preserve first-output timing without persisting individual deltas.
+                event["first_output_at"] = self._first_output_at
+                self._first_output_at = None
             self._summary["last_model_response_at"] = now
             self._accumulate_usage(event["message"])
             self._summary["model_error"] = event["message"].get("stopReason") == "error"
-        elif event_type.startswith("tool_execution_"):
-            self._summary["last_tool_activity_at"] = now
         if event_type == "agent_start":
             self._state["isStreaming"] = True
         elif event_type == "agent_settled":
@@ -1172,10 +1184,6 @@ class RunnerHost:
             attachments = self._public_user_message(message)
             if attachments:
                 event["attachments"] = attachments
-        elif event_type == "agent_end" and isinstance(event.get("messages"), list):
-            for item in event["messages"]:
-                if isinstance(item, dict) and item.get("role") == "user":
-                    self._public_user_message(item)
         elif event_type == "queue_update":
             for key in ("steering", "followUp"):
                 queued = event.get(key)
@@ -1875,14 +1883,24 @@ class RunnerHost:
                 await self._line(writer, {"type": "error", "detail": "unsupported operation"})
                 return
             sequence = max(0, int(request.get("after", 0)))
+            include_activity = request.get("activity") is True
+            sent_activity = None
             while not writer.is_closing():
-                events = self.journal.read_after(sequence, limit=MAX_TAIL_BATCH)
-                for event in events:
-                    await self._line(writer, event)
-                    sequence = event["sequence"]
+                if sequence < self.journal.sequence:
+                    events = self.journal.read_after(sequence, limit=MAX_TAIL_BATCH)
+                    for event in events:
+                        await self._line(writer, event)
+                        sequence = event["sequence"]
+                    if events:
+                        continue
                 if self._phase in {"exited", "failed"} and sequence >= self.journal.sequence:
                     return
-                if events:
+                live = self._live_activity
+                if include_activity and live is not None and live[0] == sequence and live != sent_activity:
+                    sent_activity = live
+                    await self._line(
+                        writer, {"type": "runner_activity", "after_sequence": sequence, "activity": live[1]}
+                    )
                     continue
                 try:
                     async with self._event_condition:

@@ -146,7 +146,7 @@ FROM (
 ) AS recent_events;
 
 -- name: prime-duty-events
--- Cursor reads all journal sequence numbers, with only the fields needed for timing.
+-- Cursor reads stored journal milestones and legacy updates, with only the fields needed for timing.
 SELECT
     seq,
     kind,
@@ -154,6 +154,7 @@ SELECT
     json_extract(body, '$.recorded_at') AS at,
     json_extract(body, '$.message.role') AS role,
     json_extract(body, '$.message.durationMs') AS duration_ms,
+    json_extract(body, '$.first_output_at') AS first_output_at,
     json_extract(body, '$.aborted') AS aborted,
     json_extract(body, '$.assistantMessageEvent.type') AS delta_type,
     json_extract(body, '$.toolName') AS tool,

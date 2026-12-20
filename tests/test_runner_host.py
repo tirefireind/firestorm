@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ import firestorm.runtime.runner_host as runner_host_module
 from firestorm import storms
 from firestorm.app import Runtime
 from firestorm.driver import main as dispatch
+from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime import control_sandbox, runner_main
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.boot_identity import current_boot_id
@@ -36,6 +38,7 @@ from firestorm.runtime.runner_host import RunnerHost, run_host
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
 from firestorm.store import Store
+from firestorm.watch import duty_records
 
 FAKE_PI = Path(__file__).with_name("fake_pi.py")
 
@@ -1254,6 +1257,125 @@ def test_a_prompt_arriving_during_compaction_is_delivered_after_it(tmp_path: Pat
 
     monkeypatch.setattr(runner_host_module, "COMPACTION_TIMEOUT_SECONDS", 0.25)
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("live_cursor", [6, 7], ids=["offline-first-delta", "live-first-delta"])
+def test_web_restart_replays_legacy_journal_without_repersisting_spam(
+    tmp_path: Path, monkeypatch, live_cursor: int
+) -> None:
+    sid = "buer-001"
+    state = tmp_path / "state.sqlite3"
+    root = tmp_path / "activations"
+    monkeypatch.setenv("FIRESTORM_STATE", str(state))
+    monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(root))
+    journal = EventJournal(root / sid / "events.jsonl", sid)
+
+    def at(seconds: int) -> datetime:
+        return datetime.fromtimestamp(seconds, UTC)
+
+    def append(seconds: int, event: dict) -> dict:
+        monkeypatch.setattr(EventJournal, "_timestamp", staticmethod(lambda: at(seconds).isoformat()))
+        return journal.append(event)
+
+    delta = {"type": "message_update", "assistantMessageEvent": {"type": "text_delta"}}
+    prefix = [
+        append(1, {"type": "command_intent", "command_id": "opening"}),
+        append(2, {"type": "command_result", "command_id": "opening", "status": "accepted"}),
+        append(3, {"type": "runner_ready"}),
+        append(30, {"type": "agent_start", "causal_command_id": "opening"}),
+        append(35, delta),  # Must not bleed across the next turn_start.
+        append(40, {"type": "turn_start"}),
+        append(50, delta),
+    ]
+
+    async def tail(after, *, activity: bool):
+        assert after == 0 and activity is True
+        for record in prefix[:live_cursor]:
+            yield record
+        raise asyncio.CancelledError
+
+    old_store = Store(state)
+    try:
+        _register_demo_job(old_store)
+        # Recreate the pre-upgrade session schema with the activation still registered.
+        with old_store.db:
+            old_store.db.execute("ALTER TABLE agent_session DROP COLUMN runner_first_output_at")
+    finally:
+        old_store.db.close()
+
+    live = Runtime()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(live._tail_runner(sid, SimpleNamespace(tail=tail)))
+        assert live.store.session(sid)["runner_cursor"] == live_cursor
+        assert [event["runner_sequence"] for event in live.store.events(sid)] == [1, 2, 3, 4, 6]
+    finally:
+        live.store.db.close()
+
+    for seconds, event in (
+        (
+            52,
+            {
+                "type": "message_start",
+                "message": {"role": "toolResult", "toolCallId": "call-1", "content": ["start-copy"]},
+            },
+        ),
+        (53, {"type": "tool_execution_update", "toolCallId": "call-1", "partialResult": {"content": ["chunk"]}}),
+        (55, delta),
+        (60, {"type": "message_end", "message": {"role": "assistant", "content": ["final"]}}),
+        (
+            61,
+            {
+                "type": "turn_end",
+                "message": {"content": ["turn-copy"]},
+                "toolResults": ["result-copy"],
+                "outcome": "ok",
+            },
+        ),
+        (70, {"type": "agent_end", "messages": ["agent-copy"], "willRetry": True}),
+        (71, {"type": "agent_settled", "aborted": False}),
+    ):
+        append(seconds, event)
+    journal_before = journal.path.read_bytes()
+    runtime = Runtime()
+    try:
+        runtime._replay_runner_journal(sid)
+        assert runtime.store.session(sid)["runner_cursor"] == journal.sequence
+        records = runtime.store.events(sid)
+        assert [(event["runner_sequence"], event["type"]) for event in records] == [
+            (1, "command_intent"),
+            (2, "command_result"),
+            (3, "runner_ready"),
+            (4, "agent_start"),
+            (6, "turn_start"),
+            (8, "message_start"),
+            (11, "message_end"),
+            (12, "turn_end"),
+            (13, "agent_end"),
+            (14, "agent_settled"),
+        ]
+        assert records[1]["command_id"] == records[3]["causal_command_id"] == "opening"
+        assert records[5]["message"] == {"role": "toolResult", "toolCallId": "call-1"}
+        assert records[6]["first_output_at"] == at(50).isoformat()
+        assert records[7]["outcome"] == "ok" and "message" not in records[7] and "toolResults" not in records[7]
+        assert records[8]["willRetry"] is True and "messages" not in records[8]
+        assert journal.path.read_bytes() == journal_before
+        assert not runtime.store.append_runner_event(sid, prefix[-1])
+        with pytest.raises(ValueError, match="sequence has a gap"):
+            runtime.store.append_runner_event(sid, {**prefix[-1], "sequence": journal.sequence + 2})
+        assert runtime.store.events(sid) == records
+
+        path = tmp_path / "dispatch.sqlite3"
+        dispatch_store = DispatchStore(path).watches
+        with dispatch_store.db:
+            dispatch_store.q.insert_dispatch_head(
+                activation_id=sid, watch_id="demo-job", session_root="", started_at=at(1).isoformat(), goal_digest=""
+            )
+        duty_records.project(dispatch_store, runtime.store, "demo-job", at(80), {})
+        rollup = duty_records.read(path, runtime.store, "demo-job", at(1), at(80))["rollup"]
+        assert (rollup["before_output_s"], rollup["streaming_s"]) == (10, 10)
+    finally:
+        runtime.store.db.close()
 
 
 def test_runner_close_drains_open_tail_with_terminal_event(tmp_path: Path) -> None:

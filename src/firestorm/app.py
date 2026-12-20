@@ -37,7 +37,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from firestorm import project_home
-from firestorm.activity import display_activity, sidebar_activity
+from firestorm.activity import activity_for_event, display_activity, sidebar_activity
 from firestorm.archive import archived_work
 from firestorm.bundles import editing, params
 from firestorm.bundles.binding import applied_job_settings, available_templates, resolve
@@ -73,7 +73,7 @@ from firestorm.runtime.attachments import (
     TEXT_SUFFIXES,
     decode_text,
 )
-from firestorm.runtime.journal import last_complete_line
+from firestorm.runtime.journal import LIVE_ONLY_EVENTS, last_complete_line
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
@@ -496,15 +496,26 @@ class Runtime:
             row = self.store.session(session_id)
             cursor = int(row["runner_cursor"])
             try:
-                async for event in client.tail(cursor):
-                    if event.get("type") == "heartbeat":
+                # Replay the last record too: an older host may have journaled
+                # the current activity and another consumer advanced our cursor.
+                async for event in client.tail(max(0, cursor - 1), activity=True):
+                    kind = event.get("type")
+                    if kind == "heartbeat":
+                        continue
+                    if kind == "runner_activity":
+                        self.store.set_live_activity(session_id, event["after_sequence"], event["activity"])
                         continue
                     self.store.append_runner_event(session_id, event)
-                await asyncio.sleep(0.25)
+                    if kind in LIVE_ONLY_EVENTS and (activity := activity_for_event(event)) is not None:
+                        self.store.set_live_activity(session_id, event["sequence"], activity)
+                delay = 0.25
             except asyncio.CancelledError:
                 raise
             except Exception:
-                await asyncio.sleep(1)
+                delay = 1
+            finally:
+                self.store.clear_live_activity(session_id)
+            await asyncio.sleep(delay)
 
     async def emit(self, session_id: str, kind: str, **payload: Any) -> None:
         session = self.store.session(session_id)
@@ -3196,6 +3207,7 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                 row["attention_question_id"],
                 row["question_wait_state"],
                 row["activity"]["phase"],
+                row["activity"]["label"],
             )
             for row in rows
         ]

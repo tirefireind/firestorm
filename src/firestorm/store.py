@@ -44,7 +44,12 @@ from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
 from firestorm.projects import describe
-from firestorm.runtime.journal import retired_command_outcomes
+from firestorm.runtime.journal import (
+    CLEAR_FIRST_OUTPUT_EVENTS,
+    durable_runner_event,
+    is_assistant_delta,
+    retired_command_outcomes,
+)
 from firestorm.schema import prepare, upgrade_repair_dispatch
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
@@ -198,6 +203,7 @@ class Store:
         self.topics = TopicStore(self.q)
         self.uq = UsageQueries(db)
         self.envelopes = PlanEnvelopes(self.uq)
+        self._live_activity: dict[str, tuple[int, dict[str, str]]] = {}
         self.wq = WatchWebQueries(db)
         self.landing_groups = LandingGroups(self.q)
         self.artifact_root = path.parent / "artifacts"
@@ -877,7 +883,7 @@ class Store:
         return {"seq": seq, "job_id": job_id, "session_id": session_id, **payload}
 
     def append_runner_event(self, session_id: str, event: dict[str, Any]) -> bool:
-        """Commit a journal record and its replay cursor as one unit."""
+        """Consume a journal record and commit its replay cursor and durable effects together."""
         sequence = event.get("sequence")
         if (
             event.get("activation_id") != session_id
@@ -895,6 +901,28 @@ class Store:
                 return False
             if sequence != cursor + 1:
                 raise ValueError("runner journal sequence has a gap")
+            projected = durable_runner_event(event)
+            if projected is None:
+                # Keep only the legacy call's first delta timestamp, in the same
+                # transaction as its cursor so a restart cannot lose that evidence.
+                at = event.get("recorded_at")
+                tx.advance_runner_cursor(
+                    runner_cursor=sequence,
+                    first_output_at=at if isinstance(at, str) and is_assistant_delta(event) else None,
+                    clear_first_output=False,
+                    id=session_id,
+                )
+                return True
+            event = projected
+            assistant_end = (
+                event["type"] == "message_end"
+                and isinstance(event.get("message"), dict)
+                and event["message"].get("role") == "assistant"
+            )
+            if assistant_end and "first_output_at" not in event:
+                pending = tx.runner_first_output(id=session_id)
+                if pending and pending.runner_first_output_at is not None:
+                    event = {**event, "first_output_at": pending.runner_first_output_at}
             payload = {
                 "type": event["type"],
                 "runner_sequence": sequence,
@@ -939,12 +967,7 @@ class Store:
                     success=int(bool(event.get("success"))),
                     activation_id=session_id,
                 )
-            if (
-                event["type"] == "message_end"
-                and isinstance(event.get("message"), dict)
-                and event["message"].get("role") == "assistant"
-                and isinstance(event["message"].get("usage"), dict)
-            ):
+            if assistant_end and isinstance(event["message"].get("usage"), dict):
                 message, usage = event["message"], event["message"]["usage"]
 
                 def metric(key: str) -> int:
@@ -1001,7 +1024,12 @@ class Store:
                     cost_cache_write_usd=priced("cacheWrite"),
                     cost_from_provider=int(from_provider) if isinstance(from_provider, bool) else None,
                 )
-            tx.advance_runner_cursor(runner_cursor=sequence, id=session_id)
+            tx.advance_runner_cursor(
+                runner_cursor=sequence,
+                first_output_at=None,
+                clear_first_output=assistant_end or event["type"] in CLEAR_FIRST_OUTPUT_EVENTS,
+                id=session_id,
+            )
             if event["type"] == "owner_message" or (event["type"] == "agent_settled" and not event.get("aborted")):
                 tx.read_earlier_model_errors(session_id=session_id, sequence=sequence)
             if event["type"] == "agent_start":
@@ -1821,12 +1849,19 @@ class Store:
         """Each job's model calls by model since a time, with their tokens and their credits."""
         return [asdict(row) for row in self.uq.usage_credits(since=since).fetchall()]
 
-    def session_activity(self, session_id: str, status: str, *, include_since: bool = True) -> dict[str, str]:
-        """Project recent Pi events without exposing request or transcript contents."""
-        if status in {"hibernating", "hibernated"}:
-            return {"phase": status, "label": status.title()}
-        if status == "unknown":
-            return {"phase": "unknown", "label": "Runner state unknown"}
+    def set_live_activity(self, session_id: str, after_sequence: int, activity: dict[str, str]) -> None:
+        self._live_activity[session_id] = (after_sequence, activity)
+
+    def clear_live_activity(self, session_id: str) -> None:
+        self._live_activity.pop(session_id, None)
+
+    def _latest_event_activity(self, session_id: str, *, live: bool) -> dict[str, str] | None:
+        if live and (snapshot := self._live_activity.get(session_id)):
+            row = self.q.session(id=session_id)
+            # A late frame cannot overtake a newer milestone (including one
+            # ingested by another process), or get ahead of journal catchup.
+            if row and row.runner_cursor == snapshot[0]:
+                return snapshot[1]
         rows = self.q.recent_activity_events(session_id=session_id, kinds=json.dumps(list(ACTIVITY_EVENTS))).limit(32)
         for row in rows.fetchall():
             event = {
@@ -1836,22 +1871,32 @@ class Store:
                 "toolName": row.tool_name,
                 "willRetry": row.will_retry,
             }
-            activity = activity_for_event(event)
-            if activity is not None:
-                if status == "archived" and activity["phase"] != "failed":
-                    return {"phase": "archived", "label": "Archived"}
-                if status == "running" and activity["phase"] == "idle":
-                    hibernation = self.q.conversation_hibernation(session_id=session_id)
-                    if hibernation and hibernation.blocked_reason:
-                        # Clients use the semantic idle phase to detect a completed turn.
-                        activity = {**activity, "hibernation_blocker": hibernation.blocked_reason}
-                if (
-                    include_since
-                    and activity["phase"] not in {"idle", "failed"}
-                    and (since := self._working_since(session_id))
-                ):
-                    activity = {**activity, "since": since}
+            if (activity := activity_for_event(event)) is not None:
                 return activity
+        return None
+
+    def session_activity(self, session_id: str, status: str, *, include_since: bool = True) -> dict[str, str]:
+        """Project recent activity without exposing request or transcript contents."""
+        if status in {"hibernating", "hibernated"}:
+            return {"phase": status, "label": status.title()}
+        if status == "unknown":
+            return {"phase": "unknown", "label": "Runner state unknown"}
+        activity = self._latest_event_activity(session_id, live=status == "running")
+        if activity is not None:
+            if status == "archived" and activity["phase"] != "failed":
+                return {"phase": "archived", "label": "Archived"}
+            if status == "running" and activity["phase"] == "idle":
+                hibernation = self.q.conversation_hibernation(session_id=session_id)
+                if hibernation and hibernation.blocked_reason:
+                    # Clients use the semantic idle phase to detect a completed turn.
+                    activity = {**activity, "hibernation_blocker": hibernation.blocked_reason}
+            if (
+                include_since
+                and activity["phase"] not in {"idle", "failed"}
+                and (since := self._working_since(session_id))
+            ):
+                activity = {**activity, "since": since}
+            return activity
         return (
             {"phase": "archived", "label": "Archived"}
             if status == "archived"

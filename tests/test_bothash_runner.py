@@ -28,19 +28,86 @@ def test_journal_publishes_only_finalized_assistant_replies(tmp_path: Path) -> N
                 "assistantMessageEvent": {"type": "text_delta", "delta": "passed7", "partial": raw},
             }
         )
-        await host._on_pi_event({"type": "message_end", "message": fixed})
+        assert host.journal.sequence == 1
+        first_output_at = host.driver_summary()["last_event_at"]
+        assert first_output_at is not None
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"operation":"tail","after":1,"activity":true}\n')
+        reader.feed_eof()
+
+        class TailWriter:
+            closing = False
+
+            def __init__(self):
+                self.frames = []
+
+            def write(self, data):
+                self.frames.append(json.loads(data))
+
+            async def drain(self):
+                if len(self.frames) == 1:
+                    await host._on_pi_event(
+                        {
+                            "type": "tool_execution_update",
+                            "toolName": "bash",
+                            "partialResult": {"content": ["tool-chunk"]},
+                        }
+                    )
+                    assert host.journal.sequence == 1
+                    assert host.driver_summary()["last_tool_activity_at"] is not None
+                elif len(self.frames) == 2:
+                    await host._on_pi_event({"type": "message_end", "message": fixed})
+                else:
+                    self.close()
+
+            def is_closing(self):
+                return self.closing
+
+            def close(self):
+                self.closing = True
+
+            async def wait_closed(self):
+                pass
+
+        writer = TailWriter()
+        await asyncio.wait_for(host._events_client(reader, writer), timeout=2)
+        response, tool, final = writer.frames
+        assert response == {
+            "type": "runner_activity",
+            "after_sequence": 1,
+            "activity": {"phase": "responding", "label": "Responding"},
+        }
+        assert tool == {
+            "type": "runner_activity",
+            "after_sequence": 1,
+            "activity": {"phase": "tool", "label": "Running bash"},
+        }
+        assert (final["sequence"], final["type"], final["message"]) == (2, "message_end", fixed)
+        await host._on_pi_event({"type": "turn_end", "message": fixed, "toolResults": ["turn-copy"], "outcome": "ok"})
+        await host._on_pi_event({"type": "agent_end", "messages": [fixed], "willRetry": True})
+        await host._on_pi_event(
+            {
+                "type": "message_start",
+                "message": {"role": "toolResult", "toolCallId": "call-1", "content": ["start-copy"]},
+            }
+        )
         await host._on_pi_event({"type": "agent_settled", "aborted": False})
         history = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
         assert [event["type"] for event in history] == [
             "message_start",
-            "message_update",
             "message_end",
+            "turn_end",
+            "agent_end",
+            "message_start",
             "agent_settled",
         ]
+        assert [event["sequence"] for event in history] == list(range(1, 7))
         assert history[0]["message"] == {"role": "assistant"}
-        assert "message" not in history[1]
-        assert history[1]["assistantMessageEvent"] == {"type": "text_delta"}
-        assert history[2]["message"] == fixed
+        assert history[1]["message"] == fixed
+        assert history[1]["first_output_at"] == first_output_at
+        assert history[2]["outcome"] == "ok" and "message" not in history[2] and "toolResults" not in history[2]
+        assert history[3]["willRetry"] is True and "messages" not in history[3]
+        assert history[4]["message"] == {"role": "toolResult", "toolCallId": "call-1"}
 
     asyncio.run(exercise())
 

@@ -60,10 +60,13 @@ def project(
                         "role": event.role,
                         "delta": (event.delta_type or "").endswith("_delta"),
                         "duration_ms": event.duration_ms,
+                        "first_output": _timestamp(event.first_output_at) if event.first_output_at else None,
                         "aborted": event.aborted,
                         "tool": event.tool,
                         "action": event.tool_action,
-                    }
+                    },
+                    # Ingestion checks the full journal sequence before omitting updates.
+                    sparse=True,
                 )
             )
         idle = prior.idle_through if prior and state.phase == "settled_idle" else None

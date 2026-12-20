@@ -239,8 +239,16 @@ GROUP BY state;
 SELECT * FROM agent_session;
 
 -- name: advance-runner-cursor!
-UPDATE agent_session SET runner_cursor = :runner_cursor
+UPDATE agent_session SET
+    runner_cursor = :runner_cursor,
+    runner_first_output_at = CASE
+        WHEN :clear_first_output THEN NULL
+        ELSE coalesce(runner_first_output_at, :first_output_at)
+    END
 WHERE id = :id;
+
+-- name: runner-first-output?
+SELECT runner_first_output_at FROM agent_session WHERE id = :id;
 
 -- name: first-running-session?
 SELECT * FROM agent_session
