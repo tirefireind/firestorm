@@ -266,10 +266,10 @@ class RunnerClient(DriverClient):
             raise RunnerRejected(result.get("error", "runner rejected tool cancellation"))
         return result
 
-    async def tail(self, after: int = 0) -> AsyncIterator[dict[str, Any]]:
+    async def tail(self, after: int = 0, *, activity: bool = False) -> AsyncIterator[dict[str, Any]]:
         # Tool output can exceed asyncio's 64 KiB default line limit.
         reader, writer = await asyncio.open_unix_connection(self.events_socket, limit=(24 << 20) + 1)
-        writer.write(json.dumps({"operation": "tail", "after": after}).encode() + b"\n")
+        writer.write(json.dumps({"operation": "tail", "after": after, "activity": activity}).encode() + b"\n")
         await writer.drain()
         try:
             while line := await reader.readline():

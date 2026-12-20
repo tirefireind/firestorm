@@ -11,6 +11,51 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 
+LIVE_ONLY_EVENTS = frozenset({"message_update", "tool_execution_update"})
+CLEAR_FIRST_OUTPUT_EVENTS = frozenset(
+    {
+        "agent_start",
+        "turn_start",
+        "turn_end",
+        "agent_end",
+        "agent_settled",
+        "auto_retry_start",
+        "runner_exit",
+        "runner_ready",
+    }
+)
+
+
+def is_assistant_delta(event: dict[str, Any]) -> bool:
+    update = event.get("assistantMessageEvent")
+    return event["type"] == "message_update" and isinstance(update, dict) and str(update.get("type")).endswith("_delta")
+
+
+def durable_runner_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Remove update traffic and duplicate bodies, keeping milestone metadata.
+
+    Applied both before allocating a journal sequence and when importing a record
+    from an older runner that has already allocated one.
+    """
+    kind = event["type"]
+    if kind in LIVE_ONLY_EVENTS:
+        return None
+    if kind == "turn_end":
+        return {key: value for key, value in event.items() if key not in {"message", "toolResults"}}
+    if kind == "agent_end":
+        return {key: value for key, value in event.items() if key != "messages"}
+    if kind == "message_start" and isinstance(message := event.get("message"), dict):
+        if message.get("role") == "assistant":
+            # Before message_end, the Pi extension may still repair or discard this draft.
+            return {**event, "message": {"role": "assistant"}}
+        if message.get("role") == "toolResult":
+            return {
+                **event,
+                "message": {key: message[key] for key in ("role", "toolCallId", "toolName") if key in message},
+            }
+    return event
+
+
 def last_complete_line(stream: BinaryIO, size: int) -> bytes | None:
     """Read the last newline-terminated record within a snapshot of an append-only file."""
     end = None

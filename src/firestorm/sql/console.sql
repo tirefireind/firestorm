@@ -43,6 +43,8 @@ CREATE TABLE agent_session (
     tasking TEXT NOT NULL, task_ref TEXT NOT NULL,
     control TEXT NOT NULL,
     status TEXT NOT NULL, runner_cursor INTEGER NOT NULL DEFAULT 0,
+    -- At most one timestamp pending for a legacy runner's current call.
+    runner_first_output_at TEXT,
     started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     ended_at TEXT
 );
