@@ -177,6 +177,24 @@ def test_home_lists_pending_questions_across_projects_under_the_prompt(console, 
     assert "2 agents are waiting on you" in questions
     assert questions.count('class="waiting-card"') == 2
     assert "Try the adapter · implementer" in questions
+    assert "Demo Job · supervisor" in questions
+    pending_rows = store.pending_questions()
+    assert [(row["consultation_id"], row["persona"]) for row in pending_rows] == [
+        (question, "implementer"),
+        (storm_question, "supervisor"),
+    ]
+    assert set(pending_rows[0]) == {
+        "consultation_id",
+        "job_id",
+        "session_id",
+        "title",
+        "project",
+        "job_title",
+        "persona",
+        "decision_needed",
+        "asked_at",
+        "url",
+    }
     assert "asked 1m ago" in questions
     assert '<button type="button" class="composer-reveal" aria-expanded="false">New session</button>' in questions
 
@@ -793,10 +811,10 @@ def test_working_refs_and_navigation_activity_summary() -> None:
             {"id": "sv-idle", "title": "Idle", "tracker": "goal:o/r", "state": "idle"},
             {"id": "sv-done", "title": "Done", "tracker": "goal:o/r", "state": "finished"},
         ],
-        sessions=lambda job: (
+        console_sessions=lambda job: (
             [
-                {"id": "a", "status": "running", "persona": "supervisor", "display_name": "a", "started_at": "t"},
-                {"id": "b", "status": "running", "persona": "mender", "display_name": "b", "started_at": "t"},
+                {"id": "a", "status": "running", "session_class": "supervisor", "display_name": "a", "started_at": "t"},
+                {"id": "b", "status": "running", "session_class": "mender", "display_name": "b", "started_at": "t"},
             ]
             if job == "sv-live"
             else []
@@ -1877,7 +1895,7 @@ def test_sidebar_breaks_cycles_and_recency_sorts_each_level() -> None:
 
     store = SimpleNamespace(
         jobs=list,
-        sessions=lambda _owner: [],
+        console_sessions=lambda _owner: [],
         needs_attention=list,
         apex_jobs=set,
         projects=list,
@@ -2394,7 +2412,13 @@ def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_fe
         # Historical classes still exist in SQLite even if they cannot be dispatched now.
         with store.q.transaction(mode="IMMEDIATE") as tx:
             tx.register_session(
-                id=session_id, job_id=job, session_class=role, status="running", daemon="Agent", task_ref="", tasking=""
+                id=session_id,
+                job_id=job,
+                session_class=role,
+                status="running",
+                daemon=role.capitalize(),
+                task_ref="",
+                tasking="",
             )
             store.db.execute(
                 "UPDATE agent_session SET started_at=? WHERE id=?", (f"2026-12-{day:02} 00:00:00", session_id)
@@ -2419,18 +2443,26 @@ def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_fe
         initial = json.loads(
             re.search(r'<script id="initial-sessions" type="application/json">(.*?)</script>', drawn)[1]
         )
-        labels = {row["id"]: row["summary_label"] for row in packet["sessions"]}
-        assert (
-            labels
-            == {row["id"]: row["summary_label"] for row in initial}
-            == {
-                "new-coordinator": "prime",
-                "old-coordinator": "orchestrator",
-                "unknown": "legacy-helper",
-                "worker": "interactive implementer",
-            }
-        )
-        assert [row["id"] for row in packet["sessions"] if row["interactive"]] == ["worker"]
+        stored = {row["id"]: row for row in store.sessions_with_activity(job)}
+        by_id = {row["id"]: row for row in initial}
+        live = {row["id"]: row for row in packet["sessions"]}
+        expected = {
+            "new-coordinator": ("supervisor", "prime", False),
+            "old-coordinator": ("orchestrator", "orchestrator", False),
+            "unknown": ("legacy-helper", "legacy-helper", False),
+            "worker": ("implementer", "interactive implementer", True),
+        }
+        for rows in (by_id, live):
+            assert {
+                sid: (row["persona"], row["summary_label"], row["interactive"]) for sid, row in rows.items()
+            } == expected
+            assert all("session_class" not in row for row in rows.values())
+        for sid, (session_class, _, _) in expected.items():
+            assert store.session(sid)["persona"] == stored[sid]["persona"] == session_class
+            assert "session_class" not in stored[sid] and "session_class" not in store.session(sid)
+            assert by_id[sid]["display_name"] == live[sid]["display_name"] == stored[sid]["display_name"]
+            assert live[sid]["display_name"] != live[sid]["daemon"]
+        assert "orchestrator orchestrator " in drawn.lower()  # Search includes both the raw class and display label.
     project = next(section for section in navigation(store)["projects"] if section["name"] == "arrdem/source")
     [storm] = project["flows"]
     assert [(row["id"], row["role"], row["glyph"]) for row in storm["agents"]] == [

@@ -81,7 +81,7 @@ def board(*, landed_rows=(), open_rows=(), start_days=30, window="7d", sessions=
             }
         ],
         sessions=list(sessions),
-        live_sessions=[SimpleNamespace(persona="critic", running=3)],
+        live_sessions=[SimpleNamespace(session_class="critic", running=3)],
         spend=list(spend),
     )
 
@@ -179,9 +179,9 @@ def test_sessions_and_spend_split_by_window_and_more_sessions_is_not_judged() ->
         start_days=30,
         window="24h",
         sessions=[
-            SimpleNamespace(hour=hour(2), persona="critic", started=4),
-            SimpleNamespace(hour=hour(3), persona="implementer", started=1),
-            SimpleNamespace(hour=hour(30), persona="critic", started=2),
+            SimpleNamespace(hour=hour(2), session_class="critic", started=4),
+            SimpleNamespace(hour=hour(3), session_class="implementer", started=1),
+            SimpleNamespace(hour=hour(30), session_class="critic", started=2),
         ],
         spend=[SimpleNamespace(hour=hour(2), cost_usd=3.5, calls=10), SimpleNamespace(hour=hour(30), cost_usd=1.0)],
     )
@@ -548,6 +548,7 @@ def test_scoreboard_and_landing_keep_a_read_question_until_it_is_closed(
     assert live["Longest wait on you"] == "42m"  # Not the older PR turn or time since reading.
     assert live["Open pull requests"] == "4"
     [pending] = data["pending_questions"]
+    assert set(pending) == {"consultation_id", "title", "job_title", "url", "asked_at", "waited"}
     assert pending["consultation_id"] == question
     assert (pending["title"], pending["asked_at"], pending["waited"], pending["url"]) == (title, asked_at, "42m", url)
     for path in ("/", "/scoreboard"):

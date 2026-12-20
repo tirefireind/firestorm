@@ -80,6 +80,8 @@ class SessionDisplay:
     summary_label: str
     coordinates: bool
     interactive: bool
+    review_labels: bool
+    links_task: bool
 
 
 @dataclass(frozen=True)
@@ -94,7 +96,12 @@ def session_display(session_class: str) -> SessionDisplay:
     profile = PROFILES.get(session_class)
     label = fields.get("label", profile.label if profile else session_class or "Session")
     return SessionDisplay(
-        label, fields.get("summary_label", label), fields.get("coordinates", False), fields.get("interactive", False)
+        label=label,
+        summary_label=fields.get("summary_label", label),
+        coordinates=fields.get("coordinates", False),
+        interactive=fields.get("interactive", False),
+        review_labels=fields.get("review_labels", False),
+        links_task=fields.get("links_task", False),
     )
 
 

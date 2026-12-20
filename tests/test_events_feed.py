@@ -89,6 +89,7 @@ def instance(tmp_path, monkeypatch):
                 "nodes": {
                     JOB: {"scope": None, "label": "Review"},
                     "critic-ref": {"scope": "actor:review", "label": "Critic"},
+                    "critic-class": {"scope": "critic", "label": "Critic class"},
                     "policy-check": {"scope": "policy:review_turn:check", "label": "Check"},
                     "policy-ready": {"scope": "policy:review_turn:ready", "label": "Ready"},
                 },
@@ -481,7 +482,16 @@ def test_workflow_node_controls_target_the_shared_drawer(instance):
     assert 'src="/app/drawer.js" defer' in page and 'src="/app/graph_inspector.js" defer' in page
 
 
-def test_causal_evidence_and_node_health(populated):
+def test_causal_evidence_and_node_health(populated, instance):
+    web, _ = instance
+    web.register_activation(
+        activation_id="implement-act", job_id=JOB, role="implementer", tasking="", task_ref="", status="unknown"
+    )
+    web.register_activation(
+        activation_id="archived-review", job_id=JOB, role="critic", tasking="", task_ref="", status="archived"
+    )
+    web.register_activation(activation_id="other-review", job_id=OTHER, role="critic", tasking="", task_ref="")
+
     status, body = get("/api/events", job_id=JOB, node="critic-ref", graph=1)
     assert status == 200, body
     data = json.loads(body)
@@ -493,9 +503,12 @@ def test_causal_evidence_and_node_health(populated):
     assert review["session_url"] == "/sessions/review-act"
     assert review["pr_url"] == "https://forge.test/owner/one/pulls/12"
     assert "secret prompt" not in body.decode()
-    assert data["health"]["nodes"]["critic-ref"]["active"] == 1
-    assert data["health"]["nodes"]["critic-ref"]["llm"] == 1
-    assert data["health"]["nodes"][JOB]["errors"] == 1
+    nodes = data["health"]["nodes"]
+    assert nodes["critic-class"]["active"] == 1
+    assert nodes["critic-ref"]["active"] == 1
+    assert nodes[JOB]["active"] == 2
+    assert nodes["critic-ref"]["llm"] == 2  # The archived review is recent but not active.
+    assert nodes[JOB]["errors"] == 1
     assert data["health"]["edges"][0]["count"] == 1
     assert all("actor:review" in row["nodes"] for row in data["events"])
 

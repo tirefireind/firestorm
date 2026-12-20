@@ -194,6 +194,7 @@ function renderTaskQueue(queue){
  selectedTaskRef=task?.id||null;taskDetail(queue,task);
 }
 function closeChat(){location.assign(overviewUrl)}
+function consoleSessions(rows){return rows.map(({persona,...row})=>({...row,session_class:persona}))}
 function renderSessions(sessions){
   const selectedWasLive=currentSessions.some(s=>s.id===selected&&s.status!=='archived');
   currentSessions=sessions;renderOverviewAttention();
@@ -224,7 +225,7 @@ function renderSessions(sessions){
     const needsYou=notificationItems===null?s.attention_count:notificationItems.some(item=>item.session_id===s.id);
     a.className='agent-row'+(s.id===selected?' selected':'')+(needsYou?' needs-attention':'');
     a.href=conversationUrl(linkRef(s),s.attention_question_id);
-    a.dataset.search=`${s.display_name||s.daemon} ${s.persona} ${s.summary_label} ${s.tasking}`.toLowerCase();
+    a.dataset.search=`${s.display_name||s.daemon} ${s.session_class} ${s.summary_label} ${s.tasking}`.toLowerCase();
     if(s.id===selected)a.setAttribute('aria-current','page');
     const head=document.createElement('div');head.className='agent-row-head';
     const name=document.createElement('strong');name.textContent=s.summary_label;head.append(name);
@@ -251,7 +252,7 @@ const closeChatButton=document.querySelector('#close-chat'),closeChatStatus=docu
 closeChatButton?.addEventListener('click',async()=>{
   const session=currentSessions.find(item=>item.id===selected);
   closeChatStatus.hidden=true;
-  if(session?.persona!=='implementer'||session.status==='archived'){closeChat();return}
+  if(!session?.interactive||session.status==='archived'){closeChat();return}
   closeChatButton.disabled=true;
   try{
     const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/conversations/${encodeURIComponent(session.id)}/close`,{method:'POST'});
@@ -366,12 +367,12 @@ liveFeed(`/ws/jobs/${encodeURIComponent(jobId)}/sessions`, {
     {% endif %}
     clockOffset=packet.server_epoch*1000-Date.now();
     window.FirestormStormTabs?.ensurePrime(document.querySelector('.storm-tabs'),packet.coordinator_tab,overviewUrl);
-    renderSessions(packet.sessions);
+    renderSessions(consoleSessions(packet.sessions));
     renderTaskQueue(packet.task_queue);
     updateGoalLoop(packet.goal_loop);
   },
 });
-renderSessions(JSON.parse(document.querySelector('#initial-sessions').textContent));
+renderSessions(consoleSessions(JSON.parse(document.querySelector('#initial-sessions').textContent)));
 renderTaskQueue(JSON.parse(document.querySelector('#initial-task-queue').textContent));
 setInterval(()=>document.querySelectorAll('.finished-ago').forEach(el=>el.textContent=finishedText(el.dataset.epoch)),60000);
 

@@ -286,7 +286,7 @@ ORDER BY id LIMIT 1;
 -- name: scoreboard-sessions
 -- Agent sessions started in each UTC hour since :since, by class. started_at is SQLite's
 -- `YYYY-MM-DD HH:MM:SS`; :since is ISO, so the space becomes a T before comparing.
-SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, session_class AS persona, COUNT(*) AS started
+SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, session_class, COUNT(*) AS started
 FROM agent_session
 WHERE replace(started_at, ' ', 'T') >= :since
 GROUP BY hour, session_class
@@ -294,7 +294,7 @@ ORDER BY hour, session_class;
 
 -- name: scoreboard-live-sessions
 -- Agent sessions running now, by class.
-SELECT session_class AS persona, COUNT(*) AS running
+SELECT session_class, COUNT(*) AS running
 FROM agent_session
 WHERE status = 'running' AND ended_at IS NULL
 GROUP BY session_class;
