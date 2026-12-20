@@ -783,7 +783,7 @@ def test_driver_stop_survives_client_restart_and_records_pi_exit(tmp_path: Path,
 
 
 def test_interrupt_stops_an_active_critic_pi_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(runner_host_module, "prepare_critic_sandbox", lambda *a, **kw: None)
+    monkeypatch.setattr(runner_host_module, "prepare_session_sandbox", lambda *a, **kw: None)
 
     async def exercise() -> None:
         root = tmp_path / "critic"
@@ -1632,7 +1632,7 @@ def test_dispatcher_launch_delivers_text_attachment_from_separate_web_state(
 
     monkeypatch.setattr(TmuxSessionManager, "launch", capture_launch)
     monkeypatch.setattr(dispatch.WatchService, "run_once", launch_test_session)
-    monkeypatch.setattr(runner_host_module, "sandbox_kind", lambda _role: None)
+    monkeypatch.setattr(runner_host_module, "prepare_session_sandbox", lambda *a, **kw: None)
 
     async def exercise() -> None:
         runtime = Runtime()

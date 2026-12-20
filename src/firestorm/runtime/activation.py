@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from firestorm.plugins.agent import profile_for
+from firestorm.plugins.agent import PROFILES, RUNNER_DEFAULT_SESSION_CLASS, profile_for
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.paths import driver_directory, valid_pi_session_id, worker_pi_transcript
@@ -118,7 +118,10 @@ class ActivationManager:
             fields = self._bound_runner_fields(activation_id, root, marker["runner_pid"])
         except OSError:
             return None
-        if not fields or fields.get("--role") != "supervisor":
+        if not fields:
+            return None
+        profile = PROFILES.get(fields.get("--role", ""))
+        if profile is None or not profile.allows("stable_head"):
             return None
         extension = next(
             (
@@ -246,7 +249,7 @@ class ActivationManager:
         cwd: Path,
         pi: str = "pi",
         campaign_id: str | None = None,
-        role: str = "mender",
+        role: str = RUNNER_DEFAULT_SESSION_CLASS,
         task_ref: str | None = None,
         model_config: dict | None = None,
         worker_session_root: str | None = None,
