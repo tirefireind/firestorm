@@ -59,14 +59,6 @@ def _firestorm_fn_name(fn):
             return name
     fail("state transition returned a function declared outside this chart")
 
-def firestorm_trampoline_advance(machine_name, state_name, event):
-    if state_name not in _FIRESTORM_FNS:
-        fail("unknown state: " + state_name)
-    out = _FIRESTORM_FNS[state_name](event)
-    if type(out) == "function":
-        return {"ok": True, "next": _firestorm_fn_name(out)}
-    return {"ok": False, "out": out}
-
 def firestorm_observation_fields(machine_name):
     args = _FIRESTORM_MACHINES[machine_name].args
     return dir(args[0]({})) if args else None
@@ -496,17 +488,6 @@ class StateChart:
         self.__dict__.update(loaded.__dict__)
         if self.verify_completeness():
             raise ValueError(f"invalid state machine {self.resource}: {'; '.join(self.verify_completeness())}")
-
-    def advance(self, current: str, event: str) -> str:
-        """Advance an event-driven state machine (`consultation.star`) by one event."""
-        if self._frozen is None:
-            raise ValueError(f"machine {self.name or self.resource!r} is not loaded")
-        if current not in self.states:
-            raise ValueError(f"event {event!r} is not allowed from {current!r}")
-        res = self._frozen.call("firestorm_trampoline_advance", self.name, current, event)
-        if not res.get("ok"):
-            raise ValueError(f"event {event!r} is not allowed from {current!r}")
-        return str(res["next"])
 
     def can_transition(self, current: str, target: str) -> bool:
         return (current, target) in self.edges
