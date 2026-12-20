@@ -8,6 +8,7 @@ import binascii
 import difflib
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -17,12 +18,13 @@ import sqlite3
 import time
 import uuid
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 from urllib.parse import parse_qs, quote, urlencode
 
 import anyio
@@ -36,7 +38,7 @@ from starlette.routing import WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from firestorm import project_home
+from firestorm import project_home, session_transcript
 from firestorm.activity import activity_for_event, display_activity, sidebar_activity
 from firestorm.archive import archived_work
 from firestorm.bundles import editing, params
@@ -81,6 +83,7 @@ from firestorm.runtime.attachments import (
     TEXT_SUFFIXES,
     decode_text,
 )
+from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, runner_pid_absent
 from firestorm.runtime.journal import LIVE_ONLY_EVENTS, last_complete_line
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
@@ -159,6 +162,8 @@ class Runtime:
         self.runner_polls: dict[str, asyncio.Task[None]] = {}
         self.runner_discovery: asyncio.Task[None] | None = None
         self.journal_stamps: dict[str, tuple[int, int, int]] = {}
+        self._running_runners: set[str] = set()
+        self._retiring_runners: set[str] = set()
         self.reply_locks: dict[str, asyncio.Lock] = {}
         self.notification_wakes: set[asyncio.Event] = set()
         self._tracker_snapshots: dict[str, tuple[tuple[str, int, int], dict[str, Any]]] = {}
@@ -265,15 +270,24 @@ class Runtime:
             await self._reconcile_runners()
 
     async def _reconcile_runners(self) -> None:
-        for session in map(asdict, self.store.q.all_sessions().fetchall()):
-            if session["status"] in {"archived", "hibernating", "hibernated"}:
-                if task := self.runner_tasks.pop(session["id"], None):
-                    task.cancel()
-                if poll := self.runner_polls.get(session["id"]):
-                    poll.cancel()
-                self._replay_runner_journal(session["id"])
-                continue
-            sid = session["id"]
+        running = {row.id for row in self.store.q.running_runner_sessions()}
+        for sid in self._running_runners - running:
+            if task := self.runner_tasks.pop(sid, None):
+                task.cancel()
+            if poll := self.runner_polls.get(sid):
+                poll.cancel()
+            self._retiring_runners.add(sid)
+        self._running_runners = running
+        self._retiring_runners.difference_update(running)
+        # Archiving shuts off delivery, not journal writes. Only revisit IDs this
+        # web process saw running; do not discover archived sessions at startup.
+        for sid in tuple(self._retiring_runners):
+            if self._replay_runner_journal(sid, retiring=True):
+                self._retiring_runners.remove(sid)
+                self.journal_stamps.pop(sid, None)
+                self.store.recover_native_slice(sid)
+                await self._index_runner_transcript(sid)
+        for sid in running:
             if client := self.runner_client(sid):
                 if sid not in self.runner_polls:
                     task = asyncio.create_task(self._poll_runner(sid, client))
@@ -281,6 +295,24 @@ class Runtime:
                     task.add_done_callback(lambda poll, sid=sid: self._runner_poll_done(sid, poll))
             else:
                 self._replay_runner_journal(sid)
+
+    def prepare_transcript(self, session_ids: list[str]) -> None:
+        """Drain only requested journals, including runners that retired while web was down."""
+        for sid in session_ids:
+            self._replay_runner_journal(sid)
+            self.store.recover_native_slice(sid)
+
+    async def _index_runner_transcript(self, sid: str) -> None:
+        for slice_ in session_transcript.native_slices(self.store, [sid]):
+            try:
+                tail = await asyncio.to_thread(session_transcript.indexed_tail, slice_)
+                if tail and tail != (slice_.committed_bytes, slice_.entry_count):
+                    with self.store.db:
+                        self.store.q.advance_transcript_segment(
+                            segment_id=slice_.segment_id, committed_bytes=tail[0], entry_count=tail[1]
+                        )
+            except (OSError, ValueError) as exc:
+                _LOG.warning("Could not index runner transcript for %s: %s", sid, exc)
 
     async def _poll_runner(self, sid: str, client: RunnerClient) -> None:
         # Never await socket I/O from the discovery loop, or poll the same outbox concurrently.
@@ -292,7 +324,8 @@ class Runtime:
             await self._deliver_pending_replies(sid, client)
             await self._deliver_pending_session_messages(sid, client)
             await self._deliver_pending_continuations(sid, client)
-            self._replay_runner_journal(sid)
+            self.prepare_transcript([sid])
+            await self._index_runner_transcript(sid)
             snapshot = await asyncio.wait_for(client.snapshot(), timeout=5)
             if not snapshot["is_streaming"] and not self.session_paused(sid):
                 for command_id in self.store.accepted_inputs_without_turn(sid, snapshot["last_sequence"]):
@@ -306,30 +339,46 @@ class Runtime:
         if not poll.cancelled() and (error := poll.exception()) is not None:
             _LOG.error("Runner poll failed for %s", sid, exc_info=error)
 
-    def _replay_runner_journal(self, session_id: str) -> None:
-        """Drain records left after the runner socket vanished during a web restart."""
+    def _replay_runner_journal(self, session_id: str, *, retiring: bool = False) -> bool:
+        """Drain records from disk; return true once a retiring runner is finished and drained."""
         if self.runner_root is None:
-            return
+            return False
+        marker = None
+        exited = False
+        if retiring:
+            # Check identity before sampling the journal. Closing the sockets is
+            # not exit: the host may still be draining Pi's RPC output.
+            try:
+                marker = read_birth_marker(driver_directory(self.runner_root, session_id) / "birth.json", session_id)
+                if marker is not None:
+                    exited = marker["boot_id"] != current_boot_id() or runner_pid_absent(marker["runner_pid"])
+            except (OSError, RuntimeError, ValueError):
+                pass  # Still drain; without exit evidence we will check again.
         path = self.runner_root / session_id / "events.jsonl"
         try:
             stat = path.stat()
             cursor = int(self.store.session(session_id)["runner_cursor"])
             stamp = (cursor, stat.st_size, stat.st_mtime_ns)
-            if self.journal_stamps.get(session_id) == stamp:
-                return
+            if not retiring and self.journal_stamps.get(session_id) == stamp:
+                return False
             with path.open("rb") as stream:
                 tail = last_complete_line(stream, stat.st_size)
                 if tail is None:
                     self.journal_stamps[session_id] = stamp
-                    return
+                    return exited
                 try:
-                    caught_up = int(json.loads(tail)["sequence"]) <= cursor
+                    event = json.loads(tail)
+                    tail_sequence = int(event["sequence"])
+                    # Hosts without a birth marker can still certify a graceful
+                    # stop. Require the stop to be the tail, not an earlier run's.
+                    if retiring and marker is None:
+                        exited = event.get("type") == "runner_stopped" and event.get("activation_id") == session_id
                 except (KeyError, TypeError, ValueError):
                     # Retain forward recovery of valid records preceding a corrupt tail.
-                    caught_up = False
-                if caught_up:
+                    tail_sequence = None
+                if tail_sequence is not None and tail_sequence <= cursor:
                     self.journal_stamps[session_id] = stamp
-                    return
+                    return exited
                 stream.seek(0)
                 for line in stream:
                     if not line.endswith(b"\n"):
@@ -339,14 +388,14 @@ class Runtime:
                         break
                     if int(event.get("sequence", 0)) > cursor:
                         self.store.append_runner_event(session_id, event)
-            self.journal_stamps[session_id] = (
-                int(self.store.session(session_id)["runner_cursor"]),
-                stat.st_size,
-                stat.st_mtime_ns,
-            )
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            cursor = int(self.store.session(session_id)["runner_cursor"])
+            self.journal_stamps[session_id] = (cursor, stat.st_size, stat.st_mtime_ns)
+            return exited and tail_sequence is not None and tail_sequence <= cursor
+        except FileNotFoundError:
+            return exited
+        except (OSError, ValueError, TypeError):
             # A partial or corrupt journal must not stop discovery of other sessions.
-            return
+            return False
 
     async def _deliver_pending_replies(self, session_id: str, client: RunnerClient) -> None:
         async with self.reply_locks.setdefault(session_id, asyncio.Lock()):
@@ -1961,7 +2010,9 @@ async def job_view(request: Request) -> HTMLResponse:
     if not job:
         return HTMLResponse("Job not found", status_code=404)
     focus_event = _focus_event(request)
-    linked = runtime.store.resolve_session(job_id, request.query_params.get("session"), focus_event)
+    linked = runtime.store.resolve_session(
+        job_id, request.query_params.get("session"), focus_event if isinstance(focus_event, int) else None
+    )
     if url := _standalone_url(job_id):
         params = _conversation_query(request, linked)
         return RedirectResponse(f"{url}?{urlencode(params)}" if params else url, status_code=303)
@@ -2378,9 +2429,12 @@ async def activation_view(request: Request) -> HTMLResponse:
     )
 
 
-def _focus_event(request: Request) -> int | None:
+def _focus_event(request: Request) -> int | str | None:
+    raw = request.query_params.get("event", "")
+    if re.fullmatch(r"pi:[0-9a-f]{32}:[0-9]{1,19}", raw):
+        return raw
     try:
-        event = int(request.query_params.get("event", ""))
+        event = int(raw)
     except ValueError:
         return None
     return event if 0 < event <= (1 << 63) - 1 else None
@@ -2422,7 +2476,9 @@ async def conversation_view(request: Request) -> HTMLResponse:
     text_only = (runtime.store.conversation_configuration(owner) or {}).get("options", {}).get("text_only", False)
     focus_event = _focus_event(request)
     question_id = request.query_params.get("question")
-    focus = runtime.store.resolve_session(owner, request.query_params.get("session"), focus_event)
+    focus = runtime.store.resolve_session(
+        owner, request.query_params.get("session"), focus_event if isinstance(focus_event, int) else None
+    )
     if not focus and question_id:
         question = runtime.store.consultation_by_id(question_id)
         if question and question["job_id"] == owner:
@@ -2498,7 +2554,7 @@ async def _session_pane(
     session: dict[str, Any],
     *,
     question: str | None,
-    focus_event: int | None,
+    focus_event: int | str | None,
     history_scope: tuple[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Load the transcript, composer and live status for one inline session pane."""
@@ -2527,9 +2583,14 @@ async def _session_pane(
     if focused and focus_event is None:
         focus_event = runtime.store.consultation_event_seq(session_id, focused["id"], focused["revision"])
     history_url, session_ids = history_scope or (f"/api/sessions/{quote(session_id, safe='')}/events", [session_id])
-    history = runtime.store.console_history_page(session_ids, before=focus_event + 1 if focus_event else None)
+    runtime.prepare_transcript(session_ids)
+    through = focus_event + 1 if isinstance(focus_event, int) else None
+    history = await _read_in_worker(
+        lambda store, _: session_transcript.history(store, session_ids, before=through, focus=focus_event)
+    )
     if focus_event and not any(item["seq"] == focus_event for item in history["items"]):
-        focus_event, history = None, runtime.store.console_events_page(session_id)
+        focus_event = None
+        history = await _read_in_worker(lambda store, _: session_transcript.history(store, session_ids))
     pending_question = runtime.store.consultation_for_session(session_id)
     question_state = pending_question["state"] if pending_question else None
     pending_question = (
@@ -2588,6 +2649,8 @@ async def _session_pane(
         "next_before": history["next_before"],
         "has_earlier": history["has_earlier"],
         "latest_seq": history["latest_seq"],
+        "latest_native": history.get("latest_native", {}).get(session_id, 0),
+        "native_transcript": session_id in history.get("native_sessions", ()),
         "tool_activity": runtime.store.tool_activity_snapshot(session_id),
         "tool_cancel_available": tool_cancel_available,
         "tool_timeouts": tool_timeouts,
@@ -2641,25 +2704,19 @@ async def delete_session_label(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
-def _history_before(raw_before: str | None) -> int | None:
-    before = int(raw_before) if raw_before is not None else None
-    if before is not None and not 1 <= before < 2**63:
-        raise ValueError("before must be a positive event sequence")
-    return before
-
-
 async def conversation_events(request: Request) -> JSONResponse:
     conversation = runtime.store.conversation(request.path_params["conversation_id"])
     if not conversation:
         return JSONResponse({"error": "conversation not found"}, status_code=404)
     try:
-        before = _history_before(request.query_params.get("before"))
+        before = session_transcript.parse_before(request.query_params.get("before"))
     except ValueError:
-        return JSONResponse({"error": "before must be a positive event sequence"}, status_code=400)
+        return JSONResponse({"error": "invalid history cursor"}, status_code=400)
     sessions = runtime.store.sessions(conversation["job_id"])
     session = _conversation_session(conversation, sessions)
     scope = _conversation_history_sessions(session, sessions) if session else []
-    return JSONResponse(runtime.store.console_history_page(scope, before=before))
+    runtime.prepare_transcript(scope)
+    return JSONResponse(await _read_in_worker(lambda store, _: session_transcript.history(store, scope, before=before)))
 
 
 async def session_events(request: Request) -> JSONResponse:
@@ -2668,23 +2725,30 @@ async def session_events(request: Request) -> JSONResponse:
         return JSONResponse({"error": "session not found"}, status_code=404)
     raw_before = request.query_params.get("before")
     raw_after = request.query_params.get("after")
+    raw_native = request.query_params.get("native_after")
     if raw_after is not None:
         if raw_before is not None:
             return JSONResponse({"error": "use either before or after, not both"}, status_code=400)
         try:
             after = int(raw_after)
-            if not 0 <= after < 2**63:
+            native_after = int(raw_native) if raw_native is not None else None
+            if not 0 <= after < 2**63 or (native_after is not None and not 0 <= native_after < 2**63):
                 raise ValueError
         except ValueError:
             return JSONResponse({"error": "after must be a nonnegative event sequence"}, status_code=400)
-        page_size = 80
-        items = runtime.store.console_events_after(session_id, after, limit=page_size + 1)
-        return JSONResponse({"items": items[:page_size], "has_more": len(items) > page_size})
+        runtime.prepare_transcript([session_id])
+        page = await _read_in_worker(
+            lambda store, _: session_transcript.forward(store, session_id, after, native_after)
+        )
+        return JSONResponse(page)
     try:
-        before = _history_before(raw_before)
+        before = session_transcript.parse_before(raw_before)
     except ValueError:
-        return JSONResponse({"error": "before must be a positive event sequence"}, status_code=400)
-    return JSONResponse(runtime.store.console_events_page(session_id, before=before))
+        return JSONResponse({"error": "invalid history cursor"}, status_code=400)
+    runtime.prepare_transcript([session_id])
+    return JSONResponse(
+        await _read_in_worker(lambda store, _: session_transcript.history(store, [session_id], before=before))
+    )
 
 
 async def session_context_usage(request: Request) -> JSONResponse:
@@ -2710,7 +2774,16 @@ async def session_context_usage(request: Request) -> JSONResponse:
 
 
 async def session_event_detail(request: Request) -> JSONResponse:
-    item = runtime.store.console_event_detail(request.path_params["session_id"], request.path_params["seq"])
+    session_id, key = request.path_params["session_id"], str(request.path_params["seq"])
+    runtime.prepare_transcript([session_id])
+    if key.startswith("pi:"):
+        item = await _read_in_worker(
+            lambda store, _: session_transcript.native_point(session_transcript.native_slices(store, [session_id]), key)
+        )
+    elif key.isascii() and key.isdigit() and len(key) <= 19 and int(key) < 2**63:
+        item = runtime.store.console_event_detail(session_id, int(key))
+    else:
+        item = None
     return JSONResponse(item) if item else JSONResponse({"error": "event not found"}, status_code=404)
 
 
@@ -3101,7 +3174,10 @@ async def _wait_for_feed_activity(ws: WebSocket, wake: asyncio.Event) -> None:
 
 
 async def _serve_feed(
-    ws: WebSocket, poll: Callable[[], tuple[list[dict[str, Any]], bool]], *, wake: asyncio.Event | None = None
+    ws: WebSocket,
+    poll: Callable[[], tuple[list[dict[str, Any]], bool] | Awaitable[tuple[list[dict[str, Any]], bool]]],
+    *,
+    wake: asyncio.Event | None = None,
 ) -> None:
     """Send what `poll` finds until the client goes. Poll after a local wake or on a timer for changes
     from other processes. A heartbeat goes out when nothing else has for HEARTBEAT_SECONDS."""
@@ -3110,7 +3186,8 @@ async def _serve_feed(
         while True:
             if wake is not None:
                 wake.clear()  # Clear before reading so a change during a send is not lost.
-            frames, more = poll()
+            batch = poll()
+            frames, more = await batch if inspect.isawaitable(batch) else batch
             for frame in frames:
                 await ws.send_json(frame)
             if frames:
@@ -3125,7 +3202,7 @@ async def _serve_feed(
             else:
                 try:
                     await asyncio.wait_for(ws.receive_text(), timeout=FEED_POLL_SECONDS)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
     except (WebSocketDisconnect, OSError):
         pass
@@ -3140,19 +3217,57 @@ async def websocket(ws: WebSocket) -> None:
     query = parse_qs(ws.scope["query_string"].decode())
     try:
         after = int(query.get("after", ["0"])[0])
-        if after < 0:
+        raw_native = query.get("native_after", [None])[0]
+        native_after = int(raw_native) if raw_native is not None else 0
+        if not (0 <= after < 2**63 and 0 <= native_after < 2**63):
             raise ValueError
     except ValueError:
         await ws.close(code=4400)
         return
     await ws.accept()
 
-    def poll() -> tuple[list[dict[str, Any]], bool]:
-        nonlocal after
-        batch = runtime.store.console_events_after(session_id, after)
-        if batch:
-            after = batch[-1]["seq"]
-        return batch, len(batch) == 80
+    old_client = raw_native is None
+    if not old_client:
+        runtime.prepare_transcript([session_id])
+    live_state: list[dict[str, Any]] = []
+    committed_offset = 0
+
+    async def poll() -> tuple[list[dict[str, Any]], bool]:
+        nonlocal after, native_after, live_state, committed_offset
+        if old_client:
+            # The old pane and online restart probe speak the journal-only protocol.
+            batch = runtime.store.console_events_after(session_id, after)
+            if batch:
+                after = batch[-1]["seq"]
+            return batch, len(batch) == 80
+
+        # Pull one bounded snapshot, then read committed history. This order handles a
+        # commit racing the ring request, and a blocked WS never queues more runner data.
+        slices = session_transcript.native_slices(runtime.store, [session_id])
+        packet = {}
+        if slices and (client := runtime.runner_client(session_id)):
+            try:
+                packet = await asyncio.wait_for(client.live_transcript(), timeout=1)
+            except (OSError, RuntimeError, TimeoutError):
+                pass
+        page = await _read_in_worker(
+            lambda store, _: session_transcript.forward(store, session_id, after, native_after)
+        )
+        frames = page["items"]
+        next_after = page.get("native_after", native_after)
+        next_offset = page.get("committed_offset", committed_offset)
+        after = max((e["seq"] for e in frames if isinstance(e["seq"], int)), default=after)
+        if next_after != native_after or next_offset != committed_offset:
+            native_after, committed_offset = next_after, next_offset
+            frames.append(
+                {"type": "transcript_cursor", "native_after": native_after, "committed_offset": committed_offset}
+            )
+        if not page["has_more"]:
+            live = session_transcript.live_after_commit(packet, slices[0], committed_offset) if slices else []
+            if live != live_state:
+                live_state = live
+                frames.append({"type": "live_transcript", "frames": live})
+        return frames, page["has_more"]
 
     await _serve_feed(ws, poll)
 
@@ -3505,7 +3620,7 @@ app = Starlette(
         Route("/sessions/{session_id}", session_view),
         Route("/api/sessions/{session_id}/context-usage", session_context_usage),
         Route("/api/sessions/{session_id}/events", session_events),
-        Route("/api/sessions/{session_id}/events/{seq:int}", session_event_detail),
+        Route("/api/sessions/{session_id}/events/{seq}", session_event_detail),
         Route("/api/labels", session_labels, methods=["GET", "POST"]),
         Route("/api/labels/{label_id:int}", delete_session_label, methods=["DELETE"]),
         # ASGI decodes escaped slashes before routing; old mailbox incidents

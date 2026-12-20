@@ -1,17 +1,22 @@
 """Browser regressions for the inline session boundary (requires local Chromium)."""
 
 import asyncio
+import base64
 import json
+import os
 import shutil
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from job_fixtures import add_job
 from playwright.sync_api import expect, sync_playwright
+from starlette.applications import Starlette
 from starlette.requests import Request
+from starlette.testclient import TestClient
 
 from firestorm import app
+from firestorm.runtime.attachments import prompt_with_attachment_refs
 from firestorm.watch import commands
 
 
@@ -502,4 +507,164 @@ def test_the_graph_node_list_shows_only_when_there_is_no_drawing():
         expect(listed.locator(".graph-wrap")).to_have_count(0)
         expect(listed.locator(".graph-node-list")).to_be_visible()
         expect(listed.get_by_role("button", name="review")).to_be_visible()
+        browser.close()
+
+
+@pytest.mark.timeout(25)
+def test_native_conversation_pane_replaces_live_text_with_committed_message(browser_runtime, tmp_path):
+    store = browser_runtime.store
+    job, sid = "native-chat", "native-worker"
+    options = commands._supervisor_options(
+        job_id=job,
+        title="Native session",
+        goal="Demonstrate live transcript handoff.",
+        project={"name": "owner/repo", "forge": "https://forge.test"},
+    )
+    store.register_conversation_config(job, "Native session", "implementer", options=options, defaults={})
+    store.register_activation(activation_id=sid, job_id=job, role="implementer", task_ref=f"goal:{job}", tasking="Chat")
+    file = tmp_path / "timestamp_pi-id.jsonl"
+    note = b"# Test notes\n"
+    png = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAJklEQVR4nGM4/uIVVsRAgoTE9FosEhBRhASEDxdF0YEsSqLlEAQ"
+        "APwCfIKxb+NYAAAAASUVORK5CYII="
+    )
+    refs = browser_runtime._save_uploads(
+        sid,
+        [
+            {"name": "notes.md", "data": base64.b64encode(note).decode()},
+            {"name": "proof.png", "mime_type": "image/png", "data": png},
+        ],
+    )
+
+    def append_entry(entry):
+        with file.open("a") as stream:
+            stream.write(json.dumps(entry) + "\n")
+
+    def message_entry(role, content):
+        return {"type": "message", "timestamp": "2026-01-01T00:00:00Z", "message": {"role": role, "content": content}}
+
+    question = "Can you summarize the tests?"
+    expanded = f'{question}\n\n<attached_file name="notes.md">\n{note.decode()}\n</attached_file>'
+    append_entry({"type": "session", "id": "pi-id", "version": 3})
+    append_entry(
+        message_entry(
+            "user",
+            [
+                {"type": "text", "text": prompt_with_attachment_refs(expanded, question, refs) + "\n[Image resized]"},
+                {"type": "image", "mimeType": "image/jpeg", "data": "AA=="},
+            ],
+        )
+    )
+    store.append_runner_event(
+        sid,
+        {
+            "type": "runner_ready",
+            "activation_id": sid,
+            "sequence": 1,
+            "transcript": {"path": str(file), "native_session_id": "pi-id", "start_offset": 0},
+        },
+    )
+    path = f"/conversations/{job}"
+    pane = _get(app.conversation_view, path, f"session={sid}", conversation_id=job)
+    history = _get(app.conversation_events, f"/api{path}/events", "", conversation_id=job)
+    assert history.status_code == pane.status_code == 200
+    prompt = next(e for e in json.loads(history.body)["items"] if e["type"] == "message_end")
+    assert prompt["seq"].startswith("pi:")
+    assert prompt["attachments"] == refs
+    static = Path(app.__file__).with_name("static")
+    sockets = {}
+    catch_up = []
+    client = TestClient(Starlette(routes=app.app.routes))
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        requested = url.path
+        if requested == path:
+            route.fulfill(content_type="text/html", body=pane.body)
+        elif requested.startswith("/api/artifacts/"):
+            artifact = client.get(requested)
+            route.fulfill(status=artifact.status_code, headers=dict(artifact.headers), body=artifact.content)
+        elif requested == f"/api/sessions/{sid}/events":
+            cursor = parse_qs(url.query)["native_after"][0]
+            catch_up.append(cursor)
+            if len(catch_up) > 2:
+                route.fulfill(status=409)
+            else:
+                response = client.get(f"{requested}?{url.query}")
+                route.fulfill(status=response.status_code, content_type="application/json", body=response.content)
+        elif requested.startswith("/app/") and (asset := static / requested.removeprefix("/app/")).is_file():
+            route.fulfill(path=asset)
+        elif (
+            requested.startswith("/static/")
+            and (asset := Path(app.livery_statics.directory) / requested.removeprefix("/static/")).is_file()
+        ):
+            route.fulfill(path=asset)
+        else:
+            route.fulfill(json={})
+
+    def accept(socket):
+        sockets[urlsplit(socket.url).path] = socket
+
+    chromium = shutil.which("chromium")
+    assert chromium
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=chromium)
+        page = browser.new_page(viewport={"width": 1120, "height": 800})
+        page.route("**/*", serve)
+        page.route_web_socket("**/ws/**", accept)
+        page.goto(f"http://firestorm.test{path}?session={sid}")
+        expect(page.get_by_text(question)).to_be_visible()
+        page.reload()
+        notes_link = page.get_by_role("link", name="notes.md")
+        expect(notes_link).to_have_attribute("href", refs[0]["url"])
+        expect(notes_link).to_have_attribute("download", "notes.md")
+        assert notes_link.evaluate("async link => (await fetch(link.href)).text()") == note.decode()
+        image = page.get_by_role("img", name="proof.png")
+        expect(image).to_have_attribute("src", refs[1]["url"])
+        expect(image).to_have_js_property("naturalWidth", 8)
+        expect(page.locator("#live-state")).to_have_attribute("data-connected", "true", timeout=5000)
+        assert "native_after=1" in sockets[f"/ws/sessions/{sid}"].url
+        output = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
+        if output:
+            page.screenshot(path=Path(output) / "transcript-committed.png", animations="disabled")
+        socket = sockets[f"/ws/sessions/{sid}"]
+        socket.send(
+            json.dumps(
+                {
+                    "type": "live_transcript",
+                    "frames": [
+                        {
+                            "key": "assistant",
+                            "base_committed_offset": file.stat().st_size,
+                            "text": "The native transcript tests",
+                        }
+                    ],
+                }
+            )
+        )
+        expect(page.locator(".msg-streaming")).to_contain_text("The native transcript tests")
+        if output:
+            page.screenshot(path=Path(output) / "transcript-live.png", animations="disabled")
+        committed = "The native transcript tests passed."
+        socket.send(
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "seq": prompt["seq"].removesuffix(":1") + ":2",
+                    "session_id": sid,
+                    "message": {"role": "assistant", "content": committed},
+                }
+            )
+        )
+        expect(page.locator(".msg-streaming")).to_have_count(0)
+        expect(page.get_by_text(committed, exact=True)).to_have_count(1)
+
+        append_entry(message_entry("assistant", committed))
+        for i in range(80):
+            append_entry({"type": "thinking_level_change", "id": str(i)})
+        append_entry(message_entry("assistant", "Arrived while archiving."))
+        store.set_session_status(sid, "archived")
+        page.evaluate("sessionPane.archive()")
+        expect(page.get_by_text("Arrived while archiving.")).to_be_visible()
+        assert catch_up == ["2", "82"]
         browser.close()

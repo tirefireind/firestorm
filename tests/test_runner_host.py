@@ -33,6 +33,7 @@ from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal
+from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
 from firestorm.runtime.runner_host import RunnerHost, run_host
@@ -883,13 +884,26 @@ def test_exact_pi_resume_verifies_the_id_and_file(tmp_path, monkeypatch, version
     monkeypatch.setattr(PiRpcProcess, "start", start_pi)
     monkeypatch.setattr(asyncio, "start_unix_server", start_server)
     host = RunnerHost(
-        activation_id="resumed", cwd=tmp_path, session_dir=session_dir, journal_path=tmp_path / "events.jsonl",
-        control_socket=tmp_path / "c", events_socket=tmp_path / "e", driver_socket=tmp_path / "d",
-        resume_pi_session_id="local_pi-123", start_idle=True, idle_compaction_seconds=0,
+        activation_id="resumed",
+        cwd=tmp_path,
+        session_dir=session_dir,
+        journal_path=tmp_path / "events.jsonl",
+        control_socket=tmp_path / "c",
+        events_socket=tmp_path / "e",
+        driver_socket=tmp_path / "d",
+        resume_pi_session_id="local_pi-123",
+        start_idle=True,
+        idle_compaction_seconds=0,
     )
     if error is None:
         asyncio.run(host.start())
         assert host.snapshot()["pi_session_file"] == str(saved)
+        ready = next(event for event in host.journal.iter_after(0) if event["type"] == "runner_ready")
+        assert ready["transcript"] == {
+            "path": str(saved),
+            "native_session_id": session_id,
+            "start_offset": len(before.encode()),
+        }
         assert len(listeners) == 3
     else:
         error_type = RuntimeError if version == 3 else ValueError
@@ -1649,9 +1663,12 @@ def test_dispatcher_launch_delivers_text_attachment_from_separate_web_state(
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(("message", "include_image"), [("Review this proof", True), ("", False)])
+@pytest.mark.parametrize(
+    ("message", "include_text", "include_image"),
+    [("Review this proof", True, True), ("", True, False), ("", False, True)],
+)
 def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str, include_image: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str, include_text: bool, include_image: bool
 ) -> None:
     async def exercise() -> None:
         state_root = tmp_path / "state"
@@ -1677,7 +1694,11 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
             await runtime.start_runner_tails()
             image_data = b"\x89PNG\r\n\x1a\nweb-to-runner"
             notes = "# Notes\nUTF-8: café 雪\n"
-            uploads = [{"name": 'draft "notes".md', "mime_type": "", "data": base64.b64encode(notes.encode()).decode()}]
+            uploads = []
+            if include_text:
+                uploads.append(
+                    {"name": 'draft "notes".md', "mime_type": "", "data": base64.b64encode(notes.encode()).decode()}
+                )
             if include_image:
                 uploads.append(
                     {"name": "proof.png", "mime_type": "image/png", "data": base64.b64encode(image_data).decode()}
@@ -1702,12 +1723,13 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
             result = await runtime.message("buer-001", message, "web-runner-command", uploads)
             assert result["status"] == "accepted"
             (fields,) = sent
-            prefix = message or "Attached files:"
-            assert fields["message"].startswith(
-                f'{prefix}\n\n<attached_file name="draft &quot;notes&quot;.md">\n{notes}\n</attached_file>'
-            )
+            if include_text:
+                prefix = message or "Attached files:"
+                assert fields["message"].startswith(
+                    f'{prefix}\n\n<attached_file name="draft &quot;notes&quot;.md">\n{notes}\n</attached_file>'
+                )
             if include_image:
-                assert fields["images"] == [{"type": "image", "data": uploads[1]["data"], "mimeType": "image/png"}]
+                assert fields["images"] == [{"type": "image", "data": uploads[-1]["data"], "mimeType": "image/png"}]
             else:
                 assert "images" not in fields
             for _ in range(100):
@@ -1723,14 +1745,19 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
                 await asyncio.sleep(0.01)
             assert seen
             assert [item["name"] for item in seen[-1]["attachments"]] == [upload["name"] for upload in uploads]
-            expected_content = [{"type": "text", "text": message}]
+            expected_content = [{"type": "text", "text": message if include_text else "See attached images."}]
             if include_image:
                 expected_content.append({"type": "image", "mimeType": "image/png"})
             assert seen[-1]["message"]["content"] == expected_content
             assert "<attached_file" not in json.dumps(seen[-1])
-            text_artifact = runtime.store.artifact(seen[-1]["attachments"][0]["id"])
-            assert text_artifact["mime_type"] == "text/markdown"
-            assert Path(text_artifact["path"]).read_text() == notes
+            if include_text:
+                text_artifact = runtime.store.artifact(seen[-1]["attachments"][0]["id"])
+                assert text_artifact["mime_type"] == "text/markdown"
+                assert Path(text_artifact["path"]).read_text() == notes
+            if include_image:
+                image_artifact = runtime.store.artifact(seen[-1]["attachments"][-1]["id"])
+                assert image_artifact["mime_type"] == "image/png"
+                assert Path(image_artifact["path"]).read_bytes() == image_data
 
             first_cursor = runtime.store.session("buer-001")["runner_cursor"]
             pi_pid = host.rpc.process.pid
@@ -2311,3 +2338,76 @@ def test_chat_settings_are_handed_to_pi_and_its_extension_never_decided_by_the_r
     Pi.commands = []
     with pytest.raises(RuntimeError, match="predates"):
         asyncio.run(host.apply_chat_settings({"compact_at_tokens": 200_000}))
+
+
+def test_slow_live_reader_does_not_backpressure_pi_or_write_updates(tmp_path):
+    async def exercise():
+        native = tmp_path / "time_pi-id.jsonl"
+        header = b'{"type":"session","id":"pi-id"}\n'
+        native.write_bytes(header + b'{"unfinished":')
+        host = RunnerHost(
+            activation_id="live",
+            cwd=tmp_path,
+            session_dir=tmp_path,
+            journal_path=tmp_path / "events.jsonl",
+            control_socket=tmp_path / "control",
+            events_socket=tmp_path / "events",
+            driver_socket=tmp_path / "driver",
+        )
+        host._transcript_path = native
+
+        async def text(delta):
+            await host._on_pi_event(
+                {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": delta}}
+            )
+
+        await text("opening ")
+        assert host._live_transcript.snapshot() == [
+            {"key": "assistant", "base_committed_offset": len(header), "text": "opening "}
+        ]
+        # Park a real control handler in drain. It owns just one bounded response;
+        # new events continue into the ring rather than into a client queue.
+        blocked, release = asyncio.Event(), asyncio.Event()
+        response = []
+
+        class SlowWriter:
+            def write(self, data):
+                response.append(json.loads(data))
+
+            async def drain(self):
+                blocked.set()
+                await release.wait()
+
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                pass
+
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"operation":"live_transcript"}\n')
+        client = asyncio.create_task(host._control_client(reader, SlowWriter()))
+        try:
+            await blocked.wait()
+            await text("reply")
+            assert host._live_transcript.snapshot()[0]["text"] == "opening reply"
+            for i in range(LIVE_FRAMES + 1):
+                await host._on_pi_event(
+                    {
+                        "type": "tool_execution_update",
+                        "toolCallId": str(i),
+                        "partialResult": {"content": [{"type": "text", "text": "x" * 4096}]},
+                    }
+                )
+            frames = host._live_transcript.snapshot()
+            assert len(frames) <= LIVE_FRAMES
+            assert len(json.dumps(frames, separators=(",", ":")).encode()) <= LIVE_BYTES + 2
+            assert frames[-1]["key"] == f"tool:{LIVE_FRAMES}"
+            assert response[0]["frames"][0]["text"] == "opening "
+            assert host.journal.sequence == 0 and host.journal.path.read_bytes() == b""
+            assert not client.done()
+        finally:
+            release.set()
+            await client
+
+    asyncio.run(exercise())

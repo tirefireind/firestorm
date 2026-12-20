@@ -231,6 +231,8 @@ _DISPATCH_ROWS = {
 def _seed_dispatch(path: Path, prefix: str) -> None:
     with closing(sqlite3.connect(path)) as db, db:
         for suffix, values in _DISPATCH_ROWS.items():
+            if (prefix, suffix) == ("dispatch", "task"):
+                values += (None,)  # Legacy tasks have no captured plan assignment.
             marks = ", ".join("?" for _ in values)
             db.execute(f"INSERT INTO {prefix}_{suffix} VALUES ({marks})", values)
 
@@ -288,7 +290,8 @@ def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.Monkey
         q = dispatch.watches.q
         for suffix, values in _DISPATCH_ROWS.items():
             for prefix in ("dispatch", "supervisor"):
-                assert [tuple(row) for row in db.execute(f"SELECT * FROM {prefix}_{suffix}")] == [values]
+                expected = values + (None,) if (prefix, suffix) == ("dispatch", "task") else values
+                assert [tuple(row) for row in db.execute(f"SELECT * FROM {prefix}_{suffix}")] == [expected]
         assert q.dispatch_head(activation_id="head-activation").session_root == "root"
         assert [row.watch_id for row in q.watches_needing_recovery()] == ["watch-a"]
         q.finish_dispatch_head(activation_id="head-activation", state="finished", detail="done", finished_at=_STAMP)
@@ -300,9 +303,16 @@ def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.Monkey
         reservation = dict(run_ids="[100]", reason="retry", created_at=_STAMP)
         assert q.reserve_dispatch_ci_rerun(**receipt, **reservation) == 0
         assert q.reserve_dispatch_ci_rerun(**(receipt | {"head_sha": "head-b"}), **reservation) == 1
-        task = dict(**job, task=8, title="next", brief="", base="trunk", created_at=_STAMP, pr=None, plan_root_id=None)
+        snapshot = '{"plan_items": [], "more_plan_items": false}'
+        task = dict(
+            **job, task=8, title="next", brief="", base="trunk", created_at=_STAMP, pr=None,
+            plan_root_id=None, plan_assignment_json=snapshot,
+        )
         q.insert_dispatch_task(**task)
         q.insert_dispatch_task(**(task | {"task": 9}))  # empty incident identities are not constrained
+        db.execute("UPDATE supervisor_task SET pr = 43 WHERE watch_id = 'watch-a' AND task = 8")
+        assert q.dispatch_task(**job, task=8).pr == 43
+        assert q.dispatch_task(**job, task=8).plan_assignment_json == snapshot
         with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
             q.mark_task_incident(**job, task=8, identity="incident")
         q.close_dispatch_task(**job, task=7, state="closed", detail="closed", closed_at=_STAMP)

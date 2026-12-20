@@ -51,6 +51,7 @@ from firestorm.runtime.journal import (
     is_assistant_delta,
     retired_command_outcomes,
 )
+from firestorm.runtime.paths import valid_pi_session_id
 from firestorm.schema import prepare, prepare_saved_revisions, upgrade_repair_dispatch
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
@@ -1003,6 +1004,57 @@ class Store:
         self.db.commit()
         return {"seq": seq, "job_id": job_id, "session_id": session_id, **payload}
 
+    @staticmethod
+    def _register_native_slice(tx: Queries, session_id: str, metadata: Any) -> None:
+        if not isinstance(metadata, dict):
+            return  # An old host did not record a trustworthy slice boundary.
+        path = metadata.get("path")
+        native_id = metadata.get("native_session_id")
+        start = metadata.get("start_offset")
+        if (
+            not isinstance(path, str)
+            or not Path(path).is_absolute()
+            or not valid_pi_session_id(native_id)
+            or Path(path).name.partition("_")[2] != f"{native_id}.jsonl"
+            or type(start) is not int
+            or not 0 <= start < 2**63
+        ):
+            return
+        segment = tx.transcript_segment_by_path(path=path)
+        if segment is None:
+            segment_id = uuid.uuid4().hex
+            tx.insert_transcript_segment(
+                segment_id=segment_id, session_id=session_id, harness="pi", native_session_id=native_id, path=path
+            )
+        elif segment.native_session_id == native_id:
+            segment_id = segment.segment_id
+        else:
+            return
+        if not any(row.segment_id == segment_id for row in tx.activation_transcript_slices(activation_id=session_id)):
+            tx.insert_activation_transcript_slice(
+                activation_id=session_id, segment_id=segment_id, start_offset=start, end_offset=None
+            )
+        tx.close_previous_transcript_slices(segment_id=segment_id, activation_id=session_id, start_offset=start)
+        tx.reopen_transcript_slice(segment_id=segment_id, activation_id=session_id)
+
+    def recover_native_slice(self, session_id: str) -> None:
+        """An older web may already have consumed a newer host's ready record."""
+        if not self.q.activation_transcript_slices(activation_id=session_id).fetchall() and (
+            row := self.q.native_transcript_ready(session_id=session_id)
+        ):
+            with self.q.transaction(mode="IMMEDIATE") as tx:
+                if not tx.activation_transcript_slices(activation_id=session_id).fetchall():
+                    self._register_native_slice(tx, session_id, json.loads(row.body).get("transcript"))
+                    last = tx.native_transcript_last_lifecycle(session_id=session_id)
+                    if last and last.kind == "runner_stopped":
+                        self._finish_native_slice(tx, session_id, json.loads(last.body))
+
+    @staticmethod
+    def _finish_native_slice(tx: Queries, session_id: str, event: dict[str, Any]) -> None:
+        end = event.get("transcript_end_offset")
+        if type(end) is int and 0 <= end < 2**63:
+            tx.finish_native_transcript_slice(activation_id=session_id, end_offset=end)
+
     def append_runner_event(self, session_id: str, event: dict[str, Any]) -> bool:
         """Consume a journal record and commit its replay cursor and durable effects together."""
         sequence = event.get("sequence")
@@ -1035,6 +1087,10 @@ class Store:
                 )
                 return True
             event = projected
+            if event["type"] == "runner_ready":
+                self._register_native_slice(tx, session_id, event.get("transcript"))
+            elif event["type"] == "runner_stopped":
+                self._finish_native_slice(tx, session_id, event)
             assistant_end = (
                 event["type"] == "message_end"
                 and isinstance(event.get("message"), dict)
@@ -1213,7 +1269,7 @@ class Store:
             return payload
         return None
 
-    def _console_event(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _console_event(self, row: dict[str, Any], *, include_clock: bool = False) -> dict[str, Any]:
         if row["body_bytes"] <= 65536:
             payload = json.loads(row["body_preview"])
         elif row["kind"] == "message_end":
@@ -1235,9 +1291,13 @@ class Store:
             # it ended, or a page that saw the call start would wait on it for ever.
             if row["tool_call_id"]:
                 large.update(toolCallId=row["tool_call_id"], toolName=row["tool_name"])
+            if include_clock:
+                large["recorded_at"] = row["created_at"]
             return large
         event = {"seq": row["seq"], "job_id": row["job_id"], "session_id": row["session_id"], **payload}
         self._legacy_supervisor_notice(event)
+        if include_clock:
+            event.setdefault("recorded_at", row["created_at"])
         if event.get("type") == "consultation" and event.get("question") and event.get("consultation_id"):
             current = self.consultation_by_id(event["consultation_id"])
             if current:
@@ -1269,6 +1329,7 @@ class Store:
         before: int | None = None,
         limit: int = HISTORY_CHUNK_SIZE,
         min_displayable: int = HISTORY_MIN_DISPLAYABLE,
+        native_sessions: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Read a bounded window of displayable history ordered by the global event sequence.
 
@@ -1292,9 +1353,14 @@ class Store:
             if not window.scanned:
                 break
             latest_seq = latest_seq or window.newest
-            rows = self.q.console_events_page(session_ids=scope, oldest=window.oldest, newest=window.newest)
+            rows = self.q.console_events_page(
+                session_ids=scope,
+                oldest=window.oldest,
+                newest=window.newest,
+                native_sessions=json.dumps(native_sessions),
+            )
             for row in rows:
-                event = self._console_event(asdict(row))
+                event = self._console_event(asdict(row), include_clock=bool(native_sessions))
                 if not _history_event_is_displayable(event):
                     continue
                 if len(items) == min_displayable:
@@ -1339,10 +1405,18 @@ class Store:
             ],
         }
 
-    def console_events_after(self, session_id: str, after: int, *, limit: int = 80) -> list[dict[str, Any]]:
+    def console_events_after(
+        self, session_id: str, after: int, *, limit: int = 80, native: bool = False
+    ) -> list[dict[str, Any]]:
         if after < 0 or not 1 <= limit <= 100:
             raise ValueError("invalid session event cursor or page size")
-        rows = self.q.console_events_after(session_id=session_id, after=after).limit(limit).fetchall()
+        rows = (
+            self.q.console_events_after(
+                session_id=session_id, after=after, native_sessions=json.dumps([session_id] if native else [])
+            )
+            .limit(limit)
+            .fetchall()
+        )
         return [self._console_event(asdict(row)) for row in rows]
 
     def console_event_detail(self, session_id: str, sequence: int) -> dict[str, Any] | None:
@@ -2611,11 +2685,14 @@ class Store:
         row = self.q.pr_original_assignment(repo=repo, pr_number=pr)
         return asdict(row) if row else None
 
-    def register_pr_ownership(self, repo: str, pr: PullRequest, owner_job_id: str) -> str:
+    def register_pr_ownership(
+        self, repo: str, pr: PullRequest, owner_job_id: str, *, origin_task: int | None = None,
+    ) -> str:
         """Claim a same-repository PR for a known job. `repo` includes the forge URL.
 
-        A first claim is durable: later observations or registrations do not transfer ownership.
-        The caller must prove the job created the PR or controls the head branch.
+        The first claim fixes both the owner and the originating dispatch task, if any.
+        The caller must prove the job created the PR or controls the head branch. Only
+        verified collection of a task's new PR supplies `origin_task`, never a handoff.
         """
         job = self.job(owner_job_id)
         project = self.job_repository(owner_job_id)
@@ -2635,6 +2712,7 @@ class Store:
                 head_ref=pr.head_ref,
                 base_ref=pr.base_ref,
                 state=self._pr_state(pr),
+                origin_task=0 if origin_task is None else origin_task,
             )
             owner = tx.pr_owner(repo=repo, pr_number=pr.number)
             if owner.owner_job_id != owner_job_id:

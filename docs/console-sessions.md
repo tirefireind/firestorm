@@ -10,6 +10,14 @@ Creating a new session in a project defaults to a **detached chat conversation**
 - Sending a message, a watch trigger, or a requested-changes review resumes the saved Pi session. Checkouts mid-rebase keep their runner live until safe.
 - Scrollback spans prior activations across wakes; inspect a single activation from **Actions → Sessions**.
 
+### Transcript history and live replies
+
+For runners that announce a native transcript, the console and `firestorm_look` read Pi's log through a disposable byte-offset index. A resumed activation gets its own slice of the shared log; its entries are not copied into the prior activation. Scrollback is an audit timeline, including compaction and branch summaries, not Pi's compacted model context. `/events` remains the operational timeline.
+
+The session and conversation history APIs return an opaque `next_before`; pass it back unchanged. Native message IDs have the form `pi:<segment>:<sequence>` and are point-readable in their own session. Attachments sent by Firestorm include references to the original saved files, so they can still be opened after a reload even if Pi resized an image. Session catch-up keeps the integer operational `after` and physical `native_after` cursors separate. A pane sends both on the session WebSocket: committed entries arrive first, then bounded live replacement frames. A reconnect to a surviving runner can recover in-flight text and tool output; intermediate frames may be dropped, and only complete native entries are durable.
+
+During a rolling upgrade, activations without a recorded native boundary remain readable from their legacy journals. Restart discovery reconnects running sessions only. If web sees a running session become archived, it keeps draining that session's journal through runner exit so final usage and stop events arrive without a pane visit. Opening an older session drains its pending records on demand. The compatibility journal and its operational projections remain in place until the later retirement and cleanup phases.
+
 ### Completing implementer conversations
 
 - Push to the branch assigned to your conversation, or call `firestorm_supervise(action="create_branch", branch="...")` **before** pushing a custom branch. Use `register_pr` to bind an open PR immediately without waiting for a sweep.
