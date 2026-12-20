@@ -204,6 +204,9 @@ function expectCount(expected) {
 }
 // The open line's list: the run's finished calls. Under the line, open or closed, its running ones, oldest first.
 const countList = () => count.children[1]?.children ?? [];
+// A command's row: what it ran, formatted, and what came back, in its box.
+const commandOf = row => row.querySelector('.call-command').textContent;
+const outputOf = row => row.querySelector('.call-output').textContent;
 const liveRows = () => live.children;
 function expectPending(...ids) {
   assert.deepEqual(liveRows().map(row => row.dataset.toolCallId), ids);
@@ -252,7 +255,7 @@ assert.equal(cancel.textContent, 'Cancel');
 assert.equal(requests.length, 0, 'arguments are not loaded until expansion');
 fold.open = true;
 await fold.listeners.toggle();
-assert.deepEqual(JSON.parse(fold.children[1].textContent), tool_start.args);
+assert.equal(commandOf(fold), `$ ${tool_start.args.command}`, 'the command as run, not its JSON');
 for (const tick of intervals) tick();
 assert.deepEqual(liveRows()[0].children, [fold, cancel]);
 assert.equal(fold.open, true);
@@ -265,7 +268,7 @@ assert.deepEqual(liveRows()[0].children, [fold, cancel]);
 const liveFold = liveRows()[1].children[0];
 liveFold.open = true;
 await liveFold.listeners.toggle();
-assert.deepEqual(JSON.parse(liveFold.children[1].textContent), {path: 'live.txt'});
+assert.equal(commandOf(liveFold), 'path: live.txt');
 // Progress on a running call moves no row: a Cancel button focused in it keeps its focus.
 send({type: 'tool_execution_update', toolCallId: 'large'});
 assert.equal(largeRow.moves ?? 0, largeMoves, 'a progress event leaves the running rows where they are');
@@ -335,7 +338,7 @@ expectPending();
 expectCount('Ran 1 command');
 assert.deepEqual(countList(), [boundFold], 'the same row, now finished');
 assert.equal(boundFold.open, true);
-assert.match(boundFold.children[1].textContent, /Output\nbuilt after the reply/);
+assert.equal(outputOf(boundFold), 'built after the reply');
 send({type: 'agent_settled'});
 expectCount('Ran 1 command');
 count.open = false;
@@ -606,7 +609,9 @@ expectPending();
 assert.deepEqual(countList(), [liveRow], 'the same row stays, now among the finished');
 assert.equal(liveRow.open, true);
 assert.equal(liveRow.children[0].textContent, 'bash · failed');
-assert.match(liveRow.children[1].textContent, /Arguments\n\{\n  "command": "ls"\n\}\n\nOutput\nls: cannot open directory/);
+assert.equal(commandOf(liveRow), '$ ls', 'what it ran, formatted');
+assert.equal(outputOf(liveRow), 'ls: cannot open directory', 'then what came back, in its box');
+assert.ok(liveRow.children.indexOf(liveRow.querySelector('.call-command')) < liveRow.children.indexOf(liveRow.querySelector('.call-output')));
 
 // Closing and reopening the live run's line keeps its list (no second set of rows); when the run ends, its rows are
 // let go, so a late result for one of its calls no longer reaches a row nobody can see.
@@ -621,7 +626,7 @@ assert.equal(count.open, false, 'the foot\'s line closes when its run ends');
 assert.equal(lineList(), undefined, 'and lets its rows go');
 send({type: 'tool_execution_end', toolCallId: 'live-output', toolName: 'bash', isError: false,
   result: {content: [{type: 'text', text: 'late'}]}});
-assert.match(liveRow.children[1].textContent, /ls: cannot open directory/, 'a let-go row is no longer registered');
+assert.equal(outputOf(liveRow), 'ls: cannot open directory', 'a let-go row is no longer registered');
 
 // A call ends while the line is closed. One the director had unfurled under it: the line opens, so the row finishes
 // where they were reading it, still open, with its output. One they had not: its row leaves the running calls, the
@@ -637,7 +642,7 @@ expectPending();
 assert.equal(count.open, true, 'the line opened for the row being read');
 assert.deepEqual(countList(), [reading], 'the same row, finished in place');
 assert.equal(reading.open, true);
-assert.match(reading.children[1].textContent, /Output\nbuilt/);
+assert.match(outputOf(reading), /built/);
 count.open = false;
 count.listeners.toggle();
 send({type: 'tool_execution_start', toolCallId: 'quiet', toolName: 'read', args: {path: 'notes.md'}});
@@ -674,7 +679,7 @@ assert.equal(count.open, true, 'the line opened for the row being read');
 assert.equal(count.hidden, false, 'and shows, holding it');
 assert.deepEqual(countList(), [unfurled], 'the same row, finished in place; the old run\'s row is gone');
 assert.equal(unfurled.open, true);
-assert.match(unfurled.children[1].textContent, /Output\nchecked at last/);
+assert.equal(outputOf(unfurled), 'checked at last');
 
 // The agent's narration shows ahead of what it led to, and like any entry it ends the run before it. A short thought
 // shows whole; a long one is its first paragraph, opening to the rest; a block with no narration leaves nothing.
@@ -773,3 +778,31 @@ assert.ok('failed' in refused.dataset, 'a red cross shows it failed, without a t
 // A failed copy right after one that worked: the tick goes and the cross shows.
 await fallback.listeners.click();
 assert.deepEqual(['copied' in fallback.dataset, 'failed' in fallback.dataset], [false, true]);
+// A command's row shows what was run and what came back, both, once both are known. A start can carry no arguments
+// (a native session's start is a summary, a large one a placeholder): the row takes them from the agent's message
+// that made the call, whether that came before the start or after the row was drawn.
+const rowOf = name => countList().filter(row => row.children[0].textContent === name).at(-1);
+send({type: 'message_end', message: {role: 'assistant', content: [
+  {type: 'toolCall', id: 'summarised', name: 'bash', arguments: {command: 'make check'}},
+]}});
+send({type: 'tool_execution_start', toolCallId: 'summarised', toolName: 'bash'});
+send({type: 'tool_execution_end', toolCallId: 'summarised', toolName: 'bash', result: {content: [{type: 'text', text: 'all green'}]}});
+count.open = true;
+count.listeners.toggle();
+assert.deepEqual([commandOf(rowOf('bash')), outputOf(rowOf('bash'))], ['$ make check', 'all green'], 'what was run, then what came back');
+send({type: 'tool_execution_start', toolCallId: 'early', toolName: 'read'});
+send({type: 'tool_execution_end', toolCallId: 'early', toolName: 'read', result: {content: [{type: 'text', text: 'notes'}]}});
+assert.deepEqual([rowOf('read').querySelector('.call-command').hidden, outputOf(rowOf('read'))], [true, 'notes'], 'drawn before its arguments are known');
+send({type: 'message_end', message: {role: 'assistant', content: [
+  {type: 'toolCall', id: 'early', name: 'read', arguments: {path: 'notes.md'}},
+]}});
+assert.deepEqual([commandOf(rowOf('read')), outputOf(rowOf('read'))], ['path: notes.md', 'notes'], 'the drawn row takes them when they come');
+
+// A native start can carry a summary of its arguments (Prime's grading call reports only its action): the agent's
+// message that made the call has them all, and they are what the row shows once it comes.
+send({type: 'tool_execution_start', toolCallId: 'grade', toolName: 'firestorm_supervise', args: {action: 'grade_turn'}});
+send({type: 'tool_execution_end', toolCallId: 'grade', toolName: 'firestorm_supervise', result: {content: [{type: 'text', text: 'Graded.'}]}});
+assert.equal(commandOf(rowOf('firestorm_supervise')), 'action: grade_turn', 'the summary, while it is all there is');
+send({type: 'message_end', message: {role: 'assistant', content: [{type: 'toolCall', id: 'grade', name: 'firestorm_supervise',
+  arguments: {action: 'grade_turn', grade: 'B', summary: 'Split the shard; tests pass.'}}]}});
+assert.equal(commandOf(rowOf('firestorm_supervise')), 'action: grade_turn\ngrade: B\nsummary: Split the shard; tests pass.', 'then everything the call was given');
