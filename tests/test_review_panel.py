@@ -9,6 +9,7 @@ import pytest
 from test_supervise import Rig
 from watch_rig import NOW, TRUNK, pull
 
+from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
@@ -16,6 +17,7 @@ from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _register_applied_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.statechart import DEFS
+from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_retention import RETENTION
 
 _ALWAYS = ["correctness_and_races", "reward_hack_and_tests"]
@@ -683,6 +685,84 @@ def test_review_runs_pin_the_model_used_to_launch_each_lens(tmp_path: Path) -> N
     assert watch.work.workflows.run(other).manifest_id == pinned.manifest_id
 
 
+@pytest.mark.parametrize("handoff", [True, False])
+def test_review_publication_binds_the_evaluated_node_before_journaling(tmp_path: Path, handoff: bool) -> None:
+    handoffs = '{"post": "write"}' if handoff else '{}'
+    effect = ', "write": storm.effect("post_review")' if handoff else ''
+    module = tmp_path / "publication.star"
+    module.write_text(f"""
+def post(phase, facts):
+    return {{"action": "post"}}
+
+def settle(phase, facts):
+    return []
+
+publication = storm.rule(name = "custom_publication", arguments = [storm.provider("string"), storm.provider("dict")],
+    graph = {{
+        "run": storm.select(0, {{"plan": "prepare", "settle": "settle"}}),
+        "prepare": storm.node(post, storm.provider("dict"), handoffs = {handoffs}),
+        "settle": storm.node(settle, storm.provider("list")){effect},
+    }},
+)
+""")
+    rig = Rig(tmp_path)
+    options = 'lenses = [review_lens("logic", "Check logic", critic)], review_publication = '
+    graph = 'storm.graph_ref(":publication.star", "publication")'
+    bundle = _bundle(tmp_path, options=options + graph)
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
+    rig.tick(0, watch)
+    [launch] = rig.runners.launched
+    run = watch.work.workflows.run(candidate)
+    rig.web.record_pr_review(
+        command_id="custom-publication", activation_id=launch["activation_id"], pr=candidate.number,
+        head_sha=candidate.head_sha, checks=[], verdict="no_verdict", body="Report.", summary="Report.",
+        report=_report("logic"),
+    )
+    rig.tick(6, watch)
+    q = rig.dispatch.watches.q
+    query = dict(watch_id="matrix", chart=PUBLICATION, entity_key=f"publication:{run.id}")
+    assert q.latest_decision_trace(**query, phase="plan").effect == "post"
+    intent = q.latest_decision_trace(**query, phase="write")
+    if not handoff:
+        assert not rig.forgejo.posted and intent is None
+        return
+
+    [posted] = rig.forgejo.posted
+    assert posted["event"] == "APPROVED" and intent.effect == "post"
+
+    # A candidate with the same plan result but no way to post cannot reuse this settlement.
+    module.write_text(module.read_text().replace(f"handoffs = {handoffs}", "handoffs = {}").replace(effect, ""))
+    missing = _bundle(tmp_path, options=options + graph)
+    module.write_text('def publication(phase, facts):\n    return {"action": "post"} if phase == "plan" else []\n')
+    legacy = _bundle(tmp_path, options=options + 'storm.function(":publication.star", "publication")')
+
+    def receipts(candidate_pin):
+        return {
+            row["phase"]: row
+            for row in replay_review_continuation(tmp_path, watch.job_id, query["entity_key"], candidate=candidate_pin)
+            if row["chart"] == PUBLICATION
+        }
+
+    for candidate_pin in (None, bundle, legacy):
+        replayed = receipts(candidate_pin)
+        assert all(replayed[phase]["matches"] for phase in ("plan", "settle"))
+        assert replayed["settle"]["facts"]["receipt_live"] is True
+
+    replayed = receipts(missing)
+    assert "prepare.post does not bind" in replayed["plan"]["unavailable"]
+    assert replayed["settle"]["matches"] is None
+    assert replayed["settle"]["unavailable"] == "no reachable plan decision"
+
+    report = replay_bundle(missing, tmp_path, since=(NOW + timedelta(seconds=6)).isoformat())
+    blocked = {
+        row["phase"]: row["reason"] for row in report["unavailable_samples"]
+        if row["chart"] == PUBLICATION and row["entity_key"] == query["entity_key"]
+    }
+    assert "prepare.post does not bind" in blocked["plan"]
+    assert blocked["write"] == blocked["settle"] == "no reachable plan decision"
+    assert rig.forgejo.posted == [posted]
+
+
 @pytest.mark.parametrize(("initial", "live"), [(True, False), (False, True), (False, False)])
 def test_review_publication_respects_pinned_and_live_dry_run(tmp_path: Path, initial: bool, live: bool) -> None:
     rig = Rig(tmp_path)
@@ -809,7 +889,7 @@ def test_unselected_required_lens_has_no_deadline_until_selected(tmp_path: Path)
         tmp_path,
         options='slots = 2, lenses = [review_lens("logic", "Check logic", critic), '
         'review_lens("tests", "Check tests", critic, deadline = duration.minutes(1))], '
-        'decisions = {"review_sweep": storm.machine_ref(":sweep.star", "review_sweep")}',
+        'decisions = {"review_sweep": storm.graph_ref(":sweep.star", "review_sweep")}',
     )
     watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
     rig.tick(0, watch)

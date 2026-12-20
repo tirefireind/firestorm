@@ -114,7 +114,7 @@ def prompt_ref(path: str) -> dict[str, Any]:
 
 def function_parts(reference: Any, *, legacy: bool = False) -> tuple[str, str]:
     """Return the stored module label and exported symbol of a bundle reference."""
-    if isinstance(reference, Mapping) and reference.get("kind") in ("function", "machine_ref"):
+    if isinstance(reference, Mapping) and reference.get("kind") in ("function", "machine_ref", "graph_ref"):
         label, name = reference.get("label"), reference.get("name")
     elif legacy and isinstance(reference, str):
         label, _, name = reference.rpartition(".")
@@ -160,6 +160,7 @@ BUILTINS: dict[str, Any] = {
     "PromptRef": prompt_ref,
     "FunctionRef": _reference("function"),
     "MachineRef": _reference("machine_ref"),
+    "GraphRef": _reference("graph_ref"),
     "valid_key": valid_key,
     "SkillRef": lambda repo, path: {
         "kind": "skill",
@@ -256,19 +257,25 @@ def resolve_label(
     return path
 
 
-_NAMESPACES = (
-    "duration = struct(minutes = minutes, hours = hours, days = days)\n"
-    "source = struct(timer = _timer_source, "
-    "forgejo_pulls = forgejo_pulls, midden_flakes = midden_flakes, "
-    "sinbin_entries = sinbin_entries, chit_frontier = chit_frontier, tattle_plan = tattle_plan, "
-    "webhook = webhook_source)\n"
-    "storm = struct(repo = git_repo, current_repo = _current_repo, mount = host_mount, identity = forge_identity, "
-    "model = ModelRef, param = _param, prompt = PromptRef, skill = SkillRef, budget = budget, allocation = allocation, "
-    "actor = actor_bundle, record = _record, machine = _machine, wrap = _wrap, "
-    "machine_ref = MachineRef, rule = flow_rule, action = action, function = FunctionRef, trigger = trigger, "
-    "timer = timer, webhook = webhook, view = view, "
-    "flowset = flowset, apply = apply, env_secret = env_secret, onepassword = onepassword)\n"
-)
+def _namespaces(prelude: str) -> str:
+    graph = (
+        "graph_ref = GraphRef, provider = _provider, node = _node, select = _select, effect = _effect, "
+        if "def _provider(" in prelude
+        else ""
+    )
+    return (
+        "duration = struct(minutes = minutes, hours = hours, days = days)\n"
+        "source = struct(timer = _timer_source, "
+        "forgejo_pulls = forgejo_pulls, midden_flakes = midden_flakes, "
+        "sinbin_entries = sinbin_entries, chit_frontier = chit_frontier, tattle_plan = tattle_plan, "
+        "webhook = webhook_source)\n"
+        "storm = struct(repo = git_repo, current_repo = _current_repo, mount = host_mount, identity = forge_identity, "
+        "model = ModelRef, param = _param, prompt = PromptRef, skill = SkillRef, budget = budget, allocation = allocation, "
+        "actor = actor_bundle, record = _record, machine = _machine, wrap = _wrap, "
+        f"machine_ref = MachineRef, {graph}rule = flow_rule, action = action, function = FunctionRef, trigger = trigger, "
+        "timer = timer, webhook = webhook, view = view, "
+        "flowset = flowset, apply = apply, env_secret = env_secret, onepassword = onepassword)\n"
+    )
 
 
 _LEGACY_CONSTRUCTORS = "action = _legacy_action\nflow_rule = _legacy_rule\nflowset = _legacy_flowset\n"
@@ -295,14 +302,16 @@ def new_module(
     made.add_callable("_current_repo", _current_repo)
     made.add_callable("_param", declare_param)
     made.add_callable("_apply", apply)
+    definitions = PRELUDE if prelude is None else prelude
     sl.eval(
-        made, sl.parse("prelude.star", PRELUDE if prelude is None else prelude, dialect=STARLARK_DIALECT),
+        made,
+        sl.parse("prelude.star", definitions, dialect=STARLARK_DIALECT),
         STARLARK_GLOBALS,
     )
     if chart_prelude is not None:
         # Old applied bundles and decision definitions saved two independent layers.
         sl.eval(made, sl.parse("machine_prelude.star", chart_prelude, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
-    sl.eval(made, sl.parse("namespaces.star", _NAMESPACES, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
+    sl.eval(made, sl.parse("namespaces.star", _namespaces(definitions), dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
     if prelude is None:
         # Pre-layer bundles used bare action(function) and flow_rule(function, ...).
         sl.eval(made, sl.parse("legacy_constructors", _LEGACY_CONSTRUCTORS, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
@@ -319,36 +328,42 @@ def library_loader(sources: dict[str, str], *, prelude: str | None = PRELUDE, ch
             if label not in sources:
                 raise StormfileError(f"the bundle holds no module {label}")
             loaded = new_module(lambda _flowsets: None, prelude, chart_prelude)
-            sl.eval(loaded, sl.parse(label, sources[label], dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
+            # Do not have a native loader retain a callback that closes over the same loader.
+            sl.eval(loaded, sl.parse(label, sources[label], dialect=STARLARK_DIALECT), STARLARK_GLOBALS, sl.FileLoader(load))
             frozen[label] = loaded.freeze()
         return frozen[label]
 
-    loader = sl.FileLoader(load)
-    return loader
+    return sl.FileLoader(load)
 
 
-def _references(node: Any) -> Iterator[tuple[str, str, str]]:
+def references(node: Any) -> Iterator[tuple[str, str, str]]:
     if isinstance(node, list):
         for item in node:
-            yield from _references(item)
+            yield from references(item)
     elif isinstance(node, dict):
-        if node.keys() == {"kind", "label", "name"} and node["kind"] in ("function", "machine_ref"):
+        if node.keys() == {"kind", "label", "name"} and node["kind"] in ("function", "machine_ref", "graph_ref"):
             label, name = function_parts(node)
             yield label, name, node["kind"]
         else:
             for value in node.values():
-                yield from _references(value)
+                yield from references(value)
+
+
+def reference_kind(label: str, name: str, loader: Any) -> str:
+    """Classify the evaluated export, independently of how it was declared."""
+    source = (
+        f"load({json.dumps(label)}, _referenced = {json.dumps(name)})\n"
+        'type(_referenced) if type(_referenced) != "struct" else '
+        '("graph_ref" if getattr(_referenced, "kind", "") == "rule_graph" else '
+        '("machine_ref" if hasattr(_referenced, "entry") and hasattr(_referenced, "args") else "struct"))'
+    )
+    ast = sl.parse("reference_check.star", source, dialect=STARLARK_DIALECT)
+    return sl.eval(sl.Module(), ast, STARLARK_GLOBALS, loader)
 
 
 def _validate_references(flowset: dict[str, Any], loader: Any) -> None:
-    for label, name, kind in sorted(set(_references(flowset))):
-        source = (
-            f"load({json.dumps(label)}, _referenced = {json.dumps(name)})\n"
-            'type(_referenced) if type(_referenced) != "struct" else '
-            '("machine_ref" if hasattr(_referenced, "entry") and hasattr(_referenced, "args") else "struct")'
-        )
-        ast = sl.parse("reference_check.star", source, dialect=STARLARK_DIALECT)
-        if sl.eval(sl.Module(), ast, STARLARK_GLOBALS, loader) != kind:
+    for label, name, kind in sorted(set(references(flowset))):
+        if reference_kind(label, name, loader) != kind:
             raise StormfileError(f"{label} {name} must be a {kind}")
 
 

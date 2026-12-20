@@ -41,6 +41,8 @@ def replay_review_intent(
     policy: StatusPolicy | VerdictPolicy | ContinuationPolicy | PublicationPolicy,
     phase: str,
     observed: dict[str, Any],
+    *,
+    candidate: bool = False,
 ) -> tuple[Any, bool | None]:
     facts = observed["facts"]
     if isinstance(policy, (StatusPolicy, VerdictPolicy)):
@@ -51,8 +53,11 @@ def replay_review_intent(
     if isinstance(policy, PublicationPolicy):
         # A write row journals the plan that preceded the write; the transport
         # receipt is history, not a new call (or a simulated candidate write).
-        intent, _ = policy.decide("plan" if phase == "write" else phase, facts)
-        # Other publication phases do not replay the live preflight and host guards.
+        intent, trace = policy.decide("plan" if phase == "write" else phase, facts)
+        if candidate and phase in ("plan", "write") and isinstance(intent, dict) and intent.get("action") == "post":
+            # A matching intent is not enough to reuse a receipt: the candidate must bind the write.
+            policy.post_effect(trace)
+        # Replay does not run the live preflight or check grants and leases.
         return intent, bool(settlement_fault(facts, intent)) if phase == "settle" else None
     intent = policy.decide(phase, facts)
     allowed = observed.get("allowed")
@@ -136,6 +141,8 @@ class DeliveryReplay:
         elif phase in ("write", "recipient", "settle"):
             if "plan" in self.steps:
                 self._same("plan")
+            if phase != "write" and "write" in self.steps:
+                self._same("write")
         elif phase == VERDICTS:
             if facts["stage"] == "integration" and self._same("route").intent != "integration":
                 raise MissingDeliveryEvidence("integration verdict selection is not reachable")
@@ -228,7 +235,7 @@ class DeliveryReplay:
         else:
             facts = self._facts(phase, observed)
             try:
-                intent, refused = replay_review_intent(policy, phase, {**observed, "facts": facts})
+                intent, refused = replay_review_intent(policy, phase, {**observed, "facts": facts}, candidate=True)
             except FlowError as exc:
                 raise MissingDeliveryEvidence(f"candidate {phase} evaluation failed: {exc}") from exc
         self.steps[phase] = _Step(observed, facts, intent, refused)

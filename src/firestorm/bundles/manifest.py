@@ -22,8 +22,10 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
+from threading import local
 from typing import Any
 
 import jinja2
@@ -31,6 +33,7 @@ from jinja2 import meta
 from starlark import StarlarkError
 
 from firestorm.bundles import params
+from firestorm.bundles.rule_graph import analyze_target
 from firestorm.bundles.stormfile import (
     PRELUDE,
     WEBHOOK_SOURCE_KIND,
@@ -214,13 +217,20 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
     ]
     if len(webhook_paths) != len(set(webhook_paths)):
         problems.append("webhook source paths must be unique across a bundle")
-    for flowset in flowsets:
-        problems.extend(_trigger_problems(flowset))
-        for flow in flowset["flows"]:
+    graph_loader = library_loader(evaluation.modules)
+    for deployment in flowsets:
+        trigger_errors = _trigger_problems(deployment)
+        problems.extend(trigger_errors)
+        for flow in deployment["flows"]:
             problems.extend(_auto_merge_problems(flow))
             problems.extend(_contract_problems(flow, layers))
             problems.extend(_action_problems(flow))
             problems.extend(_decision_problems(flow, evaluation.modules))
+            try:
+                # Validate even graphs reachable only through a target attribute (not a decision slot).
+                list(analyze_target(flow, [] if trigger_errors else deployment["triggers"], graph_loader))
+            except ValueError as exc:
+                problems.append(str(exc))
     if problems:
         raise BundleError(problems)
     from firestorm.bundles.prompt_fragments import (  # noqa: PLC0415 -- composition reads bundle layers
@@ -373,14 +383,25 @@ def _decision_problems(flow: Mapping[str, Any], modules: dict[str, str]) -> list
     return problems
 
 
+def _load_library(sources: tuple[tuple[str, str], ...], prelude: str | None, chart_prelude: str | None) -> Any:
+    return library_loader(dict(sources), prelude=prelude, chart_prelude=chart_prelude)
+
+
+_libraries = local()
+
+
 def bundle_loader(bundle: Bundle) -> Any:
-    """Load a bundle's code and DSL as they were pinned at build time."""
+    """Reuse frozen libraries for the same pinned code and DSL on this thread."""
+    # Per-host entrypoints can still bind Python callables. Only the library of
+    # frozen imports (with a no-op apply and no host authority) is shared here.
+    if not hasattr(_libraries, "load"):
+        _libraries.load = lru_cache(maxsize=16)(_load_library)
     manifest = bundle.manifest
-    sources = {label: bundle.layers[key] for label, key in manifest["modules"].items()}
-    return library_loader(
+    sources = tuple(sorted((label, bundle.layers[key]) for label, key in manifest["modules"].items()))
+    return _libraries.load(
         sources,
-        prelude=bundle.layers[manifest["prelude"]] if "prelude" in manifest else None,
-        chart_prelude=bundle.layers[manifest["machine_prelude"]] if "machine_prelude" in manifest else None,
+        bundle.layers[manifest["prelude"]] if "prelude" in manifest else None,
+        bundle.layers[manifest["machine_prelude"]] if "machine_prelude" in manifest else None,
     )
 
 

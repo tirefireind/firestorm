@@ -23,6 +23,7 @@ from typing import Any
 
 import starlark
 
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import (
     DEFS,
     PRELUDE,
@@ -30,6 +31,7 @@ from firestorm.bundles.stormfile import (
     STARLARK_GLOBALS,
     library_loader,
     new_module,
+    reference_kind,
 )
 
 STATE_KINDS = ("wait", "active", "terminal", "escalated")
@@ -451,6 +453,7 @@ class StateChart:
         self._problems: list[str] = []
         self._direct_settle: set[str] = set()
         self._frozen: Any = None
+        self._graph: RuleGraph | None = None
 
     @classmethod
     def from_source(
@@ -463,7 +466,10 @@ class StateChart:
         prelude: str = PRELUDE,
         chart_prelude: str | None = None,
     ) -> StateChart:
-        charts = load_charts(source, filename=filename, modules=modules, prelude=prelude, chart_prelude=chart_prelude)
+        charts = load_charts(
+            source, filename=filename, chart_name=chart_name, modules=modules,
+            prelude=prelude, chart_prelude=chart_prelude,
+        )
         if chart_name is None:
             if len(charts) != 1:
                 raise ValueError(f"{filename} declares {len(charts)} machines; specify chart_name")
@@ -508,7 +514,10 @@ class StateChart:
     @cached_property
     def observation_fields(self) -> frozenset[str] | None:
         """Fields accepted by the pinned facts record, or None for an untyped chart."""
-        fields = self.call("firestorm_observation_fields", self.name)
+        fields = (
+            self._graph.observation_fields() if self._graph is not None
+            else self.call("firestorm_observation_fields", self.name)
+        )
         return frozenset(fields) if fields is not None else None
 
     def decide(
@@ -517,13 +526,19 @@ class StateChart:
         start: str | None = None,
     ) -> dict[str, Any]:
         """Run the Starlark trampoline from `start` (or `self.initial`) until a `step.*` exit settles."""
-        if self._frozen is None:
+        if self._frozen is None and self._graph is None:
             raise ValueError(f"machine {self.name or self.resource!r} is not loaded")
         raw_args = list(args)
         if self.arity > len(raw_args):
             raw_args.extend({} for _ in range(self.arity - len(raw_args)))
         observation = self._observation(raw_args, start)
-        result = self._frozen.call("firestorm_trampoline_run", self.name, raw_args, start)
+        if self._graph is not None:
+            result, path = self._graph.evaluate(raw_args, [], start=start)
+            if not isinstance(result, dict) or result.get("_exit") not in _STEP_EXITS.values():
+                raise ValueError(f"rule {self.name!r} must settle with step.*")
+            result.update(visited_state=path[-1], state=path[-1], path=path)
+        else:
+            result = self._frozen.call("firestorm_trampoline_run", self.name, raw_args, start)
         if not isinstance(result, dict) or result.get("state") not in self.states | {"out_of_scope"}:
             raise ValueError(f"machine {self.name!r} settled in undeclared state {result!r}")
         observation["outcome"] = result
@@ -561,7 +576,9 @@ class StateChart:
         )
 
     def call(self, symbol: str, *args: Any) -> Any:
-        """Invoke a pure helper using the same frozen chart definition as the trampoline."""
+        """Invoke a pure helper using the same pinned definition as the decision."""
+        if self._graph is not None:
+            return self._graph.call_helper(symbol, *args)
         if self._frozen is None:
             raise ValueError(f"machine {self.name or self.resource!r} is not loaded")
         return self._frozen.call(symbol, *args)
@@ -580,6 +597,8 @@ class StateChart:
 
     def verify_completeness(self) -> list[str]:
         problems = list(self._problems)
+        if self._graph is not None:
+            return problems  # RuleGraph has already validated the DAG.
         if not self.name:
             problems.append("machine has no name")
         if not self.states:
@@ -692,6 +711,7 @@ def load_charts(
     *,
     filename: str = "<chart>",
     single: bool = False,
+    chart_name: str | None = None,
     modules: Mapping[str, str] | None = None,
     prelude: str = PRELUDE,
     chart_prelude: str | None = None,
@@ -699,6 +719,7 @@ def load_charts(
     tree = ast.parse(source, filename=filename)
     functions: dict[str, ast.FunctionDef] = {}
     decls: list[_MachineDecl] = []
+    assignments: dict[str, None] = {}
     rewritten_lines = source.splitlines()
     auto_idx = 0
 
@@ -714,19 +735,17 @@ def load_charts(
             and _is_machine_call(stmt.value)
         ):
             decls.append(_parse_machine_decl(stmt.value, stmt.targets[0].id))
+        elif chart_name is None and isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                for node in ast.walk(target):
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and not node.id.startswith("_"):
+                        assignments[node.id] = None
         elif isinstance(stmt, ast.Expr) and _is_machine_call(stmt.value):
             binding = f"_firestorm_m_{auto_idx}"
             auto_idx += 1
             decls.append(_parse_machine_decl(stmt.value, binding))
             line_idx = stmt.lineno - 1
             rewritten_lines[line_idx] = f"{binding} = {rewritten_lines[line_idx].lstrip()}"
-
-    if not decls or (single and len(decls) != 1):
-        raise ValueError(
-            "expected exactly one storm.machine() declaration"
-            if single
-            else f"no storm.machine() declared in {filename}"
-        )
 
     imports: dict[str, str] = {}
     _dependencies(tree, modules or {}, imports)
@@ -741,6 +760,47 @@ def load_charts(
         sort_keys=True,
         separators=(",", ":"),
     )
+    charts: dict[str, StateChart] = {}
+    candidates = [chart_name] if chart_name is not None else assignments
+    if candidates:
+        sources = {**imports, filename: source}
+        loader = library_loader(sources, prelude=prelude, chart_prelude=chart_prelude)
+        for symbol in candidates:
+            try:
+                kind = reference_kind(filename, symbol, loader)
+            except starlark.StarlarkError:
+                # A historical machine is identified by the declaration's name, which need not be exported.
+                if chart_name is not None and any(decl.name == symbol for decl in decls):
+                    continue
+                raise
+            if kind != "graph_ref":
+                continue
+            graph = RuleGraph({"kind": "graph_ref", "label": filename, "name": symbol}, loader)
+            if not graph.decision:
+                continue
+            item = StateChart(filename)
+            # The trace must name the export that from_definition can load, not the rule's display name.
+            item.name, item.initial, item.entries = symbol, graph.entry, graph.entries
+            item.arity, item.decision = graph.arity, graph.decision
+            item.definition = definition
+            item.digest = sha256(definition.encode()).hexdigest()
+            item._graph = graph
+            item.states = set(graph.analysis.states)
+            item.edges = dict.fromkeys(graph.analysis.edges, "declared transition")
+            charts[symbol] = item
+        if chart_name in charts:
+            return charts
+
+    count = len(decls) + len(charts)
+    if not count or (single and count != 1):
+        raise ValueError(
+            "expected exactly one storm.machine() declaration"
+            if single
+            else f"no storm.machine() declared in {filename}"
+        )
+    if not decls:
+        return charts
+
     compiled = _compile_starlark(
         "\n".join(rewritten_lines),
         filename,
@@ -752,7 +812,6 @@ def load_charts(
     )
     analyzer = _AbstractAnalyzer(functions)
     public_fns = {name for name in functions if not name.startswith("_")}
-    charts: dict[str, StateChart] = {}
 
     for decl in decls:
         if decl.name in charts:

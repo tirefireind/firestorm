@@ -175,34 +175,6 @@ def _objection(reviews, author, critic):
 def _reason(review):
     return "Changes requested by @" + review.user
 
-def _review_status(reviews, author, critic, technical, description, ci, acceptance, reviewable):
-    objection = _objection(reviews, author, critic)
-    if objection != None:
-        reason = _reason(objection)
-        return dict(
-            review = "failure", description = reason, ready = "failure", reason = reason,
-            index = objection.index, mandatory = True,
-        )
-    if not reviewable:
-        ready, reason = "pending", "Pull request must be open and non-draft"
-    elif technical == "failure":
-        ready, reason = "failure", description
-    elif acceptance in ["failure", "error"]:
-        ready, reason = "failure", "Acceptance failed"
-    elif ci in ["failure", "error"]:
-        ready, reason = "failure", "Repository CI failed"
-    elif technical != "success":
-        ready, reason = "pending", description
-    elif acceptance not in [None, "success"]:
-        ready, reason = "pending", "Waiting for acceptance"
-    elif ci != "success":
-        ready, reason = "pending", "Waiting for successful repository CI"
-    else:
-        ready, reason = "success", "Technical review, acceptance (if present), and repository CI passed"
-    return dict(review = technical, description = description, ready = ready, reason = reason, index = None)
-
-review_status = _review_status
-
 def _change_limit(pr, policy, intake):
     # Writable owners have a separate durable repair budget. Review the result
     # of their last permitted repair before escalating on the legacy head count.
@@ -270,10 +242,21 @@ def follow_up(pr, policy, intake):
 def posted(pr, policy, intake):
     return step.done(turn = "director", reason = "approved at head", sha = _last_reviewed(pr, policy))
 
-review_turn = storm.machine(
+_Step = storm.provider("dict")
+review_turn = storm.rule(
     name = "review_turn",
-    entry = scope,
-    entries = [scope, observe_review, admit_offer],
-    args = [PullObservation, ReviewPolicy, ReviewIntake],
+    entry = "scope",
+    entries = ["scope", "observe_review", "admit_offer"],
+    arguments = [storm.provider(record = p) for p in [PullObservation, ReviewPolicy, ReviewIntake]],
+    graph = {
+        "scope": storm.node(scope, _Step, next = ["wait_hold"]),
+        "wait_hold": storm.node(wait_hold, _Step, next = ["wait_quiet"]),
+        "wait_quiet": storm.node(wait_quiet, _Step, next = ["follow_up", "posted", "review"]),
+        "observe_review": storm.node(observe_review, _Step),
+        "admit_offer": storm.node(admit_offer, _Step),
+        "follow_up": storm.node(follow_up, _Step),
+        "posted": storm.node(posted, _Step),
+        "review": storm.node(review, _Step),
+    },
     decision = True,
 )

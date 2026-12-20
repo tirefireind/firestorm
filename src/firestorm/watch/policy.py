@@ -124,7 +124,7 @@ def legacy_review_admission() -> StateChart:
     contract = "review_turn.star"
     return StateChart.from_source(
         DEFS.joinpath(filename).read_text(),
-        "review_intake_compat",
+        "review_admission",
         filename=f"defs/{filename}",
         modules={f"{DEFS_LABEL}:{contract}": DEFS.joinpath(contract).read_text()},
     )

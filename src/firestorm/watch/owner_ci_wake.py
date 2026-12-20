@@ -29,8 +29,8 @@ class OwnerCIWakePolicy:
         ref = target.get("decisions", {}).get(OWNER_CI_WAKE)
         if ref is None:
             return compatibility_policy()
-        if ref.get("kind") != "function" or bundle is None:
-            raise FlowError("owner_ci_wake requires a bundled function")
+        if ref.get("kind") not in {"function", "graph_ref"} or bundle is None:
+            raise FlowError("owner_ci_wake requires a bundled decision")
         return cls(bundle, ref)
 
     def evaluate(self, facts: dict[str, Any]) -> dict[str, Any]:

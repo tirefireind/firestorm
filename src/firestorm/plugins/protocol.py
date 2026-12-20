@@ -16,6 +16,14 @@ class EffectSignature:
     lease: str | None = None
     filesystems: frozenset[str] = frozenset()
 
+    def check_access(self, access: "HostAccess") -> None:
+        if self.grant not in access.grants:
+            raise PermissionError(f"effect requires {self.grant}")
+        if self.lease is not None and not access.holds(self.lease):
+            raise PermissionError(f"effect requires a live {self.lease} lease")
+        if self.filesystems and access.filesystem not in self.filesystems:
+            raise PermissionError("effect is not permitted in this filesystem sandbox")
+
 
 @dataclass(frozen=True)
 class HostAccess:
@@ -34,13 +42,7 @@ class Effect:
     starlark: str = ""
 
     def run(self, access: HostAccess, /, *args: Any, **kwargs: Any) -> Any:
-        spec = self.signature
-        if spec.grant not in access.grants:
-            raise PermissionError(f"effect requires {spec.grant}")
-        if spec.lease is not None and not access.holds(spec.lease):
-            raise PermissionError(f"effect requires a live {spec.lease} lease")
-        if spec.filesystems and access.filesystem not in spec.filesystems:
-            raise PermissionError("effect is not permitted in this filesystem sandbox")
+        self.signature.check_access(access)
         return self.invoke(*args, **kwargs)
 
 

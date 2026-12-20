@@ -2302,15 +2302,13 @@ class Reviewing(ReplayObservations):
                     revision = f"bundle {source[:19]}" if source else f"workflow r{packet['graph_revision']}"
                     launched = f" · {actor['provider']}/{actor['model']} · {revision}"
                 body += f"\n\n<sub>firestorm {config.id} · {case.activation_id}{launched}</sub>"
+            post = policy.bind_post(
+                trace, self.forgejo, number=case.pr, event=event, commit_id=case.head_sha, body=body
+            )
             journal(trace, "write")
             try:
-                posted = PLUGINS.effects["post"].run(
-                    HostAccess(frozenset({"publish_review"}), lambda lease: lease == "review_head" and writable),
-                    self.forgejo,
-                    case.pr,
-                    event=event,
-                    commit_id=case.head_sha,
-                    body=body,
+                posted = post(
+                    HostAccess(frozenset({"publish_review"}), lambda lease: lease == "review_head" and writable)
                 )
             except ForgejoError as exc:
                 # Forgejo authorization and rate-limit responses reject the request before a write.

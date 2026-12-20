@@ -10,6 +10,7 @@ from typing import Any
 import starlark as sl
 
 from firestorm.bundles.manifest import Bundle, bundle_loader
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts
 from firestorm.plugins.registry import PLUGINS
 
@@ -142,6 +143,7 @@ class FlowHost:
         self.modules = bundle.manifest["modules"]
         self.implementation = implementation
         self.legacy = isinstance(implementation, str)
+        self._graphs: dict[tuple[str, str], RuleGraph] = {}
         self._cache: dict[tuple[str, str], sl.FrozenModule] = {}
         self._waiting: ContextVar[dict[str, Any] | None] = ContextVar("flow_waiting", default=None)
 
@@ -169,12 +171,24 @@ class FlowHost:
             self._cache[parts] = module.freeze()
         return self._cache[parts]
 
+    def graph(self, ref: dict[str, str]) -> RuleGraph:
+        parts = function_parts(ref)
+        if parts not in self._graphs:
+            self._graphs[parts] = RuleGraph(ref, self.loader)
+        return self._graphs[parts]
+
+    def evaluate(self, ref: dict[str, str] | str, *args: Any) -> tuple[Any, list[str]]:
+        """Evaluate a pure policy and return its graph path, if it has one."""
+        try:
+            if isinstance(ref, dict) and ref.get("kind") == "graph_ref":
+                return self.graph(ref).evaluate(*_packed(list(args)))
+            return self._module(ref).call("call", *_packed(list(args))), []
+        except (sl.StarlarkError, ValueError) as exc:
+            raise FlowError(f"could not evaluate bundled function: {exc}") from exc
+
     def call(self, ref: dict[str, str] | str, *args: Any) -> Any:
         """Evaluate a bundled pure function, such as a run key, resource or policy decision."""
-        try:
-            return self._module(ref).call("call", *_packed(list(args)))
-        except sl.StarlarkError as exc:
-            raise FlowError(f"could not evaluate flow function: {exc}") from exc
+        return self.evaluate(ref, *args)[0]
 
     def replay(
         self,

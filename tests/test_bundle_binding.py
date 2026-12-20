@@ -1756,7 +1756,9 @@ def test_supervisor_and_review_watch_agree_on_carried_approvals(
             later_slots = ('"review_status":', '"turn_compat":', '"review_sweep":')
             old = tmp_path / "minions.star"
             old.write_text("".join(
-                line for line in source.read_text().splitlines(keepends=True)
+                line.replace('storm.graph_ref("@firestorm//defs:review_turn.star"',
+                             'storm.machine_ref("@firestorm//defs:review_turn.star"')
+                for line in source.read_text().splitlines(keepends=True)
                 if not any(slot in line for slot in later_slots)
             ))
             return old
