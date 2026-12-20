@@ -19,7 +19,7 @@ SELECT = "select_review"
 REVIEW_SWEEP_RECEIPT_VERSION = 5  # The whole pre-admission continuation is recorded.
 _STOCK_LABEL = f"{DEFS_LABEL}:review_sweep.star"
 _VALUE_ONLY_STOCK = "sha256:e34d624fafb66449d81f9a31f41325760dff980f1b5cb9c07d5d5ddf9d64c302"
-_HANDOFFS = {
+SWEEP_HANDOFFS = {
     "before_review": "review_before_review",
     "probe_restack": "review_probe_restack",
     "probe_git": "review_probe_git",
@@ -144,7 +144,7 @@ class ReviewSweep:
             action = _request(entry, facts, result)
             if self.typed and action is not None:
                 assert self.graph is not None
-                effect = _HANDOFFS[action]
+                effect = SWEEP_HANDOFFS[action]
                 self.graph.resolve_handoff(path[-1], action, effect)
                 handoffs.append(effect)
         except ValueError:

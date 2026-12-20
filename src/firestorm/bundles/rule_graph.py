@@ -30,6 +30,13 @@ def describe():
     return dict(name = _rule.name, entry = _rule.entry, entries = _rule.entries,
                 decision = _rule.decision, nodes = nodes, arity = len(_rule.arguments))
 
+def argument_types():
+    return [dict(kind = p.kind, nullable = p.nullable) for p in _rule.arguments]
+
+def return_type(name):
+    p = _rule.nodes[name].returns
+    return dict(kind = p.kind, nullable = p.nullable)
+
 def fields():
     if _rule.arguments and _rule.arguments[0].record != None:
         return dir(_rule.arguments[0].record({}))
@@ -191,6 +198,49 @@ class RuleGraph:
     def selector_cases(self, name: str) -> frozenset[str]:
         """Return the declared input domain at a node (empty for non-selectors)."""
         return frozenset(self._nodes[name].get("cases", {}))
+
+    @staticmethod
+    def _provider_kinds(provider: dict[str, Any]) -> list[str]:
+        kinds = provider["kind"]
+        allowed = kinds if isinstance(kinds, list) else [kinds]
+        return [*allowed, "NoneType"] if provider["nullable"] and "NoneType" not in allowed else allowed
+
+    def check_inputs(self, *kinds: str) -> None:
+        """Check the raw values supplied by a host, before any record constructor runs."""
+        if self.arity != len(kinds):
+            raise ValueError(f"the host supplies {len(kinds)}; graph declares {self.arity} arguments")
+        for index, (kind, provider) in enumerate(zip(kinds, self._module.call("argument_types"), strict=True)):
+            allowed = self._provider_kinds(provider)
+            if kind not in allowed:
+                raise ValueError(f"host supplies {kind} at argument {index}; provider accepts {allowed}")
+
+    def invocation(
+        self,
+        entry: str,
+        *,
+        cases: Mapping[int, str] | None = None,
+        required: tuple[str, str] | None = None,
+        result_kinds: tuple[str, ...] | None = None,
+    ) -> Reachability:
+        """Analyze a host call. Every reachable compute node may settle, even with successors."""
+        cases = cases or {}
+        reach = self.reachable(entry, cases=cases)
+        for name in sorted(reach.states):
+            node = self._nodes[name]
+            if node["kind"] == "select":
+                index = node["argument"]
+                if index not in cases:
+                    raise ValueError(f"{name}: no fixed host selector value at argument {index}")
+                if cases[index] not in node["cases"]:
+                    raise ValueError(f"{name}: missing route for {cases[index]!r}")
+            elif node["kind"] == "compute":
+                if required is not None:
+                    self.resolve_handoff(name, *required)
+                if result_kinds is not None:
+                    allowed = self._provider_kinds(self._module.call("return_type", name))
+                    if not any(kind in allowed for kind in result_kinds):
+                        raise ValueError(f"{name}: return provider accepts {allowed}; host needs {' or '.join(result_kinds)}")
+        return reach
 
     def evaluate(
         self, args: list[Any], record_paths: list[list[int | str]], *, start: str | None = None

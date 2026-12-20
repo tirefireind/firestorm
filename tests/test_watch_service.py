@@ -24,7 +24,7 @@ from firestorm.bundles import repair as repair_bundle
 from firestorm.bundles.binding import standing_targets
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.editing import bundle
-from firestorm.bundles.manifest import Bundle, build_stormfile, digest, install, write
+from firestorm.bundles.manifest import Bundle, BundleError, build_stormfile, digest, install, write
 from firestorm.bundles.personas import default_persona
 from firestorm.bundles.repair_replay import replay_repair_delivery
 from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, replay_stormfile
@@ -2335,7 +2335,11 @@ def reactor(phase, facts):
 
 
 @pytest.mark.parametrize("binding", ["missing", "wrong"])
-def test_typed_reactor_refuses_unbound_wake_in_live_and_replay(tmp_path: Path, binding: str) -> None:
+def test_typed_reactor_refuses_unbound_wake_in_live_and_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: str,
+) -> None:
     rig = Rig(tmp_path, [pull(10)])
     apply_standing_review(tmp_path)
     [sid] = rig.tick()["sweep"]["dispatched"]
@@ -2346,7 +2350,7 @@ def test_typed_reactor_refuses_unbound_wake_in_live_and_replay(tmp_path: Path, b
         "missing": '{key: target for key, target in before.handoffs.items() if key != "fire_wakes"}',
         "wrong": 'dict(before.handoffs, fire_wakes = "review_collect")',
     }
-    apply_standing_review(tmp_path, reactor_graph=f'''
+    reactor = f"""
 before = stock.nodes["before_collect"]
 
 def redirect(phase, facts):
@@ -2357,7 +2361,15 @@ nodes = dict(stock.nodes)
 nodes["before_collect"] = storm.node(redirect, before.returns, next = ["alternate"], handoffs = before.handoffs)
 nodes["alternate"] = storm.node(before.run, before.returns, handoffs = {bindings[binding]})
 reactor = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes)
-''')
+"""
+    if binding == "wrong":
+        with pytest.raises(BundleError, match=r"before_collect: alternate\.fire_wakes.*exceeds"):
+            apply_standing_review(tmp_path, reactor_graph=reactor)
+        with monkeypatch.context() as historical:
+            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            apply_standing_review(tmp_path, reactor_graph=reactor)
+    else:
+        apply_standing_review(tmp_path, reactor_graph=reactor)
     tick = rig.tick(10)
     refusal = "alternate.fire_wakes does not bind the host's review_fire_wakes effect"
     assert refusal in tick["fault"]
@@ -4309,6 +4321,45 @@ apply([flowset(name = "reviews", flows = [review], triggers = [
     install(compiled, instance, environ={"REVIEWER": "secret"})
 
 
+@pytest.mark.parametrize("arity", [2, 3])
+def test_offer_only_turn_binds_a_separate_observation_only_baseline(tmp_path: Path, arity: int) -> None:
+    rig = Rig(tmp_path, [pull(11)])
+    apply_standing_review(tmp_path)
+    project = tmp_path / "project"
+    (project / "split.star").write_text(f"""
+load("@firestorm//defs:review_turn.star", stock = "review_turn")
+
+baseline = storm.rule(name = "baseline", arguments = stock.arguments, decision = True,
+    entry = "scope", entries = ["scope", "observe_review"],
+    graph = {{key: node for key, node in stock.nodes.items() if key != "admit_offer"}})
+
+def decline(pr, policy{", intake" if arity == 3 else ""}):
+    return step.wait(turn = "author", reason = "offer declined by separate chart")
+
+turn = storm.rule(name = "turn", arguments = stock.arguments[:{arity}], decision = True,
+    entry = "admit_offer", graph = {{"admit_offer": storm.node(decline, storm.provider("dict"))}})
+""")
+    path = project / "Stormfile"
+    baseline = ', "turn_baseline": storm.graph_ref(":split.star", "baseline")' if arity == 3 else ""
+    path.write_text(
+        path.read_text().replace(
+            "quiet = duration.minutes(0)",
+            f'quiet = duration.minutes(0), decisions = {{"turn": storm.graph_ref(":split.star", "turn"){baseline}}}',
+        )
+    )
+    if arity == 2:
+        with pytest.raises(BundleError, match=r"decisions\.turn: .*offer-only review turn requires three arguments"):
+            build_stormfile(path)
+        return
+    install(build_stormfile(path), tmp_path, environ={"REVIEWER": "secret"})
+    tick = rig.tick()
+    assert "fault" not in tick
+    assert rig.service.bound.turn_chart.entries == ("scope", "observe_review")
+    assert rig.service.bound.turn_offer_chart.entries == ("admit_offer",)
+    assert rig.turns()[11] == ("author", "offer declined by separate chart")
+    assert rig.runners.launched == []
+
+
 @pytest.mark.parametrize(
     ("flow", "managed"),
     [
@@ -4486,7 +4537,9 @@ def test_queued_native_review_rechecks_same_head_objection_before_checkout(tmp_p
 
 
 @pytest.mark.parametrize("boundary", ["sweep", "grant", "legacy_grant", "value_only_grant", "machine_grant"])
-def test_requested_restack_survives_optional_probe(tmp_path: Path, boundary: str) -> None:
+def test_requested_restack_survives_optional_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
     working = "arrdem/owner-working"
     pr = pull(31, base_ref=working, author="claude")
     rig = Rig(tmp_path, [pr])
@@ -4513,14 +4566,17 @@ review_sweep = storm.machine(
     args = [Sweep], decision = True,
 )
 """
-    _apply_review_admission(
-        tmp_path,
-        flow="legacy" if legacy else "standard",
-        gate=False,
-        managed="no",
-        sweep_source=None if legacy else sweep,
-        sweep_ref="machine_ref" if boundary == "machine_grant" else "graph_ref",
-    )
+    with monkeypatch.context() as historical:
+        if boundary == "value_only_grant":
+            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+        _apply_review_admission(
+            tmp_path,
+            flow="legacy" if legacy else "standard",
+            gate=False,
+            managed="no",
+            sweep_source=None if legacy else sweep,
+            sweep_ref="machine_ref" if boundary == "machine_grant" else "graph_ref",
+        )
     commands.create_supervisor(
         rig.web,
         name="owner",
@@ -4585,7 +4641,9 @@ review_sweep = storm.machine(
 
 
 @pytest.mark.parametrize("fault", ["unknown", "wrong_handoff"])
-def test_review_sweep_effect_is_refused_live_and_in_shadow(tmp_path: Path, fault: str) -> None:
+def test_review_sweep_effect_is_refused_live_and_in_shadow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
     rig = Rig(tmp_path, [pull(31)])
     sweep = DEFS.joinpath("review_sweep.star").read_text()
     _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=sweep)
@@ -4601,13 +4659,22 @@ def test_review_sweep_effect_is_refused_live_and_in_shadow(tmp_path: Path, fault
         action, message = "observe_turn", "does not bind the host's review_observe_turn effect"
         sweep = sweep.replace('storm.effect("review_observe_turn")', 'storm.effect("review_probe_git")')
     (project / "sweep.star").write_text(sweep)
-    replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    if fault == "wrong_handoff":
+        with pytest.raises(BundleError, match=r"observe_turn -> review_probe_git exceeds"):
+            replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+        with monkeypatch.context() as historical:
+            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            bundle = build_stormfile(stormfile)
+        replay = replay_bundle(bundle, tmp_path, since=NOW.isoformat())
+    else:
+        bundle = build_stormfile(stormfile)
+        replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
     [refusal] = [row for row in replay["samples"]["newly_suppressed"] if row["phase"] == "review_sweep"]
     assert refusal["after"]["action"] == action and refusal["after"]["host_disposition"] == "refused"
     assert refusal["before_handoffs"] == ["review_observe_turn"] and not refusal["after_handoffs"]
     assert not replay["unavailable"]
 
-    install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
+    install(bundle, tmp_path, environ={"REVIEWER": "secret"})
     with pytest.raises(ValueError, match=message):
         rig.tick(800)
     rows = rig.dispatch.watches.q.replay_decision_observations(since=(NOW + timedelta(seconds=800)).isoformat())
@@ -4978,7 +5045,9 @@ def test_shadow_selection_requires_preloaded_checks_seen_by_observe_review(tmp_p
 
 
 @pytest.mark.parametrize("fault", ["candidate", "unbound_leaf"])
-def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(tmp_path: Path, fault: str) -> None:
+def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
     first, second = pull(31), pull(32)
     rig = Rig(tmp_path, [first])
     source = DEFS.joinpath("review_sweep.star").read_text()
@@ -5006,7 +5075,10 @@ def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(tmp_
             '"offers": storm.effect("review_select_offers"),',
             '"offers": storm.effect("review_select_offers"), "unbound": storm.node(unbound, _Step),',
         )
-    _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=source)
+    with monkeypatch.context() as historical:
+        if fault == "unbound_leaf":
+            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+        _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=source)
     rig.service.refresh(NOW)
     scheduler = rig.service.scheduler
     capacity = scheduler.policy
