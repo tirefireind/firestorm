@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import shutil
+from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 
 import pytest
 from firestorm.testing.scenario_log import assert_effects, replay
 
+from firestorm.bundles.history import HistoricalRules
 from firestorm.bundles.manifest import build_stormfile, read, write
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 
 _LOG = [
     {"kind": "clock", "now": 100},
@@ -39,7 +41,7 @@ def _open(pinned):
     bundle = read(pinned)
     [flowset] = bundle.manifest["flowsets"]
     [target] = flowset["flows"]
-    return FlowHost(bundle, target["implementation"]), target["attr"]
+    return partial(HistoricalRules(bundle, bundle.manifest_id).replay, target["implementation"]), target["attr"]
 
 
 def _play(pinned, log):
@@ -123,7 +125,7 @@ def test_cannot_reissue_an_old_future_with_new_inputs(pinned, original, updated)
         {"kind": "facts", "event": {"subject": original}},
         {"kind": "facts", "event": {"subject": updated}},
     ]
-    with pytest.raises(FlowError, match="log entry 3: flow reused actor future 'inspect' with a different request"):
+    with pytest.raises(RuleError, match="log entry 3: flow reused actor future 'inspect' with a different request"):
         list(_play(pinned, inputs))
 
 

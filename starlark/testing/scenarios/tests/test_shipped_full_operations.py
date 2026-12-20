@@ -13,7 +13,7 @@ from firestorm.testing.scenario_log import assert_effects
 from firestorm.bundles.binding import applied_chart, applied_config, credential_reference, job_binding, resolve
 from firestorm.bundles.follow import SupervisorFollow, conflict_phase
 from firestorm.bundles.manifest import activate, build_stormfile, write
-from firestorm.bundles.runtime import FlowHost
+from firestorm.bundles.runtime import RuleRuntime
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.plugins.midden import Span
 from firestorm.plugins.protocol import HostAccess
@@ -233,7 +233,7 @@ def test_rebase_git_boundary_and_catch_up_refusal(invocation):
         ),
         [[], ["follow_prepare"], ["follow_resolve"], ["follow_publish"]],
     )
-    graph = FlowHost(found.bundle).graph(ref)
+    graph = RuleRuntime(found.bundle).graph(ref)
     for node, action, grant, output in (
         ("fetched", "prepare", "prepare_checkout", "rebase_candidate"),
         ("prepared", "publish", "publish_owned_branch", "push_receipt"),
@@ -296,7 +296,7 @@ def test_watchdog_requests_one_leased_wake_per_fresh_alarm(invocation):
         ),
         [[], ["dry_spin"], []],
     )
-    wake = FlowHost(found.bundle).graph(decisions["wake"])
+    wake = RuleRuntime(found.bundle).graph(decisions["wake"])
     effect = wake.resolve_handoff("run", "audit", "spawn_actor")
     assert PLUGINS.effect_plugins["spawn_actor"] == "agent"
     with pytest.raises(PermissionError, match="launch_session"):

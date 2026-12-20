@@ -457,10 +457,11 @@ class StateChart:
         modules: Mapping[str, str] | None = None,
         prelude: str = PRELUDE,
         chart_prelude: str | None = None,
+        historical: bool = False,
     ) -> StateChart:
         charts = load_charts(
             source, filename=filename, chart_name=chart_name, modules=modules,
-            prelude=prelude, chart_prelude=chart_prelude,
+            prelude=prelude, chart_prelude=chart_prelude, historical=historical,
         )
         if chart_name is None:
             if len(charts) != 1:
@@ -469,6 +470,38 @@ class StateChart:
         if chart_name not in charts:
             raise ValueError(f"{filename} declares no machine {chart_name!r}")
         return charts[chart_name]
+
+    @classmethod
+    def from_graph(
+        cls,
+        graph: RuleGraph,
+        symbol: str,
+        filename: str,
+        sources: Mapping[str, str],
+        *,
+        prelude: str,
+        chart_prelude: str | None,
+    ) -> StateChart:
+        """Expose a native decision graph through the existing decision receipt API."""
+        source = sources[filename]
+        imports: dict[str, str] = {}
+        _dependencies(ast.parse(source, filename=filename), sources, imports)
+        return cls._graph_decision(graph, symbol, filename, _definition(source, filename, imports, prelude, chart_prelude))
+
+    @classmethod
+    def _graph_decision(cls, graph: RuleGraph, symbol: str, filename: str, definition: str) -> StateChart:
+        if not graph.decision:
+            raise ValueError(f"{filename}: {symbol} must be a decision graph")
+        item = cls(filename)
+        # The trace names the export that from_definition can load, not its display name.
+        item.name, item.initial, item.entries = symbol, graph.entry, graph.entries
+        item.arity, item.decision = graph.arity, graph.decision
+        item.definition = definition
+        item.digest = sha256(definition.encode()).hexdigest()
+        item._graph = graph
+        item.states = set(graph.analysis.states)
+        item.edges = dict.fromkeys(graph.analysis.edges, "declared transition")
+        return item
 
     @classmethod
     def from_definition(cls, definition: str, chart_name: str) -> StateChart:
@@ -692,6 +725,22 @@ def _dependencies(tree: ast.Module, modules: Mapping[str, str], found: dict[str,
                 _dependencies(ast.parse(text, filename=label), modules, found)
 
 
+def _definition(
+    source: str, filename: str, imports: dict[str, str], prelude: str, chart_prelude: str | None
+) -> str:
+    return json.dumps(
+        {
+            "source": source,
+            "filename": filename,
+            "modules": imports,
+            "prelude": prelude,
+            **({"chart_prelude": chart_prelude} if chart_prelude is not None else {}),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def load_charts(
     source: str,
     *,
@@ -701,6 +750,7 @@ def load_charts(
     modules: Mapping[str, str] | None = None,
     prelude: str = PRELUDE,
     chart_prelude: str | None = None,
+    historical: bool = False,
 ) -> dict[str, StateChart]:
     tree = ast.parse(source, filename=filename)
     functions: dict[str, ast.FunctionDef] = {}
@@ -735,20 +785,10 @@ def load_charts(
 
     imports: dict[str, str] = {}
     _dependencies(tree, modules or {}, imports)
-    definition = json.dumps(
-        {
-            "source": source,
-            "filename": filename,
-            "modules": imports,
-            "prelude": prelude,
-            **({"chart_prelude": chart_prelude} if chart_prelude is not None else {}),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    definition = _definition(source, filename, imports, prelude, chart_prelude)
     charts: dict[str, StateChart] = {}
     candidates = [chart_name] if chart_name is not None else assignments
-    if candidates:
+    if candidates and not historical:
         sources = {**imports, filename: source}
         loader = library_loader(sources, prelude=prelude, chart_prelude=chart_prelude)
         for symbol in candidates:
@@ -764,16 +804,7 @@ def load_charts(
             graph = RuleGraph({"kind": "graph_ref", "label": filename, "name": symbol}, loader)
             if not graph.decision:
                 continue
-            item = StateChart(filename)
-            # The trace must name the export that from_definition can load, not the rule's display name.
-            item.name, item.initial, item.entries = symbol, graph.entry, graph.entries
-            item.arity, item.decision = graph.arity, graph.decision
-            item.definition = definition
-            item.digest = sha256(definition.encode()).hexdigest()
-            item._graph = graph
-            item.states = set(graph.analysis.states)
-            item.edges = dict.fromkeys(graph.analysis.edges, "declared transition")
-            charts[symbol] = item
+            charts[symbol] = StateChart._graph_decision(graph, symbol, filename, definition)
         if chart_name in charts:
             return charts
 

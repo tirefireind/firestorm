@@ -7,9 +7,9 @@ from collections.abc import Callable
 
 from starlark import StarlarkError
 
-from firestorm.bundles.binding import applied_chart
-from firestorm.bundles.manifest import Bundle, bundle_loader, digest
-from firestorm.bundles.rule_graph import RuleGraph
+from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.manifest import Bundle, digest
+from firestorm.bundles.runtime import is_graph
 from firestorm.bundles.stormfile import DEFS_LABEL
 from firestorm.statechart import DecisionTrace, validate_turn_result
 
@@ -63,7 +63,8 @@ class ReviewSweep:
     def __init__(self, bundle: Bundle, ref: dict[str, str]) -> None:
         self.name = ref["name"]
         layer = bundle.manifest["modules"][ref["label"]]
-        self.graph = RuleGraph(ref, bundle_loader(bundle)) if ref["kind"] == "graph_ref" else None
+        rules = PinnedRules(bundle)
+        self.graph = rules.native.graph(ref) if is_graph(ref) else None
         # Old stock and custom value-only pins retain their decision ABI. A graph
         # that declares effects must resolve every request at the evaluated node.
         self.typed = self.graph is not None and bool(
@@ -71,7 +72,7 @@ class ReviewSweep:
         )
         if self.graph is not None and not self.graph.decision:
             raise ValueError("a pinned review_sweep graph must be a decision rule")
-        self.legacy = applied_chart(bundle, ref) if self.graph is None else None
+        self.legacy = rules.history.chart(ref) if self.graph is None else None
         policy = self.graph or self.legacy
         if policy is None or policy.arity != 1 or not {ORDER, SELECT}.issubset(policy.entries):
             raise ValueError("a pinned review_sweep must support sweep and selection on one facts record")

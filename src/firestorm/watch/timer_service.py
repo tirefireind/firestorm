@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -11,23 +12,23 @@ from typing import Any
 from firestorm._watch_queries import Queries
 
 from firestorm.bundles.binding import active_storms
-from firestorm.bundles.manifest import bundle_loader
-from firestorm.bundles.rule_graph import RuleGraph
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.history import opaque_payload
+from firestorm.bundles.runtime import is_graph
 from firestorm.watch.sources import EventRecord
 from firestorm.watch.timer import TimerSource, bind_timer, check_timer_graph, encode_json
 
 
-def _payload(value: Any) -> Any:
-    """Do not let user JSON be interpreted as FlowHost's wire records."""
-    if isinstance(value, list):
-        return [_payload(item) for item in value]
-    if isinstance(value, dict):
-        fields = {key: _payload(item) for key, item in value.items()}
-        if value.keys() == {"kind", "fields"} and value["kind"] in ("starlark_struct", "starlark_dict"):
-            return {"kind": "starlark_dict", "fields": fields}
-        return fields
-    return value
+def _bind_completion(rules: PinnedRules, ref: Any, attrs: dict[str, Any]) -> Callable[[dict[str, Any]], Any]:
+    if not is_graph(ref):
+
+        def complete(event: dict[str, Any]) -> Any:
+            return rules.history.complete(ref, {**event, "payload": opaque_payload(event["payload"])}, attrs)[0]
+
+        return complete
+    graph = rules.native.graph(ref)
+    check_timer_graph(graph)
+    return lambda event: graph.evaluate([event, attrs], [])[0]
 
 
 @dataclass(frozen=True)
@@ -35,8 +36,7 @@ class BoundTimer:
     scope: str
     manifest_id: str
     source: TimerSource
-    attrs: dict[str, Any]
-    host: FlowHost | RuleGraph
+    complete: Callable[[dict[str, Any]], Any]
 
     def replay(self, record: EventRecord[Any]) -> Any:
         event = {
@@ -47,14 +47,7 @@ class BoundTimer:
             "payload": record.payload,
             "manifest_id": self.manifest_id,
         }
-        if isinstance(self.host, RuleGraph):
-            completion, _ = self.host.evaluate([event, self.attrs], [])
-            return completion
-        event["payload"] = _payload(record.payload)
-        plan = self.host.replay(event, self.attrs, {})
-        if plan["actors"] or plan["publications"] or plan["suspended"] or len(plan["completions"]) != 1:
-            raise FlowError("a timer flow must complete without actor or publication effects")
-        return plan["completions"][0]
+        return self.complete(event)
 
 
 class TimerService:
@@ -76,13 +69,9 @@ class TimerService:
                 scope = f"{repo['forge']}/{repo['repo']}:{target['name']}"
                 if scope not in bindings:
                     source = bind_timer(target, trigger)
-                    ref = target["implementation"]
-                    if isinstance(ref, dict) and ref.get("kind") == "graph_ref":
-                        host = RuleGraph(ref, bundle_loader(bundle))
-                        check_timer_graph(host)
-                    else:
-                        host = FlowHost(bundle, ref)
-                    bindings[scope] = BoundTimer(scope, bundle.manifest_id, source, target["attr"], host)
+                    rules = PinnedRules(bundle)
+                    complete = _bind_completion(rules, target["implementation"], target["attr"])
+                    bindings[scope] = BoundTimer(scope, bundle.manifest_id, source, complete)
         self.bindings = bindings
 
     def run_once(self, now: datetime) -> list[dict[str, Any]]:

@@ -11,8 +11,9 @@ from typing import Any
 import starlark as sl
 
 from firestorm.bundles.editing import bundle
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest, write
-from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.runtime import record
 from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL, STARLARK_DIALECT
 
 log = logging.getLogger(__name__)
@@ -148,8 +149,8 @@ class RepairPolicy:
         return self.bundle.manifest_id
 
     @cached_property
-    def _host(self) -> FlowHost:
-        return FlowHost(self.bundle)
+    def _rules(self) -> PinnedRules:
+        return PinnedRules(self.bundle)
 
     @cached_property
     def requires_handoff(self) -> bool:
@@ -174,14 +175,14 @@ class RepairPolicy:
 
     def __call__(self, *args: Any) -> Any:
         if not self.requires_handoff:
-            return self._host.call(self.reference, *args)
+            return self._rules.policy(self.reference)(*args)
         if self.reference["kind"] != "graph_ref":
             raise ValueError("Repair candidate requires a typed handoff")
         phase = args[0] if self.slot == "step" else self.slot
-        value, path = self._host.evaluate(self.reference, *args)
+        value, path = self._rules.traced_policy(self.reference)(*args)
         action = _action(phase, value)
         if action and (effect := _HANDOFFS.get(phase, {}).get(action)):
-            self._host.graph(self.reference).resolve_handoff(path[-1], action, effect)
+            self._rules.native.graph(self.reference).resolve_handoff(path[-1], action, effect)
         return value
 
 

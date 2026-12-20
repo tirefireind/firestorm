@@ -10,16 +10,16 @@ from test_supervise import Rig
 from watch_rig import NOW, TRUNK, pull
 
 from firestorm.bundles.continuation_replay import replay_review_continuation
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
-from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _register_applied_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.statechart import DEFS
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_retention import RETENTION
-from firestorm.watch.review_workflow import ReviewFlow
+from firestorm.watch.review_workflow import ReviewRule
 
 _ALWAYS = ["correctness_and_races", "reward_hack_and_tests"]
 _STORMFILE = """
@@ -60,7 +60,7 @@ def _bundle(
 def _setup_flow(tmp_path, **kwargs):
     bundle = _bundle(tmp_path, **kwargs)
     [target] = bundle.manifest["flowsets"][0]["flows"]
-    return ReviewFlow(bundle, target, FlowHost(bundle, target["attr"]["workflow"]))
+    return ReviewRule(bundle, target, PinnedRules(bundle), target["attr"]["workflow"])
 
 
 def _patch(*paths, old_path=None):

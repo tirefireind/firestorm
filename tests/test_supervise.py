@@ -28,7 +28,7 @@ from firestorm.app import Runtime
 from firestorm.bundles.follow import AMBIENT, FOLLOW, SupervisorFollow
 from firestorm.bundles.manifest import build_stormfile, digest, install, read
 from firestorm.bundles.replay import replay_bundle
-from firestorm.bundles.runtime import FlowHost
+from firestorm.bundles.runtime import RuleRuntime
 from firestorm.driver.main import _config
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, parse_pull
@@ -3881,7 +3881,7 @@ def test_a_failed_pr_status_decision_leaves_the_update_available_for_retry(tmp_p
     rig.forgejo.pulls[pr.number] = pr
     rig.forgejo.ci_states[pr.head_sha] = "failure"
 
-    evaluate = FlowHost.evaluate
+    evaluate = RuleRuntime.evaluate
 
     def broken_policy(host, ref, *args):
         if ref["name"] == "prime_event_ambient":
@@ -3889,7 +3889,7 @@ def test_a_failed_pr_status_decision_leaves_the_update_available_for_retry(tmp_p
         return evaluate(host, ref, *args)
 
     with monkeypatch.context() as patch:
-        patch.setattr(FlowHost, "evaluate", broken_policy)
+        patch.setattr(RuleRuntime, "evaluate", broken_policy)
         with pytest.raises(RuntimeError, match="invalid pinned wake decision"):
             asyncio.run(work._follow_pulls(NOW))
 

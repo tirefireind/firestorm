@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
 from firestorm.statechart import DecisionTrace
 
@@ -26,7 +27,7 @@ _VALUE_ONLY_GRAPHS = frozenset(
 _RULES_LABEL = f"{DEFS_LABEL}:review_rules.star"
 
 
-class ReactorError(FlowError):
+class ReactorError(RuleError):
     """The review reactor could not authorize a phase decision."""
 
 
@@ -56,14 +57,17 @@ def _legacy_reactor() -> ReviewReactor:
 
 class ReviewReactor:
     def __init__(self, bundle: Bundle, ref: dict[str, str]) -> None:
-        self.host = FlowHost(bundle)
+        rules = PinnedRules(bundle)
+        self._evaluate = rules.traced_policy(ref)
+        self.native = rules.native
         self.reference = ref
-        layer = self.host.modules[ref["label"]]
+        modules = bundle.manifest["modules"]
+        layer = modules[ref["label"]]
         self.policy = {"manifest_id": bundle.manifest_id, "ref": ref, "layer": layer}
         value_only = (
             ref == {"kind": "graph_ref", "label": _RULES_LABEL, "name": REACTOR}
             and layer in _VALUE_ONLY_GRAPHS
-            and self.host.modules.get(f"{DEFS_LABEL}:review_reactor.star") == _LEGACY_DIGEST
+            and modules.get(f"{DEFS_LABEL}:review_reactor.star") == _LEGACY_DIGEST
         )
         self.typed = ref["kind"] == "graph_ref" and not value_only
         self.definition = json.dumps(self.policy, separators=(",", ":"), sort_keys=True)
@@ -80,7 +84,7 @@ class ReviewReactor:
     def evaluate(self, phase: str, facts: dict[str, Any], allowed: list[str] | None) -> ReactorDecision:
         """Validate host ceilings and resolve every request at the evaluated node, without executing it."""
         try:
-            value, path = self.host.evaluate(self.reference, phase, facts)
+            value, path = self._evaluate(phase, facts)
             if phase in {"before_collect", "after_collect"}:
                 outcome = self._schedule(phase, facts, value)
                 actions = []
@@ -98,7 +102,7 @@ class ReviewReactor:
                 actions = [] if value == "wait" else [value]
             handoffs = tuple("review_" + action for action in actions)
             if self.typed:
-                graph = self.host.graph(self.reference)
+                graph = self.native.graph(self.reference)
                 for action, effect in zip(actions, handoffs, strict=True):
                     graph.resolve_handoff(path[-1], action, effect)
         except ReactorError:

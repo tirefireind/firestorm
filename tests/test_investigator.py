@@ -12,8 +12,9 @@ from types import SimpleNamespace as NS
 import pytest
 
 from firestorm.bundles.actions import target_actions
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import build_stormfile, read, write
-from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.runtime import record
 from firestorm.plugins.forgejo import Forgejo, ForgejoError
 from firestorm.plugins.git import ReviewCheckout
 from firestorm.plugins.midden import Midden, MiddenError
@@ -688,9 +689,7 @@ def investigator(obs):
         assert trace[-1]["decision"] == {"action": "retry", "reason": "incomplete measurement"}
         # Replay the exact captured input against both bundles, including the original manifest fact.
         for bound, action in [(rig.work.service.bound, "retry"), (alternate, "run")]:
-            decision = FlowHost(bound.bundle).call(
-                bound.target["attr"]["investigator"], record(**trace[-1]["observation"])
-            )
+            decision = PinnedRules(bound.bundle).policy(bound.target["attr"]["investigator"])(record(**trace[-1]["observation"]))
             assert decision["action"] == action
 
         rig.work.service.bound = alternate

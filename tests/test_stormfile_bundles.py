@@ -16,11 +16,14 @@ import pytest
 
 from firestorm.bundles.binding import actor_settings, applied_chart, standing_targets
 from firestorm.bundles.cli import main
+from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.history import HistoricalRules
 from firestorm.bundles.manifest import (
     Bundle,
     BundleError,
     actor_contracts,
     build_stormfile,
+    bundle_loader,
     check,
     digest,
     install,
@@ -29,7 +32,7 @@ from firestorm.bundles.manifest import (
 )
 from firestorm.bundles.personas import PARAMETER_BOUNDS
 from firestorm.bundles.prompt_fragments import fragment
-from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.runtime import RuleError, RuleRuntime, record
 from firestorm.bundles.stormfile import StormfileError, evaluate
 from firestorm.statechart import StateChart
 from firestorm.watch.config import WatchConfig
@@ -255,13 +258,14 @@ chart = storm.machine(name = "chart", entry = decide, args = [storm.record()], d
     replayed = StateChart.from_definition(chart.definition, chart.name)
     assert replayed.digest == chart.digest
     assert replayed.decide({})["reason"] == "saved rule layer: saved chart layer"
-    host = FlowHost(saved)
-    assert host.call({"kind": "function", "label": helper, "name": "reason"}) == "saved rule layer"
+    history = HistoricalRules(saved, saved.manifest_id)
+    assert history.call({"kind": "function", "label": helper, "name": "reason"}) == "saved rule layer"
 
     # Repeat from an independent copy, then change one layer at a time at the same labels.
     ref = {"kind": "function", "label": module, "name": "decide"}
-    same_pin = FlowHost(Bundle(dict(saved.manifest), dict(saved.layers)))
-    assert same_pin.loader is host.loader
+    copy = Bundle(dict(saved.manifest), dict(saved.layers))
+    same_pin = HistoricalRules(copy, saved.manifest_id)
+    assert bundle_loader(copy) is bundle_loader(saved)
     assert same_pin.call(ref, {})["reason"] == "saved rule layer: saved chart layer"
     for layer_key, original, updated, expected in (
         ("prelude", "saved rule layer", "new rule layer", "new rule layer: saved chart layer"),
@@ -277,8 +281,16 @@ chart = storm.machine(name = "chart", entry = decide, args = [storm.record()], d
         text = altered.layers[refs[key]].replace(original, updated)
         refs[key] = digest(text)
         altered.layers[refs[key]] = text
-        assert FlowHost(altered).call(ref, {})["reason"] == expected
-        assert FlowHost(saved).call(ref, {})["reason"] == "saved rule layer: saved chart layer"
+        with pytest.raises(RuleError, match="does not match its recorded revision"):
+            HistoricalRules(altered, saved.manifest_id)
+        assert HistoricalRules(altered, altered.manifest_id).call(ref, {})["reason"] == expected
+        assert history.call(ref, {})["reason"] == "saved rule layer: saved chart layer"
+
+    corrupt = Bundle(saved.manifest, {**saved.layers, saved.manifest["modules"][helper]: "changed source"})
+    with pytest.raises(RuleError, match="does not match its digest"):
+        HistoricalRules(corrupt, saved.manifest_id)
+    with pytest.raises(RuleError, match="native execution requires a graph_ref"):
+        RuleRuntime(saved).graph(ref)
 
 
 def test_a_stormfile_can_pin_its_own_review_repair_policy(tmp_path: Path) -> None:
@@ -296,7 +308,7 @@ def test_a_stormfile_can_pin_its_own_review_repair_policy(tmp_path: Path) -> Non
     bundle = build_stormfile(path)
     attributes = _flows(bundle)["review"]["attr"]
     assert attributes["max_repairs"] == 1
-    assert FlowHost(bundle).call(attributes["on_verdict"], record(pr=27)) == {"action": "ignore"}
+    assert PinnedRules(bundle).policy(attributes["on_verdict"])(record(pr=27)) == {"action": "ignore"}
 
 
 def test_prime_instruction_templates_are_content_addressed(tmp_path: Path) -> None:

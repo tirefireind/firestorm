@@ -19,8 +19,8 @@ from typing import Any
 import pytest
 import starlark as sl
 
-from firestorm.bundles.manifest import Bundle, build
-from firestorm.bundles.runtime import FlowHost
+from firestorm.bundles.history import HistoricalRules
+from firestorm.bundles.manifest import Bundle, build, bundle_loader
 from firestorm.bundles.stormfile import (
     STARLARK_DIALECT,
     STARLARK_GLOBALS,
@@ -58,7 +58,7 @@ def _sources(entry: Path, workspace: Path, labels: Iterable[str]) -> dict[str, s
 @dataclass(frozen=True)
 class _ImportedFunction:
     bundle: Bundle
-    host: FlowHost
+    history: HistoricalRules
     label: str
     name: str
 
@@ -66,17 +66,17 @@ class _ImportedFunction:
         return {"kind": "function", "label": self.label, "name": self.name}
 
     def __call__(self, *args: Any) -> Any:
-        return self.host.call(self.reference(), *args)
+        return self.history.call(self.reference(), *args)
 
 
 @pytest.fixture
-def storm_flow() -> Callable[[_ImportedFunction], FlowHost]:
+def storm_flow() -> Callable[[_ImportedFunction], Callable[..., dict[str, Any]]]:
     """Open a fresh replay host for a function imported by this plugin."""
 
-    def open_flow(function: _ImportedFunction) -> FlowHost:
+    def open_flow(function: _ImportedFunction) -> Callable[..., dict[str, Any]]:
         if not isinstance(function, _ImportedFunction):
             raise TypeError("storm_flow requires a function imported from storm_modules")
-        return FlowHost(function.bundle, implementation=function.reference())
+        return partial(HistoricalRules(function.bundle, function.bundle.manifest_id).replay, function.reference())
 
     return open_flow
 
@@ -90,7 +90,8 @@ class _StormImports(MetaPathFinder, Loader):
         entry = workspace / package / "Stormfile"
         sources = _sources(entry, workspace, modules.values())
         self._bundle = build(Evaluation(flowsets=[], modules=sources, directory=entry.parent))
-        self._host = FlowHost(self._bundle)
+        self._history = HistoricalRules(self._bundle, self._bundle.manifest_id)
+        self._loader = bundle_loader(self._bundle)
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname == _NAMESPACE:
@@ -116,11 +117,11 @@ class _StormImports(MetaPathFinder, Loader):
 
             def evaluate(expression: str) -> Any:
                 ast = sl.parse("pytest_import.star", load + expression, dialect=STARLARK_DIALECT)
-                return sl.eval(sl.Module(), ast, STARLARK_GLOBALS, self._host.loader)
+                return sl.eval(sl.Module(), ast, STARLARK_GLOBALS, self._loader)
 
             kind = evaluate("type(_export)")
             if kind == "function":
-                bound = _ImportedFunction(self._bundle, self._host, label, name)
+                bound = _ImportedFunction(self._bundle, self._history, label, name)
                 setattr(module, name, bound)
                 return bound
             # Do not cache Python data: mutating a returned dict or list must not

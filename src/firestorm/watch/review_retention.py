@@ -6,8 +6,9 @@ from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, BundleError, digest, read
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 
 RETENTION = "review_retention"
@@ -17,8 +18,7 @@ DEFER_REASONS = {"circuit_paused": CIRCUIT, "human_hold": "publication_held", "w
 
 class RetentionPolicy:
     def __init__(self, bundle: Bundle, ref: dict[str, str], target: dict[str, Any], revision: str | None) -> None:
-        self.host = FlowHost(bundle)
-        self.ref = ref
+        self._decide = PinnedRules(bundle).policy(ref)
         self.target = target
         self.definition = {"manifest_id": revision, "ref": ref, "layer": bundle.manifest["modules"][ref["label"]]}
 
@@ -29,13 +29,13 @@ class RetentionPolicy:
         if ref is None:
             bundle, ref = _default_module()
         if bundle is None or ref.get("kind") not in {"function", "graph_ref"} or ref.get("label") not in bundle.manifest["modules"]:
-            raise FlowError("review_retention requires a bundled decision")
+            raise RuleError("review_retention requires a bundled decision")
         return cls(bundle, ref, target, revision)
 
     def evaluate(self, facts: dict[str, Any]) -> dict[str, Any]:
         try:
-            result = self.host.call(self.ref, facts)
-        except FlowError as exc:
+            result = self._decide(facts)
+        except RuleError as exc:
             return {"action": "refused", "reason": str(exc)}
         action = result.get("action") if isinstance(result, dict) else None
         reason = result.get("reason") if isinstance(result, dict) else None
@@ -66,12 +66,12 @@ def load(instance: Path, revision: str | None, watch_id: str) -> RetentionPolicy
     try:
         bundle = read(instance / "bundles" / revision.removeprefix("sha256:"))
     except (OSError, BundleError) as exc:
-        raise FlowError(f"cannot load pinned review retention bundle {revision}: {exc}") from exc
+        raise RuleError(f"cannot load pinned review retention bundle {revision}: {exc}") from exc
     if bundle.manifest_id != revision:
-        raise FlowError("review retention bundle does not match its recorded revision")
+        raise RuleError("review retention bundle does not match its recorded revision")
     target = next(
         (flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch_id), None
     )
     if target is None:
-        raise FlowError(f"pinned review retention bundle has no target {watch_id}")
+        raise RuleError(f"pinned review retention bundle has no target {watch_id}")
     return RetentionPolicy.bind(bundle, target)
