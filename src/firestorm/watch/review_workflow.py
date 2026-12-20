@@ -368,10 +368,13 @@ class ReviewWorkflow:
             if pr is None or not self._merge_snapshot_matches(pr, run):
                 store.supersede_acceptance_question(cid)
             else:
-                # A crash after retiring the question but before retiring its run must not
-                # strand a PR that has already returned to that snapshot.
                 question = store.consultation_by_id(cid)
                 if not question or question["state"] != "superseded":
+                    continue
+                # A saved answer means only the optional runner delivery was retired. Keep
+                # this snapshot blocked until an explicit retry. Without an answer, recover
+                # from a crash between superseding an obsolete question and retiring its run.
+                if self._decision_clarification(run, question["job_id"]):
                     continue
             with cases.db:
                 # Keep the result so a recorded clarification remains available to later runs.

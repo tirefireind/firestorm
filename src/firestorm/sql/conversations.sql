@@ -3,6 +3,26 @@ CREATE INDEX IF NOT EXISTS event_conversation_retention ON event (job_id, sessio
 WHERE kind IN ('conversation_auto_closed', 'conversation_legacy_retired');
 CREATE INDEX IF NOT EXISTS agent_session_by_job_status ON agent_session (job_id, status);
 
+-- name: migration_0029_parked_conversation_replies#
+-- One definition of a reply that can wake a parked conversation and follow its next head.
+-- A queued handoff is provisional until claimed: a replacement lost before claim can be replaced again.
+CREATE VIEW parked_conversation_reply AS
+SELECT
+    r.idempotency_key,
+    c.job_id,
+    s.session_class
+FROM reply AS r
+JOIN consultation AS c ON c.id = r.consultation_id
+JOIN conversation AS chat ON chat.job_id = c.job_id
+JOIN agent_session AS s ON s.id = COALESCE(r.delivery_session_id, c.session_id) AND s.job_id = c.job_id
+WHERE r.status = 'queued' AND s.task_ref = 'goal:' || c.job_id
+    AND s.session_class IN ('supervisor', 'implementer')
+    AND (s.status = 'hibernated' OR (s.status = 'archived' AND s.id != c.session_id))
+    AND (
+        c.state IN ('response_queued', 'delivering', 'ignored')
+        OR (c.state IN ('resolved', 'applied') AND c.decision_revision > 0)
+    );
+
 -- An assignment is captured only at owner creation. Legacy rows without one stay unknown.
 -- name: insert-original-assignment!
 INSERT INTO job_assignment (job_id, original_assignment) VALUES (:job_id, :original_assignment);
@@ -132,27 +152,12 @@ AND idempotency_key NOT GLOB 'agent-wake:*'
 AND NOT EXISTS (SELECT 1 FROM pr_repair WHERE message_key = session_message.idempotency_key);
 
 -- name: carry-queued-conversation-replies!
--- Only a replacement goal head takes over queued replies to a parked goal head.
--- A queued handoff is provisional: a lost replacement may archive before claiming it.
 -- Never move sending/uncertain replies: their command IDs are local to the original receiver.
 UPDATE reply SET delivery_session_id = :session_id
-WHERE status = 'queued' AND consultation_id IN (
-    SELECT c.id FROM consultation AS c
-    JOIN agent_session AS current ON current.job_id = c.job_id
-    WHERE current.id = :session_id AND current.status = 'running'
-        AND current.task_ref = 'goal:' || current.job_id
-        AND current.session_class IN ('supervisor', 'implementer')
-        AND (
-            c.state IN ('response_queued', 'delivering', 'ignored')
-            OR (c.state IN ('resolved', 'applied') AND c.decision_revision > 0)
-        )
-        AND EXISTS (
-            SELECT 1 FROM agent_session AS old
-            WHERE old.id = COALESCE(reply.delivery_session_id, c.session_id)
-                AND old.job_id = current.job_id AND old.task_ref = current.task_ref
-                AND old.session_class = current.session_class
-                AND (old.status = 'hibernated' OR (old.status = 'archived' AND old.id != c.session_id))
-        )
+WHERE idempotency_key IN (
+    SELECT p.idempotency_key FROM parked_conversation_reply AS p
+    JOIN agent_session AS current ON current.job_id = p.job_id AND current.session_class = p.session_class
+    WHERE current.id = :session_id AND current.status = 'running' AND current.task_ref = 'goal:' || current.job_id
 );
 
 -- name: active-conversation-sessions
@@ -301,18 +306,7 @@ SELECT EXISTS (
             SELECT 1 FROM session_message AS m INNER JOIN agent_session AS s ON m.session_id = s.id
             WHERE s.job_id = c.job_id AND s.status IN ('hibernated', 'archived') AND m.status = 'queued'
         ) OR EXISTS (
-            SELECT 1 FROM reply AS r JOIN consultation AS q ON q.id = r.consultation_id
-            JOIN agent_session AS s ON s.id = COALESCE(r.delivery_session_id, q.session_id)
-            WHERE q.job_id = c.job_id AND r.status = 'queued'
-                AND s.task_ref = 'goal:' || c.job_id
-                -- Match carry-queued-conversation-replies: an archived provisional receiver
-                -- does not consume the wake, but an archived original asker is not a parked head.
-                AND (s.status = 'hibernated' OR (s.status = 'archived' AND s.id != q.session_id))
-                AND s.session_class IN ('supervisor', 'implementer')
-                AND (
-                    q.state IN ('response_queued', 'delivering', 'ignored')
-                    OR (q.state IN ('resolved', 'applied') AND q.decision_revision > 0)
-                )
+            SELECT 1 FROM parked_conversation_reply AS p WHERE p.job_id = c.job_id
         )
     )
 ) AS pending;

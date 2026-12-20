@@ -1,6 +1,11 @@
 -- The owner's questions from agents, the replies and continuations sent back, and the owner's
 -- incidents and notifications: what the console asks the owner and how it reaches them.
 
+-- name: migration_0030_consultation_goal_receivers#
+CREATE VIEW consultation_goal_receiver AS
+SELECT id, job_id, started_at, rowid AS session_order FROM agent_session
+WHERE status = 'running' AND task_ref = 'goal:' || job_id AND session_class IN ('supervisor', 'implementer');
+
 -- name: active-job-consultation?
 SELECT * FROM consultation
 WHERE job_id = :job_id AND state IN ('awaiting_owner', 'response_queued', 'delivering', 'discussing')
@@ -306,11 +311,8 @@ SELECT
 FROM consultation;
 
 -- name: active-consultation-owner-session?
-SELECT id FROM agent_session
-WHERE
-    job_id = :job_id AND status = 'running' AND task_ref = 'goal:' || job_id
-    AND session_class IN ('supervisor', 'implementer')
-ORDER BY started_at DESC, rowid DESC LIMIT 1;
+SELECT id FROM consultation_goal_receiver WHERE job_id = :job_id
+ORDER BY started_at DESC, session_order DESC LIMIT 1;
 
 -- name: deliverable-replies
 -- A claimed reply stays with its receiver for receipt reconciliation. Until claimed, ordinary
@@ -318,11 +320,8 @@ ORDER BY started_at DESC, rowid DESC LIMIT 1;
 SELECT r.* FROM reply AS r INNER JOIN consultation AS c ON r.consultation_id = c.id
 WHERE
     :session_id = COALESCE(r.delivery_session_id, CASE WHEN json_extract(c.evidence_refs, '$[2]') = 'firestorm/acceptance' THEN (
-        SELECT s.id FROM agent_session AS s
-        WHERE
-            s.job_id = c.job_id AND s.status = 'running' AND s.task_ref = 'goal:' || c.job_id
-            AND s.session_class IN ('supervisor', 'implementer')
-        ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1
+        SELECT s.id FROM consultation_goal_receiver AS s WHERE s.job_id = c.job_id
+        ORDER BY s.started_at DESC, s.session_order DESC LIMIT 1
     ) ELSE c.session_id END)
     AND r.status IN ('queued', 'sending', 'uncertain')
     AND (
@@ -343,6 +342,41 @@ WHERE idempotency_key = :idempotency_key;
 -- name: bind-reply-delivery!
 UPDATE reply SET delivery_session_id = :session_id, status = 'sending'
 WHERE idempotency_key = :idempotency_key;
+
+-- name: finish-consultation-reply-delivery!
+UPDATE reply SET status = :status
+WHERE idempotency_key = :idempotency_key AND delivery_session_id = :session_id AND status = 'sending';
+
+-- name: orphaned-consultation-deliveries
+-- Keep live receivers, actual dynamic acceptance routes, and queued chat handoffs.
+-- Structured decisions use a separate best-effort outbox and are already settled.
+-- A sending/uncertain reply never moves away from the receiver that may already have taken it.
+SELECT
+    c.id,
+    c.job_id,
+    c.session_id,
+    c.revision,
+    c.state
+FROM consultation AS c
+WHERE c.state IN ('response_queued', 'delivering') AND NOT EXISTS (
+    SELECT 1 FROM reply AS r
+    LEFT JOIN agent_session AS s ON s.id = COALESCE(r.delivery_session_id, c.session_id) AND s.job_id = c.job_id
+    WHERE r.consultation_id = c.id AND r.status IN ('queued', 'sending', 'uncertain') AND (
+        (
+            r.status = 'queued' AND r.delivery_session_id IS NULL
+            AND json_extract(c.evidence_refs, '$[2]') = 'firestorm/acceptance'
+            AND EXISTS (SELECT 1 FROM consultation_goal_receiver AS goal WHERE goal.job_id = c.job_id)
+        )
+        OR s.status IN ('running', 'unknown', 'hibernating')
+        OR EXISTS (SELECT 1 FROM parked_conversation_reply AS p WHERE p.idempotency_key = r.idempotency_key)
+    )
+)
+ORDER BY c.rowid;
+
+-- name: cancel-orphaned-consultation-replies!
+-- Cancellation retires the outbox entry; it is not evidence of non-delivery.
+UPDATE reply SET status = 'cancelled'
+WHERE consultation_id = :consultation_id AND status IN ('queued', 'sending', 'uncertain');
 
 -- name: consultation-has-in-flight-reply?
 SELECT 1 AS found FROM reply
@@ -428,25 +462,22 @@ WHERE id = :id AND revision = :revision AND state = 'awaiting_owner';
 -- name: record-consultation-event!
 INSERT INTO event (job_id, session_id, kind, body) VALUES (:job_id, :session_id, 'consultation', :body);
 
--- name: job-owes-owner?
--- Whether any consultation still holds the job for its owner: unanswered, or its answer still
--- being delivered. A decision applies when it is made, so a resolved one holds nothing.
-SELECT 1 AS owed
-FROM consultation AS c
-WHERE
-    c.job_id = :job_id
-    AND c.state IN ('awaiting_owner', 'response_queued', 'delivering')
-    AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id)
-LIMIT 1;  -- noqa: AM09
-
 -- name: owner-held-jobs
 SELECT id FROM job
 WHERE state = 'needs_owner'
 ORDER BY id;
 
 -- name: resume-job-from-owner!
+-- A separate decision may still hold the job. Check in the write, not a prior read.
 UPDATE job SET state = 'running', updated_at = CURRENT_TIMESTAMP
-WHERE id = :job_id AND state = 'needs_owner';
+WHERE id = :job_id AND state = 'needs_owner' AND NOT EXISTS (
+    SELECT 1 FROM consultation AS c
+    WHERE c.job_id = :job_id AND (
+        c.state = 'awaiting_owner'
+        -- A saved acceptance answer belongs to the review workflow. Notifying its runner is optional.
+        OR (c.state IN ('response_queued', 'delivering') AND json_extract(c.evidence_refs, '$[2]') IS NOT 'firestorm/acceptance')
+    ) AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id)
+);
 
 -- name: session-message?
 SELECT * FROM session_message

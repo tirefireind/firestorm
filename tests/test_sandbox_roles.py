@@ -132,6 +132,53 @@ def test_legacy_runner_classes_keep_mount_boundaries(tmp_path, monkeypatch, role
     assert mounted == expected
 
 
+@pytest.mark.parametrize("role", ["watchdog", "mender"])
+def test_missing_readable_extra_does_not_discard_valid_mounts_or_bypass_validation(tmp_path, monkeypatch, caplog, role):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    common = tmp_path / "repo.git"
+    common.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    stale = tmp_path / "deleted" / "scratch"
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(stale)
+    extension = tmp_path / "projects/firestorm/pi/src/index.ts"
+    tattle = tmp_path / "projects/tattle/pi/src/extension.ts"
+    for path in (extension, tattle):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    bwrap = tmp_path / "bwrap"
+    bwrap.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(control_sandbox.subprocess, "check_output", lambda *_, **__: str(common))
+
+    def sandbox(*paths):
+        return control_sandbox.prepare_session_sandbox(
+            PROFILES[role],
+            tmp_path / "runner/pi",
+            sys.executable,
+            worktree=checkout,
+            extension_path=extension,
+            readable_paths=paths,
+            bazel_cache_dir=tmp_path / "cache",
+            artifact_dir=tmp_path / "artifact",
+        )
+
+    prefix = sandbox(stale, extra).prefix
+    assert str(stale) not in prefix
+    assert f"Skipping missing extra readable path: {stale}" in caplog.text
+    assert any(prefix[i : i + 3] == ("--ro-bind", str(extra), str(extra)) for i in range(len(prefix) - 2))
+    for invalid in (dangling, Path("relative")):
+        with pytest.raises(RuntimeError, match="extra readable path is unavailable"):
+            sandbox(invalid)
+    if role == "mender":
+        for overlap in (extra / ".." / checkout.name, common):
+            with pytest.raises(RuntimeError, match="extra readable path overlaps the worktree or Git store"):
+                sandbox(overlap)
+
+
 @pytest.mark.parametrize(("role", "bind"), [("tank-reader", "--ro-bind"), ("tank-writer", "--bind")])
 def test_room_launch_mounts_only_its_workspace_and_room_resources(tmp_path_factory, monkeypatch, role, bind):
     root = tmp_path_factory.mktemp("room")

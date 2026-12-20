@@ -281,6 +281,8 @@ def test_critic_namespace_reads_history_and_builds_but_cannot_move_a_ref(tmp_pat
             bazel_cache_dir=tmp_path / "watch/bazel-cache",
             artifact_dir=tmp_path / "artifacts/other",
         )
+    symlink = tmp_path / "symlink"
+    symlink.symlink_to(tmp_path / "absent")
     with pytest.raises(RuntimeError, match="extra readable path is unavailable"):
         prepare_session_sandbox(
             profile_for("critic"),
@@ -289,7 +291,7 @@ def test_critic_namespace_reads_history_and_builds_but_cannot_move_a_ref(tmp_pat
             worktree=slot,
             bazel_cache_dir=tmp_path / "watch/bazel-cache",
             artifact_dir=tmp_path / "artifacts/other",
-            readable_paths=(tmp_path / "absent",),
+            readable_paths=(symlink,),
         )
 
 

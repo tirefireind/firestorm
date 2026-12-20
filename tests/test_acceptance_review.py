@@ -896,6 +896,7 @@ def test_answer_reaches_current_owner_and_only_explicit_retry_rechecks_same_head
     assert not rig.web.q.deliverable_replies(session_id="b-current").fetchall()
     rig.web.reopen_conversation(owner)
     register("c-current")
+    rig.web.settle_owner_waits()  # A new live goal is a valid acceptance route before the reply is claimed.
     sent = []
 
     async def send(key, message, attachments):
@@ -997,6 +998,84 @@ def test_late_acceptance_reply_without_an_owner_session_can_retry_same_snapshot(
     assert (retry.head_sha, retry.base_ref, retry.base_sha) == (run.head_sha, run.base_ref, run.base_sha)
     prompt = rig.runners.prompts[rig.runners.launched[-1]["activation_id"]]
     assert f"Question: {question['decision_needed']}\n\nOwner answer: No." in prompt
+
+
+@pytest.mark.parametrize("delivery", ["rejected", "receiver_lost", "no_route"])
+def test_free_text_acceptance_clarification_survives_missing_delivery(tmp_path, console_runtime, delivery):
+    rig = Rig(tmp_path)
+    watch, pr = _installed_review(rig, _panel(tmp_path), _patch("worker.py"))
+    owner = _conversation(rig)
+    rig.web.register_pr_ownership(_REPO, pr, owner)
+    rig.web.register_activation(
+        activation_id="owner-goal", job_id=owner, role="implementer", task_ref=f"goal:{owner}", tasking="Read records"
+    )
+    other = asyncio.run(console_runtime.question(
+        owner,
+        "Separate question",
+        "What should I do?",
+        session_id="owner-goal",
+        details={
+            "decision_needed": "Choose a format.",
+            "options": [
+                {"id": "text", "label": "Text", "consequence": "No migration.", "recommended": True},
+                {"id": "json", "label": "JSON", "consequence": "Migrate consumers."},
+            ],
+        },
+    ))
+    assert rig.web.job(owner)["state"] == "needs_owner"
+    if delivery == "no_route":
+        rig.web.set_session_status("owner-goal", "archived")
+
+    _tick(rig, watch, 0)
+    _submit(rig, rig.runners.launched[-1]["activation_id"], pr, _acceptance_report("needs_decision"))
+    _tick(rig, watch, 6)
+    run = watch.work.workflows.run(pr)
+    cid = json.loads(run.result_json)["consultation_id"]
+    question = rig.web.consultation_by_id(cid)
+    note = "Unsigned records are valid input."
+    response = TestClient(console_app.app).post(
+        f"/api/consultations/{cid}/reply",
+        json={"expected_revision": question["revision"], "idempotency_key": "free-note", "message": note},
+    )
+    assert response.status_code == 200, response.text
+    assert rig.web.job(owner)["state"] == "needs_owner"  # The ordinary question still holds the job.
+
+    if delivery == "rejected":
+
+        async def reject(key, message, attachments):
+            assert key == "free-note" and note in message and not attachments
+            return {"status": "rejected"}
+
+        asyncio.run(console_runtime._deliver_pending_replies("owner-goal", SimpleNamespace(send_message=reject)))
+    elif delivery == "receiver_lost":
+        assert rig.web.claim_consultation_reply("owner-goal", "free-note")
+        rig.web.set_session_status("owner-goal", "archived")
+
+    # Expiration must release the ordinary hold even before the outbox sweep.
+    notice = next(item for item in rig.web.needs_attention() if item["consultation_id"] == other)
+    issued = datetime.fromisoformat(notice["created_at"]).replace(tzinfo=UTC)
+    assert console_runtime.expire_owner_questions(now=issued + timedelta(seconds=console_runtime.owner_question_ttl)) == 1
+    assert rig.web.job(owner)["state"] == "running"
+    rig.web.settle_owner_waits()
+    expected = "rejected" if delivery == "rejected" else "cancelled"
+    assert rig.web.q.reply(idempotency_key="free-note").status == expected
+
+    launched = len(rig.runners.launched)
+    _tick(rig, watch, 30)  # An ordinary sweep is not authorization to retry acceptance.
+    waiting = watch.work.workflows.run(pr)
+    assert (waiting.id, waiting.state) == (run.id, "needs_decision")
+    assert len(rig.runners.launched) == launched
+
+    rig.web.submit_watch_trigger("matrix", source="console", retry=[pr.number])
+    _tick(rig, watch, 40, sweep=False)
+    retry = watch.work.workflows.run(pr)
+    assert retry.id != run.id and retry.state == "running"
+    assert (retry.head_sha, retry.base_ref, retry.base_sha) == (run.head_sha, run.base_ref, run.base_sha)
+    assert json.loads(retry.event_json)["acceptance_clarification"] == {
+        "id": cid,
+        "question": question["decision_needed"],
+        "answer": note,
+    }
 
 
 @pytest.mark.parametrize("verdict", _VERDICT_DETAILS)
