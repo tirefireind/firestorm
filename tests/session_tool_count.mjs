@@ -680,7 +680,9 @@ assert.match(unfurled.children[1].textContent, /Output\nchecked at last/);
 // shows whole; a long one is its first paragraph, opening to the rest; a block with no narration leaves nothing.
 count.open = false;
 count.listeners.toggle();
-const thoughts = () => log.children.filter(el => el.className === 'thought');
+// A thought is a message of the agent's, ghosted; its bubble is a fold when it is long.
+const thoughts = () => log.children.filter(el => el.className === 'msg msg-thought');
+const bubbleOf = thought => thought.children[0];
 send({type: 'tool_execution_start', toolCallId: 'before-thought', toolName: 'read'});
 send({type: 'tool_execution_end', toolCallId: 'before-thought', toolName: 'read'});
 const runsBefore = runLabels().length;
@@ -691,23 +693,25 @@ send({type: 'message_end', message: {role: 'assistant', content: [
   {type: 'toolCall', id: 'after-thought', name: 'bash'},
 ]}});
 assert.equal(thoughts().length, 1, 'one thought; the blank and the redacted ones leave no entry');
-assert.equal(thoughts()[0].tagName, 'div', 'a short thought shows whole');
-assert.equal(thoughts()[0].children[0].textContent, '**Checking the fixtures**');
+assert.equal(thoughts()[0].tagName, 'article');
+assert.equal(bubbleOf(thoughts()[0]).className, 'content', 'in a message\'s bubble');
+assert.equal(bubbleOf(thoughts()[0]).tagName, 'div', 'a short thought shows whole');
+assert.equal(bubbleOf(thoughts()[0]).children[0].textContent, '**Checking the fixtures**');
 assert.equal(runLabels().length, runsBefore + 1, 'the thought ends the run before it');
 assert.equal(afterRun(runs().at(-1)), thoughts()[0]);
 send({type: 'message_end', message: {role: 'assistant', content: [
   {type: 'thinking', thinking: `**Weighing the retry**\n\n${'The flake recurs on the second shard. '.repeat(12)}`},
   {type: 'text', text: 'Retrying the shard.'},
 ]}});
-const long = thoughts().at(-1);
+const longThought = thoughts().at(-1), long = bubbleOf(longThought);
 assert.equal(long.tagName, 'details', 'a long thought folds');
 assert.equal(long.children[0].textContent, 'Weighing the retry', 'its first paragraph is the line, unbolded');
 assert.match(long.children[1].textContent, /^The flake recurs/);
-assert.ok(long.nextElementSibling.classList.contains('msg-assistant'), 'the reply follows the thought that led to it');
+assert.ok(longThought.nextElementSibling.classList.contains('msg-assistant'), 'the reply follows the thought that led to it');
 // A long thought in one paragraph: the line is its opening words, cut at a word; open, the whole thought is below.
 const ramble = 'The second shard runs the watch service tests, which spin up a sweep loop per case and wait on its timer, so a slow runner stretches every one of them at once, and the file as a whole crosses its budget. Nothing in the logs points at one case: each run times out somewhere else, and the slowest single test takes forty seconds, well inside its own limit, so the budget is spent by the file and not by any test in it.';
 send({type: 'message_end', message: {role: 'assistant', content: [{type: 'thinking', thinking: ramble}]}});
-const single = thoughts().at(-1);
+const single = bubbleOf(thoughts().at(-1));
 assert.equal(single.tagName, 'details');
 assert.match(single.children[0].textContent, /^The second shard .*\S…$/);
 assert.ok(single.children[0].textContent.length <= 101, 'one line, not the whole paragraph');

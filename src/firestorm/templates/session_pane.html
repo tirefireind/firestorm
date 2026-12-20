@@ -672,7 +672,7 @@ function firestormUpdate(message){
   for(const item of items)summaryRow(list,item.time?`${item.time}  ${item.text}`:item.text);
  })}
 // The agent's own narration, ahead of the reply and calls it led to: what it was thinking as it went. A short thought
-// shows whole, muted. A long one is one line, opening to the rest: its heading when it starts with one (a short first
+// shows whole. A long one is one line, opening to the rest: its heading when it starts with one (a short first
 // paragraph, as OpenAI's bold summaries are), or else its opening words, the whole thought below once opened.
 // A provider that sends no narration leaves no entry: an empty summary, or Anthropic's redacted thinking (which Pi
 // flags, with a placeholder in its place).
@@ -681,19 +681,21 @@ const thoughtLine=100;
 function thoughtEntry(text){
  const paragraphs=text.split(/\n\s*\n/).map(part=>part.trim()).filter(Boolean);
  const long=paragraphs.length>3||text.length>360;
- const node=document.createElement(long?'details':'div');node.className='thought';
- const body=document.createElement('div');body.className='content markdown';body.textContent=text;
+ // A message of the agent's, ghosted (as a send not yet logged is): its bubble dashed, faded.
+ const node=document.createElement('article');node.className='msg msg-thought';
+ const bubble=document.createElement(long?'details':'div');bubble.className='content';
+ const body=document.createElement('div');body.className='markdown';body.textContent=text;
  if(long){
   const summary=document.createElement('summary'),first=paragraphs[0].replace(/^\*\*(.+)\*\*$/,'$1');
   if(paragraphs.length>1&&first.length<=thoughtLine){summary.textContent=first;body.textContent=paragraphs.slice(1).join('\n\n')}
   else{
    // Its opening words, cut at a word: open, the line only names it, as the whole thought is below.
    const cut=first.slice(0,thoughtLine+1),preview=first.length>thoughtLine?`${cut.slice(0,Math.max(cut.lastIndexOf(' '),thoughtLine/2)).trimEnd()}…`:first;
-   summary.textContent=preview;node.addEventListener('toggle',()=>{summary.textContent=node.open?'Thought':preview});
+   summary.textContent=preview;bubble.addEventListener('toggle',()=>{summary.textContent=bubble.open?'Thought':preview});
   }
-  node.append(summary);
+  bubble.append(summary);
  }
- node.append(body);markdown(body);return node}
+ bubble.append(body);node.append(bubble);markdown(body);return node}
 function collapsedEvent(label,detail){const node=document.createElement('details');node.className='event-status tool-event';const summary=document.createElement('summary');summary.textContent=label;const output=document.createElement('pre');output.textContent=detail;node.append(summary,output);return node}
 const conversationLink={{ session_pane.permalink|tojson }},activationId={{ session_pane.session['id']|tojson }},focusEvent={{ session_pane.focus_event|tojson }};
 function permalink(event){
