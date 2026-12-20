@@ -22,6 +22,7 @@ class CapabilityProfile:
     grants: frozenset[str]
     lifecycle: str
     label: str
+    admission: frozenset[str]
     default_elapsed_seconds: int | None = None
 
     def allows(self, grant: str) -> bool:
@@ -44,10 +45,29 @@ _HOST = _load_host_policy()
 
 PROFILES = MappingProxyType(
     {
-        key: CapabilityProfile(**(value | {"tools": tuple(value["tools"]), "grants": frozenset(value["grants"])}))
+        key: CapabilityProfile(
+            **(
+                value
+                | {
+                    "tools": tuple(value["tools"]),
+                    "grants": frozenset(value["grants"]),
+                    "admission": frozenset(value["admission"]),
+                }
+            )
+        )
         for key, value in _HOST["profiles"].items()
     }
 )
+
+
+def admitted_session_classes(surface: str) -> tuple[str, ...]:
+    """List installed classes accepted at this entry point, in policy order."""
+    return tuple(name for name, profile in PROFILES.items() if surface in profile.admission)
+
+
+RUNNER_DEFAULT_SESSION_CLASS = _HOST["runner_default"]
+if RUNNER_DEFAULT_SESSION_CLASS not in admitted_session_classes("runner"):
+    raise ValueError("installed runner default is not admitted")
 
 
 @dataclass(frozen=True)

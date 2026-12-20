@@ -20,9 +20,6 @@ LEDGER_ROLES = frozenset({"supervisor", "mender", INTERACTIVE_IMPLEMENTER})
 SEARCH = "search"
 DAEMON_ROLES = ("watchdog", SEARCH)
 ALL_ROLES = SOURCE_ROLES + DAEMON_ROLES
-#: The roles a watch starts: its sources' and its own daemons'. They share the watch's Bazel cache and
-#: readable paths; only a source's agent is handed a forge credential.
-WATCH_ROLES = SOURCE_ROLES + DAEMON_ROLES
 # Persona defaults for saved charts and loose sessions created without an applied target.
 # The dispatcher binds actor settings from the applied Stormfile for declared targets.
 _LEGACY_PERSONAS: dict[str, dict[str, Any]] = {

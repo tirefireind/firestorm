@@ -20,9 +20,13 @@ def host_policy():
           "text-only": {"label": "Text-only"},
         },
       },
+      "runner_default": "mender",
+      # Profile order is also the order of the runner CLI choices. Admission is
+      # independent of grants, display metadata and actor declarations.
       "profiles": {
         "critic": {
           "label": "critic",
+          "admission": ["runner", "console"],
           "tools": [
             "read",
             "bash",
@@ -57,6 +61,7 @@ def host_policy():
         },
         "mender": {
           "label": "mender",
+          "admission": ["runner", "console"],
           "tools": [
             "read",
             "bash",
@@ -95,8 +100,57 @@ def host_policy():
             "continue_session"
           ]
         },
+        "supervisor": {
+          "label": "supervisor",
+          "admission": ["runner", "console"],
+          "tools": [
+            "read",
+            "grep",
+            "find",
+            "ls",
+            "codemode",
+            "firestorm_log",
+            "firestorm_look",
+            "firestorm_supervise",
+            "firestorm_bundles",
+            "firestorm_consult",
+            "firestorm_directions",
+            "checkpoint",
+            "rewind"
+          ],
+          "filesystem": "host_read_only",
+          "scope": "coordination",
+          "lifecycle": "conversation",
+          "grants": [
+            "consult",
+            "withdraw_consultation",
+            "source_credentials",
+            "actor_environment",
+            "ledger",
+            "codemode",
+            "ci_diagnostics",
+            "directions",
+            "wake",
+            "notify",
+            "supervise",
+            "tune",
+            "look",
+            "bundles",
+            "unsandboxed",
+            "unsandboxed_shell",
+            "text_only",
+            "action_manifest",
+            "consume_action_manifest",
+            "system_prompt",
+            "readable_mounts",
+            "stable_head",
+            "project_topics",
+            "continue_session"
+          ]
+        },
         "implementer": {
           "label": "implementer",
+          "admission": ["runner", "console"],
           "tools": [
             "read",
             "bash",
@@ -145,55 +199,9 @@ def host_policy():
             "continue_session"
           ]
         },
-        "supervisor": {
-          "label": "supervisor",
-          "tools": [
-            "read",
-            "grep",
-            "find",
-            "ls",
-            "codemode",
-            "firestorm_log",
-            "firestorm_look",
-            "firestorm_supervise",
-            "firestorm_bundles",
-            "firestorm_consult",
-            "firestorm_directions",
-            "checkpoint",
-            "rewind"
-          ],
-          "filesystem": "host_read_only",
-          "scope": "coordination",
-          "lifecycle": "conversation",
-          "grants": [
-            "consult",
-            "withdraw_consultation",
-            "source_credentials",
-            "actor_environment",
-            "ledger",
-            "codemode",
-            "ci_diagnostics",
-            "directions",
-            "wake",
-            "notify",
-            "supervise",
-            "tune",
-            "look",
-            "bundles",
-            "unsandboxed",
-            "unsandboxed_shell",
-            "text_only",
-            "action_manifest",
-            "consume_action_manifest",
-            "system_prompt",
-            "readable_mounts",
-            "stable_head",
-            "project_topics",
-            "continue_session"
-          ]
-        },
         "watchdog": {
           "label": "watchdog",
+          "admission": ["runner", "console"],
           "tools": [
             "read",
             "grep",
@@ -217,6 +225,7 @@ def host_policy():
         },
         "search": {
           "label": "search",
+          "admission": ["runner", "console"],
           "tools": [
             "read",
             "grep",
@@ -233,6 +242,7 @@ def host_policy():
         },
         "tank-reader": {
           "label": "tank-reader",
+          "admission": ["runner"],
           "tools": [
             "read",
             "grep",
@@ -248,6 +258,7 @@ def host_policy():
         },
         "tank-writer": {
           "label": "tank-writer",
+          "admission": ["runner"],
           "tools": [
             "read",
             "grep",

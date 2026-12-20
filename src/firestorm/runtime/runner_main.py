@@ -8,14 +8,14 @@ import os
 import sys
 from pathlib import Path
 
-from firestorm.runtime.roles import RUNNER_ROLES
+from firestorm.plugins.agent import RUNNER_DEFAULT_SESSION_CLASS, admitted_session_classes
 from firestorm.runtime.runner_host import IDLE_COMPACTION_SECONDS, MIN_COMPACTION_TOKENS, RunnerHost, run_host
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--activation-id", required=True)
-    parser.add_argument("--role", choices=RUNNER_ROLES, default="mender")
+    parser.add_argument("--role", choices=admitted_session_classes("runner"), default=RUNNER_DEFAULT_SESSION_CLASS)
     parser.add_argument("--task-ref")
     parser.add_argument("--cwd", required=True, type=Path)
     parser.add_argument("--session-dir", required=True, type=Path)

@@ -40,6 +40,7 @@ from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field
 from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
 from firestorm.pi_session_import import PiSessionImport
+from firestorm.plugins.agent import admitted_session_classes
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
@@ -462,7 +463,7 @@ class Store:
         causes: tuple[str, ...] = (),
         now: datetime | None = None,
     ) -> None:
-        if role not in ALL_ROLES or status not in {"running", "unknown", "archived"}:
+        if role not in admitted_session_classes("console") or status not in {"running", "unknown", "archived"}:
             raise ValueError("invalid session role or status")
         # Read and write under the write lock: upgrading a read snapshot another process has written
         # past since fails at once, whatever the busy timeout.
