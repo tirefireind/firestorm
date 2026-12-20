@@ -2685,11 +2685,14 @@ class Store:
         row = self.q.pr_original_assignment(repo=repo, pr_number=pr)
         return asdict(row) if row else None
 
-    def register_pr_ownership(self, repo: str, pr: PullRequest, owner_job_id: str) -> str:
+    def register_pr_ownership(
+        self, repo: str, pr: PullRequest, owner_job_id: str, *, origin_task: int | None = None,
+    ) -> str:
         """Claim a same-repository PR for a known job. `repo` includes the forge URL.
 
-        A first claim is durable: later observations or registrations do not transfer ownership.
-        The caller must prove the job created the PR or controls the head branch.
+        The first claim fixes both the owner and the originating dispatch task, if any.
+        The caller must prove the job created the PR or controls the head branch. Only
+        verified collection of a task's new PR supplies `origin_task`, never a handoff.
         """
         job = self.job(owner_job_id)
         project = self.job_repository(owner_job_id)
@@ -2709,6 +2712,7 @@ class Store:
                 head_ref=pr.head_ref,
                 base_ref=pr.base_ref,
                 state=self._pr_state(pr),
+                origin_task=0 if origin_task is None else origin_task,
             )
             owner = tx.pr_owner(repo=repo, pr_number=pr.number)
             if owner.owner_job_id != owner_job_id:

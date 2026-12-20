@@ -555,9 +555,16 @@ FROM dispatch_task AS task
 LEFT JOIN dispatch_task_test_policy AS policy ON task.watch_id = policy.watch_id AND task.task = policy.task
 WHERE task.watch_id = :watch_id AND task.task = :task;
 
+-- name: running-dispatch-task-on-pull-head
+-- This is only a reason to wait for an outcome, never a PR ownership claim.
+SELECT DISTINCT c.watch_id
+FROM mend_case AS c
+INNER JOIN dispatch_task AS t ON t.watch_id = c.watch_id AND t.task = c.span
+WHERE c.branch = :head_ref AND t.base = :base_ref AND c.kind = 'repair' AND c.state = 'running';
+
 -- name: insert-dispatch-task!
-INSERT INTO dispatch_task (watch_id, task, title, brief, base, state, created_at, pr, plan_root_id)
-VALUES (:watch_id, :task, :title, :brief, :base, 'open', :created_at, :pr, :plan_root_id);
+INSERT INTO dispatch_task (watch_id, task, title, brief, base, state, created_at, pr, plan_root_id, plan_assignment_json)
+VALUES (:watch_id, :task, :title, :brief, :base, 'open', :created_at, :pr, :plan_root_id, :plan_assignment_json);
 
 -- name: allow-dispatch-task-tests!
 INSERT INTO dispatch_task_test_policy (watch_id, task) VALUES (:watch_id, :task);
@@ -2836,3 +2843,7 @@ SELECT activation_id, watch_id, outcome, finished_at FROM scout_request WHERE ac
 UNION ALL
 SELECT activation_id, watch_id, CASE WHEN retired_at IS NULL THEN 'running' ELSE 'retired' END, retired_at
 FROM trusted_refresh WHERE activation_id IS NOT NULL AND (state = 'resolving' OR retired_at IS NOT NULL);
+
+-- name: migration_0056_dispatch_task_plan_assignment#
+-- Only insert at task creation. NULL distinguishes legacy tasks from a captured empty selection.
+ALTER TABLE dispatch_task ADD COLUMN plan_assignment_json TEXT;

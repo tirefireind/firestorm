@@ -825,17 +825,20 @@ class Mending:
                 case.activation_id, "failed", now, detail=f"#{pr.number} is not this repair: {wrong}"
             )
         if pr.head_ref == case.branch:
-            self._register_repair_pr(pr)
+            self._register_repair_pr(case, pr)
         return await self.service.close(
             case.activation_id, "opened", now, pr=pr.number, pr_url=pr.html_url, detail=repair["summary"]
         )
 
-    def _register_repair_pr(self, pr: PullRequest) -> None:
+    def _register_repair_pr(self, case: Any, pr: PullRequest) -> None:
         web, config = self.service.web_store, self.config
-        if pr.head_repo == config.repo and pr.base_repo == config.repo and not web.q.pr_owner(
-            repo=config.repo_key, pr_number=pr.number,
-        ):
-            web.register_pr_ownership(config.repo_key, pr, config.id)
+        if pr.head_repo != config.repo or pr.base_repo != config.repo:
+            return
+        if web.q.pr_owner(repo=config.repo_key, pr_number=pr.number) is None:
+            # Publish ownership and its original assignment in one claim. The task's
+            # mutable PR field is for workflow bookkeeping, not assignment provenance.
+            origin_task = case.span if config.kind == SUPERVISE else None
+            web.register_pr_ownership(config.repo_key, pr, config.id, origin_task=origin_task)
 
     def _base_of(self, case: Any) -> str:
         """The base a case's repair was to be opened against. An item source whose items name
@@ -884,7 +887,7 @@ class Mending:
             found = []
         if found:
             pr = found[-1]
-            self._register_repair_pr(pr)
+            self._register_repair_pr(case, pr)
             return await self.service.close(
                 case.activation_id,
                 "opened",

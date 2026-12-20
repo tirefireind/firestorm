@@ -867,6 +867,7 @@ def test_review_repair_watches_in_conversation_waits(rig):
                 head_ref=f"work-{pr}",
                 base_ref="trunk",
                 state=status,
+                origin_task=None,
             )
     [item] = client.get(f"/api/conversations/{job}/wakes").json()["auto_wakes"]
     assert item["kind"] == "review_repair" and item["url"].endswith("/pulls/12")

@@ -104,6 +104,14 @@ CREATE INDEX ledger_row_exemption_by_watch ON ledger_row_exemption (watch_id, re
 INSERT OR IGNORE INTO dispatch_task_slice (watch_id, task, item, row_label, base_ref)
 VALUES (:watch_id, :task, :item, :row_label, :base_ref);
 
+-- name: assigned-task-slice
+-- This is the original reservation, including after the task closes or is superseded.
+SELECT item, row_label
+FROM dispatch_task_slice
+WHERE watch_id = :watch_id AND task = :task
+ORDER BY item, row_label
+LIMIT :row_limit;
+
 -- name: open-task-slices
 SELECT
     s.watch_id,
