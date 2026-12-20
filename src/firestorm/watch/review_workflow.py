@@ -19,7 +19,8 @@ from firestorm.bundles.binding import actor_settings, apply_param_values
 from firestorm.bundles.manifest import Bundle, BundleError, read
 from firestorm.bundles.prompt_fragments import packaged_fragments
 from firestorm.bundles.review_report import ACCEPTANCE_ACTOR, validate_acceptance_report
-from firestorm.bundles.runtime import FlowError, FlowHost, record
+from firestorm.bundles.runtime import FlowError as RuleError
+from firestorm.bundles.runtime import FlowHost, actor_requests, record
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
 from firestorm.pr_events import revision
@@ -98,9 +99,9 @@ class ReviewFlow:
         key = self.host.call(self.target["key"], item) if self.target.get("key") else f"{pr.number}@{pr.head_sha}"
         group = self.host.call(self.target["supersedes"], item) if self.target.get("supersedes") else None
         if not isinstance(key, str) or not key.strip() or len(key) > 512:
-            raise FlowError("a flow key must return a nonempty string up to 512 characters")
+            raise RuleError("a flow key must return a nonempty string up to 512 characters")
         if group is not None and (not isinstance(group, str) or not group.strip() or len(group) > 512):
-            raise FlowError("a flow supersession group must return a nonempty string up to 512 characters")
+            raise RuleError("a flow supersession group must return a nonempty string up to 512 characters")
         # Opting in requires a separate run even if a technical-only run already owns the snapshot.
         if _requires_acceptance(self.attrs):
             key = f"acceptance:{_digest(key)}"
@@ -115,6 +116,56 @@ class ReviewFlow:
 
     def replay_attrs(self) -> dict[str, Any]:
         return (self.attrs.get("workflow_options") or {}) if self.host.legacy else self.attrs
+
+    def plan(self, event: dict[str, Any], settled: dict[str, Any]) -> dict[str, Any]:
+        ref = self.host.implementation
+        if not isinstance(ref, dict) or ref.get("kind") != "graph_ref":
+            return self.host.replay(event, self.replay_attrs(), settled, resources=event.get("resources"))
+
+        # The roster and patch come from the admission pin. The host, not the graph,
+        # owns the durable wait and only supplies results for the offered futures.
+        roster = self.attrs.get("workflow_options") or record(reviewers=[])
+        args = (event["change"]["patch"], roster)
+        offered, path = self.host.evaluate(ref, "offer", *args, {})
+        if not isinstance(offered, list):
+            raise RuleError("a pull workflow offer must return a list of actor requests")
+        actors = {}
+        graph = self.host.graph(ref)
+
+        def effect_inputs(node: str, effect: str) -> set[str]:
+            try:
+                return set(graph.resolve_handoff(node, effect, effect).signature.inputs)
+            except ValueError as exc:
+                raise RuleError(str(exc)) from exc
+
+        if offered:
+            fields = effect_inputs(path[-1], "spawn_actor")
+            for request in offered:
+                if not isinstance(request, dict) or request.keys() != fields:
+                    raise RuleError("a pull workflow offer must match the spawn_actor signature")
+                key = request["key"]
+                if not isinstance(key, str) or key in actors:
+                    raise RuleError(f"invalid or repeated actor future: {key!r}")
+                actors[key] = {name: value for name, value in request.items() if name != "key"}
+        actors = actor_requests(actors)
+        plan = {
+            "actors": actors,
+            "publications": [],
+            "completions": [],
+            "suspended": bool(actors.keys() - settled.keys()),
+        }
+        if not plan["suspended"]:
+            publication, path = self.host.evaluate(ref, "aggregate", *args, {key: settled[key] for key in actors})
+            # This binds even record-only settlement to the publication runner; it grants no forge write.
+            fields = effect_inputs(path[-1], "post")
+            if (
+                not isinstance(publication, dict)
+                or publication.keys() != fields
+                or type(publication["publish"]) is not bool
+            ):
+                raise RuleError("a pull workflow aggregate must return a publication plan")
+            plan["publications"].append(publication)
+        return plan
 
     @property
     def report_protocol(self) -> str:
@@ -136,9 +187,9 @@ class ReviewWorkflow:
         try:
             bundle = read(path)
         except (BundleError, OSError) as exc:
-            raise FlowError(f"cannot load the pinned flow bundle {manifest_id}: {exc}") from exc
+            raise RuleError(f"cannot load the pinned flow bundle {manifest_id}: {exc}") from exc
         if bundle.manifest_id != manifest_id:
-            raise FlowError("pinned flow bundle does not match its recorded revision")
+            raise RuleError("pinned flow bundle does not match its recorded revision")
         name = self.review.config.id
         target = next(
             (flow for flowset in bundle.manifest["flowsets"] for flow in flowset["flows"] if flow["name"] == name),
@@ -146,7 +197,7 @@ class ReviewWorkflow:
         )
         implementation = target and (target["attr"].get("workflow") or target.get("implementation"))
         if not implementation:
-            raise FlowError(f"bundle {manifest_id} does not declare a pull flow for {name}")
+            raise RuleError(f"bundle {manifest_id} does not declare a pull flow for {name}")
         self._prepared = ReviewFlow(bundle, target, FlowHost(bundle, implementation))
         return self._prepared
 
@@ -159,7 +210,7 @@ class ReviewWorkflow:
         try:
             apply_param_values(target, flow.bundle.manifest.get("params", {}), values)
         except (KeyError, TypeError, ValueError) as exc:
-            raise FlowError(f"invalid parameter snapshot for {manifest_id}: {exc}") from exc
+            raise RuleError(f"invalid parameter snapshot for {manifest_id}: {exc}") from exc
         return replace(flow, target=target)
 
     def _merge_snapshot_matches(self, pr: PullRequest, run: Any) -> bool:
@@ -205,7 +256,7 @@ class ReviewWorkflow:
             return True
         try:
             return self._identity_matches(pr, run, event)
-        except FlowError:
+        except RuleError:
             # The stored run owns this snapshot for scheduling, but publication must prove identity.
             return True
 
@@ -497,7 +548,7 @@ class ReviewWorkflow:
                 assignment = review.acceptance_assignment(pr)
                 if assignment:
                     clarification = self._clarification(pr, assignment["owner_job_id"])
-        except FlowError as exc:
+        except RuleError as exc:
             error = str(exc)
         event = {
             "change": self._change(pr, fetched, manifest_id, legacy=legacy),
@@ -548,7 +599,7 @@ class ReviewWorkflow:
         with self.review.cases.db:
             self.review.cases.q.finish_workflow_run(id=run_id, state=state, result_json=json.dumps(result))
 
-    def fail(self, run_id: str, pr: int, error: FlowError) -> None:
+    def fail(self, run_id: str, pr: int, error: RuleError) -> None:
         detail = str(error)
         self._finish(run_id, "failed", {"error": detail})
         self.review.cases.note(self.review.config.id, pr, f"flow failed: {detail}"[:300])
@@ -595,7 +646,7 @@ class ReviewWorkflow:
                 return []
         try:
             return self._requests(run, pr, args, now, admit_new=admit_new)
-        except FlowError as exc:
+        except RuleError as exc:
             self.fail(run.id, pr.number, exc)
             return []
         except (CheckoutError, ForgejoError):
@@ -620,15 +671,14 @@ class ReviewWorkflow:
         first = {row.future_key: row for row in reversed(rows)}
         effects = {effect.future_key: effect for effect in review.cases.q.workflow_effects(run_id=run.id)}
         settled: dict[str, Any] = {}
-        attrs = binding.replay_attrs()
         declared_actors = {_digest(actor) for actor in _declared_actors(binding.attrs)}
         for _ in range(33):  # Each synchronous replay must settle one of the 32 possible futures.
-            plan = binding.host.replay(event, attrs, settled, resources=event.get("resources"))
+            plan = binding.plan(event, settled)
             offers, timestamp, fingerprints = [], len(settled), {}
             next_wakeups = [now + _REPLAY_BACKSTOP]
             for key, request in plan["actors"].items():
                 if _digest(request["actor"]) not in declared_actors:
-                    raise FlowError(f"actor future {key} must select an actor bundle declared on the target")
+                    raise RuleError(f"actor future {key} must select an actor bundle declared on the target")
                 if request["actor"]["name"] == ACCEPTANCE_ACTOR and not event.get("acceptance_assignment"):
                     # Nothing from the PR can substitute for an immutable task. Do not spend a slot guessing.
                     settled[key] = {"state": "reported", "report": {
@@ -648,7 +698,7 @@ class ReviewWorkflow:
                         and row.request_hash == _digest({name: request[name] for name in ("actor", "inputs")})
                     )
                 ):
-                    raise FlowError(f"flow reused actor future {key} with different inputs")
+                    raise RuleError(f"flow reused actor future {key} with different inputs")
                 if effect is None:
                     if row is None:
                         # A proposed future has no deadline until the sweep selects its offer.
@@ -660,14 +710,14 @@ class ReviewWorkflow:
                     self._start_effect(run.id, key, fingerprint, expires_at)
                     effect = effects[key] = review.cases.q.workflow_effect(run_id=run.id, future_key=key)
                 if effect.request_hash != fingerprint:
-                    raise FlowError(f"flow reused actor future {key} with different inputs")
+                    raise RuleError(f"flow reused actor future {key} with different inputs")
                 expires_at = datetime.fromisoformat(effect.expires_at)
                 if key in settled:
                     continue
                 if row and row.state == "reported":
                     submitted = review.result(row.activation_id)
                     if not submitted or not isinstance(submitted.get("report"), dict):
-                        raise FlowError(f"settled actor future {key} has no structured report")
+                        raise RuleError(f"settled actor future {key} has no structured report")
                     settled[key] = {"state": "reported", "report": submitted["report"]}
                     continue
                 if now >= expires_at:
@@ -694,9 +744,9 @@ class ReviewWorkflow:
             if len(settled) == timestamp:
                 break
         else:
-            raise FlowError("flow exceeded its synchronous replay limit")
+            raise RuleError("flow exceeded its synchronous replay limit")
         if set(effects) - plan["actors"].keys():
-            raise FlowError("flow replay omitted a previously declared actor future")
+            raise RuleError("flow replay omitted a previously declared actor future")
 
         if plan["completions"]:
             [value] = plan["completions"]
@@ -756,7 +806,7 @@ class ReviewWorkflow:
         settings = actor_settings(request["actor"], binding.bundle.layers)
         template = settings["template_source"]
         if template is None:
-            raise FlowError(f"pull future {key} needs a bundled prompt")
+            raise RuleError(f"pull future {key} needs a bundled prompt")
         acceptance = request["actor"]["name"] == ACCEPTANCE_ACTOR
         context = event.get("actor_context")
         if acceptance:
@@ -800,37 +850,37 @@ class ReviewWorkflow:
         result = publication["result"]
         verdict = result.get("verdict") if isinstance(result, dict) else None
         if verdict not in ("approve", "request_changes", "no_verdict"):
-            raise FlowError("a pull flow publishes a verdict and a Markdown body")
+            raise RuleError("a pull flow publishes a verdict and a Markdown body")
         body, summary = result.get("body"), result.get("summary")
         if not isinstance(body, str) or not body.strip() or not isinstance(summary, str) or not summary.strip():
-            raise FlowError("a pull flow publishes a nonempty body and summary")
+            raise RuleError("a pull flow publishes a nonempty body and summary")
         publish = publication["publish"]
         if type(publish) is not bool and not (legacy and publish is None):
-            raise FlowError("a pull flow must declare whether its result goes to the forge")
+            raise RuleError("a pull flow must declare whether its result goes to the forge")
         acceptance = result.get("acceptance")
         event = json.loads(run.event_json)
         if acceptance is not None:
             try:
                 validate_acceptance_report(acceptance)
             except ValueError as exc:
-                raise FlowError(str(exc)) from exc
+                raise RuleError(str(exc)) from exc
             acceptance_verdict = acceptance["acceptance_verdict"]
             if acceptance_verdict in ("inconclusive", "needs_decision") and (publish or verdict != "no_verdict"):
-                raise FlowError("unresolved acceptance cannot publish a verdict")
+                raise RuleError("unresolved acceptance cannot publish a verdict")
             if acceptance_verdict == "rejected" and verdict != "request_changes":
-                raise FlowError("rejected acceptance requires changes")
+                raise RuleError("rejected acceptance requires changes")
             if acceptance_verdict != "inconclusive" and not event.get("acceptance_assignment"):
-                raise FlowError("acceptance requires a pinned original assignment")
+                raise RuleError("acceptance requires a pinned original assignment")
         limit = publication["max_body_chars"]
         if limit is None and legacy:
             limit = 59000
         if limit is not None:
             if type(limit) is not int or not 1 <= limit <= 64000:
-                raise FlowError("post max_body_chars must be between 1 and 64000")
+                raise RuleError("post max_body_chars must be between 1 and 64000")
             if len(body) > limit:
                 body = body[:limit] + "\n\nReview body truncated."
         if publish and len(body) > 64000:
-            raise FlowError("pull flow publication exceeds the forge review size limit")
+            raise RuleError("pull flow publication exceeds the forge review size limit")
         case = SimpleNamespace(
             pr=pr.number,
             head_sha=run.head_sha,
@@ -901,4 +951,4 @@ def render_actor(template: str, context: dict[str, Any], inputs: dict[str, Any],
         instructions = render(report_protocol).render(**merged)
         return instructions + render(template).render(**merged)
     except jinja2.TemplateError as exc:
-        raise FlowError(f"could not render flow actor prompt: {exc}") from exc
+        raise RuleError(f"could not render flow actor prompt: {exc}") from exc

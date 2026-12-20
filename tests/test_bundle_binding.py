@@ -733,16 +733,29 @@ def _merge_pull(number: int, **changes):
     return pull(number, **({"head_repo": PROJECT, "base_repo": PROJECT, "base_ref": INTEGRATION} | changes))
 
 
-def test_in_flight_follow_up_replays_with_an_old_turn_pin_and_a_replacement(tmp_path):
+@pytest.mark.parametrize("extra_record", [False, True])
+def test_in_flight_follow_up_replays_with_an_old_turn_pin_and_a_replacement(tmp_path, extra_record):
     rig = Rig(tmp_path)
     apply(tmp_path, tmp_path)
     path = tmp_path / "stormfile" / "Stormfile"
     current = stormfile.DEFS.joinpath("mend_turn.star").read_text()
     # A pre-execution turn can request a follow-up, but has no effect continuation entries.
-    legacy = current[:current.index("def after_ci_rerun")] + current[current.index("def burnin"):]
-    (path.parent / "legacy-mend.star").write_text(legacy.replace(
-        "    entries = [scope, after_ci_rerun, execute_follow_up, follow_up_result],\n", "",
-    ).replace("    execution = None,\n", ""))
+    legacy = current[:current.index("def after_ci_rerun")] + current[current.index("def burnin"):current.index("# The watch consumes handoffs")]
+    extra_arg = ", Extra" if extra_record else ""
+    if extra_record:
+        legacy = legacy.replace("(item, policy):", "(item, policy, extra = None):").replace(
+            "def scope(item, policy, extra = None):\n",
+            'def scope(item, policy, extra = None):\n    if not extra.enabled:\n        fail("missing third record")\n',
+        )
+    (path.parent / "legacy-mend.star").write_text(legacy.replace("    execution = None,\n", "") + f"""
+Extra = storm.record(enabled = True)
+mend_turn = storm.machine(
+    name = "mend_turn",
+    entry = scope,
+    args = [MendObservation, MendPolicy{extra_arg}],
+    decision = True,
+)
+""")
     path.write_text(path.read_text().replace(
         '    name = "cl-mend",',
         '    name = "cl-mend",\n    decisions = {"turn": storm.machine_ref(":legacy-mend.star", "mend_turn")},',
@@ -813,7 +826,9 @@ def test_in_flight_follow_up_replays_with_an_old_turn_pin_and_a_replacement(tmp_
         'return step.wait(turn = "running", reason = "wait for independent verification")',
     ))
     replacement_path = path.with_name("Replacement.Stormfile")
-    replacement_path.write_text(path.read_text().replace(":legacy-mend.star", ":replacement-mend.star"))
+    replacement_path.write_text(path.read_text().replace(
+        'storm.machine_ref(":legacy-mend.star"', 'storm.graph_ref(":replacement-mend.star"',
+    ))
     changed = replay_bundle(build_stormfile(replacement_path), tmp_path, since=NOW.isoformat())
     assert changed["replayed"] == same["replayed"] + ci["replayed"]
     [route] = [sample for sample in changed["samples"]["newly_suppressed"] if sample["phase"] == "execute_follow_up"]
@@ -823,7 +838,7 @@ def test_in_flight_follow_up_replays_with_an_old_turn_pin_and_a_replacement(tmp_
     assert watch.bound.manifest_id == original.manifest_id
 
 
-@pytest.mark.parametrize("scenario", ["wait", "dispatch", "stale", "held", "foreign"])
+@pytest.mark.parametrize("scenario", ["wait", "dispatch", "stale", "held", "foreign", "unbound", "incomplete"])
 def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario):
     rig = Rig(tmp_path)
     apply(tmp_path, tmp_path)
@@ -838,6 +853,7 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
     )
     assert rig.tick(1, service=watch)["sweep"]["error"] is None
     assert watch.bound.manifest_id == stock.manifest_id
+    assert watch.bound.turn_chart.rule_graph is not None
 
     pr = _merge_pull(31, author="claude", head_ref="arrdem/flake-1-test-flake", base_ref="trunk", base_sha=TRUNK)
     rig.forgejo.pulls[pr.number] = pr
@@ -865,6 +881,20 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
 
     source = stormfile.DEFS.joinpath("mend_turn.star").read_text()
     target = "result.pr + 1" if scenario == "foreign" else "result.pr"
+    if scenario == "incomplete":
+        source = source.replace(', "execute_follow_up",', ',').replace(
+            '        "execute_follow_up": storm.node(execute_follow_up, _Step, handoffs = {\n'
+            '            "start_follow_up": "start_follow_up",\n'
+            '            "start_restack": "start_restack",\n'
+            '        }),\n', "",
+        ).replace('        "start_follow_up": storm.effect("mend_start_follow_up"),\n', "").replace(
+            '        "start_restack": storm.effect("mend_start_restack"),\n', "",
+        )
+    if scenario != "unbound":
+        source = source.replace(
+            'handoffs = {"reobserve_turn": "reobserve_turn"}',
+            'handoffs = {"reobserve_turn": "reobserve_turn", "offer_follow_up": "offer_follow_up"}',
+        )
     (path.parent / "post-rerun.star").write_text(source.replace(
         "    if result.outcome == ",
         '    if result.outcome == "attempted" and result.sent == 0:\n'
@@ -874,13 +904,26 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
     ))
     path.write_text(path.read_text().replace(
         '    name = "cl-mend",',
-        '    name = "cl-mend",\n    decisions = {"turn": storm.machine_ref(":post-rerun.star", "mend_turn")},',
+        '    name = "cl-mend",\n    decisions = {"turn": storm.graph_ref(":post-rerun.star", "mend_turn")},',
     ))
     candidate = build_stormfile(path)
     if scenario != "wait":
         install(candidate, tmp_path, environ=SECRETS, read_1password=lambda _: True)
-    if scenario == "foreign":
-        with pytest.raises(ValueError, match="mend execution cannot change the observed pr"):
+    if scenario == "incomplete":
+        expected = "missing execution entries: execute_follow_up"
+        assert expected in watch.refresh(NOW + timedelta(seconds=2))
+        assert watch.bound.manifest_id == stock.manifest_id
+        with pytest.raises(ValueError, match=expected):
+            replay_bundle(candidate, tmp_path, since=NOW.isoformat())
+        assert not reruns and not rig.runners.launched and not rig.forgejo.labelled
+        assert not watch.store.pull_held(watch.config.repo_key, pr.number)
+        return
+    if scenario in {"foreign", "unbound"}:
+        expected = (
+            "mend execution cannot change the observed pr" if scenario == "foreign"
+            else "after_ci_rerun.offer_follow_up does not bind"
+        )
+        with pytest.raises(ValueError, match=expected):
             rig.tick(2, service=watch)
         assert watch.bound.manifest_id == candidate.manifest_id
         assert reruns == [77] and not rig.runners.launched and not rig.forgejo.labelled

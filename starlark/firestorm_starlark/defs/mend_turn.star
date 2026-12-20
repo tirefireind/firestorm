@@ -356,10 +356,38 @@ def burnin(item, policy):
         "#%d merged %dd ago and the span is still open: the repair did not hold, or burn-in is not running" % (merged.number, days),
     )
 
-mend_turn = storm.machine(
+# The watch consumes handoffs only after checking the captured observations and
+# the live forge/activation fences. A graph evaluation itself never runs them.
+_Step = storm.provider("dict")
+mend_turn = storm.rule(
     name = "mend_turn",
-    entry = scope,
-    entries = [scope, after_ci_rerun, execute_follow_up, follow_up_result],
-    args = [MendObservation, MendPolicy],
+    entry = "scope",
+    entries = ["scope", "after_ci_rerun", "execute_follow_up", "follow_up_result"],
+    arguments = [storm.provider(record = p) for p in [MendObservation, MendPolicy]],
+    graph = {
+        "scope": storm.node(scope, _Step, next = ["open"], handoffs = {"observe_repairs": "observe_repairs"}),
+        "open": storm.node(open, _Step, next = ["rebase", "review", "burnin", "mender"]),
+        "rebase": storm.node(rebase, _Step, handoffs = {"offer_follow_up": "offer_follow_up"}),
+        "review": storm.node(review, _Step, next = ["follow_up", "rebase", "ci_triage"]),
+        "burnin": storm.node(burnin, _Step),
+        "mender": storm.node(mender, _Step, handoffs = {"offer_repair": "offer_repair"}),
+        "follow_up": storm.node(follow_up, _Step, handoffs = {"offer_follow_up": "offer_follow_up"}),
+        "ci_triage": storm.node(ci_triage, _Step, handoffs = {"inspect_ci": "inspect_ci", "rerun_ci": "rerun_ci"}),
+        "after_ci_rerun": storm.node(after_ci_rerun, _Step, handoffs = {"reobserve_turn": "reobserve_turn"}),
+        "execute_follow_up": storm.node(execute_follow_up, _Step, handoffs = {
+            "start_follow_up": "start_follow_up",
+            "start_restack": "start_restack",
+        }),
+        "follow_up_result": storm.node(follow_up_result, _Step, handoffs = {"close_follow_up": "close_follow_up"}),
+        "observe_repairs": storm.effect("mend_observe_repairs"),
+        "offer_repair": storm.effect("mend_offer_repair"),
+        "offer_follow_up": storm.effect("mend_offer_follow_up"),
+        "inspect_ci": storm.effect("mend_inspect_ci"),
+        "rerun_ci": storm.effect("mend_rerun_ci"),
+        "reobserve_turn": storm.effect("mend_reobserve_turn"),
+        "start_follow_up": storm.effect("mend_start_follow_up"),
+        "start_restack": storm.effect("mend_start_restack"),
+        "close_follow_up": storm.effect("mend_close_follow_up"),
+    },
     decision = True,
 )

@@ -90,6 +90,7 @@ A rule with `graph = {name: node, ...}` defines a program rather than a target c
 - The stock follow rule in `defs/supervision.star` selects a graph node by phase. Effectful phases return a result and an ordered set of requested actions, resolved against that node's handoffs before the bound watch acts. The journal records the selected bindings and pinned graph path; shadow replay compares the requests without running them. The working-branch merge handoff does not grant protected landing authority.
 - The bundle builder follows declared edges from the applied target and rejects undeclared nodes, cycles, dead nodes and unregistered effects. Reachability is conservative where a Starlark function decides the branch; known selector inputs can narrow the analysis. It neither fetches facts nor grants permissions.
 - Set `decision = True` for a `step.*` decision with the same traced results and observation records as saved charts.
+- The stock mend turn (`defs/mend_turn.star`) exposes `scope`, `after_ci_rerun`, `execute_follow_up`, and `follow_up_result`. Its handoffs describe the work the watch may request; live dispatch still checks the observed pull and head, holds, and CI reservations. Shadow replay validates those same declarations against recorded observations and never executes them. Typed mend pins must expose all three execution entries. Saved machine pins keep their own decisions and use the historical execution policy only for missing continuation entries.
 - `watchdog_minion` pins score, priority-stall, cooldown, wake and severity separately. A typed wake that returns fresh causes for a configured auditor must declare an `audit` handoff to `spawn_actor` on its final node. This is only a request: sample and finding receipts, durable handoff queuing, and auditor admission remain host-owned. Saved function slots keep their positional arguments, and each omitted slot uses its installed graph.
 
 ### Durable timer graphs
@@ -101,7 +102,7 @@ The installed consultation rule (`defs/consultation.star`) selects by stored sta
 
 ## Trampolined state machines (`storm.machine`, `storm.record`, `step.*`)
 
-Other charts (such as `defs/mend_turn.star`) and saved review pins can use ordinary Starlark state functions without explicit edge tables:
+Historical machine pins can use ordinary Starlark state functions without explicit edge tables:
 
 - **States are functions:** Each phase is `def <state>(...):`.
 - **Transitions are function returns:** Returning another state function jumps on a bounded 64-step trampoline with zero call-stack growth.

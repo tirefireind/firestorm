@@ -26,11 +26,23 @@ OUT_OF_SCOPE, SETTLING, REVIEW, BURNIN, MENDER, AUTHOR, DIRECTOR = (
 )
 FAILING = ("failure", "error")
 CONFLICT, CHANGES, CI, REBASE = "conflict", "changes_requested", "ci_failing", "rebase"
+EXECUTION_ENTRIES = frozenset({"after_ci_rerun", "execute_follow_up", "follow_up_result"})
 
 
 @cache
 def _mend_chart() -> StateChart:
     return StateChart.from_defs("mend_turn.star")
+
+
+def bind_mend_turn(chart: StateChart | None) -> StateChart:
+    """Use the installed graph only when the watch has no saved turn pin."""
+    chart = chart or _mend_chart()
+    if chart.rule_graph is not None:
+        if chart.arity != 2:
+            raise ValueError("a mend turn graph requires observations and policy")
+        if missing := EXECUTION_ENTRIES.difference(chart.entries):
+            raise ValueError(f"a mend turn graph is missing execution entries: {', '.join(sorted(missing))}")
+    return chart
 
 
 MEND_BRANCH_PREFIX = "firestorm/flake-"
@@ -223,15 +235,13 @@ def _pull(pr: RepairPull, span: Span, now: datetime, policy: MendPolicy) -> dict
     }
 
 
-def _visible_hold(result: dict) -> bool:
-    visible_hold = result.get("visible_hold", False)
-    if type(visible_hold) is not bool:
+def _validate_result(result: dict) -> None:
+    validate_turn_result(result)
+    if type(result.get("visible_hold", False)) is not bool:
         raise ValueError("invalid mend decision: visible_hold must be bool")
-    return visible_hold
 
 
 def _decision(chart: StateChart, result: dict) -> MendDecision:
-    validate_turn_result(result)
     return MendDecision(
         result["turn"],
         result["reason"],
@@ -240,9 +250,39 @@ def _decision(chart: StateChart, result: dict) -> MendDecision:
         needs=tuple(result.get("needs", ())),
         requested_rebase=result.get("requested_rebase", False),
         action=result.get("action", ""),
-        visible_hold=_visible_hold(result),
+        visible_hold=result.get("visible_hold", False),
         trace=chart.trace(result),
     )
+
+
+def _require_handoff(chart: StateChart, result: dict, action: str) -> None:
+    if chart.rule_graph is not None:
+        # Resolve the declaration, never an executor or a grant. Live callers
+        # still revalidate the witnesses before acting; replay stops here.
+        chart.rule_graph.resolve_handoff(result["visited_state"], action, f"mend_{action}")
+
+
+def evaluate_turn(
+    chart: StateChart, item: dict, policy: dict, *saved_args: dict, start: str | None = None,
+) -> dict:
+    """Settle and validate a scope/turn decision without observing or mutating the host."""
+    # Saved machines can declare additional defaulted records. A typed replacement
+    # only takes the two inputs it would receive live.
+    args = saved_args if chart.rule_graph is None else ()
+    result = chart.decide(item, policy, *args, start=start)
+    action = result.get("action", "")
+    if item.get("scope_only") and action == "observe":
+        _require_handoff(chart, result, "observe_repairs")
+        return result
+    _validate_result(result)
+    if chart.rule_graph is not None:
+        if action and (action not in {"inspect_ci", "rerun_ci"} or result["dispatch"]):
+            raise ValueError(f"invalid mend turn action: {action!r}")
+        if result["dispatch"]:
+            action = "offer_follow_up" if result.get("pr") is not None else "offer_repair"
+        if action:
+            _require_handoff(chart, result, action)
+    return result
 
 
 def scope(
@@ -250,8 +290,8 @@ def scope(
     observe: Callable[[DecisionTrace], None] | None = None,
 ) -> MendDecision | None:
     """Check chart scope before fetching pull requests for the span."""
-    chart = chart or _mend_chart()
-    result = chart.decide({**_span(span, None, policy), "scope_only": True}, _policy(policy))
+    chart = bind_mend_turn(chart)
+    result = evaluate_turn(chart, {**_span(span, None, policy), "scope_only": True}, _policy(policy))
     decision = None if result.get("action") == "observe" else _decision(chart, result)
     if observe is not None:
         observe(chart.trace(result))
@@ -268,8 +308,9 @@ def decide(
     pending_rebase: PendingRebase | None = None,
     chart: StateChart | None = None,
 ) -> MendDecision:
-    chart = chart or _mend_chart()
-    result = chart.decide(
+    chart = bind_mend_turn(chart)
+    result = evaluate_turn(
+        chart,
         {
             **_span(span, now, policy),
             "pulls": [_pull(pr, span, now, policy) for pr in pulls],
@@ -282,7 +323,6 @@ def decide(
     return replace(decision, head_sha=next((pr.head_sha for pr in pulls if pr.number == decision.pr), ""))
 
 
-EXECUTION_ENTRIES = frozenset({"after_ci_rerun", "execute_follow_up", "follow_up_result"})
 _LEGACY_EXECUTION = "mend_execution_v1.star"
 _LEGACY_EXECUTION_DIGEST = "sha256:46d0dd65af950ef67ae4adea91abe84df243c83d898ac8817b2dacaef259b016"
 
@@ -297,8 +337,7 @@ def _legacy_execution_chart() -> StateChart:
 
 def _validate_execution(entry: str, facts: dict, result: dict) -> None:
     """An execution exit can act only on the pull/head it observed."""
-    validate_turn_result(result)
-    _visible_hold(result)
+    _validate_result(result)
     for key in ("pr", "head_sha"):
         if key in result and (type(result[key]) is not type(facts[key]) or result[key] != facts[key]):
             raise ValueError(f"mend execution cannot change the observed {key}")
@@ -321,12 +360,27 @@ def _validate_execution(entry: str, facts: dict, result: dict) -> None:
 
 
 def evaluate_execution(
-    entry: str, item: dict, policy: dict, *, chart: StateChart | None,
+    entry: str, item: dict, policy: dict, *saved_args: dict, chart: StateChart | None,
 ) -> tuple[StateChart, dict]:
     """Resolve and validate the same execution entry in live dispatch and bundle replay."""
-    execution = chart if chart is not None and entry in chart.entries else _legacy_execution_chart()
-    result = execution.decide(item, policy, start=entry)
+    if entry not in EXECUTION_ENTRIES:
+        raise ValueError(f"unknown mend execution entry: {entry}")
+    chart = bind_mend_turn(chart)
+    if entry in chart.entries:
+        execution = chart
+        args = saved_args if chart.rule_graph is None else ()
+    else:
+        # Only historical machines can get here; the fallback has its own two-input contract.
+        execution = _legacy_execution_chart()
+        args = ()
+    result = execution.decide(item, policy, *args, start=entry)
     _validate_execution(entry, item["execution"], result)
+    action = result.get("action", "")
+    if entry == "after_ci_rerun" and result["dispatch"]:
+        # The scheduler still needs to admit this follow-up before it starts.
+        action = "offer_follow_up"
+    if action:
+        _require_handoff(execution, result, action)
     return execution, result
 
 
