@@ -16,7 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from firestorm.bundles.manifest import Bundle
-from firestorm.bundles.reconcile import project_clone_id, reconcile_status
+from firestorm.bundles.reconcile import project_clone_id, read_reconcile_state
 from firestorm.bundles.webhooks import WebhookBinding, find_webhook, read_pinned_bundle
 from firestorm.watch import commands
 from firestorm.watch.config import resolve_credential
@@ -39,12 +39,12 @@ def _event_headers(headers: Headers) -> dict[str, str]:
 
 
 def _reconciled_bundle(instance: Path, project: dict[str, Any]) -> Bundle | None:
-    """Read this project's trusted snapshot, never a globally named active flowset pointer."""
+    """Read this project's trusted snapshot, never a globally named active deployment pointer."""
     if project.get("error") or not project.get("stormfile_path"):
         return None
-    state = reconcile_status(instance).get(project["name"], {})
+    state = read_reconcile_state(instance).get(project["name"])
     if (
-        not isinstance(state, dict)
+        state is None
         or state.get("status") != "installed"
         or state.get("stormfile_path") != project["stormfile_path"]
         or state.get("forge") != project["forge"].rstrip("/")

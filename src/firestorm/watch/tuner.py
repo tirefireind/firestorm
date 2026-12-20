@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from firestorm.activity import WORKING_PHASES
 from firestorm.bundles.personas import SEARCH
-from firestorm.bundles.reconcile import reconcile_status
+from firestorm.bundles.reconcile import read_reconcile_state
 from firestorm.instance import CLASSES, InstancePolicy
 from firestorm.storms import DONE, HELD
 
@@ -167,7 +167,7 @@ def observe_slots(
     instance_root: Path, store: Store, services: dict[str, WatchService], scheduler: Scheduler, now: datetime
 ) -> Iterable[Observation]:
     """Read the scheduler's latest cycle and the actual bound Stormfile, never one from a work branch."""
-    reconciled = reconcile_status(instance_root)
+    reconciled = read_reconcile_state(instance_root)
     telemetry = None
     for job_id, service in sorted(services.items()):
         bound = service.bound
