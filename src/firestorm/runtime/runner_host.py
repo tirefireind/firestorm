@@ -50,6 +50,11 @@ from firestorm.transcript import TranscriptStore
 MAX_COMMAND_BYTES = 24 << 20
 MAX_DRIVER_COMMAND_BYTES = 16 << 20
 MAX_TAIL_BATCH = 512
+MAX_QUEUED_PROMPTS = 50  # what a page draws of Pi's queue; a director does not queue more by hand
+# A held prompt's preview: its start, enough to show it and to know its echo by. All of them together stay well inside
+# the 64 KiB line RunnerClient reads a snapshot from, however long the messages are.
+QUEUED_PREVIEW_CHARS = 1000
+QUEUED_PREVIEW_BYTES = 16 << 10
 UNPROMPTED_TIMEOUT_SECONDS = 300
 HARD_DEADLINE_GRACE_SECONDS = 120
 IDLE_COMPACTION_SECONDS = 300
@@ -273,6 +278,72 @@ def _saved_transcript_cwd(transcript: Path, session_id: str) -> str | None:
     return cwd if isinstance(cwd, str) else None
 
 
+QueueEntry = tuple[str | None, str]  # a held prompt's send key (if the runner sent it) and its text
+
+
+def _queue_entries(
+    event: dict[str, Any], steered: dict[str, str], held: dict[str, list[QueueEntry]]
+) -> dict[str, list[QueueEntry]]:
+    """What a queue_update says Pi holds, by queue (steering, followUp), oldest first, each prompt with its send key.
+
+    A key stays with its send while Pi holds it. Pi takes each queue from its front, so the prompts still held are the
+    end of what was held, keys and all; only prompts added since are matched, by their exact text, to the sends the
+    runner steered Pi with and that it does not already hold, the oldest such send first. Two sends alike stay apart:
+    when Pi takes the first, the second keeps its own key. Firestorm's own notices are not anyone's message.
+    """
+    queues: dict[str, list[QueueEntry]] = {}
+    taken = {send for entries in held.values() for send, _ in entries if send is not None}
+    for kind in ("steering", "followUp"):
+        queued = event.get(kind)
+        texts = [
+            text
+            for text in (queued if isinstance(queued, list) else ())
+            if isinstance(text, str) and not text.startswith("/firestorm-notice ")
+        ]
+        before = held.get(kind, [])
+        kept = next(
+            (
+                before[drop:]
+                for drop in range(len(before) + 1)
+                if [t for _, t in before[drop:]] == texts[: len(before) - drop]
+            ),
+            [],
+        )
+        entries = list(kept)
+        still = {send for send, _ in kept if send is not None}
+        for text in texts[len(kept) :]:
+            # Not a send held before (kept, in the other queue, or taken by Pi), nor one matched just now.
+            send = next((k for k, sent in steered.items() if sent == text and k not in taken and k not in still), None)
+            if send is not None:
+                still.add(send)
+            entries.append((send, text))
+        queues[kind] = entries
+    return queues
+
+
+def _queued_prompts(entries: list[QueueEntry]) -> list[dict[str, Any]]:
+    """Previews of Pi's held prompts, oldest first, as their senders wrote them, each with its send's key.
+
+    An attachment's delivery marker gives way to the text that was typed. Each preview is the prompt's start
+    (QUEUED_PREVIEW_CHARS), and the previews stop before their JSON passes QUEUED_PREVIEW_BYTES, so a pasted log held
+    for the next turn cannot push the control snapshot past the line its client reads.
+    """
+    previews: list[dict[str, Any]] = []
+    spent = 0
+    for send, text in entries:
+        visible = matched[0] if (matched := attached_prompt(text)) else text
+        preview = {
+            "key": send,
+            "text": visible[:QUEUED_PREVIEW_CHARS],
+            "truncated": len(visible) > QUEUED_PREVIEW_CHARS,
+        }
+        spent += len(json.dumps(preview))
+        if spent > QUEUED_PREVIEW_BYTES or len(previews) == MAX_QUEUED_PROMPTS:
+            return previews
+        previews.append(preview)
+    return previews
+
+
 class RunnerHost:
     """Own one Pi child, journal its events, and expose separate local APIs."""
 
@@ -477,6 +548,14 @@ class RunnerHost:
         self._stop_command_id: str | None = None
         self._interrupt: dict[str, str] | None = None
         self._active_tools: dict[str, str] = {}
+        # What Pi holds for the agent's next turn (its steering and follow-up queues), as each prompt's visible text:
+        # sent and accepted, but not yet logged, so a page opened now draws them as its pending sends.
+        self._pi_queue: list[dict[str, Any]] = []
+        # The text each steered send gave Pi, by its key, while it may be in Pi's queue; and the keys Pi holds now. A
+        # page settles a held send when its key leaves the queue (the pi_queue events), however its echo is projected.
+        self._steered: dict[str, str] = {}
+        self._pi_queue_keys: list[str] = []
+        self._pi_held: dict[str, list[QueueEntry]] = {}  # Pi's queues as last reported, each prompt with its send key
         self._tool_watchdogs: dict[str, asyncio.Task[None]] = {}
         self._tool_cancel_lock = asyncio.Lock()
         self._last_settled_sequence = 0
@@ -905,6 +984,16 @@ class RunnerHost:
             os.chmod(path, 0o600)
         self._arm_idle_compaction()
 
+    def _held(self, sends: Any) -> None:
+        """Record the sends Pi holds now, when they change: a page settles a held send as its key leaves them."""
+        keys = list(sends)
+        if keys == self._pi_queue_keys:
+            return
+        for gone in set(self._pi_queue_keys) - set(keys):
+            self._steered.pop(gone, None)
+        self._pi_queue_keys = keys
+        self.journal.append({"type": "pi_queue", "command_ids": keys}, durable=True)
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "activation_id": self.activation_id,
@@ -917,6 +1006,7 @@ class RunnerHost:
             "tool_timeouts": self.tool_timeouts,
             "chat_model": pi_chat_model(self._state),
             "compact_at_tokens": self.compact_at_tokens,
+            "queued_prompts": list(self._pi_queue),
         }
 
     def driver_summary(self) -> dict[str, Any]:
@@ -1284,6 +1374,13 @@ class RunnerHost:
             self._summary["settled_model_error_sequence"] = failed_at
             if failed_at is not None:
                 event["model_error_sequence"] = failed_at
+            # Pi's queues are not drained by settling: an aborted turn (a cancelled tool) can settle with steering
+            # still held. Only Pi's own queue_update (a dequeue, or clear_queue) lets a held send go.
+        elif event_type == "queue_update":
+            self._pi_held = _queue_entries(event, self._steered, self._pi_held)
+            entries = [entry for kind in ("steering", "followUp") for entry in self._pi_held.get(kind, [])]
+            self._pi_queue = _queued_prompts(entries)
+            self._held(send for send, _ in entries if send is not None)
         elif (
             event_type == "message_end"
             and isinstance(event.get("message"), dict)
@@ -1886,6 +1983,11 @@ class RunnerHost:
                 fields["images"] = images
             if source == "driver":
                 self._initial_in_flight = True
+            if kind == "steer":
+                # Pi holds a steer until the agent's next turn, by its text: its key is known by that text.
+                self._steered[command_id] = fields["message"]
+                while len(self._steered) > MAX_QUEUED_PROMPTS:
+                    self._steered.pop(next(iter(self._steered)))
             response = await self.rpc.command(
                 kind, request_id=command_id, **({"expires_at": expires_at} if expires_at is not None else {}), **fields
             )

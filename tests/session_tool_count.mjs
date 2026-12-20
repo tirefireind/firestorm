@@ -186,7 +186,11 @@ const sendThroughHost = {
       ...options, sleep: async () => { const edit = betweenSends; betweenSends = null; edit?.(); },
     }),
 };
-const paneScript = script.replace(/await import\('\/app\/slash_complete\.js\?v=[^']*'\)/, 'sendThroughHost');
+// Where the transcript ended as the page read Pi's queue: the harness moves it, as a page opened at an earlier entry
+// would have it, to replay messages logged before it.
+window.heldAfterForTest = {};
+const paneScript = script.replace(/await import\('\/app\/slash_complete\.js\?v=[^']*'\)/, 'sendThroughHost')
+  .replace(/const heldAfter=(\{[^;]*\});/, 'const heldAfter=Object.assign(window.heldAfterForTest,$1);');
 assert.notEqual(paneScript, script, 'the pane sends through slash_complete.js');
 new Function(
   'document', 'window', 'location', 'liveFeed', 'requestAnimationFrame', 'setTimeout', 'setInterval', 'fetch', 'localStorage',
@@ -234,6 +238,14 @@ const runs = () => log.children.filter(el => el.classList.contains('tool-run'));
 // A run's line stands at the start of its run; the entry that ended the run follows the run's calls.
 const afterRun = marker => { let node = marker.nextElementSibling; while (node?.classList.contains('event-status')) node = node.nextElementSibling; return node; };
 const runLabels = () => runs().map(el => el.children[0].textContent);
+// Messages Pi held when the page opened (sent before it, for the agent's next turn) are drawn as sent: a long paste as
+// its start and an ellipsis.
+const pendingSends = get('pending-sends');
+const [paste, held] = pendingSends.children;
+assert.equal(pendingSends.children.length, 2);
+assert.equal(held.querySelector('.pending-label').textContent, 'Sent');
+assert.equal(held.children[1].textContent, 'Held from before the reload.');
+assert.equal(paste.children[1].textContent, 'E   assert response.status == 200…');
 assert.deepEqual(runLabels(), ['Ran 1 command']);
 assert.ok(afterRun(runs()[0]).classList.contains('msg-assistant'));
 assert.ok(log.classList.contains('count-tools'), 'only Count mode shows the runs');
@@ -369,9 +381,13 @@ count.listeners.toggle();
 expectCount(null);
 changeMode('shown');
 send({type: 'tool_execution_start', toolCallId: 'hidden-by-message'});
+// A send from another tab, prompted now, and a user message that is not the held message's echo: the held ghost stays,
+// and that message settles the other tab's prompt, not the held message's.
+send({type: 'owner_message', command_id: 'other-tab', role: 'user', message: 'From another tab.'});
 send({type: 'message_end', message: {role: 'user', content:
   '[storm](/jobs/other) [this console](https://firestorm.test/jobs/other) [docs](https://docs.example.com/) [example](http://example.com/)'
 }});
+assert.equal(pendingSends.children.length, 2, 'a message that is not their echo leaves the held ghosts');
 const links = log.children.find(el => el.classList.contains('msg-user')).querySelector('.content').children;
 assert.deepEqual(links.map(a => [a.href, a.target, a.rel]), [
   ['https://firestorm.test/jobs/other', undefined, undefined],
@@ -383,6 +399,24 @@ assert.ok(links.every(link => link.listeners.click === undefined));
 changeMode('count');
 expectCount(/^Running Tool · \d+s$/); // Its run ended at the message; the call still runs.
 assert.deepEqual(runLabels(), ['Ran 1 command', 'Ran 4 commands', 'Ran 1 command', 'Ran 2 commands', 'Ran 1 command'], 'every mode counts runs');
+// The paste, held with its send's key, follows Pi's queue alone. An echo that merely starts like it is not its receipt;
+// a queue change older than the snapshot (a page opened at an earlier entry replays it) does not touch it; while a newer
+// one still lists its key it stays, and when one does not, it is taken up, whatever its own echo looks like.
+send({type: 'message_end', message: {role: 'user', content: 'E   assert response.status == 200 was the only failure'}});
+assert.ok(pendingSends.children.includes(paste), 'an echo that only starts like it leaves it');
+send({type: 'pi_queue', command_ids: [], runner_sequence: 99});
+assert.ok(pendingSends.children.includes(paste), 'an older queue change leaves it');
+send({type: 'pi_queue', command_ids: ['held-paste'], runner_sequence: 101});
+assert.ok(pendingSends.children.includes(paste), 'still held');
+send({type: 'pi_queue', command_ids: [], runner_sequence: 102});
+assert.deepEqual(pendingSends.children, [held], 'taken up: its key left the queue');
+// A page opened at an earlier entry catches up through messages logged before it read Pi's queue: one with the held
+// message's text is an older send, not its echo, and leaves the ghost. Its own echo, logged after, settles it.
+window.heldAfterForTest.seq = seq + 1;
+send({type: 'message_end', message: {role: 'user', content: 'Held from before the reload.'}});
+assert.equal(pendingSends.children.length, 1, 'catching up from before the queue was read leaves the held ghost');
+send({type: 'message_end', message: {role: 'user', content: 'Held from before the reload.'}});
+assert.equal(pendingSends.children.length, 0, 'its own echo, logged after, settles it');
 
 const earlier = get('load-earlier');
 assert.equal(earlier.hidden, false);
@@ -529,7 +563,6 @@ assert.deepEqual(tray.children.map(el => el.className), ['file-chip', 'selected-
 
 // An attachment-only send: its ghost is keyed by the send's idempotency key, and Pi's copy of that
 // prompt settles it though it has no text to match. A prompt Pi refused holds no message's place.
-const pendingSends = get('pending-sends');
 get('reply').value = '';
 await composer.listeners.submit({preventDefault() {}});
 assert.equal(posted.length, 1);
