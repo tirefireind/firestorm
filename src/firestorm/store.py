@@ -60,7 +60,7 @@ from firestorm.transcript import TranscriptStore
 from firestorm.watch.config import DIRECTOR_MCP_OWNER, SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
 from firestorm.watch.review_refinement import Refinement, blocking_coverage
 from firestorm.watch.review_subjects import review_subjects
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 
 
 def conversation_url(job_id: str, session_id: str, question_id: str | None = None, event: int | None = None) -> str:
@@ -5166,7 +5166,7 @@ class Store:
 
     def register_conversation(self, conversation_id: str, title: str, mode: str, source: str) -> None:
         """Register stable navigation and dispatch ownership together, before admission."""
-        workflow = OrchestrationWorkflow()
+        workflow = SavedGraph()
         workflow.load(source=source)
         _, definition, defaults = self._source_definition(workflow)
         self.register_conversation_config(
@@ -5214,7 +5214,7 @@ class Store:
 
     def import_storm_configuration(self, job_id: str, bundle: dict[str, Any]) -> dict[str, Any]:
         """Import the saved settings and actor defaults of an existing storm once."""
-        workflow = OrchestrationWorkflow()
+        workflow = SavedGraph()
         workflow.load(source=bundle["source"], personas=bundle["personas"])
         name, source, defaults = self._source_definition(workflow)
         with self.db:
@@ -5237,7 +5237,7 @@ class Store:
         )
 
     @staticmethod
-    def _source_definition(workflow: OrchestrationWorkflow) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    def _source_definition(workflow: SavedGraph) -> tuple[str, dict[str, Any], dict[str, Any]]:
         if len(workflow.sources) != 1:
             raise ValueError("a watched job declares exactly one source")
         [(name, source)] = workflow.sources.items()
@@ -5327,7 +5327,7 @@ class Store:
                 refs = dict(graph["persona_refs"])
                 refs[role] = revision
                 actors = self._bundle_actors(job_id, refs)
-                workflow = OrchestrationWorkflow()
+                workflow = SavedGraph()
                 workflow.load(source=graph["source"], personas=actors)
                 graph_revision += 1
                 tx.insert_graph_revision(
@@ -5357,12 +5357,12 @@ class Store:
     def _insert_graph_bundle(
         self, job_id: str, previous_revision: int, source: str, persona_refs: dict[str, int], note: str
     ) -> int:
-        probe = OrchestrationWorkflow()
+        probe = SavedGraph()
         probe.load(source=source)
         if not isinstance(persona_refs, dict) or set(persona_refs) != set(probe.roles):
             raise ValueError("graph needs one versioned pointer per persona")
         actors = self._bundle_actors(job_id, persona_refs)
-        workflow = OrchestrationWorkflow()
+        workflow = SavedGraph()
         workflow.load(source=source, personas=actors)
         if len(workflow.sources) == 1:
             [entry] = workflow.sources.values()

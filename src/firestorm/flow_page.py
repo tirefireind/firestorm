@@ -10,7 +10,7 @@ from typing import Any
 
 from firestorm.bundles.binding import applied_job_settings, standing_targets
 from firestorm.watch.config import validate_source
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 
 
 def flow_summary(
@@ -25,7 +25,7 @@ def flow_summary(
         configs = [applied_job_settings(instance_root, validate_source(job_id, row["kind"], row["options"]))]
         goal = configs[0].goal or (store.job(job_id) or {}).get("title", "")
     elif graph := store.current_graph_bundle(job_id):
-        workflow = OrchestrationWorkflow()
+        workflow = SavedGraph()
         workflow.load(source=graph["source"], personas=graph["personas"])
         configs = [
             applied_job_settings(instance_root, replace(entry["settings"], id=job_id))

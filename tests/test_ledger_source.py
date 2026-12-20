@@ -17,7 +17,7 @@ from firestorm.plugins.ledger import LedgerItems, item_id, parse_ledger
 from firestorm.store import Store
 from firestorm.watch.config import validate_source
 from firestorm.watch.service import WatchService
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 
 LEDGER = "tools/ci/isolated/isolated-tests.sinbin"
 INVENTORY = "tools/ci/isolated/isolated_tests.txt"
@@ -95,7 +95,7 @@ def test_a_ledger_source_is_checked_by_name_and_by_value(change: dict, complaint
 
 
 def test_a_ledger_workflow_starts_its_mender_from_its_own_prompt():
-    workflow = OrchestrationWorkflow()
+    workflow = SavedGraph()
     workflow.load(source=chart())
     [(name, entry)] = workflow.sources.items()
     assert (workflow.name, name, entry["kind"], entry["settings"].ledger_path) == (
