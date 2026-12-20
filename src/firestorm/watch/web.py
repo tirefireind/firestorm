@@ -544,7 +544,7 @@ def watch_routes(
                     instance,
                     group_name=group_name,
                     target=body["target"],
-                    slots=body["slots"],
+                    slots=body.get("slots"),
                     note=str(body.get("note") or ""),
                     expected_manifest_id=str(body.get("expected_manifest_id") or ""),
                     max_open=body.get("max_open"),

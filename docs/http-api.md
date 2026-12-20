@@ -25,6 +25,7 @@ Reference for the web console HTTP JSON API, event inspector, scoreboard, sessio
 | `/api/commands` | `GET` | Advisory slash-command catalog (`?project=owner/repo` or `?session_id=…`). |
 | `/api/agent/{look,consult,notify,pr-review,repair,supervise,bundles,watchdog,goal,ci-diagnostics}` | `POST` | Activation-token-authenticated bridge routes backing the Pi extension tools. |
 
+- **Capacity revisions:** `/api/bundles/capacity` patches only the supplied `slots`, `max_open`, or `allocation` fields. Supply at least one; when omitting `slots`, an `allocation` must include `tokens`. Fields declared as `storm.param` are writable only through the job’s Dynamic parameters.
 - **Title pinning:** A director `PATCH` with `{"title": "..."}` pins the title unless `"title_pinned": false` is also sent. Unpinned conversations also derive titles from Pi's compaction summary with no extra model call.
 
 ## Event inspector (`/api/events`)

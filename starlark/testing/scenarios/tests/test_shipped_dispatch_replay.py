@@ -172,6 +172,32 @@ def signed(body, secret):
     return {"X-Forgejo-Event": "pull_request", "X-Forgejo-Signature": hmac.digest(secret, body, "sha256").hex()}
 
 
+def test_source_capacity_overrides_bind_to_their_consumers(tmp_path, runfiles):
+    log = DispatchReplay(tmp_path)
+    bundle = build_stormfile(runfiles / ".firestorm/Stormfile")
+    install(bundle, tmp_path, environ=SECRETS, now=NOW)
+    project = {"forge": "https://git.tirefireind.us", "name": "arrdem/source", "trusted_ref": "trunk"}
+    review = log.review("source-review", project=project["name"], forge=project["forge"])
+    prime = log.prime("tuned", "logic-audit-prime", project)
+
+    def settings(job):
+        return commands.job_settings(log.web, job.job_id, instance_root=tmp_path)
+
+    defaults = settings(prime)
+    for job, values in (
+        (review, {"review-slots": 7}),
+        (prime, {"task-slots": 4, "task-max-open": 8}),
+    ):
+        log.web.set_tunable_overrides(
+            job.job_id, bundle.manifest.get("params", {}), values, updated_by="operator", reason="Capacity test"
+        )
+
+    assert settings(review).slots == 7
+    tuned = settings(prime)
+    assert (tuned.slots, tuned.policy.max_open_pull_requests) == (4, 8)
+    assert tuned.allocation == defaults.allocation
+
+
 @pytest.mark.parametrize("case", ["opted-in", "unlisted", "moved-head"])
 def test_source_catch_up_dispatch(tmp_path, runfiles, monkeypatch, case):
     log = DispatchReplay(tmp_path)

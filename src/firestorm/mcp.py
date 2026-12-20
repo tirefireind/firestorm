@@ -783,7 +783,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
                 max_open=max_open,
                 allocation=allocation,
             )
-            if slots is not None
+            if any(value is not None for value in (slots, max_open, allocation))
             else revise_actor(
                 instance,
                 group_name=flowset,
