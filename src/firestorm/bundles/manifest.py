@@ -216,7 +216,7 @@ def _compile_params(
 
 
 def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> Bundle:
-    from firestorm.bundles.topology import analyze_bundle, graph_problems  # noqa: PLC0415 -- analyzes built layers
+    from firestorm.bundles.topology import graph_problems  # noqa: PLC0415 -- analyzes built layers
 
     layers: dict[str, str] = {}
     problems: list[str] = []
@@ -312,7 +312,7 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
     }
     manifest["layers"] = sorted(layers)
     bundle = Bundle(manifest=manifest, layers=layers)
-    problems.extend(graph_problems(analyze_bundle(bundle), invalid_triggers=invalid_triggers))
+    problems.extend(graph_problems(bundle, invalid_triggers=invalid_triggers))
     if problems:
         raise BundleError(problems)
     return bundle

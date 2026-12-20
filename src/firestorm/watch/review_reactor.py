@@ -14,6 +14,19 @@ from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
 from firestorm.statechart import DecisionTrace
 
 REACTOR = "review_reactor"
+REACTOR_ACTIONS = {
+    "before_collect": ("take_triggers", "sweep", "collect", "fire_wakes"),
+    "after_collect": ("take_triggers", "sweep"),
+    "held": ("release",),
+    "collect": ("retire", "deliver", "expire", "inspect_runner"),
+    "runner": ("abandon_missing", "abandon_budget", "restart", "abandon_settled", "continue"),
+}
+
+
+def reactor_effect(action: str) -> str:
+    return "review_" + action
+
+
 _LEGACY_LABEL = "//projects/firestorm/defs:review_reactor_v1.star"
 _LEGACY_DIGEST = "sha256:91d14b7f22437550faa6411ce42c36f2b0b6ce63612176a1b4d27d8fbdcd0a16"
 # Stock value-only graphs from the initial rule cutover and the owner-repair
@@ -100,7 +113,7 @@ class ReviewReactor:
                     )
                 outcome = {"action": value}
                 actions = [] if value == "wait" else [value]
-            handoffs = tuple("review_" + action for action in actions)
+            handoffs = tuple(map(reactor_effect, actions))
             if self.typed:
                 graph = self.native.graph(self.reference)
                 for action, effect in zip(actions, handoffs, strict=True):

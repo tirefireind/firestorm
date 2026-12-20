@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -32,10 +33,13 @@ from firestorm.bundles.manifest import (
 )
 from firestorm.bundles.personas import PARAMETER_BOUNDS
 from firestorm.bundles.prompt_fragments import fragment
+from firestorm.bundles.repair import RepairPolicy, choose_offer, decide_repair, step
 from firestorm.bundles.runtime import RuleError, RuleRuntime, record
 from firestorm.bundles.stormfile import StormfileError, evaluate
 from firestorm.statechart import StateChart
 from firestorm.watch.config import WatchConfig
+from firestorm.watch.review_reactor import ReactorError, ReviewReactor
+from firestorm.watch.review_sweep import ReviewSweep
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light"
 STORMFILE = FIXTURE / "Stormfile"
@@ -75,6 +79,295 @@ reviewer = storm.identity(login = "reviewer", token = env_secret("REVIEWER_TOKEN
 review = review_panel(name = "panel", repo = repo, identity = reviewer, lenses = DEFAULT_LENSES + [acceptance_lens()])
 apply([flowset(name = "panel", flows = [review])])
 """
+
+
+@pytest.mark.parametrize("phase", ["before_collect", "after_collect", "held", "collect", "runner"])
+def test_review_reactor_requires_every_host_phase(tmp_path: Path, phase: str) -> None:
+    (tmp_path / "custom.star").write_text(f"""
+load("@firestorm//defs:review_rules.star", stock = "review_reactor")
+cases = {{key: value for key, value in stock.nodes["run"].cases.items() if key != "{phase}"}}
+cases["not_a_host_phase"] = "{phase}"
+custom = storm.rule(name = "reactor", arguments = stock.arguments,
+                    graph = dict(stock.nodes, run = storm.select(0, cases)))
+""")
+    path = _project(tmp_path, REVIEW_ONLY.format(extra=', reactor = storm.graph_ref(":custom.star", "custom")'))
+    with pytest.raises(BundleError, match=rf"attr\.reactor.*{phase}: run: missing route for '{phase}'"):
+        build_stormfile(path)
+
+
+@pytest.mark.parametrize(
+    ("phase", "kind"),
+    [
+        ("before_collect", "dict"),
+        ("after_collect", "dict"),
+        ("held", "string"),
+        ("collect", "string"),
+        ("runner", "string"),
+    ],
+)
+def test_review_reactor_settlement_provider_matches_host(tmp_path: Path, phase: str, kind: str) -> None:
+    custom = tmp_path / "custom.star"
+    source = f"""
+load("@firestorm//defs:review_rules.star", stock = "review_reactor")
+
+leaf = stock.nodes["{phase}"]
+def run(phase, facts):
+    return 42 if facts.get("invalid") else leaf.run(phase, facts)
+
+nodes = dict(stock.nodes)
+nodes["{phase}"] = storm.node(run, storm.provider(KINDS), handoffs = leaf.handoffs)
+custom = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes)
+"""
+    path = _project(tmp_path, REVIEW_ONLY.format(extra=', reactor = storm.graph_ref(":custom.star", "custom")'))
+    custom.write_text(source.replace("KINDS", '"int"'))
+    with pytest.raises(BundleError, match=rf"attr\.reactor.*{phase}: {phase}: return provider .*host needs {kind}"):
+        build_stormfile(path)
+
+    custom.write_text(source.replace("KINDS", f'["{kind}", "int"]'))
+    bundle = build_stormfile(path)
+    reactor = ReviewReactor.bind(bundle, _flows(bundle)["review"])
+    match phase:
+        case "before_collect":
+            facts = {"triggers": [], "sweep_age": None}
+            assert reactor.evaluate(phase, facts, None).handoffs == (
+                "review_sweep",
+                "review_collect",
+                "review_fire_wakes",
+            )
+        case "after_collect":
+            facts = dict.fromkeys(
+                ["freed", "wake_needs_head", "allocation_changed", "bundle_changed", "offers_invalidated"], False
+            ) | {"triggers": []}
+            assert reactor.evaluate(phase, facts, None).handoffs == ()
+        case "held":
+            facts = {}
+            assert reactor.choose(phase, facts, ["release"]) == "release"
+        case "collect":
+            facts = {"inactive": False, "reported": False, "expired": False}
+            assert reactor.choose(phase, facts, ["inspect_runner"]) == "inspect_runner"
+        case "runner":
+            facts = {"present": False, "past_startup_grace": False}
+            assert reactor.choose(phase, facts, ["wait"]) == "wait"
+    with pytest.raises(ReactorError, match="invalid review reactor schedule|review reactor refused"):
+        reactor.evaluate(phase, facts | {"invalid": True}, ["wait"])
+
+
+@pytest.mark.parametrize("handoffs", ["{}", '{"collect": "review_fire_wakes"}', '{"collect": "review_collect"}'])
+def test_review_reactor_requires_collect_at_the_successor(tmp_path: Path, handoffs: str) -> None:
+    (tmp_path / "custom.star").write_text(f"""
+load("@firestorm//defs:review_rules.star", stock = "review_reactor")
+start = stock.nodes["before_collect"]
+
+def continue_or_settle(phase, facts):
+    return start.run if facts.get("continue") else {{"effects": ["collect"]}}
+
+nodes = dict(stock.nodes)
+nodes["before_collect"] = storm.node(continue_or_settle, start.returns, next = ["finish"], handoffs = start.handoffs)
+nodes["finish"] = storm.node(start.run, start.returns, handoffs = {handoffs})
+custom = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes)
+""")
+    path = _project(tmp_path, REVIEW_ONLY.format(extra=', reactor = storm.graph_ref(":custom.star", "custom")'))
+    if '"review_collect"' in handoffs:
+        assert build_stormfile(path).manifest_id
+    else:
+        with pytest.raises(BundleError, match=r"before_collect: .*finish\.collect does not bind.*review_collect"):
+            build_stormfile(path)
+
+
+@pytest.mark.parametrize(
+    ("slot", "stock", "arguments", "decision", "message"),
+    [
+        ("auto_rebase", "auto_rebase_v1", "[storm.provider('dict')] * 2", True, "host supplies 1; graph declares 2 arguments"),
+        ("auto_rebase", "auto_rebase_v1", "[storm.provider('struct')]", True, "host supplies dict at argument 0"),
+        ("auto_rebase", "auto_rebase_v1", "stock.arguments", False, "host requires a decision graph"),
+        ("review_sweep", "review_sweep", "[storm.provider('struct')]", True, "host supplies dict at argument 0"),
+    ],
+)
+def test_review_decision_inputs_match_watch(
+    tmp_path: Path,
+    slot: str,
+    stock: str,
+    arguments: str,
+    decision: bool,
+    message: str,
+) -> None:
+    (tmp_path / "custom.star").write_text(f"""
+load("@firestorm//defs:{slot}.star", stock = "{stock}")
+custom = storm.rule(name = "custom", arguments = {arguments}, graph = stock.nodes,
+                    entry = stock.entry, entries = stock.entries, decision = {decision})
+""")
+    path = _project(
+        tmp_path, REVIEW_ONLY.format(extra=f', decisions = {{"{slot}": storm.graph_ref(":custom.star", "custom")}}')
+    )
+    with pytest.raises(BundleError, match=rf"decisions\.{slot}.*{message}"):
+        build_stormfile(path)
+
+
+@pytest.mark.parametrize(
+    ("slot", "stock", "arguments", "override", "message"),
+    [
+        ("on_verdict", "on_verdict", "[storm.provider('dict')]", "", "host supplies struct at argument 0"),
+        (
+            "on_verdict",
+            "on_verdict",
+            "stock.arguments",
+            'leaf = nodes["run"]\nnodes["run"] = storm.node(leaf.run, storm.provider("int"), handoffs = leaf.handoffs)',
+            "return provider .*host needs dict",
+        ),
+        ("repair_arbitrator", "arbitrate_offers", "[storm.provider('dict')]", "", "host supplies struct at argument 0"),
+        (
+            "repair_step",
+            "repair_step",
+            "[stock.arguments[0], storm.provider('dict')]",
+            "",
+            "host supplies struct at argument 1",
+        ),
+        (
+            "repair_step",
+            "repair_step",
+            "stock.arguments",
+            """
+            cases = dict(nodes["run"].cases)
+            cases["uninvoked"] = cases.pop("review_circuit")
+            nodes["run"] = storm.select(0, cases)
+        """,
+            "review_circuit: run: missing route",
+        ),
+        (
+            "repair_step",
+            "repair_step",
+            "stock.arguments",
+            """
+            publisher = nodes["publisher"]
+            nodes["publisher"] = storm.node(publisher.run, publisher.returns,
+                handoffs = dict(publisher.handoffs, send = "repair_send"))
+        """,
+            r"publisher: publisher\.send -> repair_send exceeds the host handoff ceiling",
+        ),
+        (
+            "on_verdict",
+            "on_verdict",
+            "stock.arguments",
+            'nodes["enqueue"] = storm.effect("repair_send")',
+            r"run\.enqueue_repair -> repair_send exceeds the host handoff ceiling",
+        ),
+        (
+            "repair_arbitrator",
+            "arbitrate_offers",
+            "stock.arguments",
+            'nodes["select"] = storm.effect("repair_send")',
+            r"run\.select -> repair_send exceeds the host handoff ceiling",
+        ),
+    ],
+)
+def test_owner_repair_slots_match_the_bound_policy(
+    tmp_path: Path,
+    slot: str,
+    stock: str,
+    arguments: str,
+    override: str,
+    message: str,
+) -> None:
+    (tmp_path / "custom.star").write_text(f"""
+load("@firestorm//defs:review_rules.star", stock = "{stock}")
+nodes = dict(stock.nodes)
+{dedent(override)}
+custom = storm.rule(name = "custom", arguments = {arguments}, graph = nodes)
+""")
+    path = _project(tmp_path, REVIEW_ONLY.format(extra=f', {slot} = storm.graph_ref(":custom.star", "custom")'))
+    with pytest.raises(BundleError, match=rf"attr\.{slot}: .*{message}"):
+        build_stormfile(path)
+
+
+def test_current_owner_repair_policies_bind_and_request_only_the_declared_effect(tmp_path: Path) -> None:
+    bundle = build_stormfile(_project(tmp_path, REVIEW_ONLY.format(extra="")))
+    attrs = _flows(bundle)["review"]["attr"]
+    verdict = RepairPolicy(bundle, attrs["on_verdict"], "verdict", historical=False)
+    repair = RepairPolicy(bundle, attrs["repair_step"], "step", historical=False)
+    arbiter = RepairPolicy(bundle, attrs["repair_arbitrator"], "arbitration", historical=False)
+    facts = {
+        "owner_job_id": "owner",
+        "verdict": "request_changes",
+        "repo": "o/r",
+        "pr": 1,
+        "head_ref": "fix",
+        "head_sha": "abc",
+        "review_url": "https://forge/o/r/pulls/1",
+        "summary": "Fix it",
+        "body": "Blocking finding",
+    }
+    assert decide_repair(facts, verdict)["action"] == "enqueue_repair"
+    assert decide_repair(facts | {"owner_job_id": None}, verdict) == {"action": "ignore"}
+    assert step(repair, "publisher", enabled=True) == "inspect"
+    assert step(repair, "pickup", blockers={}) == "send"
+    assert choose_offer(arbiter, {"offers": [{"queue_index": 3}]}) == 3
+    assert choose_offer(arbiter, {"offers": []}) is None
+
+
+def test_review_repair_arbitrator_allows_a_nullable_abstention(tmp_path: Path) -> None:
+    (tmp_path / "custom.star").write_text("""
+def abstain(facts):
+    return None
+
+custom = storm.rule(name = "arbitration", arguments = [storm.provider("struct")],
+                    graph = {"run": storm.node(abstain, storm.provider("string", nullable = True))})
+""")
+    path = _project(
+        tmp_path, REVIEW_ONLY.format(extra=', repair_arbitrator = storm.graph_ref(":custom.star", "custom")')
+    )
+    bundle = build_stormfile(path)
+    ref = _flows(bundle)["review"]["attr"]["repair_arbitrator"]
+    assert (
+        choose_offer(RepairPolicy(bundle, ref, "arbitration", historical=False), {"offers": [{"queue_index": 3}]})
+        is None
+    )
+
+
+@pytest.mark.parametrize("entry", ["review_sweep_turn", "select_review"])
+def test_review_sweep_settlement_provider_matches_host(tmp_path: Path, entry: str) -> None:
+    custom = tmp_path / "custom.star"
+    source = f"""
+load("@firestorm//defs:review_sweep.star", stock = "review_sweep")
+
+nodes = dict(stock.nodes)
+leaf = nodes["{entry}"]
+nodes["{entry}"] = storm.node(leaf.run, storm.provider(KINDS), handoffs = leaf.handoffs)
+custom = storm.rule(name = "sweep", arguments = stock.arguments, graph = nodes,
+                    entry = stock.entry, entries = stock.entries, decision = True)
+"""
+    path = _project(
+        tmp_path, REVIEW_ONLY.format(extra=', decisions = {"review_sweep": storm.graph_ref(":custom.star", "custom")}')
+    )
+    custom.write_text(source.replace("KINDS", '"int"'))
+    with pytest.raises(BundleError, match=rf"decisions\.review_sweep.*{entry}: .*return provider .*host needs dict"):
+        build_stormfile(path)
+
+    custom.write_text(source.replace("KINDS", '["dict", "int"]'))
+    bundle = build_stormfile(path)
+    sweep = ReviewSweep(bundle, _flows(bundle)["review"]["decisions"]["review_sweep"])
+    if entry == "select_review":
+        assert sweep.evaluate(entry, {"candidates": []})["offers"] == []
+    else:
+        assert sweep.evaluate(entry, {"grant": True, "effects": {}})["action"] == "observe_turn"
+
+
+def test_current_review_sweep_cannot_use_value_only_selection(tmp_path: Path) -> None:
+    (tmp_path / "custom.star").write_text("""
+load("@firestorm//defs:review_sweep.star", stock = "review_sweep")
+
+def select(facts):
+    return step.classical(offers = [])
+
+custom = storm.rule(name = "custom", arguments = stock.arguments, decision = True,
+                    entry = "review_sweep_turn", entries = ["review_sweep_turn", "select_review"],
+                    graph = {phase: storm.node(select, storm.provider("dict"))
+                             for phase in ["review_sweep_turn", "select_review"]})
+""")
+    path = _project(
+        tmp_path, REVIEW_ONLY.format(extra=', decisions = {"review_sweep": storm.graph_ref(":custom.star", "custom")}')
+    )
+    with pytest.raises(BundleError, match=r"select_review\.select_review does not bind.*review_select_offers"):
+        build_stormfile(path)
 
 
 @pytest.mark.parametrize(
