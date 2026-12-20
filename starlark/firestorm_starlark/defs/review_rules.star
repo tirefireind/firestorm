@@ -21,10 +21,8 @@ _MaybeText = storm.provider("string", nullable = True)
 _MaybeList = storm.provider("list", nullable = True)
 _MaybeDict = storm.provider("dict", nullable = True)
 
-
 def _leaf(name, run, arguments, returns):
     return storm.rule(name = name, arguments = arguments, graph = {"run": storm.node(run, returns)})
-
 
 def _phases(name, run, facts, phases, handoffs = {}):
     nodes = {phase: storm.node(run, result, handoffs = handoffs.get(phase, {})) for phase, result in phases.items()}
@@ -34,13 +32,10 @@ def _phases(name, run, facts, phases, handoffs = {}):
     nodes["run"] = storm.select(0, {phase: phase for phase in phases})
     return storm.rule(name = name, arguments = [_Text, facts], graph = nodes)
 
-
 review_key = _leaf("review_key", _key, [_Record], _Text)
 review_supersedes = _leaf("review_supersedes", _supersedes, [_Record], _Text)
 review_retention = _leaf("review_retention", _retention, [_Dict], _Dict)
 owner_ci_wake = _leaf("owner_ci_wake", _owner_ci_wake, [_Dict], _Dict)
-on_verdict = _leaf("on_verdict", _on_verdict, [_Record], _Dict)
-arbitrate_offers = _leaf("arbitrate_offers", _arbitrate_offers, [_Record], _MaybeInt)
 verdicts_at_head = _leaf("verdicts_at_head", _verdicts, [_List, _Text, _List], _Dict)
 review_status = _leaf(
     "review_status",
@@ -71,6 +66,21 @@ review_publication = _phases("review_publication", _publication, _Dict, {
     "settle": _List,
     "plan": _Dict,
 }, handoffs = {"plan": {"post": "post_review"}})
+
+# The digest-frozen modules above still supply pure computations for older pins.
+# Only these graphs authorize a host handoff from a new repair decision.
+on_verdict = storm.rule(name = "on_verdict", arguments = [_Record], graph = {
+    "run": storm.node(_on_verdict, _Dict, handoffs = {
+        "enqueue_repair": "enqueue",
+        "escalate_consultation": "consult",
+    }),
+    "enqueue": storm.effect("repair_enqueue"),
+    "consult": storm.effect("repair_consult_owner"),
+})
+arbitrate_offers = storm.rule(name = "arbitrate_offers", arguments = [_Record], graph = {
+    "run": storm.node(_arbitrate_offers, _MaybeInt, handoffs = {"select": "select"}),
+    "select": storm.effect("repair_select_offer"),
+})
 repair_step = _phases("repair_step", _repair_step, _Record, {
     "review_circuit": _Text,
     "budget": storm.provider(["string", "dict"]),
@@ -79,6 +89,24 @@ repair_step = _phases("repair_step", _repair_step, _Record, {
     "validation_result": _Text,
     "publisher": _Text,
     "pickup": _Text,
-    "delivery_result": _Text,
+    "delivery_result": storm.provider(["string", "dict"]),
     "offer": _MaybeDict,
+}, handoffs = {
+    "budget": {"escalate": "repair_open_circuit"},
+    "conflict": {"route": "repair_route_conflict"},
+    "resume": {"route": "repair_resume", "discard": "repair_discard_resumption"},
+    "validation_result": {"finish": "repair_finish_validation"},
+    "publisher": {"inspect": "repair_inspect", "defer": "repair_defer"},
+    "pickup": {"defer": "repair_defer", "send": "repair_send"},
+    "delivery_result": {
+        "settle": "repair_settle",
+        "retry": "repair_retry",
+        "escalate": "repair_open_circuit",
+    },
+    "offer": {
+        "reopen": "repair_reopen_owner",
+        "wake": "repair_wake_owner",
+        "start": "repair_start",
+        "escalate": "repair_escalate_offer",
+    },
 })

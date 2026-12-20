@@ -112,6 +112,17 @@ def test_source_review_rule_reachability_and_lease_ceiling(source_pin):
     with pytest.raises(PermissionError, match="review_head"):
         writes.check(no_lease)
 
+    assert set(bindings["on_verdict"].graph.analysis.effects) == {"repair_enqueue", "repair_consult_owner"}
+    assert set(bindings["arbitrate_offers"].graph.analysis.effects) == {"repair_select_offer"}
+    repair = bindings["repair_step"].graph
+    pickup = repair.reachable(cases={0: "pickup"})
+    assert set(pickup.effects) == {"repair_send", "repair_defer"}
+    with pytest.raises(PermissionError, match="repair_message"):
+        pickup.check(HostAccess(frozenset({"send_repair_message", "write_repair_state"}), lambda lease: lease == "repair_slot"))
+    assert set(repair.reachable(cases={0: "delivery_result"}).effects) == {
+        "repair_open_circuit", "repair_retry", "repair_settle",
+    }
+
     posts = []
 
     class Forge:

@@ -28,7 +28,7 @@ from firestorm.bundles.personas import (
     SOURCE_ROLES,
     validate_persona,
 )
-from firestorm.bundles.repair import RepairPolicy, pickup_intent
+from firestorm.bundles.repair import RepairPolicy, delivery_intent, pickup_intent
 from firestorm.bundles.repair import step as repair_step
 from firestorm.bundles.review_report import validate_report
 from firestorm.chat_models import validate_chat_model
@@ -3842,7 +3842,7 @@ class Store:
                 self._apply_repair_refusal(tx, message_key, policy)
             return True
 
-    def _apply_repair_refusal(self, tx: Queries, message_key: str, policy: Any) -> None:
+    def _apply_repair_refusal(self, tx: Queries, message_key: str, policy: RepairPolicy | None) -> None:
         # The receipt belongs to the exact active command. During the RPC the
         # publisher can validate a new base for the same reviewed patch, but an
         # incompatible snapshot retires the command. Use that durable validation,
@@ -3870,7 +3870,7 @@ class Store:
             "pr": pr, "status": "rejected", "attempts": attempts, "limit": limit,
             "can_retry": not blocked and attempts < limit, "validated_base": row.validated_base_sha,
         }
-        effect = repair_step(policy, "delivery_result", **inputs)
+        effect = delivery_intent(policy, inputs)
         if effect == "retry" and not blocked and attempts < limit:
             tx.retry_refused_pr_repair(message_key=message_key)
             outcome = "retried"
@@ -3882,11 +3882,15 @@ class Store:
             # Resumption must still use a fresh receiver and charge the next attempt.
             tx.remember_pr_repair_refusal(message_key=message_key)
             outcome = "escalated"
-        else:
-            # A settled refusal, or an effect the host cannot authorize, has no
-            # admitted receiver turn to reserve and must not get a new command.
+        elif effect == "settle" or policy is None or not policy.requires_handoff:
+            # Historical callbacks fell back to settlement for invalid or blocked effects.
             tx.retire_pr_repair(**self._repair_key(row), message_key=message_key, state="settled")
             outcome = "settled"
+        else:
+            # Keep the definitive transport receipt. An invalid or blocked typed
+            # decision must not stand in for a settlement handoff; normal host
+            # reconciliation can still retire the refused command.
+            outcome = "withheld"
         self._record_repair_delivery(tx, message_key, "delivery_result", policy, inputs, effect, outcome)
 
     def continuation_current(self, session_id: str, settled_sequence: int, runner_last_sequence: int) -> str:
