@@ -219,7 +219,7 @@ def test_workflow_publication_checks_new_findings_and_recovers_already_posted_on
 
     def run_at(pull_request, run_id):
         with cases.db:
-            cases.q.insert_workflow_run(
+            cases.q.insert_review_run(
                 id=run_id,
                 watch_id="cl-review",
                 pr=PR,
@@ -231,7 +231,7 @@ def test_workflow_publication_checks_new_findings_and_recovers_already_posted_on
                 flow_key=None,
                 supersession_group=None,
             )
-        return cases.q.workflow_run_by_id(id=run_id)
+        return cases.q.review_run_by_id(id=run_id)
 
     def publish(run, text):
         current = rig.forgejo.pull(PR)
@@ -248,7 +248,7 @@ def test_workflow_publication_checks_new_findings_and_recovers_already_posted_on
             legacy=False,
             dry_run=False,
         )
-        return cases.q.workflow_run_by_id(id=run.id).state
+        return cases.q.review_run_by_id(id=run.id).state
 
     first = run_at(pr, "first")
     # Forge accepted the first publication, but the dispatcher stopped before persisting the findings.

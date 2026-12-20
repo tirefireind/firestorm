@@ -2608,7 +2608,7 @@ cl_review = review_minion(
     candidate = replace(candidate, head_sha=replacement_head)
     rig.forgejo.pulls[candidate.number] = candidate
     tick(watch, 66)
-    assert rig.dispatch.watches.q.workflow_run_by_id(id=stale_run.id).state == "stale"
+    assert rig.dispatch.watches.q.review_run_by_id(id=stale_run.id).state == "stale"
     assert rig.dispatch.watches.case(stale_activation).state == "stale"
     assert len(launches) == 5
     retry_run = watch.work.workflows.run(candidate)
@@ -2666,7 +2666,7 @@ cl_review = review_minion(
     assert (recovered.state, recovered.manifest_id, recovered.head_sha) == (
         "done", corrected.manifest_id, failed.head_sha
     )
-    prior = rig.dispatch.watches.q.workflow_run_by_id(id=failed.id)
+    prior = rig.dispatch.watches.q.review_run_by_id(id=failed.id)
     assert prior.state == "stale" and prior.result_json == failed.result_json
 
 

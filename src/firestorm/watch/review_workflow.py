@@ -340,10 +340,10 @@ class ReviewWorkflow:
                 stale = self.review.stale_detail(run, pr or closed.get(run.pr))
                 outcome = {"state": "stale", "pr_detail": stale}
                 with cases.db:
-                    cases.q.finish_workflow_run(id=run.id, state="stale", result_json=json.dumps(result))
+                    cases.q.finish_review_run(id=run.id, state="stale", result_json=json.dumps(result))
                     self._record_result(run, outcome, None, now)
     def inactive_reason(self, activation_id: str) -> str | None:
-        run = self.review.cases.review_workflow(activation_id)
+        run = self.review.cases.review_run_for_activation(activation_id)
         if not run or run.state in _ACTIVE:
             return None
         result = json.loads(run.result_json or "{}") if run.state == "stale" else {}
@@ -384,14 +384,14 @@ class ReviewWorkflow:
             )
 
     def running_in(self, run_id: str) -> bool:
-        run = self.review.cases.q.workflow_run_by_id(id=run_id)
+        run = self.review.cases.q.review_run_by_id(id=run_id)
         return bool(run and run.state in _ACTIVE)
 
     def expired(self, activation_id: str, now: datetime, *, received_at: str | None = None) -> bool:
         queries = self.review.cases.q
-        if not (future := queries.workflow_future(activation_id=activation_id)):
+        if not (future := queries.review_run_future(activation_id=activation_id)):
             return False
-        effect = queries.workflow_effect(run_id=future.run_id, future_key=future.future_key)
+        effect = queries.review_run_effect(run_id=future.run_id, future_key=future.future_key)
         return effect is not None and _actor_expired(datetime.fromisoformat(effect.expires_at), now, received_at)
 
     def current_reviews(self, pr: PullRequest, reviews: list[Review], *, for_merge: bool = False) -> list[Review]:
@@ -400,7 +400,7 @@ class ReviewWorkflow:
         for entry in reviews:
             if entry.user == self.review.config.login and entry.commit_id == pr.head_sha:
                 if run_id := workflow_publication_id(entry):
-                    run = self.review.cases.q.workflow_run_by_id(id=run_id)
+                    run = self.review.cases.q.review_run_by_id(id=run_id)
                     if run and run.pr == pr.number and run.watch_id == self.review.config.id:
                         if run.base_ref != pr.base_ref:
                             continue
@@ -579,7 +579,7 @@ class ReviewWorkflow:
         run_id = uuid4().hex
         with review.cases.db:
             review.cases.q.stale_failed_workflow_revision(watch_id=watch_id, pr=pr.number, manifest_id=manifest_id)
-            inserted = review.cases.q.insert_workflow_run(
+            inserted = review.cases.q.insert_review_run(
                 id=run_id,
                 watch_id=watch_id,
                 pr=pr.number,
@@ -595,11 +595,11 @@ class ReviewWorkflow:
                 review.cases.q.supersede_workflow_group(watch_id=watch_id, supersession_group=group, id=run_id)
             if inserted and error:
                 self._finish(run_id, "failed", {"error": error})
-        return review.cases.q.workflow_run_by_id(id=run_id) if inserted else self.run(pr)
+        return review.cases.q.review_run_by_id(id=run_id) if inserted else self.run(pr)
 
     def _finish(self, run_id: str, state: str, result: Any) -> None:
         with self.review.cases.db:
-            self.review.cases.q.finish_workflow_run(id=run_id, state=state, result_json=json.dumps(result))
+            self.review.cases.q.finish_review_run(id=run_id, state=state, result_json=json.dumps(result))
 
     def fail(self, run_id: str, pr: int, error: RuleError) -> None:
         detail = str(error)
@@ -710,7 +710,7 @@ class ReviewWorkflow:
                     # Older in-flight attempts may predate the deadline journal.
                     expires_at = datetime.fromisoformat(first[key].started_at) + timedelta(seconds=request["deadline"])
                     self._start_effect(run.id, key, fingerprint, expires_at)
-                    effect = effects[key] = review.cases.q.workflow_effect(run_id=run.id, future_key=key)
+                    effect = effects[key] = review.cases.q.review_run_effect(run_id=run.id, future_key=key)
                 if effect.request_hash != fingerprint:
                     raise RuleError(f"flow reused actor future {key} with different inputs")
                 expires_at = datetime.fromisoformat(effect.expires_at)
@@ -785,12 +785,12 @@ class ReviewWorkflow:
     ) -> None:
         cases = self.review.cases
         with cases.db:
-            cases.q.insert_workflow_effect(
+            cases.q.insert_review_run_effect(
                 run_id=run_id, future_key=key, request_hash=fingerprint, expires_at=expires_at.isoformat(),
             )
             if wake:
                 wake_at = expires_at.astimezone(UTC).isoformat()
-                scheduled = cases.q.workflow_run_by_id(id=run_id).next_replay_at
+                scheduled = cases.q.review_run_by_id(id=run_id).next_replay_at
                 cases.q.schedule_workflow_replay(id=run_id, next_replay_at=min(scheduled or wake_at, wake_at))
 
 
@@ -937,7 +937,7 @@ class ReviewWorkflow:
             summary = outcome["detail"]
             result = {**result, "error": summary}
         with review.cases.db:
-            review.cases.q.finish_workflow_run(id=run.id, state=outcome["state"], result_json=json.dumps(result))
+            review.cases.q.finish_review_run(id=run.id, state=outcome["state"], result_json=json.dumps(result))
             self._record_result(run, outcome, verdict, now)
         review.cases.note(review.config.id, pr.number, f"flow {outcome['state']}: {summary}"[:300])
         if answer:

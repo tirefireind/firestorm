@@ -366,9 +366,9 @@ class WatchStore:
     def case(self, activation_id: str) -> WatchCase | None:
         return self.q.watch_case(activation_id=activation_id)
 
-    def review_workflow(self, activation_id: str) -> Any:
-        future = self.q.workflow_future(activation_id=activation_id)
-        return self.q.workflow_run_by_id(id=future.run_id) if future else None
+    def review_run_for_activation(self, activation_id: str) -> Any:
+        future = self.q.review_run_future(activation_id=activation_id)
+        return self.q.review_run_by_id(id=future.run_id) if future else None
 
     def views(self, watch_id: str, pr: int, head_sha: str, *, obsolete: frozenset[str] = frozenset()) -> list[CaseView]:
         # Present non-publishing outcomes to existing pinned charts as escalations,
@@ -393,7 +393,7 @@ class WatchStore:
 
     def retire(self, watch_id: str, pr: int) -> int:
         with self.db:
-            runs = self.q.retry_workflow_run(watch_id=watch_id, pr=pr)
+            runs = self.q.retry_review_run(watch_id=watch_id, pr=pr)
             return self.q.retire_cases(watch_id=watch_id, pr=pr) + runs
 
     def start_case(
@@ -432,7 +432,7 @@ class WatchStore:
             )
             if future is not None:
                 run_id, future_key, request_hash = future
-                self.q.insert_workflow_future(
+                self.q.insert_review_run_future(
                     run_id=run_id, future_key=future_key, request_hash=request_hash, activation_id=activation_id
                 )
             self.q.insert_packet(
