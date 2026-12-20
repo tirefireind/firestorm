@@ -3,17 +3,38 @@
 from __future__ import annotations
 
 import json
-from functools import lru_cache, partial
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.bundles.stormfile import DEFS
+from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
 from firestorm.statechart import DecisionTrace
 
 REACTOR = "review_reactor"
 _LEGACY_LABEL = "//projects/firestorm/defs:review_reactor_v1.star"
 _LEGACY_DIGEST = "sha256:91d14b7f22437550faa6411ce42c36f2b0b6ce63612176a1b4d27d8fbdcd0a16"
+# Stock value-only graphs from the initial rule cutover and the owner-repair
+# cutover. Only the original graph and its unchanged reactor leaf qualify.
+_VALUE_ONLY_GRAPHS = frozenset(
+    {
+        "sha256:2ffb34e84bbc3d22f12be6bd97823b73772ad27302aec37839adf5dfbd9ebe5d",
+        "sha256:a4232e668e8d49e6ee3f7e4cefe8ffc44772134bbe096532b2981381b52c9634",
+    }
+)
+_RULES_LABEL = f"{DEFS_LABEL}:review_rules.star"
+
+
+class ReactorError(FlowError):
+    """The review reactor could not authorize a phase decision."""
+
+
+@dataclass(frozen=True)
+class ReactorDecision:
+    outcome: dict[str, Any]
+    path: tuple[str, ...]
+    handoffs: tuple[str, ...]
 
 
 @lru_cache(maxsize=1)
@@ -22,7 +43,7 @@ def _legacy_reactor() -> ReviewReactor:
     # Keep its recorded label and digest; new bundles may bind another implementation.
     source = DEFS.joinpath("review_reactor.star").read_text()
     if digest(source) != _LEGACY_DIGEST:
-        raise FlowError("the immutable review reactor v1 compatibility module has changed")
+        raise ReactorError("the immutable review reactor v1 compatibility module has changed")
     return ReviewReactor(
         Bundle({"modules": {_LEGACY_LABEL: _LEGACY_DIGEST}}, {_LEGACY_DIGEST: source}),
         {
@@ -35,8 +56,16 @@ def _legacy_reactor() -> ReviewReactor:
 
 class ReviewReactor:
     def __init__(self, bundle: Bundle, ref: dict[str, str]) -> None:
-        self.decide = partial(FlowHost(bundle).call, ref)
-        self.policy = {"manifest_id": bundle.manifest_id, "ref": ref, "layer": bundle.manifest["modules"][ref["label"]]}
+        self.host = FlowHost(bundle)
+        self.reference = ref
+        layer = self.host.modules[ref["label"]]
+        self.policy = {"manifest_id": bundle.manifest_id, "ref": ref, "layer": layer}
+        value_only = (
+            ref == {"kind": "graph_ref", "label": _RULES_LABEL, "name": REACTOR}
+            and layer in _VALUE_ONLY_GRAPHS
+            and self.host.modules.get(f"{DEFS_LABEL}:review_reactor.star") == _LEGACY_DIGEST
+        )
+        self.typed = ref["kind"] == "graph_ref" and not value_only
         self.definition = json.dumps(self.policy, separators=(",", ":"), sort_keys=True)
         self.definition_digest = digest(self.definition)
 
@@ -48,17 +77,38 @@ class ReviewReactor:
         assert bundle is not None
         return cls(bundle, ref)
 
-    def evaluate(self, phase: str, facts: dict[str, Any], allowed: list[str] | None) -> dict[str, Any]:
-        """Interpret the result under the same authority ceiling in live and shadow evaluation."""
-        if phase in {"before_collect", "after_collect"}:
-            return self._schedule(phase, facts, self.decide(phase, facts))
-        return {"action": self.choose(phase, facts, allowed)}
+    def evaluate(self, phase: str, facts: dict[str, Any], allowed: list[str] | None) -> ReactorDecision:
+        """Validate host ceilings and resolve every request at the evaluated node, without executing it."""
+        try:
+            value, path = self.host.evaluate(self.reference, phase, facts)
+            if phase in {"before_collect", "after_collect"}:
+                outcome = self._schedule(phase, facts, value)
+                actions = []
+                if outcome["triggers"] or outcome["drop_triggers"]:
+                    actions.append("take_triggers")
+                if outcome["reason"]:
+                    actions.append("sweep")
+                actions.extend(outcome["effects"])
+            else:
+                if allowed is None or value not in allowed:
+                    raise ReactorError(
+                        f"review reactor refused {phase} effect {str(value)[:80]!r} for the observed runner"
+                    )
+                outcome = {"action": value}
+                actions = [] if value == "wait" else [value]
+            handoffs = tuple("review_" + action for action in actions)
+            if self.typed:
+                graph = self.host.graph(self.reference)
+                for action, effect in zip(actions, handoffs, strict=True):
+                    graph.resolve_handoff(path[-1], action, effect)
+        except ReactorError:
+            raise
+        except ValueError as exc:
+            raise ReactorError(str(exc)) from exc
+        return ReactorDecision(outcome, tuple(path) if self.typed else (phase,), handoffs)
 
-    def choose(self, phase: str, facts: dict[str, Any], allowed: list[str] | None) -> str:
-        action = self.decide(phase, facts)
-        if allowed is None or action not in allowed:
-            raise FlowError(f"review reactor refused {phase} effect {str(action)[:80]!r} for the observed runner")
-        return action
+    def choose(self, phase: str, facts: dict[str, Any], allowed: list[str]) -> str:
+        return self.evaluate(phase, facts, allowed).outcome["action"]
 
     @staticmethod
     def _schedule(phase: str, facts: dict[str, Any], plan: Any) -> dict[str, Any]:
@@ -66,12 +116,12 @@ class ReviewReactor:
         if phase == "before_collect":
             keys.add("effects")
         if not isinstance(plan, dict) or plan.keys() - keys:
-            raise FlowError("invalid review reactor schedule")
+            raise ReactorError("invalid review reactor schedule")
         reason, selected = plan.get("reason"), plan.get("triggers", [])
         dropped, effects = plan.get("drop_triggers", []), plan.get("effects", [])
         observed = {t["id"] for t in facts["triggers"]}
         if reason is not None and (not isinstance(reason, str) or not reason.strip() or len(reason) > 4096):
-            raise FlowError("invalid review reactor sweep reason")
+            raise ReactorError("invalid review reactor sweep reason")
         if (
             not isinstance(selected, list)
             or (selected and not reason)
@@ -79,18 +129,19 @@ class ReviewReactor:
             or any(not isinstance(item, str) or item not in observed for item in selected + dropped)
             or len(set(selected + dropped)) != len(selected) + len(dropped)
         ):
-            raise FlowError("review reactor must select or drop distinct observed trigger IDs; selection requires a sweep")
+            raise ReactorError(
+                "review reactor must select or drop distinct observed trigger IDs; selection requires a sweep"
+            )
         if phase == "before_collect" and effects not in (
             ["collect"],
             ["collect", "fire_wakes"],
             ["fire_wakes", "collect"],
         ):
-            raise FlowError("review reactor must collect once and may fire wakes once")
+            raise ReactorError("review reactor must collect once and may fire wakes once")
         return {"reason": reason, "triggers": selected, "drop_triggers": dropped, "effects": effects}
 
-    def trace(
-        self, phase: str, facts: dict[str, Any], allowed: list[str] | None, outcome: dict[str, Any]
-    ) -> DecisionTrace:
+    def trace(self, facts: dict[str, Any], allowed: list[str] | None, decision: ReactorDecision) -> DecisionTrace:
+        outcome = decision.outcome
         # Facts are the live ABI's narrow projections, not the forge, report, or driver payloads.
         # Preserve their mapping order for a pin that iterates them. The ceiling is host evidence,
         # not another argument to the Starlark function.
@@ -104,6 +155,7 @@ class ReviewReactor:
                 "start": None,
                 "allowed": allowed,
                 "outcome": outcome,
+                "handoffs": decision.handoffs,
                 "policy": self.policy,
             },
             separators=(",", ":"),
@@ -113,7 +165,7 @@ class ReviewReactor:
             REACTOR,
             self.definition_digest,
             self.definition,
-            (phase,),
+            decision.path,
             "function",
             outcome.get("action") or ",".join(outcome["effects"]),
             observation,

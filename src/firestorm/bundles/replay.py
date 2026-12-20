@@ -570,8 +570,15 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                             if handoffs := [call["handoffs"] for call in evaluated if "handoffs" in call]:
                                 key[f"{side}_handoffs"] = [effect for selected in handoffs for effect in selected]
                     elif isinstance(policy, ReviewReactor):
-                        after = policy.evaluate(row.phase, *args, allowed=observation["allowed"])
-                        key.update(before_policy=observation["policy"], after_policy=policy.policy)
+                        decision = policy.evaluate(row.phase, *args, allowed=observation["allowed"])
+                        after = decision.outcome
+                        key.update(
+                            before_policy=observation["policy"],
+                            after_policy=policy.policy,
+                            after_handoffs=list(decision.handoffs),
+                        )
+                        if "handoffs" in observation:
+                            key["before_handoffs"] = observation["handoffs"]
                     else:
                         # The machine name distinguishes catch_up protocols without translating inputs.
                         if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (policy.name == CATCH_UP_V2):
