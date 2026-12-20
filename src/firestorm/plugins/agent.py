@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import starlark as sl
 
@@ -99,6 +99,71 @@ def conversation_display(mode: str) -> ConversationDisplay:
     """Describe a persisted mode, including the transcript class preferred by the console."""
     console = _HOST["console"]
     return ConversationDisplay(**(console["conversation_default"] | console["conversations"].get(mode, {})))
+
+
+@dataclass(frozen=True)
+class ConversationPolicy:
+    """Lifecycle of a wire/persisted mode, not an authorization to use a host effect."""
+
+    kind: Literal["conversation", "storm"] = "conversation"
+    label: str = ""
+    does: str = ""
+    tokens: int | None = None
+    interactive: bool = False
+    control: bool = False
+    director_only: bool = False
+    bounded: bool = False
+    standalone_finish: bool = False
+    owns_worktree: bool = False
+    bundle_edits: bool = False
+    text_only: bool = False
+    opening_goal: str | None = None
+    import_requires_control: bool = False
+    subgoals: tuple[str, ...] = ()
+    actions: frozenset[str] = frozenset()
+
+
+_LIFECYCLE = _HOST["conversation_lifecycle"]
+_CONVERSATION_POLICIES = MappingProxyType(
+    {
+        mode: ConversationPolicy(
+            **(
+                entry
+                | {
+                    "subgoals": tuple(entry.get("subgoals", ())),
+                    "actions": frozenset(entry.get("actions", ())),
+                }
+            )
+        )
+        for mode, entry in _LIFECYCLE["modes"].items()
+    }
+)
+_MODE_ADMISSION = MappingProxyType({surface: tuple(modes) for surface, modes in _LIFECYCLE["admission"].items()})
+if any(set(modes) - _CONVERSATION_POLICIES.keys() for modes in _MODE_ADMISSION.values()):
+    raise ValueError("installed launch admission names an unknown mode")
+DEFAULT_CONVERSATION_MODE: str = _LIFECYCLE["default_conversation"]
+DEFAULT_STORM_MODE: str = _LIFECYCLE["default_storm"]
+CONVERSATION_COMMON_ACTIONS: frozenset[str] = frozenset(_LIFECYCLE["common_actions"])
+CONTROL_ACTIONS: frozenset[str] = frozenset(_LIFECYCLE["control_actions"])
+_FALLBACK_CONVERSATION_POLICY = ConversationPolicy()
+
+
+def conversation_modes(surface: str) -> tuple[str, ...]:
+    return _MODE_ADMISSION[surface]
+
+
+def conversation_policy(mode: str) -> ConversationPolicy:
+    """Historical modes may be absent; they have no mode-specific privileges."""
+    return _CONVERSATION_POLICIES.get(mode, _FALLBACK_CONVERSATION_POLICY)
+
+
+def worktree_conversation_modes() -> tuple[str, ...]:
+    return tuple(mode for mode, policy in _CONVERSATION_POLICIES.items() if policy.owns_worktree)
+
+
+def legacy_storm_mode(*, interactive: bool, control: bool) -> str:
+    key = "interactive" if interactive else "control" if control else "default"
+    return _LIFECYCLE["legacy_storm_modes"][key]
 
 
 def profile_for(session_class: str) -> CapabilityProfile:

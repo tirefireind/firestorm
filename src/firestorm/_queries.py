@@ -2639,13 +2639,13 @@ does not consume the wake, but an archived original asker is not a parked head."
         _row = _cur.fetchone()
         return LegacyRetirementRetainsWorkspaceRow(found=_row["found"]) if _row is not None else None
 
-    def worktree_gc_candidates(self, *, job_id: Any, cutoff: Any) -> Result[WorktreeGcCandidatesRow]:
+    def worktree_gc_candidates(self, *, job_id: Any, worktree_modes: Any, cutoff: Any) -> Result[WorktreeGcCandidatesRow]:
         """Completion proves nothing about later local work. Guarded retirement
 and auto-close retain the workspace until explicit archive."""
-        return Result(self._conn, "SELECT j.id, j.state FROM job AS j INNER JOIN conversation AS c ON j.id = c.job_id WHERE j.worktree_collected_at IS NULL AND (:job_id IS NULL OR j.id = :job_id) AND (j.state = 'archived' OR (c.mode = 'implementer' AND j.state IN ('done', 'stopped') AND unixepoch(COALESCE(j.state_changed_at, j.updated_at)) <= :cutoff AND NOT EXISTS (SELECT 1 FROM agent_session AS s INNER JOIN event AS e ON e.session_id = s.id WHERE s.job_id = j.id AND e.job_id = j.id AND e.kind IN ('conversation_auto_closed', 'conversation_legacy_retired')))) AND NOT EXISTS (SELECT 1 FROM agent_session AS s WHERE s.job_id = j.id AND s.status IN ('running', 'unknown', 'hibernating')) ORDER BY j.id;", {"job_id": job_id, "cutoff": cutoff}, lambda _r: WorktreeGcCandidatesRow(id=_r["id"], state=_r["state"]), ("id", "state", ), name="worktree_gc_candidates")
+        return Result(self._conn, "SELECT j.id, j.state FROM job AS j INNER JOIN conversation AS c ON j.id = c.job_id WHERE j.worktree_collected_at IS NULL AND (:job_id IS NULL OR j.id = :job_id) AND (j.state = 'archived' OR (c.mode IN (SELECT value FROM json_each(:worktree_modes)) AND j.state IN ('done', 'stopped') AND unixepoch(COALESCE(j.state_changed_at, j.updated_at)) <= :cutoff AND NOT EXISTS (SELECT 1 FROM agent_session AS s INNER JOIN event AS e ON e.session_id = s.id WHERE s.job_id = j.id AND e.job_id = j.id AND e.kind IN ('conversation_auto_closed', 'conversation_legacy_retired')))) AND NOT EXISTS (SELECT 1 FROM agent_session AS s WHERE s.job_id = j.id AND s.status IN ('running', 'unknown', 'hibernating')) ORDER BY j.id;", {"job_id": job_id, "worktree_modes": worktree_modes, "cutoff": cutoff}, lambda _r: WorktreeGcCandidatesRow(id=_r["id"], state=_r["state"]), ("id", "state", ), name="worktree_gc_candidates")
 
-    def refresh_conversation_worktree_branch(self, *, branch: str, job_id: str) -> int:
-        _cur = self.__named_query(self._conn, "refresh_conversation_worktree_branch", "execute", "UPDATE conversation SET workspace_branch = :branch WHERE job_id = :job_id AND mode = 'implementer' AND workspace_branch IS NOT :branch AND EXISTS (SELECT 1 FROM job WHERE id = :job_id AND state NOT IN ('done', 'stopped', 'archived'));", {"branch": branch, "job_id": job_id})
+    def refresh_conversation_worktree_branch(self, *, branch: str, job_id: str, worktree_modes: Any) -> int:
+        _cur = self.__named_query(self._conn, "refresh_conversation_worktree_branch", "execute", "UPDATE conversation SET workspace_branch = :branch WHERE job_id = :job_id AND mode IN (SELECT value FROM json_each(:worktree_modes)) AND workspace_branch IS NOT :branch AND EXISTS (SELECT 1 FROM job WHERE id = :job_id AND state NOT IN ('done', 'stopped', 'archived'));", {"branch": branch, "job_id": job_id, "worktree_modes": worktree_modes})
         return _cur.rowcount
 
     def remember_worktree_branch(self, *, branch: str, job_id: str) -> int:
@@ -3151,8 +3151,8 @@ startup reconciliation, which holds an explicit transaction across the rebuild."
         _cur = self.__named_query(self._conn, "acknowledge_terminal_owned_prs", "execute", "UPDATE pr_ownership SET merge_acknowledged = 1 WHERE owner_job_id = :job_id AND state IN ('merged', 'closed') AND merge_acknowledged = 0;", {"job_id": job_id})
         return _cur.rowcount
 
-    def conversation_terminal_pr_candidates(self, *, repo: str) -> Result[ConversationTerminalPrCandidatesRow]:
-        return Result(self._conn, "SELECT DISTINCT c.id FROM pr_ownership AS p JOIN conversation AS c ON c.job_id = p.owner_job_id JOIN job AS j ON j.id = c.job_id WHERE p.repo = :repo AND p.state IN ('merged', 'closed') AND p.merge_acknowledged = 0 AND c.mode = 'implementer' AND j.state NOT IN ('done', 'stopped', 'archived') AND json_extract(c.launch, '$.bounded') IS NOT 1 AND NOT EXISTS (SELECT 1 FROM pr_ownership AS other WHERE other.owner_job_id = j.id AND other.state NOT IN ('merged', 'closed'));", {"repo": repo}, lambda _r: ConversationTerminalPrCandidatesRow(id=_r["id"]), ("id", ), name="conversation_terminal_pr_candidates")
+    def conversation_terminal_pr_candidates(self, *, repo: str, worktree_modes: Any) -> Result[ConversationTerminalPrCandidatesRow]:
+        return Result(self._conn, "SELECT DISTINCT c.id FROM pr_ownership AS p JOIN conversation AS c ON c.job_id = p.owner_job_id JOIN job AS j ON j.id = c.job_id WHERE p.repo = :repo AND p.state IN ('merged', 'closed') AND p.merge_acknowledged = 0 AND c.mode IN (SELECT value FROM json_each(:worktree_modes)) AND j.state NOT IN ('done', 'stopped', 'archived') AND json_extract(c.launch, '$.bounded') IS NOT 1 AND NOT EXISTS (SELECT 1 FROM pr_ownership AS other WHERE other.owner_job_id = j.id AND other.state NOT IN ('merged', 'closed'));", {"repo": repo, "worktree_modes": worktree_modes}, lambda _r: ConversationTerminalPrCandidatesRow(id=_r["id"]), ("id", ), name="conversation_terminal_pr_candidates")
 
     def conversation_has_unfinished_pulls(self, *, job_id: Any) -> ConversationHasUnfinishedPullsRow | None:
         _cur = self.__named_query(self._conn, "conversation_has_unfinished_pulls", "execute", "SELECT 1 AS found FROM pr_ownership WHERE owner_job_id = :job_id AND state NOT IN ('merged', 'closed') LIMIT 1;", {"job_id": job_id})
@@ -4290,13 +4290,13 @@ does not consume the wake, but an archived original asker is not a parked head."
         _row = await _cur.fetchone()
         return LegacyRetirementRetainsWorkspaceRow(found=_row["found"]) if _row is not None else None
 
-    def worktree_gc_candidates(self, *, job_id: Any, cutoff: Any) -> AsyncResult[WorktreeGcCandidatesRow]:
+    def worktree_gc_candidates(self, *, job_id: Any, worktree_modes: Any, cutoff: Any) -> AsyncResult[WorktreeGcCandidatesRow]:
         """Completion proves nothing about later local work. Guarded retirement
 and auto-close retain the workspace until explicit archive."""
-        return AsyncResult(self._conn, "SELECT j.id, j.state FROM job AS j INNER JOIN conversation AS c ON j.id = c.job_id WHERE j.worktree_collected_at IS NULL AND (:job_id IS NULL OR j.id = :job_id) AND (j.state = 'archived' OR (c.mode = 'implementer' AND j.state IN ('done', 'stopped') AND unixepoch(COALESCE(j.state_changed_at, j.updated_at)) <= :cutoff AND NOT EXISTS (SELECT 1 FROM agent_session AS s INNER JOIN event AS e ON e.session_id = s.id WHERE s.job_id = j.id AND e.job_id = j.id AND e.kind IN ('conversation_auto_closed', 'conversation_legacy_retired')))) AND NOT EXISTS (SELECT 1 FROM agent_session AS s WHERE s.job_id = j.id AND s.status IN ('running', 'unknown', 'hibernating')) ORDER BY j.id;", {"job_id": job_id, "cutoff": cutoff}, lambda _r: WorktreeGcCandidatesRow(id=_r["id"], state=_r["state"]), ("id", "state", ))
+        return AsyncResult(self._conn, "SELECT j.id, j.state FROM job AS j INNER JOIN conversation AS c ON j.id = c.job_id WHERE j.worktree_collected_at IS NULL AND (:job_id IS NULL OR j.id = :job_id) AND (j.state = 'archived' OR (c.mode IN (SELECT value FROM json_each(:worktree_modes)) AND j.state IN ('done', 'stopped') AND unixepoch(COALESCE(j.state_changed_at, j.updated_at)) <= :cutoff AND NOT EXISTS (SELECT 1 FROM agent_session AS s INNER JOIN event AS e ON e.session_id = s.id WHERE s.job_id = j.id AND e.job_id = j.id AND e.kind IN ('conversation_auto_closed', 'conversation_legacy_retired')))) AND NOT EXISTS (SELECT 1 FROM agent_session AS s WHERE s.job_id = j.id AND s.status IN ('running', 'unknown', 'hibernating')) ORDER BY j.id;", {"job_id": job_id, "worktree_modes": worktree_modes, "cutoff": cutoff}, lambda _r: WorktreeGcCandidatesRow(id=_r["id"], state=_r["state"]), ("id", "state", ))
 
-    async def refresh_conversation_worktree_branch(self, *, branch: str, job_id: str) -> int:
-        _cur = await self._conn.execute("UPDATE conversation SET workspace_branch = :branch WHERE job_id = :job_id AND mode = 'implementer' AND workspace_branch IS NOT :branch AND EXISTS (SELECT 1 FROM job WHERE id = :job_id AND state NOT IN ('done', 'stopped', 'archived'));", {"branch": branch, "job_id": job_id})
+    async def refresh_conversation_worktree_branch(self, *, branch: str, job_id: str, worktree_modes: Any) -> int:
+        _cur = await self._conn.execute("UPDATE conversation SET workspace_branch = :branch WHERE job_id = :job_id AND mode IN (SELECT value FROM json_each(:worktree_modes)) AND workspace_branch IS NOT :branch AND EXISTS (SELECT 1 FROM job WHERE id = :job_id AND state NOT IN ('done', 'stopped', 'archived'));", {"branch": branch, "job_id": job_id, "worktree_modes": worktree_modes})
         return _cur.rowcount
 
     async def remember_worktree_branch(self, *, branch: str, job_id: str) -> int:
@@ -4802,8 +4802,8 @@ startup reconciliation, which holds an explicit transaction across the rebuild."
         _cur = await self._conn.execute("UPDATE pr_ownership SET merge_acknowledged = 1 WHERE owner_job_id = :job_id AND state IN ('merged', 'closed') AND merge_acknowledged = 0;", {"job_id": job_id})
         return _cur.rowcount
 
-    def conversation_terminal_pr_candidates(self, *, repo: str) -> AsyncResult[ConversationTerminalPrCandidatesRow]:
-        return AsyncResult(self._conn, "SELECT DISTINCT c.id FROM pr_ownership AS p JOIN conversation AS c ON c.job_id = p.owner_job_id JOIN job AS j ON j.id = c.job_id WHERE p.repo = :repo AND p.state IN ('merged', 'closed') AND p.merge_acknowledged = 0 AND c.mode = 'implementer' AND j.state NOT IN ('done', 'stopped', 'archived') AND json_extract(c.launch, '$.bounded') IS NOT 1 AND NOT EXISTS (SELECT 1 FROM pr_ownership AS other WHERE other.owner_job_id = j.id AND other.state NOT IN ('merged', 'closed'));", {"repo": repo}, lambda _r: ConversationTerminalPrCandidatesRow(id=_r["id"]), ("id", ))
+    def conversation_terminal_pr_candidates(self, *, repo: str, worktree_modes: Any) -> AsyncResult[ConversationTerminalPrCandidatesRow]:
+        return AsyncResult(self._conn, "SELECT DISTINCT c.id FROM pr_ownership AS p JOIN conversation AS c ON c.job_id = p.owner_job_id JOIN job AS j ON j.id = c.job_id WHERE p.repo = :repo AND p.state IN ('merged', 'closed') AND p.merge_acknowledged = 0 AND c.mode IN (SELECT value FROM json_each(:worktree_modes)) AND j.state NOT IN ('done', 'stopped', 'archived') AND json_extract(c.launch, '$.bounded') IS NOT 1 AND NOT EXISTS (SELECT 1 FROM pr_ownership AS other WHERE other.owner_job_id = j.id AND other.state NOT IN ('merged', 'closed'));", {"repo": repo, "worktree_modes": worktree_modes}, lambda _r: ConversationTerminalPrCandidatesRow(id=_r["id"]), ("id", ))
 
     async def conversation_has_unfinished_pulls(self, *, job_id: Any) -> ConversationHasUnfinishedPullsRow | None:
         _cur = await self._conn.execute("SELECT 1 AS found FROM pr_ownership WHERE owner_job_id = :job_id AND state NOT IN ('merged', 'closed') LIMIT 1;", {"job_id": job_id})

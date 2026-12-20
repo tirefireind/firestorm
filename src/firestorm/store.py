@@ -40,7 +40,7 @@ from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field
 from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
 from firestorm.pi_session_import import PiSessionImport
-from firestorm.plugins.agent import admitted_session_classes
+from firestorm.plugins.agent import admitted_session_classes, conversation_policy
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
@@ -1541,14 +1541,14 @@ class Store:
                 return False
             if auto_close_at is not None:
                 bounded = (self.conversation_configuration(job_id) or {}).get("bounded", False)
-                implementer = conversation.mode == "implementer"
-                self_finish = finished_head is not None and implementer and not bounded
+                policy = conversation_policy(conversation.mode)
+                self_finish = finished_head is not None and policy.standalone_finish and not bounded
                 if finished_head is None:
-                    if bounded or not implementer:
+                    if bounded or not policy.owns_worktree:
                         return False
-                elif not (bounded or implementer) or idle_sessions or conversation.state != "running":
+                elif not (bounded or policy.standalone_finish) or idle_sessions or conversation.state != "running":
                     return False
-                # An explicit implementer finish retires scheduled timers, but never
+                # An explicit standalone finish retires scheduled timers, but never
                 # discards pending input, a consultation, or owned work.
                 if (
                     idle_sessions is None
@@ -2573,7 +2573,7 @@ class Store:
                     parked = tx.hibernated_conversation_head(job_id=owner.owner_job_id)
                     auto_close = bool(parked and tx.conversation_finish_request(session_id=parked.id, parked=True))
                 else:
-                    auto_close = conversation.mode == "implementer"
+                    auto_close = conversation_policy(conversation.mode).owns_worktree
             if auto_close or (owner.state, owner.head_sha) != (state, pr.head_sha):
                 for wake in tx.superseded_pr_wakes(
                     job_id=owner.owner_job_id,
@@ -2824,7 +2824,7 @@ class Store:
     def is_pr_repair_owner(self, job_id: str) -> bool:
         # Supervised PRs have a separate task/minion lifecycle, not a conversation worktree.
         conversation = self.conversation_for_job(job_id)
-        return bool(conversation and conversation["mode"] == "implementer" and conversation["state"] != ARCHIVED)
+        return bool(conversation and conversation_policy(conversation["mode"]).owns_worktree and conversation["state"] != ARCHIVED)
 
     def review_repair_circuit_open(self, repo: str, pr: int) -> bool:
         circuit = self.q.pr_repair_circuit(repo=repo, pr_number=pr)
@@ -3249,7 +3249,7 @@ class Store:
             if self.review_repair_circuit_open(row.repo, row.pr_number):
                 return False
             conversation = self.conversation_for_job(job_id)
-            if not conversation or conversation["mode"] != "implementer":
+            if not conversation or not conversation_policy(conversation["mode"]).owns_worktree:
                 return False
             if action == "reopen" and conversation["state"] in (STOPPED, DONE):
                 self._reopen_conversation(tx, conversation)
@@ -3325,7 +3325,7 @@ class Store:
                 or not self._pr_repair_receiver(session, job_id)
                 or session["status"] != "running"
                 or not conversation
-                or conversation["mode"] != "implementer"
+                or not conversation_policy(conversation["mode"]).owns_worktree
                 or conversation["state"] != "running"
                 or self.pending_session_messages(session_id)
                 or self.awaiting_owner_input_for_session(session_id)

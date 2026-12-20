@@ -264,6 +264,85 @@ _classes = {
     "tank-writer": dict(_room_writer, label = "tank-writer", admission = _room),
 }
 
+# The mode keys are persisted and on the wire; capabilities still come from the
+# authenticated session class. Mode admission can only narrow what that class can do.
+_control_actions = [
+    "send_storm_message",
+    "steer_subgoals",
+    "discard_plan_items",
+    "create_storm",
+    "start_conversation",
+    "close_conversation",
+    "retire_legacy_helper",
+    "answer_consultation",
+    "pause_storm",
+    "resume_storm",
+    "cancel_storm",
+    "archive_storm",
+    "steer_goal",
+    "queue_plan_item",
+]
+_publication_actions = ["create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"]
+
+_conversation_modes = {
+    "implementer": {
+        "label": "Chat",
+        "does": "Detached chat session on its own branch of this project: read, edit, run tests, and inspect or manage storms across Firestorm.",
+        "tokens": 1,
+        "interactive": True,
+        "control": True,
+        "bounded": True,
+        "standalone_finish": True,
+        "owns_worktree": True,
+        "bundle_edits": True,
+        "actions": _control_actions + _publication_actions,
+    },
+    "summit": {
+        "label": "Apex (read-only)",
+        "does": "Detached read-only Apex conversation that inspects and steers storms across Firestorm.",
+        "director_only": True,
+        "control": True,
+        "opening_goal": "Respond to the director's messages in this Apex session.",
+        "import_requires_control": True,
+        "bundle_edits": True,
+        "actions": _control_actions,
+    },
+    "investigate": {
+        "label": "Investigate (read-only)",
+        "does": "Detached read-only conversation over the checkout, CI, history and sessions; changes nothing.",
+        "bounded": True,
+        "subgoals": ["Investigate and report what you find; change nothing."],
+    },
+    "prime": {
+        "label": "Drive a goal (a new storm)",
+        "does": "Start a new autonomous storm from a Starlark prime template (from this project's Stormfile or an explicitly chosen global template).",
+        "kind": "storm",
+    },
+    "text-only": {"text_only": True},
+}
+
+# Preserve each surface's choices and their order, even when two surfaces use
+# the same launch implementation. The console API also has a hidden text mode.
+_chat_modes = ["implementer", "summit", "investigate"]
+_named_modes = _chat_modes + ["prime"]
+_lifecycle = {
+    "modes": _conversation_modes,
+    "admission": {
+        "console_menu": _named_modes,
+        "launch": _named_modes + ["text-only"],
+        "named_storm": _named_modes,
+        "import": ["implementer", "investigate", "summit"],
+        "mcp_conversation": _chat_modes,
+        "mcp_lifecycle": _named_modes,
+    },
+    "default_conversation": "implementer",
+    "default_storm": "prime",
+    "common_actions": ["set_title"],
+    "control_actions": _control_actions + ["spawn_supervisor", "stop_supervisor"],
+    # Display of legacy storm configs that have no separate conversation record.
+    "legacy_storm_modes": {"interactive": "implementer", "control": "summit", "default": "prime"},
+}
+
 def host_policy():
     return {
         "model_tiers": ["classical", "fast", "workhorse", "apex"],
@@ -283,6 +362,7 @@ def host_policy():
                 "text-only": {"label": "Text-only"},
             },
         },
+        "conversation_lifecycle": _lifecycle,
         "runner_default": "mender",
         "profiles": _classes,
     }

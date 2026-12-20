@@ -61,7 +61,15 @@ from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.navigation import CONVERSATION_END_STATES, navigation, project_home_url
 from firestorm.overview import render_task_graph, sparkline
 from firestorm.overview import task_queue as build_task_queue
-from firestorm.plugins.agent import admitted_session_classes, conversation_display, session_allows, session_display
+from firestorm.plugins.agent import (
+    DEFAULT_CONVERSATION_MODE,
+    admitted_session_classes,
+    conversation_display,
+    conversation_modes,
+    conversation_policy,
+    session_allows,
+    session_display,
+)
 from firestorm.runtime.attachments import (
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
@@ -96,7 +104,6 @@ from firestorm.watch.cases import (
 )
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
 from firestorm.watch.commands import (
-    AGENT_MODES,
     attach_minion,
     job_goal,
     job_resources,
@@ -1349,8 +1356,8 @@ async def index(request: Request) -> HTMLResponse:
         sidebar_context={"project": project} if project else {},
         project=project,
         selected_project=selected_project,
-        modes=AGENT_MODES,
-        default_mode="implementer",
+        modes={mode: conversation_policy(mode) for mode in conversation_modes("console_menu")},
+        default_mode=DEFAULT_CONVERSATION_MODE,
         templates=templates,
         projects=projects,
         ask=random.choice(ASKS),
@@ -1818,6 +1825,7 @@ async def project_home_view(request: Request) -> HTMLResponse:
         event_query["node"] = filters.node
     return render(
         "project_home.html",
+        default_mode=DEFAULT_CONVERSATION_MODE,
         nav=nav,
         sidebar_context={"project_home": name},
         project=name,
