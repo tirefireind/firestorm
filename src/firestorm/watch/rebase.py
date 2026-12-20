@@ -22,7 +22,7 @@ from starlark import StarlarkError
 
 from firestorm.bundles.binding import target_scope
 from firestorm.bundles.follow import AMBIENT, FollowDecision, SupervisorFollow
-from firestorm.bundles.runtime import FlowError
+from firestorm.bundles.runtime import RuleError
 from firestorm.envelopes import pull_cause
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError, Fetched, GitRebase, legacy_refresh_branch
@@ -452,7 +452,7 @@ class HostAutoRebase:
                     opened = self._replay_read(forge.open_pulls)
                     try:
                         verify_evidence = self._replay_read(lambda: reauthorize(live, opened))
-                    except (FlowError, StarlarkError, ValueError) as exc:
+                    except (RuleError, StarlarkError, ValueError) as exc:
                         raise RebaseRefused("the pinned replay policy could not authorize publication") from exc
                 self._fence_before_push(live, protected)
                 if verify_evidence is not None:
@@ -1010,7 +1010,7 @@ class Rebasing:
             _, publication = self._prepare(git, pr, fetched, account, now, orphan=True)
             if publication is None:
                 raise CheckoutError("there is no patch-equivalent candidate to publish")
-        except (CheckoutError, FlowError, ForgejoError, OSError) as exc:
+        except (CheckoutError, RuleError, ForgejoError, OSError) as exc:
             self.finish(row, "stale", str(exc), now)
             return False
         finally:
@@ -1075,7 +1075,7 @@ class Rebasing:
             account = self.mending._forge_account()
             git = GitRebase(worktree, account, cache_root=self.service.instance_root / "cache")
             conflicts, publication = self._prepare(git, pr, fetched, account, now)
-        except (CheckoutError, FlowError, ForgejoError, OSError) as exc:
+        except (CheckoutError, RuleError, ForgejoError, OSError) as exc:
             if worktree is not None:
                 self.mending.checkout.remove_worktree(worktree)
             return {"activation_id": None, "reason": self.finish(row, "escalated", str(exc), now)}

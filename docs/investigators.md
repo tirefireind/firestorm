@@ -91,7 +91,7 @@ refusal. Each request directory (including a decline) retains `decision-*.json`
 with the exact observations and decisions. A queued run also retains
 `evidence-*.json` and the probe artifacts, and (if requested) `report.json`.
 To replay a decision, load the bundle by `observation.manifest`, and call
-`observation.policy` with `record(**observation)` using `FlowHost.call`.
+`observation.policy` against `record(**observation)` using the bundle’s `PinnedRules.policy` binding.
 The same observation can be replayed against an alternate bundled policy
 without running Bazel or contacting Midden.
 

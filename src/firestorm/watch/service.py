@@ -25,7 +25,6 @@ from firestorm.bundles.actions import for_job, prime_actions
 from firestorm.bundles.binding import (
     Resolved,
     active_manifest,
-    applied_chart,
     applied_config,
     bind_event_source,
     credential_reference,
@@ -36,10 +35,11 @@ from firestorm.bundles.binding import (
     standing_target_for_job,
     target_scope,
 )
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.agent import conversation_policy, profile_for, worktree_conversation_modes
 from firestorm.plugins.chit import ChitCli, ChitError
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest
@@ -450,13 +450,14 @@ class WatchService:
             policy_target = found["targets"].get(task_ref, {})
         else:
             policy_target = found["target"] if found else {}
+        rules = PinnedRules(found["bundle"]) if found else None
         turn = policy_target.get("decisions", {}).get("turn")
-        turn_chart = applied_chart(found["bundle"], turn) if turn else None
+        turn_chart = rules.decision(turn) if turn else None
         if config.kind in {MEND, LEDGER, SUPERVISE}:
             turn_chart = bind_mend_turn(turn_chart)
         baseline = policy_target.get("decisions", {}).get("turn_baseline") if config.kind == REVIEW else None
         turn_baseline_chart = (
-            applied_chart(found["bundle"], baseline)
+            rules.decision(baseline)
             if baseline and baseline != turn
             else (turn_chart if baseline else None)
         )
@@ -470,11 +471,11 @@ class WatchService:
                 raise ValueError("the pinned review turn_baseline must support v2 observations")
         review_decisions = policy_target.get("decisions", {}) if config.kind == REVIEW else {}
         compat = review_decisions.get("turn_compat")
-        turn_compat_chart = applied_chart(found["bundle"], compat) if compat else None
+        turn_compat_chart = rules.decision(compat) if compat else None
         sweep = review_decisions.get(SWEEP)
         review_sweep = ReviewSweep(found["bundle"], sweep) if sweep else None
         replay = review_decisions.get("auto_rebase")
-        auto_rebase_chart = applied_chart(found["bundle"], replay) if replay else None
+        auto_rebase_chart = rules.decision(replay) if replay else None
         if auto_rebase_chart is not None and auto_rebase_chart.arity != 1:
             raise ValueError("a pinned auto_rebase must decide on one facts record")
         if turn_compat_chart is not None and (
@@ -486,7 +487,7 @@ class WatchService:
             if config.kind == REVIEW and config.trigger_bound
             else None
         )
-        landing_chart = applied_chart(found["bundle"], landing) if landing else None
+        landing_chart = rules.decision(landing) if landing else None
         review_verdicts = rebase_conflict_phase = on_review_verdict = None
         repair_step = None
         if found:
@@ -500,7 +501,7 @@ class WatchService:
             review_ref = (found["target"]["attr"].get("review_ref") or {}).get("ref")
             reviewer = found["targets"].get(review_ref, {})
             if select := reviewer.get("decisions", {}).get("verdicts_at_head"):
-                review_verdicts = partial(FlowHost(found["bundle"]).call, select)
+                review_verdicts = rules.policy(select)
             rebase_conflict_phase = conflict_phase(found["target"], found["targets"])
         skills = (
             {**{role: bound["skills"] for role, bound in found["roles"].items()}, "resolver": found["resolver_skills"]}
@@ -657,7 +658,7 @@ class WatchService:
                     allocation_changed=allocation_changed,
                     bundle_changed=bundle_changed,
                 )
-            except FlowError as exc:
+            except RuleError as exc:
                 self._withdraw()
                 self._review_fault(now, result, exc)
                 return result

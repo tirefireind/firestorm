@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.runtime import record
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError
 from firestorm.plugins.midden import Midden, MiddenError
@@ -69,11 +70,11 @@ def _incomplete(facts: dict, detail: str) -> dict:
     }
 
 
-def _decide(host: FlowHost, spec: dict, observation: dict, trace: Path) -> dict:
+def _decide(rules: PinnedRules, spec: dict, observation: dict, trace: Path) -> dict:
     # Retain observations even when policy does not return a valid decision.
     _write(trace, {"observation": observation})
     # Use the same map ordering during live evaluation and receipt replay.
-    decision = host.call(spec, record(**json.loads(json.dumps(observation, sort_keys=True))))
+    decision = rules.policy(spec)(record(**json.loads(json.dumps(observation, sort_keys=True))))
     if not isinstance(decision, dict) or decision.get("action") not in ("run", "finish", "retry", "report"):
         raise _Refused("invalid investigator action")
     reason = decision.get("reason")
@@ -102,11 +103,11 @@ def _legacy_facts(pins: dict, intake: dict) -> dict:
     }
 
 
-def _legacy_decide(host: FlowHost, spec: dict, facts: dict, attempts: list, trace: Path) -> dict:
+def _legacy_decide(rules: PinnedRules, spec: dict, facts: dict, attempts: list, trace: Path) -> dict:
     observation = dict(facts, attempts=[packet["status"] for packet in attempts])
     saved = {"abi": "v1", "policy": spec, "observation": observation}
     _write(trace, saved)
-    action = host.call(spec, record(**json.loads(json.dumps(observation, sort_keys=True))))
+    action = rules.policy(spec)(record(**json.loads(json.dumps(observation, sort_keys=True))))
     if action not in ("run", "finish", "report"):
         raise _Refused("invalid legacy investigator action")
     decision = {"action": action, "reason": f"Legacy investigator returned {action}"}
@@ -283,13 +284,13 @@ class Investigators:
         # the pin to start a new measurement. A restart is not a fresh request.
         decision = None
         if not reconcile:
-            host = FlowHost(self.work.service.bound.bundle)
+            rules = PinnedRules(self.work.service.bound.bundle)
             trace = path / "decision-0.json"
             if abi == "v1":
-                decision = _legacy_decide(host, spec, pins, [], trace)
+                decision = _legacy_decide(rules, spec, pins, [], trace)
             else:
                 observation = dict(pins, **intake, phase="request", attempts=[], previous=previous, report=None)
-                decision = _decide(host, spec, observation, trace)
+                decision = _decide(rules, spec, observation, trace)
             if decision["action"] == "finish":
                 return f"investigator declined: {decision['reason']}"
             if decision["action"] != "run":
@@ -378,14 +379,14 @@ class Investigators:
                 raise _StaleAuthority("investigation pins or authority changed")
 
             authorize()
-            host = FlowHost(bundle)
+            rules = PinnedRules(bundle)
 
             def observe(phase, trace, **extra):
                 intake = authorize(observe=True)
                 if abi == "v1":
-                    return _legacy_decide(host, spec, facts, attempts, trace)
+                    return _legacy_decide(rules, spec, facts, attempts, trace)
                 return _decide(
-                    host,
+                    rules,
                     spec,
                     dict(
                         facts,

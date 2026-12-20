@@ -25,8 +25,9 @@ from datetime import datetime
 from functools import cached_property, lru_cache
 from typing import Any
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest
-from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.runtime import record
 from firestorm.bundles.stormfile import DEFS
 
 _RULES = "@firestorm//defs:watchdog.star"
@@ -40,9 +41,9 @@ class SamplingPolicy:
         self._decisions = dict(decisions or {})
 
     @cached_property
-    def _host(self) -> FlowHost:
+    def _rules(self) -> PinnedRules:
         assert self._bundle is not None
-        return FlowHost(self._bundle)
+        return PinnedRules(self._bundle)
 
     def _binding(self, name: str) -> tuple[SamplingPolicy, dict[str, str]]:
         if ref := self._decisions.get(name):
@@ -51,15 +52,15 @@ class SamplingPolicy:
 
     def decide(self, name: str, *facts: Any) -> Any:
         policy, ref = self._binding(name)
-        return policy._host.call(ref, *facts)
+        return policy._rules.policy(ref)(*facts)
 
     def wake(self, card: dict[str, Any], recent: list[str], *, has_auditor: bool) -> dict[str, Any]:
         policy, ref = self._binding("wake")
-        result, path = policy._host.evaluate(ref, card, recent)
+        result, path = policy._rules.traced_policy(ref)(card, recent)
         if has_auditor and result["fresh"] and path:
             # Resolve the requested handoff before persisting a woke receipt. A graph
             # cannot launch a session; the host still queues and admits the auditor.
-            policy._host.graph(ref).resolve_handoff(path[-1], "audit", "spawn_actor")
+            policy._rules.native.graph(ref).resolve_handoff(path[-1], "audit", "spawn_actor")
         return result
 
 

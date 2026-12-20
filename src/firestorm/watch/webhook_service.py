@@ -13,10 +13,11 @@ from typing import Any
 import starlark as sl
 from firestorm._queries import IngressEvent, Queries
 
-from firestorm.bundles.manifest import Bundle, bundle_loader
-from firestorm.bundles.rule_graph import RuleGraph
-from firestorm.bundles.runtime import FlowHost
-from firestorm.bundles.webhooks import evaluate_webhook_graph, find_webhook, read_pinned_bundle
+from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.history import opaque_payload
+from firestorm.bundles.manifest import read_pin
+from firestorm.bundles.runtime import is_graph
+from firestorm.bundles.webhooks import evaluate_webhook_graph, find_webhook
 from firestorm.store import Store, watched
 from firestorm.storms import ARCHIVED, DONE, STOPPED
 from firestorm.watch import commands
@@ -38,23 +39,11 @@ def _finite_float(value: str) -> float:
     return number
 
 
-def _opaque_json(value: Any) -> Any:
-    """Prevent caller-controlled JSON maps from becoming legacy wire records."""
-    if isinstance(value, list):
-        return [_opaque_json(item) for item in value]
-    if isinstance(value, dict):
-        fields = {key: _opaque_json(item) for key, item in value.items()}
-        if value.keys() == {"kind", "fields"} and value["kind"] in ("starlark_struct", "starlark_dict"):
-            return {"kind": "starlark_dict", "fields": fields}
-        return fields
-    return value
-
-
-def _event(row: IngressEvent, *, legacy: bool) -> dict[str, Any]:
+def _event(row: IngressEvent, *, historical: bool = False) -> dict[str, Any]:
     try:
         payload = json.loads(row.payload, parse_constant=_reject_constant, parse_float=_finite_float)
-        if legacy:
-            payload = _opaque_json(payload)
+        if historical:
+            payload = opaque_payload(payload)
         encoding = "json"
     except (ValueError, RecursionError):
         payload = base64.b64encode(row.payload).decode("ascii")
@@ -79,14 +68,15 @@ class WebhookService:
 
     def run_once(self) -> list[dict[str, Any]]:
         """A crash may repeat pure evaluation, but committed results are never delivered again."""
-        bundles: dict[str, Bundle] = {}
+        pins: dict[str, PinnedRules] = {}
         outcomes = []
         for event in self.store.q.pending_ingress_events(batch_size=_BATCH_SIZE).fetchall():
             failure = None
             try:
-                if event.manifest_id not in bundles:
-                    bundles[event.manifest_id] = read_pinned_bundle(self.instance, event.manifest_id)
-                result, effects = self._deliver(event, bundles[event.manifest_id])
+                if event.manifest_id not in pins:
+                    bundle = read_pin(self.instance, event.manifest_id)
+                    pins[event.manifest_id] = PinnedRules(bundle, event.manifest_id)
+                result, effects = self._deliver(event, pins[event.manifest_id])
                 with self.store.q.transaction(mode="IMMEDIATE") as tx:
                     if not tx.complete_ingress_event(
                         id=event.id,
@@ -161,21 +151,20 @@ class WebhookService:
         return bool(targets)
 
     @staticmethod
-    def _deliver(event: IngressEvent, bundle: Bundle) -> tuple[str, list[dict[str, Any]]]:
-        found = find_webhook(bundle, project=event.project, forge=event.forge, name=event.source)
+    def _deliver(event: IngressEvent, rules: PinnedRules) -> tuple[str, list[dict[str, Any]]]:
+        found = find_webhook(rules.bundle, project=event.project, forge=event.forge, name=event.source)
         if found is None:
             raise ValueError("no webhook target for this ingress event in its pinned bundle")
         _, target = found
         implementation = target["implementation"]
-        if isinstance(implementation, dict) and implementation.get("kind") == "graph_ref":
-            graph = RuleGraph(implementation, bundle_loader(bundle))
-            completion, effects = evaluate_webhook_graph(graph, _event(event, legacy=False), target["attr"])
+        if is_graph(implementation):
+            graph = rules.native.graph(implementation)
+            completion, effects = evaluate_webhook_graph(graph, _event(event), target["attr"])
         else:
             # Already accepted receipts may still name a pre-graph bundle. Replay only that pin.
-            plan = FlowHost(bundle, implementation).replay(_event(event, legacy=True), target["attr"], {}, webhook=True)
-            if plan["actors"] or plan["publications"] or plan["suspended"] or len(plan["completions"]) != 1:
-                raise ValueError("a webhook rule must complete without actor or publication effects")
-            completion, effects = plan["completions"][0], plan["webhook_effects"]
+            completion, effects = rules.history.complete(
+                implementation, _event(event, historical=True), target["attr"], webhook=True
+            )
         result = json.dumps(completion, allow_nan=False, separators=(",", ":"))
         if len(result) > _MAX_RESULT_BYTES:
             raise ValueError("webhook completion is too large")

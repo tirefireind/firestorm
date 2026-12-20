@@ -20,7 +20,7 @@ from firestorm import storms
 from firestorm.bundles.binding import review_turn_slot, target_scope
 from firestorm.bundles.manifest import digest
 from firestorm.bundles.prompt_fragments import director_context
-from firestorm.bundles.runtime import FlowError
+from firestorm.bundles.runtime import RuleError
 from firestorm.envelopes import pull_cause
 from firestorm.plugins.forgejo import (
     ANNOTATIONS,
@@ -79,6 +79,7 @@ from firestorm.watch.review_publication import (
     settlement_fault,
 )
 from firestorm.watch.review_publication import load as load_publication
+from firestorm.watch.review_refinement import refinement_pin
 from firestorm.watch.review_repair import REVIEW_CONTEXT, ReviewRepairs
 from firestorm.watch.review_replay import ReplayObservations, ReplaySweep
 from firestorm.watch.review_retention import CIRCUIT, RETENTION
@@ -93,7 +94,6 @@ from firestorm.watch.review_snapshot import (
     reviewed_patch_changed,
 )
 from firestorm.watch.review_sweep import REVIEW_SWEEP_RECEIPT_VERSION, SELECT, SWEEP, review_sweep_observation
-from firestorm.watch.review_refinement import refinement_pin
 from firestorm.watch.review_workflow import ReviewWorkflow, render_actor
 from firestorm.watch.scheduler import Request
 from firestorm.watch.sources import SnapshotPoll, read_snapshot
@@ -285,7 +285,7 @@ class Reviewing(ReplayObservations):
             manifest_id = actor.get("manifest_id")
         try:
             policy = load_retention(self.service.instance_root, manifest_id, self.config.id)
-        except FlowError as exc:
+        except RuleError as exc:
             target, definition = {}, {"manifest_id": manifest_id}
             outcome = {"action": "refused", "reason": str(exc)}
         else:
@@ -964,7 +964,7 @@ class Reviewing(ReplayObservations):
                     inputs=inputs,
                     actor=limits,
                 )
-            except FlowError as exc:
+            except RuleError as exc:
                 if future is None:
                     raise
                 self.workflows.fail(future[0], pr.number, exc)
@@ -2060,7 +2060,7 @@ class Reviewing(ReplayObservations):
         recipients.append(("watch", watch_id, case.activation_id))
         index = choose("recipient", {"roles": [role for role, _, _ in recipients]})
         if type(index) is not int or not 0 <= index < len(recipients):
-            raise FlowError("repeat consultation must select a verified recipient")
+            raise RuleError("repeat consultation must select a verified recipient")
         _, job_id, session_id = recipients[index]
         web.consult_on_repeat_review_finding(
             repo=self.config.repo_key,
@@ -2245,7 +2245,7 @@ class Reviewing(ReplayObservations):
             }
             plan, trace = policy.decide("plan", facts)
             if not isinstance(plan, dict) or not isinstance(action := plan.get("action"), str):
-                raise FlowError("review publication must select a named effect")
+                raise RuleError("review publication must select a named effect")
             journal(trace, "plan")
             if action == "observe_findings" and not findings_observed and client:
                 findings = extract_findings(body)
@@ -2257,7 +2257,7 @@ class Reviewing(ReplayObservations):
                 continue
             break
         else:
-            raise FlowError("review publication exceeded its observation budget")
+            raise RuleError("review publication exceeded its observation budget")
 
         # Policy chooses the disposition. It cannot enlarge the host's write authority.
         if action in ("post", "recover", "consult_repeat", "consult_acceptance") and writable:
@@ -2275,7 +2275,7 @@ class Reviewing(ReplayObservations):
             outcome["state"] = state
             if state == "publication_unresolved":
                 if not write_attempted:
-                    raise FlowError("unresolved review publication requires an attempted write")
+                    raise RuleError("unresolved review publication requires an attempted write")
                 outcome["detail"] = (
                     "Forgejo review write could not be confirmed. Check the pull request; Firestorm did not repost."
                 )
@@ -2299,7 +2299,7 @@ class Reviewing(ReplayObservations):
                     config.id, config.repo_key, case, matches[index], now
                 )
             if rejected is None:
-                raise FlowError("repeat consultation must reference observed or recorded evidence")
+                raise RuleError("repeat consultation must reference observed or recorded evidence")
             self._consult_on_repeat_finding(case, pr, rejected, body, choose)
             outcome.update(state="duplicate_finding", detail="repeat blocking finding withheld for owner decision")
         elif action == "recover" and writable and type(plan.get("review")) is int and plan["review"] in candidates:
@@ -2340,7 +2340,7 @@ class Reviewing(ReplayObservations):
             if posted.id <= 0 or (posted.user, posted.commit_id, posted.state) != (config.login, case.head_sha, event):
                 raise ForgejoError("forge did not confirm the review identity, event and head")
         else:
-            raise FlowError(f"review publication effect {action!r} exceeds the observed authority")
+            raise RuleError(f"review publication effect {action!r} exceeds the observed authority")
 
         if posted:
             outcome.update(
@@ -2372,7 +2372,7 @@ class Reviewing(ReplayObservations):
         fault = settlement_fault(settlement, effects)
         journal(trace.with_evidence(host_refused=bool(fault)), "settle")
         if fault:
-            raise FlowError(fault)
+            raise RuleError(fault)
         continuation = self._continuation(
             pr,
             now,
@@ -2455,7 +2455,7 @@ class Reviewing(ReplayObservations):
         except ForgejoError as exc:
             # The report is durable, independent of whether another actor could be offered.
             return {"activation_id": case.activation_id, "state": "running", "detail": str(exc)[:300]}
-        except FlowError as exc:
+        except RuleError as exc:
             return await self.service.close(case.activation_id, "failed", now, detail=str(exc)[:300])
         if answer:
             self._answer(case, review, outcome["state"], outcome.get("review_url"), now, pr=pr)
@@ -2540,8 +2540,8 @@ class Reviewing(ReplayObservations):
                 or reply.get("mode") not in ("ambient", "wake", "skip")
                 or type(reply.get("close")) is not bool
             ):
-                raise FlowError("invalid review requester disposition")
-        except FlowError as exc:
+                raise RuleError("invalid review requester disposition")
+        except RuleError as exc:
             log.warning("%s did not answer review request for #%s: %s", self.config.id, case.pr, exc)
             return
         self.cases.record_decision(
@@ -2620,7 +2620,7 @@ class Reviewing(ReplayObservations):
                         outcome = {"state": "failed", "detail": "held verdict is no longer on record"}
                 except ForgejoError:
                     continue
-                except FlowError as exc:
+                except RuleError as exc:
                     outcome = {"state": "failed", "detail": str(exc)[:300]}
             outcome.pop("published_at", None)
             state = outcome.pop("state")

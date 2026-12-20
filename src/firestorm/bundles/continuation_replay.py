@@ -12,7 +12,7 @@ from firestorm._watch_queries import Queries
 
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import Bundle, read
-from firestorm.bundles.runtime import FlowError
+from firestorm.bundles.runtime import RuleError
 from firestorm.connections import read_only
 from firestorm.plugins.forgejo import ci_verdict
 from firestorm.statechart import StateChart
@@ -236,7 +236,7 @@ class DeliveryReplay:
             facts = self._facts(phase, observed)
             try:
                 intent, refused = replay_review_intent(policy, phase, {**observed, "facts": facts}, candidate=True)
-            except FlowError as exc:
+            except RuleError as exc:
                 raise MissingDeliveryEvidence(f"candidate {phase} evaluation failed: {exc}") from exc
         self.steps[phase] = _Step(observed, facts, intent, refused)
         return facts, intent, refused

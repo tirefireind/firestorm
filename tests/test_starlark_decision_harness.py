@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 
 from firestorm.bundles.binding import applied_chart
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import build_stormfile, read, write
-from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.runtime import RuleRuntime, record
 from firestorm.plugins.forgejo import Review, parse_pull
 from firestorm.plugins.protocol import HostAccess
 from firestorm.statechart import StateChart
@@ -217,7 +218,7 @@ def test_pinned_mend_ci_decision(applied, scenario, turn, dispatch, action) -> N
 
 def test_review_verdict_hook_maps_observed_evidence_back_to_forge_reviews(applied) -> None:
     bundle, hooks = applied
-    host = FlowHost(bundle)
+    rules = PinnedRules(bundle)
     approval = Review(
         id=1,
         user="critic",
@@ -230,7 +231,7 @@ def test_review_verdict_hook_maps_observed_evidence_back_to_forge_reviews(applie
     )
 
     def select(*args):
-        return host.call(hooks["review", "verdicts_at_head"], *args)
+        return rules.policy(hooks["review", "verdicts_at_head"])(*args)
 
     assert verdicts_at_head([approval], "rebased-head", {"old-head"}, select=select) == {"critic": approval}
     assert verdicts_at_head([approval], "rebased-head", set(), select=select) == {}
@@ -241,15 +242,15 @@ def test_pinned_ambient_rule_receives_a_typed_record(applied) -> None:
     ref = hooks["prime", "prime_event_ambient"]
     assert ref["kind"] == "graph_ref"
     facts = {"kind": "watchdog_action", "has_free_slot": True, "idle": True}
-    assert FlowHost(bundle).call(ref, facts | {"action": "redrive_prime"}) is False
-    assert FlowHost(bundle).call(ref, facts | {"action": "report_finding"}) is True
+    assert RuleRuntime(bundle).call(ref, facts | {"action": "redrive_prime"}) is False
+    assert RuleRuntime(bundle).call(ref, facts | {"action": "report_finding"}) is True
 
 
 def test_follow_graph_exposes_only_phase_local_handoffs(applied) -> None:
     bundle, hooks = applied
     ref = hooks["prime", "follow"]
     assert hooks["mend", "follow"] == ref
-    graph = FlowHost(bundle).graph(ref)
+    graph = RuleRuntime(bundle).graph(ref)
     assert not graph.reachable(cases={0: "scope"}).effects
     assert set(graph.reachable(cases={0: "prepared"}).effects) == {
         "follow_publish", "follow_resolve", "follow_escalate",
@@ -267,7 +268,7 @@ def test_review_reactor_exposes_only_phase_local_handoffs(applied) -> None:
     bundle, _ = applied
     [deployment] = bundle.manifest["flowsets"]
     review = next(target for target in deployment["flows"] if target["adapter"] == "review")
-    reactor = FlowHost(bundle).graph(review["attr"]["reactor"])
+    reactor = RuleRuntime(bundle).graph(review["attr"]["reactor"])
     expected = {
         "before_collect": {"take_triggers", "sweep", "collect", "fire_wakes"},
         "after_collect": {"take_triggers", "sweep"},
@@ -323,7 +324,7 @@ def test_watchdog_scores_observed_activity_and_suppresses_a_recent_alarm(applied
     bundle, hooks = applied
     slots = {name: ref for (adapter, name), ref in hooks.items() if adapter == "watchdog"}
     assert all(ref["kind"] == "graph_ref" for ref in slots.values())
-    graph = FlowHost(bundle).graph(slots["wake"])
+    graph = RuleRuntime(bundle).graph(slots["wake"])
     assert graph.analysis.edges == {("run", "launch")}
     assert set(graph.analysis.effects) == {"spawn_actor"}
     assert graph.analysis.effects["spawn_actor"].signature.grant == "launch_session"
@@ -417,10 +418,10 @@ storm.apply([storm.flowset(name = "local", flows = [watch], triggers = [
     [flowset] = bundle.manifest["flowsets"]
     [watch] = flowset["flows"]
     hooks = watch["decisions"]
-    host = FlowHost(bundle)
+    rules = PinnedRules(bundle)
     chart = applied_chart(bundle, hooks["admission"])
 
-    assert host.call(hooks["accept"], record(score=4)) is True
+    assert rules.policy(hooks["accept"])(record(score=4)) is True
     rejected = chart.decide({"score": 3})
     assert (rejected["turn"], chart.trace(rejected).path) == ("out_of_scope", ("scope",))
     accepted = chart.decide({"score": 4})
