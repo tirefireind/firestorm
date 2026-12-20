@@ -16,7 +16,6 @@ from firestorm.plugins.forgejo import VERDICT_STATES, PullRequest, Review
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 
 OUT_OF_SCOPE, AUTHOR, SETTLING, REVIEWER, DIRECTOR = ("out_of_scope", "author", "settling", "reviewer", "director")
-REVIEW_SWEEP_RECEIPT_VERSION = 5  # Selection records the whole pre-admission continuation.
 
 
 @cache
@@ -139,35 +138,12 @@ def _intake_chart(chart: StateChart | None, compat: StateChart | None = None) ->
 
 
 def intake_fault(result: dict, start: str | None, facts: dict) -> ValueError | None:
-    """Validate observation and selection effects at the same live/shadow boundary."""
+    """Validate intake at the same live/shadow boundary."""
     action = result.get("action")
     if (start is None and action == "observe") or (start == "observe_review" and action == "observe"):
         return None
     if start == "observe_review" and action == "probe_git":
         return ValueError("review observation requested the same Git probe twice") if facts.get("git_probed") else None
-    if start == "review_sweep_turn" and "action" in result:
-        if action not in ("before_review", "probe_restack", "probe_git", "observe_turn"):
-            return ValueError(f"unknown review sweep action: {action!r}")
-        if action in facts["effects"]:
-            return ValueError(f"review sweep repeated {action} on the same snapshot")
-        if facts["grant"] and action == "before_review":
-            return ValueError("review grant may not replay a branch")
-        return None
-    if start == "select_review":
-        offers = result.get("offers")
-        available = {item["key"] for item in facts["candidates"]}
-        if not isinstance(offers, list):
-            return ValueError("review selection must return a list of offers")
-        for item in offers:
-            if (
-                not isinstance(item, dict)
-                or not isinstance(item.get("key"), str)
-                or item["key"] not in available
-                or type(item.get("priority")) is not int
-            ):
-                return ValueError("review selection must reference a distinct observed offer and integer priority")
-            available.remove(item["key"])
-        return None
     try:
         validate_turn_result(result)
         if start != "admit_offer" and result["dispatch"]:
@@ -279,46 +255,6 @@ def admit_offer(
 def unavailable_offer_trace(chart: StateChart | None, missing: str, compat: StateChart | None = None) -> DecisionTrace:
     # No offer evaluation happened; in particular, a failed read is not a missing CI context.
     return _intake_chart(chart, compat).trace_attempt(start="admit_offer", disposition="unavailable", missing=missing)
-
-
-def sweep_effect(
-    chart: StateChart, entry: str, facts: dict, observe: Callable[[DecisionTrace], None] | None = None,
-) -> dict:
-    return _evaluate(chart, (facts,), observe, start=entry, intake=True)
-
-
-def review_sweep_path(
-    chart: StateChart,
-    initial: dict,
-    perform: Callable[[str], dict | None],
-    observe: Callable[[DecisionTrace], None] | None = None,
-) -> tuple[dict | None, dict]:
-    """Resume the chart with each effect receipt; None means the adapter stopped the path."""
-    effects: dict = {}
-    facts = {**initial, "effects": effects}
-    while True:
-        result = sweep_effect(chart, "review_sweep_turn", facts, observe)
-        action = result.get("action")
-        if action is None or action == "observe_turn":
-            return result, effects
-        receipt = perform(action)
-        if receipt is None:
-            return None, effects
-        effects.update(receipt)
-
-
-def review_sweep_observation(initial: dict, effects: dict, *, observed_checks: list[dict[str, str]] | None) -> dict:
-    """Inputs to observe_review that depend on which sweep effects ran."""
-    facts = {
-        # A negative probe cannot invalidate an exact-pair queue row.
-        "restack_pending": initial["restack_queued"] or effects.get("probe_restack", False),
-        # None (not read) is different from an observed empty list. The later
-        # fallback Forgejo read cannot supply evidence to observe_review.
-        "checks": observed_checks if effects.get("before_review", {}).get("approval_observed") else None,
-    }
-    if "probe_git" in effects:
-        facts.update(git_probed=True, git_clean=effects["probe_git"])
-    return facts
 
 
 def review_inputs(reviews: Sequence[Review], *facts: object) -> list:

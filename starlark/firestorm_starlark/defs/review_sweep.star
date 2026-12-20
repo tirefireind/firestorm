@@ -32,8 +32,16 @@ review_sweep = storm.rule(
     entries = ["review_sweep_turn", "select_review"],
     arguments = [storm.provider(record = Sweep)],
     graph = {
-        "review_sweep_turn": storm.node(review_sweep_turn, _Step),
-        "select_review": storm.node(select_review, _Step),
+        "review_sweep_turn": storm.node(review_sweep_turn, _Step, handoffs = {
+            "before_review": "before_review",
+            "probe_restack": "probe_restack",
+            "observe_turn": "observe_turn",
+        }),
+        "select_review": storm.node(select_review, _Step, handoffs = {"select_review": "offers"}),
+        "before_review": storm.effect("review_before_review"),
+        "probe_restack": storm.effect("review_probe_restack"),
+        "observe_turn": storm.effect("review_observe_turn"),
+        "offers": storm.effect("review_select_offers"),
     },
     decision = True,
 )

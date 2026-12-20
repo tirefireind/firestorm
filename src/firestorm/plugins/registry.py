@@ -15,6 +15,20 @@ _WATCH = NativePlugin(
             EffectSignature(("selected", "dropped"), "pull_hints", "consume_review_triggers")
         ),
         "review_sweep": Effect(EffectSignature(("reason", "pull_hints"), "pull_observations", "schedule_review_sweep")),
+        # Sweep requests are bound to one exact observed pull pair or queue.
+        "review_before_review": Effect(
+            EffectSignature(("pull", "head", "base"), "integration_receipt", "authorize_review_integration")
+        ),
+        "review_probe_restack": Effect(
+            EffectSignature(("pull", "head", "base", "tips"), "restack_observation", "observe_restack")
+        ),
+        "review_probe_git": Effect(EffectSignature(("pull", "head", "base"), "git_observation", "observe_git")),
+        "review_observe_turn": Effect(
+            EffectSignature(("pull", "head", "base", "effects"), "review_evidence", "observe_review_turn")
+        ),
+        "review_select_offers": Effect(
+            EffectSignature(("candidates", "selection"), "offer_batch", "offer_review_requests")
+        ),
         "review_collect": Effect(EffectSignature(("running_reviews",), "settlements", "collect_reviews")),
         "review_fire_wakes": Effect(EffectSignature(("watch", "now"), "wake_receipts", "fire_agent_wakes")),
         "review_release": Effect(EffectSignature(("held_review",), "settlement", "release_held_review")),

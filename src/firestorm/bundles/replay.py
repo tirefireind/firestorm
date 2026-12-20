@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -25,7 +26,14 @@ import starlark
 from firestorm._queries import Queries as ConsoleQueries
 from firestorm._watch_queries import Queries
 
-from firestorm.bundles.binding import CATCH_UP_V2, adapter, applied_chart, review_turn_slot, target_scope
+from firestorm.bundles.binding import (
+    CATCH_UP_V2,
+    adapter,
+    applied_chart,
+    bundle_targets,
+    review_turn_slot,
+    target_scope,
+)
 from firestorm.bundles.continuation_replay import (
     DeliveryReplay,
     MissingDeliveryEvidence,
@@ -39,17 +47,11 @@ from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.connections import read_only
 from firestorm.plugins.forgejo import ForgejoPulls
 from firestorm.projects import describe
-from firestorm.statechart import StateChart, validate_turn_result
+from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.commands import _project_repo_spec
 from firestorm.watch.mend_policy import EXECUTION_ENTRIES, evaluate_execution
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE, OwnerCIWakePolicy
-from firestorm.watch.policy import (
-    REVIEW_SWEEP_RECEIPT_VERSION,
-    intake_fault,
-    legacy_review_admission,
-    review_sweep_observation,
-    review_sweep_path,
-)
+from firestorm.watch.policy import intake_fault, legacy_review_admission
 from firestorm.watch.review_continuation import (
     CONTINUATION,
     STATUS,
@@ -64,6 +66,14 @@ from firestorm.watch.review_reactor import REACTOR, ReviewReactor
 from firestorm.watch.review_replay import PICKUP, MissingReplayEvidence, shadow_replay
 from firestorm.watch.review_replay import SLOT as INTEGRATION_REPLAY
 from firestorm.watch.review_retention import RETENTION, RetentionPolicy
+from firestorm.watch.review_sweep import (
+    ORDER,
+    REVIEW_SWEEP_RECEIPT_VERSION,
+    SELECT,
+    SWEEP,
+    ReviewSweep,
+    review_sweep_observation,
+)
 
 CATEGORIES = ("unchanged", "newly_dispatched", "newly_suppressed", "outcome_changed")
 SAMPLE_LIMIT = 10
@@ -97,6 +107,7 @@ _Decision = (
     StateChart
     | SupervisorFollow
     | ReviewReactor
+    | ReviewSweep
     | PublicationPolicy
     | ContinuationPolicy
     | StatusPolicy
@@ -118,16 +129,8 @@ def _decisions(
     As in WatchService.bind, a prime's turn policy belongs to its referenced task
     minion. That minion may also be bound directly under its own target name.
     """
-    targets: dict[str, dict[str, Any]] = {}
-    review_sources = set()
-    for group in bundle.manifest["flowsets"]:
-        review_sources.update(
-            trigger["target"] for trigger in group.get("triggers", []) if trigger["source"]["kind"] == ForgejoPulls.kind
-        )
-        for target in group["flows"]:
-            if target["name"] in targets and targets[target["name"]] != target:
-                raise ValueError(f"ambiguous candidate target {target['name']!r}")
-            targets[target["name"]] = target
+    targets, triggers = bundle_targets(bundle, reject_ambiguous=True)
+    review_sources = {trigger["target"] for trigger in triggers if trigger["source"]["kind"] == ForgejoPulls.kind}
     by_target: dict[_DecisionKey, _Decision] = {}
     menders: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
@@ -159,6 +162,9 @@ def _decisions(
             by_target[scope, name, STATUS] = continuation.status
             by_target[scope, name, VERDICTS] = continuation.verdicts
         for slot, reference in decisions.items():
+            if slot == SWEEP:
+                by_target[scope, name, slot] = ReviewSweep(bundle, reference)
+                continue
             kind = reference.get("kind")
             if kind != "machine_ref" and not (kind == "graph_ref" and RuleGraph(reference, graph_loader).decision):
                 continue
@@ -268,8 +274,52 @@ def _check_selection_continuation(
             raise _UnavailableObservation(f"PR #{number} candidate {phase} differs before offer admission")
 
 
+def _selection_sweep_path(
+    policy: ReviewSweep, number: str, path: dict, auto_rebase: StateChart | None,
+    observe: Callable[[DecisionTrace], None],
+) -> tuple[bool, dict]:
+    """Replay the witnessed sweep prefix; only a complete path may justify an offer."""
+    initial, probes = path["initial"], path["probes"]
+    integration = path.get("integration_replay")
+    remaining = list(probes.items())
+
+    def perform(action: str) -> dict | None:
+        if (
+            action == "before_review" and len(remaining) >= 2
+            and remaining[0][0] == "probe_git" and remaining[1][0] == action
+            and (routed := remaining[1][1]) and "probe_git" in routed
+            and remaining[0][1] == {"probe_git": routed["probe_git"]}
+        ):
+            # The nested integration asked for the same cached Git read on
+            # this exact pair. Its ordered path still has to replay below.
+            remaining.pop(0)
+        if not remaining or remaining[0][0] != action:
+            reason = "no recorded" if action not in probes else "no next recorded"
+            raise _UnavailableObservation(f"PR #{number} has {reason} {action} receipt for selection")
+        if action == "before_review":
+            _check_integration_replay(number, auto_rebase, integration, action)
+        return remaining.pop(0)[1]
+
+    result, effects = policy.run(initial, perform, observe)
+    if result is None or result.get("action") != "observe_turn":
+        return False, effects
+    # Even effects that leave no downstream inputs are part of admission provenance.
+    if integration is not None and integration["steps"] and "before_review" not in effects:
+        raise _UnavailableObservation(
+            f"PR #{number} candidate skipped recorded integration replay effects before admission"
+        )
+    # A candidate can stop early, or omit an inert before_review. It cannot
+    # carry an offer forward after skipping a witnessed probe.
+    if any(
+        action != "before_review" or receipt != {"before_review": {"approval_observed": False}}
+        for action, receipt in remaining
+    ):
+        raise _UnavailableObservation(f"PR #{number} candidate skipped recorded sweep effects before admission")
+    return True, effects
+
+
 def _review_selection(
-    policy: StateChart,
+    policy: ReviewSweep,
     turn: StateChart | None,
     admission: StateChart | None,
     candidates: list[dict],
@@ -289,42 +339,21 @@ def _review_selection(
         _check_selection_turns(number, turn, [receipt for receipt in turns if receipt["phase"] == "scope"])
     continued = set()
     for number, path in paths.items():
-        initial, probes = path["initial"], path["probes"]
-        integration = path.get("integration_replay")
-        replayed_before_review = False
-
-        def perform(action: str) -> dict | None:
-            nonlocal replayed_before_review
-            if action in probes:
-                if action == "before_review":
-                    _check_integration_replay(number, auto_rebase, integration, action)
-                    replayed_before_review = True
-                return probes[action]
-            routed = probes.get("before_review") or {}
-            if action == "probe_git" and replayed_before_review and action in routed:
-                return {action: routed[action]}
-            raise _UnavailableObservation(f"PR #{number} has no recorded {action} receipt for selection")
-
         traces = []
         try:
-            result, effects = review_sweep_path(policy, initial, perform, traces.append)
+            continued_sweep, effects = _selection_sweep_path(policy, number, path, auto_rebase, traces.append)
         except _UnavailableObservation:
             raise
         except (ValueError, starlark.StarlarkError) as exc:
-            disposition = json.loads(traces[-1].observation_json)["host_disposition"]
+            disposition = json.loads(traces[-1].observation_json).get("host_disposition", "evaluation_error")
             return {"host_disposition": disposition, "reason": f"PR #{number}: {exc}"}
-        if result is None or result.get("action") != "observe_turn":
+        if not continued_sweep:
             continue
-        # Even effects that leave no downstream inputs are part of admission provenance.
-        if integration is not None and integration["steps"] and not replayed_before_review:
-            raise _UnavailableObservation(
-                f"PR #{number} candidate skipped recorded integration replay effects before admission"
-            )
         recorded = path["continuation"]
         # Only a replayed before_review receipt can supply the recorded preloaded
         # checks. The helper drops them if the candidate skipped that read.
         checks = recorded["checks"] if recorded is not None else None
-        if review_sweep_observation(initial, effects, observed_checks=checks) != recorded:
+        if review_sweep_observation(path["initial"], effects, observed_checks=checks) != recorded:
             raise _UnavailableObservation(f"PR #{number} needs unrecorded downstream offer inputs for selection")
         _check_selection_turns(number, turn, [item for item in upstream.get(number, []) if item["phase"] != "scope"])
         receipt = admissions.get(number)
@@ -352,13 +381,18 @@ def _review_selection(
 
     proposed = [offer for offer in candidates if offer_pulls[offer["key"]] in continued]
     facts = {"candidates": proposed}
-    try:
-        result = policy.decide(facts, start="select_review")
-    except (ValueError, starlark.StarlarkError):
-        return {**facts, "host_disposition": "evaluation_error"}
-    if intake_fault(result, "select_review", facts):
-        return {**result, **facts, "host_disposition": "refused"}
+    result, _ = _sweep_outcome(policy, SELECT, facts)
     return {**result, **facts}
+
+
+def _sweep_outcome(policy: ReviewSweep, entry: str, facts: dict) -> tuple[dict, dict]:
+    traces = []
+    try:
+        result = policy.evaluate(entry, facts, traces.append)
+    except (ValueError, starlark.StarlarkError):
+        observed = json.loads(traces[-1].observation_json)
+        return {**observed["outcome"], "host_disposition": observed.get("host_disposition", "evaluation_error")}, observed
+    return result, json.loads(traces[-1].observation_json)
 
 
 def _project_binding(instance: Path, project: str | None, web_state: Path | None) -> dict[str, Any] | None:
@@ -579,25 +613,12 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         )
                         if "handoffs" in observation:
                             key["before_handoffs"] = observation["handoffs"]
-                    else:
-                        # The export, not the implementation kind, distinguishes catch_up input protocols.
-                        if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (policy.name == CATCH_UP_V2):
-                            recorded = CATCH_UP_V2 if row.chart == CATCH_UP_V2 else "legacy"
-                            candidate = CATCH_UP_V2 if policy.name == CATCH_UP_V2 else "legacy"
-                            raise _UnavailableObservation(
-                                f"recorded catch_up input protocol {recorded} is incompatible with candidate {candidate}"
-                            )
-                        if review_turn:
-                            if len(args) != policy.arity:
-                                raise _UnavailableObservation(
-                                    f"recorded review turn has {len(args)} inputs; candidate needs {policy.arity}"
-                                )
-                            if start is not None and start not in policy.entries:
-                                raise _UnavailableObservation(f"candidate review turn does not support entry {start!r}")
-                            if start == "admit_offer" and (
-                                not isinstance(args[-1], dict) or not isinstance(args[-1].get("previous"), dict)
-                            ):
-                                raise _UnavailableObservation("recorded review offer lacks the preceding turn")
+                    elif isinstance(policy, ReviewSweep):
+                        entry = SELECT if row.phase == "review_select" else ORDER
+                        if len(args) != 1 or row.phase not in _SWEEP_PHASES or start != entry:
+                            raise _UnavailableObservation("missing compatible review sweep inputs")
+                        if "handoffs" in observation:
+                            key["before_handoffs"] = observation["handoffs"]
                         if row.phase == "review_select":
                             candidates = args[0]["candidates"]
                             before = {**before, "candidates": candidates}
@@ -620,15 +641,37 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                                 landing=landing if isinstance(landing, StateChart) else None,
                             )
                         else:
-                            try:
-                                after = policy.decide(*args, start=start)
-                            except (ValueError, starlark.StarlarkError):
-                                if not intake:
-                                    raise
-                                after = {"host_disposition": "evaluation_error"}
-                            else:
-                                if intake and intake_fault(after, start, args[-1]):
-                                    after = {**after, "host_disposition": "refused"}
+                            after, evaluated = _sweep_outcome(policy, start, args[0])
+                            if "handoffs" in evaluated:
+                                key["after_handoffs"] = evaluated["handoffs"]
+                    else:
+                        # The export, not the implementation kind, distinguishes catch_up input protocols.
+                        if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (policy.name == CATCH_UP_V2):
+                            recorded = CATCH_UP_V2 if row.chart == CATCH_UP_V2 else "legacy"
+                            candidate = CATCH_UP_V2 if policy.name == CATCH_UP_V2 else "legacy"
+                            raise _UnavailableObservation(
+                                f"recorded catch_up input protocol {recorded} is incompatible with candidate {candidate}"
+                            )
+                        if review_turn:
+                            if len(args) != policy.arity:
+                                raise _UnavailableObservation(
+                                    f"recorded review turn has {len(args)} inputs; candidate needs {policy.arity}"
+                                )
+                            if start is not None and start not in policy.entries:
+                                raise _UnavailableObservation(f"candidate review turn does not support entry {start!r}")
+                            if start == "admit_offer" and (
+                                not isinstance(args[-1], dict) or not isinstance(args[-1].get("previous"), dict)
+                            ):
+                                raise _UnavailableObservation("recorded review offer lacks the preceding turn")
+                        try:
+                            after = policy.decide(*args, start=start)
+                        except (ValueError, starlark.StarlarkError):
+                            if not intake:
+                                raise
+                            after = {"host_disposition": "evaluation_error"}
+                        else:
+                            if intake and intake_fault(after, start, args[-1]):
+                                after = {**after, "host_disposition": "refused"}
                     if intake and observation.get("host_disposition") == "refused":
                         before = {**before, "host_disposition": "refused"}
                     if (slot == "turn" or review_turn) and not intake and not (

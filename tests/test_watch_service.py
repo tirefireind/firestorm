@@ -3957,6 +3957,7 @@ def _apply_review_admission(
     managed: str,
     followup: bool = False,
     sweep_source: str | None = None,
+    sweep_ref: str = "graph_ref",
     replay_source: str | None = None,
 ) -> None:
     fixtures = Path(__file__).parent / "fixtures" / "stormfile"
@@ -3983,7 +3984,7 @@ def _apply_review_admission(
         turn_ref = ', "turn": storm.machine_ref(":previous.star", "review_turn")'
     if sweep_source is not None:
         (project / "sweep.star").write_text(sweep_source)
-        other_refs += ', "review_sweep": storm.graph_ref(":sweep.star", "review_sweep")'
+        other_refs += f', "review_sweep": storm.{sweep_ref}(":sweep.star", "review_sweep")'
     if replay_source is not None:
         (project / "integration.star").write_text(replay_source)
         other_refs += ', "auto_rebase": storm.machine_ref(":integration.star", "integrate")'
@@ -4221,7 +4222,7 @@ def test_queued_native_review_rechecks_same_head_objection_before_checkout(tmp_p
     assert (case.pr, case.head_sha, case.attempt) == (pr.number, pr.head_sha, 1)
 
 
-@pytest.mark.parametrize("boundary", ["sweep", "grant", "legacy_grant"])
+@pytest.mark.parametrize("boundary", ["sweep", "grant", "legacy_grant", "value_only_grant", "machine_grant"])
 def test_requested_restack_survives_optional_probe(tmp_path: Path, boundary: str) -> None:
     working = "arrdem/owner-working"
     pr = pull(31, base_ref=working, author="claude")
@@ -4234,12 +4235,28 @@ def test_requested_restack_survives_optional_probe(tmp_path: Path, boundary: str
         .read_text()
         .replace("not facts.restack_queued and facts.restack_tips and ", "")
     )
+    prior_pin = boundary in {"value_only_grant", "machine_grant"}
+    if boundary == "value_only_grant":
+        start = sweep.index('        "review_sweep_turn": storm.node')
+        end = sweep.index("    },\n    decision = True,", start)
+        sweep = sweep[:start] + (
+            '        "review_sweep_turn": storm.node(review_sweep_turn, _Step),\n'
+            '        "select_review": storm.node(select_review, _Step),\n'
+        ) + sweep[end:]
+    elif boundary == "machine_grant":
+        sweep = sweep.split("_Step =", 1)[0] + """
+review_sweep = storm.machine(
+    name = "review_sweep", entry = review_sweep_turn, entries = [review_sweep_turn, select_review],
+    args = [Sweep], decision = True,
+)
+"""
     _apply_review_admission(
         tmp_path,
         flow="legacy" if legacy else "standard",
         gate=False,
         managed="no",
         sweep_source=None if legacy else sweep,
+        sweep_ref="machine_ref" if boundary == "machine_grant" else "graph_ref",
     )
     commands.create_supervisor(
         rig.web,
@@ -4290,11 +4307,22 @@ def test_requested_restack_survives_optional_probe(tmp_path: Path, boundary: str
         recorded = [json.loads(row.observation_json) for row in rows if row.phase == phase]
         [probe] = [row for row in recorded if row["outcome"]["action"] == "probe_restack"]
         [delegate] = [row for row in recorded if row["outcome"]["action"] == "observe_turn"]
+        expected = ["probe_restack", "observe_turn"]
+        if boundary == "sweep":
+            expected.insert(0, "before_review")
+        assert [row["outcome"]["action"] for row in recorded] == expected
+        if not prior_pin:
+            assert probe["handoffs"] == ["review_probe_restack"]
+            assert delegate["handoffs"] == ["review_observe_turn"]
+        else:
+            report = replay_bundle(rig.service.bound.bundle, tmp_path, since=NOW.isoformat())
+            assert report["replayed"] and not report["unavailable"]
         assert probe["facts"]["restack_queued"] and not probe["facts"]["restack_tips"]
         assert delegate["facts"]["restack_queued"] and delegate["facts"]["effects"]["probe_restack"] is False
 
 
-def test_unknown_review_sweep_effect_is_refused_live_and_in_shadow(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", ["unknown", "wrong_handoff"])
+def test_review_sweep_effect_is_refused_live_and_in_shadow(tmp_path: Path, fault: str) -> None:
     rig = Rig(tmp_path, [pull(31)])
     sweep = DEFS.joinpath("review_sweep.star").read_text()
     _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=sweep)
@@ -4303,14 +4331,21 @@ def test_unknown_review_sweep_effect_is_refused_live_and_in_shadow(tmp_path: Pat
 
     project = tmp_path / "project"
     stormfile = project / "Stormfile"
-    (project / "sweep.star").write_text(sweep.replace('action = "observe_turn"', 'action = "probe_retsack"'))
+    if fault == "unknown":
+        action, message = "probe_retsack", "unknown review sweep action: 'probe_retsack'"
+        sweep = sweep.replace('action = "observe_turn"', 'action = "probe_retsack"')
+    else:
+        action, message = "observe_turn", "does not bind the host's review_observe_turn effect"
+        sweep = sweep.replace('storm.effect("review_observe_turn")', 'storm.effect("review_probe_git")')
+    (project / "sweep.star").write_text(sweep)
     replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
     [refusal] = [row for row in replay["samples"]["newly_suppressed"] if row["phase"] == "review_sweep"]
-    assert refusal["after"]["action"] == "probe_retsack" and refusal["after"]["host_disposition"] == "refused"
+    assert refusal["after"]["action"] == action and refusal["after"]["host_disposition"] == "refused"
+    assert refusal["before_handoffs"] == ["review_observe_turn"] and not refusal["after_handoffs"]
     assert not replay["unavailable"]
 
     install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
-    with pytest.raises(ValueError, match="unknown review sweep action: 'probe_retsack'"):
+    with pytest.raises(ValueError, match=message):
         rig.tick(800)
     rows = rig.dispatch.watches.q.replay_decision_observations(since=(NOW + timedelta(seconds=800)).isoformat())
     [fault] = [
@@ -4319,8 +4354,18 @@ def test_unknown_review_sweep_effect_is_refused_live_and_in_shadow(tmp_path: Pat
         if row.phase == "review_sweep"
         and (observation := json.loads(row.observation_json)).get("host_disposition") == "refused"
     ]
-    assert fault["outcome"]["action"] == "probe_retsack"
+    assert fault["outcome"]["action"] == action and not fault["handoffs"]
     assert not rig.checkout.prepared and not rig.runners.launched and not rig.cases()
+
+
+def _sweep_with_git_handoff(source: str) -> str:
+    return source.replace(
+        '"probe_restack": "probe_restack",',
+        '"probe_restack": "probe_restack", "probe_git": "git",',
+    ).replace(
+        '"offers": storm.effect("review_select_offers"),',
+        '"offers": storm.effect("review_select_offers"), "git": storm.effect("review_probe_git"),',
+    )
 
 
 @pytest.mark.parametrize("alternate_pin", [False, True])
@@ -4328,7 +4373,7 @@ def test_pinned_review_sweep_reorders_live_probes_and_scheduler_offers(
     tmp_path: Path, monkeypatch, alternate_pin
 ) -> None:
     source = DEFS.joinpath("review_sweep.star").read_text()
-    alternate = source.replace(
+    alternate = _sweep_with_git_handoff(source).replace(
         "    effects = facts.effects\n",
         "    effects = facts.effects\n"
         '    if not facts.grant and not hasattr(effects, "probe_git"):\n'
@@ -4399,7 +4444,7 @@ def test_pinned_review_sweep_reorders_live_probes_and_scheduler_offers(
     assert order.count("git") == 1  # PR 31 was probed once during this sweep.
 
 
-@pytest.mark.parametrize("change", ["sweep", "admission", "turn", "observe", "scope", "legacy-receipt"])
+@pytest.mark.parametrize("change", ["sweep", "reordered-sweep", "admission", "turn", "observe", "scope", "legacy-receipt"])
 def test_shadow_selection_uses_candidate_offers(tmp_path: Path, monkeypatch, change: str) -> None:
     prs = [pull(n) for n in (31, 32)]
     rig = Rig(tmp_path, prs)
@@ -4421,16 +4466,23 @@ def test_shadow_selection_uses_candidate_offers(tmp_path: Path, monkeypatch, cha
     project = tmp_path / "project"
     stormfile = project / "Stormfile"
     stock = build_stormfile(stormfile)
-    if change == "sweep":
+    if change in {"sweep", "reordered-sweep"}:
         # Stop #31 after an observed probe, before reaching offer admission.
         candidate = source.replace(
-            "    effects = facts.effects\n",
-            "    effects = facts.effects\n"
-            '    if not hasattr(effects, "probe_restack"):\n'
+            '        return step.classical(action = "probe_restack")\n',
             '        return step.classical(action = "probe_restack")\n'
             "    if facts.pull.number == 31 and not effects.probe_restack:\n"
             '        return step.wait(turn = "director", reason = "keep #31 queued for later")\n',
         )
+        if change == "reordered-sweep":
+            before_review = (
+                '    if not facts.grant and not hasattr(effects, "before_review"):\n'
+                '        return step.classical(action = "before_review")\n'
+            )
+            candidate = candidate.replace(before_review, "").replace(
+                '    if facts.pull.number == 31 and not effects.probe_restack:',
+                before_review + '    if facts.pull.number == 31 and not effects.probe_restack:',
+            )
         (project / "sweep.star").write_text(candidate)
     else:
         # Change exactly one entry; the sweep and selector are untouched.
@@ -4465,6 +4517,8 @@ def test_shadow_selection_uses_candidate_offers(tmp_path: Path, monkeypatch, cha
         [selection] = [row for row in replay["unavailable_samples"] if row["phase"] == "review_select"]
         if change == "legacy-receipt":
             assert "legacy selection lacks upstream review continuation provenance" in selection["reason"]
+        elif change == "reordered-sweep":
+            assert "no next recorded probe_restack receipt" in selection["reason"]
         else:
             assert f"PR #31 candidate {change} differs" in selection["reason"]
         assert not any(row["phase"] == "review_select" for rows in replay["samples"].values() for row in rows)
@@ -4576,7 +4630,7 @@ def test_shadow_before_review_only_restores_git_it_requested(tmp_path: Path, mon
         '        return step.wait(turn = "director", reason = "Missing Git observation")\n'
         '    return step.classical(action = "observe_turn")',
     )
-    original = candidate.replace(
+    original = _sweep_with_git_handoff(candidate).replace(
         "    effects = facts.effects\n",
         '    effects = facts.effects\n'
         '    if not facts.grant and not hasattr(effects, "probe_git"):\n'
@@ -4598,9 +4652,14 @@ def test_shadow_before_review_only_restores_git_it_requested(tmp_path: Path, mon
 
     (project / "sweep.star").write_text(candidate.replace("priority = 0", "priority = 7"))
     replay = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
-    category = "outcome_changed" if nested_git else "newly_suppressed"
-    [selection] = [row for row in replay["samples"][category] if row["phase"] == "review_select"]
-    assert selection["after"]["offers"] == ([{"key": "pr:31", "priority": 7}] if nested_git else [])
+    if nested_git:
+        [selection] = [row for row in replay["samples"]["outcome_changed"] if row["phase"] == "review_select"]
+        assert selection["after"]["offers"] == [{"key": "pr:31", "priority": 7}]
+    else:
+        # The later before_review receipt cannot stand in for a skipped Git
+        # read unless the integration actually requested that same evidence.
+        [selection] = [row for row in replay["unavailable_samples"] if row["phase"] == "review_select"]
+        assert "no next recorded before_review receipt" in selection["reason"]
     assert ("cl-review", "pr:31") in scheduler.waiting and probes == [pr.head_sha]
 
     install(build_stormfile(stormfile), tmp_path, environ={"REVIEWER": "secret"})
@@ -4655,15 +4714,35 @@ def test_shadow_selection_requires_preloaded_checks_seen_by_observe_review(tmp_p
     assert ("cl-review", "pr:31") not in scheduler.waiting and reads == [pr.head_sha]
 
 
-def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", ["candidate", "unbound_leaf"])
+def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(tmp_path: Path, fault: str) -> None:
     first, second = pull(31), pull(32)
     rig = Rig(tmp_path, [first])
-    source = DEFS.joinpath("review_sweep.star").read_text().replace(
-        "def select_review(facts):\n",
-        'def select_review(facts):\n'
-        '    if len(facts.candidates) == 2:\n'
-        '        return step.classical(offers = [{"key": "unobserved", "priority": 0}])\n',
-    )
+    source = DEFS.joinpath("review_sweep.star").read_text()
+    if fault == "candidate":
+        message = "distinct observed offer"
+        source = source.replace(
+            "def select_review(facts):\n",
+            'def select_review(facts):\n'
+            '    if len(facts.candidates) == 2:\n'
+            '        return step.classical(offers = [{"key": "unobserved", "priority": 0}])\n',
+        )
+    else:
+        message = "does not bind the host's review_select_offers effect"
+        source = source.replace(
+            "def select_review(facts):\n",
+            'def unbound(facts):\n'
+            '    return step.classical(offers = [])\n\n'
+            'def select_review(facts):\n'
+            '    if len(facts.candidates) == 2:\n'
+            '        return unbound\n',
+        ).replace(
+            'storm.node(select_review, _Step, handoffs =',
+            'storm.node(select_review, _Step, next = ["unbound"], handoffs =',
+        ).replace(
+            '"offers": storm.effect("review_select_offers"),',
+            '"offers": storm.effect("review_select_offers"), "unbound": storm.node(unbound, _Step),',
+        )
     _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=source)
     rig.service.refresh(NOW)
     scheduler = rig.service.scheduler
@@ -4673,7 +4752,7 @@ def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(tmp_
     assert ("cl-review", "pr:31") in scheduler.waiting
 
     rig.forgejo.pulls[second.number] = second
-    with pytest.raises(ValueError, match="distinct observed offer"):
+    with pytest.raises(ValueError, match=message):
         rig.tick(800)
     assert not rig.service.backlog
     scheduler.policy = capacity

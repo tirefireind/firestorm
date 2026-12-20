@@ -175,7 +175,7 @@ class Resolved:
         if not values:
             return self
         bundle = Bundle(manifest=copy.deepcopy(self.bundle.manifest), layers=self.bundle.layers)
-        targets, triggers = _targets(bundle)
+        targets, triggers = bundle_targets(bundle)
         target = targets[self.target["name"]]
         declared = {binding["name"] for binding in target.get("param_bindings", ())}
         pinned = {name: value for name, value in values.items() if name in declared}
@@ -203,11 +203,17 @@ def apply_param_values(target: dict[str, Any], schemas: dict[str, Any], values: 
         owner[key] = value
 
 
-def _targets(bundle: Bundle) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+def bundle_targets(
+    bundle: Bundle, *, reject_ambiguous: bool = False
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     targets, triggers = {}, []
-    for flowset in bundle.deployments:
-        targets.update({flow["name"]: flow for flow in flowset["flows"]})
-        triggers.extend(flowset["triggers"])
+    for group in bundle.deployments:
+        for target in group["flows"]:
+            name = target["name"]
+            if reject_ambiguous and name in targets and targets[name] != target:
+                raise ValueError(f"ambiguous candidate target {name!r}")
+            targets[name] = target
+        triggers.extend(group.get("triggers", []))
     return targets, triggers
 
 
@@ -320,7 +326,7 @@ def resolve(
     global_match: tuple[str, Bundle, dict[str, Any]] | None = None
     bundles = _inspection_bundles(instance) if inspection else ((b.manifest_id, b) for b in active_bundles(instance))
     for pin, bundle in bundles:
-        targets, triggers = _targets(bundle)
+        targets, triggers = bundle_targets(bundle)
 
         def matches_repo(target: dict[str, Any]) -> bool:
             target_repo = _target_repo_key(target)
@@ -340,7 +346,7 @@ def resolve(
                 capacity = bundle.manifest.get("invocations", {}).get(job_id)
                 if is_template(target) and capacity:
                     invoked = _instantiate(bundle, target, job_id, title, minions, project_repo=project_repo)
-                    targets, triggers = _targets(invoked)
+                    targets, triggers = bundle_targets(invoked)
                     return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
                 return Resolved(pin, bundle, target, targets, triggers).with_overrides(overrides)
         primes = [
@@ -354,7 +360,7 @@ def resolve(
             return Resolved(pin, bundle, primes[0], targets, triggers).with_overrides(overrides)
         if (invoke or template is not None) and primes:
             invoked = _instantiate(bundle, primes[0], job_id, title, minions, project_repo=project_repo)
-            targets, triggers = _targets(invoked)
+            targets, triggers = bundle_targets(invoked)
             return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
         if global_match is None and template is not None and wanted is not None:
             for candidate in targets.values():
@@ -364,7 +370,7 @@ def resolve(
     if global_match is not None:
         pin, bundle, candidate = global_match
         invoked = _instantiate(bundle, candidate, job_id, title, minions, project_repo=project_repo)
-        targets, triggers = _targets(invoked)
+        targets, triggers = bundle_targets(invoked)
         return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
     return None
 
@@ -415,7 +421,7 @@ def available_templates(instance: Path, *, repository: tuple[str, str] | None = 
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
     for bundle in active_bundles(instance):
-        targets, _ = _targets(bundle)
+        targets, _ = bundle_targets(bundle)
         for flow in targets.values():
             if not is_template(flow) or not target_binding(flow).template:
                 continue
@@ -677,7 +683,7 @@ def standing_targets(
     """The standing jobs registered by applied triggers. An override snapshot is for `job_id` only."""
     jobs = {}
     for bundle in active_bundles(instance):
-        targets, triggers = _targets(bundle)
+        targets, triggers = bundle_targets(bundle)
         for trigger in triggers:
             name = trigger["target"]
             if name in jobs or (job_id is not None and name != job_id):
