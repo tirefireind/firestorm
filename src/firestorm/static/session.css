@@ -147,6 +147,23 @@ body.standalone-session {
   margin-inline: 0;
 }
 .session-pane .budget-notice { color: var(--tfi-red); }
+/* The agent's narration between its replies and runs: muted, a thin rule to its left, quieter than a reply. A long
+   thought is one line, its first paragraph, with the run line's chevron, opening to the rest. */
+.session-pane .thought {
+  align-self: stretch;
+  margin: .1rem 0 .45rem;
+  padding-left: .6rem;
+  border-left: 2px solid var(--tfi-light-grey);
+  color: var(--tfi-dark-grey);
+  font-size: .85rem;
+  font-style: italic;
+}
+.session-pane .thought .content p, .session-pane .thought .content :is(ol, ul) { margin: .15rem 0; }
+.session-pane .thought strong { font-weight: inherit; }  /* OpenAI sends its narration as bold headings: muted, all thoughts read alike */
+.session-pane .thought > summary { width: max-content; max-width: 100%; cursor: pointer; list-style: none; }
+.session-pane .thought > summary::-webkit-details-marker { display: none; }
+.session-pane .thought > summary::after { content: " ›"; display: inline-block; margin-left: .25rem; font-style: normal; transition: transform .12s; }
+.session-pane .thought[open] > summary::after { transform: rotate(90deg); }
 .session-pane .event-status pre {
   max-width: 100%;
   overflow: auto;

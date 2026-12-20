@@ -671,6 +671,29 @@ function firestormUpdate(message){
  return logSummary('firestorm-update',`Firestorm sent ${items.length} update${items.length===1?'':'s'}`,list=>{
   for(const item of items)summaryRow(list,item.time?`${item.time}  ${item.text}`:item.text);
  })}
+// The agent's own narration, ahead of the reply and calls it led to: what it was thinking as it went. A short thought
+// shows whole, muted. A long one is one line, opening to the rest: its heading when it starts with one (a short first
+// paragraph, as OpenAI's bold summaries are), or else its opening words, the whole thought below once opened.
+// A provider that sends no narration leaves no entry: an empty summary, or Anthropic's redacted thinking (which Pi
+// flags, with a placeholder in its place).
+const thoughtTexts=m=>Array.isArray(m?.content)?m.content.filter(part=>part?.type==='thinking'&&!part.redacted&&typeof part.thinking==='string'&&part.thinking.trim()).map(part=>part.thinking.trim()):[];
+const thoughtLine=100;
+function thoughtEntry(text){
+ const paragraphs=text.split(/\n\s*\n/).map(part=>part.trim()).filter(Boolean);
+ const long=paragraphs.length>3||text.length>360;
+ const node=document.createElement(long?'details':'div');node.className='thought';
+ const body=document.createElement('div');body.className='content markdown';body.textContent=text;
+ if(long){
+  const summary=document.createElement('summary'),first=paragraphs[0].replace(/^\*\*(.+)\*\*$/,'$1');
+  if(paragraphs.length>1&&first.length<=thoughtLine){summary.textContent=first;body.textContent=paragraphs.slice(1).join('\n\n')}
+  else{
+   // Its opening words, cut at a word: open, the line only names it, as the whole thought is below.
+   const cut=first.slice(0,thoughtLine+1),preview=first.length>thoughtLine?`${cut.slice(0,Math.max(cut.lastIndexOf(' '),thoughtLine/2)).trimEnd()}…`:first;
+   summary.textContent=preview;node.addEventListener('toggle',()=>{summary.textContent=node.open?'Thought':preview});
+  }
+  node.append(summary);
+ }
+ node.append(body);markdown(body);return node}
 function collapsedEvent(label,detail){const node=document.createElement('details');node.className='event-status tool-event';const summary=document.createElement('summary');summary.textContent=label;const output=document.createElement('pre');output.textContent=detail;node.append(summary,output);return node}
 const conversationLink={{ session_pane.permalink|tojson }},activationId={{ session_pane.session['id']|tojson }},focusEvent={{ session_pane.focus_event|tojson }};
 function permalink(event){
@@ -753,6 +776,7 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
  if(e.type==='message_end'){
    if(role==='user'){node=chatMessage('user',messageText(e.message),false,e.attachments,e);if(before===null&&!initializing)settleGhost(messageText(e.message))}
    else if(role==='assistant'){
+     for(const text of thoughtTexts(m))insertLogEntry(thoughtEntry(text),before);
      const failed=m?.stopReason==='error',body=failed?(m.errorMessage||messageText(e.message)||'Pi reported a model error.'):messageText(e.message);
      if(body)node=chatMessage('assistant',body,failed,e.attachments,e);
      const calls=Array.isArray(m?.content)?m.content.filter(part=>part?.type==='toolCall'):[];
