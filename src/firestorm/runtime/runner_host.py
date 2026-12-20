@@ -23,6 +23,7 @@ from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
 from firestorm.plugins.agent import RUNNER_HOST_DEFAULT_SESSION_CLASS, profile_for
 from firestorm.runtime.attachments import (
     ATTACHED_FILE_END,
+    IMAGE_ONLY_PROMPT,
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
     MAX_ATTACHMENTS,
@@ -1866,7 +1867,7 @@ class RunnerHost:
                     visible = message if message.strip() else ""
                     expanded = "\n\n".join([visible or "Attached files:", *text_blocks])
                 else:
-                    visible = expanded = message if message.strip() else "See attached images."
+                    visible = expanded = message if message.strip() else IMAGE_ONLY_PROMPT
                 # The original files can differ from Pi's stored payload (e.g. resized images).
                 fields["message"] = prompt_with_attachment_refs(expanded, visible, public_attachments)
             if source == "notice":

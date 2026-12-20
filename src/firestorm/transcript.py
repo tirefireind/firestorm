@@ -84,7 +84,13 @@ class TranscriptStore:
     """
 
     def __init__(
-        self, path: Path, *, pi_session_id: str, storage_tier: str = "local", adapter: PiJsonlAdapter | None = None
+        self,
+        path: Path,
+        *,
+        pi_session_id: str,
+        storage_tier: str = "local",
+        adapter: PiJsonlAdapter | None = None,
+        index_path: Path | None = None,
     ) -> None:
         if not valid_pi_session_id(pi_session_id):
             raise ValueError("invalid Pi session ID")
@@ -92,7 +98,7 @@ class TranscriptStore:
             raise ValueError(f"unsupported transcript storage tier: {storage_tier}")
         self.path = path
         self.pi_session_id = pi_session_id
-        self.index_path = path.with_suffix(".idx")
+        self.index_path = index_path if index_path is not None else path.with_suffix(".idx")
         self.adapter = adapter if adapter is not None else PiJsonlAdapter()
 
     @classmethod
