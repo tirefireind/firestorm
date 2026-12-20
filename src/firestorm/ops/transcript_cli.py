@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import socket
 import sqlite3
 import stat
@@ -40,6 +39,7 @@ from firestorm.ops.legacy_transcript import (
     verify_native,
     write_export,
 )
+from firestorm.ops.sqlite_maintenance import absolute_path, backup_database, space_for_vacuum, sync_path
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, runner_pid_absent
 from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.transcript import TranscriptStore
@@ -70,21 +70,6 @@ def _dir(path: Path) -> Path:
     if not path.is_dir() or path.resolve(strict=True) != path:
         raise ValueError(f"not an exact directory: {path}")
     return path
-
-
-def _absolute(path: Path) -> Path:
-    # Bazel's binary runs from runfiles, not the caller's workspace.
-    cwd = Path(os.environ.get("BUILD_WORKING_DIRECTORY", Path.cwd()))
-    path = cwd / path.expanduser()
-    return Path(os.path.abspath(path))
-
-
-def _sync(path: Path, *, directory: bool = False) -> None:
-    fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if directory else 0))
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _resident(paths: set[Path], sid: str) -> str | None:
@@ -175,30 +160,6 @@ def _db_sources(q: Queries, sid: str) -> _DatabaseSources:
     return result
 
 
-def _backup(db: sqlite3.Connection, path: Path) -> None:
-    # Reserve the name before sqlite opens it; never overwrite a prior backup.
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(fd)
-    try:
-        with closing(sqlite3.connect(path)) as target:
-            db.backup(target)
-            if HealthQueries(target).quick_check().quick_check != "ok":
-                raise ValueError(f"backup failed SQLite quick_check: {path}")
-        _sync(path)
-        _sync(path.parent, directory=True)
-    except BaseException:
-        path.unlink()
-        raise
-
-
-def _space_for_vacuum(state: Path) -> None:
-    wal = state.with_name(state.name + "-wal")
-    size = state.stat().st_size + (wal.stat().st_size if _maybe(wal) else 0)
-    needed = 2 * size  # SQLite can need up to twice the original DB size in free space.
-    if shutil.disk_usage(state.parent).free < needed:
-        raise ValueError(f"VACUUM needs at least {needed} free bytes on {state.parent}")
-
-
 def _publish(source: Path, target: Path) -> None:
     try:
         os.link(source, target)
@@ -213,7 +174,7 @@ def _export(q: Queries, args: argparse.Namespace, sid: str, started_at: str, sou
     if args.apply:
         directory.mkdir(mode=0o700, exist_ok=True)
         _dir(directory)
-        _sync(directory.parent, directory=True)
+        sync_path(directory.parent, directory=True)
     elif _maybe(directory):
         _dir(directory)
     target = directory / f"{legacy_id(sid)}.jsonl"
@@ -231,10 +192,10 @@ def _export(q: Queries, args: argparse.Namespace, sid: str, started_at: str, sou
                 raise ValueError(f"unregistered export conflicts with source: {target}")
         if not args.apply:
             return
-        _sync(staged_store.index_path)
+        sync_path(staged_store.index_path)
         _publish(stage, target)
         _publish(staged_store.index_path, target.with_suffix(".idx"))
-        _sync(directory, directory=True)
+        sync_path(directory, directory=True)
         q.register_legacy_transcript(
             segment_id=legacy_id(sid),
             activation_id=sid,
@@ -397,10 +358,10 @@ def _process(
 
 
 def run(args: argparse.Namespace) -> Report:
-    args.instance_root = _dir(_absolute(args.instance_root))
-    args.web_state = _absolute(args.web_state)
+    args.instance_root = _dir(absolute_path(args.instance_root))
+    args.web_state = absolute_path(args.web_state)
     exact_file(args.web_state)
-    roots = [args.instance_root / "activations", *(_dir(_absolute(root)) for root in args.archive_root)]
+    roots = [args.instance_root / "activations", *(_dir(absolute_path(root)) for root in args.archive_root)]
     if len(set(roots)) != len(roots):
         raise ValueError("duplicate archive root")
     if args.apply != (args.backup is not None):
@@ -429,9 +390,9 @@ def run(args: argparse.Namespace) -> Report:
             dispatch = stack.enter_context(closing(read_only(state, database="dispatch")))
             mailbox = Mailbox(dispatch, migrate=False)
         if args.apply:
-            _backup(db, _absolute(args.backup))
+            backup_database(db, absolute_path(args.backup))
             if args.vacuum:
-                _space_for_vacuum(args.web_state)
+                space_for_vacuum(args.web_state)
         q = Queries(db)
         with q.transaction(mode="IMMEDIATE" if args.apply else "DEFERRED"):
             report, reclaim = _process(q, args, roots, mailbox)
@@ -439,7 +400,7 @@ def run(args: argparse.Namespace) -> Report:
                 journal.recheck()
         if args.apply:
             if args.vacuum:
-                _space_for_vacuum(args.web_state)
+                space_for_vacuum(args.web_state)
                 q.transcript_cleanup_vacuum()
                 if HealthQueries(db).quick_check().quick_check != "ok":
                     raise ValueError("SQLite quick_check failed after VACUUM")
@@ -451,7 +412,7 @@ def run(args: argparse.Namespace) -> Report:
                     raise ValueError(f"journal retained for {sid}: {reason}")
                 journal.recheck()
                 journal.path.unlink()
-                _sync(journal.path.parent, directory=True)
+                sync_path(journal.path.parent, directory=True)
     return report
 
 
@@ -474,7 +435,7 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
         p.add_argument("--activation", action="append", help="limit to these archived activations")
         p.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
         p.add_argument("--backup", type=Path, help="fresh destination for a pre-change SQLite backup")
-        p.set_defaults(reclaim_journals=False, vacuum=False, transcript_handler=execute)
+        p.set_defaults(reclaim_journals=False, vacuum=False)
         if name == "purge-db":
             p.add_argument(
                 "--reclaim-journals", action="store_true", help="also unlink exact, fully consumed events.jsonl files"

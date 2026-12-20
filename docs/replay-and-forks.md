@@ -4,8 +4,12 @@
 
 Firestorm keeps the deterministic `facts` and `prior_state` inputs to recorded
 Starlark turn decisions in `dispatch.sqlite3`, beside the decision-chart trace.
-Dispatcher maintenance prunes these observation snapshots on a rolling 30-day
-window. Mapping insertion order is part of the Starlark input and is preserved in
+Dispatcher maintenance expires inputs 30 days after their last observation.
+Consecutive equal inputs and outcomes in a decision stream count as one replay
+sample; `--since` includes the run if its last observation is in the window.
+Timestamped review delivery receipts remain separate. See
+[dispatch maintenance](dispatch-maintenance.md) for offline retention and compaction.
+Mapping insertion order is part of the Starlark input and is preserved in
 version-2 snapshots, including nested mappings. Older traces without snapshots
 cannot be reconstructed or replayed. Version-1 snapshots sorted mapping keys and
 cannot faithfully recover that order; replay counts them as `unavailable`, with
@@ -16,6 +20,10 @@ Before applying a policy change, compile and replay a candidate Stormfile:
 ```sh
 firestorm-bundle replay ./Stormfile --instance /path/to/instance --since 24h
 ```
+
+Replay restores packed review clocks to their exact values at observation time. A
+clock-only change is a distinct replay sample, even if the recorded outcome did
+not change; a candidate may make a different decision at the later age.
 
 For a project Stormfile using `storm.current_repo()`, select its registered project:
 
@@ -37,7 +45,7 @@ state. It does not call a model, contact a forge, or execute emitted actions.
 Inputs include the recorded effective policy and prior state: replay compares
 candidate machine code on those exact inputs, without substituting candidate
 attribute tunables or evolving a counterfactual state between observations.
-It is a policy comparison, not a simulation of the consequences of those actions.
+It is a policy comparison, not a simulation of the consequences of those actions. An older copy of `dispatch.sqlite3` with recorded inputs can be replayed read-only without upgrading it; pre-run copies count individual observations instead of retained runs.
 
 Observations record their originating target and decision slot (normally `turn`).
 For template-instantiated storms, they also record `invoked_from`: the declared

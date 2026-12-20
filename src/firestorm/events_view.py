@@ -161,7 +161,8 @@ def _assemble(
                 "effect": decision.effect,
                 "revision": decision.revision,
             }
-            cause_ids = json.loads(decision.triggers or "[]")
+            if detail.get("triggers") is None:  # Legacy dispatches used the first decision event.
+                cause_ids = json.loads(decision.triggers or "[]")
         event["triggers"] = [
             {"id": f"trigger:{key}", "source": triggers[key].source, "reason": triggers[key].reason}
             for key in cause_ids

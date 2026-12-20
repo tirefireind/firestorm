@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from firestorm.ops.transcript_cli import add_commands
+from firestorm.cli import add_maintenance_commands
 from firestorm.plugins.agent import DEFAULT_CONVERSATION_MODE, conversation_modes
 
 
@@ -51,16 +51,15 @@ def main() -> None:
     importer.add_argument("--title")
     importer.add_argument("--mode", choices=conversation_modes("import"), default=DEFAULT_CONVERSATION_MODE)
     importer.add_argument("--apex", action="store_true", help="enable director-level Firestorm tools")
-    transcript = commands.add_parser("transcript", help="export and reclaim legacy transcript storage")
-    add_commands(transcript)
+    add_maintenance_commands(commands)
     args = parser.parse_args()
     if args.surface == "import-session":
         try:
             _import_session(args)
         except (URLError, OSError, ValueError, KeyError) as exc:
             importer.exit(1, f"firestorm import-session: {exc}\n")
-    elif args.surface == "transcript":
-        args.transcript_handler(args, transcript)
+    elif hasattr(args, "maintenance_handler"):
+        args.maintenance_handler(args)
     else:
         from firestorm.app import main as serve  # noqa: PLC0415 -- the CLI does not need the server
 

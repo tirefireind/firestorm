@@ -44,3 +44,12 @@ def test_import_session_uploads_a_local_copy_with_apex(tmp_path, monkeypatch, ca
     assert capsys.readouterr().out.splitlines() == [
         "Conversation: conv-import-1", "Console: http://test.invalid/firestorm/conversations/conv-import-1",
     ]
+
+
+@pytest.mark.parametrize("surface, command", [("dispatch", "prune-traces"), ("transcript", "purge-db")])
+def test_console_cli_registers_maintenance_commands(monkeypatch, capsys, surface, command):
+    monkeypatch.setattr(sys, "argv", ["firestorm", surface, command, "--help"])
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(CLI), run_name="__main__")
+    assert exit_info.value.code == 0
+    assert f"{surface} {command}" in capsys.readouterr().out
