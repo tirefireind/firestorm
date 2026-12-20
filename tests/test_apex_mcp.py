@@ -489,6 +489,13 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
     repo = rig.service.config.repo_key
     apex = build_apex(runtime, repository=repo)._tool_manager
 
+    for tool, choices in (
+        ("conversation_start", ["implementer", "summit", "investigate"]),
+        ("storm_lifecycle", ["implementer", "summit", "investigate", "prime"]),
+    ):
+        mode_schema = apex.get_tool(tool).parameters["properties"]["mode"]
+        assert mode_schema["enum"] == choices and mode_schema["default"] == "implementer"
+
     def call(tool, **arguments):
         return asyncio.run(apex.call_tool(tool, arguments))
 

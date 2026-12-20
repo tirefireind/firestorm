@@ -282,7 +282,7 @@ def test_legacy_retirement_retains_implementation_and_transcript(tmp_path: Path,
         assert rig.web.session(sid)["status"] == "archived"
         assert not rig.checkout.removed
     # Aged DONE implementers are ordinarily GC candidates, even without a worktree.
-    assert not rig.web.q.worktree_gc_candidates(cutoff=10**12, job_id=job).fetchone()
+    assert not rig.web.q.worktree_gc_candidates(cutoff=10**12, job_id=job, worktree_modes='["implementer"]').fetchone()
     assert transcript.is_file() and unpublished.read_text() == "unpublished audit notes"
     rig.web.reopen_conversation(job, prompt="Please audit one more adapter.")
     assert rig.web.job(job)["state"] == "running"
@@ -515,11 +515,12 @@ def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path, s
         assert probed
 
 
-def test_implementer_can_finish_only_its_own_conversation(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setitem(commands.AGENT_MODES, "implementer", {**commands.AGENT_MODES["implementer"], "apex": False})
+def test_implementer_can_finish_only_its_own_conversation(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
-    owner = commands.create_agent(rig.web, task="Fix one adapter.")["job_id"]
     other = commands.create_agent(rig.web, task="Check another adapter.")["job_id"]
+    owner = commands.create_agent(
+        rig.web, task="Fix one adapter.", started_by=other, parent_job_id=other,
+    )["job_id"]
     service = rig.make(owner)
     rig.tick(0, service)
     [sid] = rig.web.active_conversation_sessions(owner)

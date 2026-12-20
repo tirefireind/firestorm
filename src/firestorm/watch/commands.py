@@ -39,7 +39,15 @@ from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.chat_models import validate_chat_model
 from firestorm.envelopes import command_cause
 from firestorm.pi_session_import import parse_pi_session
-from firestorm.plugins.agent import session_allows
+from firestorm.plugins.agent import (
+    CONTROL_ACTIONS,
+    CONVERSATION_COMMON_ACTIONS,
+    DEFAULT_CONVERSATION_MODE,
+    DEFAULT_STORM_MODE,
+    conversation_modes,
+    conversation_policy,
+    session_allows,
+)
 from firestorm.runtime.attachments import attachment_refs
 from firestorm.runtime.paths import control_cwd, driver_directory
 from firestorm.runtime.runner_client import DriverClient
@@ -50,7 +58,6 @@ from firestorm.watch.config import (
     MAX_GOAL,
     MAX_SUPERVISOR_TITLE,
     SUPERVISE,
-    TEXT_ONLY_MODE,
     WatchConfig,
     validate_source,
 )
@@ -162,33 +169,8 @@ def submit_watchdog(store: Any, *, command_id: str, activation_id: str, action: 
     return {"command_id": command_id, "duplicate": False}
 
 
-#: What only the director's apex session may do: act on, create or read into another storm or prime.
-APEX_ONLY = frozenset(
-    {
-        "send_storm_message",
-        "steer_subgoals",
-        "discard_plan_items",
-        "create_storm",
-        "start_conversation",
-        "close_conversation",
-        "retire_legacy_helper",
-        "answer_consultation",
-        "pause_storm",
-        "resume_storm",
-        "cancel_storm",
-        "archive_storm",
-        "steer_goal",
-        "queue_plan_item",
-        "spawn_supervisor",
-        "stop_supervisor",
-    }
-)
-
-CONVERSATION_APEX_ACTIONS = APEX_ONLY - {"spawn_supervisor", "stop_supervisor"}
-
-
 def require_control_authority(action: str, settings: WatchConfig) -> None:
-    if action in APEX_ONLY and not settings.apex:
+    if action in CONTROL_ACTIONS and not settings.apex:
         raise ValueError(
             f"{action} is the director's apex session's: a prime keeps to its own storm, and reaches "
             "another only through structured requests such as request_review"
@@ -196,20 +178,18 @@ def require_control_authority(action: str, settings: WatchConfig) -> None:
 
 
 def _check_delegated_mode(mode: str) -> None:
-    if AGENT_MODES.get(mode, {}).get("director_only"):
+    if conversation_policy(mode).director_only:
         raise ValueError(f"{mode} mode is only for director-started sessions; use investigate for read-only research")
 
 
 def conversation_allows_action(mode: str, action: str) -> bool:
-    return (
-        action == "set_title"
-        or mode in {"summit", "implementer"} and action in CONVERSATION_APEX_ACTIONS
-        or mode == "implementer" and action in {"create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"}
-    )
+    return action in CONVERSATION_COMMON_ACTIONS or action in conversation_policy(mode).actions
 
 
 def conversation_can_finish(store: Any, conversation: dict[str, Any]) -> bool:
-    return conversation["mode"] == "implementer" or bool(
+    # The persisted bounded flag is trusted provenance, not reconstructed from
+    # which modes can be delegated today.
+    return conversation_policy(conversation["mode"]).standalone_finish or bool(
         (store.conversation_configuration(conversation["job_id"]) or {}).get("bounded")
     )
 
@@ -696,44 +676,6 @@ def set_job_subgoals(store: Any, job_id: str, subgoals: list[str], *, note: str)
     return True
 
 
-#: How an agent started from the console works. The default is a detached chat session
-#: (`implementer`) with both coding tools and Apex storm-control tools; storms (`prime`) are
-#: started explicitly against a Starlark template.
-AGENT_MODES: dict[str, dict[str, Any]] = {
-    "implementer": {
-        "label": "Chat",
-        "minions": [],
-        "tokens": 1,
-        "interactive": True,
-        "apex": True,
-        "subgoals": [],
-        "does": "Detached chat session on its own branch of this project: read, edit, run tests, "
-        "and inspect or manage storms across Firestorm.",
-    },
-    "summit": {
-        "label": "Apex (read-only)",
-        "director_only": True,
-        "minions": [],
-        "apex": True,
-        "subgoals": [],
-        "does": "Detached read-only Apex conversation that inspects and steers storms across Firestorm.",
-    },
-    "investigate": {
-        "label": "Investigate (read-only)",
-        "minions": [],
-        "subgoals": ["Investigate and report what you find; change nothing."],
-        "does": "Detached read-only conversation over the checkout, CI, history and sessions; changes nothing.",
-    },
-    "prime": {
-        "label": "Drive a goal (a new storm)",
-        "minions": None,
-        "subgoals": [],
-        "does": "Start a new autonomous storm from a Starlark prime template (from this project's "
-        "Stormfile or an explicitly chosen global template).",
-    },
-}
-
-
 def _project_repo_spec(project: dict[str, Any]) -> dict[str, Any]:
     forge = project["forge"].rstrip("/")
     repo = project["name"]
@@ -854,7 +796,7 @@ def create_supervisor(
     parent: str = "",
     readable: list[str] | None = None,
     project: dict[str, Any] | None = None,
-    mode: str = "prime",
+    mode: str = DEFAULT_STORM_MODE,
     apex: bool = False,
     instance_root: Path | None = None,
     template: str | None = None,
@@ -873,12 +815,13 @@ def create_supervisor(
     job_id = f"sv-{payload['name']}"
     if store.job(job_id):
         raise ValueError(f"there is already a job {job_id}")
-    if mode not in AGENT_MODES:
-        raise ValueError(f"mode is one of {', '.join(AGENT_MODES)}")
+    modes = conversation_modes("named_storm")
+    if mode not in modes:
+        raise ValueError(f"mode is one of {', '.join(modes)}")
     if project is None:
         raise ValueError("starting a storm requires a registered project")
-    shape = AGENT_MODES[mode]
-    minions = shape["minions"]
+    policy = conversation_policy(mode)
+    minions = None if policy.kind == "storm" else []
     repo_spec = _project_repo_spec(project)
     if instance_root is not None:
         found = resolve(
@@ -895,7 +838,7 @@ def create_supervisor(
             raise ValueError(
                 f"no storm template is applied for {repo_spec['repo']}; add a Stormfile or name a global storm template"
             )
-        if mode == "prime" and job_id in found.target["attr"].get("catch_up_jobs", []):
+        if policy.kind == "storm" and job_id in found.target["attr"].get("catch_up_jobs", []):
             if not found.target["attr"].get("rebase_ref"):
                 raise ValueError("topic catch-up needs a rebase minion on the prime template")
             minions = ["mend", "rebase"]
@@ -909,10 +852,10 @@ def create_supervisor(
         parent=parent,
         readable=readable,
         minions=minions,
-        subgoals=subgoals if subgoals is not None else shape["subgoals"],
-        tokens=shape.get("tokens"),
-        apex=apex or bool(shape.get("apex")),
-        interactive=bool(shape.get("interactive")),
+        subgoals=subgoals if subgoals is not None else list(policy.subgoals),
+        tokens=policy.tokens,
+        apex=apex or policy.control,
+        interactive=policy.interactive,
         initial_prompt=initial_prompt,
         template=template,
         chat_model=chat_model,
@@ -939,7 +882,7 @@ def create_agent(
     task: str,
     readable: list[str] | None = None,
     project: str | None = None,
-    mode: str = "implementer",
+    mode: str = DEFAULT_CONVERSATION_MODE,
     template: str | None = None,
     instance_root: Path | None = None,
     chat_model: dict[str, str] | None = None,
@@ -956,15 +899,16 @@ def create_agent(
 
     if not isinstance(task, str) or not task.strip():
         raise ValueError("describe the task")
-    text_only = mode == TEXT_ONLY_MODE
-    if not text_only and mode not in AGENT_MODES:
-        raise ValueError(f"mode is one of {', '.join((*AGENT_MODES, TEXT_ONLY_MODE))}")
+    modes = conversation_modes("launch")
+    if mode not in modes:
+        raise ValueError(f"mode is one of {', '.join(modes)}")
+    policy = conversation_policy(mode)
     delegated = bool(started_by or parent_job_id or bounded)
     if delegated:
         _check_delegated_mode(mode)
-    if bounded and (not started_by or mode in {TEXT_ONLY_MODE, "prime"}):
+    if bounded and (not started_by or not policy.bounded):
         raise ValueError("bounded completion requires a conversation delegated by Apex")
-    if text_only and (readable or template is not None):
+    if policy.text_only and (readable or template is not None):
         raise ValueError("a text-only session cannot take extra paths or a storm template")
     if len(task) > MAX_GOAL:
         raise ValueError(f"the opening message is limited to {MAX_GOAL} characters")
@@ -981,7 +925,7 @@ def create_agent(
         chosen = valid[0]
     if chosen.get("error"):
         raise ValueError(chosen["error"])
-    prefix = "sv" if mode == "prime" else "conv"
+    prefix = "sv" if policy.kind == "storm" else "conv"
     for _ in range(16):
         name = generate()
         owner_id = f"{prefix}-{name}"
@@ -991,7 +935,7 @@ def create_agent(
         raise ValueError("no free daemon name; try again")
     brief = task.strip()
     title = brief.splitlines()[0].strip()[:MAX_SUPERVISOR_TITLE]
-    if mode == "prime":
+    if policy.kind == "storm":
         made = create_supervisor(
             store,
             name=name,
@@ -999,6 +943,7 @@ def create_agent(
             goal=task,
             readable=readable,
             project=chosen,
+            mode=mode,
             template=template,
             instance_root=instance_root,
             chat_model=chat_model,
@@ -1009,25 +954,23 @@ def create_agent(
         )
         return {**made, "kind": "storm", "url": f"/jobs/{owner_id}"}
 
-    shape = {"subgoals": []} if text_only else AGENT_MODES[mode]
-    summit = mode == "summit"
     options = _supervisor_options(
         job_id=owner_id,
         title=title,
-        goal="Respond to the director's messages in this Apex session." if summit else brief,
+        goal=policy.opening_goal if policy.opening_goal is not None else brief,
         project=chosen,
         readable=readable,
         minions=[],
-        subgoals=shape["subgoals"],
-        tokens=shape.get("tokens"),
-        apex=not delegated and bool(shape.get("apex")),
-        interactive=bool(shape.get("interactive")),
-        initial_prompt=task if summit else None,
+        subgoals=list(policy.subgoals),
+        tokens=policy.tokens,
+        apex=not delegated and policy.control,
+        interactive=policy.interactive,
+        initial_prompt=task if policy.opening_goal is not None else None,
         chat_model=chat_model,
         compact_at_tokens=compact_at_tokens,
         attachments=attachments,
     )
-    if text_only:
+    if policy.text_only:
         # Persist the launch restriction so reopens and other dispatch processes enforce it too.
         options["text_only"] = True
     store.register_conversation_config(
@@ -1059,7 +1002,7 @@ def import_pi_conversation(
     session_jsonl: str,
     instance_root: Path,
     title: str | None = None,
-    mode: str = "implementer",
+    mode: str = DEFAULT_CONVERSATION_MODE,
     apex: bool = False,
 ) -> dict[str, Any]:
     """Stage an idle Pi head and publish its conversation only once it is resumable."""
@@ -1072,10 +1015,14 @@ def import_pi_conversation(
         raise ValueError(f"there is no project {project}")
     if chosen.get("error"):
         raise ValueError(chosen["error"])
-    if mode not in ("implementer", "investigate", "summit"):
-        raise ValueError("mode must be implementer, investigate, or summit")
-    if type(apex) is not bool or (mode == "summit" and not apex):
-        raise ValueError("apex must be a boolean; summit mode requires apex=true")
+    modes = conversation_modes("import")
+    if mode not in modes:
+        raise ValueError(f"mode must be {', '.join(modes[:-1])}, or {modes[-1]}")
+    policy = conversation_policy(mode)
+    if policy.import_requires_control and apex is not True:
+        raise ValueError(f"apex must be a boolean; {mode} mode requires apex=true")
+    if type(apex) is not bool:
+        raise ValueError("apex must be a boolean")
     title = normalize_job_title("Imported Pi session" if title is None else title)
     imported = parse_pi_session(session_jsonl)
 
@@ -1084,8 +1031,8 @@ def import_pi_conversation(
     goal = "Continue the imported Pi conversation when the director sends a message."
     options = _supervisor_options(
         job_id=owner_id, title=title, goal=goal, project=chosen,
-        interactive=mode == "implementer", apex=apex, minions=[], tokens=1,
-        initial_prompt=goal if mode == "summit" else None,
+        interactive=policy.interactive, apex=apex, minions=[], tokens=1,
+        initial_prompt=goal if policy.opening_goal is not None else None,
     )
     activation_root = instance_root / "activations" / activation_id
     session_file = activation_root / "pi-session" / f"imported_{imported.id}.jsonl"

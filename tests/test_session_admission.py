@@ -7,9 +7,46 @@ from pathlib import Path
 import pytest
 from job_fixtures import add_job
 
+from firestorm.bundles.actions import prime_actions
 from firestorm.plugins.agent import admitted_session_classes, profile_for
 from firestorm.runtime.runner_main import _parser
 from firestorm.store import Store
+from firestorm.watch import commands
+
+CONVERSATION_CONTROL = {
+    "send_storm_message",
+    "steer_subgoals",
+    "discard_plan_items",
+    "create_storm",
+    "start_conversation",
+    "close_conversation",
+    "retire_legacy_helper",
+    "answer_consultation",
+    "pause_storm",
+    "resume_storm",
+    "cancel_storm",
+    "archive_storm",
+    "steer_goal",
+    "queue_plan_item",
+}
+
+
+@pytest.mark.parametrize(
+    ("mode", "extra"),
+    [
+        ("implementer", CONVERSATION_CONTROL | {"create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"}),
+        ("summit", CONVERSATION_CONTROL),
+        ("investigate", set()),
+        ("text-only", set()),
+        ("unknown-historical-mode", set()),
+    ],
+)
+def test_conversation_action_ceiling_preserves_the_legacy_allowlist(mode, extra):
+    actions = set(prime_actions().manifest) | {"unknown-action"}
+    assert {action for action in actions if commands.conversation_allows_action(mode, action)} == {"set_title"} | extra
+    # Finish is handled separately against the durable launch provenance, not
+    # admitted by the ordinary command/dispatch allowlist.
+    assert not commands.conversation_allows_action(mode, "finish")
 
 # Previous-release contracts, deliberately independent of the installed profiles.
 CONSOLE_CLASSES = ("critic", "mender", "supervisor", "implementer", "watchdog", "search")
