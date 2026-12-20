@@ -17,6 +17,67 @@ _WATCH = NativePlugin(
         "follow_close_tasks": Effect(EffectSignature(("pull", "assignments"), "settlement", "close_owned_assignments")),
         "follow_record_signature": Effect(EffectSignature(("pull", "signature"), "record", "write_watch_state")),
         "follow_notify": Effect(EffectSignature(("event", "ambient"), "event_receipt", "notify_watch")),
+        "repair_enqueue": Effect(
+            EffectSignature(("publication", "pull", "owner", "head", "prompt"), "route", "route_owner_repair")
+        ),
+        "repair_consult_owner": Effect(
+            EffectSignature(("pull", "owner", "head", "reason"), "consultation", "consult_repair_owner")
+        ),
+        "repair_route_conflict": Effect(
+            EffectSignature(("pull", "owner", "head", "base", "selection"), "route", "route_owner_repair")
+        ),
+        "repair_resume": Effect(
+            EffectSignature(("pull", "owner", "head", "resumption"), "route", "route_owner_repair")
+        ),
+        "repair_discard_resumption": Effect(
+            EffectSignature(("pull", "resumption"), "settlement", "write_repair_state")
+        ),
+        "repair_finish_validation": Effect(
+            EffectSignature(("publication", "pull", "validated_base"), "route", "write_repair_state")
+        ),
+        "repair_open_circuit": Effect(
+            EffectSignature(("pull", "owner", "head", "attempts", "limit"), "consultation", "consult_repair_owner")
+        ),
+        "repair_inspect": Effect(
+            EffectSignature(("publisher", "pull", "receiver"), "pickup_observation", "inspect_repair")
+        ),
+        "repair_defer": Effect(
+            EffectSignature(("message", "repair_slot"), "queued_repair", "write_repair_state", "repair_slot")
+        ),
+        "repair_send": Effect(
+            EffectSignature(
+                ("message", "receiver", "pull", "head", "base"),
+                "transport_receipt",
+                "send_repair_message",
+                "repair_message",
+            )
+        ),
+        "repair_settle": Effect(
+            EffectSignature(("message", "transport_receipt"), "settlement", "write_repair_state", "repair_message")
+        ),
+        "repair_retry": Effect(
+            EffectSignature(
+                ("message", "transport_receipt", "attempts", "limit"),
+                "queued_repair",
+                "write_repair_state",
+                "repair_message",
+            )
+        ),
+        "repair_select_offer": Effect(
+            EffectSignature(("owner", "authorized_offers"), "selection", "route_owner_repair")
+        ),
+        "repair_reopen_owner": Effect(EffectSignature(("offer", "owner"), "lifecycle_receipt", "wake_repair_owner")),
+        "repair_wake_owner": Effect(
+            EffectSignature(("offer", "owner", "receiver"), "lifecycle_receipt", "wake_repair_owner")
+        ),
+        "repair_start": Effect(
+            EffectSignature(
+                ("offer", "owner", "receiver", "head", "base"), "queued_message", "route_owner_repair", "repair_slot"
+            )
+        ),
+        "repair_escalate_offer": Effect(
+            EffectSignature(("offer", "owner", "receiver", "reason"), "consultation", "consult_repair_owner")
+        ),
     },
 )
 

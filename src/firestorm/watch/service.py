@@ -38,7 +38,7 @@ from firestorm.bundles.binding import (
 )
 from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
-from firestorm.bundles.repair import DEFAULT_VERDICT, bind_step
+from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.runtime import FlowError, FlowHost
 from firestorm.plugins.agent import profile_for
 from firestorm.plugins.chit import ChitCli, ChitError
@@ -147,9 +147,9 @@ class Bound:
     review_reactor: ReviewReactor | None = None
     owner_ci_wake: OwnerCIWakePolicy | None = None
     review_verdicts: Callable[..., Any] | None = None
-    on_review_verdict: Callable[..., Any] | None = None
+    on_review_verdict: RepairPolicy | None = None
     repair_step: dict[str, str] | None = None
-    repair_policy: Callable[..., Any] | None = None
+    repair_policy: RepairPolicy | None = None
     rebase_conflict_phase: dict[str, str] | None = None
     skills: dict[str, tuple[Path, ...]] = field(default_factory=dict)
     #: The applied bundles this revision was bound against: a new one rebinds.
@@ -496,7 +496,7 @@ class WatchService:
                 repair_step = attrs.get("repair_step")
                 # Before repair_step, stock routes used trunk's compatibility policy.
                 if route and (repair_step or route != DEFAULT_VERDICT):
-                    on_review_verdict = partial(FlowHost(found["bundle"]).call, route)
+                    on_review_verdict = RepairPolicy(found["bundle"], route, "verdict")
             review_ref = (found["target"]["attr"].get("review_ref") or {}).get("ref")
             reviewer = found["targets"].get(review_ref, {})
             if select := reviewer.get("decisions", {}).get("verdicts_at_head"):
@@ -543,7 +543,7 @@ class WatchService:
             review_verdicts=review_verdicts,
             on_review_verdict=on_review_verdict,
             repair_step=repair_step,
-            repair_policy=bind_step(found["bundle"], repair_step) if repair_step else None,
+            repair_policy=RepairPolicy(found["bundle"], repair_step, "step") if repair_step else None,
             rebase_conflict_phase=rebase_conflict_phase,
             skills=skills,
             bundles=seen,

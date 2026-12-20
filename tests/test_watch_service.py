@@ -24,7 +24,7 @@ from firestorm.bundles import repair as repair_bundle
 from firestorm.bundles.binding import standing_targets
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.editing import bundle
-from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.bundles.manifest import Bundle, build_stormfile, digest, install, write
 from firestorm.bundles.personas import default_persona
 from firestorm.bundles.repair_replay import replay_repair_delivery
 from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, replay_stormfile
@@ -830,6 +830,66 @@ def test_starlark_policy_routes_only_owned_change_requests() -> None:
     assert "Details" in enqueue["prompt"]
     with pytest.raises(ValueError, match="recorded owner"):
         decide_repair(facts, lambda _: {**enqueue, "job_id": "wrong-job"})
+
+
+@pytest.mark.parametrize("live_handoff", [True, False])
+def test_repair_settlement_requires_its_typed_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_handoff: bool) -> None:
+    pr, repo, owner = pull(80), "https://forge/o/r", "change-team"
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path)
+    _, resolved = standing_targets(tmp_path)["cl-review"]
+    stock = resolved.bundle
+    label = resolved.target["attr"]["repair_step"]["label"]
+    source = stock.layers[stock.manifest["modules"][label]]
+
+    def candidate(edge: str) -> Bundle:
+        changed = source.replace('"settle": "repair_settle",', edge)
+        assert changed != source
+        layer = digest(changed)
+        layers = {**stock.layers, layer: changed}
+        modules = {**stock.manifest["modules"], label: layer}
+        return Bundle({**stock.manifest, "modules": modules, "layers": sorted(layers)}, layers)
+
+    if not live_handoff:
+        install(candidate(""), tmp_path, environ={"REVIEWER": "secret"})
+    session = register_chat(rig, owner)
+    rig.web.register_pr_ownership(repo, pr, owner)
+
+    async def reject(*_args, **_kwargs):
+        raise RunnerRejected("no command accepted")
+
+    monkeypatch.setattr(Runners.Client, "send_message", reject)
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation, "request_changes")
+    rig.tick(20)
+    [message] = rig.web.pending_session_messages(session)
+    rig.deliver_repairs(30)
+
+    key = message.idempotency_key
+    web_state = tmp_path / "web.sqlite3"
+    pickup, transport, settlement = receipts = replay_repair_delivery(tmp_path, key, web_state=web_state)
+    assert (pickup["outcome"], transport["outcome"]) == ("claimed", "rejected")
+    assert settlement["function"]["kind"] == "graph_ref" and settlement["matches"]
+    assert rig.web.q.session_message(idempotency_key=key).status == "rejected"
+    assert rig.web.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == 1
+    if not live_handoff:
+        assert (settlement["outcome"], settlement["replayed_intent"]) == ("withheld", "invalid")
+        assert rig.web.q.repair_at_pickup(message_key=key).state == "active"
+        return
+
+    assert (settlement["outcome"], settlement["replayed_intent"]) == ("settled", "settle")
+    # Returning the right value is not enough. Neither an absent edge nor an
+    # edge to another registered effect can authorize settlement in replay.
+    for edge in ("", '"settle": "repair_retry",'):
+        alternative = candidate(edge)
+        revision = alternative.manifest_id
+        write(alternative, tmp_path / "bundles" / revision.removeprefix("sha256:"))
+        *_, counterfactual = replay_repair_delivery(tmp_path, key, web_state=web_state, revision=revision)
+        assert counterfactual["replayed_intent"] == "invalid"
+        assert counterfactual["matches"] is False
+        assert counterfactual["outcome"] == "settled"  # Recorded observation, not a candidate effect.
+
+    assert replay_repair_delivery(tmp_path, key, web_state=web_state) == receipts
 
 
 def test_repairs_serialize_base_first_then_supersede_an_old_queued_head(tmp_path: Path) -> None:

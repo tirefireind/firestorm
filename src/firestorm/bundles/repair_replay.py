@@ -9,13 +9,17 @@ from typing import Any
 
 from firestorm._queries import Queries
 
-from firestorm.bundles.repair import bind_step, pickup_intent, pinned_bundle, step
+from firestorm.bundles.repair import RepairPolicy, delivery_intent, pickup_intent, pinned_bundle
 from firestorm.connections import read_only
 
 
 def replay_repair_delivery(
-    instance: Path, message_key: str, *, web_state: Path | None = None,
-    revision: str | None = None, reference: dict[str, str] | None = None,
+    instance: Path,
+    message_key: str,
+    *,
+    web_state: Path | None = None,
+    revision: str | None = None,
+    reference: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Compare pinned or candidate intent against each captured pickup/result in order.
 
@@ -32,11 +36,17 @@ def replay_repair_delivery(
         phase = row.phase
         replayed, matches = None, None
         if receipt["intent"] is not None and "revision" in receipt and phase in ("pickup", "delivery_result"):
-            policy = bind_step(
-                pinned_bundle(instance, revision or receipt["revision"]), reference or receipt["function"],
+            recorded = receipt["function"]
+            selected = recorded if reference is None else reference
+            candidate = revision is not None or reference is not None
+            # Preserve comparisons of historical pickup callbacks. They cannot
+            # substitute for a graph handoff on a new delivery disposition.
+            historical = not candidate or (phase == "pickup" and recorded["kind"] == selected["kind"] == "function")
+            policy = RepairPolicy(
+                pinned_bundle(instance, revision or receipt["revision"]), selected, "step", historical
             )
             facts = receipt["facts"]
-            replayed = pickup_intent(policy, facts) if phase == "pickup" else step(policy, phase, **facts)
+            replayed = pickup_intent(policy, facts) if phase == "pickup" else delivery_intent(policy, facts)
             matches = replayed == receipt["intent"]
         report.append({"phase": phase, **receipt, "replayed_intent": replayed, "matches": matches})
     return report
