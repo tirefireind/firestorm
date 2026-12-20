@@ -106,6 +106,8 @@ CREATE TABLE owner_incident (
     read_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (session_id, kind, dedupe_key)
 );
+-- Keep both old table layouts intact while a previous release can still open this database.
+-- The saved-revision bridge in bundles.sql mirrors appends until that rollback window closes.
 CREATE TABLE persona_bundle (
     job_id TEXT NOT NULL, role TEXT NOT NULL, revision INTEGER NOT NULL,
     config TEXT NOT NULL, template_source TEXT NOT NULL,
@@ -115,6 +117,18 @@ CREATE TABLE persona_bundle (
 CREATE TABLE graph_bundle (
     job_id TEXT NOT NULL, revision INTEGER NOT NULL,
     source TEXT NOT NULL, persona_refs TEXT NOT NULL,
+    note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (job_id, revision)
+);
+CREATE TABLE actor_bundle (
+    job_id TEXT NOT NULL, role TEXT NOT NULL, revision INTEGER NOT NULL,
+    config TEXT NOT NULL, template_source TEXT NOT NULL,
+    note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (job_id, role, revision)
+);
+CREATE TABLE graph_revision (
+    job_id TEXT NOT NULL, revision INTEGER NOT NULL,
+    source TEXT NOT NULL, actor_refs TEXT NOT NULL,
     note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (job_id, revision)
 );

@@ -46,6 +46,25 @@ def upgrade_repair_dispatch(queries: Queries) -> None:
         tx.drop_legacy_repair_dispatch()
 
 
+def prepare_saved_revisions(queries: Queries, *, migrate: bool) -> None:
+    """Backfill saved revisions and install the rolling-restart bridge exactly once."""
+    if queries.saved_revision_bridge_ready():
+        return
+    if not migrate:
+        raise RuntimeError(
+            "Firestorm web schema is not prepared: it lacks the saved revision bridge; run the migration first"
+        )
+    with queries.transaction(mode="IMMEDIATE") as tx:
+        if tx.saved_revision_bridge_ready():
+            return  # Another opener may have migrated while we waited for the write lock.
+        tx.copy_saved_actors()
+        tx.copy_saved_graphs()
+        tx.mirror_actors_to_current()
+        tx.mirror_actors_to_previous()
+        tx.mirror_graphs_to_current()
+        tx.mirror_graphs_to_previous()
+
+
 def prepare(conn: sqlite3.Connection, schema: str, *, migrate: bool, store: str) -> None:
     """Reconcile the database to `schema`, or, when it may not migrate, refuse it if it lags."""
     if migrate:

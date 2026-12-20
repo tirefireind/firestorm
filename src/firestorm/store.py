@@ -51,7 +51,7 @@ from firestorm.runtime.journal import (
     is_assistant_delta,
     retired_command_outcomes,
 )
-from firestorm.schema import prepare, upgrade_repair_dispatch
+from firestorm.schema import prepare, prepare_saved_revisions, upgrade_repair_dispatch
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
@@ -180,6 +180,7 @@ class Store:
                 self.wq.migrate()
             else:
                 prepare(self.db, CONSOLE_SCHEMA + "\n" + WATCH_WEB_SCHEMA, migrate=False, store="web")
+            prepare_saved_revisions(self.q, migrate=migrate)
         except Exception:
             self.db.close()
             raise
@@ -196,6 +197,11 @@ class Store:
         """Open a thread-local reader without migrations or other filesystem writes."""
         store = cls.__new__(cls)
         store._bind(path, read_only(path.resolve(), database="web"))
+        try:
+            prepare_saved_revisions(store.q, migrate=False)
+        except Exception:
+            store.db.close()
+            raise
         return store
 
     def _bind(self, path: Path, db: sqlite3.Connection) -> None:
@@ -4247,9 +4253,9 @@ class Store:
         if role not in admitted_session_classes("persona"):
             raise ValueError("unknown persona role")
         row = (
-            self.q.latest_persona_bundle(job_id=job_id, role=role)
+            self.q.latest_actor_bundle(job_id=job_id, role=role)
             if revision is None
-            else self.q.persona_bundle(job_id=job_id, role=role, revision=revision)
+            else self.q.actor_bundle(job_id=job_id, role=role, revision=revision)
         )
         return {**asdict(row), "config": json.loads(row.config)} if row else None
 
@@ -4262,16 +4268,20 @@ class Store:
             or (before is not None and before < 1)
         ):
             raise ValueError("invalid persona history request")
-        rows = self.q.persona_bundle_history(job_id=job_id, role=role, before=before).limit(limit).fetchall()
+        rows = self.q.actor_bundle_history(job_id=job_id, role=role, before=before).limit(limit).fetchall()
         return [{**asdict(row), "config": json.loads(row.config)} for row in rows]
 
     def graph_bundle(self, job_id: str, revision: int | None = None) -> dict[str, Any] | None:
         row = (
-            self.q.latest_graph_bundle(job_id=job_id)
+            self.q.latest_graph_revision(job_id=job_id)
             if revision is None
-            else self.q.graph_bundle(job_id=job_id, revision=revision)
+            else self.q.graph_revision(job_id=job_id, revision=revision)
         )
-        return {**asdict(row), "persona_refs": json.loads(row.persona_refs)} if row else None
+        if row is None:
+            return None
+        graph = asdict(row)
+        graph["persona_refs"] = json.loads(graph.pop("actor_refs"))
+        return graph
 
     def instance_bundle(self, revision: int | None = None) -> dict[str, Any]:
         """The instance policy at `revision`, or its current one. The packaged policy is
@@ -4810,29 +4820,29 @@ class Store:
             )
         return expected_revision + 1
 
-    def _bundle_personas(self, job_id: str, refs: dict[str, int]) -> dict[str, dict[str, Any]]:
+    def _bundle_actors(self, job_id: str, refs: dict[str, int]) -> dict[str, dict[str, Any]]:
         if (
             not isinstance(refs, dict)
             or not set(refs) <= set(admitted_session_classes("source"))
             or any(type(revision) is not int or revision < 1 for revision in refs.values())
         ):
             raise ValueError("graph needs one versioned pointer per persona")
-        personas = {role: self.persona_bundle(job_id, role, refs[role]) for role in refs}
-        if any(bundle is None for bundle in personas.values()):
+        actors = {role: self.persona_bundle(job_id, role, refs[role]) for role in refs}
+        if any(bundle is None for bundle in actors.values()):
             raise ValueError("graph points to a missing persona revision")
-        return personas
+        return actors
 
     def current_graph_bundle(self, job_id: str) -> dict[str, Any] | None:
         graph = self.graph_bundle(job_id)
         if graph is None:
             return None
-        return {**graph, "personas": self._bundle_personas(job_id, graph["persona_refs"])}
+        return {**graph, "personas": self._bundle_actors(job_id, graph["persona_refs"])}
 
     def resolved_graph_bundle(self, job_id: str, revision: int) -> dict[str, Any] | None:
         graph = self.graph_bundle(job_id, revision)
         if graph is None:
             return None
-        return {**graph, "personas": self._bundle_personas(job_id, graph["persona_refs"])}
+        return {**graph, "personas": self._bundle_actors(job_id, graph["persona_refs"])}
 
     def add_persona_bundle(
         self,
@@ -4857,7 +4867,7 @@ class Store:
             if current is None or current["revision"] != expected_revision:
                 raise ValueError("persona changed; reload before saving")
             revision = expected_revision + 1
-            tx.insert_persona_bundle(
+            tx.insert_actor_bundle(
                 job_id=job_id,
                 role=role,
                 revision=revision,
@@ -4865,20 +4875,20 @@ class Store:
                 template_source=template_source,
                 note=note.strip(),
             )
-            graph_revision = self.graph_bundle(job_id)["revision"]
+            graph = self.graph_bundle(job_id)
+            graph_revision = graph["revision"]
             if select_in_graph:
-                graph = self.graph_bundle(job_id)
                 refs = dict(graph["persona_refs"])
                 refs[role] = revision
-                personas = self._bundle_personas(job_id, refs)
+                actors = self._bundle_actors(job_id, refs)
                 workflow = OrchestrationWorkflow()
-                workflow.load(source=graph["source"], personas=personas)
+                workflow.load(source=graph["source"], personas=actors)
                 graph_revision += 1
-                tx.insert_graph_bundle(
+                tx.insert_graph_revision(
                     job_id=job_id,
                     revision=graph_revision,
                     source=graph["source"],
-                    persona_refs=json.dumps(refs, sort_keys=True),
+                    actor_refs=json.dumps(refs, sort_keys=True),
                     note=f"Select {role} revision {revision}: {note.strip()}",
                 )
             return {"persona_revision": revision, "graph_revision": graph_revision}
@@ -4905,19 +4915,19 @@ class Store:
         probe.load(source=source)
         if not isinstance(persona_refs, dict) or set(persona_refs) != set(probe.roles):
             raise ValueError("graph needs one versioned pointer per persona")
-        personas = self._bundle_personas(job_id, persona_refs)
+        actors = self._bundle_actors(job_id, persona_refs)
         workflow = OrchestrationWorkflow()
-        workflow.load(source=source, personas=personas)
+        workflow.load(source=source, personas=actors)
         if len(workflow.sources) == 1:
             [entry] = workflow.sources.values()
             config = entry["settings"]
             self.q.set_job_project(job_id=job_id, project=config.repo, forge=config.forgejo_url.rstrip("/"))
         revision = previous_revision + 1
-        self.q.insert_graph_bundle(
+        self.q.insert_graph_revision(
             job_id=job_id,
             revision=revision,
             source=source,
-            persona_refs=json.dumps(persona_refs, sort_keys=True),
+            actor_refs=json.dumps(persona_refs, sort_keys=True),
             note=note.strip(),
         )
         return revision
