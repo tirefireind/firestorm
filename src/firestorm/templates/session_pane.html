@@ -64,7 +64,9 @@ const pane = document.querySelector('#session-pane');
 const box=pane.querySelector('#events'), jump=pane.querySelector('#jump-bottom'), loadEarlier=pane.querySelector('#load-earlier');
 const threshold=32, nearBottom=()=>box.scrollHeight-box.scrollTop-box.clientHeight<=threshold;
 let liveBubble=null,liveText='',initializing=true,feedConnected=false;
-const liveTools=new Map(),nativeToolArgs=new Map();
+// toolArgs: each call's arguments by call id, from the agent's message that made the call. A call's start may carry
+// none (a native session's start is a summary; a large one is a placeholder), so its rows read them from here.
+const liveTools=new Map(),toolArgs=new Map();
 let archived={{ archived|tojson }};
 let displayedActivity={{ session_pane.activity|tojson }};
 const liveState=pane.querySelector('#live-state');
@@ -394,8 +396,8 @@ function retirePending(id){const item=pendingToolCalls.get(id);if(item?.line)ret
 function retireRow(item,call){
  item.retired=true;
  if(!call.args&&item.args)call={...call,args:item.args};
- const outcome=call.id?toolOutcomes.get(call.id):null,[label,detail]=item.fold.children;
- item.fold.className='log-summary-row';label.textContent=callLabel(call,outcome);detail.textContent=callDetail(call,outcome);
+ const outcome=call.id?toolOutcomes.get(call.id):null;
+ item.fold.className='log-summary-row';fillCallRow(item.fold,call,outcome);
  trailingList.append(item.fold);item.line.remove();
  const entry={row:item.fold,call};if(!callRows.has(call.id))callRows.set(call.id,new Set());callRows.get(call.id).add(entry);
  return [call.id,entry]
@@ -480,15 +482,36 @@ const toolCalls=new WeakMap(),toolOutcomes=new Map(),callStarts=new Map();  // c
 function noteOutcome(id,text,error){if(!id)return;const prior=toolOutcomes.get(id)||{};const outcome={text:text||prior.text||'',error:!!(error||prior.error)};toolOutcomes.set(id,outcome);refreshCallRows(id,outcome)}
 // A call's row: its tool's name (and whether it failed), opening to its arguments and output.
 const callLabel=(call,outcome)=>`${call.name||'tool'}${outcome?.error?' · failed':''}`;
-const callDetail=(call,outcome)=>[call.args&&`Arguments\n${call.args}`,outcome?.text&&`Output\n${outcome.text}`].filter(Boolean).join('\n\n')||'No details recorded.';
+// What was run, as a person reads it: a shell command after its prompt, any other argument on a line of its own,
+// strings as written rather than JSON-escaped.
+function formatCommand(argsText){
+ if(!argsText)return '';
+ let args;try{args=JSON.parse(argsText)}catch{return argsText}
+ if(!args||typeof args!=='object'||Array.isArray(args))return typeof args==='string'?args:JSON.stringify(args);
+ const shown=value=>typeof value==='string'?value:JSON.stringify(value);
+ const {command,...rest}=args;
+ return [typeof command==='string'?`$ ${command}`:command!==undefined&&`command: ${shown(command)}`,
+   ...Object.entries(rest).map(([key,value])=>`${key}: ${shown(value)}`)].filter(Boolean).join('\n')}
+// The arguments the agent's message gave the call are what the tool received: they come first. A start's are the
+// fallback, as a native start may carry only a summary of them (firestorm_supervise reports just its action).
+const callCommand=call=>formatCommand(toolArgs.get(call.id)||call.args);
+// A command's row: its name, then what was run, formatted, then what came back, in its box. Both show whenever both
+// are known. The row's own elements are kept and refilled, so an open row stays open as its outcome arrives.
+function fillCallRow(row,call,outcome){
+ const [summary]=row.children;summary.textContent=callLabel(call,outcome);
+ let command=row.querySelector('.call-command'),output=row.querySelector('.call-output');
+ if(!command){command=document.createElement('pre');command.className='call-command';row.insertBefore(command,row.children[1]??null)}
+ if(!output){output=document.createElement('pre');output.className='call-output';row.append(output)}
+ const shown=callCommand(call);command.textContent=shown;command.hidden=!shown;
+ output.textContent=outcome?.text||(shown?'No output recorded.':'No details recorded.');output.hidden=false;
+}
 // Rows drawn for each call, so an open row takes its call's outcome when it arrives without being redrawn (and closed).
 const callRows=new Map();
 function refreshCallRows(id,outcome){
  const rows=callRows.get(id);if(!rows)return;
  for(const entry of [...rows]){
   if(entry.row.isConnected===false){rows.delete(entry);continue}
-  entry.row.querySelector('summary').textContent=callLabel(entry.call,outcome);
-  entry.row.querySelector('pre').textContent=callDetail(entry.call,outcome);
+  fillCallRow(entry.row,entry.call,outcome);
  }
 }
 const failedCalls=nodes=>nodes.filter(node=>node.dataset.toolStart!==undefined&&toolOutcomes.get(toolCalls.get(node)?.id)?.error).length;
@@ -500,7 +523,8 @@ function fillRun(list,nodes,before=null){
  const entries=[];  // [call id, its row's entry in callRows], for a caller that lets the rows go
  for(const start of nodes.filter(node=>node.dataset.toolStart!==undefined)){
   const call=toolCalls.get(start)||{},outcome=call.id?toolOutcomes.get(call.id):null;
-  const row=summaryRow(list,callLabel(call,outcome),callDetail(call,outcome),before);
+  const row=document.createElement('details');row.className='log-summary-row';row.append(document.createElement('summary'));
+  list.insertBefore(row,before);fillCallRow(row,call,outcome);
   if(call.id){const entry={row,call};if(!callRows.has(call.id))callRows.set(call.id,new Set());callRows.get(call.id).add(entry);entries.push([call.id,entry])}
  }
  return entries
@@ -550,15 +574,16 @@ async function cancelPendingTool(id){const item=pendingToolCalls.get(id);if(!ite
 function pendingToolRow(id,item){
  const line=document.createElement('div');line.className='log-summary-row live-call';line.dataset.toolCallId=id;
  const fold=collapsedEvent(pendingToolLabel(item),'Loading arguments…');fold.className='live-call-fold';
- const [label,output]=fold.children;
- const liveOutput=document.createElement('pre');
+ // What it runs, formatted, then its output so far in its box: the rows it becomes when it ends keep both.
+ const [label,output]=fold.children;output.className='call-command';
+ const liveOutput=document.createElement('pre');liveOutput.className='call-output';
  liveOutput.textContent=liveTools.get(id)||'';liveOutput.hidden=!liveOutput.textContent;
  fold.append(liveOutput);
  let loading=false,loaded=false;
  // Point-read the start on demand: it can predate this transcript page or exceed the feed's size limit.
  fold.addEventListener('toggle',async()=>{
    if(!fold.open||loaded||loading||item.retired)return;
-   if(nativeToolArgs.has(id)){output.textContent=nativeToolArgs.get(id);loaded=true;return}
+   if(toolArgs.has(id)){output.textContent=formatCommand(toolArgs.get(id));loaded=true;return}
    if(nativeActive){output.textContent='Waiting for committed tool arguments…';return}
    loading=true;output.textContent='Loading arguments…';
    try{
@@ -566,7 +591,7 @@ function pendingToolRow(id,item){
      if(!response.ok)throw new Error('event unavailable');
      const event=await response.json();
      item.args=JSON.stringify(event.args??event.arguments??{},null,2);
-     if(!item.retired)output.textContent=item.args;
+     if(!item.retired)output.textContent=formatCommand(item.args);
      loaded=true;
    }catch{if(!item.retired)output.textContent='Could not load arguments. Close and reopen to retry.'}
    finally{loading=false}
@@ -806,13 +831,14 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
      const failed=m?.stopReason==='error',body=failed?(m.errorMessage||messageText(e.message)||'Pi reported a model error.'):messageText(e.message);
      if(body)node=chatMessage('assistant',body,failed,e.attachments,e);
      const calls=Array.isArray(m?.content)?m.content.filter(part=>part?.type==='toolCall'):[];
-     if(typeof e.seq==='string')for(const call of calls){
+     for(const call of calls){
        if(!call.id)continue;
        const args=JSON.stringify(call.arguments||call.args||{},null,2);
-       if(nativeToolArgs.size>=512)nativeToolArgs.delete(nativeToolArgs.keys().next().value);
-       nativeToolArgs.set(call.id,args);
+       if(toolArgs.size>=512)toolArgs.delete(toolArgs.keys().next().value);
+       toolArgs.set(call.id,args);
        const pending=pendingToolCalls.get(call.id);
-       if(pending?.fold?.open)pending.output.textContent=args;
+       if(pending?.fold?.open)pending.output.textContent=formatCommand(args);
+       refreshCallRows(call.id,toolOutcomes.get(call.id));  // a row drawn before its arguments were known takes them
      }
      if(calls.length){const names=calls.map(part=>part.name||part.toolName||'tool');const detail=calls.map(part=>`${part.name||part.toolName||'tool'}\n${JSON.stringify(part.arguments||part.args||{},null,2)}`).join('\n\n');const tools=collapsedEvent(`Agent used ${names.join(', ')}`,detail);insertLogEntry(tools,before)}
    }else if(role==='toolResult'){node=collapsedEvent(`${m?.toolName||'Tool'} output${m?.isError?' · error':''}`,messageText(e.message));noteOutcome(m?.toolCallId,messageText(e.message),m?.isError)}
