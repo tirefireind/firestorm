@@ -28,11 +28,11 @@ How to work, beside the repository's rules (`git show {{ trusted_sha }}:CLAUDE.m
 {% if follow_up['visible_hold'] | default(false) %}- Firestorm acquired the Forgejo `{{ hold_label }}` label for this turn and releases its own hold after your runner stops. Do not add or remove the label. Check that the label is still present before pushing; if it is gone, do not push and report `no_fix` with what you observed.
 {% else %}- Firestorm has only a local hold for this turn; it did not set a Forgejo `{{ hold_label }}` label. Follow the repository’s rules for any required Forgejo handoff.
 {% endif -%}
-- Answer every blocking finding at the head: change what it asks, or, where you are sure it is wrong, do not change it and say why with evidence. A finding you disagree with is not a reason to stop answering the others.
+- Before editing, classify each blocking finding at the head as either a local defect inside a sound structure or an invalidation of your repair's assumptions or boundary. When an assumption is invalidated, repair the underlying invariant and sweep sibling consumers rather than bolting on compensatory state, and update the pull request's stated assumptions and structure. Where you are sure a finding's premise is wrong or conflicts with an intentional invariant, do not change it and say why with evidence. A finding you disagree with is not a reason to stop answering the others.
 - For CI: a failure your change caused is yours to fix. A failure you find nothing tying to your change is not; do not retry it, skip it or quarantine it, and name it in your outcome.
 - The repair rules are unchanged: no retries, `flaky = True`, quarantine or exclusion tags, longer timeouts or relaxed waits, and no weakening of what a test asserts. Prove what you change the way the skill says.
 - Push to the same branch. Add commits and push with `git push {{ push_url }} HEAD:refs/heads/{{ branch }}`. If you rebased, push with `git push --force-with-lease=refs/heads/{{ branch }}:{{ follow_up['head_sha'] }} {{ push_url }} HEAD:refs/heads/{{ branch }}`. Do not open another pull request, close this one, merge it, queue it, or ask for a reviewer.
-- Then reply once on the pull request with `fj pr comment {{ follow_up['pr'] }} --body-file <file>`: for each finding, what you changed, or why you did not. Make sure the pull request body describes the current patch and its verification before reporting your outcome.
+- Then reply once on the pull request with `fj pr comment {{ follow_up['pr'] }} --body-file <file>`: frame each response in terms of the invariant — what assumption changed and now holds, or why the finding's premise does not apply. Make sure the pull request body describes the current structure, assumptions, patch, and verification before reporting your outcome.
 
 Finish by calling `firestorm_submit_repair` exactly once with span {{ span }}:
 
@@ -77,7 +77,7 @@ What Firestorm has already done, and where this session differs from the reposit
 
 {% if branch_sha %}An earlier attempt left {{ branch }} on the forge at {{ branch_sha }} without an open pull request. Read what it did with `git log {{ trusted_sha }}..{{ branch_sha }}` if it helps, then replace it: push with `git push --force-with-lease=refs/heads/{{ branch }}:{{ branch_sha }} {{ push_url }} HEAD:refs/heads/{{ branch }}`.
 
-{% endif %}Open exactly one pull request from {{ branch }} to {{ trusted_ref }}, ready for review (no `WIP:` prefix), with the repository's pull request template filled in: the stack parent line naming {{ trusted_ref }}, the cause, and the fail-before and pass-after line. Do not merge it, queue it or ask for a reviewer. A separate reviewer picks it up once its CI has run.
+{% endif %}Open exactly one pull request from {{ branch }} to {{ trusted_ref }}, ready for review (no `WIP:` prefix), with the repository's pull request template filled in: the stack parent line naming {{ trusted_ref }}, the cause, the structure and assumptions/invariants the repair relies on or alters (and any boundary refusals), and the fail-before and pass-after line. Do not merge it, queue it or ask for a reviewer. A separate reviewer picks it up once its CI has run.
 
 Finish by calling `firestorm_submit_repair` exactly once with span {{ span }}:
 
