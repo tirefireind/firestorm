@@ -11,9 +11,10 @@ from watch_rig import NOW, TRUNK, pull
 
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.execution import PinnedRules
-from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.bundles.manifest import BundleError, build_stormfile, install
 from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
+from firestorm.bundles.runtime import RuleError
 from firestorm.driver.main import _register_applied_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.statechart import DEFS
@@ -686,8 +687,71 @@ def test_review_runs_pin_the_model_used_to_launch_each_lens(tmp_path: Path) -> N
     assert watch.work.workflows.run(other).manifest_id == pinned.manifest_id
 
 
+@pytest.mark.parametrize(
+    ("missing", "offer_kind", "aggregate_kind", "error"),
+    [
+        ("offer", '"list"', '"dict"', "offer: run: missing route for 'offer'"),
+        ("aggregate", '"list"', '"dict"', "aggregate: run: missing route for 'aggregate'"),
+        (None, '"dict"', '"dict"', r"offer: .*offer.*return provider.*list"),
+        (None, '"list"', '"int"', r"aggregate: .*finish.*return provider.*dict"),
+        (None, '"list"', '["dict", "int"]', None),
+    ],
+)
+def test_panel_workflow_routes_even_empty_offers_to_record_only_settlement(
+    tmp_path: Path,
+    missing: str | None,
+    offer_kind: str,
+    aggregate_kind: str,
+    error: str | None,
+) -> None:
+    (tmp_path / "panel.star").write_text(f"""
+def offer(phase, patch, roster, settled):
+    return []
+
+def finish(phase, patch, roster, settled):
+    if patch.get("wrong_payload"):
+        return 42  # Admitted by the union provider, but not by the host.
+    return {{"result": {{}}, "publish": False, "max_body_chars": 59000}}
+
+def aggregate(phase, patch, roster, settled):
+    return finish
+
+routes = {{"offer": "offer", "aggregate": "aggregate"}}
+if {json.dumps(missing or "")} in routes:
+    # Keep the leaf reachable in the declaration but not from the host's literal phase.
+    routes["uninvoked"] = routes.pop({json.dumps(missing or "")})
+panel = storm.rule(name = "test_panel", arguments = [storm.provider(kind) for kind in ["string", "dict", "struct", "dict"]],
+    graph = {{
+        "run": storm.select(0, routes),
+        "offer": storm.node(offer, storm.provider({offer_kind})),
+        "aggregate": storm.node(aggregate, storm.provider("dict"), next = ["finish"], handoffs = {{"post": "record"}}),
+        "finish": storm.node(finish, storm.provider({aggregate_kind}), handoffs = {{"post": "record"}}),
+        "record": storm.effect("post"),
+    }},
+)
+""")
+    options = 'workflow = storm.graph_ref(":panel.star", "panel"), '
+    if error:
+        with pytest.raises(BundleError, match=error):
+            _bundle(tmp_path, target="review_minion", options=options)
+        return
+    bundle = _bundle(tmp_path, target="review_minion", options=options)
+    [target] = bundle.deployments[0]["flows"]
+    rule = ReviewRule(bundle, target, PinnedRules(bundle), target["attr"]["workflow"])
+    plan = rule.plan({"change": {"patch": {}}}, {})
+    assert plan["actors"] == {} and not plan["suspended"]
+    assert plan["publications"] == [{"result": {}, "publish": False, "max_body_chars": 59000}]
+    with pytest.raises(RuleError, match="aggregate must return a publication plan"):
+        rule.plan({"change": {"patch": {"wrong_payload": True}}}, {})
+
+
 @pytest.mark.parametrize(("phase", "effect"), [("offer", "spawn_actor"), ("aggregate", "post")])
-def test_panel_executes_only_handoffs_from_the_evaluated_node(tmp_path: Path, phase: str, effect: str) -> None:
+def test_panel_executes_only_handoffs_from_the_evaluated_node(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    effect: str,
+) -> None:
     (tmp_path / "panel.star").write_text(f"""
 load("@firestorm//defs:review_panel.star", "panel_workflow")
 original = panel_workflow.nodes[{json.dumps(phase)}]
@@ -701,12 +765,20 @@ nodes["unbound"] = storm.node(original.run, original.returns)
 panel = storm.rule(name = "test_panel", arguments = panel_workflow.arguments, graph = nodes)
 """)
     rig = Rig(tmp_path)
-    bundle = _bundle(
-        tmp_path,
-        target="review_minion",
-        options='workflow = storm.graph_ref(":panel.star", "panel"), '
-        'workflow_options = struct(reviewers = [review_lens("logic", "Check logic", critic)])',
+    options = (
+        'workflow = storm.graph_ref(":panel.star", "panel"), '
+        'workflow_options = struct(reviewers = [review_lens("logic", "Check logic", critic)])'
     )
+    if phase == "aggregate":
+        with pytest.raises(BundleError, match=r"aggregate: .*unbound\.post does not bind"):
+            _bundle(tmp_path, target="review_minion", options=options)
+        # Exercise a pin emitted before the authoring gate, not a current build.
+        with monkeypatch.context() as historical:
+            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            bundle = _bundle(tmp_path, target="review_minion", options=options)
+    else:
+        # An empty offer does not require spawn_actor; a nonempty offer still does.
+        bundle = _bundle(tmp_path, target="review_minion", options=options)
     watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
     rig.tick(0, watch)
     if phase == "aggregate":
@@ -795,6 +867,8 @@ def test_review_publication_binds_the_evaluated_node_before_journaling(tmp_path:
     effect = ', "write": storm.effect("post_review")' if handoff else ''
     module = tmp_path / "publication.star"
     module.write_text(f"""
+load("@firestorm//defs:review_rules.star", stock = "review_publication")
+
 def post(phase, facts):
     return {{"action": "post"}}
 
@@ -803,7 +877,9 @@ def settle(phase, facts):
 
 publication = storm.rule(name = "custom_publication", arguments = [storm.provider("string"), storm.provider("dict")],
     graph = {{
-        "run": storm.select(0, {{"plan": "prepare", "settle": "settle"}}),
+        "run": storm.select(0, {{"recipient": "recipient", "answer": "answer", "plan": "prepare", "settle": "settle"}}),
+        "recipient": stock.nodes["recipient"],
+        "answer": stock.nodes["answer"],
         "prepare": storm.node(post, storm.provider("dict"), handoffs = {handoffs}),
         "settle": storm.node(settle, storm.provider("list")){effect},
     }},

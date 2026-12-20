@@ -9,9 +9,11 @@ from typing import Any
 
 from starlark import StarlarkError
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, bundle_loader
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, function_parts, reference_slots
+from firestorm.plugins.forgejo import ForgejoPulls
 
 SlotPath = tuple[str | int, ...]
 
@@ -196,19 +198,29 @@ def analyze_bundle(bundle: Bundle, *, manifest_id: str | None = None) -> Applied
     return AppliedTopology(manifest_id or bundle.manifest_id, targets)
 
 
-def graph_problems(topology: AppliedTopology, *, invalid_triggers: set[str]) -> Iterator[str]:
+def graph_problems(bundle: Bundle, *, invalid_triggers: set[str]) -> Iterator[str]:
     """Validate declarations against the same may-reach result the inspector shows."""
     from firestorm.bundles.webhooks import check_webhook_graph  # noqa: PLC0415 -- same ceiling as delivery
+    from firestorm.watch.review_contracts import check_review_slot  # noqa: PLC0415 -- authoring gate for watch consumers
     from firestorm.watch.timer import TimerSource, check_timer_graph  # noqa: PLC0415 -- same contract as delivery
 
-    for target in topology.targets.values():
+    rules = PinnedRules(bundle)
+    for target in analyze_bundle(bundle).targets.values():
+        adapter = target.declaration.get("adapter")
+        trigger_valid = target.deployment not in invalid_triggers
+        review = adapter == "review" or (
+            adapter is None
+            and trigger_valid
+            and target.declaration.get("implementation") is not None
+            and any(trigger["source"]["kind"] == ForgejoPulls.kind for trigger in target.triggers)
+        )
         for slot in target.slots:
             if slot.kind != "graph_ref":
                 continue
             context = f"{target.name}: {path_name(slot.path)}: {slot.label} {slot.symbol}"
             if slot.graph is None:
                 yield f"{context}: {slot.unknown}"
-            elif slot.path == ("implementation",) and target.deployment not in invalid_triggers:
+            elif slot.path == ("implementation",) and trigger_valid:
                 try:
                     sources = {trigger["source"]["kind"] for trigger in target.triggers}
                     if TimerSource.kind in sources:
@@ -218,4 +230,9 @@ def graph_problems(topology: AppliedTopology, *, invalid_triggers: set[str]) -> 
                     else:
                         raise ValueError("a graph implementation requires source.webhook or source.timer")
                 except (ValueError, PermissionError) as exc:
+                    yield f"{context}: {exc}"
+            elif review and slot.path != ("implementation",):
+                try:
+                    check_review_slot(target.declaration, slot.path, slot.graph, rules)
+                except (KeyError, ValueError, SyntaxError, StarlarkError) as exc:
                     yield f"{context}: {exc}"

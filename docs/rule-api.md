@@ -55,6 +55,18 @@ Reference for Firestorm's Starlark constructors, built-in minion rules, custom p
 
 For detailed per-rule attributes and forge behavior, see [Watches](watches.md#configuration).
 
+### Native review graphs
+
+On a new bundle build (including Stormfile shadow replay), Firestorm checks native graphs bound to
+review slots against the watch's argument types, invocation routes, and allowed action/effect pairs.
+It does not run compute functions. Every reachable compute node may settle, even if it declares a
+successor. Selection must therefore bind `select_review → review_select_offers` at each settlement;
+the reactor's `before_collect` phase likewise requires `collect → review_collect`. Workflow
+aggregation always needs `post → post`, even after an empty offer or when `publish = False`. The
+`spawn_actor` handoff is required at runtime only when the offer is nonempty. The host still checks
+returned values and resolves requested handoffs at the node that actually settled. Saved revisions
+are not revalidated against the current authoring contract.
+
 ## Project-defined pull flows (`storm.rule`)
 
 Define custom rules in a project library (e.g. `.firestorm/defs/pull_snapshot.star`) when built-in attributes no longer fit:
