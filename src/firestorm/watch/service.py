@@ -81,6 +81,7 @@ from firestorm.watch.config import (
     validate_source,
 )
 from firestorm.watch.duty_records import observe_decision, project
+from firestorm.watch.efficacy import SamplingPolicy
 from firestorm.watch.lifecycle import seconds
 from firestorm.watch.mend import Mending
 from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
@@ -134,6 +135,7 @@ class Bound:
     rule_workflow: str | dict[str, Any] | None = None
     target: dict[str, Any] | None = None
     bundle: Any = None
+    efficacy_policy: SamplingPolicy = field(default_factory=SamplingPolicy)
     turn_chart: StateChart | None = None
     turn_offer_chart: StateChart | None = None
     turn_baseline_chart: StateChart | None = None
@@ -523,6 +525,7 @@ class WatchService:
             rule_workflow=found["workflow"] if found else None,
             target=found["target"] if found else None,
             bundle=found["bundle"] if found else None,
+            efficacy_policy=SamplingPolicy(found["bundle"], found["efficacy_decisions"]) if found else SamplingPolicy(),
             turn_chart=turn_chart,
             turn_offer_chart=turn_offer_chart,
             turn_baseline_chart=turn_baseline_chart,

@@ -90,6 +90,7 @@ A rule with `graph = {name: node, ...}` defines a program rather than a target c
 - The stock follow rule in `defs/supervision.star` selects a graph node by phase. Effectful phases return a result and an ordered set of requested actions, resolved against that node's handoffs before the bound watch acts. The journal records the selected bindings and pinned graph path; shadow replay compares the requests without running them. The working-branch merge handoff does not grant protected landing authority.
 - The bundle builder follows declared edges from the applied target and rejects undeclared nodes, cycles, dead nodes and unregistered effects. Reachability is conservative where a Starlark function decides the branch; known selector inputs can narrow the analysis. It neither fetches facts nor grants permissions.
 - Set `decision = True` for a `step.*` decision with the same traced results and observation records as saved charts.
+- `watchdog_minion` pins score, priority-stall, cooldown, wake and severity separately. A typed wake that returns fresh causes for a configured auditor must declare an `audit` handoff to `spawn_actor` on its final node. This is only a request: sample and finding receipts, durable handoff queuing, and auditor admission remain host-owned. Saved function slots keep their positional arguments, and each omitted slot uses its installed graph.
 
 ## Trampolined state machines (`storm.machine`, `storm.record`, `step.*`)
 

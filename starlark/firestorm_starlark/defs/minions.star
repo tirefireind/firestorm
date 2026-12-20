@@ -264,9 +264,10 @@ watchdog_minion = storm.rule(
     inputs = {"auditor": ["job", "dossier", "authority"]},
     roles = {"watchdog": ["auditor"]},
     decisions = {
-        "score": storm.function("@firestorm//defs:watchdog.star", "score"),
-        "wake": storm.function("@firestorm//defs:watchdog.star", "wake"),
-        "cooldown_seconds": storm.function("@firestorm//defs:watchdog.star", "cooldown_seconds"),
-        "initial_severity": storm.function("@firestorm//defs:watchdog.star", "initial_severity"),
+        "score": storm.graph_ref("@firestorm//defs:watchdog.star", "score"),
+        "wake": storm.graph_ref("@firestorm//defs:watchdog.star", "wake"),
+        "cooldown_seconds": storm.graph_ref("@firestorm//defs:watchdog.star", "cooldown_seconds"),
+        "initial_severity": storm.graph_ref("@firestorm//defs:watchdog.star", "initial_severity"),
+        "priority_stall": storm.graph_ref("@firestorm//defs:watchdog.star", "priority_stall"),
     },
 )

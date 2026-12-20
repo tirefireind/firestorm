@@ -14,9 +14,11 @@ from pathlib import Path
 import pytest
 from test_supervise import GOAL, NOW, TRUNK, WORKING, Rig, pull
 
-from firestorm.bundles.manifest import digest
+from firestorm.bundles.binding import active_bundles
+from firestorm.bundles.manifest import digest, install
 from firestorm.watch import commands
 from firestorm.watch.cases import read_efficacy
+from firestorm.watch.efficacy import SamplingPolicy
 from firestorm.watch.watchdog import Watchdog
 
 
@@ -361,33 +363,96 @@ def test_failed_auditor_launch_retries_the_dossier_during_cooldown(tmp_path: Pat
     assert len(auditor_of(rig)) == 1  # A successful handoff is not retried again.
 
 
-def test_initial_severity_uses_the_pinned_watchdog_decision_with_a_packaged_fallback(tmp_path: Path) -> None:
+def test_historical_sampling_slots_keep_their_abi_and_missing_slots_use_installed_rules(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, visible_hold=True)
+    [stock] = active_bundles(tmp_path)
+    manifest = deepcopy(stock.manifest)
+    [auditor] = [
+        target for group in manifest["flowsets"] for target in group["flows"] if target["adapter"] == "watchdog"
+    ]
+    label = auditor["decisions"]["score"]["label"]
+    # Use the same label but pin a different layer with the historical positional ABI.
+    historical = """\
+def score(facts):
+    return dict(facts.card, held = 0, running = 0, starved = False, idle = [], thrash = [],
+                director_parked = [], parked_tasks = [], alarms = [{"name": "dry_spin", "detail": "pinned"}])
+
+def wake(card, recent):
+    alarms = [dict(a, target = "saved", recommendation = "look") for a in card["alarms"]]
+    key = "dry_spin:saved"
+    return {"alarms": alarms, "fresh": [] if key in recent else alarms, "keys": [key]}
+
+def cooldown_seconds():
+    return 600
+
+def initial_severity(alarms, has_auditor):
+    return "info" if has_auditor and alarms[0]["target"] == "saved" else "needs_director"
+"""
+    key = digest(historical)
+    manifest["modules"][label] = key
+    manifest["layers"] = sorted([*manifest["layers"], key])
+    auditor["decisions"] = {
+        name: {"kind": "function", "label": label, "name": name}
+        for name in ("score", "wake", "cooldown_seconds", "initial_severity")
+    }
+    bundle = replace(stock, manifest=manifest, layers=stock.layers | {key: historical})
+    install(
+        bundle,
+        tmp_path,
+        environ={"FIRESTORM_AUTHOR_TOKEN": "a", "FIRESTORM_REVIEWER_TOKEN": "r", "FIRESTORM_MIDDEN_TOKEN": "m"},
+        read_1password=lambda _: True,
+    )
+    rig.start()
+    work = rig.service.work
+    assert work.config.watchdog_authority == "redrive"
+    watchdog = Watchdog(work)
+    at = NOW + timedelta(hours=1)
+    first = watchdog.sample(at)
+    duplicate = watchdog.sample(at + timedelta(minutes=9))
+    again = watchdog.sample(at + timedelta(minutes=10))
+    assert first.key == duplicate.key == again.key == '["dry_spin:saved"]'
+    expected = {"name": "dry_spin", "detail": "pinned", "target": "saved", "recommendation": "look"}
+    assert first.fresh == again.fresh == [expected]
+    assert first.wake and not duplicate.wake and again.wake
+    last = work.service.store.q.latest_efficacy_sample(watch_id=work.config.id)
+    assert (json.loads(last.card), last.alarm_key, last.woke) == (again.card.as_dict(), again.key, 1)
+    assert watchdog.initial_severity(first.fresh, has_auditor=True) == "info"
+
+    # A saved bundle lacking just this slot uses the installed graph, not a same-named function in its own layer.
+    partial = SamplingPolicy(
+        bundle, {name: ref for name, ref in auditor["decisions"].items() if name != "initial_severity"}
+    )
+    assert partial.decide("initial_severity", first.fresh, True) == "warning"
+    assert watchdog.initial_severity(first.fresh, has_auditor=True) == "info"
+
+
+def test_typed_wake_requires_a_handoff_before_auditor_receipts(tmp_path: Path) -> None:
     rig = Rig(tmp_path, visible_hold=True)
     rig.start()
-    bound = rig.service.bound
-    alarm = [{"name": "dry_spin"}]
+    source = """\
+def _wake(card, recent):
+    alarm = {"name": "dry_spin", "detail": "pinned", "target": "saved", "recommendation": "look"}
+    return {"alarms": [alarm], "fresh": [alarm], "keys": ["dry_spin:saved"]}
 
-    def severity():
-        return Watchdog(rig.service.work).initial_severity(alarm, has_auditor=True)
-
-    assert severity() == "warning"
-    manifest = deepcopy(bound.bundle.manifest)
-    watchdog_ref = bound.target["attr"]["watchdog_ref"]["ref"]
-    [flow] = [flow for flowset in manifest["flowsets"] for flow in flowset["flows"] if flow["name"] == watchdog_ref]
-    label = flow["decisions"]["initial_severity"]["label"]
-    override = """\
-def initial_severity(alarms, has_auditor):
-    return "needs_director" if has_auditor and alarms[0]["name"] == "dry_spin" else "info"
+wake = storm.rule(name = "wake", arguments = [storm.provider("dict"), storm.provider("list")],
+                  graph = {"run": storm.node(_wake, storm.provider("dict"))})
 """
-    key = digest(override)
-    manifest["modules"][label] = key
-    bundle = replace(bound.bundle, manifest=manifest, layers={**bound.bundle.layers, key: override})
-    rig.service.bound = replace(bound, bundle=bundle)
-    assert severity() == "needs_director"
-
-    # An older pin does not declare the decision; use the packaged default, not the bound module.
-    del flow["decisions"]["initial_severity"]
-    assert severity() == "warning"
+    layer = digest(source)
+    label = "//test:wake.star"
+    bound = rig.service.bound
+    bundle = replace(
+        bound.bundle,
+        manifest=bound.bundle.manifest | {"modules": bound.bundle.manifest["modules"] | {label: layer}},
+        layers=bound.bundle.layers | {layer: source},
+    )
+    policy = SamplingPolicy(bundle, {"wake": {"kind": "graph_ref", "label": label, "name": "wake"}})
+    rig.service.bound = replace(bound, efficacy_policy=policy)
+    store = rig.service.store
+    before = store.q.latest_efficacy_sample(watch_id=rig.service.config.id)
+    with pytest.raises(ValueError, match="does not bind the host's spawn_actor effect"):
+        Watchdog(rig.service.work).sample(NOW + timedelta(hours=1))
+    assert store.q.latest_efficacy_sample(watch_id=rig.service.config.id) == before
+    assert not auditor_of(rig)
 
 
 @pytest.mark.parametrize(("busy", "severity"), [(False, "info"), (True, "warning"), (False, "needs_director")])

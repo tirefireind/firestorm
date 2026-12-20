@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from firestorm.watch.efficacy import Activity, Held, PlanEvent, Thresholds, packaged_decision, scorecard
+from firestorm.watch.efficacy import Activity, Held, PlanEvent, SamplingPolicy, Thresholds, scorecard
 
 NOW = datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc)
 BASE = "b" * 40
@@ -47,7 +47,7 @@ def alarms(result) -> list[str]:
     ],
 )
 def test_packaged_initial_severity(names, has_auditor, expected) -> None:
-    assert packaged_decision("initial_severity", [{"name": name} for name in names], has_auditor) == expected
+    assert SamplingPolicy().decide("initial_severity", [{"name": name} for name in names], has_auditor) == expected
 
 
 def test_a_run_landing_work_trips_nothing() -> None:
@@ -239,7 +239,7 @@ def test_zero_delta_drift_is_three_merges_in_a_row_that_retired_no_burndown_row(
 )
 def test_watchdog_wake_recommends_substantive_batches(activities, dry_target, dry_prefix) -> None:
     result = card(last_merge=hours(4), activities=activities, zero_delta_merges=3)
-    wake = packaged_decision("wake", result.as_dict(), [])
+    wake = SamplingPolicy().wake(result.as_dict(), [], has_auditor=False)
     assert wake["keys"] == [f"dry_spin:{dry_target}", "zero_delta_drift:zero-delta-drift"]
     dry_spin, drift = wake["fresh"]
     assert dry_spin["recommendation"] == (
