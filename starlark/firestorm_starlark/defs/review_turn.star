@@ -190,11 +190,14 @@ def wait_quiet(pr, policy, intake):
     if objection != None and (verdict != None or objection.commit_id == pr.head_sha):
         return step.wait(turn = "author", reason = _reason(objection), sha = sha)
     if verdict != None:
-        if verdict.commit_id != pr.head_sha:
+        if verdict.commit_id == pr.head_sha:
+            if verdict.state == "APPROVED":
+                return posted
+            return follow_up
+        # A pending authorized request can seek an exact-head review, but it
+        # must still pass the ordinary admission gates below.
+        if not pr.requested:
             return step.escalate("approved at patch-equivalent head %s" % verdict.commit_id[:10], sha = verdict.commit_id)
-        if verdict.state == "APPROVED":
-            return posted
-        return follow_up
 
     rounds = {
         review.commit_id: True
