@@ -479,7 +479,9 @@ class Runners:
             summary = self.runners.summaries.get(self.activation_id, {})
             return {"status": "absent" if summary.get("start_idle") else summary.get("initial_status", fallback)}
 
-        async def stop_after_settled(self, activation_id: str, *, hibernate_at: int | None = None) -> dict:
+        async def stop_after_settled(
+            self, activation_id: str, *, hibernate_at: int | None = None, finish_handback: bool = False,
+        ) -> dict:
             if activation_id not in self.runners.summaries:
                 raise ConnectionRefusedError("no runner")
             summary = self.runners.summaries[activation_id]
@@ -489,6 +491,8 @@ class Runners:
                 raise RuntimeError("Pi turn is not settled")
             if hibernate_at is not None:
                 assert summary["agent_phase"] == "settled" and summary["settled_sequence"] == hibernate_at
+                if summary.get("settled_model_error_sequence") and not finish_handback:
+                    raise RuntimeError("Pi model turn failed; cannot hibernate")
             driver = self.runners.root / "driver" / activation_id
             driver.mkdir(parents=True, exist_ok=True)
             prefix = "stop" if hibernate_at is None else "hibernate"

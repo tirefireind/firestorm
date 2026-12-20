@@ -35,6 +35,32 @@ def _register_demo_job(store: Store) -> None:
     )
 
 
+def test_failed_model_settlement_records_one_body_free_incident(tmp_path):
+    store = Store(tmp_path / "state.sqlite3")
+    _register_demo_job(store)
+
+    def emit(sequence, kind, **fields):
+        return store.append_runner_event("buer-001", {
+            "activation_id": "buer-001", "sequence": sequence, "type": kind, **fields,
+        })
+
+    emit(1, "agent_start")
+    emit(2, "message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": "secret"})
+    assert store.needs_attention() == []
+    assert emit(3, "agent_settled", model_error_sequence=2)
+    assert not emit(3, "agent_settled", model_error_sequence=2)
+    [incident] = store.needs_attention()
+    assert incident["kind"] == "model_error"
+    assert "secret" not in str(incident)
+    assert store.session_activity("buer-001", "running") == {"phase": "failed", "label": "Model turn failed"}
+    emit(4, "agent_start")
+    emit(5, "agent_settled", aborted=True)
+    assert store.needs_attention() == [incident]
+    emit(6, "agent_start")
+    emit(7, "agent_settled")
+    assert store.needs_attention() == []
+
+
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))

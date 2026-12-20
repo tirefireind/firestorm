@@ -95,7 +95,7 @@ _PI_LIFECYCLE_FIELDS = {
     "chat_model_changed": ("context_window",),
     "agent_start": ("causal_command_id",),
     "agent_end": ("willRetry",),
-    "agent_settled": ("aborted", "source"),
+    "agent_settled": ("aborted", "source", "model_error_sequence"),
     "turn_start": (),
     "turn_end": (),
     "tool_execution_start": ("toolCallId", "toolName"),
@@ -448,6 +448,7 @@ class RunnerHost:
             "last_model_response_at": None,
             "model_error": False,
             "model_error_sequence": None,
+            "settled_model_error_sequence": None,
             "last_tool_activity_at": None,
             "outcome": None,
             "usage": {
@@ -524,8 +525,7 @@ class RunnerHost:
                 self._accumulate_usage(event["message"])
                 self._summary["last_model_response_at"] = event["recorded_at"]
                 self._summary["model_error"] = event["message"].get("stopReason") == "error"
-                if self._summary["model_error"]:
-                    self._summary["model_error_sequence"] = event["sequence"]
+                self._summary["model_error_sequence"] = event["sequence"] if self._summary["model_error"] else None
             elif kind == "budget_limit_reached":
                 self._summary["budget"].update(
                     {"state": "reached", "reasons": event["reasons"], "overshoot": event["overshoot"]}
@@ -540,6 +540,7 @@ class RunnerHost:
                 self._summary["outcome"] = None
             elif kind == "agent_settled":
                 self._recovered_unsettled_turn = False
+                self._summary["settled_model_error_sequence"] = self._model_error_at_settlement(event)
                 self._last_settled_sequence = event["sequence"]
                 self._summary["agent_phase"] = "settled"
             elif kind == "runner_stop_requested":
@@ -995,6 +996,14 @@ class RunnerHost:
             for command in self._commands.values()
         )
 
+    def _model_error_at_settlement(self, event: dict[str, Any]) -> int | None:
+        # Pi's agent_settled is a quiescence fence, not an outcome. It follows
+        # Pi's own retries, so only the last assistant response in this run counts.
+        sequence = self._summary["model_error_sequence"]
+        if not event.get("aborted") and sequence is not None and sequence > self._last_settled_sequence:
+            return sequence
+        return None
+
     def _can_compact(self, *, manual: bool = False) -> bool:
         return (
             (manual or (self.idle_compaction_seconds > 0 and self._context_sequence > self._compaction_checked))
@@ -1002,6 +1011,7 @@ class RunnerHost:
             and self.rpc is not None
             and self.rpc.process.returncode is None
             and (self._summary["agent_phase"] == "settled" or (manual and self._summary["agent_phase"] == "idle"))
+            and (manual or self._summary["settled_model_error_sequence"] is None)
             and not self._state.get("isStreaming")
             and not self._active_tools
             and not self._pending_causal_command
@@ -1270,6 +1280,10 @@ class RunnerHost:
             self._pending_causal_command = None
         elif event_type == "agent_settled":
             self._summary["agent_phase"] = "settled"
+            failed_at = self._model_error_at_settlement(event)
+            self._summary["settled_model_error_sequence"] = failed_at
+            if failed_at is not None:
+                event["model_error_sequence"] = failed_at
         elif (
             event_type == "message_end"
             and isinstance(event.get("message"), dict)
@@ -1344,13 +1358,8 @@ class RunnerHost:
             watchdog = self._tool_watchdogs.pop(tool_call_id, None)
             if watchdog:
                 watchdog.cancel()
-        if (
-            event_type == "message_end"
-            and self._summary["model_error"]
-            and isinstance(event.get("message"), dict)
-            and event["message"].get("role") == "assistant"
-        ):
-            self._summary["model_error_sequence"] = record["sequence"]
+        if event_type == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
+            self._summary["model_error_sequence"] = record["sequence"] if self._summary["model_error"] else None
         if event_type == "agent_settled":
             self._last_settled_sequence = record["sequence"]
         if event_type == "message_end":
@@ -1960,8 +1969,12 @@ class RunnerHost:
             self._event_condition.notify_all()
         return {"command_id": command_id, "status": "confirmed"}
 
-    def request_stop_after_settled(self, command_id: str, *, hibernate_at: int | None = None) -> dict[str, Any]:
-        """Fence new messages and durably request shutdown of a completed Pi turn."""
+    def request_stop_after_settled(
+        self, command_id: str, *, hibernate_at: int | None = None, finish_handback: bool = False,
+    ) -> dict[str, Any]:
+        """Fence new messages and durably request shutdown of a settled Pi turn."""
+        if type(finish_handback) is not bool or (finish_handback and hibernate_at is None):
+            raise ValueError("finish handback requires a hibernation sequence")
         prefix = "hibernate" if hibernate_at is not None else "stop"
         if command_id != f"{prefix}:{self.activation_id}":
             raise ValueError("stop command ID must match activation")
@@ -1980,6 +1993,10 @@ class RunnerHost:
         settled = phase == "settled" or (self.start_idle and phase == "idle")
         if self._phase != "running" or not settled or self._state.get("isStreaming"):
             raise RuntimeError("Pi turn is not settled")
+        # The dispatcher can safely retire a helper if it has already committed
+        # the explicit finish receipt. It still needs all the usual idle fences.
+        if hibernate_at is not None and not finish_handback and self._summary["settled_model_error_sequence"] is not None:
+            raise RuntimeError("Pi model turn failed; cannot hibernate")
         if hibernate_at is not None and (
             type(hibernate_at) is not int
             or hibernate_at != self._last_settled_sequence
@@ -2102,7 +2119,8 @@ class RunnerHost:
                 await self._line(writer, {"ok": True})
             elif request.get("operation") == "stop_after_settled":
                 result = self.request_stop_after_settled(
-                    request.get("command_id"), hibernate_at=request.get("hibernate_at")
+                    request.get("command_id"), hibernate_at=request.get("hibernate_at"),
+                    finish_handback=request.get("finish_handback", False),
                 )
                 stop_accepted = result["status"] == "accepted"
                 await self._line(writer, {"ok": True, **result})

@@ -826,6 +826,32 @@ def test_pi_import_rolls_back_staged_artifacts_if_publication_fails(tmp_path, mo
     assert not (tmp_path / "activations" / activation).exists()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_chat_does_not_hibernate_after_a_terminal_model_error(tmp_path, legacy):
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="implementer", task="Pair on the adapter.")["job_id"]
+    service = rig.make(job)
+    service.idle_hibernate_seconds = 15
+    rig.tick(0, service)
+    sid = rig.runners.launched[-1]["activation_id"]
+    _saved_chat(tmp_path, sid)
+    summary = rig.runners.summaries[sid]
+    summary.update(phase="running", agent_phase="settled", is_streaming=False, last_sequence=3, model_error=True)
+    if not legacy:
+        summary.update(settled_sequence=3, settled_model_error_sequence=2)
+    rig.tick(10, service, sweep=False)
+    rig.tick(30, service, sweep=False)
+    assert not rig.runners.stopped
+    assert rig.web.session(sid)["status"] == "running"
+
+    summary.update(last_sequence=5, model_error=False)
+    if not legacy:
+        summary.update(settled_sequence=5, settled_model_error_sequence=None)
+    rig.tick(40, service, sweep=False)
+    rig.tick(56, service, sweep=False)
+    assert rig.runners.stopped == [sid]
+
+
 @pytest.mark.parametrize("wake", ["owner", "during_stop", "trigger", "timer"])
 def test_idle_chat_hibernates_and_resumes_without_an_extra_prompt(tmp_path, monkeypatch, wake):
     rig = Rig(tmp_path)

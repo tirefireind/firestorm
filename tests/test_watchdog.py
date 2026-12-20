@@ -535,13 +535,19 @@ def test_the_auditor_acts_through_its_tool_only_as_far_as_its_authority_goes(tmp
     assert echo.text in rig.told(head)
 
 
-def test_the_auditor_ends_when_it_settles(tmp_path: Path) -> None:
+@pytest.mark.parametrize("provider_failed", [False, True])
+def test_the_auditor_ends_when_it_settles(tmp_path: Path, provider_failed: bool) -> None:
     rig, _head = dry_run(tmp_path, authority="advise")
     rig.tick(20 * 60)
     auditor = auditor_of(rig)[0]["activation_id"]
     rig.settle(auditor)
+    rig.runners.summaries[auditor]["settled_model_error_sequence"] = 1 if provider_failed else None
     rig.tick(21 * 60)
     assert rig.web.session(auditor)["status"] == "archived"
+    audit = rig.service.work.records.audit(auditor)
+    assert (audit.state, audit.detail) == (
+        ("failed", "model turn failed") if provider_failed else ("finished", "the audit settled")
+    )
 
 
 def test_a_merge_the_prime_was_told_of_is_the_runs_last_merge_whatever_its_task(tmp_path: Path) -> None:

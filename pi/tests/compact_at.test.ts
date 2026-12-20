@@ -16,7 +16,7 @@ function fake(launched?: string, branch: unknown[] = []) {
 		sessionManager: { getBranch: () => branch },
 		compact(options: any) { compactions++; finish = options; },
 	});
-	const fire = (name: string, tokens: number | null = null) => hooks.get(name)!({}, ctx(tokens));
+	const fire = (name: string, tokens: number | null = null, event = {}) => hooks.get(name)!(event, ctx(tokens));
 	return {
 		fire, entries, set: (args: string) => commands.get(COMPACT_AT).handler(args, ctx(null)),
 		get compactions() { return compactions; }, get finish() { return finish!; }, busy(on: boolean) { idle = !on; },
@@ -35,6 +35,22 @@ test("with no threshold set it never compacts: Pi's own policy is all there is",
 	pi.fire("session_start");
 	pi.fire("agent_settled", 900_000);
 	assert.equal(pi.compactions, 0);
+});
+
+test("does not compact a terminal model error, but still compacts after a recovered retry", () => {
+	const pi = fake("200000");
+	const failure = { message: { role: "assistant", stopReason: "error" } };
+	pi.fire("session_start");
+	pi.fire("agent_start");
+	pi.fire("message_end", null, failure);
+	pi.fire("agent_settled", 250_000);
+	assert.equal(pi.compactions, 0);
+	pi.fire("agent_start");
+	pi.fire("message_end", null, failure);
+	pi.fire("agent_start");
+	pi.fire("message_end", null, { message: { role: "assistant", stopReason: "stop" } });
+	pi.fire("agent_settled", 250_000);
+	assert.equal(pi.compactions, 1);
 });
 
 test("compacts once per crossing, between runs, and rearms when context falls back", () => {

@@ -57,6 +57,7 @@ from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_a
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
 from firestorm.plugins.midden import Span
 from firestorm.runtime.activation import prime_harness_digests
+from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.topics import TopicStore
 from firestorm.trackers.tattle import TattleError
 from firestorm.watch import commands, cross_storm
@@ -2874,7 +2875,9 @@ class Supervising:
             except (OSError, ConnectionError, RuntimeError):
                 await self.service.close(row.activation_id, "lost", now, detail="its runner is gone")
                 continue
-            if summary.get("agent_phase") == "settled" and not summary.get("is_streaming"):
+            if settled_model_failure(summary):
+                await self.service.close(row.activation_id, "failed", now, detail="model turn failed")
+            elif summary.get("agent_phase") == "settled" and not summary.get("is_streaming"):
                 await self.service.close(row.activation_id, "finished", now, detail="the audit settled")
             elif now - datetime.fromisoformat(row.started_at) >= AUDIT_BUDGET:
                 await self.service.close(row.activation_id, "failed", now, detail="over its budget")

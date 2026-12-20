@@ -230,6 +230,22 @@ def test_ack_requires_accepted_journal_and_settlement_is_causal(box):
     assert box.get("one")["settled_at"] == 5
 
 
+@pytest.mark.parametrize("ack_first", [True, False])
+def test_failed_turn_rejects_observed_mailbox_input_without_replaying_it(box, ack_first):
+    post(box, "one")
+    post(box, "two")
+    box.delivered("one", "runner", now=1)
+    box.delivered("two", "runner", now=1)
+    box.observe("b", "runner", event(1, "owner_message", 2, command_id="one"))
+    if ack_first:
+        box.observe("b", "runner", event(2, "command_result", 3, command_id="one", status="accepted"))
+    box.observe("b", "runner", event(4, "agent_settled", 5, model_error_sequence=3))
+    if not ack_first:
+        box.observe("b", "runner", event(5, "command_result", 6, command_id="one", status="accepted"))
+    assert box.get("one")["state"] == "rejected"
+    assert box.get("two")["state"] == "delivered"
+
+
 def test_settlement_can_precede_rpc_acceptance_record(box):
     post(box, "one")
     box.delivered("one", "runner", now=1)

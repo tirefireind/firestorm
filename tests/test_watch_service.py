@@ -5585,6 +5585,27 @@ def test_an_agent_that_stops_without_a_verdict_is_nudged_twice_and_then_failed(t
     assert rig.tick(2000)["sweep"]["dispatched"] != []
 
 
+def test_terminal_model_failure_closes_review_without_a_continuation(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    sid = rig.tick()["sweep"]["dispatched"][0]
+    rig.runners.summaries[sid].update(
+        agent_phase="settled", is_streaming=False, last_sequence=2, settled_model_error_sequence=1,
+    )
+    rig.web.append_runner_event(
+        sid,
+        {"activation_id": sid, "sequence": 1, "type": "message_end",
+         "message": {"role": "assistant", "stopReason": "error"}},
+    )
+    rig.web.append_runner_event(
+        sid, {"activation_id": sid, "sequence": 2, "type": "agent_settled", "model_error_sequence": 1},
+    )
+    assert rig.web.continuation_current(sid, 2, 2) == "superseded"
+    [failed] = rig.tick(10)["collected"]
+    assert (failed["state"], failed["detail"]) == ("failed", "model turn failed without submitting a verdict")
+    assert rig.web.continuation_commands(sid) == []
+    assert rig.runners.stopped == [sid]
+
+
 def test_a_vanished_runner_fails_its_review_after_the_startup_grace(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [pull(10)])
     activation_id = rig.tick()["sweep"]["dispatched"][0]

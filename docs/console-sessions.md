@@ -9,6 +9,7 @@ Creating a new session in a project defaults to a **detached chat conversation**
 - Detached conversations hibernate after `FIRESTORM_IDLE_HIBERNATE_SECONDS` (default 900s, configured on the dispatcher). Pi stops while the conversation remains open and retains its checkout.
 - Sending a message, a watch trigger, or a requested-changes review resumes the saved Pi session. Checkouts mid-rebase keep their runner live until safe.
 - Scrollback spans prior activations across wakes; inspect a single activation from **Actions → Sessions**.
+- If Pi finishes a run with a provider error, the console reports **Model turn failed** and raises an owner incident. Firestorm skips automatic compaction and hibernation after that failed settlement so the conversation stays available for a follow-up. Pi may still compact as part of its own recovery before settlement. A helper that already submitted a valid `finish` still hands its result back to its parent, even if the final model response fails. Check the transcript before continuing: any tools that already ran are not rolled back.
 
 ### Transcript history and live replies
 
@@ -19,6 +20,8 @@ The session and conversation history APIs return an opaque `next_before`; pass i
 New activations write `lifecycle.jsonl`, a compact receipt log for command admission, turn boundaries, and runner stops. It never stores prompts, replies, tool payloads, or deltas. Web and mailbox replay those receipts independently of the transcript sidecar cursor. A receipt can fence committed native entries for usage, provider quota, conversation titles, and tool summaries. The byte checkpoint and its SQLite effects commit together, so a reconnect does not charge an already-accounted model call again.
 
 The receipt log keeps verified model and effort changes for the next launch, plus just the read path or test-command classification needed by review and pipeline telemetry. A fork's archived bootstrap has a read-only slice over the staged native prefix: history stays visible after resume, but the prefix has no accounting cursor.
+
+Pi owns its normal bounded provider retries. Firestorm records a model turn failure only at Pi's final settlement, if the last assistant response is still an error. It does not replay the prompt or restart the turn. An autonomous worker that owes a result follows its ordinary failure path instead of receiving a generic continuation prompt.
 
 During a rolling upgrade, existing activations retain their `events.jsonl` and sequence numbers; new readers accept both formats. If older web code acknowledges a compact runner's receipts during a rollback, upgraded readers restore any missing summary cursor and validate the acknowledged byte samples against their native anchors before processing newer fences. The journal cursor and slice bounds stay unchanged. Restart discovery only reconnects running sessions; archived sessions are recovered on demand or through the immediate handoff on the same file, even when an older reader already registered the successor's slice. When web sees a running session retire, it drains the lifecycle log and accounts for any final complete native entries without waiting for a pane visit. Legacy log reclamation is a separate migration.
 
