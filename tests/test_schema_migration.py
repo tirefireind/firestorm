@@ -427,17 +427,38 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             old_q.record_pr_feed_fact(watch_id="watch-a", at=_STAMP, pr=42, source="review_result",
                                       detail=_PUBLICATION, dedupe_key="a-posted", session_id=None)
         before = _journal_rows(old, "workflow")
-        feed = _dispatch_feed(old_q)
-        assert any(row.source == "review_result" for row in feed)
+        # The pre-cutover schema can read the publication view. The current full
+        # feed also joins trace tables introduced after the journal cutover.
+        publications = [
+            tuple(row)
+            for row in old.execute(
+                "SELECT id, pr, detail FROM pr_dispatch_feed WHERE job_id = 'watch-a' AND source = 'review_result'"
+            )
+        ]
+        assert len(publications) == 1
 
         if legacy:
-            with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks review_run"):
+            # Capture the durable dispatch fields without the trace joins the new feed needs.
+            dispatches = [
+                tuple(row)
+                for row in old.execute(
+                    """SELECT 'review-start:' || activation_id AS id, strftime('%Y-%m-%dT%H:%M:%fZ', started_at) AS at,
+                              watch_id, pr, activation_id, head_sha, base_ref
+                       FROM watch_case WHERE watch_id = 'watch-a' ORDER BY at DESC, id DESC"""
+                )
+            ]
+            assert len(dispatches) == 3
+            with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks ") as error:
                 DispatchStore(dispatch_path, migrate=False)
+            assert "review_run" in str(error.value)
+            assert "dispatch_decision_cause" in str(error.value)
             _interrupt_dispatch_migration(tmp_path, web_path, monkeypatch)
             assert not old.execute("SELECT 1 FROM sqlite_schema WHERE name LIKE 'review_bridge_%' "
                                    "OR name IN ('review_run', 'review_future', 'review_effect')").fetchall()
             assert not old.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_REVIEW_JOURNAL_CUTOVER,)).fetchone()
             assert _journal_rows(old, "workflow") == before
+        else:
+            initial_feed = _dispatch_feed(old_q)
 
         migrate_databases(tmp_path, web_path)
         dispatch = DispatchStore(dispatch_path, migrate=False)
@@ -445,7 +466,19 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             db.execute("PRAGMA recursive_triggers = ON")
             q = dispatch.watches.q
             assert _journal_rows(db, "review") == before
-            assert _dispatch_feed(q) == feed
+            feed = _dispatch_feed(q)
+            assert [(row.id, row.pr, row.detail) for row in feed if row.source == "review_result"] == publications
+            if legacy:
+                dispatches_after = []
+                for row in feed:
+                    if row.source == "review_dispatch":
+                        detail = json.loads(row.detail)
+                        dispatches_after.append(
+                            (row.id, row.at, row.job_id, row.pr, row.session_id, detail["revision"], detail["base"])
+                        )
+                assert dispatches_after == dispatches
+            else:
+                assert feed == initial_feed
             assert q.last_reviewed_workflow(watch_id="watch-a", pr=42).id == "a-posted"
             assert {r.review_id: (r.id, r.published_at) for r in q.scoreboard_reviews(watch_id="watch-a")} == {
                 71: ("z-older", None), 72: ("a-posted", _STAMP),
@@ -507,6 +540,7 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         assert q.review_run_future(activation_id="ordinary").run_id == "current"
         assert q.review_run_effect(run_id="current", future_key="report").expires_at == _STAMP
         assert _journal_rows(db, "review") == _journal_rows(db, "workflow")
+        assert _dispatch_feed(q) == feed
 
 
 def test_job_command_queue_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
