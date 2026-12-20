@@ -69,15 +69,22 @@ body.standalone-session {
   scrollbar-gutter: stable;
   box-sizing: border-box;
   padding: .9rem .6rem;
+  --log-measure: min(80%, 60em);  /* a readable measure on a wide screen; on a phone, the log's width */
 }
 
-.session-pane .chat-log > * { flex-shrink: 0; }
+/* Every entry in the log keeps to its measure, whatever it is: a reply, a thought, a run line, a card, a notice.
+   Entries say only where they sit (left, right, or stretched to the measure), never how wide the log lets them be.
+   #pending-sends is display: contents, so its ghosted messages are entries of the log too. */
+.session-pane .chat-log > *, .session-pane .chat-log > #pending-sends > * {
+  flex-shrink: 0;
+  max-width: var(--log-measure);
+  box-sizing: border-box;
+}
 .session-pane .chat-log:not(.show-technical) .event-status { display: none; }
 .session-pane .chat-log .msg {
   margin-bottom: 1rem;
   display: flex;
   flex-direction: column;
-  max-width: min(80%, 60em);  /* a readable measure on a wide screen */
   align-self: flex-start;
   text-align: left;
 }
@@ -150,7 +157,7 @@ body.standalone-session {
 /* The agent's narration between its replies and runs: muted, a thin rule to its left, quieter than a reply. A long
    thought is one line, its first paragraph, with the run line's chevron, opening to the rest. */
 .session-pane .thought {
-  align-self: stretch;
+  align-self: flex-start;
   margin: .1rem 0 .45rem;
   padding-left: .6rem;
   border-left: 2px solid var(--tfi-light-grey);
@@ -266,8 +273,6 @@ body.standalone-session {
 .session-pane div.log-summary-row { white-space: pre-wrap; }
 .session-pane .consultation-card {
   align-self: stretch;
-  max-width: min(100%, 60em);
-  box-sizing: border-box;
   text-align: left;
   padding: .8rem 1rem .6rem;
   margin: .6rem 0;
@@ -366,7 +371,6 @@ body.standalone-session {
 /* The composer's other notices (an attachment it refused, a goal restated): a small bubble after them. */
 .session-pane .send-status {
   align-self: flex-end;
-  max-width: 88%;
   margin: .25rem 0;
   padding: .3rem .75rem;
   border: 1px dashed var(--tfi-light-grey);
@@ -425,6 +429,8 @@ body.standalone-session {
   .session-pane:has(> .log-shell) { border-radius: calc(14px + .4rem); }
   /* The log scrolls inside that card: its top corners clip to the same curve, so nothing scrolls past them square. */
   .session-pane:has(> .log-shell) .chat-log { border-radius: calc(14px + .4rem) calc(14px + .4rem) 0 0; }
-  .session-pane .chat-log .msg { max-width: 100%; margin-bottom: .7rem; }
-  .session-pane .chat-log .msg-user { max-width: 88%; }
+  .session-pane .chat-log { --log-measure: 100%; }
+  .session-pane .chat-log .msg { margin-bottom: .7rem; }
+  /* Your side of the conversation sits in from the left, so it reads as yours without the room of a wide screen. */
+  .session-pane .chat-log :is(.msg-user, .send-status) { max-width: 88%; }
 }
