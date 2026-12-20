@@ -141,6 +141,10 @@ WHERE
         'qualification_verdict_recorded', 'agent_settled', 'runner_stopped'
     )
     AND (kind != 'message_end' OR json_extract(body, '$.message.role') = 'assistant')
+    AND (NOT :operations_only OR kind IN (
+        'pr_review_recorded', 'repair_recorded', 'worker_outcome_recorded',
+        'qualification_verdict_recorded', 'agent_settled', 'runner_stopped'
+    ))
 ORDER BY seq;
 
 -- name: telemetry-tool-events
@@ -170,6 +174,10 @@ FROM (
             'qualification_verdict_recorded', 'agent_settled', 'runner_stopped'
         )
         AND (kind != 'message_end' OR json_extract(body, '$.message.role') = 'assistant')
+        AND (NOT :operations_only OR kind IN (
+            'pr_review_recorded', 'repair_recorded', 'worker_outcome_recorded',
+            'qualification_verdict_recorded', 'agent_settled', 'runner_stopped'
+        ))
     ORDER BY seq DESC LIMIT :limit
 ) AS recent_events;
 

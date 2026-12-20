@@ -25,7 +25,7 @@ dependencies = [
 ]
 
 [project.scripts]
-firestorm = "firestorm.app:main"
+firestorm = "firestorm.cli:main"
 firestorm-mcp = "firestorm.mcp:main"
 
 [build-system]

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from firestorm.pi_jsonl import LegacyJsonlAdapter
 from firestorm.transcript import TranscriptEntry, TranscriptSnapshot, TranscriptStore
 
 if TYPE_CHECKING:
@@ -35,10 +36,14 @@ class NativeSlice:
     end_offset: int | None
     committed_bytes: int
     entry_count: int
+    harness: str = "pi"
 
     def snapshot(self) -> AbstractContextManager[TranscriptSnapshot]:
         return TranscriptStore(
-            Path(self.path), pi_session_id=self.native_session_id, storage_tier=self.storage_tier
+            Path(self.path),
+            pi_session_id=self.native_session_id,
+            storage_tier=self.storage_tier,
+            adapter=LegacyJsonlAdapter() if self.harness == "legacy" else None,
         ).snapshot(start_offset=self.start_offset, end_offset=self.end_offset)
 
     def key(self, seq: int) -> str:
@@ -58,6 +63,7 @@ def native_slices(store: Store, ids: list[str]) -> list[NativeSlice]:
             row.end_offset,
             row.committed_bytes,
             row.entry_count,
+            row.harness,
         )
         for row in store.q.native_transcript_slices(session_ids=json.dumps(ids))
     ]
@@ -287,6 +293,10 @@ def native_mcp_page(slice_: NativeSlice, after: int | str | None, limit: int) ->
             return {"items": [], "after": 0, "more": False}
     if after == 0:
         return native_forward(slice_, 0, limit=limit, preview=False)
+    return native_forward(slice_, _mcp_slice_cursor(slice_, after), limit=limit, preview=False)
+
+
+def _mcp_slice_cursor(slice_: NativeSlice, after: int | str) -> int:
     parts = str(after).split(":")
     if (
         len(parts) != 3
@@ -297,4 +307,59 @@ def native_mcp_page(slice_: NativeSlice, after: int | str | None, limit: int) ->
         or len(parts[2]) > 19
     ):
         raise ValueError("after must be a native cursor returned by this session (or 0 to start)")
-    return native_forward(slice_, int(parts[2]), limit=limit, preview=False)
+    return int(parts[2])
+
+
+def legacy_mcp_page(
+    slice_: NativeSlice, after: int | str | None, limit: int
+) -> tuple[int, list[tuple[tuple[int, int], dict[str, Any]]]]:
+    """Read the export side of a merge with the SQLite operational feed.
+
+    Each item sorts at its original SQLite ID, or just after the preceding
+    mirrored item for journal-only entries. Physical order breaks ties without
+    relying on synchronized clocks. An SQLite ID and a slice ID can both resume
+    the same merged page.
+    """
+    latest = after is None
+    items = []
+    with slice_.snapshot() as view:
+        first, stop = max(1, view.start_seq), view.entry_count
+        if isinstance(after, str):
+            seq = _mcp_slice_cursor(slice_, after)
+            entry = view.read(seq)
+            if entry is None or seq < first:
+                raise ValueError("after is outside this legacy export")
+            sqlite_after = entry.raw["sqlite_anchor"]
+            positions = range(seq + 1, stop)
+        elif latest:
+            sqlite_after = 0
+            positions = range(stop - 1, first - 1, -1)
+        else:
+            sqlite_after = max(after or 0, 0)
+            # Find the first entry ordered after (sqlite_after, 0). Archive-only
+            # entries sharing the SQLite anchor are ordered after the anchor.
+            lo, hi = first, stop
+            while lo < hi:
+                mid = (lo + hi) // 2
+                entry = view.read(mid)
+                if entry.raw["sqlite_anchor"] < sqlite_after:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            positions = range(lo, stop)
+        for seq in positions:
+            entry = view.read(seq)
+            # A numeric cursor from before export already consumed its exact row.
+            if isinstance(after, int) and entry.raw["sqlite_seq"] == sqlite_after:
+                continue
+            kind = entry.raw["event"]["type"]
+            if kind == "message_end":
+                message = entry.raw["event"].get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+            elif kind not in {"activation_prompt", "owner_message", "firestorm_notice", "tool_execution_end"}:
+                continue
+            items.append(((entry.raw["sqlite_anchor"], seq), _project(slice_, view, entry, preview=False)))
+            if len(items) == limit:
+                break
+    return sqlite_after, items

@@ -1475,8 +1475,8 @@ class Store:
                 continue  # Pi may defer opening its log until the first assistant entry.
         return committed
 
-    def recent_transcript_cursor(self, session_id: str, limit: int) -> int:
-        row = self.q.transcript_recent_cursor(session_id=session_id, limit=limit)
+    def recent_transcript_cursor(self, session_id: str, limit: int, *, operations_only: bool = False) -> int:
+        row = self.q.transcript_recent_cursor(session_id=session_id, limit=limit, operations_only=int(operations_only))
         return int(row.after) if row else 0
 
     def events(self, session_id: str, after: int = 0) -> list[dict[str, Any]]:

@@ -15,6 +15,7 @@ MAX_ATTACHMENTS = 4
 MAX_IMAGE_BYTES = 8 << 20
 MAX_IMAGE_TOTAL_BYTES = 16 << 20
 MAX_TEXT_BYTES = 512 << 10
+IMAGE_ONLY_PROMPT = "See attached images."
 IMAGE_SIZE_ERROR = "images must be non-empty and at most 8 MiB each and 16 MiB total"
 TEXT_SIZE_ERROR = "text attachments must be at most 512 KiB each"
 ATTACHMENT_DELIVERY = re.compile(r"\n<!-- firestorm-delivery: [0-9a-f]{32}(?::([A-Za-z0-9_-]{1,8192}))? -->", re.ASCII)

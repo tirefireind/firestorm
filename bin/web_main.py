@@ -7,6 +7,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from firestorm.ops.transcript_cli import add_commands
+
 
 def _import_session(args: argparse.Namespace) -> None:
     base = args.url.rstrip("/")
@@ -20,8 +22,10 @@ def _import_session(args: argparse.Namespace) -> None:
         "apex": args.apex,
     }
     request = Request(
-        f"{base}/api/conversations/import", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        method="POST", headers={"Content-Type": "application/json"},
+        f"{base}/api/conversations/import",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
     )
     try:
         with urlopen(request, timeout=60) as response:
@@ -38,7 +42,7 @@ def _import_session(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command")
+    commands = parser.add_subparsers(dest="surface")
     importer = commands.add_parser("import-session", help="import a local Pi JSONL snapshot into Firestorm")
     importer.add_argument("session", type=Path, help="path to the local Pi .jsonl file (read only)")
     importer.add_argument("--project", required=True, help="mounted Firestorm project, e.g. arrdem/source")
@@ -46,12 +50,16 @@ def main() -> None:
     importer.add_argument("--title")
     importer.add_argument("--mode", choices=("implementer", "investigate", "summit"), default="implementer")
     importer.add_argument("--apex", action="store_true", help="enable director-level Firestorm tools")
+    transcript = commands.add_parser("transcript", help="export and reclaim legacy transcript storage")
+    add_commands(transcript)
     args = parser.parse_args()
-    if args.command == "import-session":
+    if args.surface == "import-session":
         try:
             _import_session(args)
         except (URLError, OSError, ValueError, KeyError) as exc:
             importer.exit(1, f"firestorm import-session: {exc}\n")
+    elif args.surface == "transcript":
+        args.transcript_handler(args, transcript)
     else:
         from firestorm.app import main as serve  # noqa: PLC0415 -- the CLI does not need the server
 
