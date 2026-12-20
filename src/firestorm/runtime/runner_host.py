@@ -271,7 +271,14 @@ class RunnerHost:
             raise ValueError("a ledger home is for a supervisor and its menders")
         self.ledger_home = ledger_home
         self.ci_diagnostics = ci_diagnostics and profile.allows("ci_diagnostics")
-        self.guard_json = json.dumps(validate_command_guard(json.loads(guard_json))) if guard_json is not None else None
+        self.guard_json = json.dumps(
+            validate_command_guard(json.loads(guard_json))
+            if guard_json is not None
+            else {
+                "linear_git": profile.default_linear_git,
+                "exclude_build_tags": ["standalone-concept-bake"],
+            }
+        )
         if ship_when_green and checks_json is None:
             if not profile.allows("worker_checks"):
                 raise ValueError("only an implementer is governed to ship when green")
@@ -593,7 +600,7 @@ class RunnerHost:
             return {}  # No bridge credentials or tools in a tank.
         return {
             "FIRESTORM_ACTIVATION_ID": self.activation_id,
-            "FIRESTORM_ROLE": self.role,
+            "FIRESTORM_ROLE": self.role,  # Mixed releases still use the legacy class.
             "FIRESTORM_CI_DIAGNOSTICS": "1" if self.ci_diagnostics else "0",
             "FIRESTORM_ACTIVATION_TOKEN": self.activation_token,
             "FIRESTORM_BRIDGE_URL": os.environ.get("FIRESTORM_BRIDGE_URL", "http://127.0.0.1:8765"),
@@ -603,7 +610,7 @@ class RunnerHost:
             # The agent's id, for anything that claims work in its name: chit's `take` reads it.
             "FIRESTORM_AGENT_ID": self.assigned_name,
             "CHIT_AGENT": self.assigned_name,
-            **({"FIRESTORM_COMMAND_GUARD": self.guard_json} if self.guard_json is not None else {}),
+            "FIRESTORM_COMMAND_GUARD": self.guard_json,
             **({"FIRESTORM_WORKER_CHECKS": self.checks_json} if self.checks_json is not None else {}),
             **(
                 {"FIRESTORM_TEST_POLICY": self.test_policy, "FIRESTORM_TEST_BASE": self.test_base}
