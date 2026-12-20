@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +18,8 @@ from firestorm.runtime.roles import TANK_CONTEXT_FILE
 
 if TYPE_CHECKING:
     from firestorm.plugins.agent import CapabilityProfile
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,19 @@ def project_scratch_path(project_root: Path) -> Path | None:
     if scratch.is_absolute() and not scratch.is_symlink() and scratch.is_dir() and scratch.resolve() == scratch:
         return scratch
     return None
+
+
+def _extra_readable_source(path: Path) -> Path | None:
+    """Resolve an optional mount, tolerating disappearance but not invalid paths."""
+    if not path.is_absolute():
+        raise RuntimeError(f"extra readable path is unavailable: {path}")
+    try:
+        if stat.S_ISLNK(path.lstat().st_mode):
+            raise RuntimeError(f"extra readable path is unavailable: {path}")
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        _LOG.warning("Skipping missing extra readable path: %s", path)
+        return None
 
 
 def _compaction_reserves(settings: Path) -> dict:
@@ -177,10 +194,9 @@ def prepare_control_sandbox(
     if writable_worktree is None:
         # A reading role's own paths beyond its worktree; a writing role's are checked below,
         # against the worktree and Git store it may write.
-        for path in extra_readable:
-            if path.is_symlink() or not path.is_absolute() or not path.exists():
-                raise RuntimeError(f"extra readable path is unavailable: {path}")
-            mounts.append((path.resolve(), path.resolve(), "--ro-bind"))
+        for extra in extra_readable:
+            if (path := _extra_readable_source(extra)) is not None:
+                mounts.append((path, path, "--ro-bind"))
     cwd = readable_worktree if isolated_worktree and readable_worktree is not None else private_cwd
     cache_env: dict[str, str] = {}
     runtime_dir = None
@@ -261,10 +277,9 @@ def prepare_control_sandbox(
         ):
             if path.exists() and not path.is_symlink():
                 mounts.append((path, path, "--ro-bind"))
-        for path in extra_readable:
-            if path.is_symlink() or not path.is_absolute() or not path.exists():
-                raise RuntimeError(f"extra readable path is unavailable: {path}")
-            path = path.resolve()
+        for extra in extra_readable:
+            if (path := _extra_readable_source(extra)) is None:
+                continue
             if path.is_relative_to(writable_worktree) or path.is_relative_to(common):
                 raise RuntimeError("extra readable path overlaps the worktree or Git store")
             mounts.append((path, path, "--ro-bind"))

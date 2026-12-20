@@ -88,7 +88,10 @@ def _previous_session_schema(path: Path) -> None:
     with closing(store.db) as db:
         add_job(store, "job-a", "Job A", "goal:o/r")
         with db:
+            # The pre-bridge schema had neither the trigger nor the views that read the new column.
             db.execute("DROP TRIGGER mirror_session_class")
+            db.execute("DROP VIEW parked_conversation_reply")
+            db.execute("DROP VIEW consultation_goal_receiver")
             db.execute("ALTER TABLE agent_session DROP COLUMN session_class")
 
 
@@ -106,6 +109,9 @@ def test_session_classes_preserve_old_rows_and_mix_release_writes(tmp_path: Path
         Store(path).db.close()
         current = Store(path, migrate=False)
         with closing(current.db):
+            # Opening the old schema for migration also installs both consultation views.
+            assert current.q.active_consultation_owner_session(job_id="job-a") is None
+            assert not current.conversation_wake_pending("job-a")
             with previous:
                 previous.execute(PREVIOUS_REGISTER, ("from-previous", "mender", "running", "running"))
             current.register_activation(
