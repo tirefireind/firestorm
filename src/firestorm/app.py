@@ -43,7 +43,6 @@ from firestorm.bundles import editing, params
 from firestorm.bundles.binding import applied_job_settings, available_templates, resolve
 from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror
-from firestorm.bundles.personas import ALL_ROLES
 from firestorm.bundles.reconcile import reconcile_projects, reconcile_status
 from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
 from firestorm.commands_catalog import Command, console_commands, slash_command
@@ -62,7 +61,7 @@ from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.navigation import CONVERSATION_END_STATES, navigation, project_home_url
 from firestorm.overview import render_task_graph, sparkline
 from firestorm.overview import task_queue as build_task_queue
-from firestorm.plugins.agent import conversation_display, session_allows, session_display
+from firestorm.plugins.agent import admitted_session_classes, conversation_display, session_allows, session_display
 from firestorm.runtime.attachments import (
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
@@ -611,7 +610,7 @@ class Runtime:
             if (
                 not session
                 or session["job_id"] != job_id
-                or session["persona"] not in ALL_ROLES
+                or session["persona"] not in admitted_session_classes("owner_question")
                 or session["status"] not in {"running", "unknown"}
             ):
                 raise ValueError("question session must be an active agent in this job")

@@ -9,17 +9,11 @@ from typing import Any
 import jinja2
 
 from firestorm.chat_models import PARAMETER_BOUNDS
+from firestorm.plugins.agent import admitted_session_classes
 
-#: The roles a workflow's `source(...)` may hand its items to.
 INTERACTIVE_IMPLEMENTER = "implementer"
-SOURCE_ROLES = ("critic", "mender", "supervisor", INTERACTIVE_IMPLEMENTER)
-ROLES = SOURCE_ROLES
-#: Roles that may work a job's tattle ledgers: the head plans in them and its menders report in them.
-LEDGER_ROLES = frozenset({"supervisor", "mender", INTERACTIVE_IMPLEMENTER})
-#: Roles Firestorm starts for itself, bounded and with no persona of the job's: a prime's auditor.
 SEARCH = "search"
-DAEMON_ROLES = ("watchdog", SEARCH)
-ALL_ROLES = SOURCE_ROLES + DAEMON_ROLES
+
 # Persona defaults for saved charts and loose sessions created without an applied target.
 # The dispatcher binds actor settings from the applied Stormfile for declared targets.
 _LEGACY_PERSONAS: dict[str, dict[str, Any]] = {
@@ -73,7 +67,7 @@ def default_persona(role: str, template: str | None = None) -> tuple[dict[str, A
 
 def validate_persona(role: str, config: Any, template_source: Any) -> dict[str, Any]:
     if (
-        role not in ALL_ROLES
+        role not in admitted_session_classes("persona")
         or not isinstance(config, dict)
         or set(config) != {"template", "provider", "model", "thinking", "parameters", "budget"}
     ):

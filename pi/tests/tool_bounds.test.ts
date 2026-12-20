@@ -26,6 +26,39 @@ async function fixture(t, policy?: Record<string, number>) {
 	return { tools, hooks, ctx };
 }
 
+test("profile tools and a legacy runner's class register exactly the same extensions", () => {
+	const extensions = ["ast_edit", "ast_grep", "checkpoint", "edit", "lsp", "read", "rewind"];
+	const writers = ["ast_edit", "ast_grep", "checkpoint", "edit", "lsp", "read", "rewind"];
+	const cases: Record<string, string[]> = {
+		critic: ["ast_grep", "checkpoint", "read", "rewind"],
+		mender: writers,
+		supervisor: ["checkpoint", "read", "rewind"],
+		implementer: writers,
+		watchdog: ["read"],
+		search: ["read"],
+	};
+	function check(role: string, tools: string[] | undefined, expected: string[]) {
+		const previousRole = process.env.FIRESTORM_ROLE;
+		const previousArgv = process.argv;
+		process.env.FIRESTORM_ROLE = role;
+		process.argv = [...previousArgv.slice(0, 2), "--mode", "rpc", ...(tools ? ["--tools", tools.join(",")] : [])];
+		try {
+			const registered = new Set<string>();
+			extension({ registerCommand() {}, registerTool(tool) { registered.add(tool.name); }, on() {} } as any);
+			assert.deepEqual(extensions.filter(name => registered.has(name)), expected, role);
+		} finally {
+			if (previousRole === undefined) delete process.env.FIRESTORM_ROLE; else process.env.FIRESTORM_ROLE = previousRole;
+			process.argv = previousArgv;
+		}
+	}
+	for (const [role, tools] of Object.entries(cases)) {
+		check(role, undefined, tools); // Direct invocation without an explicit list.
+		check(role, tools, tools); // Both runner releases forward the same --tools packet.
+	}
+	// When the runner supplies policy, the legacy class cannot restore tools.
+	check("implementer", ["read"], ["read"]);
+});
+
 test("bash records both streams, preserves the producer exit and returns middle diagnostics", async t => {
 	const { tools, ctx } = await fixture(t);
 	assert.ok(tools.has("bash"), "Firestorm must wrap bash");

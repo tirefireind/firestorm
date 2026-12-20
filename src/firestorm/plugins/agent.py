@@ -24,6 +24,7 @@ class CapabilityProfile:
     label: str
     admission: frozenset[str]
     default_elapsed_seconds: int | None = None
+    default_linear_git: bool = False
 
     def allows(self, grant: str) -> bool:
         return grant in self.grants
