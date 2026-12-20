@@ -93,6 +93,27 @@ body.standalone-session {
 .session-pane .chat-log .msg-user { align-self: flex-end; }
 .session-pane .msg-head { display: flex; gap: .6rem; align-items: baseline; }
 .session-pane .msg-user .msg-head { justify-content: flex-end; }
+/* A reply's copy button: under the bubble, at its left edge where the reply ends, muted until pointed at. */
+.session-pane .msg-foot { display: flex; margin-top: .25rem; }
+.session-pane .msg-copy {
+  display: inline-grid;
+  place-items: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tfi-dark-grey);
+  cursor: pointer;
+}
+.session-pane .msg-copy:is(:hover, :focus-visible) { border-color: var(--tfi-light-grey); color: var(--tfi-black); }
+.session-pane .msg-copy svg { grid-area: 1 / 1; width: 1rem; height: 1rem; }
+.session-pane .msg-copy :is(.copied-glyph, .failed-glyph), .session-pane .msg-copy:is([data-copied], [data-failed]) .copy-glyph { visibility: hidden; }
+.session-pane .msg-copy[data-copied] .copied-glyph, .session-pane .msg-copy[data-failed] .failed-glyph { visibility: visible; }
+.session-pane .msg-copy[data-failed] { color: var(--tfi-red); }
+.session-pane .msg-copy[data-copied] { color: var(--tfi-good); }
+.copy-buffer { position: fixed; top: 0; left: -9999px; opacity: 0; }
 .session-pane .msg-stamp { font-size: .72rem; color: var(--tfi-dark-grey); text-decoration: none; }
 .session-pane .msg-stamp:hover { text-decoration: underline; }
 .session-pane .msg.permalinked .content { box-shadow: 0 0 0 3px var(--tfi-yellow); }

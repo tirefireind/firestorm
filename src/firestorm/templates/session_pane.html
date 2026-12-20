@@ -712,7 +712,31 @@ function stamp(e){
 let holdFocus=false;
 function keepFocus(){const linked=focusEvent&&document.getElementById(`event-${focusEvent}`);if(linked)box.scrollTop=Math.max(0,linked.offsetTop-56);updateJump()}  // below the jump button
 function markFocused(seq){box.querySelectorAll('.permalinked').forEach(node=>node.classList.remove('permalinked'));document.getElementById(`event-${seq}`)?.classList.add('permalinked')}
-function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body,{typed:role!=='assistant'});renderAttachments(body,attachments);return node}
+// The reply as the agent wrote it, Markdown and all, for pasting where the rendered page's HTML would not do.
+// The icon turns to a tick for a moment once it is on the clipboard.
+const copyIcon='<svg class="copy-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 3.5v-.4a1.6 1.6 0 0 0-1.6-1.6H4.1a1.6 1.6 0 0 0-1.6 1.6v4.8a1.6 1.6 0 0 0 1.6 1.6h.4"/></svg><svg class="copied-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"/></svg><svg class="failed-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+async function writeClipboard(text){
+ try{await navigator.clipboard.writeText(text);return}
+ // No clipboard API (a page served over plain HTTP), or one that refuses (an embedded view, a browser policy):
+ // a hidden field and the copy command still work there.
+ catch{}
+ const field=document.createElement('textarea');field.value=text;field.setAttribute('readonly','');field.className='copy-buffer';
+ document.body.append(field);field.select();const copied=document.execCommand('copy');field.remove();if(!copied)throw new Error('copy refused')}
+function copyButton(text){
+ const button=document.createElement('button');button.type='button';button.className='msg-copy';button.title='Copy as Markdown';button.setAttribute('aria-label','Copy reply as Markdown');button.innerHTML=copyIcon;
+ let reset=null;
+ button.addEventListener('click',async()=>{
+  // Whichever way it went, the icon says so (a tick, or a red cross) for a moment: a touch has no tooltip to read.
+  let copied=true;
+  try{await writeClipboard(text)}catch{copied=false}
+  delete button.dataset.copied;delete button.dataset.failed;button.dataset[copied?'copied':'failed']='';
+  const label=copied?'Copied':'Copy failed';button.title=label;button.setAttribute('aria-label',label);clearTimeout(reset);
+  reset=setTimeout(()=>{delete button.dataset.copied;delete button.dataset.failed;button.title='Copy as Markdown';button.setAttribute('aria-label','Copy reply as Markdown')},1500)});
+ return button}
+function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body,{typed:role!=='assistant'});renderAttachments(body,attachments);
+ // Under a reply, where reading it ends: its copy button.
+ if(role==='assistant'&&!failed&&content){const foot=document.createElement('footer');foot.className='msg-foot';foot.append(copyButton(content));node.append(foot)}
+ return node}
 function renderAttachments(parent,attachments){
   for(const item of attachments||[]){
     if(!item.url){const chip=document.createElement('span');chip.className='attachment file-chip';chip.textContent=item.name||'Attachment';parent.append(chip);continue}
