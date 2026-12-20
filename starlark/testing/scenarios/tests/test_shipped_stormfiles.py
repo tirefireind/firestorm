@@ -15,6 +15,7 @@ from firestorm.plugins.protocol import HostAccess
 from firestorm.watch.review_publication import bind as bind_publication
 
 REVIEW = "widget-review"
+SWEEP_SLOT = ("decisions", "review_sweep")
 INGRESS = "forgejo-events"
 FORGE = "https://forge.example.com"
 REPO = "example/widget"
@@ -22,6 +23,7 @@ HEAD, MOVED = "a" * 40, "b" * 40
 
 # Allowed (plugin, grant, lease) combinations per target. A new handoff cannot
 # borrow authority from another target, or replace a leased grant with an unleased one.
+# The sweep has its own exact, entry-specific contract below.
 REVIEW_CEILING = {
     *(
         ("watch", grant, None)
@@ -104,6 +106,8 @@ def test_trigger_targets_and_graph_authority(pin):
             (trigger["source"]["kind"], tuple(event["kind"] for event in trigger["on"])) for trigger in target.triggers
         ] == expected_ingress.get(name, [])
         for slot in target.slots:
+            if name == REVIEW and slot.path == SWEEP_SLOT:
+                continue  # Checked exactly by test_review_sweep_authority, not granted target-wide.
             if slot.kind != "graph_ref":
                 continue  # The analyzer cannot infer effects of historical machines or native adapters.
             assert slot.graph is not None, (name, slot.path, slot.unknown)
@@ -126,6 +130,32 @@ def test_trigger_targets_and_graph_authority(pin):
     with pytest.raises(PermissionError, match="review_head"):
         post.check(HostAccess(grants, lambda _: False))
     post.check(HostAccess(grants, lambda lease: lease == "review_head"))
+
+
+def test_review_sweep_authority(pin):
+    _, _, topology = pin
+    sweep = pinned_graph(topology.targets[REVIEW], *SWEEP_SLOT)
+    expected = {
+        "review_sweep_turn": {
+            "before_review": ("review_before_review", "authorize_review_integration"),
+            "probe_restack": ("review_probe_restack", "observe_restack"),
+            "observe_turn": ("review_observe_turn", "observe_review_turn"),
+        },
+        "select_review": {
+            "select_review": ("review_select_offers", "offer_review_requests"),
+        },
+    }
+    # Stock sweep delegates Git observation to the turn; direct probe_git is
+    # available to custom graphs, not part of either shipped entry's ceiling.
+    assert set(sweep.entries) == expected.keys()
+    for entry, actions in expected.items():
+        reachable = sweep.reachable(entry)
+        assert {(h.source, h.action, h.effect) for h in reachable.handoffs} == {
+            (entry, action, effect) for action, (effect, _) in actions.items()
+        }
+        assert {
+            effect: (req.plugin, req.signature.grant, req.signature.lease) for effect, req in reachable.effects.items()
+        } == {effect: ("watch", grant, None) for effect, grant in actions.values()}
 
 
 def test_review_offer_replay(pin):
