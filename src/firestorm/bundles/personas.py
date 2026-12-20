@@ -9,41 +9,10 @@ from typing import Any
 import jinja2
 
 from firestorm.chat_models import PARAMETER_BOUNDS
-from firestorm.plugins.agent import admitted_session_classes
+from firestorm.plugins.agent import admitted_session_classes, fallback_actor_config
 
 INTERACTIVE_IMPLEMENTER = "implementer"
 SEARCH = "search"
-
-# Persona defaults for saved charts and loose sessions created without an applied target.
-# The dispatcher binds actor settings from the applied Stormfile for declared targets.
-_LEGACY_PERSONAS: dict[str, dict[str, Any]] = {
-    "critic": {
-        "template": "prompts/critic.md.j2",
-        "provider": "openai",
-        "model": "gpt-6.2-sol",
-        "thinking": "high",
-        "parameters": {},
-        "budget": {"max_elapsed_seconds": 7200},
-    },
-    "mender": {
-        "template": "prompts/mender.md.j2",
-        "provider": "openai",
-        "model": "gpt-6.2-sol",
-        "thinking": "high",
-        "parameters": {},
-        "budget": {"max_elapsed_seconds": 21600},
-    },
-    # A head lives as long as its goal: no elapsed budget. It is woken, never nudged.
-    "supervisor": {
-        "template": "prompts/prime.md.j2",
-        "provider": "openai",
-        "model": "gpt-6.3-astra",
-        "thinking": "high",
-        "parameters": {},
-        "budget": {},
-    },
-}
-_LEGACY_PERSONAS[INTERACTIVE_IMPLEMENTER] = _LEGACY_PERSONAS["mender"]
 
 BUDGET_KEYS = {"max_input_tokens", "max_output_tokens", "max_elapsed_seconds", "max_prompt_chars"}
 
@@ -51,36 +20,39 @@ BUDGET_KEYS = {"max_input_tokens", "max_output_tokens", "max_elapsed_seconds", "
 def default_persona(role: str, template: str | None = None) -> tuple[dict[str, Any], str]:
     """A role's packaged persona. `template` names another packaged prompt for it: a
     workflow whose agent does a different job in the same role declares its own."""
-    if role not in _LEGACY_PERSONAS:
+    config = fallback_actor_config(role)
+    if config is None:
         raise ValueError("no packaged persona for this role")
-    config = _LEGACY_PERSONAS[role]
+    config = _validate_config(role, config)
     if template is not None:
-        if not re.fullmatch(r"prompts/[a-z][a-z0-9_-]*\.md\.j2", template):
-            raise ValueError("invalid persona template name")
-        config = {**config, "template": template}
+        _validate_template_name(template)
+        config["template"] = template
     try:
         source = files("firestorm").joinpath("templates", config["template"]).read_text()
     except FileNotFoundError as exc:
         raise ValueError(f"no packaged persona template {config['template']}") from exc
+    _validate_template_source(source)
     return config, source
 
 
-def validate_persona(role: str, config: Any, template_source: Any) -> dict[str, Any]:
+def _validate_template_name(template: Any) -> None:
+    if not isinstance(template, str) or not re.fullmatch(r"prompts/[a-z][a-z0-9_-]*\.md\.j2", template):
+        raise ValueError("invalid persona template name")
+
+
+def _validate_config(role: str, config: Any) -> dict[str, Any]:
     if (
         role not in admitted_session_classes("persona")
         or not isinstance(config, dict)
         or set(config) != {"template", "provider", "model", "thinking", "parameters", "budget"}
     ):
         raise ValueError("persona needs a complete actor configuration")
-    if not isinstance(config["template"], str) or not re.fullmatch(
-        r"prompts/[a-z][a-z0-9_-]*\.md\.j2", config["template"]
-    ):
-        raise ValueError("invalid persona template name")
+    _validate_template_name(config["template"])
     if not isinstance(config["provider"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", config["provider"]):
         raise ValueError("invalid actor model provider")
     if not isinstance(config["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", config["model"]):
         raise ValueError("invalid actor model ID")
-    if config["thinking"] not in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}:
+    if config["thinking"] not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
         raise ValueError("invalid actor thinking level")
     parameters = config["parameters"]
     if not isinstance(parameters, dict) or any(
@@ -96,7 +68,16 @@ def validate_persona(role: str, config: Any, template_source: Any) -> dict[str, 
         for key, value in budget.items()
     ):
         raise ValueError("invalid actor activation budget")
+    return {key: config[key] for key in ("template", "provider", "model", "thinking", "parameters", "budget")}
+
+
+def _validate_template_source(template_source: Any) -> None:
     if not isinstance(template_source, str) or not template_source.strip() or len(template_source) > 65536:
         raise ValueError("persona template must contain at most 65536 characters")
     jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).parse(template_source)
-    return {key: config[key] for key in ("template", "provider", "model", "thinking", "parameters", "budget")}
+
+
+def validate_persona(role: str, config: Any, template_source: Any) -> dict[str, Any]:
+    config = _validate_config(role, config)
+    _validate_template_source(template_source)
+    return config
