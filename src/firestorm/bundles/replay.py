@@ -49,7 +49,7 @@ from firestorm.plugins.forgejo import ForgejoPulls
 from firestorm.projects import describe
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.commands import _project_repo_spec
-from firestorm.watch.mend_policy import EXECUTION_ENTRIES, evaluate_execution
+from firestorm.watch.mend_policy import EXECUTION_ENTRIES, bind_mend_turn, evaluate_execution, evaluate_turn
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE, OwnerCIWakePolicy
 from firestorm.watch.policy import intake_fault, legacy_review_admission
 from firestorm.watch.review_continuation import (
@@ -132,7 +132,7 @@ def _decisions(
     targets, triggers = bundle_targets(bundle, reject_ambiguous=True)
     review_sources = {trigger["target"] for trigger in triggers if trigger["source"]["kind"] == ForgejoPulls.kind}
     by_target: dict[_DecisionKey, _Decision] = {}
-    menders: set[tuple[tuple[str, str] | None, str]] = set()
+    repair_targets: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
     graph_loader = bundle_loader(bundle)
     for name, target in targets.items():
@@ -140,7 +140,7 @@ def _decisions(
         capability = adapter(target)
         scope = target_scope(target)
         if capability in {"mend", "prime"}:
-            menders.add((scope, name))
+            repair_targets.add((scope, name))
         if capability in {"prime", "mend"}:
             by_target[scope, name, "follow"] = SupervisorFollow(
                 bundle, target, conflict_phase(target, targets), bundle.manifest_id
@@ -166,19 +166,24 @@ def _decisions(
                 by_target[scope, name, slot] = ReviewSweep(bundle, reference)
                 continue
             kind = reference.get("kind")
-            if kind != "machine_ref" and not (kind == "graph_ref" and RuleGraph(reference, graph_loader).decision):
+            mend_turn = slot == "turn" and (scope, name) in repair_targets
+            if not mend_turn and kind != "machine_ref" and not (
+                kind == "graph_ref" and RuleGraph(reference, graph_loader).decision
+            ):
                 continue
             key = json.dumps(reference, sort_keys=True)
             if key not in compiled:
                 compiled[key] = applied_chart(bundle, reference)
             by_target[scope, name, slot] = compiled[key]
         turn = by_target.get((scope, name, "turn"))
+        if (scope, name) in repair_targets:
+            by_target[scope, name, "turn"] = bind_mend_turn(turn if isinstance(turn, StateChart) else None)
         if (scope, name, REACTOR) in by_target and isinstance(turn, StateChart) and turn.arity == 2:
             key = (scope, name, "turn_compat")
             if key not in by_target:
                 # Historical v1 bundles predate the explicit compatibility slot.
                 by_target[key] = legacy_review_admission()
-    return by_target, menders
+    return by_target, repair_targets
 
 
 class _UnavailableObservation(ValueError):
@@ -445,7 +450,7 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
     unchanged or as dispatch suppression.
     """
     cutoff = parse_since(since).isoformat()
-    by_target, menders = _decisions(bundle)
+    by_target, repair_targets = _decisions(bundle)
     report: dict[str, Any] = {
         "manifest_id": bundle.manifest_id,
         "scope": (
@@ -538,9 +543,11 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                     intake = (review_turn and row.phase in _INTAKE_PHASES) or row.phase in _SWEEP_PHASES
                     if intake and "policy" in observation:
                         key["before_policy"] = observation["policy"]
-                    if slot == "turn" and start in EXECUTION_ENTRIES and (scope, target) in menders:
-                        chart = policy if isinstance(policy, StateChart) else None
-                        _, after = evaluate_execution(start, *args, chart=chart)
+                    if slot == "turn" and (scope, target) in repair_targets and isinstance(policy, StateChart):
+                        if start in EXECUTION_ENTRIES:
+                            _, after = evaluate_execution(start, *args, chart=policy)
+                        else:
+                            after = evaluate_turn(policy, *args, start=start)
                     elif policy is None:
                         if continuation is not None:
                             continuation.missing(row.phase)

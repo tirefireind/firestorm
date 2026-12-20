@@ -489,6 +489,11 @@ class StateChart:
         if self.verify_completeness():
             raise ValueError(f"invalid state machine {self.resource}: {'; '.join(self.verify_completeness())}")
 
+    @property
+    def rule_graph(self) -> RuleGraph | None:
+        """The pinned graph's topology and handoff contracts, absent for historical machines."""
+        return self._graph
+
     def can_transition(self, current: str, target: str) -> bool:
         return (current, target) in self.edges
 

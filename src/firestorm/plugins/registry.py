@@ -9,6 +9,20 @@ _WATCH = NativePlugin(
     "watch",
     effects={
         "follow_offer_restack": Effect(EffectSignature(("pull", "head", "base"), "offer", "schedule_restack")),
+        # Mend handoffs describe intent, not authority to start work or write to the forge.
+        "mend_observe_repairs": Effect(EffectSignature(("span",), "repair_observations", "read_pulls")),
+        "mend_offer_repair": Effect(EffectSignature(("span",), "offer", "schedule_repair")),
+        "mend_offer_follow_up": Effect(EffectSignature(("span", "pull", "head"), "offer", "schedule_repair")),
+        "mend_inspect_ci": Effect(EffectSignature(("pull", "head", "runs"), "ci_observation", "read_failed_ci")),
+        "mend_rerun_ci": Effect(EffectSignature(("pull", "head", "runs"), "ci_rerun_receipt", "rerun_failed_ci")),
+        "mend_reobserve_turn": Effect(EffectSignature(("pull", "head", "ci_rerun_receipt"), "mend_turn", "read_pulls")),
+        "mend_start_follow_up": Effect(
+            EffectSignature(("span", "pull", "head", "base", "visible_hold"), "activation", "start_repair")
+        ),
+        "mend_start_restack": Effect(EffectSignature(("pull", "head", "base"), "activation", "schedule_restack")),
+        "mend_close_follow_up": Effect(
+            EffectSignature(("activation", "pull", "head"), "settlement", "close_repair")
+        ),
         # The review reactor can request these operations only on the bound watch's
         # observations. The service still checks the live fences and owns execution.
         "review_take_triggers": Effect(

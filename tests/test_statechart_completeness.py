@@ -12,6 +12,14 @@ def test_trampolined_machines_load_verify_complete_and_run() -> None:
     review = StateChart.from_defs("review_turn.star")
     mend = StateChart.from_defs("mend_turn.star")
     assert review.verify_completeness() == [] and mend.verify_completeness() == []
+    graph = mend.rule_graph
+    assert graph is not None
+    assert set(graph.reachable("scope").effects) == {
+        "mend_observe_repairs", "mend_offer_repair", "mend_offer_follow_up", "mend_inspect_ci", "mend_rerun_ci",
+    }
+    assert set(graph.reachable("after_ci_rerun").effects) == {"mend_reobserve_turn"}
+    assert set(graph.reachable("execute_follow_up").effects) == {"mend_start_follow_up", "mend_start_restack"}
+    assert set(graph.reachable("follow_up_result").effects) == {"mend_close_follow_up"}
 
     held = review.decide({"draft": True})
     assert (held["turn"], held["path"]) == ("author", ["scope", "wait_hold"])
