@@ -229,7 +229,7 @@ def test_starting_apex_can_dry_run_a_legacy_child(tmp_path: Path) -> None:
 )
 def test_legacy_retirement_retains_implementation_and_transcript(tmp_path: Path, mode: str, status: str) -> None:
     rig = Rig(tmp_path)
-    job = commands.create_agent(rig.web, mode=mode, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)[
+    job = commands.create_agent(rig.web, mode=mode, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER)[
         "job_id"
     ]
     service = rig.make(job)
@@ -253,7 +253,7 @@ def test_legacy_retirement_retains_implementation_and_transcript(tmp_path: Path,
                 rig.web.path,
                 rig.dispatch_path,
                 job,
-                caller=commands.EXTERNAL_APEX,
+                caller=commands.CONTROL_MCP_OWNER,
                 driver=rig.runners.driver,
                 **kwargs,
             )
@@ -272,7 +272,7 @@ def test_legacy_retirement_retains_implementation_and_transcript(tmp_path: Path,
     assert result["state"] == "done" and result["workspace_retained"]
     events = rig.web.events(sid)
     [retired] = [e for e in events if e["type"] == "conversation_legacy_retired"]
-    assert retired["verified_by"] == commands.EXTERNAL_APEX and retired["reviewed_through"] == preview["event"]
+    assert retired["verified_by"] == commands.CONTROL_MCP_OWNER and retired["reviewed_through"] == preview["event"]
     assert not [e for e in events if e["type"] in {"conversation_finish_requested", "conversation_auto_closed"}]
     if status == "running":
         # The retirement trigger must take the real close/stop/free path, not just
@@ -294,7 +294,7 @@ def test_legacy_retirement_retains_implementation_and_transcript(tmp_path: Path,
 )
 def test_legacy_retirement_rechecks_after_dry_run(tmp_path: Path, race: str) -> None:
     rig = Rig(tmp_path)
-    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER)["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
     [sid] = rig.web.active_conversation_sessions(job)
@@ -306,7 +306,7 @@ def test_legacy_retirement_rechecks_after_dry_run(tmp_path: Path, race: str) -> 
 
     def call(**kwargs):
         return asyncio.run(
-            legacy_retirement(rig.web.path, rig.dispatch_path, job, caller=commands.EXTERNAL_APEX, **kwargs)
+            legacy_retirement(rig.web.path, rig.dispatch_path, job, caller=commands.CONTROL_MCP_OWNER, **kwargs)
         )
 
     preview = call()
@@ -397,7 +397,7 @@ def test_legacy_retirement_rechecks_after_dry_run(tmp_path: Path, race: str) -> 
 
 def test_legacy_retirement_refuses_claimed_open_pull(tmp_path: Path, monkeypatch) -> None:
     rig = Rig(tmp_path)
-    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER)["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
     [sid] = rig.web.active_conversation_sessions(job)
@@ -413,7 +413,7 @@ def test_legacy_retirement_refuses_claimed_open_pull(tmp_path: Path, monkeypatch
                 rig.web.path,
                 rig.dispatch_path,
                 job,
-                caller=commands.EXTERNAL_APEX,
+                caller=commands.CONTROL_MCP_OWNER,
                 driver=rig.runners.driver,
                 **kwargs,
             )
@@ -460,7 +460,7 @@ def test_legacy_retirement_refuses_claimed_open_pull(tmp_path: Path, monkeypatch
 @pytest.mark.parametrize("stalled", [False, True], ids=["idle", "summary-timeout"])
 def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path, stalled: bool) -> None:
     rig = Rig(tmp_path)
-    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    job = commands.create_agent(rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER)["job_id"]
     rig.tick(0, rig.make(job))
     [sid] = rig.web.active_conversation_sessions(job)
     rig.web.append_runner_event(sid, {"activation_id": sid, "sequence": 1, "type": "agent_settled"})
@@ -494,7 +494,7 @@ def test_legacy_retirement_orders_live_probe_against_new_input(tmp_path: Path, s
                 rig.web.path,
                 rig.dispatch_path,
                 job,
-                caller=commands.EXTERNAL_APEX,
+                caller=commands.CONTROL_MCP_OWNER,
                 expected_head=sid,
                 expected_event=rig.web.fork_snapshot(job, None)["seq"],
                 evidence="Independent verification: completed audit #42.",
@@ -729,8 +729,8 @@ def test_summit_is_rejected_for_agent_delegation(tmp_path: Path) -> None:
         {"started_by": "sv-netauth"},
         {"parent_job_id": "sv-netauth"},
         {"bounded": True},
-        {"started_by": commands.EXTERNAL_APEX, "parent_job_id": "sv-netauth"},
-        {"started_by": commands.EXTERNAL_APEX, "bounded": True},
+        {"started_by": commands.CONTROL_MCP_OWNER, "parent_job_id": "sv-netauth"},
+        {"started_by": commands.CONTROL_MCP_OWNER, "bounded": True},
     ],
 )
 def test_reopening_a_legacy_delegated_conversation_does_not_restore_apex(tmp_path: Path, provenance: dict) -> None:
@@ -853,7 +853,7 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
 def test_bounded_helper_stays_resident_for_an_applied_consultation_reply(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX, bounded=True
+        rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER, bounded=True
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
@@ -929,7 +929,7 @@ def _validation_question(runtime, job, sid):
 def test_settled_validation_helper_parks_with_obsolete_discussion(tmp_path, monkeypatch):
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Validate both patches.", started_by=commands.EXTERNAL_APEX, bounded=True
+        rig.web, task="Validate both patches.", started_by=commands.CONTROL_MCP_OWNER, bounded=True
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
@@ -1167,7 +1167,7 @@ def test_host_mailbox_incident_needs_no_parked_reply_route_for_promotion(tmp_pat
 def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_path, monkeypatch):
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Validate both patches.", started_by=commands.EXTERNAL_APEX, bounded=True
+        rig.web, task="Validate both patches.", started_by=commands.CONTROL_MCP_OWNER, bounded=True
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
@@ -1206,7 +1206,7 @@ def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_
 def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, blocker: str) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX if bounded else None, bounded=bounded
+        rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER if bounded else None, bounded=bounded
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
@@ -1267,7 +1267,7 @@ def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, b
 def test_an_in_run_retry_does_not_shield_finish_against_later_work(tmp_path: Path, blocker: str) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Audit one adapter.", started_by=commands.EXTERNAL_APEX, bounded=True,
+        rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER, bounded=True,
     )["job_id"]
     rig.tick(0, rig.make(job))
     [sid] = rig.web.active_conversation_sessions(job)

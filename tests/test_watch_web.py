@@ -77,8 +77,8 @@ def console(tmp_path: Path):
         emitted.append((session_id, kind, payload))
 
     def agent_session(_request, activation_id, grant):
-        session = web.session(activation_id)
-        if not session or not session_allows(session["persona"], session["status"], grant):
+        session = web.console_session(activation_id)
+        if not session or not session_allows(session["session_class"], session["status"], grant):
             return None, JSONResponse({"error": "activation is not a live permitted agent session"}, status_code=409)
         return session, None
 
