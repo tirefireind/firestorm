@@ -722,3 +722,54 @@ assert.equal(single.children[0].textContent, 'Thought', 'open, the line no longe
 single.open = false;
 single.listeners.toggle();
 assert.match(single.children[0].textContent, /…$/);
+
+// An agent's reply has a copy button that puts the reply on the clipboard as the agent wrote it, Markdown and all,
+// not as the page renders it. A failed turn and your own messages have none.
+const clipboard = [];
+Object.defineProperty(globalThis.navigator, 'clipboard', {
+  configurable: true, value: {writeText: async text => { clipboard.push(text); }},
+});
+const copyOf = node => node.children.find(el => el.className === 'msg-foot')?.children.find(el => el.className === 'msg-copy');
+const written = 'Split **shard 3** across two shards:\n\n- `test_watch_service` runs near 300s\n- [run 67581](https://ci.example/67581)';
+send({type: 'message_end', message: {role: 'assistant', content: [{type: 'text', text: written}]}});
+const copying = log.children.filter(el => el.classList.contains('msg-assistant')).at(-1);
+const copy = copyOf(copying);
+assert.ok(copy, 'a reply has a copy button');
+assert.equal(copying.children.at(-1).className, 'msg-foot', 'under the reply, not in its header');
+assert.ok(!copying.children[0].children.some(el => el.className === 'msg-copy'));
+assert.equal(copy.title, 'Copy as Markdown');
+await copy.listeners.click();
+assert.deepEqual(clipboard, [written], 'the Markdown as written, not the rendered text');
+assert.equal(copy.title, 'Copied');
+assert.ok('copied' in copy.dataset, 'the icon turns to a tick');
+send({type: 'message_end', message: {role: 'assistant', stopReason: 'error', errorMessage: 'model overloaded', content: []}});
+assert.equal(copyOf(log.children.filter(el => el.classList.contains('msg-error')).at(-1)), undefined, 'a failed turn has none');
+send({type: 'message_end', message: {role: 'user', content: 'thanks'}});
+assert.equal(copyOf(log.children.filter(el => el.classList.contains('msg-user')).at(-1)), undefined, 'your own message has none');
+// Where the clipboard API refuses (an embedded view, a browser policy), the copy command still copies it, from a
+// hidden field that is gone afterwards.
+Object.defineProperty(globalThis.navigator, 'clipboard', {
+  configurable: true, value: {writeText: async () => { throw new Error('denied'); }},
+});
+let selected = null;
+Element.prototype.select = function () { selected = this; };
+document.body = new Element('body');
+document.execCommand = command => { if (command !== 'copy' || !selected) return false; clipboard.push(selected.value); return true; };
+const viaCommand = 'Fallback: **still Markdown**.';
+send({type: 'message_end', message: {role: 'assistant', content: viaCommand}});
+const fallback = copyOf(log.children.filter(el => el.classList.contains('msg-assistant')).at(-1));
+await fallback.listeners.click();
+assert.equal(clipboard.at(-1), viaCommand);
+assert.equal(fallback.title, 'Copied');
+assert.equal(document.body.children.length, 0, 'the hidden field is removed');
+// Where both refuse, the button says so rather than claiming the copy.
+document.execCommand = () => false;
+send({type: 'message_end', message: {role: 'assistant', content: 'Another reply.'}});
+const refused = copyOf(log.children.filter(el => el.classList.contains('msg-assistant')).at(-1));
+await refused.listeners.click();
+assert.equal(refused.title, 'Copy failed');
+assert.ok(!('copied' in refused.dataset));
+assert.ok('failed' in refused.dataset, 'a red cross shows it failed, without a tooltip to read');
+// A failed copy right after one that worked: the tick goes and the cross shows.
+await fallback.listeners.click();
+assert.deepEqual(['copied' in fallback.dataset, 'failed' in fallback.dataset], [false, true]);
