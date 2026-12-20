@@ -137,6 +137,22 @@ export async function postBridge(url: string, token: string, payload: Json,
 /** Response header prefixes that report a provider's quota. */
 const QUOTA_HEADERS = ["x-codex-", "x-ratelimit-", "anthropic-ratelimit-"];
 
+function profileTools(): Set<string> {
+	// The dispatcher already passes the installed profile's tool list to Pi.
+	// Use that same launch allowlist, including with an older dispatcher or runner.
+	const argv = process.argv.slice(2);
+	const index = argv.lastIndexOf("--tools");
+	if (index >= 0) return new Set((argv[index + 1] ?? "").split(","));
+	// Preserve direct invocations of the extension without a tool list.
+	switch (process.env.FIRESTORM_ROLE) {
+		case "mender":
+		case "implementer": return new Set(["edit", "lsp", "ast_grep", "ast_edit", "checkpoint"]);
+		case "critic": return new Set(["ast_grep", "checkpoint"]);
+		case "supervisor": return new Set(["checkpoint"]);
+		default: return new Set();
+	}
+}
+
 export default function (pi: ExtensionAPI) {
 	ttsr(pi, true);
 	bothash(pi);
@@ -177,12 +193,11 @@ export default function (pi: ExtensionAPI) {
 		throw new Error("Invalid Firestorm tool timeout policy");
 	}
 	const toolTimeouts = timeoutConfig as Record<string, number>;
-	const role = process.env.FIRESTORM_ROLE;
-	const writer = role === "mender" || role === "implementer";
-	hashline(pi, writer);
-	if (writer) lspDiagnostics(pi, true);
-	if (writer || role === "critic") astGrep(pi, writer);
-	if (writer || role === "critic" || role === "supervisor") checkpointRewind(pi);
+	const tools = profileTools();
+	hashline(pi, tools.has("edit"));
+	if (tools.has("lsp")) lspDiagnostics(pi, true);
+	if (tools.has("ast_grep")) astGrep(pi, tools.has("ast_edit"));
+	if (tools.has("checkpoint")) checkpointRewind(pi);
 	registerBounds(pi, toolTimeouts);
 	const workerChecks = process.env.FIRESTORM_WORKER_CHECKS ? JSON.parse(process.env.FIRESTORM_WORKER_CHECKS) as WorkerChecks : undefined;
 	if (workerChecks) registerWorkerChecks(pi, workerChecks);

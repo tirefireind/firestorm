@@ -23,12 +23,12 @@ from firestorm import storms
 from firestorm.app import Runtime
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.editing import revise_actor, revise_capacity
-from firestorm.bundles.personas import SOURCE_ROLES
 from firestorm.bundles.reconcile import project_direction_source
 from firestorm.directions import DirectionCapture, DirectionProject
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
 from firestorm.lookout import build_lookout, read_cross_storm_claims
 from firestorm.mailbox import Mailbox
+from firestorm.plugins.agent import admitted_session_classes
 from firestorm.statechart import StateChart
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands, duty_records
@@ -445,8 +445,9 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         anchor. Use a rejection reason to record a failed approach. Retry with the same request ID;
         use a new ID to re-verify.
         """
-        if role not in SOURCE_ROLES:
-            raise ValueError(f"direction role must be one of {', '.join(SOURCE_ROLES)}")
+        source_classes = admitted_session_classes("source")
+        if role not in source_classes:
+            raise ValueError(f"direction role must be one of {', '.join(source_classes)}")
         entry = DirectionCapture(
             request_id=request_id,
             source_kind=source_kind,

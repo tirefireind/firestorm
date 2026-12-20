@@ -23,9 +23,7 @@ from firestorm._watch_web_queries import Queries as WatchWebQueries
 from firestorm.activity import ACTIVITY_EVENTS, activity_for_event, display_activity, sidebar_activity
 from firestorm.bundles import params
 from firestorm.bundles.personas import (
-    ALL_ROLES,
     INTERACTIVE_IMPLEMENTER,
-    SOURCE_ROLES,
     validate_persona,
 )
 from firestorm.bundles.repair import RepairPolicy, delivery_intent, pickup_intent
@@ -4198,7 +4196,7 @@ class Store:
         self.db.commit()
 
     def persona_bundle(self, job_id: str, role: str, revision: int | None = None) -> dict[str, Any] | None:
-        if role not in ALL_ROLES:
+        if role not in admitted_session_classes("persona"):
             raise ValueError("unknown persona role")
         row = (
             self.q.latest_persona_bundle(job_id=job_id, role=role)
@@ -4210,7 +4208,11 @@ class Store:
     def persona_bundle_history(
         self, job_id: str, role: str, *, limit: int = 30, before: int | None = None
     ) -> list[dict[str, Any]]:
-        if role not in ALL_ROLES or not 1 <= limit <= 100 or (before is not None and before < 1):
+        if (
+            role not in admitted_session_classes("persona")
+            or not 1 <= limit <= 100
+            or (before is not None and before < 1)
+        ):
             raise ValueError("invalid persona history request")
         rows = self.q.persona_bundle_history(job_id=job_id, role=role, before=before).limit(limit).fetchall()
         return [{**asdict(row), "config": json.loads(row.config)} for row in rows]
@@ -4763,7 +4765,7 @@ class Store:
     def _bundle_personas(self, job_id: str, refs: dict[str, int]) -> dict[str, dict[str, Any]]:
         if (
             not isinstance(refs, dict)
-            or not set(refs) <= set(SOURCE_ROLES)
+            or not set(refs) <= set(admitted_session_classes("source"))
             or any(type(revision) is not int or revision < 1 for revision in refs.values())
         ):
             raise ValueError("graph needs one versioned pointer per persona")

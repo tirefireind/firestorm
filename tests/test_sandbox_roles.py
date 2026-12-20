@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from firestorm.bundles.personas import ALL_ROLES
+from firestorm.plugins.agent import admitted_session_classes
 from firestorm.runtime import runner_host, runner_main
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.control_sandbox import ControlSandbox
@@ -63,9 +63,22 @@ def _host(tmp_path, activation_id: str, role: str, **extra) -> RunnerHost:
     )
 
 
-@pytest.mark.parametrize("role", [role for role in ALL_ROLES if role != "worker"])
+@pytest.mark.parametrize("role", admitted_session_classes("runner"))
 def test_every_role_runs_sandboxed(role: str) -> None:
     assert sandbox_kind(role) is not None
+
+
+@pytest.mark.parametrize("role", admitted_session_classes("runner"))
+def test_pi_packet_preserves_legacy_fields_and_projects_installed_policy(tmp_path, role) -> None:
+    env = _host(tmp_path, "act", role).pi_environment()
+    if role in {"tank-reader", "tank-writer"}:
+        assert env == {}  # No bridge credentials or extension policy in a room.
+        return
+    assert env["FIRESTORM_ROLE"] == role  # An older extension can still use this.
+    assert json.loads(env["FIRESTORM_COMMAND_GUARD"]) == {
+        "linear_git": role == "mender",
+        "exclude_build_tags": ["standalone-concept-bake"],
+    }
 
 
 @pytest.mark.parametrize(

@@ -26,11 +26,12 @@ an action.
 ## Agent authority
 
 `firestorm_starlark/host/profiles.star` is packaged host policy, not a project
-configuration file. Its profiles specify tools, filesystem, scope, grants,
-lifecycle, and a display label. The host selects a profile from the session
-class it assigned. The activation manager and the runner enforce the same
-profile; the web bridge checks grants only after authenticating the activation
-and finding its live session. Bridge grants apply even to an already-running
+configuration file. It defines six neutral capability presets and an ordered
+mapping from existing host-assigned session classes to presets, labels, and
+admission surfaces. Preset names are not session classes. Tank sessions use
+separate runner-only profiles. The activation manager and the runner enforce
+the same tools, filesystem, scope, lifecycle, and grants. The web bridge checks
+grants only after authenticating the activation and finding its live session. Bridge grants apply even to an already-running
 process whose tool list still reflects older policy. The actor's name or display
 label conveys no privilege. Profile grants are ceilings: the host still needs
 the corresponding credentials, mounts, or live lease, and local-only and
