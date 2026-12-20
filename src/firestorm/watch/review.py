@@ -84,6 +84,9 @@ from firestorm.watch.review_replay import ReplayObservations, ReplaySweep
 from firestorm.watch.review_retention import CIRCUIT, RETENTION
 from firestorm.watch.review_retention import load as load_retention
 from firestorm.watch.review_snapshot import (
+    authoritative_assignment,
+    excerpt,
+    incremental_review_diff,
     legacy_base_matches,
     patch_endpoint_matches,
     review_base_matches,
@@ -108,15 +111,6 @@ REVIEW_DESCRIPTIONS = {
     "error": "Technical review returned no verdict",
 }
 log = logging.getLogger(__name__)
-
-
-def _excerpt(text: str, *, max_bytes: int, max_lines: int | None = None) -> str:
-    encoded = text.encode()
-    prefix = encoded[:max_bytes].decode(errors="ignore")
-    lines = prefix.splitlines(keepends=True)
-    if len(encoded) > max_bytes or (max_lines is not None and len(lines) > max_lines):
-        return "".join(lines[:max_lines]).rstrip("\n") + "\n[Output truncated]"
-    return prefix.rstrip("\n")
 
 
 class Reviewing(ReplayObservations):
@@ -428,6 +422,10 @@ class Reviewing(ReplayObservations):
         }
         if gate is not None:
             return gate, None, intake
+        # Check both sweep and grant before creating a review with unknown task provenance.
+        if self._awaits_task_binding(pr):
+            replay.stopped = True
+            return Decision("author", "waiting for Firestorm to bind the task to this pull request"), None, intake
         # Host write fence: even a pin with no before_review effect must not use a stale PR ref.
         if self.auto_rebase.publication_blocks_review(pr):
             replay.stopped = True
@@ -1079,6 +1077,7 @@ class Reviewing(ReplayObservations):
             "ci_state": ci_state,
             "ci_contexts": contexts[:24],
             "last_reviewed_sha": decision.last_reviewed_sha,
+            "authoritative_assignment": self._assignment(pr.number),
             **self._instruction_hints(fetched.trusted_sha),
             "forge_access": forge_access,
             "body": pr.body[:16000],
@@ -1089,6 +1088,24 @@ class Reviewing(ReplayObservations):
             "requested_by": asked.requester if asked is not None else "",
             "request_note": asked.note[:6000] if asked is not None else "",
         }
+
+    def _awaits_task_binding(self, pr: PullRequest) -> bool:
+        # The generated case branch is a hold hint only. It must never establish PR
+        # ownership or select an assignment: those are written by verified outcome collection.
+        config = self.config
+        if (pr.head_repo, pr.base_repo) != (config.repo, config.repo):
+            return False
+        web = self.service.web_store
+        if web.q.pr_owner(repo=config.repo_key, pr_number=pr.number) is not None:
+            return False  # Ownership and the assignment pointer are published atomically.
+        project = (config.forgejo_url.rstrip("/"), config.repo)
+        return any(
+            web.job_repository(row.watch_id) == project
+            for row in self.cases.q.running_dispatch_task_on_pull_head(head_ref=pr.head_ref, base_ref=pr.base_ref)
+        )
+
+    def _assignment(self, number: int) -> dict[str, Any] | None:
+        return authoritative_assignment(self.service.web_store, self.cases, self.config.repo_key, number)
 
     async def _ci_failure_tails(self, context: dict[str, Any]) -> list[dict[str, Any]]:
         if not self.token:
@@ -1132,11 +1149,11 @@ class Reviewing(ReplayObservations):
             except (CheckoutError, UnicodeError):
                 continue
             if option == "stat" and result.returncode == 0:
-                diff_stat = _excerpt(result.stdout, max_bytes=16 * 1024, max_lines=120)
+                diff_stat = excerpt(result.stdout, max_bytes=16 * 1024, max_lines=120)
             if option == "check" and result.returncode in (0, 2):
                 diff_check = {
                     "status": "pass" if result.returncode == 0 else "fail",
-                    "output": _excerpt(result.stdout, max_bytes=8 * 1024, max_lines=40),
+                    "output": excerpt(result.stdout, max_bytes=8 * 1024, max_lines=40),
                 }
             if option == "patch" and result.returncode == 0:
                 raw_patch = result.stdout.rstrip()
@@ -1153,12 +1170,14 @@ class Reviewing(ReplayObservations):
                 text = self.checkout.review_doc(context["trusted_sha"], path)
             except (CheckoutError, UnicodeError):
                 continue
-            trusted_docs.append({"path": path, "text": _excerpt(text, max_bytes=24 * 1024)})
+            trusted_docs.append({"path": path, "text": excerpt(text, max_bytes=24 * 1024)})
+        previous = context.get("last_reviewed_sha")
         return {
             "diff_stat": diff_stat,
             "diff_patch": diff_patch,
             "diff_patch_omitted": diff_patch_omitted,
             "diff_check": diff_check,
+            "incremental_diff": incremental_review_diff(self.checkout, previous, new) if previous else None,
             "trusted_docs": trusted_docs,
             "trusted_docs_in_system": False,
             "ci_failure_tails": await self._ci_failure_tails(context),
@@ -1227,6 +1246,8 @@ class Reviewing(ReplayObservations):
         )
         if "instruction_files" not in context:  # A flow may have been pinned by an older dispatcher.
             context = {**context, **self._instruction_hints(context["trusted_sha"])}
+        if "authoritative_assignment" not in context:
+            context = {**context, "authoritative_assignment": self._assignment(pr.number)}
         context = {**context, **await self._review_snapshot(context)}
         if self.repairs.pauses_review(replace(pr, base_sha=fetched.base_sha)):
             return {"activation_id": None, "reason": "review-repair circuit open"}

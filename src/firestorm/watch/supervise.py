@@ -69,7 +69,7 @@ from firestorm.watch.mend import Mending
 from firestorm.watch.policy import review_status, verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
 from firestorm.watch.rebase import AutoRebaseResult, ReplayPublicationDeferred, TaskCatchUp, shares_open_branch
-from firestorm.watch.review_snapshot import review_base_matches
+from firestorm.watch.review_snapshot import capture_task_plan, review_base_matches
 from firestorm.watch.scheduler import Request
 from firestorm.watch.spare_search import SpareSearches
 from firestorm.watch.trusted_refresh import TrustedRefreshes
@@ -119,9 +119,10 @@ class HeadCase:
 class Records:
     """A supervisor's durable memory, beside its tasks' cases in the dispatch database."""
 
-    def __init__(self, store: Any, *, topics: TopicStore | None = None) -> None:
+    def __init__(self, store: Any, *, topics: TopicStore | None = None, plan: Path | None = None) -> None:
         self.db, self.q = store.db, store.q
         self.topics = topics
+        self.plan = plan
 
     def heads(self, watch_id: str) -> list[Any]:
         return self.q.dispatch_heads(watch_id=watch_id).fetchall()
@@ -203,6 +204,7 @@ class Records:
         rows: list[str] | tuple[str, ...] = (),
         root_id: str | None = None,
     ) -> int:
+        plan_assignment = capture_task_plan(self.plan, item, root_id, brief) if self.plan is not None else None
         with self.db:
             number = max((row.task for row in self.tasks(watch_id)), default=0) + 1
             self.q.insert_dispatch_task(
@@ -214,6 +216,7 @@ class Records:
                 created_at=_stamp(now),
                 pr=pr,
                 plan_root_id=root_id,
+                plan_assignment_json=json.dumps(plan_assignment) if plan_assignment is not None else None,
             )
             if item or rows:
                 for row_label in rows or ("",):
@@ -396,7 +399,8 @@ class Supervising:
 
     def __init__(self, service: Any, config: WatchConfig) -> None:
         self.service = service
-        self.records = Records(service.store, topics=service.web_store.topics)
+        plan = service.instance_root / "ledgers" / service.job_id / "plan.jsonl"
+        self.records = Records(service.store, topics=service.web_store.topics, plan=plan)
         self.root = service.instance_root / "watch" / service.job_id
         storm = self.root / "storm"
         # A promoted implementer can leave unpublished work in head and its branch
@@ -433,7 +437,7 @@ class Supervising:
         self._announced_limits: tuple[int, dict[str, int]] | None = None
         #: The subgoals the head was last told, so a restated list is told as superseding the old.
         self._told_subgoals: tuple[str, ...] | None = None
-        self._worklist = TattleWorklist(service.instance_root / "ledgers" / service.job_id / "plan.jsonl")
+        self._worklist = TattleWorklist(plan)
         #: Heads already stopped for a changed goal, so each is logged once.
         self._redriven: set[str] = set()
         #: When the run's Efficacy Scorecard was last sampled.

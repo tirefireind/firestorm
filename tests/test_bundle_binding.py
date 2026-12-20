@@ -1756,6 +1756,20 @@ def test_supervisor_only_lands_a_firestorm_approval_for_a_compatible_snapshot(
     pr = _merge_pull(31, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, base_sha="e" * 40)
     rig.forgejo.pulls[pr.number] = pr
     rig.tick(10, service=watch)
+    assert not [launch for launch in rig.runners.launched if launch["role"] == "critic"]
+    assert rig.web.q.pr_owner(repo=watch.config.repo_key, pr_number=pr.number) is None
+
+    # Complete the real mender outcome path before the review watch can use its assignment.
+    [worker] = [launch for launch in rig.runners.launched if launch["role"] == "mender"]
+    rig.web.record_repair(
+        command_id="task-opened", activation_id=worker["activation_id"], span=1,
+        outcome="pull_request", pr=pr.number, summary="Opened for review", root_cause="test", evidence=[],
+    )
+    rig.forgejo.login = "claude"
+    assert rig.tick(11, sweep=False)["collected"][0]["state"] == "opened"
+    claim = rig.web.q.pr_owner(repo=watch.config.repo_key, pr_number=pr.number)
+    assert (claim.owner_job_id, claim.origin_task) == ("sv-netauth", 1)
+    rig.forgejo.login = "claude-reviewer"
     rig.tick(311, service=watch)
     [launch] = [launch for launch in rig.runners.launched if launch["role"] == "critic"]
 

@@ -171,6 +171,10 @@ INSERT INTO legacy_repair_arbitrator (watch_id, binding_revision, policy_revisio
 VALUES (:watch_id, :binding_revision, :policy_revision, :reference)
 ON CONFLICT DO NOTHING;
 
+-- name: migration-pr-ownership-origin-task#
+-- NULL means the claim predates provenance tracking; zero records a claim without a task.
+ALTER TABLE pr_ownership ADD COLUMN origin_task INTEGER CHECK (origin_task >= 0);
+
 -- name: pr-owner?
 SELECT * FROM pr_ownership WHERE repo = :repo AND pr_number = :pr_number;
 
@@ -222,8 +226,8 @@ WHERE p.repo = :repo AND p.head_ref = :branch AND p.state = 'open' AND j.state !
 SELECT DISTINCT head_ref FROM pr_ownership WHERE owner_job_id = :owner_job_id AND repo = :repo;
 
 -- name: record-pr-owner!
-INSERT INTO pr_ownership (repo, pr_number, owner_job_id, head_ref, base_ref, state)
-VALUES (:repo, :pr_number, :owner_job_id, :head_ref, :base_ref, :state)
+INSERT INTO pr_ownership (repo, pr_number, owner_job_id, head_ref, base_ref, state, origin_task)
+VALUES (:repo, :pr_number, :owner_job_id, :head_ref, :base_ref, :state, :origin_task)
 ON CONFLICT (repo, pr_number) DO NOTHING;
 
 -- name: update-owned-pr!

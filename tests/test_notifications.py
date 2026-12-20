@@ -123,6 +123,7 @@ def test_conversation_close_retires_notifications(runtime, auto_close):
                     head_ref=f"arrdem/{job}-work",
                     base_ref="trunk",
                     state="merged",
+                    origin_task=0,
                 )
                 store.db.commit()
                 assert store.close_conversation(job, idle_sessions=(session,), auto_close_at=now)
