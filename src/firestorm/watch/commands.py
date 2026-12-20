@@ -133,24 +133,23 @@ def _checked(action: str, payload: Any, actions: Any = None) -> dict[str, Any]:
     return payload
 
 
-#: A prime's model auditor queues its actions beside its prime's, under this prefix; the dispatcher
-#: carries them out only as far as the auditor's authority goes.
-WATCHDOG_PREFIX = "watchdog."
-WATCHDOG_ACTIONS = ("report_finding", "prune_deadlock", "redrive_prime")
+#: Persisted discriminator for audit commands, including commands queued before a restart.
+AUDIT_COMMAND_PREFIX = "watchdog."
+AUDIT_ACTIONS = ("report_finding", "prune_deadlock", "redrive_prime")
 
 
-def submit_watchdog(store: Any, *, command_id: str, activation_id: str, action: str, payload: Any) -> dict[str, Any]:
+def submit_audit_command(store: Any, *, command_id: str, activation_id: str, action: str, payload: Any) -> dict[str, Any]:
     """Queue a live auditor's action for its prime's dispatcher."""
-    if action not in WATCHDOG_ACTIONS:
-        raise ValueError(f"the watchdog's actions are {', '.join(WATCHDOG_ACTIONS)}")
+    if action not in AUDIT_ACTIONS:
+        raise ValueError(f"the watchdog's actions are {', '.join(AUDIT_ACTIONS)}")
     if not isinstance(command_id, str) or not 1 <= len(command_id) <= 128:
         raise ValueError("a command needs a bounded command id")
     if not isinstance(payload, dict) or len(json.dumps(payload)) > 20000:
         raise ValueError(f"{action} takes a bounded object")
-    session = store.session(activation_id)
-    if not session or not session_allows(session["persona"], session["status"], "watchdog_report"):
+    session = store.console_session(activation_id)
+    if not session or not session_allows(session["session_class"], session["status"], "watchdog_report"):
         raise ValueError("this is not a live watchdog activation")
-    action = WATCHDOG_PREFIX + action
+    action = AUDIT_COMMAND_PREFIX + action
     digest = hashlib.sha256(json.dumps([action, payload], sort_keys=True).encode()).hexdigest()
     with store.q.transaction(mode="IMMEDIATE"):
         prior = store.wq.job_command(id=command_id)
@@ -429,8 +428,9 @@ def submit(
     default, where the dispatch database is) holds the applied bundles that may add actions of the job's own."""
     if not isinstance(command_id, str) or not 1 <= len(command_id) <= 128:
         raise ValueError("a command needs a bounded command id")
-    session = store.session(activation_id)
-    if not session or session["persona"] not in ("supervisor", INTERACTIVE_IMPLEMENTER) or session["status"] != "running":
+    # Re-read at submission: the bridge authenticated the token before replaying the runner journal.
+    session = store.console_session(activation_id)
+    if not session or not session_allows(session["session_class"], session["status"], "supervise"):
         raise ValueError("supervisor or interactive chat activation is not live")
     job_id = session["job_id"]
     conversation = store.conversation_for_job(job_id)
@@ -470,24 +470,31 @@ def submit(
     return result
 
 
-EXTERNAL_APEX = DIRECTOR_MCP_OWNER
-EXTERNAL_TASK_ACTIONS = frozenset(
-    {"spawn_task", "stop_task", "close_pull", "dismiss_review", "track_ledger", "untrack_ledger", "exempt_ledger_rows"}
+#: Stable owner for repository-scoped control requests, not a registered session class.
+CONTROL_MCP_OWNER = DIRECTOR_MCP_OWNER
+SCOPED_TASK_ACTIONS = (
+    "spawn_task",
+    "stop_task",
+    "close_pull",
+    "dismiss_review",
+    "track_ledger",
+    "untrack_ledger",
+    "exempt_ledger_rows",
 )
 
 
-def submit_apex_task(
+def submit_scoped_task_command(
     store: Any, *, dispatch_path: Path, command_id: str, job_id: str, action: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    """Queue a director's scoped task control using the supervisor's own dispatch contract."""
-    if action not in EXTERNAL_TASK_ACTIONS or not 1 <= len(command_id) <= 128:
+    """Queue a repository-scoped MCP command after transport authentication and scope checks."""
+    if action not in SCOPED_TASK_ACTIONS or not 1 <= len(command_id) <= 128:
         raise ValueError("invalid Apex task command")
     config = job_settings(store, job_id, instance_root=dispatch_path.parent)
     if config.kind != SUPERVISE or config.interactive or store.conversation_for_job(job_id):
         raise ValueError("a task command needs a prime storm")
     payload = _checked(action, payload)
     _require_minion(store, job_id, action)
-    return _queue(store, dispatch_path, command_id, job_id, EXTERNAL_APEX, action, payload, "apex-mcp")
+    return _queue(store, dispatch_path, command_id, job_id, CONTROL_MCP_OWNER, action, payload, "apex-mcp")
 
 
 def _queue(
@@ -514,7 +521,7 @@ def _queue(
         if bucket is not None:
             _reserve_assignment(store, dispatch_path, job_id, bucket)
         root = store.envelopes.active_root(activation_id)
-        if root is None and activation_id == EXTERNAL_APEX and action == "spawn_task":
+        if root is None and activation_id == CONTROL_MCP_OWNER and action == "spawn_task":
             at = datetime.now(UTC).timestamp()
             control = command_cause(command_id)
             root = store.envelopes.begin(control, "control", at)

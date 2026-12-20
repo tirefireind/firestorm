@@ -301,6 +301,68 @@ def test_resident_mender_can_schedule_and_cancel_wake_through_bridge(rig, reside
     assert runtime.store.q.agent_wake(id=wake_id).state == "cancelled"
 
 
+@pytest.mark.parametrize("status", ["running", "queued", "unknown", "hibernating", "archived"])
+def test_head_command_admission_matches_the_previous_class_and_status_gate(rig, monkeypatch, status):
+    runtime, client, _ = rig
+    store = runtime.store
+    session = store.console_session(ORIGIN)
+    # Inject canonical records so the check also covers classes registration would refuse.
+    classes = agent.PROFILES.keys() | {"orchestrator", "worker", "unknown-class"}
+    for session_class in sorted(classes):
+        row = {**session, "session_class": session_class, "status": status}
+        monkeypatch.setattr(store, "console_session", lambda session_id, row=row: row if session_id == ORIGIN else None)
+        admitted = session_class in {"supervisor", "implementer"} and status == "running"
+        command_id = f"{session_class}:{status}"
+        payload = {"title": "A new title"}
+        response = client.post(
+            "/api/agent/supervise",
+            json={
+                "activation_id": ORIGIN,
+                "idempotency_key": command_id,
+                "action": "set_title",
+                **payload,
+            },
+        )
+        assert response.status_code == (200 if admitted else 409), (session_class, status, response.text)
+        kwargs = {"dispatch_path": None, "activation_id": ORIGIN, "action": "set_title", "payload": payload}
+        if admitted:
+            assert response.json() == {"ok": True, "command_id": command_id, "duplicate": False}
+            assert commands.submit(store, command_id=command_id, **kwargs)["duplicate"] is True
+            assert store.wq.job_command(id=command_id).activation_id == ORIGIN
+        else:
+            assert response.json()["error"] == "activation is not a live permitted agent session"
+            with pytest.raises(ValueError, match="activation is not live"):
+                commands.submit(store, command_id=command_id, **kwargs)
+            assert store.wq.job_command(id=command_id) is None
+
+
+def test_head_command_rechecks_the_grant_after_bridge_journal_replay(rig, monkeypatch):
+    runtime, client, _ = rig
+    profile = agent.PROFILES["supervisor"]
+
+    def revoke_grant(activation_id):
+        assert activation_id == ORIGIN
+        monkeypatch.setattr(
+            agent,
+            "PROFILES",
+            {
+                **agent.PROFILES,
+                "supervisor": replace(profile, grants=profile.grants - {"supervise"}),
+            },
+        )
+
+    monkeypatch.setattr(runtime, "_replay_runner_journal", revoke_grant)
+    data = {"activation_id": ORIGIN, "idempotency_key": "rename", "action": "set_title", "title": "New title"}
+    wrong_token = client.post("/api/agent/supervise", json=data, headers={"Authorization": "Bearer wrong"})
+    assert wrong_token.status_code == 401 and agent.PROFILES["supervisor"].allows("supervise")
+    response = client.post("/api/agent/supervise", json=data)
+    assert (
+        response.status_code == 409
+        and response.json()["error"] == "supervisor or interactive chat activation is not live"
+    )
+    assert runtime.store.wq.job_command(id="rename") is None
+
+
 CONSULT_REQUEST = {
     "title": "Scope",
     "question": "Which checks should we run?",

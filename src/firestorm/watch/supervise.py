@@ -1283,7 +1283,7 @@ class Supervising:
         config = self.config
         for command in self.service.web_store.take_job_commands(config.id):
             root = self.service.web_store.envelopes.cause(command_cause(command["id"]))
-            audited = command["action"].removeprefix(commands.WATCHDOG_PREFIX)
+            audited = command["action"].removeprefix(commands.AUDIT_COMMAND_PREFIX)
             try:
                 if conversation := self.service.conversation:
                     action = command["action"]
@@ -1314,7 +1314,7 @@ class Supervising:
             finally:
                 commands.settle(self.service.web_store, command["id"])
             if audited == command["action"]:
-                actor = "The director asked" if command["activation_id"] == commands.EXTERNAL_APEX else "You asked"
+                actor = "The director asked" if command["activation_id"] == commands.CONTROL_MCP_OWNER else "You asked"
                 self.records.event(
                     config.id,
                     f"{actor} {command['action']} ({command['id']}): {said}",

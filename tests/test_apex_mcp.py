@@ -18,7 +18,7 @@ from firestorm import app as app_module
 from firestorm.bundles import reconcile
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.driver import main as dispatch
-from firestorm.mcp import apex_http_app, build_apex
+from firestorm.mcp import build_control_server, control_http_app
 from firestorm.store import Store
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands
@@ -28,17 +28,17 @@ def test_external_apex_can_dry_run_but_not_retire_someone_elses_legacy_helper(tm
     rig = Rig(tmp_path)
     rig.start()
     runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
-    tools = build_apex(runtime, repository=rig.service.config.repo_key)._tool_manager
+    tools = build_control_server(runtime, repository=rig.service.config.repo_key)._tool_manager
 
     def call(**arguments):
         return asyncio.run(tools.call_tool("retire_legacy_helper", arguments))
 
-    own = commands.create_agent(rig.web, task="Investigate.", started_by=commands.EXTERNAL_APEX)["job_id"]
+    own = commands.create_agent(rig.web, task="Investigate.", started_by=commands.CONTROL_MCP_OWNER)["job_id"]
     assert call(conversation_id=own)["head"] is None
     assert rig.web.job(own)["state"] == "running"
     for owner, bounded, refusal in [
         ("other-apex", False, "it started"),
-        (commands.EXTERNAL_APEX, True, "explicit finish receipt"),
+        (commands.CONTROL_MCP_OWNER, True, "explicit finish receipt"),
     ]:
         other = commands.create_agent(rig.web, task="Investigate.", started_by=owner, bounded=bounded)["job_id"]
         with pytest.raises(Exception, match=refusal):
@@ -55,7 +55,7 @@ def test_apex_reads_scoped_storms_and_queues_validated_tasks(tmp_path: Path) -> 
     other = {**DEFAULT_PROJECT, "name": "another/repo", "clone": "ssh://forge/another/repo.git"}
     commands.create_supervisor(rig.web, name="other", title="Other scope", goal="Different repository.", project=other)
     runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
-    server = build_apex(runtime, repository=repo)
+    server = build_control_server(runtime, repository=repo)
 
     def call(name, **arguments):
         return asyncio.run(server._tool_manager.call_tool(name, arguments))
@@ -76,8 +76,14 @@ def test_apex_reads_scoped_storms_and_queues_validated_tasks(tmp_path: Path) -> 
         "request_id": "start-state",
         "payload": {"title": "Task", "brief": "Move state.", "base": WORKING, "allow_new_tests": True},
     }
+    with pytest.raises(Exception, match="no such storm in this repository"):
+        call("storm_task_control", **(args | {"job_id": "sv-other"}))
     first = call("storm_task_control", **args)
     assert first["duplicate"] is False and call("storm_task_control", **args)["duplicate"] is True
+    queued = rig.web.wq.job_command(id=first["command_id"])
+    assert queued.activation_id == "director:apex-mcp" and queued.action == "spawn_task"
+    [reservation] = rig.web.wq.job_assignment_reservations(job_id="sv-netauth").fetchall()
+    assert reservation.action == queued.action and reservation.payload == queued.payload
     rig.tick(60)
     [task] = call("storm_inspect", job_id="sv-netauth")["tasks"]
     assert task["title"] == "Task"
@@ -102,7 +108,7 @@ def test_apex_can_instantiate_a_named_applied_template_and_authenticate_http(tmp
     install(build_stormfile(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
     repo = "https://git.tirefireind.us/contact-light/source"
     runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
-    server = build_apex(runtime, repository=repo)
+    server = build_control_server(runtime, repository=repo)
     result = asyncio.run(
         server._tool_manager.call_tool(
             "storm_lifecycle",
@@ -137,7 +143,7 @@ def test_apex_can_instantiate_a_named_applied_template_and_authenticate_http(tmp
     rig.tick(10, service=service)
     assert service.bound.actors["mender"]["model"] == "google/gemini-4-neon"
     assert service.bound.actors["mender"]["budget"]["max_elapsed_seconds"] == 5400
-    with TestClient(apex_http_app(server, "streamable-http", "test-shell-token")) as client:
+    with TestClient(control_http_app(server, "streamable-http", "test-shell-token")) as client:
         assert client.get("/mcp").status_code == 401
         assert client.get("/mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert client.get("/mcp", headers={"Authorization": "Bearer test-shell-token"}).status_code != 401
@@ -148,7 +154,7 @@ def test_apex_queues_owner_messages_and_unblocks_a_plan_under_its_revision(tmp_p
     rig = Rig(tmp_path)
     head = rig.start()
     job = "sv-netauth"
-    server = build_apex(
+    server = build_control_server(
         SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path), repository=rig.service.config.repo_key
     )
 
@@ -244,7 +250,7 @@ def test_apex_captures_owner_sources_and_actors_recall_only_fresh_local_advice(t
     runtime.runner_root = tmp_path / "bridge"
     runtime.owner_question_ttl = 3600
     monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
-    apex = build_apex(runtime, repository=rig.service.config.repo_key)._tool_manager
+    apex = build_control_server(runtime, repository=rig.service.config.repo_key)._tool_manager
 
     def capture(**kwargs):
         defaults = {"role": "supervisor", "topic": "checks", "body": "Keep this check", "path": "check.py"}
@@ -357,7 +363,7 @@ def test_apex_captures_owner_sources_and_actors_recall_only_fresh_local_advice(t
     )
     with pytest.raises(Exception, match="not a delivered director message in this project"):
         capture(**foreign_args)
-    other_apex = build_apex(runtime, repository=f"{other['forge']}/{other['name']}")._tool_manager
+    other_apex = build_control_server(runtime, repository=f"{other['forge']}/{other['name']}")._tool_manager
     foreign = asyncio.run(other_apex.call_tool("direction_capture", foreign_args))
     assert recall("other-session", register_token("other-session")) == {
         "directions": [foreign["id"]],
@@ -464,7 +470,7 @@ def test_direct_mcp_chat_keeps_apex_and_its_sandbox(tmp_path: Path, mode: str, l
     rig = Rig(tmp_path)
     runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
     repo = commands.job_settings(rig.web, "sv-netauth").repo_key
-    tools = build_apex(runtime, repository=repo)._tool_manager
+    tools = build_control_server(runtime, repository=repo)._tool_manager
     made = asyncio.run(tools.call_tool("conversation_start", {"mode": mode, "task": "Inspect the project."}))
     job = made["job_id"]
     if legacy_launch:
@@ -487,7 +493,7 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
     rig.start()
     runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
     repo = rig.service.config.repo_key
-    apex = build_apex(runtime, repository=repo)._tool_manager
+    apex = build_control_server(runtime, repository=repo)._tool_manager
 
     for tool, choices in (
         ("conversation_start", ["implementer", "summit", "investigate"]),
@@ -531,7 +537,7 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
         call("storm_lifecycle", action="pause", job_id=started["job_id"])
 
     same_name_other_forge = f"https://other.invalid/{rig.service.config.repo}"
-    other = build_apex(runtime, repository=same_name_other_forge)._tool_manager
+    other = build_control_server(runtime, repository=same_name_other_forge)._tool_manager
     assert asyncio.run(other.call_tool("conversations_list", {}))["conversations"] == []
     with pytest.raises(Exception, match="no such conversation in this repository"):
         asyncio.run(other.call_tool("conversation_close", {"conversation_id": cid}))
@@ -552,7 +558,7 @@ def test_apex_lists_and_steers_loose_conversations_separately_from_storms(tmp_pa
 def test_all_apex_close_tools_enforce_child_ownership_and_idleness(tmp_path: Path, monkeypatch, tool: str) -> None:
     rig = Rig(tmp_path)
     rig.start()
-    apextools = build_apex(
+    apextools = build_control_server(
         SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path), repository=rig.service.config.repo_key
     )._tool_manager
     # Use the same runner probe as the rest of the dispatcher tests.
@@ -597,7 +603,7 @@ def test_external_apex_close_rechecks_mail_accepted_during_idle_probe(tmp_path: 
     rig = Rig(tmp_path, apex=True)
     head = rig.start()
     external = Store(rig.web.path, migrate=False)
-    apextools = build_apex(
+    apextools = build_control_server(
         SimpleNamespace(store=external, driver_path=rig.dispatch_path), repository=rig.service.config.repo_key
     )._tool_manager
 

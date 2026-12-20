@@ -2877,7 +2877,7 @@ async def ask(request: Request) -> JSONResponse:
 
 def _agent_session(
     request: Request, activation_id: Any, grant: str
-) -> tuple[sqlite3.Row | None, JSONResponse | None]:
+) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     """Resolve an activation-scoped Pi bridge token to its live registered session."""
     auth = request.headers.get("authorization", "")
     supplied = auth[7:] if auth.startswith("Bearer ") else ""
@@ -2891,8 +2891,8 @@ def _agent_session(
         expected = ""
     if not expected or not supplied or not hmac.compare_digest(supplied, expected):
         return None, JSONResponse({"error": "activation credentials rejected"}, status_code=401)
-    session = runtime.store.session(activation_id)
-    if not session or not session_allows(session["persona"], session["status"], grant):
+    session = runtime.store.console_session(activation_id)
+    if not session or not session_allows(session["session_class"], session["status"], grant):
         return None, JSONResponse({"error": "activation is not a live permitted agent session"}, status_code=409)
     return session, None
 

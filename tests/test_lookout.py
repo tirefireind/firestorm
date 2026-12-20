@@ -19,7 +19,7 @@ from firestorm import app as console_app
 from firestorm import lookout as lookout_module
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.lookout import Lookout
-from firestorm.mcp import build_apex
+from firestorm.mcp import build_control_server
 from firestorm.plugins.chit import Ticket
 from firestorm.plugins.forgejo import ForgejoError, Review, parse_pull
 from firestorm.store import Store
@@ -395,7 +395,7 @@ def test_pull_request_reads_live_forge_details_and_repository_scoped_restack(con
     assert data["forge_reviews"][1]["at_head"] and data["forge_reviews"][1]["body"] == "Looks good."
     assert data["rebase"]["state"] == "published" and data["rebase"]["new_head_sha"] == "b" * 40
     assert data["rebase"]["patch_equivalent"] is True
-    apex = build_apex(console.lookout.runtime(), repository="https://git.tirefireind.us/contact-light/source")
+    apex = build_control_server(console.lookout.runtime(), repository="https://git.tirefireind.us/contact-light/source")
     observed = asyncio.run(apex._tool_manager.call_tool("pull_inspect", {"job_id": "sv-owner", "number": 1212}))
     assert observed["observations"] == [{"watch": "cl-review", **data}]
 

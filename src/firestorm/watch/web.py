@@ -236,7 +236,7 @@ def watch_routes(
             }
         )
 
-    async def agent_watchdog(request: Request) -> JSONResponse:
+    async def agent_audit_command(request: Request) -> JSONResponse:
         """Queue what a prime's model auditor asked for; its prime's dispatcher carries it out within the
         auditor's authority and tells it."""
         body = await request.json()
@@ -248,7 +248,7 @@ def watch_routes(
             key: value for key, value in body.items() if key not in ("activation_id", "idempotency_key", "action")
         }
         try:
-            result = commands.submit_watchdog(
+            result = commands.submit_audit_command(
                 runtime().store,
                 command_id=body["idempotency_key"],
                 activation_id=activation_id,
@@ -311,7 +311,7 @@ def watch_routes(
         result: dict[str, Any] = {"directions": [], "failed_approaches": []}
         if project and project.get("forge", "").rstrip("/") == forge:
             source = project_direction_source(project, rt.driver_path.parent)
-            found = rt.store.directions.recall(source, role=session["persona"], topic=topic, text=text, limit=limit)
+            found = rt.store.directions.recall(source, role=session["session_class"], topic=topic, text=text, limit=limit)
             result = {kind: [asdict(row) for row in rows] for kind, rows in found.items()}
         return JSONResponse({"ok": True, "result": result})
 
@@ -326,9 +326,9 @@ def watch_routes(
             return JSONResponse({"error": "arguments must be an object"}, status_code=409)
         store, own = runtime().store, _session["job_id"]
         own_conversation = store.conversation_for_job(own)
-        profile = profile_for(_session["persona"])
+        profile = profile_for(_session["session_class"])
         if what == "self" and own_conversation:
-            return JSONResponse({"ok": True, "result": {"role": _session["persona"], **own_conversation}})
+            return JSONResponse({"ok": True, "result": {"role": _session["session_class"], **own_conversation}})
         if (own_conversation or profile.scope == "conversation") and not commands.job_settings(store, own).apex:
             scope_error = {"error": "this session can only read its own conversation"}
             if what in {
@@ -912,7 +912,7 @@ def watch_routes(
         Route("/api/agent/supervise", agent_supervise, methods=["POST"]),
         Route("/api/agent/directions", agent_directions, methods=["POST"]),
         Route("/api/agent/look", agent_look, methods=["POST"]),
-        Route("/api/agent/watchdog", agent_watchdog, methods=["POST"]),
+        Route("/api/agent/watchdog", agent_audit_command, methods=["POST"]),
         Route("/api/agent/goal", agent_goal, methods=["POST"]),
         Route("/api/agent/bundles", agent_bundles, methods=["POST"]),
         Route("/api/agent/ci-diagnostics", agent_ci_diagnostics, methods=["POST"]),

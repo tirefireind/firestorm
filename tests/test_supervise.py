@@ -1770,7 +1770,7 @@ def test_auto_closed_parked_chat_keeps_unpublished_work_until_archived(tmp_path,
         mode="implementer",
         task="Pair on the adapter.",
         bounded=bounded,
-        started_by=commands.EXTERNAL_APEX if bounded else None,
+        started_by=commands.CONTROL_MCP_OWNER if bounded else None,
     )["job_id"]
     service = rig.make(job)
     remote = tmp_path / "remote"
