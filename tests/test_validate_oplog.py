@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 from test_supervise import NOW, WORKING, Rig, sha
@@ -78,13 +79,14 @@ demo = storm.machine(name = "demo", entry = observe, decision = True)
     )
     trace = chart.trace(chart.decide({}))
     store = rig.dispatch.watches
+    cutoff = NOW + timedelta(seconds=1)
     store.record_decision("test", "item:1", "head", trace, NOW)
-    store.record_decision("test", "item:1", "head", trace, NOW)
+    store.record_decision("test", "item:1", "head", trace, cutoff)
 
-    report = validate_instance(tmp_path, since="2020-01-01T00:00:00+00:00")
-    # Repeated snapshots are observations, not deduplicated paths: both are auditable.
-    assert report["conformance"]["observed_paths"] == 2
-    assert report["conformance"]["observed_transitions"] == {"demo": 2}
+    report = validate_instance(tmp_path, since=cutoff.isoformat())
+    # Oplog conformance audits paths on retained trace events, not repeat polls.
+    assert report["conformance"]["observed_paths"] == 1
+    assert report["conformance"]["observed_transitions"] == {"demo": 1}
     assert report["conformance"]["illegal_transitions"] == []
 
     store.record_decision("test", "item:1", "head", replace(trace, path=("observe", "invented")), NOW)

@@ -679,57 +679,58 @@ class WatchService:
             if reason is None and bundle_changed:
                 reason = "bundle_changed"
         if reason:
-            watermark = self.store.sweep_watermark()
-            summary: dict[str, Any] = {"reason": reason, "open": 0, "dispatched": [], "error": None}
-            released = []
-            try:
-                if observation_error:
-                    raise observation_error
-                if reviewing and pulls is None:
-                    pulls, retired = await self.work.observe(
-                        now, partial(self.source.poll, None, now), hinted_pulls=webhook_pulls,
-                    )
-                    result["collected"] += retired
-                # Before the sweep, so it reads the turn a release just changed.
-                if reviewing:
-                    choose = partial(
-                        self._review_choice, now, result, self.bound.review_reactor, "held", allowed=["release", "wait"]
-                    )
-                    released = self.work.release(now, choose)
-                else:
-                    released = self.work.release(now)
-                result["collected"] += released
-                if reviewing:
-                    await self.work.sweep(now, summary, pulls=pulls, choose_held=choose)
-                    self._review_offers_invalidated = False
-                elif self.source is None:
-                    await self.work.sweep(now, summary)
-                else:
-                    # These sources are full snapshots. The trigger queue and event
-                    # feed watermark are not source cursors. Poll at the sweep's
-                    # existing read point, after any policy preparation.
-                    await self.work.sweep(now, summary, poll=partial(self.source.poll, None, now))
-            except (ValueError, StarlarkError):
-                if reviewing:
-                    # No request from an earlier sweep may survive a policy refusal.
-                    self.scheduler.withdraw(self.job_id)
-                raise
-            except (ForgejoError, MiddenError, CheckoutError, ChitError) as exc:
-                summary["error"] = str(exc)[:300]
-                searches = getattr(self.work, "searches", None)
-                if searches is not None:
-                    searches.reset()
-            # A sweep on the last good revision does not hide that the current one cannot run.
-            self.store.record_sweep(
-                self.config.id,
-                reason=reason,
-                error=summary["error"] or result.get("fault"),
-                now=now,
-                watermark=watermark,
-                triggers=triggers,
-                released=bool(released),
-            )
-            result["sweep"] = summary
+            with self.store.feed_sweep(self.config.id):
+                watermark = self.store.sweep_watermark()
+                summary: dict[str, Any] = {"reason": reason, "open": 0, "dispatched": [], "error": None}
+                released = []
+                try:
+                    if observation_error:
+                        raise observation_error
+                    if reviewing and pulls is None:
+                        pulls, retired = await self.work.observe(
+                            now, partial(self.source.poll, None, now), hinted_pulls=webhook_pulls,
+                        )
+                        result["collected"] += retired
+                    # Before the sweep, so it reads the turn a release just changed.
+                    if reviewing:
+                        choose = partial(
+                            self._review_choice, now, result, self.bound.review_reactor, "held", allowed=["release", "wait"]
+                        )
+                        released = self.work.release(now, choose)
+                    else:
+                        released = self.work.release(now)
+                    result["collected"] += released
+                    if reviewing:
+                        await self.work.sweep(now, summary, pulls=pulls, choose_held=choose)
+                        self._review_offers_invalidated = False
+                    elif self.source is None:
+                        await self.work.sweep(now, summary)
+                    else:
+                        # These sources are full snapshots. The trigger queue and event
+                        # feed watermark are not source cursors. Poll at the sweep's
+                        # existing read point, after any policy preparation.
+                        await self.work.sweep(now, summary, poll=partial(self.source.poll, None, now))
+                except (ValueError, StarlarkError):
+                    if reviewing:
+                        # No request from an earlier sweep may survive a policy refusal.
+                        self.scheduler.withdraw(self.job_id)
+                    raise
+                except (ForgejoError, MiddenError, CheckoutError, ChitError) as exc:
+                    summary["error"] = str(exc)[:300]
+                    searches = getattr(self.work, "searches", None)
+                    if searches is not None:
+                        searches.reset()
+                # A sweep on the last good revision does not hide that the current one cannot run.
+                self.store.record_sweep(
+                    self.config.id,
+                    reason=reason,
+                    error=summary["error"] or result.get("fault"),
+                    now=now,
+                    watermark=watermark,
+                    triggers=triggers,
+                    released=bool(released),
+                )
+                result["sweep"] = summary
         if self.own_scheduler:
             admission = await self.scheduler.grant({self.job_id: self}, now)
             started = [row["activation_id"] for row in admission if row.get("activation_id")]

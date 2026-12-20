@@ -6,6 +6,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
@@ -14,6 +15,7 @@ from firestorm import app as console
 from firestorm.activity import activity_for_event
 from firestorm.bundles.follow import SupervisorFollow
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.ops.dispatch_cli import run
 from firestorm.statechart import DecisionTrace
 from firestorm.store import Store
 from firestorm.watch.review_reactor import ReviewReactor
@@ -270,16 +272,24 @@ def populated(instance):
     trigger = web.submit_watch_trigger(JOB, source="webhook:pull_request", reason="New head <script>")["trigger_id"]
     web.take_watch_triggers(JOB)
     web.submit_watch_trigger(OTHER, source="console", reason="Unrelated")
-    trace = DecisionTrace("review_turn", "digest", "{}", ("check", "ready"), "active", "")
+    trace = DecisionTrace("review_turn", "digest", "{}", ("check", "ready"), "active", "", observation_json="{}")
     watermark = watch.sweep_watermark()
-    watch.record_decision(JOB, "pr:12", "abcdef12", trace, now)
-    watch.record_sweep(
-        JOB, reason="trigger:webhook:pull_request", error=None, now=now, watermark=watermark, triggers=(trigger,)
-    )
-    # Identical observations are deduplicated; the interval still leaves a $0/no-op marker.
+    with watch.feed_sweep(JOB):
+        watch.record_decision(JOB, "pr:12", "abcdef12", trace, now)
+        watch.record_sweep(
+            JOB, reason="trigger:webhook:pull_request", error=None, now=now, watermark=watermark, triggers=(trigger,)
+        )
+    # A later triggering sweep observes the same decision. A repeat is not a
+    # second decision event but it must be the cause of the eventual dispatch.
+    second = web.submit_watch_trigger(JOB, source="console", reason="Later <script>")["trigger_id"]
+    web.take_watch_triggers(JOB)
     watermark = watch.sweep_watermark()
-    watch.record_decision(JOB, "pr:12", "abcdef12", trace, now)
-    watch.record_sweep(JOB, reason="interval", error=None, now=now + timedelta(seconds=1), watermark=watermark)
+    with watch.feed_sweep(JOB):
+        watch.record_decision(JOB, "pr:12", "abcdef12", trace, now + timedelta(seconds=1))
+        watch.record_sweep(JOB, reason="trigger:console", error=None, now=now + timedelta(seconds=1),
+                           watermark=watermark, triggers=(second,))
+    # An empty sweep is not a fresh observation and must not steal the cause.
+    watch.record_sweep(JOB, reason="interval", error=None, now=now + timedelta(seconds=1))
     watch.record_sweep(JOB, reason="interval", error="forge stalled", now=now + timedelta(seconds=2))
     watch.start_case(
         activation_id="review-act",
@@ -317,7 +327,7 @@ def populated(instance):
     )
     for status in ("installed", "unchanged", "unchanged", "error"):
         web.record_project_reconcile({"project": PROJECT, "status": status, "commit": "reconciled"})
-    return trigger
+    return trigger, second
 
 
 def test_dispatch_feed_filters_before_limit_and_matches_pr_projection(populated, instance):
@@ -498,7 +508,7 @@ def test_causal_evidence_and_node_health(populated, instance):
     review = next(row for row in data["events"] if row["source"] == "review_dispatch")
     assert review["decision"]["path"] == ["check", "ready"]
     assert review["triggers"] == [
-        {"id": "trigger:" + populated, "source": "webhook:pull_request", "reason": "New head <script>"}
+        {"id": "trigger:" + populated[1], "source": "console", "reason": "Later <script>"}
     ]
     assert review["session_url"] == "/sessions/review-act"
     assert review["pr_url"] == "https://forge.test/owner/one/pulls/12"
@@ -511,6 +521,54 @@ def test_causal_evidence_and_node_health(populated, instance):
     assert nodes[JOB]["errors"] == 1
     assert data["health"]["edges"][0]["count"] == 1
     assert all("actor:review" in row["nodes"] for row in data["events"])
+
+
+
+def test_dispatch_and_first_sweep_keep_distinct_triggers_after_compaction(populated, instance, tmp_path):
+    _, watch = instance
+    original_trigger, dispatch_trigger = populated
+
+    def assert_provenance():
+        rows = events(job_id=JOB)
+        [decision] = [row for row in rows if row["kind"] == "decision"]
+        [dispatch] = [row for row in rows if row["source"] == "review_dispatch"]
+        [first_sweep] = [row for row in rows if row["source"] == "watch_sweep" and row["detail"].get("last_trace")]
+        assert [t["id"] for t in first_sweep["triggers"]] == [f"trigger:{original_trigger}"]
+        assert [t["id"] for t in dispatch["triggers"]] == [f"trigger:{dispatch_trigger}"]
+        assert dispatch["decision"]["id"] == decision["id"] == f'decision:{first_sweep["detail"]["last_trace"]}'
+        assert [t["id"] for t in decision["triggers"]] == [f"trigger:{original_trigger}"]
+
+    assert_provenance()
+    watch.db.close()
+    run(SimpleNamespace(instance_root=tmp_path, apply=True, vacuum=True, backup=tmp_path / "backup.sqlite3"))
+    assert_provenance()
+
+
+
+def test_follow_up_repair_freezes_the_dispatch_sweep(instance):
+    web, watch = instance
+    now = datetime.now(UTC)
+    trace = DecisionTrace("mend_turn", "digest", "{}", ("check", "ready"), "active", "", observation_json="{}")
+
+    def observe(at, label):
+        trigger = web.submit_watch_trigger(JOB, source="console", reason=label)["trigger_id"]
+        web.take_watch_triggers(JOB)
+        watermark = watch.sweep_watermark()
+        with watch.feed_sweep(JOB):
+            watch.record_decision(JOB, "span:3", "head", trace, at)
+            watch.record_sweep(JOB, reason="trigger:console", error=None, now=at, watermark=watermark,
+                               triggers=(trigger,))
+        return trigger
+
+    observe(now, "First observation")
+    dispatch_at = now + timedelta(seconds=1)
+    dispatched_from = observe(dispatch_at, "Dispatch observation")
+    watch.mends.start_case(activation_id="follow-up", watch_id=JOB, span=3, label="Flake", branch="repair",
+                           trunk_sha="trunk", attempt=1, slot=0, now=dispatch_at, kind="follow_up", pr=12,
+                           head_sha="head", graph_revision=1, persona_revision=1, actor={}, prompt="")
+    observe(now + timedelta(seconds=2), "Observation after dispatch")
+    [repair] = [row for row in events(job_id=JOB) if row["source"] == "repair_dispatch"]
+    assert [t["id"] for t in repair["triggers"]] == [f"trigger:{dispatched_from}"]
 
 
 def test_events_html_filters_expandable_cause_and_escaping(populated):
@@ -528,7 +586,7 @@ def test_events_html_filters_expandable_cause_and_escaping(populated):
         '<details class="event-row"',
         "$0 Starlark decision",
         "check → ready",
-        "New head &lt;script&gt;",
+        "Later &lt;script&gt;",
         'href="/sessions/review-act"',
         'href="/events" aria-current="page"',
     ):

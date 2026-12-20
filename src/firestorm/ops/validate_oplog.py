@@ -130,7 +130,10 @@ def validate_instance(instance_root: Path, *, since: str = "2026-11-28T00:00:00+
         costs = {r.activation_id: float(r.cost_usd) for r in uq.oplog_activation_costs().fetchall()}
         has_traces = dq.oplog_has_decision_traces().present
         definitions = dq.oplog_decision_definitions().fetchall() if has_traces else []
-        traces = dq.oplog_decision_traces(since=since).fetchall() if has_traces else []
+        traces = []
+        if has_traces:
+            scan = dq.oplog_decision_traces if dq.has_decision_trace_runs().present else dq.oplog_legacy_decision_traces
+            traces = scan(since=since).fetchall()
 
     conformance = _observed_conformance(definitions, traces)
     inferred: dict[str, list[dict[str, Any]]] = defaultdict(list)

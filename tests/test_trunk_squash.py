@@ -15,6 +15,7 @@ from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.bundles.replay import replay_bundle, replay_stormfile
+from firestorm.bundles.stormfile import DEFS
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
 from firestorm.plugins.git import Fetched, ReviewCheckout
 from firestorm.statechart import StateChart
@@ -402,6 +403,85 @@ def select_verdict(reviews, head, equivalents):
         shadow = replay_review_continuation(tmp_path, watch.job_id, entity, candidate=build_stormfile(path))
         [ready] = [row for row in shadow if row["phase"] == "ready"]
         assert ready["unavailable"] and ready["replayed_intent"] is None
+
+
+
+def test_unchanged_review_sweeps_share_payloads_and_replay_both_clocks_and_receipts(tmp_path, monkeypatch):
+    monkeypatch.setattr("firestorm.bundles.replay.SAMPLE_LIMIT", 100)
+    rig, watch, pr, merger = setup(tmp_path, rule=None)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.ci_states[pr.head_sha] = "pending"
+    watch.own_scheduler = False  # Poll normally; the shared scheduler has not granted a slot.
+    sweep(rig, watch)
+    sweep(rig, watch, after=301)
+    assert not rig.runners.launched and not merger.merged
+
+    entity = f"pr:{pr.number}"
+    receipts = watch.store.db.execute("""
+        SELECT phase, observed_at, payload_id, observation_json FROM decision_chart_trace
+        WHERE watch_id = ? AND entity_key = ? AND chart = 'review_continuation'
+        ORDER BY id
+    """, (watch.job_id, entity)).fetchall()
+    first, second = sorted({row[1] for row in receipts})
+    phases = [[(row[0], row[2]) for row in receipts if row[1] == time] for time in (first, second)]
+    assert {"acceptance_turn", "entry", "route", "receipt"} <= {phase for phase, _ in phases[0]}
+    assert phases[0] == phases[1]
+    assert all(row[2] is not None and row[3] is None for row in receipts)
+
+    turn_rows = [row for row in watch.store.q.replay_decision_observations(since=first)
+                 if row.phase == "settled" and row.chart == "review_turn" and row.entity_key == entity]
+    assert [row.observed_at for row in turn_rows] == [first, second]
+    assert all(row.last_seen_at is None for row in turn_rows)
+    first_turn, second_turn = [json.loads(row.observation_json) for row in turn_rows]
+    assert first_turn["outcome"] == second_turn["outcome"]
+    clock_fields = ("age_seconds", "activity_seconds", "head_age_seconds")
+    for field in clock_fields:
+        assert second_turn["facts"][field] - first_turn["facts"][field] == 301
+    with watch.store.db as db:
+        storage = db.execute("""
+            SELECT t.payload_id, t.observation_json, p.observation_json
+            FROM decision_chart_trace AS t JOIN decision_trace_payload AS p ON p.id = t.payload_id
+            WHERE t.id IN (?, ?) ORDER BY t.id
+        """, tuple(row.id for row in turn_rows)).fetchall()
+    assert len(storage) == 2 and storage[0][0] == storage[1][0]
+    for (_, delta, template), observed in zip(storage, (first_turn, second_turn), strict=True):
+        assert sorted(map(float, json.loads(delta))) == sorted(observed["facts"][field] for field in clock_fields)
+        assert len(delta) < len(template) / 10
+
+    path = tmp_path / "stormfile/Stormfile"
+    candidate = build_stormfile(path)
+    for bundle in (None, candidate):
+        replay = [row for row in replay_review_continuation(tmp_path, watch.job_id, entity, candidate=bundle)
+                  if row["chart"] == CONTINUATION]
+        assert [row["phase"] for row in replay] == [phase for turn in phases for phase, _ in turn]
+        assert all(row["matches"] for row in replay)
+    latest = watch.store.q.replay_decision_observations(since=second).fetchall()
+    assert [row.phase for row in latest if row.chart == CONTINUATION] == [phase for phase, _ in phases[1]]
+
+    assert [row.id for row in latest if row.id in {turn.id for turn in turn_rows}] == [turn_rows[1].id]
+
+    stock_turn = DEFS.joinpath("review_turn.star").read_text()
+    activity_threshold = int((NOW - pr.updated_at).total_seconds()) + 150
+    clock_turn = stock_turn.replace(
+        "def wait_quiet(pr, policy, intake):",
+        'def wait_quiet(pr, policy, intake):\n'
+        f'    if pr.activity_seconds > {activity_threshold}:\n'
+        '        return step.wait(turn = "settling", reason = "candidate clock threshold")',
+    )
+    (path.parent / "clock-turn.star").write_text(clock_turn)
+    clock_pin = 'storm.graph_ref(":clock-turn.star", "review_turn")'
+    path.write_text(path.read_text().replace(
+        'decisions = {"landing":',
+        f'decisions = {{"turn": {clock_pin}, "turn_baseline": {clock_pin}, "landing":',
+    ))
+    report = replay_stormfile(path, tmp_path, since=first)
+    unchanged = {sample["id"] for sample in report["samples"]["unchanged"]}
+    suppressed = {sample["id"]: sample for sample in report["samples"]["newly_suppressed"]}
+    assert turn_rows[0].id in unchanged, [
+        (kind, sample) for kind, samples in report["samples"].items() for sample in samples
+        if sample["id"] in {row.id for row in turn_rows}
+    ]
+    assert suppressed[turn_rows[1].id]["after_reason"] == "candidate clock threshold"
 
 
 def test_pinned_landing_replays_on_identical_recorded_facts(tmp_path):

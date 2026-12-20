@@ -261,8 +261,11 @@ def replay_review_continuation(
     result = []
     turn: DeliveryReplay | None = None
     instant = None
-    with closing(read_only((instance / "dispatch.sqlite3").resolve(), database="dispatch")) as db:
-        for row in Queries(db).review_continuation_receipts(watch_id=watch_id, entity_key=entity_key):
+    with closing(read_only((instance / "dispatch.sqlite3").resolve(), database="dispatch")) as db, db:
+        q = Queries(db)
+        q.begin_replay_snapshot()
+        receipts = q.review_continuation_receipts if q.has_decision_trace_runs().present else q.review_continuation_legacy_receipts
+        for row in receipts(watch_id=watch_id, entity_key=entity_key):
             observed = json.loads(row.observation_json)
             facts, before = observed["facts"], observed["outcome"]
             if candidate is not None and (turn is None or instant != row.observed_at):
