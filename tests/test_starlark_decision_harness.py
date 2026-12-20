@@ -41,6 +41,7 @@ def applied(applied_directory):
         ("review", "turn_baseline"),
         ("review", "turn_compat"),
         ("review", "review_sweep"),
+        ("review", "on_review_draft"),
         ("review", "auto_rebase"),
         ("review", "review_continuation"),
         ("review", "landing"),

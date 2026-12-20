@@ -248,6 +248,7 @@ class FakeForgejo:
 class FakeCheckout:
     def __init__(self, forgejo: FakeForgejo, root: Path) -> None:
         self.forgejo, self.root, self.prepared, self.dropped = forgejo, root, [], []
+        self.repo = root / "repo.git"
         #: Branches fetched by name, and the trees checked out at a path.
         self.fetched: list[str] = []
         self.trees: list[tuple[Path, str]] = []

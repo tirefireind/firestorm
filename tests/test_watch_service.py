@@ -3862,6 +3862,22 @@ def test_switching_a_dry_run_off_posts_what_it_held_if_the_head_has_not_moved(
     assert attempts == [10]
 
 
+def test_standalone_review_packet_pins_refinement_and_publication(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    apply_standing_review(tmp_path)
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    packet = read_packet(tmp_path / "dispatch.sqlite3", activation)["actor"]
+    bound = rig.service.bound
+    assert packet["manifest_id"] == bound.manifest_id
+    assert packet["refinement_pin"] == {
+        "policy": bound.target["decisions"]["on_review_draft"],
+        "max_passes": 1,
+        "checkout": str(rig.checkout.slot(rig.checkout.prepared[0][0]).resolve()),
+        "git_dir": str(rig.checkout.repo.resolve()),
+    }
+    assert packet["publication_pins"]["head_ref"] == pull(10).head_ref
+
+
 @pytest.mark.parametrize("finish_state", ["withheld", "dry_run", "no_verdict"])
 @pytest.mark.parametrize("held", [False, True], ids=["first_delivery", "held_release"])
 def test_pinned_critic_can_finish_without_publishing(tmp_path: Path, finish_state: str, held: bool) -> None:
