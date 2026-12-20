@@ -1,6 +1,6 @@
-# Classical scorecard and alarm policy over observed run data.
+"""Typed scorecard and alarm policy over observed run data."""
 
-def score(facts):
+def _score(facts):
     card = dict(facts.card)
     thresholds = facts.thresholds
     holding = [
@@ -153,7 +153,7 @@ def _cause(card, alarm):
         )
     return "", "Choose work that retires rows on the smallest tracked ledger."
 
-def wake(card, recent):
+def _wake(card, recent):
     causes, alarms = {}, []
     for alarm in card["alarms"]:
         target, recommendation = _cause(card, alarm)
@@ -169,12 +169,63 @@ def wake(card, recent):
     }
 
 
-def initial_severity(alarms, has_auditor):
+def _initial_severity(alarms, has_auditor):
     # A configured auditor decides whether the director needs to act.
     if has_auditor or all([alarm["name"] == "priority_stall" for alarm in alarms]):
         return "warning"
     return "needs_director"
 
 
-def cooldown_seconds():
+def _cooldown_seconds():
     return 7200
+
+
+def _priority_stall(facts):
+    if not facts["lapsed"] or not facts["other_work_started"]:
+        return None
+    name, stranded = facts["ledger"], facts["stranded"]
+    return {
+        "name": "priority_stall",
+        "target": "%s, #%d" % (name, stranded) if stranded else name,
+        "detail": (
+            "%s has %d rows and has gone %s h without a row reduction, a pending task, " +
+            "or a mergeable PR in CI while other work started."
+        ) % (name, facts["rows"], facts["elapsed_hours"]),
+        "recommendation": (
+            "Assign a restack or CI attribution task for #%d on %s, or close it if obsolete." % (stranded, name)
+            if stranded else "Assign a task to retire the next row in %s." % name
+        ),
+    }
+
+_Dict = storm.provider("dict")
+_List = storm.provider("list")
+
+score = storm.rule(
+    name = "score",
+    arguments = [storm.provider("struct")],
+    graph = {"run": storm.node(_score, _Dict)},
+)
+cooldown_seconds = storm.rule(
+    name = "cooldown_seconds",
+    arguments = [],
+    graph = {"run": storm.node(_cooldown_seconds, storm.provider("int"))},
+)
+wake = storm.rule(
+    name = "wake",
+    arguments = [_Dict, _List],
+    graph = {
+        # Only a fresh cause can request an actor; only the host can admit one.
+        "run": storm.node(_wake, _Dict, handoffs = {"audit": "launch"}),
+        "launch": storm.effect("spawn_actor"),
+    },
+)
+initial_severity = storm.rule(
+    name = "initial_severity",
+    arguments = [_List, storm.provider("bool")],
+    graph = {"run": storm.node(_initial_severity, storm.provider("string"))},
+)
+priority_stall = storm.rule(
+    name = "priority_stall",
+    arguments = [_Dict],
+    graph = {"run": storm.node(_priority_stall, storm.provider("dict", nullable = True))},
+)

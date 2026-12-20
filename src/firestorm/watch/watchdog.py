@@ -21,10 +21,9 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from firestorm.bundles.mirror import mirror, mirror_text
-from firestorm.bundles.runtime import FlowHost
 from firestorm.plugins.forgejo import GREEN
 from firestorm.trackers.tattle import packaged_tracker
-from firestorm.watch.efficacy import Activity, Held, PlanEvent, Scorecard, Thresholds, packaged_decision, scorecard
+from firestorm.watch.efficacy import Activity, Held, PlanEvent, Scorecard, Thresholds, scorecard
 from firestorm.watch.mend_policy import MENDER
 
 AUTHORITY = {
@@ -65,24 +64,7 @@ class Watchdog:
         self, work: Any, *, thresholds: Thresholds = Thresholds(), on_branch: Callable[[str], bool] | None = None
     ) -> None:
         self.work, self.thresholds, self._on_branch = work, thresholds, on_branch
-        self._decision_host: FlowHost | None = None
-        self._decisions: dict[str, Any] = {}
-
-    def _decide(self, name: str, *facts: Any) -> Any:
-        if self._decision_host is None:
-            bound = self.work.service.bound
-            attributes = (bound.target or {}).get("attr", {})
-            watchdog = (attributes.get("watchdog_ref") or {}).get("ref")
-            if watchdog and bound.bundle:
-                self._decision_host = FlowHost(bound.bundle)
-                for flowset in bound.bundle.manifest["flowsets"]:
-                    for flow in flowset["flows"]:
-                        if flow["name"] == watchdog:
-                            self._decisions = flow.get("decisions", {})
-        if name in self._decisions:
-            assert self._decision_host is not None
-            return self._decision_host.call(self._decisions[name], *facts)
-        return packaged_decision(name, *facts)
+        self._policy = work.service.bound.efficacy_policy
 
     @property
     def job(self) -> str:
@@ -214,23 +196,19 @@ class Watchdog:
             activity.finished_at or activity.started_at for activity in activities if activity.task in scoped_ids
         )
         since = max(observed)
-        if now - since < PRIORITY_LAPSE or not any(
-            row.task not in scoped_ids and _when(row.created_at) > since for row in tasks
-        ):
-            return None
-        return {
-            "name": "priority_stall",
-            "target": f"{name}, #{stranded}" if stranded else name,
-            "detail": (
-                f"{name} has {len(debt[name])} rows and has gone {(now - since).total_seconds() / 3600:.1f} h "
-                "without a row reduction, a pending task, or a mergeable PR in CI while other work started."
-            ),
-            "recommendation": (
-                f"Assign a restack or CI attribution task for #{stranded} on {name}, or close it if obsolete."
-                if stranded
-                else f"Assign a task to retire the next row in {name}."
-            ),
-        }
+        return self._policy.decide(
+            "priority_stall",
+            {
+                "ledger": name,
+                "rows": len(debt[name]),
+                "stranded": stranded,
+                "lapsed": now - since >= PRIORITY_LAPSE,
+                "other_work_started": any(
+                    row.task not in scoped_ids and _when(row.created_at) > since for row in tasks
+                ),
+                "elapsed_hours": f"{(now - since).total_seconds() / 3600:.1f}",
+            },
+        )
 
     def gather(self, now: datetime, *, starved_since: datetime | None = None) -> Scorecard:
         work, job = self.work, self.job
@@ -304,7 +282,7 @@ class Watchdog:
             unaccounted_rows=sum(unaccounted_ledgers.values()),
             unaccounted_ledgers=unaccounted_ledgers,
             last_grade=goal_row.grade if goal_row else "",
-            decide=self._decide,
+            decide=self._policy.decide,
         )
         if alarm := self._priority_stall(now, tasks, held, activities, retirements, refs):
             card.alarms.append(alarm)
@@ -318,7 +296,7 @@ class Watchdog:
             (_when(last.starved_since) or _when(last.at)) if last and json.loads(last.card)["starved"] else None
         )
         card = self.gather(now, starved_since=starved_since)
-        seconds = self._decide("cooldown_seconds")
+        seconds = self._policy.decide("cooldown_seconds")
         if type(seconds) is not int or not 0 <= seconds <= 86400:
             raise ValueError("watchdog cooldown must return seconds between zero and one day")
         recent = set()
@@ -326,7 +304,9 @@ class Watchdog:
         for row in q.recent_woken_efficacy_keys(watch_id=self.job, after=after).fetchall():
             if row.alarm_key.startswith("["):  # Samples before cause-based deduplication used a different key.
                 recent.update(json.loads(row.alarm_key))
-        decided = self._decide("wake", card.as_dict(), sorted(recent))
+        decided = self._policy.wake(
+            card.as_dict(), sorted(recent), has_auditor=bool(self.work.config.watchdog_authority)
+        )
         card.alarms = decided["alarms"]
         key = json.dumps(decided["keys"], separators=(",", ":")) if decided["keys"] else ""
         fresh = decided["fresh"]
@@ -343,7 +323,7 @@ class Watchdog:
         return Sample(card=card, wake=wake, key=key, fresh=fresh)
 
     def initial_severity(self, alarms: list[dict[str, str]], has_auditor: bool) -> str:
-        return self._decide("initial_severity", alarms, has_auditor)
+        return self._policy.decide("initial_severity", alarms, has_auditor)
 
     # -- the dossier ---------------------------------------------------------------------------
 

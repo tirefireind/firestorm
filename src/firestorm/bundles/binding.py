@@ -33,6 +33,8 @@ from firestorm.watch.source_binding import bind_event_source as bind_event_sourc
 # This reserved machine name opts the catch_up slot into the phased host protocol.
 CATCH_UP_V2 = "catch_up_v2"
 
+_SAMPLING_REF = "watchdog_ref"
+
 
 def is_template(target: dict[str, Any]) -> bool:
     return target.get("template", target_binding(target).template)
@@ -478,12 +480,14 @@ def job_binding(
         mounts.extend(tasks.get("mounts") or [])
     rebase_target = (attributes.get("rebase_ref") or {}).get("ref")
     rebase = found.targets.get(rebase_target, {}).get("attr", {})
+    sampling_target = found.targets.get((attributes.get(_SAMPLING_REF) or {}).get("ref"), {})
     return {
         "manifest_id": found.manifest_id,
         "resolved": found,
         "target": found.target,
         "bundle": found.bundle,
         "targets": found.targets,
+        "efficacy_decisions": sampling_target.get("decisions", {}),
         "workflow": attributes.get("workflow")
         or (found.target.get("implementation") if not adapter(found.target) else None),
         "roles": bound,
@@ -557,7 +561,7 @@ def _overlay_repair(config: WatchConfig, attributes: dict[str, Any], linked: Any
 
 
 def _overlay_coordinate(config: WatchConfig, attributes: dict[str, Any], linked: Any) -> WatchConfig:
-    tasks, watchdog = linked("minion_ref"), linked("watchdog_ref")
+    tasks, watchdog = linked("minion_ref"), linked(_SAMPLING_REF)
     config = _mend_settings(config, tasks)
     allocation = attributes["allocation"]
     buckets = {"supervisor" if key == "prime" else key: value for key, value in allocation["buckets"].items()}

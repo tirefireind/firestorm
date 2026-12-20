@@ -19,28 +19,56 @@ its bounded auditor only when an alarm trips. Each alarm is a failure seen in a 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import Any
 
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import FlowHost, record
 from firestorm.bundles.stormfile import DEFS
 
-_WATCHDOG = "@firestorm//defs:watchdog.star"
+_RULES = "@firestorm//defs:watchdog.star"
+
+
+class SamplingPolicy:
+    """One immutable sampling binding, with slot-local defaults for older manifests."""
+
+    def __init__(self, bundle: Bundle | None = None, decisions: Mapping[str, dict[str, str]] | None = None) -> None:
+        self._bundle = bundle
+        self._decisions = dict(decisions or {})
+
+    @cached_property
+    def _host(self) -> FlowHost:
+        assert self._bundle is not None
+        return FlowHost(self._bundle)
+
+    def _binding(self, name: str) -> tuple[SamplingPolicy, dict[str, str]]:
+        if ref := self._decisions.get(name):
+            return self, ref
+        return _installed_policy(), {"kind": "graph_ref", "label": _RULES, "name": name}
+
+    def decide(self, name: str, *facts: Any) -> Any:
+        policy, ref = self._binding(name)
+        return policy._host.call(ref, *facts)
+
+    def wake(self, card: dict[str, Any], recent: list[str], *, has_auditor: bool) -> dict[str, Any]:
+        policy, ref = self._binding("wake")
+        result, path = policy._host.evaluate(ref, card, recent)
+        if has_auditor and result["fresh"] and path:
+            # Resolve the requested handoff before persisting a woke receipt. A graph
+            # cannot launch a session; the host still queues and admits the auditor.
+            policy._host.graph(ref).resolve_handoff(path[-1], "audit", "spawn_actor")
+        return result
 
 
 @lru_cache(maxsize=1)
-def _packaged_watchdog() -> FlowHost:
+def _installed_policy() -> SamplingPolicy:
     source = DEFS.joinpath("watchdog.star").read_text()
     key = digest(source)
-    return FlowHost(Bundle({"modules": {_WATCHDOG: key}}, {key: source}))
+    return SamplingPolicy(Bundle({"modules": {_RULES: key}}, {key: source}))
 
-
-def packaged_decision(name: str, *facts: Any) -> Any:
-    return _packaged_watchdog().call({"kind": "function", "label": _WATCHDOG, "name": name}, *facts)
 
 #: Task outcomes that land nothing.
 DRY = ("no_fix", "no_change")
@@ -153,7 +181,7 @@ def scorecard(
     unaccounted_rows: int = 0,
     unaccounted_ledgers: dict[str, int] | None = None,
     last_grade: str = "",
-    decide: Callable[..., dict[str, Any]] = packaged_decision,
+    decide: Callable[..., dict[str, Any]] | None = None,
 ) -> Scorecard:
     """The scorecard since the last merge (or the window's start), and the alarms it trips. A
     starvation already seen at `starved_since` alarms once it has lasted past the lapse."""
@@ -233,4 +261,4 @@ def scorecard(
         starved_seconds=(now - starved_since).total_seconds() if starved_since is not None else -1,
         starved_display=f"{starved_since:%H:%M}" if starved_since is not None else "",
     )
-    return Scorecard(**decide("score", evidence))
+    return Scorecard(**(decide or _installed_policy().decide)("score", evidence))
