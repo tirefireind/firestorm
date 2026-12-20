@@ -118,9 +118,17 @@ def test_label_store(state):
         reopened.db.close()
 
 
-def test_labels_rest_api_and_session_view(state, monkeypatch):
-    _, store = state
-    monkeypatch.setattr(app_module, "runtime", SimpleNamespace(store=store), raising=False)
+@pytest.fixture
+def console_runtime(state, monkeypatch):
+    path, _ = state
+    monkeypatch.setenv("FIRESTORM_STATE", str(path))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    yield runtime
+    runtime.store.db.close()
+
+
+def test_labels_rest_api_and_session_view(console_runtime):
     with TestClient(Starlette(routes=app_module.app.routes)) as client:
         payload = {"subject_kind": "session", "subject_ref": "critic", "namespace": "topic", "label": "ci"}
         made = client.post("/api/labels", json={**payload, "metadata": {"issue": 6}})
@@ -151,9 +159,9 @@ def test_labels_rest_api_and_session_view(state, monkeypatch):
         assert 'value="review" data-kind="review_submission"' in page.text
 
 
-def test_local_finding_label_infers_session_and_evaluates(state, monkeypatch, capsys):
-    path, store = state
-    monkeypatch.setattr(app_module, "runtime", SimpleNamespace(store=store), raising=False)
+def test_local_finding_label_infers_session_and_evaluates(console_runtime, capsys):
+    store = console_runtime.store
+    path = store.path
     payload = {
         "subject_kind": "review_finding",
         "subject_ref": "review#finding-1",
@@ -196,8 +204,8 @@ def test_local_finding_label_infers_session_and_evaluates(state, monkeypatch, ca
     assert {item["ref"] for item in report["items"]} == {"review#finding-1", "external"}
 
 
-def test_acceptance_review_transcript_has_review_subject_but_no_findings(state, monkeypatch):
-    _, store = state
+def test_acceptance_review_transcript_has_review_subject_but_no_findings(console_runtime):
+    store = console_runtime.store
     store.register_activation(
         activation_id="acceptance",
         job_id="job",
@@ -223,7 +231,6 @@ def test_acceptance_review_transcript_has_review_subject_but_no_findings(state, 
         report=report,
     )
     store.set_session_status("acceptance", "archived")
-    monkeypatch.setattr(app_module, "runtime", SimpleNamespace(store=store), raising=False)
     with TestClient(Starlette(routes=app_module.app.routes)) as client:
         page = client.get("/sessions/acceptance?embed=1")
         assert page.status_code == 200

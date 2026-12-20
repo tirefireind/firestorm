@@ -55,3 +55,76 @@ ORDER BY segment_id;
 -- name: close-activation-transcript-slice!
 UPDATE activation_transcript_slice SET end_offset = :end_offset
 WHERE activation_id = :activation_id AND segment_id = :segment_id AND end_offset IS NULL;
+-- name: migration_running_runner_discovery#
+CREATE INDEX agent_session_running_discovery ON agent_session (id)
+WHERE status = 'running';
+
+-- name: running-runner-sessions
+SELECT id FROM agent_session
+WHERE status = 'running';
+
+-- name: transcript-segment-by-path?
+SELECT * FROM transcript_segment
+WHERE harness = 'pi' AND path = :path;
+
+-- name: native-transcript-slices
+SELECT
+    s.*,
+    a.activation_id,
+    a.start_offset,
+    a.end_offset,
+    r.job_id
+FROM activation_transcript_slice AS a
+INNER JOIN transcript_segment AS s ON a.segment_id = s.segment_id
+INNER JOIN agent_session AS r ON a.activation_id = r.id
+WHERE a.activation_id IN (SELECT value FROM json_each(:session_ids))
+ORDER BY r.started_at DESC, r.rowid DESC, a.start_offset DESC, s.segment_id DESC;
+
+-- name: native-transcript-ready?
+SELECT body FROM event
+WHERE
+    session_id = :session_id AND kind = 'runner_ready'
+    AND json_type(body, '$.transcript') = 'object'
+ORDER BY seq ASC LIMIT 1;
+
+-- name: close-previous-transcript-slices!
+UPDATE activation_transcript_slice
+SET end_offset = :start_offset
+WHERE
+    segment_id = :segment_id AND end_offset IS NULL AND start_offset <= :start_offset
+    AND activation_id IN (
+        SELECT prior.id
+        FROM agent_session AS prior
+        WHERE prior.rowid < (
+            SELECT head.rowid FROM agent_session AS head
+            WHERE head.id = :activation_id
+        )
+    );
+
+-- name: reopen-transcript-slice!
+-- Same-activation process recovery must retain its original lower bound.
+UPDATE activation_transcript_slice AS a
+SET
+    end_offset = (
+        SELECT MIN(next.start_offset) FROM activation_transcript_slice AS next
+        INNER JOIN agent_session AS r ON next.activation_id = r.id
+        WHERE
+            next.segment_id = a.segment_id AND next.start_offset >= a.start_offset
+            AND r.rowid > (
+                SELECT rowid FROM agent_session
+                WHERE id = :activation_id
+            )
+    )
+WHERE activation_id = :activation_id AND segment_id = :segment_id;
+
+-- name: finish-native-transcript-slice!
+UPDATE activation_transcript_slice SET end_offset = :end_offset
+WHERE activation_id = :activation_id AND end_offset IS NULL AND start_offset <= :end_offset;
+
+-- name: native-transcript-last-lifecycle?
+SELECT
+    kind,
+    body
+FROM event
+WHERE session_id = :session_id AND kind IN ('runner_ready', 'runner_stopped')
+ORDER BY seq DESC LIMIT 1;

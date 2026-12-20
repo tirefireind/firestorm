@@ -21,11 +21,12 @@ import asyncio
 import json
 import os
 import sqlite3
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any
 
 from anyio import CapacityLimiter, to_thread
 from firestorm._watch_queries import Queries as WatchQueries
@@ -39,6 +40,7 @@ from firestorm.connections import read_only
 from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.mailbox_view import snapshots as mailbox_snapshots
 from firestorm.plugins.forgejo import Forgejo, ForgejoError
+from firestorm.session_transcript import native_mcp_page, native_slices
 from firestorm.statechart import StateChart
 from firestorm.store import watched
 from firestorm.watch import commands, duty_records
@@ -216,6 +218,46 @@ def _forge_pull(config: WatchConfig, number: int, reader: Forgejo | None = None)
     except (ForgejoError, ValueError, KeyError, TypeError):
         pass
     return result
+
+
+def _native_transcript_item(event: dict[str, Any], maximum: int) -> dict[str, Any]:
+    kind = event["type"]
+    item = {"seq": event["seq"], "at": event.get("recorded_at"), "kind": kind}
+    if kind == "message_end":
+        message = event["message"]
+        content = message.get("content", "")
+        parts = content if isinstance(content, list) else []
+        text = (
+            content
+            if isinstance(content, str)
+            else "".join(
+                str(part.get("text", "")) for part in parts if isinstance(part, dict) and part.get("type") == "text"
+            )
+        )
+        role = message.get("role")
+        if role == "assistant":
+            calls = [
+                {"tool": part.get("name"), "arguments": _clip(part.get("arguments", {}), maximum)}
+                for part in parts
+                if isinstance(part, dict) and part.get("type") == "toolCall"
+            ]
+            item.update(kind="agent", text=_clip(text, maximum), tool_calls=calls)
+            if message.get("stopReason") == "error":
+                item["model_error"] = True
+        elif role == "toolResult":
+            item.update(
+                kind="tool_result",
+                tool=message.get("toolName"),
+                failed=bool(message.get("isError")),
+                output=_clip(text, maximum),
+            )
+        else:
+            item.update(kind=role or kind, text=_clip(text, maximum))
+    elif kind == "firestorm_notice":
+        item["text"] = _clip(event["message"], maximum)
+    elif "summary" in event:
+        item["summary"] = _clip(event["summary"], maximum)
+    return item
 
 
 def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
@@ -626,12 +668,29 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         }
 
     @mcp.tool()
-    def transcript(session_id: str, after: int = 0, limit: int = 30, max_chars: int = 1200) -> dict:
-        """What a session was told, what its agent said and which tools it called with
-        what result, oldest first. Long text is clipped to `max_chars` per item. Pass
-        the returned `next_after` as `after` to continue; `more` says whether to."""
+    async def transcript(session_id: str, after: int | str | None = 0, limit: int = 30, max_chars: int = 1200) -> dict:
+        """Messages and tool calls/results, oldest first. Null `after` reads the latest page.
+        Pass `next_after` back as `after` to continue. Text is clipped to `max_chars` per item."""
         session_row(session_id)
         limit, max_chars = max(1, min(limit, 100)), max(100, min(max_chars, 20000))
+        current = runtime()
+        store = current.store
+        if prepare := getattr(current, "prepare_transcript", None):
+            prepare([session_id])
+        if slices := native_slices(store, [session_id]):
+            slice_ = slices[0]
+            page = await asyncio.to_thread(native_mcp_page, slice_, after, limit)
+            items = [_native_transcript_item(event, max_chars) for event in page["items"]]
+            return {
+                "session_id": session_id,
+                "items": items,
+                "more": page["more"],
+                "next_after": slice_.key(page["after"]),
+            }
+        if after is None:
+            after = store.recent_transcript_cursor(session_id, limit)
+        if not isinstance(after, int):
+            raise ValueError("a legacy transcript requires an integer cursor")
         # Bodies run to megabytes (a tool's output, a whole conversation): the query cuts them.
         rows = [
             asdict(row)

@@ -55,8 +55,22 @@ SELECT
     job_id,
     session_id,
     kind,
-    length(CAST(body AS BLOB)) AS body_bytes,
-    CASE WHEN length(CAST(body AS BLOB)) <= 65536 THEN body ELSE substr(body, 1, 512) END AS body_preview,
+    created_at,
+    CASE WHEN
+        kind IN ('tool_execution_start', 'tool_execution_end', 'activation_prompt', 'owner_message')
+        AND session_id IN (SELECT value FROM json_each(:native_sessions)) THEN 0
+    ELSE length(CAST(body AS BLOB)) END AS body_bytes,
+    CASE WHEN
+        kind IN ('tool_execution_start', 'tool_execution_end', 'activation_prompt', 'owner_message')
+        AND session_id IN (SELECT value FROM json_each(:native_sessions))
+        THEN
+            json_object(
+                'type', kind, 'recorded_at', json_extract(body, '$.recorded_at'),
+                'command_id', json_extract(body, '$.command_id'), 'toolCallId', json_extract(body, '$.toolCallId'),
+                'toolName', json_extract(body, '$.toolName'), 'isError', json_extract(body, '$.isError'),
+                'native_summary', 1
+            )
+    WHEN length(CAST(body AS BLOB)) <= 65536 THEN body ELSE substr(body, 1, 512) END AS body_preview,
     json_extract(body, '$.toolCallId') AS tool_call_id,
     json_extract(body, '$.toolName') AS tool_name
 FROM event INDEXED BY event_by_session
@@ -64,6 +78,10 @@ WHERE
     session_id IN (SELECT value FROM json_each(:session_ids))
     AND kind NOT IN ('message_update', 'tool_execution_update')
     AND seq BETWEEN :oldest AND :newest
+    AND (
+        kind NOT IN ('message_start', 'message_end', 'firestorm_notice', 'firestorm_notice_echo')
+        OR session_id NOT IN (SELECT value FROM json_each(:native_sessions))
+    )
 ORDER BY seq DESC;
 
 -- name: pending-tool-calls
