@@ -1,94 +1,13 @@
-"""Render applied targets, reference edges and effects in executable flow entrypoints."""
+"""Render declared applied topology as text and DOT, without inspecting policy bodies."""
 
 from __future__ import annotations
 
-import ast
-from itertools import pairwise
 from typing import Any
 
-from firestorm.bundles.binding import adapter, applied_chart, is_template
-from firestorm.bundles.stormfile import function_parts
+from firestorm.bundles.binding import adapter, is_template
+from firestorm.bundles.manifest import Bundle
+from firestorm.bundles.topology import AppliedTarget, AppliedTopology, analyze_bundle, path_name
 from firestorm.watch.config import DEFAULT_MERGE_MODE
-
-_OUTCOMES = {"done", "escalate", "refuse", "close"}
-
-
-def _detail(call: ast.Call, method: str) -> str:
-    """What a step is about: its actor, the condition it waits on, or the ref it calls."""
-    actor = next((kw.value for kw in call.keywords if kw.arg == "actor"), None)
-    if isinstance(actor, ast.Attribute):
-        return actor.attr
-    if method == "first":
-        return ", ".join(
-            arg.func.attr for arg in call.args if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute)
-        )
-    if call.args:
-        first = call.args[0]
-        if isinstance(first, ast.Call) and isinstance(first.func, ast.Attribute):
-            return first.func.attr
-        if isinstance(first, ast.Attribute) and isinstance(first.value, ast.Attribute) and first.value.attr == "attr":
-            return first.attr
-    return ""
-
-
-def _steps(function: ast.FunctionDef) -> list[str]:
-    """The steps an implementation takes, in source order, without its nested tool functions; a
-    repeated step is placed where it last appears, so a loop reads in the order it ends."""
-    found: list[str] = []
-
-    def visit(tree: ast.AST) -> None:
-        if isinstance(tree, (ast.FunctionDef, ast.Lambda)) and tree is not function:
-            return
-        if isinstance(tree, ast.Call) and isinstance(tree.func, ast.Attribute):
-            method, base = tree.func.attr, tree.func.value
-            through_actions = isinstance(base, ast.Attribute) and base.attr == "actions"
-            on_item = (
-                isinstance(base, ast.Attribute) and base.attr == "item" and method == "post"
-            )
-            if (through_actions and method not in _OUTCOMES) or on_item:
-                for argument in [*tree.args, *(kw.value for kw in tree.keywords)]:
-                    visit(argument)  # a step's arguments are evaluated before it
-                detail = _detail(tree, method)
-                found.append(f"{method}({detail})" if detail else method)
-                return
-        for child in ast.iter_child_nodes(tree):
-            visit(child)
-
-    for stmt in function.body:
-        visit(stmt)
-    ordered: list[str] = []
-    for step in reversed(found):
-        if step not in ordered:
-            ordered.append(step)
-    return ordered[::-1]
-
-
-def effect_calls(bundle: Any) -> dict[str, list[str]]:
-    """Find effect call sites in each target's executable entrypoint."""
-    sites: dict[str, list[str]] = {}
-    targets, _ = _flowset(bundle)
-    for name, target in targets.items():
-        entry = target["attr"].get("workflow") or (target.get("implementation") if not adapter(target) else None)
-        if not entry:
-            continue
-        label, function = function_parts(entry, legacy=True)
-        layer = bundle.manifest["modules"].get(label)
-        if layer:
-            tree = ast.parse(bundle.layers[layer], filename=label)
-            for stmt in tree.body:
-                if isinstance(stmt, ast.FunctionDef) and stmt.name == function:
-                    sites[name] = _steps(stmt)
-                    break
-    return sites
-
-
-def chart_summary(chart: Any) -> str:
-    """One-line truthful summary of a StateChart's states, initial, exits and transitions."""
-    exits = sorted(s for s, k in getattr(chart, "state_kinds", {}).items() if k in ("terminal", "escalated"))
-    init = f", initial={chart.initial}" if getattr(chart, "initial", None) else ""
-    tail = f", exits={','.join(exits)}" if exits else ""
-    edge_count = len(getattr(chart, "edges", None) or chart.transitions)
-    return f"{chart.name}: {len(chart.states)} states, {edge_count} transitions{init}{tail}"
 
 
 def _every(seconds: int) -> str:
@@ -100,14 +19,6 @@ def _every(seconds: int) -> str:
 
 def _model(actor: dict[str, Any]) -> str:
     return f"{actor['name']} ({actor['model']['provider']}/{actor['model']['model']})"
-
-
-def _refs(target: dict[str, Any]) -> list[tuple[str, str]]:
-    return [
-        (name, value["ref"])
-        for name, value in target["attr"].items()
-        if isinstance(value, dict) and set(value) == {"ref"}
-    ]
 
 
 def _summary(target: dict[str, Any]) -> str:
@@ -125,6 +36,11 @@ def _summary(target: dict[str, Any]) -> str:
 
 
 def _triggered_by(item: dict[str, Any]) -> list[str]:
+    source = item["source"]
+    if not item["on"]:
+        if source["kind"] == "timer":
+            return [f"timer every {_every(source['every']['seconds'])}"]
+        return [f"{source['kind']} {source.get('path', source.get('name', ''))}".rstrip()]
     return [
         f"timer every {_every(on['every']['seconds'])}"
         if on["kind"] == "timer"
@@ -133,7 +49,8 @@ def _triggered_by(item: dict[str, Any]) -> list[str]:
     ]
 
 
-def _details(target: dict[str, Any], triggers: list[dict[str, Any]]) -> list[str]:
+def _details(item: AppliedTarget) -> list[str]:
+    target = item.declaration
     attr, lines = target["attr"], []
     if adapter(target) == "mend":
         # An empty prefix is a template's: each storm invoked from it branches under its own name.
@@ -144,26 +61,11 @@ def _details(target: dict[str, Any], triggers: list[dict[str, Any]]) -> list[str
         )
     elif adapter(target) == "review":
         critic = attr.get("critic")
-        method = _model(critic) if critic and not attr.get("workflow") else "Starlark review flow"
+        method = _model(critic) if critic and not attr.get("workflow") else "Starlark review rule"
         lines.append(f"review: {method}; posts as {attr['identity']['login']}")
-    decisions = target.get("decisions", {})
-    if decisions:
-        lines.append("decisions: " + ", ".join(function_parts(spec)[1] for spec in decisions.values()))
-    on = [line for item in triggers if item["target"] == target["name"] for line in _triggered_by(item)]
-    if on:
+    if on := [line for trigger in item.triggers for line in _triggered_by(trigger)]:
         lines.append(f"triggered by: {'; '.join(on)}")
-    refs = _refs(target)
-    if refs:
-        lines.append("refers to: " + ", ".join(f"{name} → {ref}" for name, ref in refs))
     return lines
-
-
-def _flowset(bundle: Any) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    targets, triggers = {}, []
-    for flowset in bundle.manifest["flowsets"]:
-        targets.update({flow["name"]: flow for flow in flowset["flows"]})
-        triggers.extend(flowset["triggers"])
-    return targets, triggers
 
 
 def _header(target: dict[str, Any]) -> list[str]:
@@ -187,39 +89,71 @@ def _header(target: dict[str, Any]) -> list[str]:
     return [f"{target['name']} ({target['rule']})" + (f": {summary}" if summary else "")]
 
 
-def render_ascii(bundle: Any, name: str | None = None) -> str:
-    """The self-graph as text for an agent to read: a prime and every target it refers to, or every
-    flow of the bundle from its roots, then the effect call sites of executable flows."""
-    targets, triggers = _flowset(bundle)
-    referred = {ref for target in targets.values() for _, ref in _refs(target)}
-    roots = [targets[name]] if name else [target for target in targets.values() if target["name"] not in referred]
-    blocks, shown = [], []
-    for root in roots:
-        lines = _header(root)
-        if not is_template(root):
-            lines += [f"  {line}" for line in _details(root, triggers) if not line.startswith("refers to")]
-        shown.append(root["name"])
-        refs = _refs(root)
-        for index, (field_name, ref) in enumerate(refs):
-            child, last = targets[ref], index == len(refs) - 1
-            summary = _summary(child)
-            lines.append(
-                f"  {'└─' if last else '├─'} {field_name} → {ref} ({child['rule']})"
-                + (f": {summary}" if summary else "")
-            )
-            lines += [f"  {'     ' if last else '│    '}{line}" for line in _details(child, triggers)]
-            if ref not in shown:
-                shown.append(ref)
-        blocks.append("\n".join(lines))
-    steps = effect_calls(bundle)
-    table = [
-        f"  {name}: {', '.join(steps[name])}"
-        for name in shown
-        if steps.get(name)
-    ]
-    effects = "\n\nFlow effect calls:\n" + "\n".join(table) if table else ""
-    return "\n\n".join(blocks) + effects + "\n"
+def _link_name(path: tuple[str | int, ...]) -> str:
+    return path_name(path[1:])  # target refs are in attr
 
+
+def render_ascii(bundle: Bundle, name: str | None = None, *, topology: AppliedTopology | None = None) -> str:
+    """Read out the selected target and its named refs, or every applied target."""
+    topology = topology if topology is not None else analyze_bundle(bundle)
+    targets = topology.reaches(name) if name is not None else topology.targets
+    referred = {ref for item in targets.values() for _, ref in item.links}
+    roots = [name] if name else [key for key in targets if key not in referred]
+    shown: set[str] = set()
+
+    def children(item: AppliedTarget, indent: str, reserved: set[str]) -> list[str]:
+        lines = []
+        for index, (path, ref) in enumerate(item.links):
+            child, last = targets.get(ref), index == len(item.links) - 1
+            prefix = indent + ("└─" if last else "├─")
+            link = f"{prefix} {_link_name(path)} → {ref}"
+            if child is None or ref in shown or ref in reserved:
+                lines.append(link + (" (not applied)" if child is None else ""))
+                continue
+            shown.add(ref)
+            summary = _summary(child.declaration)
+            lines.append(f"{link} ({child.declaration['rule']})" + (f": {summary}" if summary else ""))
+            child_indent = indent + ("     " if last else "│    ")
+            lines.extend(child_indent + line for line in _details(child))
+            lines.extend(children(child, child_indent, reserved | {name for _, name in item.links}))
+        return lines
+
+    blocks = []
+    for key in dict.fromkeys([*roots, *targets]):  # Include unattached targets and ref cycles.
+        if key in shown or key not in targets:
+            continue
+        shown.add(key)
+        target = targets[key]
+        blocks.append(
+            "\n".join(
+                [
+                    *_header(target.declaration),
+                    *(f"  {line}" for line in _details(target)),
+                    *children(target, "  ", set()),
+                ]
+            )
+        )
+    policy = ["Declared policy topology (runtime grants, leases, sandbox and outcomes unknown):"]
+    for key, target in targets.items():
+        if target.unknown:
+            policy.append(f"  {key}: {target.unknown}")
+        for slot in target.slots:
+            prefix = f"  {key}.{path_name(slot.path)} [{slot.label} {slot.symbol}]"
+            if slot.graph is None:
+                policy.append(f"{prefix}: unknown — {slot.unknown}")
+                continue
+            graph = slot.graph
+            policy.append(f"{prefix}: entries {', '.join(graph.entries)}; {len(graph.analysis.states)} reachable nodes")
+            for handoff in sorted(graph.analysis.handoffs):
+                requirement = graph.analysis.effects[handoff.effect]
+                signature = requirement.signature
+                needs = f"{requirement.plugin}; grant {signature.grant}"
+                if signature.lease:
+                    needs += f"; lease {signature.lease}"
+                if signature.filesystems:
+                    needs += f"; filesystem {', '.join(sorted(signature.filesystems))}"
+                policy.append(f"    possible {handoff.source}.{handoff.action} → {handoff.effect} ({needs})")
+    return "\n\n".join([*blocks, "\n".join(policy)]) + "\n"
 
 
 def _quote(text: str) -> str:
@@ -232,17 +166,16 @@ def portrait(dot: str) -> str:
     return dot.replace("  rankdir=LR;", "  rankdir=TB;", 1)
 
 
-def render_dot(bundle: Any, name: str | None = None) -> str:
+def render_dot(bundle: Bundle, name: str | None = None) -> str:
     return graph_document(bundle, name)["dot"]
 
 
-def graph_document(bundle: Any, name: str | None = None) -> dict[str, Any]:
-    """Draw DOT and describe the exact same nodes and edges for the console inspector."""
-    targets, triggers = _flowset(bundle)
-    if name:
-        keep = {name, *(ref for _, ref in _refs(targets[name]))}
-        targets = {key: value for key, value in targets.items() if key in keep}
-    steps = effect_calls(bundle)
+def graph_document(
+    bundle: Bundle, name: str | None = None, *, topology: AppliedTopology | None = None
+) -> dict[str, Any]:
+    """Draw DOT and describe the exact same declared nodes and edges for the inspector."""
+    topology = topology if topology is not None else analyze_bundle(bundle)
+    targets = topology.reaches(name) if name else topology.targets
     lines = ["digraph firestorm {", "  rankdir=TB;", '  node [fontname="Helvetica"];']
     nodes: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, str]] = []
@@ -255,47 +188,58 @@ def graph_document(bundle: Any, name: str | None = None) -> dict[str, Any]:
         edges.append({"from": source, "to": dest, "kind": kind, "label": label})
         lines.append(f"  {_quote(source)} -> {_quote(dest)}{attrs};")
 
-    scopes = {
-        ref: scope
-        for field, ref in _refs(targets[name])
-        if (scope := {"minion_ref": "mend", "review_ref": "review", "rebase_ref": "rebase",
-                      "watchdog_ref": "watchdog"}.get(field))
-    } if name else {}
-    for key, target in targets.items():
+    actor_scopes = {"minion_ref": "mend", "review_ref": "review", "rebase_ref": "rebase", "watchdog_ref": "watchdog"}
+    scopes = (
+        {ref: actor_scopes[field] for path, ref in targets[name].links if (field := _link_name(path)) in actor_scopes}
+        if name in targets
+        else {}
+    )
+    for key, item in targets.items():
+        target = item.declaration
         shape = "doubleoctagon" if is_template(target) else "box"
         scope = None if key == name else f"actor:{scopes[key]}" if key in scopes else key
         node(key, target["rule"] + "\n" + key, f"shape={shape}", scope, "target")
-    for key, target in targets.items():
-        for field_name, ref in _refs(target):
+    for key, item in targets.items():
+        for path, ref in item.links:
             if ref in targets:
-                edge(key, ref, "reference", f" [label={_quote(field_name)}]", field_name)
-    for item in triggers:
-        if item["target"] in targets:
-            trigger = f"trigger:{item['target']}"
-            node(trigger, "\n".join(_triggered_by(item)), "shape=ellipse", trigger, "trigger")
-            edge(trigger, item["target"], "trigger")
-    if name and (turn := targets[name].get("decisions", {}).get("turn")):
-        chart = applied_chart(bundle, turn)
-        prefix = name + ":policy:"
-        lines += [f"  subgraph {_quote('cluster_policy:' + name)} {{", f"    label={_quote(chart.name)};"]
-        for state in sorted(chart.states):
-            node(prefix + state, state, "shape=box, style=rounded", f"policy:{chart.name}:{state}", "policy")
-        for source, dest in sorted(chart.edges):
-            edge(prefix + source, prefix + dest, "transition")
-        lines.append("  }")
-        edge(name, prefix + chart.initial, "policy", " [style=dotted]")
-    for key in targets:
-        chain = steps.get(key, [])
-        if not chain:
-            continue
-        step = [f"{key}:step:{index}" for index in range(len(chain))]
-        lines += [f"  subgraph {_quote('cluster_' + key)} {{", f"    label={_quote(key + ' effect calls')};"]
-        for index, label in enumerate(chain):
-            node(step[index], label, "shape=box, style=rounded", "effect:" + label.partition("(")[0], "effect")
-        for source, dest in pairwise(step):
-            edge(source, dest, "sequence")
-        lines.append("  }")
-        for call in step:
-            edge(key, call, "effect", " [style=dotted]")
+                field = _link_name(path)
+                edge(key, ref, "reference", f" [label={_quote(field)}]", field)
+        for index, trigger in enumerate(item.triggers):
+            source = f"trigger:{key}" + (f":{index}" if index else "")
+            node(source, "\n".join(_triggered_by(trigger)), "shape=ellipse", source, "trigger")
+            edge(source, key, "trigger")
+        for index, slot in enumerate(item.slots):
+            prefix = f"{key}:slot:{index}"
+            field = path_name(slot.path)
+            graph = slot.graph
+            if graph is None:
+                node(prefix, f"{field} (unknown)", "shape=box, style=dashed", None, "unknown")
+                edge(key, prefix, "slot", " [style=dotted]", field)
+                continue
+            lines += [f"  subgraph {_quote('cluster:' + prefix)} {{", f"    label={_quote(field + ': ' + graph.name)};"]
+            effects = {handoff.target: handoff.effect for handoff in graph.analysis.handoffs}
+            for state in sorted(graph.analysis.states):
+                effect = effects.get(state)
+                node(
+                    f"{prefix}:{state}",
+                    f"{state} ({effect})" if effect and effect != state else state,
+                    "shape=box, style=rounded",
+                    f"effect:{effect}" if effect else f"policy:{graph.name}:{state}",
+                    "effect" if effect else "policy",
+                )
+            handoff_edges = {(handoff.source, handoff.target) for handoff in graph.analysis.handoffs}
+            for source, dest in sorted(graph.analysis.edges - handoff_edges):
+                edge(f"{prefix}:{source}", f"{prefix}:{dest}", "transition")
+            for handoff in sorted(graph.analysis.handoffs):
+                edge(
+                    f"{prefix}:{handoff.source}",
+                    f"{prefix}:{handoff.target}",
+                    "possible-handoff",
+                    f" [style=dashed, label={_quote(handoff.action)}]",
+                    handoff.action,
+                )
+            lines.append("  }")
+            for entry in graph.entries:
+                edge(key, f"{prefix}:{entry}", "entry", " [style=dotted]", field)
     lines.append("}")
-    return {"dot": "\n".join(lines) + "\n", "nodes": nodes, "edges": edges}
+    return {"dot": "\n".join(lines) + "\n", "nodes": nodes, "edges": edges, "analysis": topology.document(name)}

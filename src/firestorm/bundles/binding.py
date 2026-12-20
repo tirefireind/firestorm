@@ -58,7 +58,7 @@ def active_bundles(instance: Path) -> list[Bundle]:
     return bundles
 
 
-def active_storms(instance: Path) -> Iterator[tuple[Bundle, dict[str, Any]]]:
+def active_storms(instance: Path, *, inspection: bool = False) -> Iterator[tuple[Bundle, dict[str, Any]]]:
     """Yield only each pointer's own storm, not siblings pinned incidentally by its bundle."""
     store = instance / "bundles"
     loaded: dict[str, Bundle | None] = {}
@@ -71,14 +71,24 @@ def active_storms(instance: Path) -> Iterator[tuple[Bundle, dict[str, Any]]]:
             continue
         if manifest_id not in loaded:
             try:
-                loaded[manifest_id] = read(store / manifest_id.removeprefix("sha256:"))
+                loaded[manifest_id] = read(store / manifest_id.removeprefix("sha256:"), allow_missing_layers=inspection)
             except (BundleError, OSError, KeyError, ValueError):
                 loaded[manifest_id] = None
         if (bundle := loaded[manifest_id]) is not None and bundle.manifest_id == manifest_id:
-            for storm in bundle.manifest["flowsets"]:
+            for storm in bundle.deployments:
                 if storm["name"] == pointer.stem:
                     yield bundle, storm
                     break
+
+
+def _inspection_bundles(instance: Path) -> Iterator[tuple[str, Bundle]]:
+    """An inspection view contains only the deployments actively pointing at that exact bundle."""
+    deployments: dict[str, tuple[Bundle, list[dict[str, Any]]]] = {}
+    for bundle, deployment in active_storms(instance, inspection=True):
+        _, applied = deployments.setdefault(bundle.manifest_id, (bundle, []))
+        applied.append(deployment)
+    for pin, (bundle, applied) in deployments.items():
+        yield pin, bundle.deployment_view(applied)
 
 
 @dataclass(frozen=True)
@@ -195,7 +205,7 @@ def apply_param_values(target: dict[str, Any], schemas: dict[str, Any], values: 
 
 def _targets(bundle: Bundle) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     targets, triggers = {}, []
-    for flowset in bundle.manifest["flowsets"]:
+    for flowset in bundle.deployments:
         targets.update({flow["name"]: flow for flow in flowset["flows"]})
         triggers.extend(flowset["triggers"])
     return targets, triggers
@@ -296,6 +306,7 @@ def resolve(
     project_default: bool = False,
     invoke: bool = False,
     overrides: dict[str, Any] | None = None,
+    inspection: bool = False,
 ) -> Resolved | None:
     """The job's target in the instance's applied bundles, or None if none declares it.
 
@@ -303,10 +314,12 @@ def resolve(
     Global templates (where `attr.repo` is None) match when explicitly requested by `template`
     name and bind `project_repo` onto the instantiated flow and its referenced minions.
     `overrides` is the active SQLite snapshot for this job, never a change to an applied bundle.
+    `inspection` selects only the active deployment pointers and permits absent bodies for display.
     """
     wanted = _repo_key(repository)
-    global_match: tuple[Bundle, dict[str, Any], dict[str, dict[str, Any]], list[dict[str, Any]]] | None = None
-    for bundle in active_bundles(instance):
+    global_match: tuple[str, Bundle, dict[str, Any]] | None = None
+    bundles = _inspection_bundles(instance) if inspection else ((b.manifest_id, b) for b in active_bundles(instance))
+    for pin, bundle in bundles:
         targets, triggers = _targets(bundle)
 
         def matches_repo(target: dict[str, Any]) -> bool:
@@ -328,10 +341,8 @@ def resolve(
                 if is_template(target) and capacity:
                     invoked = _instantiate(bundle, target, job_id, title, minions, project_repo=project_repo)
                     targets, triggers = _targets(invoked)
-                    return Resolved(bundle.manifest_id, invoked, targets[job_id], targets, triggers).with_overrides(
-                        overrides
-                    )
-                return Resolved(bundle.manifest_id, bundle, target, targets, triggers).with_overrides(overrides)
+                    return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
+                return Resolved(pin, bundle, target, targets, triggers).with_overrides(overrides)
         primes = [
             candidate
             for candidate in targets.values()
@@ -340,21 +351,21 @@ def resolve(
             and (template is None or candidate["name"] == template)
         ]
         if project_default and primes:
-            return Resolved(bundle.manifest_id, bundle, primes[0], targets, triggers).with_overrides(overrides)
+            return Resolved(pin, bundle, primes[0], targets, triggers).with_overrides(overrides)
         if (invoke or template is not None) and primes:
             invoked = _instantiate(bundle, primes[0], job_id, title, minions, project_repo=project_repo)
             targets, triggers = _targets(invoked)
-            return Resolved(bundle.manifest_id, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
+            return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
         if global_match is None and template is not None and wanted is not None:
             for candidate in targets.values():
                 if is_global_template(candidate) and candidate["name"] == template:
-                    global_match = (bundle, candidate, targets, triggers)
+                    global_match = (pin, bundle, candidate)
                     break
     if global_match is not None:
-        bundle, candidate, _, _ = global_match
+        pin, bundle, candidate = global_match
         invoked = _instantiate(bundle, candidate, job_id, title, minions, project_repo=project_repo)
         targets, triggers = _targets(invoked)
-        return Resolved(bundle.manifest_id, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
+        return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
     return None
 
 

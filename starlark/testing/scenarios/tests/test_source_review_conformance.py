@@ -8,11 +8,12 @@ from firestorm.testing.scenario_log import assert_effects, replay
 
 from firestorm.bundles.binding import applied_chart, trigger_config
 from firestorm.bundles.continuation_replay import DeliveryReplay, MissingDeliveryEvidence
-from firestorm.bundles.manifest import build_stormfile, bundle_loader, read, write
+from firestorm.bundles.manifest import build_stormfile, read, write
 from firestorm.bundles.review_report import validate_report
-from firestorm.bundles.rule_graph import RuleGraph, analyze_target
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import FlowHost, record
 from firestorm.bundles.stormfile import library_loader
+from firestorm.bundles.topology import analyze_bundle
 from firestorm.plugins.protocol import HostAccess
 from firestorm.statechart import StateChart
 from firestorm.watch.review_continuation import STATUS, VERDICTS, ContinuationPolicy
@@ -81,14 +82,17 @@ def source_pin(tmp_path, request):
 
 def test_source_review_rule_reachability_and_lease_ceiling(source_pin):
     bundle, deployment, target = source_pin
-    bindings = {
-        binding.reference[1]: binding
-        for binding in analyze_target(target, deployment["triggers"], bundle_loader(bundle))
-    }
+    applied = analyze_bundle(bundle).targets[target["name"]]
+    bindings = {slot.symbol: slot for slot in applied.slots if slot.graph is not None}
+    assert applied.deployment == deployment["name"]
+    assert [(trigger["source"]["kind"], [on["kind"] for on in trigger["on"]]) for trigger in applied.triggers] == [
+        ("forgejo_pulls", ["timer", "webhook"]),
+    ]
     assert all(ref["kind"] == "graph_ref" for ref in target["decisions"].values())
     assert {ref["name"] for ref in target["decisions"].values()} <= bindings.keys()
     landing = bindings["source_landing"]
-    assert landing.triggers == (("forgejo_pulls", ("timer", "webhook")),)
+    assert landing.path == ("decisions", "landing")
+    assert landing.digest == bundle.manifest["modules"][landing.label]
     assert landing.graph.analysis.edges == {("campaign", "readiness")}
     assert not landing.graph.analysis.effects  # A squash request never receives the protected credential.
     turn = bindings["review_turn"].graph

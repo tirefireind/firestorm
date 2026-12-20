@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import starlark as sl
 
-from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, references
+from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts
 from firestorm.plugins.protocol import Effect, EffectSignature, HostAccess, PluginRegistry
 from firestorm.plugins.registry import PLUGINS
 
@@ -69,6 +69,14 @@ class Requirement:
     signature: EffectSignature
 
 
+@dataclass(frozen=True, order=True)
+class Handoff:
+    source: str
+    action: str
+    target: str
+    effect: str
+
+
 @dataclass(frozen=True)
 class Reachability:
     """May-reach abstraction: all declared successors, without executing policy functions."""
@@ -76,6 +84,7 @@ class Reachability:
     states: frozenset[str]
     edges: frozenset[tuple[str, str]]
     effects: Mapping[str, Requirement]
+    handoffs: frozenset[Handoff] = frozenset()
 
     def check(self, ceiling: HostAccess) -> None:
         for effect, requirement in self.effects.items():
@@ -117,6 +126,7 @@ class RuleGraph:
         visiting: set[str] = set()
         edges: set[tuple[str, str]] = set()
         effects: dict[str, Requirement] = {}
+        handoffs: set[Handoff] = set()
 
         def visit(name: str) -> None:
             if name in visiting:
@@ -160,6 +170,12 @@ class RuleGraph:
                 if node["kind"] == "compute" and not handoff and kind not in (None, "compute"):
                     raise ValueError(f"{self.name}: a compute transition must name another compute node")
                 edges.add((name, child))
+                if handoff:
+                    handoffs.update(
+                        Handoff(name, action, child, self._nodes[child]["effect"])
+                        for action, target in node["handoffs"].items()
+                        if target == child
+                    )
                 visit(child)
             visiting.remove(name)
             visited.add(name)
@@ -170,7 +186,7 @@ class RuleGraph:
             if self._nodes.get(root, {}).get("kind") == "effect":
                 raise ValueError(f"{self.name}: effect {root} cannot be a graph entry")
             visit(root)
-        return Reachability(frozenset(visited), frozenset(edges), effects)
+        return Reachability(frozenset(visited), frozenset(edges), effects, frozenset(handoffs))
 
     def selector_cases(self, name: str) -> frozenset[str]:
         """Return the declared input domain at a node (empty for non-selectors)."""
@@ -221,31 +237,3 @@ class RuleGraph:
         if self._nodes.get(target, {}).get("effect") != expected:
             raise ValueError(f"{self.name}: {node}.{action} does not bind the host's {expected} effect")
         return self._registry.effects[expected]
-
-
-@dataclass(frozen=True)
-class AppliedGraph:
-    target: str
-    reference: tuple[str, str]
-    triggers: tuple[tuple[str, tuple[str, ...]], ...]
-    graph: RuleGraph
-
-
-def analyze_target(
-    target: Mapping[str, Any],
-    triggers: Sequence[dict[str, Any]],
-    loader: Any,
-) -> Iterator[AppliedGraph]:
-    """Join an applied target's ingress edges to the abstract graphs it actually pins."""
-    ingress = tuple(
-        (trigger["source"]["kind"], tuple(event["kind"] for event in trigger["on"]))
-        for trigger in triggers
-        if trigger["target"] == target["name"]
-    )
-    for label, name, kind in sorted(set(references(dict(target)))):
-        if kind == "graph_ref":
-            try:
-                graph = RuleGraph({"kind": kind, "label": label, "name": name}, loader)
-            except (ValueError, sl.StarlarkError) as exc:
-                raise ValueError(f"{target['name']}: {label} {name}: {exc}") from exc
-            yield AppliedGraph(target["name"], (label, name), ingress, graph)
