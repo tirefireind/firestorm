@@ -19,8 +19,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from firestorm.bundles.manifest import BundleError, build_stormfile, install
+from firestorm.bundles.manifest import BundleError, build_stormfile, bundle_loader, install
 from firestorm.bundles.reconcile import reconcile_project_stormfile, reconcile_projects
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.webhooks import WebhookBinding, find_webhook
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.store import Store
@@ -30,12 +31,14 @@ from firestorm.watch.web import watch_routes
 from firestorm.watch.webhook import authorized
 from firestorm.watch.webhook_service import WebhookService
 
-
 # Reads the monorepo itself through Bazel's runfiles, so it has nothing to check
 # in Firestorm's exported repo.
 _MONOREPO = pytest.mark.skipif("TEST_SRCDIR" not in os.environ, reason="needs the monorepo's Bazel runfiles")
 
 FORGE = "https://forge.test"
+FORGEJO_GRAPH = 'storm.graph_ref("//projects/firestorm/defs:forgejo_webhook.star", "receive_forgejo")'
+LOCAL_GRAPH = 'storm.graph_ref(":receive.star", "receive")'
+COROUTINE = 'storm.function(":receive.star", "receive")'
 FLOW = """
 def receive(ctx):
     event = ctx.event
@@ -57,9 +60,9 @@ flow = rule(name = "event-receiver", repo = repo)
 """
 
 
-def _stormfile(project: str, verify: str, env: str, *, on: str = "") -> str:
+def _stormfile(project: str, verify: str, env: str, *, on: str = "", ref: str = COROUTINE) -> str:
     return (
-        TARGET
+        TARGET.replace(COROUTINE, ref)
         + f"""
 hook = source.webhook(name = "notice", path = "/api/webhooks/{project}/notice",
                       secret_ref = storm.env_secret("{env}"), verify = "{verify}")
@@ -97,8 +100,9 @@ def _install(
     secret: str,
     *,
     implementation: str = FLOW,
+    ref: str = COROUTINE,
 ) -> str:
-    _commit_project(root, f"{FORGE}/{project}.git", _stormfile(project, mode, env), implementation)
+    _commit_project(root, f"{FORGE}/{project}.git", _stormfile(project, mode, env, ref=ref), implementation)
     registered = store.add_project(path=str(root), stormfile_path="Stormfile")
     outcome = reconcile_project_stormfile(registered, instance, web_store=store, environ={env: secret})
     assert outcome["status"] == "installed", outcome
@@ -179,41 +183,94 @@ def test_native_forgejo_signatures_commit_one_receipt(tmp_path: Path, monkeypatc
 def test_source_stormfile_binds_forgejo_without_provisioning_the_web_secret(tmp_path: Path) -> None:
     root = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
     bundle = build_stormfile(root / ".firestorm" / "Stormfile")
-    bound, _ = find_webhook(bundle, project="arrdem/source", forge="https://git.tirefireind.us", name="forgejo")
+    bound, target = find_webhook(bundle, project="arrdem/source", forge="https://git.tirefireind.us", name="forgejo")
+    assert target["implementation"]["kind"] == "graph_ref"
     assert (bound.verify, bound.credential) == ("hmac_sha256", "env:FIRESTORM_WEBHOOK_SECRET_ARRDEM_SOURCE")
     with pytest.raises(BundleError, match="no FIRESTORM_AUTHOR_TOKEN"):
         install(bundle, tmp_path, environ={})
     assert install(bundle, tmp_path, environ={"FIRESTORM_AUTHOR_TOKEN": "author", "FIRESTORM_REVIEWER_TOKEN": "review"})
 
 
+@_MONOREPO
+def test_full_stormfile_declares_only_local_ingress_effects() -> None:
+    root = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
+    bundle = build_stormfile(root / "projects/firestorm/storms/full.Stormfile")
+    _, target = find_webhook(bundle, project="example/widget", forge="https://forge.example.com", name="forgejo")
+    graph = RuleGraph(target["implementation"], bundle_loader(bundle))
+    assert graph.analysis.effects.keys() == {"ingress_trigger_watch", "ingress_wake_pr_owner"}
+    assert {req.signature.grant for req in graph.analysis.effects.values()} == {"queue_ingress_hint"}
+
+
+def _stock_stormfile(project: str) -> str:
+    return (
+        _stormfile(project, "hmac_sha256", "HOOK", ref=FORGEJO_GRAPH)
+        .replace('"repo": attr.repo()', '"repo": attr.repo(), "watch": attr.string()')
+        .replace("repo = repo)", 'repo = repo, watch = "review")')
+    )
+
+
 @pytest.mark.parametrize(
-    ("event", "data", "pr", "wake_kind"),
+    ("event", "data", "pr", "wake_kind", "normalized_event"),
     [
-        ("pull_request_approved", {"number": 17}, 17, None),
-        ("pull_request_rejected", {"number": 17}, 17, "changes_requested"),
-        ("pull_request", {"number": 17, "action": "closed", "pull_request": {"merged": True}}, 17, "merged"),
-        ("pull_request", {"number": 17, "action": "closed", "pull_request": {"merged": False}}, 17, "closed"),
-        ("workflow_job_failure", {"run": {"event": "pull_request", "prettyref": "#17"}}, 17, "ci_failure"),
-        ("workflow_run_failure", {"run": {"event": "pull_request", "prettyref": "#17"}}, 17, "ci_failure"),
-        ("action_run_failure", {"run": {"event": "pull_request", "prettyref": "#17"}}, 17, "ci_failure"),
-        ("workflow_run_success", {"run": {"event": "push", "prettyref": "#17"}}, None, None),
-        ("status", {"context": "actions/test", "state": "failure"}, None, "ci_failure"),
-        ("status", {"context": "firestorm/ready", "state": "failure"}, None, "ignore"),
-        ("push", {"repository": {"full_name": "wrong/repo", "html_url": FORGE + "/wrong/repo"}}, None, "ignore"),
+        ("pull_request_approved", {"number": 17}, 17, None, "pull_request_review"),
+        ("pull_request_rejected", {"number": 17}, 17, "changes_requested", "pull_request_review"),
+        (
+            "pull_request",
+            {"number": 17, "action": "closed", "pull_request": {"merged": True}},
+            17,
+            "merged",
+            "pull_request",
+        ),
+        (
+            "pull_request",
+            {"number": 17, "action": "closed", "pull_request": {"merged": False}},
+            17,
+            "closed",
+            "pull_request",
+        ),
+        (
+            "workflow_job_failure",
+            {"run": {"event": "pull_request", "prettyref": "#17"}},
+            17,
+            "ci_failure",
+            "action_run_job",
+        ),
+        (
+            "workflow_run_failure",
+            {"run": {"event": "pull_request", "prettyref": "#17"}},
+            17,
+            "ci_failure",
+            "workflow_run",
+        ),
+        (
+            "action_run_failure",
+            {"run": {"event": "pull_request", "prettyref": "#17"}},
+            17,
+            "ci_failure",
+            "workflow_run",
+        ),
+        ("workflow_run_success", {"run": {"event": "push", "prettyref": "#17"}}, None, None, "workflow_run"),
+        ("status", {"context": "actions/test", "state": "failure"}, None, "ci_failure", "status"),
+        ("check_run", {"check_run": {"pull_requests": [{"number": 1}, {"number": 2}]}}, None, None, "check_run"),
+        ("status", {"context": "firestorm/ready", "state": "failure"}, None, "Firestorm projection", None),
+        (
+            "push",
+            {"repository": {"full_name": "acme/repo", "html_url": "https://other.test/acme/repo"}},
+            None,
+            "signed repository does not match the bound project",
+            None,
+        ),
+        ("ping", {}, None, "unsupported event", None),
     ],
 )
-def test_pinned_forgejo_policy_uses_native_wire_events(tmp_path, monkeypatch, event, data, pr, wake_kind):
+def test_pinned_forgejo_policy_uses_native_wire_events(
+    tmp_path, monkeypatch, event, data, pr, wake_kind, normalized_event
+):
     project, instance = "acme/repo", tmp_path / "instance"
     repo = {"full_name": project, "html_url": f"{FORGE}/{project}"}
     raw = {**data, "run": {**data["run"], "repository": repo}} if "run" in data else {"repository": repo, **data}
-    stormfile = _stormfile(project, "hmac_sha256", "HOOK").replace(
-        'storm.function(":receive.star", "receive")',
-        'storm.function("//projects/firestorm/defs:forgejo_webhook.star", "receive_forgejo")',
-    ).replace('"repo": attr.repo()', '"repo": attr.repo(), "watch": attr.string()').replace(
-        'repo = repo)', 'repo = repo, watch = "review")',
-    )
     root = tmp_path / "checkout"
-    _commit_project(root, f"{FORGE}/{project}.git", stormfile)
+    _commit_project(root, f"{FORGE}/{project}.git", _stock_stormfile(project))
     monkeypatch.delenv("HOOK", raising=False)
     with closing((store := Store(tmp_path / "web.sqlite3")).db):
         registered = store.add_project(path=str(root), stormfile_path="Stormfile")
@@ -237,30 +294,86 @@ def test_pinned_forgejo_policy_uses_native_wire_events(tmp_path, monkeypatch, ev
         service = WebhookService(store, instance)
         assert service.run_once() == [{"ingress_event": receipt.id, "status": "completed"}]
         completion = json.loads(_events(store, project)[0].result_json)
-        if wake_kind == "ignore":
-            assert completion.get("ignored") and not store.take_watch_triggers("review")
+        if normalized_event is None:
+            assert completion == {"ignored": wake_kind}
+            assert not store.take_watch_triggers("review")
             assert not (instance / "dispatch.wake").exists()
         else:
             [trigger] = store.take_watch_triggers("review")
             assert (trigger["source"], trigger["retry"]) == ("ingress:notice", [pr] if pr else [])
-            assert completion["wake"] == wake_kind
+            assert completion == {"event": normalized_event, "pr": pr, "wake": wake_kind}
             assert trigger["reason"] == (f"Verify PR status: {wake_kind}" if wake_kind else "Project webhook")
             assert (instance / "dispatch.wake").is_file()
         assert service.run_once() == []
 
 
-def test_webhook_effects_cannot_escape_project_or_partially_commit(tmp_path, monkeypatch):
+def _hint_graph(compute: str, *, effect: str = "ingress_wake_pr_owner") -> str:
+    return (
+        compute
+        + f"""
+_Dict = storm.provider("dict")
+receive = storm.rule(name = "receive", arguments = [_Dict, _Dict], graph = {{
+    "run": storm.node(plan, _Dict, handoffs = {{"trigger_watch": "trigger", "wake_pr_owner": "wake"}}),
+    "trigger": storm.effect("ingress_trigger_watch"),
+    "wake": storm.effect("{effect}"),
+}})
+"""
+    )
+
+
+@pytest.mark.parametrize("effect", ["spawn_actor", "post"])
+def test_webhook_graph_rejects_actor_and_publication_handoffs_at_build(tmp_path, effect):
+    project = "acme/repo"
+    root = tmp_path / "checkout"
+    _commit_project(
+        root,
+        f"{FORGE}/{project}.git",
+        _stormfile(project, "bearer", "HOOK", ref=LOCAL_GRAPH),
+        _hint_graph('def plan(event, attrs):\n    return {"completion": {}, "hints": []}\n', effect=effect),
+    )
+    repo = {
+        "kind": "git_repo",
+        "name": "repo",
+        "repo": project,
+        "forge": FORGE,
+        "clone": f"{FORGE}/{project}.git",
+        "trusted_ref": "trunk",
+    }
+    with pytest.raises(BundleError, match=f"{effect}: effect requires"):
+        build_stormfile(root / "Stormfile", current_repo=repo)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_webhook_effects_cannot_escape_project_or_partially_commit(tmp_path, monkeypatch, typed):
     instance = tmp_path / "instance"
     monkeypatch.setenv("HOOK", "secret")
     project = "acme/repo"
-    flow = '''
+    flow = """
 def receive(ctx):
     ctx.actions.trigger_watch("same-repo")
     ctx.actions.wake_pr_owner("other-forge", "ci_failure", pr = 17)
     ctx.actions.done({})
-'''
+"""
+    if typed:
+        flow = _hint_graph("""
+def plan(event, attrs):
+    return {"completion": {}, "hints": [
+        {"action": "trigger_watch", "watch": "same-repo", "retry": []},
+        {"action": "wake_pr_owner", "watch": "other-forge", "event_kind": "ci_failure", "pr": 17},
+    ]}
+""")
     with closing((store := Store(tmp_path / "web.sqlite3")).db):
-        _install(tmp_path / "checkout", instance, store, project, "bearer", "HOOK", "secret", implementation=flow)
+        _install(
+            tmp_path / "checkout",
+            instance,
+            store,
+            project,
+            "bearer",
+            "HOOK",
+            "secret",
+            implementation=flow,
+            ref=LOCAL_GRAPH if typed else COROUTINE,
+        )
         for name, forge in (("same-repo", FORGE), ("other-forge", "https://another.test")):
             store.register_bundle_job(name, name, f"forgejo:{project}", project=project, forge=forge)
         with _console(instance, store) as client:
@@ -269,6 +382,62 @@ def receive(ctx):
         assert WebhookService(store, instance).run_once()[0]["status"] == "failed"
         assert "bound project and forge" in _events(store, project)[0].failure
         assert not store.take_watch_triggers("same-repo") and not store.take_watch_triggers("other-forge")
+
+
+def test_graph_receipt_and_hint_commit_together_after_restart(tmp_path, monkeypatch):
+    project = "acme/repo"
+    instance, db_path = tmp_path / "instance", tmp_path / "web.sqlite3"
+    root = tmp_path / "checkout"
+    _commit_project(root, f"{FORGE}/{project}.git", _stock_stormfile(project))
+    monkeypatch.setenv("HOOK", "secret")
+    with closing((store := Store(db_path)).db):
+        registered = store.add_project(path=str(root), stormfile_path="Stormfile")
+        outcome = reconcile_project_stormfile(registered, instance, web_store=store, environ={})
+        assert outcome["status"] == "installed", outcome
+        store.register_bundle_job("review", "Review", f"forgejo:{project}", project=project, forge=FORGE)
+        body = json.dumps(
+            {"repository": {"full_name": project, "html_url": f"{FORGE}/{project}"}, "number": 17}
+        ).encode()
+        headers = {
+            "X-Forgejo-Event": "pull_request_rejected",
+            "X-Forgejo-Signature": hmac.new(b"secret", body, hashlib.sha256).hexdigest(),
+        }
+        with _console(instance, store) as client:
+            accepted = client.post(f"/api/webhooks/{project}/notice", content=body, headers=headers)
+        assert accepted.status_code == 202
+        event_id = accepted.json()["event_id"]
+        (instance / "dispatch.wake").unlink()
+        enqueue = store.wq.insert_watch_trigger
+
+        def interrupted(**kwargs):
+            enqueue(**kwargs)
+            raise sqlite3.OperationalError("interrupted before commit")
+
+        with monkeypatch.context() as m:
+            m.setattr(store.wq, "insert_watch_trigger", interrupted)
+            with pytest.raises(sqlite3.OperationalError, match="interrupted before commit"):
+                WebhookService(store, instance).run_once()
+    with closing((store := Store(db_path, migrate=False)).db):
+        [pending] = _events(store, project)
+        assert (pending.completed_at, pending.result_json, pending.failure) == (None, None, None)
+        assert not store.take_watch_triggers("review")
+        assert not (instance / "dispatch.wake").exists()
+        service = WebhookService(store, instance)
+        assert service.run_once() == [{"ingress_event": event_id, "status": "completed"}]
+        [completed] = _events(store, project)
+        assert completed.manifest_id == outcome["manifest_id"]
+        assert json.loads(completed.result_json) == {
+            "event": "pull_request_review",
+            "pr": 17,
+            "wake": "changes_requested",
+        }
+        assert service.run_once() == []
+        [hint] = store.take_watch_triggers("review")
+        assert (hint["source"], hint["reason"], hint["retry"]) == (
+            "ingress:notice",
+            "Verify PR status: changes_requested",
+            [17],
+        )
 
 
 @pytest.mark.parametrize(

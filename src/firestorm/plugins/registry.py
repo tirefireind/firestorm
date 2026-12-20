@@ -78,6 +78,10 @@ _WATCH = NativePlugin(
         "repair_escalate_offer": Effect(
             EffectSignature(("offer", "owner", "receiver", "reason"), "consultation", "consult_repair_owner")
         ),
+        "ingress_trigger_watch": Effect(EffectSignature(("watch", "retry"), "watch_hint", "queue_ingress_hint")),
+        "ingress_wake_pr_owner": Effect(
+            EffectSignature(("watch", "event_kind", "pr"), "watch_hint", "queue_ingress_hint")
+        ),
     },
 )
 
