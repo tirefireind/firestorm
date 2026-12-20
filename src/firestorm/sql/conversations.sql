@@ -186,8 +186,8 @@ WHERE s.job_id = :job_id AND s.task_ref = 'goal:' || :job_id
 ORDER BY s.rowid DESC LIMIT 1;
 
 -- name: conversation-finish-request?
--- Only the latest request on this activation counts. A later turn or delivered input supersedes it,
--- even if its runner journal reached SQLite after the request did.
+-- Only the latest request on this activation counts. New input, a new run or an aborted run
+-- supersedes it even if its runner journal reached SQLite after the request did.
 WITH latest AS (
     SELECT seq, body FROM event
     WHERE session_id = :session_id AND kind = 'conversation_finish_requested'
@@ -198,8 +198,17 @@ WHERE NOT EXISTS (
     SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND (
         (e.kind = 'conversation_auto_closed' AND e.seq > latest.seq)
         OR (
-            (e.kind IN ('owner_message', 'firestorm_notice', 'agent_start', 'activation_prompt')
-                OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted')))
+            (e.kind IN ('owner_message', 'firestorm_notice', 'activation_prompt')
+                OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted'))
+                OR (e.kind = 'agent_start' AND (
+                    json_extract(e.body, '$.causal_command_id') IS NOT NULL
+                    -- Only the first start before agent_settled opens a Pi run.
+                    -- Later starts in that run include provider and overflow recovery.
+                    OR (SELECT boundary.kind FROM event AS boundary
+                        WHERE boundary.session_id = e.session_id AND boundary.seq < e.seq
+                            AND boundary.kind IN ('agent_start', 'agent_settled')
+                        ORDER BY boundary.seq DESC LIMIT 1) IS NOT 'agent_start'
+                )))
             AND COALESCE(
                 julianday(json_extract(e.body, '$.recorded_at'))
                 >= julianday(json_extract(latest.body, '$.recorded_at')),

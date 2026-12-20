@@ -13,6 +13,17 @@ from firestorm.commands_catalog import Command
 _CAUSAL_MAILBOX_OPERATION = "send_causal_mailbox_message"
 
 
+def settled_model_failure(summary: dict[str, Any]) -> bool:
+    """The final Pi response failed, not just an attempt that might be retried."""
+    # Older resident runners only expose the last attempt. At settlement use
+    # that as a conservative fallback; an explicit null on new runners wins.
+    return (
+        summary.get("agent_phase") == "settled"
+        and not summary.get("is_streaming")
+        and bool(summary.get("settled_model_error_sequence", summary.get("model_error")))
+    )
+
+
 class RunnerNotConnected(OSError):
     """A mailbox attempt failed to connect before sending any command bytes."""
 
@@ -106,7 +117,9 @@ class DriverClient:
         if not result.get("ok") and result.get("error") != "unsupported driver operation":
             raise RuntimeError(result.get("error", "runner rejected detach request"))
 
-    async def stop_after_settled(self, activation_id: str, *, hibernate_at: int | None = None) -> dict[str, Any]:
+    async def stop_after_settled(
+        self, activation_id: str, *, hibernate_at: int | None = None, finish_handback: bool = False,
+    ) -> dict[str, Any]:
         """Fence a settled turn; hibernation also pins which turn was observed idle."""
         result = await self._request(
             self.driver_socket,
@@ -114,6 +127,7 @@ class DriverClient:
                 "operation": "stop_after_settled",
                 "command_id": f"hibernate:{activation_id}" if hibernate_at is not None else f"stop:{activation_id}",
                 **({"hibernate_at": hibernate_at} if hibernate_at is not None else {}),
+                **({"finish_handback": True} if finish_handback else {}),
             },
         )
         if not result.get("ok"):

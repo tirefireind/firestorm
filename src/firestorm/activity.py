@@ -103,6 +103,8 @@ def activity_for_event(event: dict[str, Any]) -> dict[str, str] | None:
     if kind == "agent_end":
         return {"phase": "active", "label": "Retrying" if event.get("willRetry") else "Finishing"}
     if kind == "agent_settled":
+        if event.get("model_error_sequence") is not None:
+            return {"phase": "failed", "label": "Model turn failed"}
         return {"phase": "idle", "label": "Idle"}
     if kind == "auto_retry_start":
         return {"phase": "waiting", "label": "Retrying model"}
