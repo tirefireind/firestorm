@@ -45,7 +45,7 @@ from firestorm.bundles import editing, params
 from firestorm.bundles.binding import applied_job_settings, available_templates, resolve
 from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror
-from firestorm.bundles.reconcile import reconcile_projects, reconcile_status
+from firestorm.bundles.reconcile import read_reconcile_state, reconcile_projects
 from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
 from firestorm.commands_catalog import Command, console_commands, slash_command
 from firestorm.consultation import advance_consultation, consultation_graph
@@ -1837,7 +1837,7 @@ async def slip_ledger_item(request: Request) -> JSONResponse:
 async def projects_view(_: Request) -> HTMLResponse:
     """Mount, configure, reconcile, or remove host Git checkouts as Firestorm projects."""
     instance = _instance()
-    statuses = reconcile_status(instance) if instance else {}
+    statuses = read_reconcile_state(instance) if instance else {}
     return render(
         "projects.html",
         nav=navigation(runtime.store),
@@ -1861,7 +1861,7 @@ async def project_home_view(request: Request) -> HTMLResponse:
     active = [flow for flow in flows if flow["state"] not in CONVERSATION_END_STATES]
     watches = read_project_watches(runtime.driver_path, [flow["id"] for flow in active])
     instance = _instance()
-    reconcile = reconcile_status(instance).get(name, {}) if instance else {}
+    reconcile = read_reconcile_state(instance).get(name, {}) if instance else {}
     current_filter = request.query_params.get("filter", "all")
     if current_filter not in project_home.EVENT_FILTERS:
         current_filter = "all"

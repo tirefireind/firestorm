@@ -106,7 +106,7 @@ def _install(
     registered = store.add_project(path=str(root), stormfile_path="Stormfile")
     outcome = reconcile_project_stormfile(registered, instance, web_store=store, environ={env: secret})
     assert outcome["status"] == "installed", outcome
-    assert outcome["standing_targets"] == []
+    assert outcome["published_flowsets"] == outcome["standing_targets"] == []
     return outcome["manifest_id"]
 
 
@@ -704,6 +704,7 @@ storm.apply([storm.flowset(name = "default", flows = [flow],
         project = store.add_project(path=str(clock), stormfile_path="Stormfile")
         timer = reconcile_project_stormfile(project, instance)
         assert timer["status"] == "installed"
+        assert timer["published_flowsets"] == ["default"] and timer["standing_targets"] == []
         pointer = instance / "bundles" / "active" / "default.json"
         original = pointer.read_bytes()
         service = TimerService(conn, instance)

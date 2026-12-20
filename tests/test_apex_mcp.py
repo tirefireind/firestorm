@@ -442,7 +442,7 @@ def test_direction_refresh_timeout_does_not_stall_dispatch(tmp_path: Path, monke
             assert store.directions.search(source, **scope) == []
             with pytest.raises(ValueError, match="refresh is already in progress"):
                 reconcile.project_direction_source(project, tmp_path, refresh=True)
-            [outcome] = reconcile.reconcile_status(tmp_path).values()
+            [outcome] = reconcile.read_reconcile_state(tmp_path).values()
             assert outcome["status"] == "absent" and outcome["standing_targets"] == []
         finally:
             release.set()

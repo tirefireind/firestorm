@@ -279,6 +279,9 @@ def test_reconcile_history_records_changes_not_repeated_noops(mounted, monkeypat
         assert response.status_code == 200
         (outcome,) = response.json()["results"]
         assert outcome["project"] == PROJECT
+        assert outcome["status"] == "absent"
+        assert outcome["flowsets"] == outcome["published_flowsets"] == []
+        assert "deployments" not in outcome and "published_deployments" not in outcome
         return outcome["commit"]
 
     first = trusted_commit()

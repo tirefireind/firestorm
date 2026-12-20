@@ -18,8 +18,10 @@ from job_fixtures import add_job, seed_graph_job, supervisor_graph
 
 from firestorm.bundles.binding import available_templates, resolve
 from firestorm.bundles.cli import main as bundle_cli
+from firestorm.bundles.editing import revise_capacity
 from firestorm.bundles.manifest import BundleError, build_stormfile, install, read
-from firestorm.bundles.reconcile import reconcile_project_stormfile, reconcile_status
+from firestorm.bundles.reconcile import read_reconcile_state, reconcile_project_stormfile
+from firestorm.driver.main import _register_applied_jobs
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.agent import session_allows
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
@@ -380,7 +382,7 @@ def test_external_repo_at_firestorm_defs_mirror_fetch_and_standing_retirement(tm
         )
         assert res["status"] == "installed" and res["source"] == "mirror"
         assert "acme-review" in res["standing_targets"]
-        status = reconcile_status(instance)["acme/widget"]
+        status = read_reconcile_state(instance)["acme/widget"]
         assert status["status"] == "installed" and status["error"] is None
 
         # Register the standing watch job, then remove Stormfile on remote trunk -> standing job retires!
@@ -399,7 +401,7 @@ def test_external_repo_at_firestorm_defs_mirror_fetch_and_standing_retirement(tm
         assert retired["status"] == "absent"
         assert store.job("acme-review")["state"] == "stopped"
 
-        # Broken Stormfile on trunk records the Starlark error cleanly in reconcile_status.
+        # Broken Stormfile on trunk records the Starlark error cleanly in read_reconcile_state.
         (pusher / "Stormfile").write_text("this is not valid starlark (\n")
         subprocess.run(["git", "-C", str(pusher), "add", "Stormfile"], check=True)
         subprocess.run(["git", "-C", str(pusher), "commit", "-qm", "broken stormfile"], check=True)
@@ -408,7 +410,7 @@ def test_external_repo_at_firestorm_defs_mirror_fetch_and_standing_retirement(tm
             project, instance, web_store=store, fetch=True, environ=SECRETS, read_1password=lambda _: True
         )
         assert errored["status"] == "error" and errored["error"]
-        assert reconcile_status(instance)["acme/widget"]["status"] == "error"
+        assert read_reconcile_state(instance)["acme/widget"]["status"] == "error"
     finally:
         store.db.close()
 
@@ -441,7 +443,8 @@ def test_stormfile_directory_reconciles_from_bare_mirror_and_retires_when_empty(
     pusher = _init_repo(tmp_path / "pusher")
     host = _init_repo(tmp_path / "host")
     project = {**describe(str(host), stormfile_path=".firestorm/"), "clone": str(remote)}
-    store = Store(tmp_path / "web.sqlite3")
+    db_path = tmp_path / "web.sqlite3"
+    store = Store(db_path)
 
     def reconcile():
         subprocess.run(["git", "-C", str(pusher), "push", "-q", str(remote), "trunk"], check=True)
@@ -457,13 +460,16 @@ def test_stormfile_directory_reconciles_from_bare_mirror_and_retires_when_empty(
         installed = reconcile()
         assert installed["status"] == "installed" and installed["source"] == "mirror"
         assert installed["flowsets"] == ["extra-widget", "mend-widget", "acme-widget"]
+        assert installed["published_flowsets"] == ["acme-widget", "extra-widget", "mend-widget"]
         assert installed["standing_targets"] == ["extra-review", "mend-review", "acme-review"]
         assert installed["targets"] == [
             f"{prefix}-{target}"
             for prefix in ("extra", "mend", "acme")
             for target in ("rebase", "review", "tasks", "prime")
         ]
-        bundle = read(instance / "bundles" / installed["manifest_id"].removeprefix("sha256:"))
+        bundle_dir = instance / "bundles" / installed["manifest_id"].removeprefix("sha256:")
+        manifest_bytes = (bundle_dir / "manifest.json").read_bytes()
+        bundle = read(bundle_dir)
         assert ".firestorm/defs/helper.star" in bundle.manifest["modules"]
         assert all(
             flow["attr"]["repo"]["repo"] == "acme/widget"
@@ -490,6 +496,22 @@ def test_stormfile_directory_reconciles_from_bare_mirror_and_retires_when_empty(
             assert {path.name: path.read_bytes() for path in active_dir.glob("*.json")} == pointers
             assert store.job("acme-review")["state"] == standing_state
 
+        # Reopen using only the persisted state and verify the previous pin is still readable.
+        store.db.close()
+        store = Store(db_path, migrate=False)
+        name = project["name"]
+        snapshot = read_reconcile_state(instance)[name]
+        assert snapshot["status"] == "error" and snapshot["manifest_id"] == installed["manifest_id"]
+        assert snapshot["deployments"] == installed["flowsets"]
+        assert snapshot["published_deployments"] == installed["published_flowsets"]
+        assert snapshot["standing_targets"] == installed["standing_targets"]
+        state_file = instance / "bundles" / "project_reconcile.json"
+        expected = {name: {key: value for key, value in failed.items() if key != "project"}}
+        assert state_file.read_text() == json.dumps(expected, indent=1, sort_keys=True) + "\n"
+        assert (bundle_dir / "manifest.json").read_bytes() == manifest_bytes
+        assert read(bundle_dir).manifest_id == installed["manifest_id"]
+        assert store.job("acme-review")["state"] == standing_state
+
         # Even with the export rule still in place, real deletions retire the storms.
         for name in ("Stormfile", "mend.star", "review.star"):
             (tree / name).unlink()
@@ -499,6 +521,80 @@ def test_stormfile_directory_reconciles_from_bare_mirror_and_retires_when_empty(
         assert empty["targets"] == [] and empty["manifest_id"] is None
         assert list((instance / "bundles" / "active").glob("*.json")) == []
         assert store.job("acme-review")["state"] == "stopped"
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize(
+    ("replacement_uses_same_repo", "previous_pin_available"), [(False, True), (True, True), (False, False)]
+)
+def test_retirement_only_removes_the_previous_publishers_jobs_and_pointers(
+    tmp_path: Path, replacement_uses_same_repo: bool, previous_pin_available: bool
+) -> None:
+    instance = tmp_path / "instance"
+    original = _init_repo(tmp_path / "original")
+    replacement = _init_repo(tmp_path / "replacement", "ssh://forgejo@git.example.com/acme/replacement.git")
+    tree = _write_stormfile_tree(original)
+    explicit_repo = (
+        'storm.repo(name = "bound", forge = "https://git.bound.example.com", repo = "acme/bound", '
+        'clone = "ssh://git.bound.example.com/acme/bound.git")'
+    )
+    (tree / "defs" / "helper.star").write_text(f"REPO = {explicit_repo}\n")
+    # Replace the first pointer in dispatch discovery order, retaining the same job ID.
+    replacement_source = PROJECT_STORMFILE
+    if replacement_uses_same_repo:
+        replacement_source = replacement_source.replace("storm.current_repo()", explicit_repo)
+    (replacement / "Stormfile").write_text(replacement_source)
+    for checkout in (original, replacement):
+        _commit_stormfiles(checkout)
+    project = describe(str(original), stormfile_path=".firestorm")
+    other = describe(str(replacement), stormfile_path="Stormfile")
+    installed = reconcile_project_stormfile(project, instance, environ=SECRETS)
+    assert installed["status"] == "installed"
+    assert reconcile_project_stormfile(other, instance, environ=SECRETS)["status"] == "installed"
+    revised = revise_capacity(
+        instance,
+        group_name="mend-widget",
+        target="mend-review",
+        slots=2,
+        note="live capacity change",
+        expected_manifest_id=installed["manifest_id"],
+    )
+    active = instance / "bundles" / "active"
+    replacement_pointer = (active / "acme-widget.json").read_bytes()
+
+    # An older snapshot lacks an explicit publication list. It must still retire its own pointers.
+    state_file = instance / "bundles" / "project_reconcile.json"
+    state = json.loads(state_file.read_text())
+    del state[project["name"]]["published_flowsets"]
+    state_file.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+
+    store = Store(instance / "web.sqlite3")
+    try:
+        _register_applied_jobs(store, instance)
+        bound_scope = ("acme/bound", "https://git.bound.example.com")
+        bound_job = store.job("mend-review")
+        assert (bound_job["project"], bound_job["project_forge"]) == bound_scope
+        assert bound_job["state"] == "running"
+        replacement_job = store.job("acme-review")
+        expected_scope = bound_scope if replacement_uses_same_repo else (other["name"], other["forge"])
+        assert (replacement_job["project"], replacement_job["project_forge"]) == expected_scope
+        assert replacement_job["state"] == "running"
+
+        if not previous_pin_available:
+            # The prior scope cannot be inferred from job ID or from the publisher alone.
+            (instance / "bundles" / installed["manifest_id"].removeprefix("sha256:") / "manifest.json").unlink()
+        retired = reconcile_project_stormfile({**project, "stormfile_path": ""}, instance, web_store=store)
+        assert retired["status"] == "absent"
+        assert not (active / "mend-widget.json").exists()  # live revision of the old pin
+        assert not (active / "extra-widget.json").exists()  # unmodified old pin
+        assert (active / "acme-widget.json").read_bytes() == replacement_pointer
+        expected_state = "stopped" if previous_pin_available else "running"
+        assert store.job("mend-review")["state"] == expected_state
+        assert store.job("extra-review")["state"] == expected_state
+        assert store.job("acme-review")["state"] == "running"
+        # Retirement only removes the pointers; a live reader can still use its pinned bundle.
+        assert read(instance / "bundles" / revised.manifest_id.removeprefix("sha256:")).manifest_id == revised.manifest_id
     finally:
         store.db.close()
 
