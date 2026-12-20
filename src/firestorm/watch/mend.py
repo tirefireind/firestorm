@@ -234,7 +234,7 @@ class Mending:
                 if self.config.kind == SUPERVISE and self.config.rebase and self._is_repair(pr, {self.base(span)}):
                     admitted = self.rebases.intake(pr, now, lane="managed", span=span.id, clean=seen["mergeable"])
                     tracked = self.rebases.tracked_state(pr)
-                    restack = self.rebases.follow("managed", now, pr, tracked=tracked, admitted=admitted)
+                    restack = self.rebases.follow("managed", now, pr, tracked=tracked, admitted=admitted).value
                     if admitted and restack == "pending":
                         self.rebases.remember(span.id, pr, pr.base_sha, now)
                     if restack in ("contained", "escalated") or (admitted and restack == "pending"):

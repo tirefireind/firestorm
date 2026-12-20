@@ -3,9 +3,9 @@
 import pytest
 from firestorm.testing.scenario_log import assert_effects
 from storm_modules.catch_up import assess as topic_catch_up
-from storm_modules.delivery_counterfactual import combined_follow, invalid_readiness
+from storm_modules.delivery_counterfactual import invalid_readiness, mend_first
 from storm_modules.review_continuation import review_continuation
-from storm_modules.supervision import supervisor_follow_v1
+from storm_modules.supervision import restack_intake
 
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.follow import SupervisorFollow
@@ -37,11 +37,11 @@ def continuation(pin):
 
 @pytest.fixture
 def supervisor(pin):
-    def bind(entry=supervisor_follow_v1, *, legacy_pin=False):
+    def bind(entry=restack_intake, *, export="follow", legacy_pin=False):
         bundle = pin(entry)
-        decisions = {} if legacy_pin else {"follow": ref(entry)}
+        decisions = {} if legacy_pin else {"follow": {"kind": "graph_ref", "label": entry.label, "name": export}}
         policy = SupervisorFollow(bundle, {"decisions": decisions}, None, bundle.manifest_id)
-        return lambda stage, **facts: policy.decide({"stage": stage, **facts})[0]
+        return lambda stage, **facts: policy.decide({"stage": stage, **facts})[0].outcome()
 
     return bind
 
@@ -285,7 +285,7 @@ def test_11_external_parent_merge_and_plain_close_are_distinct(supervisor):
 
 def test_12_conflict_plus_change_request_orders_follow_up(supervisor):
     facts = {"admitted": True, "requested": False, "needs": ["rebase", "changes_requested"]}
-    default, combined = supervisor(), supervisor(combined_follow)
+    default, combined = supervisor(), supervisor(mend_first, export="combined_follow")
     assert_effects(
         [default("follow_up", **facts)["effects"], combined("follow_up", **facts)["effects"]], [["restack"], ["mend"]]
     )

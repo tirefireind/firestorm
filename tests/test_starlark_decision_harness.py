@@ -12,6 +12,7 @@ from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import build_stormfile, read, write
 from firestorm.bundles.runtime import FlowHost, record
 from firestorm.plugins.forgejo import Review, parse_pull
+from firestorm.plugins.protocol import HostAccess
 from firestorm.statechart import StateChart
 from firestorm.watch.efficacy import Activity, Thresholds, scorecard
 from firestorm.watch.policy import Policy, decide, verdicts_at_head
@@ -50,10 +51,7 @@ def applied(applied_directory):
         ("mend", "follow"),
         ("prime", "follow"),
         ("prime", "catch_up"),
-        ("prime", "merge_phase"),
         ("prime", "prime_event_ambient"),
-        ("prime", "release_orphan_hold"),
-        ("rebase", "conflict_phase"),
         ("watchdog", "score"),
         ("watchdog", "wake"),
         ("watchdog", "cooldown_seconds"),
@@ -236,67 +234,31 @@ def test_review_verdict_hook_maps_observed_evidence_back_to_forge_reviews(applie
     assert verdicts_at_head([approval], "rebased-head", set(), select=select) == {}
 
 
-@pytest.mark.parametrize(
-    ("adapter", "hook", "facts", "expected"),
-    [
-        (
-            "prime",
-            "merge_phase",
-            {
-                "mode": "auto",
-                "open": True,
-                "owned_base": True,
-                "mergeable": True,
-                "held": False,
-                "restacking": False,
-                "approved": True,
-                "ci": "success",
-            },
-            "merge_wait",
-        ),
-        (
-            "prime",
-            "merge_phase",
-            {
-                "mode": "director",
-                "open": True,
-                "owned_base": True,
-                "mergeable": True,
-                "held": False,
-                "restacking": False,
-                "approved": True,
-                "ci": "success",
-            },
-            None,
-        ),
-        (
-            "prime",
-            "release_orphan_hold",
-            {"enabled": True, "labelled": True, "owned_pull": True, "working": False, "rebasing": False},
-            True,
-        ),
-        (
-            "prime",
-            "release_orphan_hold",
-            {"enabled": True, "labelled": True, "owned_pull": True, "working": False, "rebasing": True},
-            False,
-        ),
-        (
-            "prime",
-            "prime_event_ambient",
-            {"kind": "watchdog_action", "action": "redrive_prime", "has_free_slot": True, "idle": True},
-            False,
-        ),
-        ("rebase", "conflict_phase", {"conflicts": [], "resolver_available": False}, "publish"),
-        ("rebase", "conflict_phase", {"conflicts": ["src/file.py"], "resolver_available": True}, "resolve"),
-        ("rebase", "conflict_phase", {"conflicts": ["src/file.py"], "resolver_available": False}, "escalate"),
-    ],
-)
-def test_native_decision_functions_receive_records_and_return_policy_choices(
-    applied, adapter, hook, facts, expected
-) -> None:
+def test_pinned_ambient_rule_receives_a_typed_record(applied) -> None:
     bundle, hooks = applied
-    assert FlowHost(bundle).call(hooks[adapter, hook], record(**facts)) == expected
+    ref = hooks["prime", "prime_event_ambient"]
+    assert ref["kind"] == "graph_ref"
+    facts = {"kind": "watchdog_action", "has_free_slot": True, "idle": True}
+    assert FlowHost(bundle).call(ref, facts | {"action": "redrive_prime"}) is False
+    assert FlowHost(bundle).call(ref, facts | {"action": "report_finding"}) is True
+
+
+def test_follow_graph_exposes_only_phase_local_handoffs(applied) -> None:
+    bundle, hooks = applied
+    ref = hooks["prime", "follow"]
+    assert hooks["mend", "follow"] == ref
+    graph = FlowHost(bundle).graph(ref)
+    assert not graph.reachable(cases={0: "scope"}).effects
+    assert set(graph.reachable(cases={0: "prepared"}).effects) == {
+        "follow_publish", "follow_resolve", "follow_escalate",
+    }
+    landing = graph.reachable(cases={0: "landing"})
+    assert set(landing.effects) == {"follow_land", "follow_retarget"}
+    assert landing.effects["follow_land"].plugin == "forgejo"
+    with pytest.raises(PermissionError, match="merge_working_branch"):
+        landing.check(HostAccess(frozenset({"retarget_pull"}), lambda _lease: False))
+    with pytest.raises(ValueError, match="does not bind"):
+        graph.resolve_handoff("prepared", "resolve", "follow_publish")
 
 
 def test_prime_catch_up_preserves_green_and_in_flight_heads(applied) -> None:

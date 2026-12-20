@@ -37,12 +37,15 @@ class HostAccess:
 @dataclass(frozen=True)
 class Effect:
     signature: EffectSignature
-    invoke: Callable[..., Any]
+    # A handoff without a standalone executor is interpreted by its bound host runner.
+    invoke: Callable[..., Any] | None = None
     # A pinned rule coroutine's constructor; it collects data, never invokes the executor.
     starlark: str = ""
 
     def run(self, access: HostAccess, /, *args: Any, **kwargs: Any) -> Any:
         self.signature.check_access(access)
+        if self.invoke is None:
+            raise ValueError("effect requires a bound host runner")
         return self.invoke(*args, **kwargs)
 
 

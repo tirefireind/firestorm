@@ -25,8 +25,9 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 from firestorm import app as app_module
 from firestorm import storms
 from firestorm.app import Runtime
-from firestorm.bundles.follow import FOLLOW, SupervisorFollow
-from firestorm.bundles.manifest import build_stormfile, digest, install
+from firestorm.bundles.follow import AMBIENT, FOLLOW, SupervisorFollow
+from firestorm.bundles.manifest import build_stormfile, digest, install, read
+from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.runtime import FlowHost
 from firestorm.driver.main import _config
 from firestorm.driver.scheduler import DispatchStore
@@ -2888,9 +2889,9 @@ def _replay_museum_follow(rig: Rig, pr: int, phase: str, head_sha: str) -> dict:
     bound = rig.service.bound
     assert evidence["policy"]["applied_manifest_id"] == bound.manifest_id
     follow = SupervisorFollow(bound.bundle, bound.target, bound.rebase_conflict_phase, bound.manifest_id)
-    outcome, calls = follow.decide(evidence["facts"])
-    assert outcome == evidence["outcome"] and calls == evidence["calls"]
-    return outcome
+    decision, calls = follow.decide(evidence["facts"])
+    assert decision.outcome() == evidence["outcome"] and calls == evidence["calls"]
+    return decision.outcome()
 
 
 def test_museum_1192_conflict_recovery_reuses_the_host_slot(tmp_path: Path, monkeypatch):
@@ -3783,7 +3784,8 @@ def test_a_second_starlark_pin_changes_the_same_plan_reminder_decision(tmp_path:
     rig.start()
     work = rig.service.work
     bound = rig.service.bound
-    decision = bound.target["decisions"]["prime_event_ambient"]
+    decision = bound.target["decisions"][AMBIENT]
+    assert decision["kind"] == "graph_ref"
     label = decision["label"]
     monkeypatch.setattr(work, "_idle", lambda _head: False)
     monkeypatch.setattr(work, "_has_free_implementer_capacity", lambda: True)
@@ -3797,17 +3799,33 @@ def test_a_second_starlark_pin_changes_the_same_plan_reminder_decision(tmp_path:
     default = work.records.events(work.config.id)[-1]
     assert default.ambient
 
-    override = """\
-def prime_event_ambient(facts):
-    return not (facts.kind == "plan_reminder" and facts.item_id == "blocked-api" and
-                facts.awaits == "owner" and facts.already_reminded and facts.has_free_slot and not facts.idle)
-"""
+    applied = read(tmp_path / "bundles" / bound.manifest_id.removeprefix("sha256:"))
+    source = applied.layers[applied.manifest["modules"][label]]
+    override = source.replace(
+        "return not f.idle and (not f.has_free_slot or f.already_reminded)",
+        'return not (f.item_id == "blocked-api" and f.awaits == "owner" and '
+        'f.already_reminded and f.has_free_slot and not f.idle)',
+    )
+    assert source != override
     key = digest(override)
     bundle = replace(
-        bound.bundle,
-        manifest={**bound.bundle.manifest, "modules": {**bound.bundle.manifest["modules"], label: key}},
-        layers={**bound.bundle.layers, key: override},
+        applied,
+        manifest={**applied.manifest, "modules": {**applied.manifest["modules"], label: key}},
+        layers={**applied.layers, key: override},
     )
+    since = (NOW + timedelta(hours=4)).isoformat()
+    same = replay_bundle(applied, tmp_path, since=since)
+    assert same["counts"]["unchanged"] == 1, json.dumps(same)
+    [receipt] = same["samples"]["unchanged"]
+    assert receipt["decision_slot"] == AMBIENT and receipt["before"]["result"] is True
+    assert receipt["after_policy"][0]["ref"] == decision
+    shadow = replay_bundle(bundle, tmp_path, since=since)
+    assert shadow["counts"]["outcome_changed"] == 1, json.dumps(shadow)
+    [changed] = shadow["samples"]["outcome_changed"]
+    assert changed["phase"] == "plan_reminder" and changed["after"]["result"] is False
+    assert changed["after_policy"][0]["layer"] == key
+    assert work.records.events(work.config.id)[-1] == default  # Shadow never enqueues a notice.
+
     rig.service.bound = replace(bound, bundle=bundle)
     work._remind_plan(NOW + timedelta(hours=9))
     custom = work.records.events(work.config.id)[-1]
@@ -3864,15 +3882,15 @@ def test_a_failed_pr_status_decision_leaves_the_update_available_for_retry(tmp_p
     rig.forgejo.pulls[pr.number] = pr
     rig.forgejo.ci_states[pr.head_sha] = "failure"
 
-    call = FlowHost.call
+    evaluate = FlowHost.evaluate
 
     def broken_policy(host, ref, *args):
         if ref["name"] == "prime_event_ambient":
             raise RuntimeError("invalid pinned wake decision")
-        return call(host, ref, *args)
+        return evaluate(host, ref, *args)
 
     with monkeypatch.context() as patch:
-        patch.setattr(FlowHost, "call", broken_policy)
+        patch.setattr(FlowHost, "evaluate", broken_policy)
         with pytest.raises(RuntimeError, match="invalid pinned wake decision"):
             asyncio.run(work._follow_pulls(NOW))
 

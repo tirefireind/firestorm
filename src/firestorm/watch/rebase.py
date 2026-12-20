@@ -24,7 +24,7 @@ import jinja2
 from starlark import StarlarkError
 
 from firestorm.bundles.binding import target_scope
-from firestorm.bundles.follow import SupervisorFollow
+from firestorm.bundles.follow import AMBIENT, FollowDecision, SupervisorFollow
 from firestorm.bundles.runtime import FlowError
 from firestorm.envelopes import pull_cause
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
@@ -1110,27 +1110,27 @@ class Rebasing:
 
     def follow(
         self, stage: str, now: datetime, pull: PullRequest | tuple[int, str] | None = None, **observations: Any
-    ) -> Any:
+    ) -> FollowDecision:
         bound = self.service.bound
         target = bound.target or {}
         if getattr(self, "_follow_bound", None) is not bound:
             self._follow = SupervisorFollow(bound.bundle, target, bound.rebase_conflict_phase, bound.manifest_id)
             self._follow_bound = bound
         facts = {"stage": stage, **observations}
-        outcome, calls = self._follow.decide(facts)
+        decision, calls = self._follow.decide(facts)
         number, revision = pull if isinstance(pull, tuple) else (pull.number, pull.head_sha) if pull else (None, "")
         self.store.record_decision(
             self.mending.config.id,
             f"pr:{number}" if number is not None else "supervisor",
             revision,
-            self._follow.trace(facts, outcome, calls),
+            self._follow.trace(facts, decision, calls),
             now,
-            phase=stage,
-            decision_slot="follow",
+            phase=observations["kind"] if stage == AMBIENT else stage,
+            decision_slot=AMBIENT if stage == AMBIENT else "follow",
             invoked_from=target.get("invoked_from"),
             target_scope=target_scope(target),
         )
-        return outcome["result"]
+        return decision
 
     def intake(
         self,
@@ -1168,7 +1168,7 @@ class Rebasing:
             conflict=conflict,
             rewritten=authorized and self.rewritten(pr, now),
         )
-        return selected is True and authorized
+        return selected.requests("offer_restack") and authorized
 
     def supersede(self, pr: PullRequest, now: datetime) -> None:
         """Retire only unstarted operations whose input snapshot is no longer current."""
@@ -1412,9 +1412,9 @@ class Rebasing:
         phase = self.follow(
             "prepared", now, pr, lane="orphan" if orphan else "managed", conflicts=conflicts, resolver_available=resolver
         )
-        if phase == "publish" and not conflicts:
+        if phase.requests("publish") and not conflicts:
             return conflicts, self._publish(git, pr, fetched, account, require_equivalent=orphan)
-        if phase == "resolve" and conflicts and resolver:
+        if phase.requests("resolve") and conflicts and resolver:
             return conflicts, None
         raise CheckoutError("the rebase rule escalated the Git result")
 
@@ -1496,9 +1496,9 @@ class Rebasing:
         phase = self.follow(
             "fetched", now, pr, contains_base=contains_base, requested=explicit, rewritten=rewritten, clean=clean
         )
-        if phase != "prepare":
+        if not phase.requests("prepare"):
             reason = "could not verify conflict against the fetched base"
-            if phase == "current":
+            if phase.requests("current"):
                 detail = "branch already contains its base" if contains_base else "branch merges cleanly with its base"
                 reason = self.finish(row, "current", detail, now)
             return {"activation_id": None, "reason": reason}
@@ -1642,7 +1642,8 @@ class Rebasing:
         candidate = bool(repair and repair["outcome"] == "pull_request" and repair["pr"] == case.pr)
         # Free-form actor or host diagnostics can contain credentials. Keep the string
         # field for existing pins, but surface only the candidate fact at this boundary.
-        if self.follow("collect", now, (row.pr, row.head_sha), candidate=candidate, detail="") == "publish" and candidate:
+        decision = self.follow("collect", now, (row.pr, row.head_sha), candidate=candidate, detail="")
+        if decision.requests("publish") and candidate:
             if not await self.service.stop(case.activation_id):
                 return {
                     "activation_id": case.activation_id,

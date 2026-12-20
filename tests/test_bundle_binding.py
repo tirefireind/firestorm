@@ -25,7 +25,7 @@ from firestorm.bundles.binding import resolve
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.editing import revise_actor
-from firestorm.bundles.manifest import BundleError, build_stormfile, install, read, write
+from firestorm.bundles.manifest import BundleError, build_stormfile, digest, install, read, write
 from firestorm.bundles.mirror import mirror, mirror_text, self_graph
 from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
@@ -935,31 +935,40 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
     assert reruns == [77] and rig.runners.launched == launched and not rig.forgejo.labelled
 
 
-STOCK_FOLLOW = "def follow(f):\n    return stock(f)\n"
-REFUSE_INTAKE = (
-    'def follow(f):\n    if f.stage == "intake" and f.span == 1:\n        return False\n    return stock(f)\n'
-)
+STOCK_FOLLOW = "follow = follow_rule()\n"
+REFUSE_INTAKE = """\
+def intake(f):
+    return dict(result = False, actions = []) if f.span == 1 else restack_intake(f)
+
+follow = follow_rule(overrides = {"intake": intake})
+"""
 
 
 def _install_follow(path, source):
     if source is not None:
         template = path.read_text()
-        if '"follow": storm.function(":_follow.star", "follow")' not in template:
+        if '"follow": storm.graph_ref(":_follow.star", "follow")' not in template:
             path.write_text(
                 template.replace(
                     "cl_prime = prime(",
-                    'cl_prime = prime(decisions = {"follow": storm.function(":_follow.star", "follow")},',
+                    'cl_prime = prime(decisions = {"follow": storm.graph_ref(":_follow.star", "follow")},',
                     1,
                 )
             )
         (path.parent / "_follow.star").write_text(
-            'load("//projects/firestorm/defs:supervision.star", stock = "supervisor_follow_v1")\n' + source
+            'load("@firestorm//defs:supervision.star", "follow_notice", "follow_rule", "restack_intake")\n' + source
         )
     bundle = build_stormfile(path)
     if source is None:
         # Install the decision tables of a pre-follow bundle, including the attached rebase hook.
         flows = {flow["name"]: flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"]}
-        ref = flows["cl-prime"]["decisions"].pop("follow")
+        legacy = (stormfile.DEFS / "follow_decision.star").read_text()
+        label, layer = "//projects/firestorm/defs:supervision_v1.star", digest(legacy)
+        bundle.manifest["modules"][label] = layer
+        bundle.layers[layer] = legacy
+        bundle.manifest["layers"] = sorted(bundle.layers)
+        flows["cl-prime"]["decisions"].pop("prime_event_ambient")
+        ref = {"kind": "function", "label": label}
         flows["cl-prime"]["decisions"].update(
             merge_phase={**ref, "name": "merge_phase"}, release_orphan_hold={**ref, "name": "release_orphan_hold"}
         )
@@ -1035,10 +1044,12 @@ def test_pinned_managed_intake_controls_actual_restack_dispatch(recovery_topic, 
 def test_intake_distinguishes_conflicts_by_fork_ancestry(recovery_topic, monkeypatch, rewritten):
     rig, job, pr = recovery_topic(
         """\
-def follow(f):
-    if f.stage == "intake" and f.conflict and not f.requested and not f.rewritten:
-        return False
-    return stock(f)
+def intake(f):
+    if f.conflict and not f.requested and not f.rewritten:
+        return dict(result = False, actions = [])
+    return restack_intake(f)
+
+follow = follow_rule(overrides = {"intake": intake})
 """
     )
     previous_base = sha(40)
@@ -1108,7 +1119,10 @@ def test_applying_refusal_retires_pending_restack_before_mend_priority(
     [call] = receipt["calls"]
     assert call["policy"]["manifest_id"] == rig.service.bound.manifest_id == "sha256:" + refused.name
     assert call["policy"]["ref"]["name"] == "follow"
-    assert call["facts"] == receipt["facts"] and call["result"] is False
+    assert call["policy"]["ref"]["kind"] == "graph_ref"
+    assert call["path"] == ["run", "intake"] and call["handoffs"] == []
+    assert call["facts"] == {k: v for k, v in receipt["facts"].items() if k != "stage"}
+    assert call["result"] == {"result": False, "actions": []}
 
     def no_effects(*_args, **_kwargs):
         pytest.fail("shadow replay attempted to construct a watch or push")
@@ -1129,6 +1143,8 @@ def test_applying_refusal_retires_pending_restack_before_mend_priority(
         and item["entity_key"] == f"pr:{pr.number}"
         and item["before"] == {"result": False, "effects": []}
         and item["after"] == {"result": True, "effects": ["offer_restack"]}
+        and item["before_handoffs"] == []
+        and item["after_handoffs"] == ["follow_offer_restack"]
         and item["after_policy"][0]["manifest_id"] == stock_id
         for item in alternate["samples"]["outcome_changed"]
     )
@@ -1151,10 +1167,7 @@ def test_legacy_follow_survives_a_changed_host_default_until_policy_apply(
     defs = tmp_path / "upgraded_defs"
     shutil.copytree(stormfile.DEFS, defs, copy_function=shutil.copyfile)
     current = defs / "supervision.star"
-    replacement = REFUSE_INTAKE.replace("def follow", "def supervisor_follow_v1").replace(
-        "stock", "_supervisor_follow_v1"
-    )
-    current.write_text(current.read_text().replace("supervisor_follow_v1 = _supervisor_follow_v1", replacement))
+    current.write_text(current.read_text().replace("follow = follow_rule()", REFUSE_INTAKE))
     monkeypatch.setattr(stormfile, "DEFS", defs)
     monkeypatch.setattr(follow, "DEFS", defs)
     follow.legacy_follow.cache_clear()
@@ -1197,15 +1210,16 @@ def test_legacy_follow_survives_a_changed_host_default_until_policy_apply(
 def test_pinned_merge_effects_require_forge_evidence_and_retarget_grant(recovery_topic, merged, recovery):
     rig, job, parent = recovery_topic(
         """\
-def follow(f):
-    if f.stage == "observe" and f.selected:
-        return dict(effects = ["record_merge", "retarget"], inspect = True)
-    if f.stage == "notice":
-        notice = stock(f)
-        if notice != None:
-            notice["close_tasks"] = True
-        return notice
-    return stock(f)
+def observe(f):
+    return dict(result = dict(inspect = f.selected), actions = ["record_merge", "retarget"] if f.selected else [])
+
+def notice(f):
+    request = follow_notice(f)
+    if request["result"] != None and "close_tasks" not in request["actions"]:
+        request["actions"].append("close_tasks")
+    return request
+
+follow = follow_rule(overrides = {"observe": observe, "notice": notice})
 """,
         recovery=recovery,
     )

@@ -42,11 +42,10 @@ import jinja2
 from firestorm import storms
 from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
 from firestorm.bundles.binding import CATCH_UP_V2, applied_chart, target_scope
-from firestorm.bundles.follow import SUPERVISION, packaged_supervision
+from firestorm.bundles.follow import AMBIENT
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
 from firestorm.bundles.prompt_fragments import fragment
-from firestorm.bundles.runtime import FlowHost, record
 from firestorm.burndown_list import hotspots as list_hotspots
 from firestorm.burndown_list import label as list_label
 from firestorm.burndown_list import sync as sync_burndown_list
@@ -1327,9 +1326,9 @@ class Supervising:
             except ValueError as exc:
                 log.warning("could not tell the auditor of %s: %s", config.id, exc)
             if not said.startswith("refused"):
-                ambient = self._decision(
-                    "prime_event_ambient", kind="watchdog_action", action=audited, **self._prime_activity()
-                )
+                ambient = self.tasks.rebases.follow(
+                    AMBIENT, now, kind="watchdog_action", action=audited, **self._prime_activity()
+                ).value
                 self.records.event(config.id, f"The efficacy watchdog asked {audited}: {said}", now, ambient=ambient)
 
     @staticmethod
@@ -1402,14 +1401,14 @@ class Supervising:
                 continue
             if activity is None:
                 activity = self._prime_activity()
-            ambient = self._decision(
-                "prime_event_ambient",
+            ambient = self.tasks.rebases.follow(
+                AMBIENT, now,
                 kind="plan_reminder",
                 awaits=item["block"]["awaits"],
                 item_id=item["id"],
                 already_reminded=text.partition(": ")[0] in reminded,
                 **activity,
-            )
+            ).value
             self.records.event(self.config.id, text, now, ambient=ambient)
 
     def _own_branches(self) -> set[str]:
@@ -1745,7 +1744,7 @@ class Supervising:
         legacy_known = set(self.records.followed(config.id))
         parents = {self._task_of(row.base) for row in tasks.values()}
         parent_pulls = {row.pr for row in history if row.pr is not None and row.task in parents}
-        known = legacy_known | (parent_pulls if rebase.follow("parent", now, automatic=automatic) else set())
+        known = legacy_known | (parent_pulls if rebase.follow("parent", now, automatic=automatic).value else set())
         observed = {pr.number: pr for pr in all_pulls}
         # Assignments must remain observable even when the pin has never emitted a notice.
         for number in (known | assigned.keys()) - observed.keys():
@@ -1763,7 +1762,7 @@ class Supervising:
                 task_branch=self._is_task_branch(pr.head_ref),
                 assigned=number in assigned,
                 known=number in known,
-            )
+            ).value
         }
         for pr in selected_pulls.values():
             if pr.head_repo == pr.base_repo == config.repo:
@@ -1785,7 +1784,7 @@ class Supervising:
                 automatic=automatic,
                 mend=mend,
             )
-            effects = observation["effects"] if number in selected_pulls and observation is not None else ()
+            effects = observation.actions if number in selected_pulls else ()
             for effect in effects:
                 if effect == "record_merge":
                     if pr.merged and pr.base_repo == config.repo:
@@ -1819,7 +1818,7 @@ class Supervising:
             )
             if route == "next_sweep":
                 continue
-            if number not in selected_pulls or observation is None or not observation["inspect"]:
+            if number not in selected_pulls or observation.value is None or not observation.value["inspect"]:
                 continue
             task = assigned.get(pr.number) or tasks.get(origin)
             state = "merged" if pr.merged else pr.state
@@ -1861,7 +1860,7 @@ class Supervising:
                 wip=pr.wip,
                 no_change=pr.number in no_change_pulls or origin in no_change_branches,
                 span=span,
-            )
+            ).value
             rebase.supersede(pr, now)
             managed = decision["managed"]
             managed_restack = False
@@ -1869,7 +1868,7 @@ class Supervising:
                 admitted = rebase.intake(pr, now, lane="managed", span=task.task, clean=mergeable)
                 managed_restack = rebase.follow(
                     "managed", now, pr, tracked=rebase.tracked_state(pr), admitted=admitted,
-                ) in ("contained", "pending")
+                ).value in ("contained", "pending")
             orphan_restack = decision["restack_orphan"] and rebase.intake(
                 pr,
                 now,
@@ -1908,10 +1907,10 @@ class Supervising:
                 mend=mend,
             )
             item = f"pr:{pr.number}"
-            self.service.store.record_pipeline_wait(config.id, item, landing["phase"], now)
+            self.service.store.record_pipeline_wait(config.id, item, landing.value["phase"], now)
             landed_here = False
             if (
-                "land" in landing["effects"]
+                landing.requests("land")
                 and config.merge_mode == "auto"
                 and state == "open"
                 and owned_base
@@ -1929,10 +1928,10 @@ class Supervising:
                 # A confirmed local merge releases its assignment even if the pin suppresses the notice.
                 await self._close_tasks_of(pr, now)
                 self.service.store.record_pipeline_wait(config.id, item, None, now)
-                if "retarget" in landing["effects"]:
+                if landing.requests("retarget"):
                     self._retarget_children(pr, selected_pulls, tasks, assigned, own, now)
             before = self.records.signature(config.id, pr.number)
-            notice = rebase.follow(
+            notification = rebase.follow(
                 "notice", now, pr,
                 previous=json.loads(before) if before else None,
                 state=state,
@@ -1946,9 +1945,10 @@ class Supervising:
                 orphan_restack=orphan_restack,
                 **self._prime_activity(),
             )
+            notice = notification.value
             if notice is None:
                 continue
-            if notice["close_tasks"] and pr.merged:
+            if notification.requests("close_tasks") and pr.merged:
                 if not landed_here and "close_tasks" not in effects:
                     await self._close_tasks_of(pr, now)
                 if pr.state == "closed" and pr.base_repo == config.repo:
@@ -2068,19 +2068,6 @@ class Supervising:
             "idle": bool(heads and self._idle(heads[0])),
         }
 
-    def _decision(self, name: str, **facts: Any) -> Any:
-        bound = self.service.bound
-        ref = (bound.target or {}).get("decisions", {}).get(name)
-        if ref:
-            if getattr(self, "_decision_bundle", None) is not bound.bundle:
-                self._decision_bundle = bound.bundle
-                self._decision_host = FlowHost(bound.bundle)
-            return self._decision_host.call(ref, record(**facts))
-        return packaged_supervision()[1].call(
-            {"kind": "function", "label": SUPERVISION, "name": name},
-            record(**facts),
-        )
-
     def _release_idle_hold(self, pr: PullRequest, own: set[str], now: datetime) -> None:
         """Firestorm holds a task's pull request with the hold label while a session of its own works
         on it, and releases it when that session ends. A hold with no such session under it, whoever
@@ -2108,7 +2095,7 @@ class Supervising:
                 owned_pull=owns_pull,
                 working=working,
                 rebasing=rebasing,
-            )
+            ).requests("release_hold")
         ):
             return
         try:
