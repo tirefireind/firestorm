@@ -19,9 +19,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from firestorm.bundles.manifest import BundleError, build_stormfile, bundle_loader, install
+from firestorm.bundles.manifest import BundleError, build_stormfile, install
 from firestorm.bundles.reconcile import reconcile_project_stormfile, reconcile_projects
-from firestorm.bundles.rule_graph import RuleGraph
+from firestorm.bundles.topology import analyze_bundle
 from firestorm.bundles.webhooks import WebhookBinding, find_webhook
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.store import Store
@@ -192,13 +192,34 @@ def test_source_stormfile_binds_forgejo_without_provisioning_the_web_secret(tmp_
 
 
 @_MONOREPO
-def test_full_stormfile_declares_only_local_ingress_effects() -> None:
+@pytest.mark.parametrize(
+    ("stormfile", "review", "count"),
+    [
+        (".firestorm/Stormfile", "source-review", 6),
+        ("projects/firestorm/storms/full.Stormfile", "widget-review", 6),
+        ("projects/firestorm/storms/review.Stormfile", "widget-review", 1),
+    ],
+)
+def test_running_stormfile_declares_topology_without_inferring_ingress_authority(stormfile, review, count) -> None:
     root = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
-    bundle = build_stormfile(root / "projects/firestorm/storms/full.Stormfile")
-    _, target = find_webhook(bundle, project="example/widget", forge="https://forge.example.com", name="forgejo")
-    graph = RuleGraph(target["implementation"], bundle_loader(bundle))
-    assert graph.analysis.effects.keys() == {"ingress_trigger_watch", "ingress_wake_pr_owner"}
-    assert {req.signature.grant for req in graph.analysis.effects.values()} == {"queue_ingress_hint"}
+    bundle = build_stormfile(root / stormfile)
+    topology = analyze_bundle(bundle)
+    assert len(topology.targets) == count
+    doc = topology.document()["targets"]
+    assert doc[review]["triggers"][0]["source"]["kind"] == "forgejo_pulls"
+    assert doc[review]["unknown"] == "native review semantics unknown"
+    assert any(slot["path"] == ["decisions", "turn"] and slot["graph"] for slot in doc[review]["slots"])
+    if count > 1:
+        ingress = doc["forgejo-events"]
+        assert ingress["triggers"][0]["source"]["kind"] == "ingress_webhook"
+        assert "secret_ref" not in ingress["triggers"][0]["source"]
+        assert not ingress["references"]  # A watch name in attrs is not a declared target Ref.
+        assert set(topology.reaches("forgejo-events")) == {"forgejo-events"}
+        [slot] = ingress["slots"]
+        assert slot["path"] == ["implementation"]
+        requirements = slot["graph"]["requirements"]
+        assert requirements.keys() == {"ingress_trigger_watch", "ingress_wake_pr_owner"}
+        assert {req["grant"] for req in requirements.values()} == {"queue_ingress_hint"}
 
 
 def _stock_stormfile(project: str) -> str:

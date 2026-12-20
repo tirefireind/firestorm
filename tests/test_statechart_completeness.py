@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 import starlark
 
-from firestorm.flows.graph import chart_summary
 from firestorm.statechart import StateChart
 
 
@@ -44,7 +43,6 @@ def test_trampolined_machines_load_verify_complete_and_run() -> None:
     assert follow_up["needs"] == ["ci_failing"]
     pull["restack"] = "pending"
     assert mend.decide({"pulls": [pull]})["path"] == ["scope", "open", "review", "rebase"]
-    assert "mend_turn:" in chart_summary(mend)
 
 
 @pytest.mark.parametrize(

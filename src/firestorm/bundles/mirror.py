@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.binding import adapter, is_template, resolve
-from firestorm.flows.graph import graph_document, portrait, render_ascii, render_dot
+from firestorm.bundles.topology import analyze_bundle
+from firestorm.flows.graph import graph_document, portrait, render_ascii
 from firestorm.watch.config import DEFAULT_MERGE_MODE
 
 #: What a prime never does itself: each is a minion's, or nobody's.
@@ -138,7 +139,14 @@ def mirror(
     """A prime storm's mirror from the instance's applied bundles, the prime template invoked as it; None for
     a job no applied bundle declares as a prime."""
     found = resolve(
-        instance, job_id, title=title, minions=minions, template=template, invoke=invoke, repository=repository
+        instance,
+        job_id,
+        title=title,
+        minions=minions,
+        template=template,
+        invoke=invoke,
+        repository=repository,
+        inspection=True,
     )
     if found is None or not is_template(found.target):
         return None
@@ -148,10 +156,13 @@ def mirror(
         for ref in (_ref(prime, field) for field in ("minion_ref", "review_ref", "rebase_ref"))
         if ref and ref in found.targets
     ]
+    topology = analyze_bundle(found.bundle, manifest_id=found.manifest_id)
+    graph = graph_document(found.bundle, job_id, topology=topology)
     return {
         "manifest_id": found.manifest_id,
-        "ascii": render_ascii(found.bundle, job_id),
-        "dot": render_dot(found.bundle, job_id),
+        "ascii": render_ascii(found.bundle, job_id, topology=topology),
+        "dot": graph["dot"],
+        "analysis": graph["analysis"],
         "contracts": [_contract(target, prime, found.triggers) for target in reached],
         "never": list(NEVER),
         "actions": own_actions(prime),
@@ -191,11 +202,19 @@ def self_graph(
     template: its graph (as text, DOT and SVG), the contract of each minion it is or reaches, the actor bundles
     it runs, and its declaration."""
     found = resolve(
-        instance, job_id, title=title, minions=minions, template=template, invoke=invoke, repository=repository
+        instance,
+        job_id,
+        title=title,
+        minions=minions,
+        template=template,
+        invoke=invoke,
+        repository=repository,
+        inspection=True,
     )
     if found is None:
         return None
-    graph = graph_document(found.bundle, job_id)
+    topology = analyze_bundle(found.bundle, manifest_id=found.manifest_id)
+    graph = graph_document(found.bundle, job_id, topology=topology)
     if not draw:
         return graph
     target = found.target
@@ -212,7 +231,7 @@ def self_graph(
     return {
         "manifest_id": found.manifest_id,
         "rule": target["rule"],
-        "ascii": render_ascii(found.bundle, job_id),
+        "ascii": render_ascii(found.bundle, job_id, topology=topology),
         **graph,
         "svg": (drawn := svg(graph["dot"])),
         "svg_tall": svg(portrait(graph["dot"])) if drawn else None,
