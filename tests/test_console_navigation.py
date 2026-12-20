@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
 import pytest
-from job_fixtures import add_job
+from job_fixtures import add_job, seed_graph_job
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.testclient import TestClient
@@ -42,6 +42,7 @@ from firestorm.store import HISTORY_SCAN_CAP, Store
 from firestorm.watch import commands, cross_storm
 from firestorm.watch.commands import create_agent, create_supervisor, job_settings
 from firestorm.watch.config import TEXT_ONLY_MODE
+from firestorm.workflow import SavedGraph
 
 DETAILS = {
     "decision_needed": "Choose the adapter scope.",
@@ -2066,6 +2067,44 @@ def test_job_graph_starts_expanded_with_no_duplicate_heading(console, monkeypatc
     assert b'<details class="self-graph-wrap" open><summary>Storm graph</summary>' in page.body
     assert b'<section class="self-graph" aria-label="Storm graph"' in page.body
     assert b"<h2>Storm graph</h2>" not in page.body
+
+
+def test_graph_pages_prefer_the_applied_drawing_to_the_saved_graph(console, monkeypatch) -> None:
+    app, runtime, _question = console
+    job = "saved-graph"
+    seed_graph_job(
+        runtime.store,
+        job,
+        "Saved graph job",
+        "goal:contact-light/source",
+        'workflow("saved", "Saved graph objective")\nnode("task", "Task", "work")\n',
+    )
+    monkeypatch.setattr(SavedGraph, "render_svg", lambda graph, _metrics: f'<svg id="{graph.name}"></svg>')
+    monkeypatch.setattr(app, "_self_graph", lambda _job: None)
+
+    def pages() -> tuple[bytes, bytes]:
+        return (
+            _get(app.workflow_view, f"/jobs/{job}/workflow", {}, job_id=job).body,
+            _get(app.job_settings_view, f"/jobs/{job}/settings", {}, job_id=job).body,
+        )
+
+    for body in pages():
+        assert b'<svg id="saved"></svg>' in body
+        assert b"data-graph-portrait" not in body
+
+    applied = dict(
+        rule="review",
+        manifest_id="applied-bundle",
+        nodes={},
+        edges={},
+        svg='<svg id="applied-wide"></svg>',
+        svg_tall='<svg id="applied-tall"></svg>',
+    )
+    monkeypatch.setattr(app, "_self_graph", lambda _job: applied)
+    for body in pages():
+        assert b'<svg id="applied-wide"></svg>' in body
+        assert b'<template data-graph-portrait><svg id="applied-tall"></svg></template>' in body
+        assert b'<svg id="saved"></svg>' not in body
 
 
 def test_sidebar_fragment_tracks_agent_and_storm_lifecycle(console, tmp_path: Path) -> None:

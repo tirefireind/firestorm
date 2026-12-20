@@ -10,7 +10,7 @@
   </section>
 {% else %}
   <section class="self-graph" aria-label="Storm graph">
-    {% if workflow_svg %}<div class="graph-wrap">{{ workflow_svg|safe }}</div>
+    {% if graph_svg %}<div class="graph-wrap">{{ graph_svg|safe }}</div>
     {% else %}<p class="muted">Graphviz <code>dot</code> is unavailable.</p>{% endif %}
   </section>
 {% endif %}

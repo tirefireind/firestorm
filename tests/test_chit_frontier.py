@@ -18,7 +18,7 @@ from firestorm.plugins.chit import ChitCli, ChitError, parse_frontier
 from firestorm.store import Store
 from firestorm.watch.config import validate_source
 from firestorm.watch.service import WatchService
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 
 TREE = "/home/someone/project/chit"
 OPTIONS = dict(repo="o/r", root=TREE)
@@ -97,7 +97,7 @@ def test_a_frontier_source_is_checked_by_name_and_by_value(change: dict, complai
 
 
 def test_a_frontier_workflow_reads_the_frontier_and_binds_no_persona(tmp_path: Path):
-    workflow = OrchestrationWorkflow()
+    workflow = SavedGraph()
     workflow.load(source=chart())
     [(name, entry)] = workflow.sources.items()
     assert (workflow.name, name, entry["kind"], entry["settings"].chit_root) == (

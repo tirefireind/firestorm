@@ -52,7 +52,7 @@ def _hooks(module: starlark.FrozenModule) -> set[str]:
     return found
 
 
-class OrchestrationWorkflow:
+class SavedGraph:
     def __init__(self) -> None:
         self.nodes: list[dict[str, str]] = []
         self.edges: list[dict[str, str]] = []
