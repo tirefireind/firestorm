@@ -191,7 +191,7 @@ mend_minion = storm.rule(
     ]},
     roles = {"mender": ["mender"], "resolver": ["rebase_ref", "resolver"]},
     decisions = {
-        "turn": storm.machine_ref("@firestorm//defs:mend_turn.star", "mend_turn"),
+        "turn": storm.graph_ref("@firestorm//defs:mend_turn.star", "mend_turn"),
         "follow": storm.graph_ref("@firestorm//defs:supervision.star", "follow"),
     },
 )

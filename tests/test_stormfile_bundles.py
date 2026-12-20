@@ -191,9 +191,9 @@ def test_runtime_policies_are_pinned_with_the_watched_targets() -> None:
     flows = _flows(bundle)
     assert flows["cl-prime"]["attachments"] == {"minion_ref": "mend", "rebase_ref": "rebase"}
     assert flows["cl-mend"]["attr"]["burnin"]["seconds"] == 3 * 86400
-    for target, kind in (("cl-review", "graph_ref"), ("cl-mend", "machine_ref")):
+    for target in ("cl-review", "cl-mend"):
         turn = flows[target]["decisions"]["turn"]
-        assert turn["kind"] == kind
+        assert turn["kind"] == "graph_ref"
         assert bundle.manifest["modules"][turn["label"]] in bundle.layers
     assert bundle.manifest["prelude"] in bundle.layers
     assert "machine_prelude" not in bundle.manifest

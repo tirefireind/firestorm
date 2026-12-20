@@ -84,6 +84,7 @@ from firestorm.watch.duty_records import observe_decision, project
 from firestorm.watch.efficacy import SamplingPolicy
 from firestorm.watch.lifecycle import seconds
 from firestorm.watch.mend import Mending
+from firestorm.watch.mend_policy import bind_mend_turn
 from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
@@ -451,6 +452,8 @@ class WatchService:
             policy_target = found["target"] if found else {}
         turn = policy_target.get("decisions", {}).get("turn")
         turn_chart = applied_chart(found["bundle"], turn) if turn else None
+        if config.kind in {MEND, LEDGER, SUPERVISE}:
+            turn_chart = bind_mend_turn(turn_chart)
         baseline = policy_target.get("decisions", {}).get("turn_baseline") if config.kind == REVIEW else None
         turn_baseline_chart = (
             applied_chart(found["bundle"], baseline)

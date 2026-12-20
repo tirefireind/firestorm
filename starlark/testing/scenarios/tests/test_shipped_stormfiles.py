@@ -66,6 +66,13 @@ FOLLOW_CEILING = {
     ("git", "publish_owned_branch", "pull_head"),
     ("agent", "launch_session", "workspace"),
 }
+MEND_TURN_CEILING = {
+    ("watch", grant, None)
+    for grant in (
+        "read_pulls", "schedule_repair", "read_failed_ci", "rerun_failed_ci",
+        "start_repair", "schedule_restack", "close_repair",
+    )
+}
 FULL_CEILINGS = {
     INGRESS: {("watch", "queue_ingress_hint", None)},
     "widget-rebase": set(),
@@ -114,7 +121,11 @@ def test_trigger_targets_and_graph_authority(pin):
             authority = {
                 (req.plugin, req.signature.grant, req.signature.lease) for req in slot.graph.analysis.effects.values()
             }
-            assert authority <= ceilings[name], (name, slot.path, authority - ceilings[name])
+            if name == "widget-tasks" and slot.path == ("decisions", "turn"):
+                # These are existing host operations made visible by the mend graph.
+                assert authority == MEND_TURN_CEILING
+            else:
+                assert authority <= ceilings[name], (name, slot.path, authority - ceilings[name])
 
     review = topology.targets[REVIEW]
     turn = pinned_graph(review, "decisions", "turn")
