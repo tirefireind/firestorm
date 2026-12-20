@@ -396,7 +396,10 @@ def host_policy():
             },
         },
         "conversation_lifecycle": _lifecycle,
+        # The launch CLIs default to a worker; direct RunnerHost callers have
+        # historically defaulted to a read-only coordination checkout.
         "runner_default": "mender",
+        "runner_host_default": "supervisor",
         "profiles": _classes,
         "fallback_actors": _fallback_actors,
     }

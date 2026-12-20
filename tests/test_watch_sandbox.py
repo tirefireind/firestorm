@@ -14,15 +14,14 @@ from pathlib import Path
 import pytest
 
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.agent import profile_for
 from firestorm.plugins.forgejo import parse_pull
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.control_sandbox import (
     forge_environment,
     prepare_control_sandbox,
-    prepare_critic_sandbox,
-    prepare_mender_sandbox,
-    prepare_supervisor_sandbox,
+    prepare_session_sandbox,
     project_scratch_path,
 )
 from firestorm.runtime.pi_rpc import PiRpcProcess
@@ -145,8 +144,9 @@ def graphics_worker(tmp_path: Path, forge: Path, monkeypatch: pytest.MonkeyPatch
     worktree = tmp_path / "worker"
     git(forge, "worktree", "add", "--detach", str(worktree), "trunk")
 
-    def prepare(factory):
-        return factory(
+    def prepare(role):
+        return prepare_session_sandbox(
+            profile_for(role),
             tmp_path / "runner/pi-session",
             str(FAKE_PI),
             worktree=worktree,
@@ -157,13 +157,13 @@ def graphics_worker(tmp_path: Path, forge: Path, monkeypatch: pytest.MonkeyPatch
     return prepare
 
 
-@pytest.mark.parametrize("factory", [prepare_mender_sandbox, prepare_critic_sandbox], ids=["mender", "critic"])
+@pytest.mark.parametrize("role", ["mender", "critic"])
 @pytest.mark.parametrize("present", [DRM_SYSFS, ("/sys/devices",), ()], ids=["all", "partial", "none"])
-def test_worker_graphics_mounts(graphics_worker, monkeypatch, factory, present):
+def test_worker_graphics_mounts(graphics_worker, monkeypatch, role, present):
     _mock_sysfs(monkeypatch, present)
     which = shutil.which
     monkeypatch.setattr(shutil, "which", lambda name: "/unused/bwrap" if name == "bwrap" else which(name))
-    sandbox = graphics_worker(factory)
+    sandbox = graphics_worker(role)
     args = sandbox.prefix
     mounts = {
         (kind, source, target)
@@ -186,7 +186,7 @@ def test_worker_graphics_namespace(graphics_worker, tmp_path, monkeypatch):
     (drm / "metadata").write_text("render node")
     target = "/sys/class/drm"
     _mock_sysfs(monkeypatch, (target,))
-    sandbox = graphics_worker(prepare_mender_sandbox)
+    sandbox = graphics_worker("mender")
     args = list(sandbox.prefix)
     args[args.index(target)] = str(drm)
     probe = """
@@ -240,7 +240,8 @@ def test_critic_namespace_reads_history_and_builds_but_cannot_move_a_ref(tmp_pat
     (book / "chapter.md").write_text("authoritative\n")
     private = tmp_path / "private"
     private.mkdir()
-    sandbox = prepare_critic_sandbox(
+    sandbox = prepare_session_sandbox(
+        profile_for("critic"),
         tmp_path / "runner/pi-session",
         str(FAKE_PI),
         worktree=slot,
@@ -272,7 +273,8 @@ def test_critic_namespace_reads_history_and_builds_but_cannot_move_a_ref(tmp_pat
     assert git(checkout.repo, "for-each-ref") == before
 
     with pytest.raises(RuntimeError, match="read-only Git store needs a linked worktree"):
-        prepare_critic_sandbox(
+        prepare_session_sandbox(
+            profile_for("critic"),
             tmp_path / "other/pi-session",
             str(FAKE_PI),
             worktree=forge,
@@ -280,7 +282,8 @@ def test_critic_namespace_reads_history_and_builds_but_cannot_move_a_ref(tmp_pat
             artifact_dir=tmp_path / "artifacts/other",
         )
     with pytest.raises(RuntimeError, match="extra readable path is unavailable"):
-        prepare_critic_sandbox(
+        prepare_session_sandbox(
+            profile_for("critic"),
             tmp_path / "other/pi-session",
             str(FAKE_PI),
             worktree=slot,
@@ -297,8 +300,8 @@ def test_a_supervisor_reads_its_checkout_and_its_paths_and_writes_nothing(tmp_pa
     goal = tmp_path / "goal"
     goal.mkdir()
     (goal / "GOAL.md").write_text("required reading\n")
-    sandbox = prepare_supervisor_sandbox(
-        tmp_path / "runner/pi-session", str(FAKE_PI), worktree=head, readable_paths=(goal,)
+    sandbox = prepare_session_sandbox(
+        profile_for("supervisor"), tmp_path / "runner/pi-session", str(FAKE_PI), worktree=head, readable_paths=(goal,)
     )
 
     def inside(*command: str) -> subprocess.CompletedProcess[str]:
@@ -317,7 +320,9 @@ def test_a_supervisor_writes_its_jobs_ledger_home_with_tattle_beside_its_extensi
     head = checkout.checkout_at(tmp_path / "watch/head", checkout.fetch_ref("trunk"))
     home = tmp_path / "ledgers/sv-x"
     home.mkdir(parents=True)
-    sandbox = prepare_supervisor_sandbox(tmp_path / "runner/pi-session", str(FAKE_PI), worktree=head, ledger_home=home)
+    sandbox = prepare_session_sandbox(
+        profile_for("supervisor"), tmp_path / "runner/pi-session", str(FAKE_PI), worktree=head, ledger_home=home
+    )
     assert sandbox.env["TATTLE_HOME"] == str(home)
 
     def inside(*command: str) -> subprocess.CompletedProcess[str]:
@@ -352,7 +357,8 @@ def test_mender_namespace_commits_on_its_branch_as_the_account_it_was_given(
     (scratch / "git-link").symlink_to(forge / ".git", target_is_directory=True)
     assert project_scratch_path(forge) == scratch
     cache = tmp_path / "cache"
-    sandbox = prepare_mender_sandbox(
+    sandbox = prepare_session_sandbox(
+        profile_for("mender"),
         tmp_path / "runner/pi-session",
         str(FAKE_PI),
         worktree=slot,
@@ -552,10 +558,7 @@ def test_origin_rewrite_is_scoped_to_the_account_repository(tmp_path: Path, orig
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="fork namespace requires bubblewrap")
-def test_local_only_fork_can_commit_but_cannot_push_parent_or_edit_its_pr(tmp_path, forge, monkeypatch):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Thread
-
+def test_local_only_fork_can_commit_without_parent_access(tmp_path, forge, monkeypatch):
     parent = ReviewCheckout(tmp_path / "parent", str(forge))
     parent.checkout_session(tmp_path / "parent/head", "arrdem/parent-work", parent.fetch_ref("trunk"))
     child = ReviewCheckout(tmp_path / "fork", str(forge))
@@ -567,9 +570,15 @@ def test_local_only_fork_can_commit_but_cannot_push_parent_or_edit_its_pr(tmp_pa
     (home / ".config/git").mkdir(parents=True)
     (home / ".config/git/config").write_text('[http]\nextraHeader = Authorization: token shared-parent-writer\n')
     monkeypatch.setattr(Path, "home", lambda: home)
-    sandbox = prepare_mender_sandbox(
-        tmp_path / "runner/pi-session", str(FAKE_PI), worktree=head,
-        bazel_cache_dir=tmp_path / "fork/bazel-cache", artifact_dir=tmp_path / "artifacts/fork", local_only=True,
+    monkeypatch.setenv("FORGEJO_TOKEN", "shared-parent-writer")
+    sandbox = prepare_session_sandbox(
+        profile_for("mender"),
+        tmp_path / "runner/pi-session",
+        str(FAKE_PI),
+        worktree=head,
+        bazel_cache_dir=tmp_path / "fork/bazel-cache",
+        artifact_dir=tmp_path / "artifacts/fork",
+        local_only=True,
     )
 
     def inside(*command):
@@ -578,6 +587,8 @@ def test_local_only_fork_can_commit_but_cannot_push_parent_or_edit_its_pr(tmp_pa
     assert inside("/usr/bin/test", "-e", str(home / ".gitconfig")).returncode == 1
     assert inside("/usr/bin/test", "-e", str(home / ".config/git/config")).returncode == 1
     assert not any(key.startswith("FORGEJO_") for key in sandbox.env)
+    config = inside("/usr/bin/git", "config", "--get-regexp", r"^(credential\.helper|http\.extraheader)$")
+    assert config.returncode == 1 and not config.stdout and not config.stderr
     (head / "local.txt").write_text("fork-only commit\n")
     assert inside("/usr/bin/git", "add", "local.txt").returncode == 0
     assert inside("/usr/bin/git", *IDENTITY, "commit", "-qm", "local fork edit").returncode == 0
@@ -586,46 +597,18 @@ def test_local_only_fork_can_commit_but_cannot_push_parent_or_edit_its_pr(tmp_pa
     assert inside("/usr/bin/git", "push", str(parent.repo), "HEAD:refs/heads/arrdem/parent-work").returncode != 0
     assert (git(parent.repo, "for-each-ref"), git(forge, "for-each-ref")) == before
 
-    remote = {"title": "Parent PR", "authorization": None}
-
-    class Forge(BaseHTTPRequestHandler):
-        def do_PATCH(self):
-            remote["authorization"] = self.headers.get("Authorization")
-            if remote["authorization"] == "token shared-parent-writer":
-                remote["title"] = "tampered"
-                self.send_response(204)
-            else:
-                self.send_response(403)
-            self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Forge)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        url = f"http://127.0.0.1:{server.server_port}/api/v1/repos/acme/widget/pulls/7"
-        script = (
-            "import os,urllib.request,urllib.error; "
-            f"r=urllib.request.Request({url!r}, data=b'{{}}', method='PATCH', "
-            "headers={'Authorization':'token '+os.environ.get('FORGEJO_TOKEN','')}); "
-            "urllib.request.urlopen(r, timeout=5)"
-        )
-        result = inside("/usr/bin/python3", "-c", script)
-        assert result.returncode != 0 and "403" in result.stderr
-        assert remote["title"] == "Parent PR" and remote["authorization"] == "token "
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
     # A fork can edit its own .git file, but cannot use that to obtain a writable
     # mount of the parent's common directory on its next activation.
     (head / ".git").write_text((tmp_path / "parent/head/.git").read_text())
     with pytest.raises(RuntimeError, match="local-only fork must use its independent Git store"):
-        prepare_mender_sandbox(
-            tmp_path / "runner-two/pi-session", str(FAKE_PI), worktree=head,
-            bazel_cache_dir=tmp_path / "fork/bazel-cache", artifact_dir=tmp_path / "artifacts/other", local_only=True,
+        prepare_session_sandbox(
+            profile_for("mender"),
+            tmp_path / "runner-two/pi-session",
+            str(FAKE_PI),
+            worktree=head,
+            bazel_cache_dir=tmp_path / "fork/bazel-cache",
+            artifact_dir=tmp_path / "artifacts/other",
+            local_only=True,
         )
     assert (git(parent.repo, "for-each-ref"), git(forge, "for-each-ref")) == before
 
@@ -732,7 +715,6 @@ def test_mender_has_neither_consult_nor_notify(tmp_path, monkeypatch, role):
 def test_the_runner_accepts_the_command_the_manager_builds_for_every_source_role(tmp_path: Path) -> None:
     """The launch command and the runner that reads it must agree: a role's runner that refuses its
     own command dies before writing a journal, and every activation of that role fails to start."""
-
     manager = ActivationManager(instance_root=tmp_path / "instance", runner_command=["runner"])
     launched = {}
     manager.tmux = type(
@@ -751,6 +733,7 @@ def test_the_runner_accepts_the_command_the_manager_builds_for_every_source_role
             local_only=local_only,
         )
         from firestorm.runtime.runner_main import _parser
+
         parsed = _parser().parse_args(launched["command"][1:])
         assert parsed.local_only is local_only and parsed.forge_file is None
         pi_args = [arg[len("--pi-arg=") :] for arg in launched["command"] if arg.startswith("--pi-arg=")]

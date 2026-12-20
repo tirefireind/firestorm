@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+from firestorm.plugins.agent import RUNNER_DEFAULT_SESSION_CLASS
 from firestorm.runtime.activation import ActivationManager
 
 
@@ -19,7 +20,7 @@ def main() -> int:
     parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--activation-id", required=True)
     parser.add_argument("--cwd", required=True, type=Path)
-    parser.add_argument("--role", default="mender")
+    parser.add_argument("--role", default=RUNNER_DEFAULT_SESSION_CLASS)
     parser.add_argument("--pi", default="pi")
     args = parser.parse_args()
     try:

@@ -15,7 +15,7 @@ from starlette.testclient import TestClient
 
 from firestorm import app as console
 from firestorm.plugins import agent
-from firestorm.runtime import runner_host, runner_main
+from firestorm.runtime import control_sandbox, runner_host, runner_main
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.journal import EventJournal
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
@@ -362,7 +362,6 @@ def test_display_label_cannot_confer_tools_sandbox_or_bridge_grants(rig, tmp_pat
     # Install the reviewer under its scheduler class, but with a writable worker's display label.
     profiles = {**agent.PROFILES, "critic": replace(agent.PROFILES["critic"], label=agent.PROFILES["mender"].label)}
     monkeypatch.setattr(agent, "PROFILES", profiles)
-    monkeypatch.setattr(runner_host, "PROFILES", profiles)
 
     # Capture the runner command without starting tmux. Relative paths keep the socket names short.
     monkeypatch.chdir(tmp_path)
@@ -382,10 +381,11 @@ def test_display_label_cannot_confer_tools_sandbox_or_bridge_grants(rig, tmp_pat
         pass
 
     def read_only_checkout(*_args, **kwargs):
-        assert kwargs["worktree"] == tmp_path
+        assert kwargs["writable_worktree"] == tmp_path
+        assert kwargs["git_store_readonly"] is True
         raise ReadOnlySandboxSelected
 
-    monkeypatch.setattr(runner_host, "prepare_critic_sandbox", read_only_checkout)
+    monkeypatch.setattr(control_sandbox, "prepare_control_sandbox", read_only_checkout)
     monkeypatch.setattr(runner_main, "run_host", runner_host.RunnerHost.start)
     with pytest.raises(ReadOnlySandboxSelected):
         asyncio.run(runner_main._run(args))
