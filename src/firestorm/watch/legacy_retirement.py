@@ -94,7 +94,7 @@ def _check_or_retire(web_path, dispatch_path, conversation_id, caller, expected_
                 if (
                     not blockers
                     and head.status == "running"
-                    and (block := asyncio.run(_live_blocker(dispatch_path.parent, head, driver)))
+                    and (block := asyncio.run(_live_blocker(dispatch_path.parent, head, driver, store)))
                 ):
                     blockers.append(block)
                 if not apply:
@@ -174,7 +174,7 @@ def _blockers(store, watches, conversation, head, cursor) -> list[str]:
     return blockers
 
 
-async def _live_blocker(instance: Path, head: Any, driver: Any) -> str | None:
+async def _live_blocker(instance: Path, head: Any, driver: Any, store: Store) -> str | None:
     try:
         socket = driver_directory(instance / "activations", head.id) / "driver.sock"
         summary = await asyncio.wait_for(driver(socket).summary(), timeout=1)
@@ -192,5 +192,9 @@ async def _live_blocker(instance: Path, head: Any, driver: Any) -> str | None:
     ):
         return "live runner is not verified idle"
     if not head.runner_cursor or summary.get("last_sequence") != head.runner_cursor:
-        return "live runner journal is not fully replayed"
+        return "live runner lifecycle is not fully replayed"
+    if (offset := summary.get("native_committed_offset")) is not None:
+        cursors = store.q.native_transcript_summary_cursors(activation_id=head.id).fetchall()
+        if not cursors or any(row.next_offset < offset for row in cursors if row.end_offset is None):
+            return "live runner native transcript is not fully summarized"
     return None

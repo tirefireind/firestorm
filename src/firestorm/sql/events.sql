@@ -15,10 +15,12 @@ WHERE session_id = :session_id AND seq > :after
 ORDER BY seq;
 
 -- name: review-read-paths
-SELECT DISTINCT json_extract(body, '$.args.path') AS path
+SELECT DISTINCT COALESCE(json_extract(body, '$.read_path'), json_extract(body, '$.args.path')) AS path
 FROM event
-WHERE session_id = :session_id AND kind = 'tool_execution_start'
-    AND json_extract(body, '$.toolName') = 'read' AND json_type(body, '$.args.path') = 'text';
+WHERE
+    session_id = :session_id AND kind = 'tool_execution_start'
+    AND json_extract(body, '$.toolName') = 'read'
+    AND COALESCE(json_type(body, '$.read_path'), json_type(body, '$.args.path')) = 'text';
 
 -- name: notice-origin?
 -- The prompt or owner message a session was given that a later notice echoes.
@@ -147,6 +149,7 @@ SELECT
     COALESCE(json_extract(body, '$.recorded_at'), created_at) AS at,
     json_extract(body, '$.toolCallId') AS tool_call_id,
     json_extract(body, '$.toolName') AS tool_name,
+    json_extract(body, '$.is_test_command') AS is_test_command,
     CASE
         WHEN kind = 'tool_execution_start' THEN
             COALESCE(json_extract(body, '$.args.command'), json_extract(body, '$.input.command'))

@@ -15,8 +15,14 @@ from starlette.requests import Request
 
 from firestorm import app as app_module
 from firestorm.app import Runtime
+from firestorm.envelopes import input_cause
 from firestorm.flow_page import flow_summary
+from firestorm.runtime.boot_identity import write_birth_marker
+from firestorm.runtime.journal import EventJournal, runner_journal_path
+from firestorm.runtime.live_transcript import complete_offset
+from firestorm.runtime.paths import driver_directory
 from firestorm.store import Store
+from firestorm.transcript import TranscriptStore
 
 MESSAGE = {
     "role": "assistant",
@@ -318,3 +324,425 @@ def test_the_console_answers_backpressure_and_a_flow_shows_its_own(
         assert (flow["retries"], flow["backoff_s"]) == (3, 8)
     finally:
         runtime.store.db.close()
+
+
+def test_native_summary_replay_across_web_restart_and_a_legacy_to_native_resume(tmp_path, monkeypatch):
+    roots = tmp_path / "activations"
+    monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(roots))
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    runtime = Runtime()
+    store = runtime.store
+    _events(store)  # One pre-upgrade runner's usage and quota, already accounted for.
+    store.q.insert_conversation(id="job-a", job_id="job-a", project="", forge="", mode="interactive", launch=None)
+    store.db.commit()
+    path = roots / "sv-1" / "pi-session" / "time_pi-id.jsonl"
+    path.parent.mkdir(parents=True)
+
+    def line(entry):
+        return json.dumps(entry).encode() + b"\n"
+
+    def message(entry_id, parent_id, content):
+        return {"type": "message", "id": entry_id, "parentId": parent_id, "message": content}
+
+    prior = {**MESSAGE, "content": [{"type": "text", "text": "previous body"}]}
+    path.write_bytes(line({"type": "session", "id": "pi-id"}) + line(message("a", None, prior)))
+    boundary = path.stat().st_size
+    sid = "sv-2"
+    store.register_activation(
+        activation_id=sid, job_id="job-a", role="supervisor", task_ref="goal:job-a", tasking="Resume"
+    )
+    journal = EventJournal(runner_journal_path(roots / sid), sid)
+    assert journal.compact
+    journal.append(
+        {
+            "type": "runner_ready",
+            "native_summaries": True,
+            "transcript": {
+                "path": str(path),
+                "native_session_id": "pi-id",
+                "start_offset": boundary,
+            },
+        }
+    )
+    journal.append({"type": "agent_named", "name": "head:job-a", "agent_id": "head:job-a"})
+    journal.append({"type": "owner_message", "command_id": "next", "message": "never mirror this prompt"})
+    journal.append({"type": "agent_start", "causal_command_id": "next"})
+    assistant = {**MESSAGE, "responseId": "resp-2", "content": [{"type": "text", "text": "never mirror this reply"}]}
+    result = {"role": "toolResult", "toolName": "read", "toolCallId": "call", "content": "never mirror this result"}
+    with path.open("ab") as stream:
+        stream.write(line(message("b", "a", assistant)))
+        stream.write(line(message("c", "b", result)))
+        stream.write(
+            line(
+                {
+                    "type": "custom",
+                    "id": "d",
+                    "parentId": "c",
+                    "customType": "firestorm_rate_limit",
+                    "data": {"headers": HEADERS, "status": 200},
+                }
+            )
+        )
+        stream.write(b'{"type":"compaction","id":"e","parentId":"d","summary":"Title: Native title')
+    first_end = complete_offset(path)
+    # Another reader can build the sidecar first. It must not acknowledge accounting.
+    with TranscriptStore(path, pi_session_id="pi-id").snapshot() as view:
+        assert view.committed_bytes == first_end
+        assert view.entry_count == 5
+    fence = journal.append(
+        {"type": "turn_end", "native_through": first_end, "native_anchor": {"tool_call_id": "call"}}, durable=True
+    )
+    runtime.prepare_transcript([sid])
+    assert store.activation_usage(sid)["input"] == 1000
+    assert store.job("job-a")["title"] != "Native title"
+    store.db.close()  # Web exits before handling the next fence; the runner keeps its lifecycle log.
+    with path.open("ab") as stream:
+        stream.write(b'\\nNever mirror this summary"}\n')
+        # The native writer is already ahead of the RPC consumer, even though
+        # the next turn's lifecycle has not been observed yet.
+        stream.write(line(message("f", "e", {**assistant, "responseId": "next-response"})))
+    journal.append({"type": "agent_settled", "native_through": path.stat().st_size}, durable=True)
+    runtime = Runtime()
+    try:
+        runtime.prepare_transcript([sid])
+        store = runtime.store
+        assert not store.append_runner_event(sid, fence)  # Reconnect can redeliver a previously acknowledged fence.
+        assert store.activation_usage(sid)["input"] == 1000
+        assert store.envelopes.usage(input_cause(sid, "next"))["model_calls"] == 1
+        assert store.job("job-a")["title"] == "Native title"
+        assert store.tool_activity_snapshot(sid)["count"] == 1
+        [call] = store.uq.model_calls_for_activation(activation_id=sid).fetchall()
+        assert (call.response_id, call.duration_ms, call.cost_input_usd) == ("resp-2", 4210, 0.002)
+        assert (
+            store.db.execute("SELECT COUNT(*) FROM rate_limit_sample WHERE activation_id = ?", (sid,)).fetchone()[0]
+            == 1
+        )
+        assert store.db.execute("SELECT COUNT(*) FROM transcript_summary").fetchone()[0] == 4
+        assert "never mirror" not in json.dumps(store.events(sid)).lower()
+        assert "never mirror" not in journal.path.read_text()
+        assert not (journal.path.parent / "events.jsonl").exists()
+
+        journal.append({"type": "agent_start", "causal_command_id": "other-turn"})
+        runtime.prepare_transcript([sid])
+        # The runner died before emitting this turn's end. A new activation
+        # closes and drains the predecessor slice, without counting its bytes.
+        next_id = "sv-3"
+        store.register_activation(
+            activation_id=next_id,
+            job_id="job-a",
+            role="supervisor",
+            task_ref="goal:job-a",
+            tasking="Resume again",
+        )
+        next_journal = EventJournal(runner_journal_path(roots / next_id), next_id)
+        next_journal.append(
+            {
+                "type": "runner_ready",
+                "native_summaries": True,
+                "transcript": {
+                    "path": str(path),
+                    "native_session_id": "pi-id",
+                    "start_offset": path.stat().st_size,
+                },
+            }
+        )
+        runtime.prepare_transcript([next_id])
+        assert store.activation_usage(sid)["input"] == 2000
+        assert store.activation_usage(next_id)["input"] == 0
+        assert store.envelopes.usage(input_cause(sid, "other-turn"))["model_calls"] == 1
+    finally:
+        runtime.store.db.close()
+
+
+@pytest.mark.parametrize("successor_kind", ["none", "legacy", "compact", "pending-ready"])
+def test_discovery_fences_ungraceful_retirement_at_successor_start(tmp_path, monkeypatch, successor_kind):
+    roots = tmp_path / "activations"
+    monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(roots))
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    runtime = Runtime()
+    store = runtime.store
+    predecessor, successor = "sv-1", "sv-2"
+    path = roots / predecessor / "pi-session" / "time_pi-id.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"type": "session", "id": "pi-id"}) + "\n")
+
+    def register(sid):
+        store.register_activation(
+            activation_id=sid, job_id="job-a", role="supervisor", task_ref="goal:job-a", tasking="Resume"
+        )
+
+    def ready(journal, start):
+        journal.append(
+            {
+                "type": "runner_ready",
+                "native_summaries": journal.compact,
+                "transcript": {"path": str(path), "native_session_id": "pi-id", "start_offset": start},
+            }
+        )
+
+    def write_call(response_id, tokens):
+        message = {**MESSAGE, "responseId": response_id, "usage": {**MESSAGE["usage"], "input": tokens}}
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "message", "id": response_id, "message": message}) + "\n")
+        return message
+
+    try:
+        add_job(store, "job-a", "Job A", "goal:o/r")
+        register(predecessor)
+        old = EventJournal(roots / predecessor / "lifecycle.jsonl", predecessor)
+        started = old.append({"type": "runner_started"})
+        marker = driver_directory(roots, predecessor) / "birth.json"
+        write_birth_marker(marker, activation_id=predecessor, runner_sequence=started["sequence"])
+        monkeypatch.setattr(app_module, "runner_pid_absent", lambda _pid: True)
+        ready(old, 0)
+        asyncio.run(runtime._reconcile_runners())
+        assert runtime._running_runners == {predecessor}
+        write_call("unfinished-turn", 1000)  # No final journal receipt from the dead Pi.
+        boundary = path.stat().st_size
+        store.set_session_status(predecessor, "archived")
+
+        if successor_kind != "none":
+            register(successor)
+            if successor_kind == "pending-ready":
+                # Dispatch has registered the replacement but hasn't yet published
+                # a usable boundary. The predecessor's open slice isn't proof of ownership.
+                asyncio.run(runtime._reconcile_runners())
+                assert runtime._retiring_runners == {predecessor}
+                assert store.activation_usage(predecessor)["input"] == 0
+            name = "events.jsonl" if successor_kind == "legacy" else "lifecycle.jsonl"
+            next_journal = EventJournal(roots / successor / name, successor)
+            ready(next_journal, boundary)
+            message = write_call("replacement-turn", 2000)
+            if next_journal.compact:
+                next_journal.append(
+                    {
+                        "type": "turn_end",
+                        "native_through": path.stat().st_size,
+                        "native_anchor": {"response_id": "replacement-turn"},
+                    }
+                )
+                if successor_kind == "compact":
+                    # Reconciliation must use the recorded boundary without waiting for RPC.
+                    for socket in ("control.sock", "events.sock"):
+                        (roots / successor / socket).touch()
+            else:
+                next_journal.append({"type": "message_end", "message": message})
+            assert not store.q.activation_transcript_slices(activation_id=successor).fetchone()
+
+        asyncio.run(runtime._reconcile_runners())
+        assert store.activation_usage(predecessor)["input"] == 1000
+        assert runtime._retiring_runners == set()
+        if successor_kind != "none":
+            assert store.activation_usage(successor)["input"] == 2000
+            [prior_slice] = store.q.activation_transcript_slices(activation_id=predecessor).fetchall()
+            [next_slice] = store.q.activation_transcript_slices(activation_id=successor).fetchall()
+            assert prior_slice.end_offset == next_slice.start_offset == boundary
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["first-upgrade", "rollback", "retired", "handoff", "legacy-successor", "compact-successor"]
+)
+def test_recover_native_summaries_for_phase_two_acknowledgments(tmp_path, monkeypatch, mode):
+    roots = tmp_path / "activations"
+    monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(roots))
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    runtime = Runtime()
+    store = runtime.store
+    add_job(store, "job-a", "Job A", "goal:o/r")
+    store.q.insert_conversation(id="job-a", job_id="job-a", project="", forge="", mode="interactive", launch=None)
+    store.db.commit()
+    sid = "sv-2"
+    successor = "sv-3"
+    handoff_during_rollback = mode in {"legacy-successor", "compact-successor"}
+    handoff = mode == "handoff" or handoff_during_rollback
+    store.register_activation(
+        activation_id=sid, job_id="job-a", role="supervisor", task_ref="goal:job-a", tasking="Resume"
+    )
+    path = roots / sid / "pi-session" / "time_pi-id.jsonl"
+    path.parent.mkdir(parents=True)
+
+    def write(entry):
+        with path.open("ab") as stream:
+            stream.write(json.dumps(entry).encode() + b"\n")
+            return stream.tell()
+
+    def assistant(response):
+        return write({"type": "message", "id": response, "message": {**MESSAGE, "responseId": response}})
+
+    write({"type": "session", "id": "pi-id"})
+    start = assistant("pre-resume")  # Not this activation's usage.
+    journal = EventJournal(runner_journal_path(roots / sid), sid)
+    metadata = {"path": str(path), "native_session_id": "pi-id", "start_offset": start}
+    ready = journal.append({"type": "runner_ready", "transcript": metadata, "native_summaries": True})
+
+    def phase_two_ack(record):
+        # Phase 2 registers/ends the slice and observes the receipt, but stores
+        # the host's sampled offset unchanged and has no summary cursor logic.
+        activation = record["activation_id"]
+        with store.q.transaction(mode="IMMEDIATE") as tx:
+            kind = record["type"]
+            if kind == "runner_ready":
+                # Use Phase 2's slice writes, not the current registration path:
+                # neither side of an old handoff can recover accounting yet.
+                start_offset = record["transcript"]["start_offset"]
+                if not tx.transcript_segment_by_path(path=str(path)):
+                    tx.insert_transcript_segment(
+                        segment_id="segment",
+                        session_id=activation,
+                        harness="pi",
+                        native_session_id="pi-id",
+                        path=str(path),
+                    )
+                tx.insert_activation_transcript_slice(
+                    activation_id=activation, segment_id="segment", start_offset=start_offset, end_offset=None
+                )
+                tx.close_previous_transcript_slices(
+                    activation_id=activation, segment_id="segment", start_offset=start_offset
+                )
+            elif kind == "runner_stopped":
+                store._finish_native_slice(tx, activation, record)
+            body = {"runner_sequence": record["sequence"], **record}
+            tx.insert_event(job_id="job-a", session_id=activation, kind=kind, body=json.dumps(body))
+            store.envelopes.observe(activation, record, resident=True)
+            tx.advance_runner_cursor(
+                id=activation,
+                runner_cursor=record["sequence"],
+                first_output_at=None,
+                clear_first_output=False,
+            )
+
+    def old(kind, **body):
+        receipt = journal.append({"type": kind, **body})
+        phase_two_ack(receipt)
+        return receipt["sequence"]
+
+    prior = 0
+    if mode == "rollback":
+        store.append_runner_event(sid, ready)
+        end = assistant("before-rollback")
+        store.append_runner_event(
+            sid,
+            journal.append(
+                {
+                    "type": "turn_end",
+                    "native_anchor": {"response_id": "before-rollback"},
+                    "native_through": end,
+                }
+            ),
+        )
+        prior = 1
+    else:
+        phase_two_ack(ready)
+        assert store.q.native_transcript_summary_cursors(activation_id=sid).fetchone() is None
+
+    old("agent_start", causal_command_id="during-rollback")
+    assistant("rollback-call")
+    write(
+        {"type": "message", "id": "result", "message": {"role": "toolResult", "toolCallId": "call", "toolName": "read"}}
+    )
+    write({"type": "custom", "id": "quota", "customType": "firestorm_rate_limit", "data": {"headers": HEADERS}})
+    end = write({"type": "compaction", "id": "compact", "summary": "Title: Recovered title"})
+    later = assistant("after-rollback")  # The host's sample may run past the acknowledged anchor.
+    old("turn_end", native_through=later, native_anchor={"tool_call_id": "call"})
+    settled_seq = old("agent_settled", native_through=later)
+    if mode == "retired" or handoff:
+        cursor = old("runner_stopped", native_through=end, transcript_end_offset=end)
+    else:
+        cursor = old("agent_start", causal_command_id="after-upgrade")
+    if handoff_during_rollback:
+        store.set_session_status(sid, "archived")
+        store.register_activation(
+            activation_id=successor, job_id="job-a", role="supervisor", task_ref="goal:job-a", tasking="Successor"
+        )
+        (roots / successor).mkdir()
+        compact = mode == "compact-successor"
+        successor_journal = EventJournal(
+            roots / successor / ("lifecycle.jsonl" if compact else "events.jsonl"), successor
+        )
+        ready_body = {"type": "runner_ready", "transcript": {**metadata, "start_offset": end}}
+        if compact:
+            ready_body["native_summaries"] = True
+        phase_two_ack(successor_journal.append(ready_body))
+        assert store.activation_usage(sid)["input"] == 0
+    store.db.close()
+
+    runtime = Runtime()
+    store = runtime.store
+    try:
+        if handoff_during_rollback:
+            # Re-upgrade discovers only the running successor. Do not prepare
+            # the archived predecessor's history before checking its accounting.
+            if mode == "compact-successor":
+                # Stale sockets must not block recovery from the registered slice.
+                for name in ("control.sock", "events.sock"):
+                    (roots / successor / name).touch()
+
+            async def discover_twice():
+                for _ in range(2):
+                    await runtime._reconcile_runners()
+                    await asyncio.gather(*runtime.runner_polls.values())
+
+            asyncio.run(discover_twice())
+            assert runtime._running_runners == {successor}
+            assert store.session(sid)["status"] == "archived"
+            assert store.session(successor)["runner_cursor"] == 1
+            [next_slice] = store.q.activation_transcript_slices(activation_id=successor).fetchall()
+            assert (next_slice.start_offset, next_slice.end_offset) == (end, None)
+            assert store.activation_usage(successor)["input"] == 0
+        elif mode == "handoff":
+            # The successor can be discovered first. Its start also fences the
+            # predecessor and must not cause those bytes to be lost or rebilled.
+            store.register_activation(
+                activation_id="sv-3",
+                job_id="job-a",
+                role="supervisor",
+                task_ref="goal:job-a",
+                tasking="Successor",
+            )
+            store.append_runner_event(
+                "sv-3",
+                {
+                    **ready,
+                    "activation_id": "sv-3",
+                    "transcript": {**metadata, "start_offset": end},
+                },
+            )
+            assert store.activation_usage("sv-3")["input"] == 0
+        elif mode == "first-upgrade":
+            # The next receipt may arrive over the socket before disk recovery.
+            store.append_runner_event(
+                sid,
+                journal.append(
+                    {
+                        "type": "turn_end",
+                        "native_anchor": {"response_id": "after-rollback"},
+                        "native_through": later,
+                    }
+                ),
+            )
+            cursor += 1
+        else:
+            # No new records: the old web already advanced the replay cursor.
+            runtime.prepare_transcript([sid])
+        if not handoff_during_rollback:
+            runtime.prepare_transcript([sid])
+        assert store.session(sid)["runner_cursor"] == cursor
+        extra = int(mode == "first-upgrade")
+        assert store.activation_usage(sid)["input"] == 1000 * (prior + 1 + extra)
+        assert store.envelopes.usage(input_cause(sid, "during-rollback"))["model_calls"] == 1
+        if extra:
+            assert store.envelopes.usage(input_cause(sid, "after-upgrade"))["model_calls"] == 1
+        # An old head's compaction must not change its successor's title.
+        assert store.job("job-a")["title"] == ("Job A" if handoff else "Recovered title")
+        assert store.tool_activity_snapshot(sid)["count"] == 1
+        assert (
+            store.db.execute("SELECT COUNT(*) FROM rate_limit_sample WHERE activation_id = ?", (sid,)).fetchone()[0]
+            == 1
+        )
+        assert store.q.native_settled_fence(session_id=sid, through=settled_seq).end_offset == end
+        [slice_] = store.q.activation_transcript_slices(activation_id=sid).fetchall()
+        assert (slice_.start_offset, slice_.end_offset) == (start, end if mode == "retired" or handoff else None)
+    finally:
+        store.db.close()

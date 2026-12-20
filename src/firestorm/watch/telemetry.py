@@ -7,7 +7,6 @@ their own total, so older tasks do not invent wait time from missing observation
 from __future__ import annotations
 
 import math
-import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -15,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from firestorm.activity import is_test_command
 from firestorm.watch import commands
 from firestorm.watch.cases import WatchStore, read_only
 from firestorm.watch.config import REVIEW, SUPERVISE
@@ -22,10 +22,6 @@ from firestorm.watch.config import REVIEW, SUPERVISE
 _ACTIVE = ("mend_test", "rebase_churn", "mend_code", "review_active")
 _WAIT = ("merge_wait", "ci_tail_wait", "settle_wait", "review_wait", "queue_wait")
 _PHASES = (*_ACTIVE, *_WAIT, "unattributed")
-_TEST_COMMAND = re.compile(
-    r"\b(?:bazel(?:isk)?\b[^\n;&|]*\btest\b|cargo\s+test\b|"
-    r"pytest\b|(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|go\s+test\b)"
-)
 Interval = tuple[str, datetime, datetime]
 
 
@@ -69,7 +65,8 @@ def _tests(store: Any, session: str, intervals: list[Interval], start: datetime,
             continue
         stamp = _time(row.at)
         if row.kind == "tool_execution_start":
-            if stamp and row.tool_name == "bash" and _TEST_COMMAND.search(row.command or ""):
+            test = row.is_test_command if row.is_test_command is not None else is_test_command(row.command)
+            if stamp and row.tool_name == "bash" and test:
                 running[row.tool_call_id] = max(start, stamp)
         elif began := running.pop(row.tool_call_id, None):
             until = min(stamp or end, end)

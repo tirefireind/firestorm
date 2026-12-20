@@ -16,6 +16,20 @@ VALUES (:job_id, :parent_job_id, :forked_from_seq, :branch, :branch_source, :com
 -- name: delete-fork-events!
 DELETE FROM event WHERE job_id = :job_id;
 
+-- name: delete-fork-transcript-slices!
+DELETE FROM activation_transcript_slice
+WHERE activation_id IN (
+    SELECT id FROM agent_session
+    WHERE job_id = :job_id
+);
+
+-- name: delete-fork-transcript-segments!
+DELETE FROM transcript_segment
+WHERE session_id IN (
+    SELECT id FROM agent_session
+    WHERE job_id = :job_id
+);
+
 -- name: delete-fork-sessions!
 DELETE FROM agent_session WHERE job_id = :job_id;
 

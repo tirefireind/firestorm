@@ -12,7 +12,7 @@ from firestorm import app as web
 from firestorm.driver.main import _source_jobs
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal
-from firestorm.runtime.roles import TANK_READER, TANK_WRITER
+from firestorm.runtime.roles import TANK_CONTEXT_FILE, TANK_READER, TANK_WRITER
 from firestorm.store import Store, TankBusy
 from firestorm.watch import tanks
 
@@ -335,3 +335,53 @@ def test_console_routes_and_websocket_replay(room_data, tmp_path, monkeypatch):
     with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect("/ws/tanks/missing") as ws:
         ws.receive_json()
     assert exc.value.code == 4404
+
+
+@pytest.mark.parametrize("records_read", [1, 2])
+def test_room_turn_reads_reply_and_attests_context_from_native_log(tmp_path, records_read):
+    native = tmp_path / "pi-session" / "time_pi-id.jsonl"
+    native.parent.mkdir()
+    context = native.parent / TANK_CONTEXT_FILE
+    context.write_text('{"records":2}\n')
+    journal = EventJournal(tmp_path / "lifecycle.jsonl", "fish")
+    journal.append(
+        {
+            "type": "runner_ready",
+            "native_summaries": True,
+            "transcript": {
+                "path": str(native),
+                "native_session_id": "pi-id",
+                "start_offset": 0,
+            },
+        }
+    )
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "toolCall", "name": "read", "id": "read", "arguments": {"path": str(context)}}],
+        },
+        {
+            "role": "toolResult",
+            "toolName": "read",
+            "toolCallId": "read",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "\n".join(
+                        json.dumps({"record": i}, separators=(",", ":")) for i in range(1, records_read + 1)
+                    ),
+                },
+            ],
+        },
+        {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Fish reply"}]},
+    ]
+    entries = [{"type": "session", "id": "pi-id"}] + [{"type": "message", "message": message} for message in messages]
+    native.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+    reader = tanks.TurnJournal(journal.path)
+    assert reader.reply() is None
+    journal.append({"type": "agent_settled", "native_through": native.stat().st_size})
+    assert reader.reply() == (
+        ("Fish reply", "")
+        if records_read == 2
+        else ("", "The fish did not finish reading room history; those messages remain unread.")
+    )

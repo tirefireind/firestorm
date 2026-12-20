@@ -16,6 +16,7 @@ from firestorm._queries import Queries as ConsoleQueries
 from websockets.sync.client import connect
 
 from firestorm.connections import Database, read_only
+from firestorm.runtime.journal import last_complete_line, runner_journal_path
 
 
 def process_identity(pid: int) -> tuple[int, int]:
@@ -84,12 +85,13 @@ def clean_exited_sessions(instance_root: Path, before_owners: dict[int, str], af
             birth_path = private / "birth.json"
         if not exit_path.is_file():
             exit_path = private / "exit.json"
-        journal = private / "events.jsonl"
+        journal = runner_journal_path(private)
         if not birth_path.is_file() or not exit_path.is_file() or not journal.is_file():
             continue
         try:
             birth, stopped = json.loads(birth_path.read_text()), json.loads(exit_path.read_text())
-            last = json.loads(journal.read_bytes().splitlines()[-1])
+            with journal.open("rb") as stream:
+                last = json.loads(last_complete_line(stream, journal.stat().st_size) or b"{}")
         except (OSError, ValueError, IndexError):
             continue
         runner_pid = birth.get("runner_pid")
@@ -99,6 +101,7 @@ def clean_exited_sessions(instance_root: Path, before_owners: dict[int, str], af
             and stopped.get("activation_id") == activation_id
             and stopped.get("runner_pid") == runner_pid
             and stopped.get("pi_returncode") == 0
+            and last.get("activation_id") == activation_id
             and last.get("type") == "runner_stopped"
             and last.get("sequence") == stopped.get("journal_sequence")
             and last.get("stop_command_id") == stopped.get("stop_command_id")

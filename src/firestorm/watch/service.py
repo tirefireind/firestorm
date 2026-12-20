@@ -48,6 +48,7 @@ from firestorm.plugins.midden import Midden, MiddenError
 from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.registry import PLUGINS
 from firestorm.runtime.control_sandbox import project_scratch_path
+from firestorm.runtime.journal import runner_journal_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import DriverClient, RunnerClient
 from firestorm.statechart import StateChart
@@ -1096,7 +1097,7 @@ class WatchService:
 
     def _runner_events(self, activation_id: str) -> Iterator[dict[str, Any]]:
         # Read directly even if the web process has not yet tailed the old runner.
-        path = self.instance_root / "activations" / activation_id / "events.jsonl"
+        path = runner_journal_path(self.instance_root / "activations" / activation_id)
         try:
             with path.open("rb") as stream:
                 for line in stream:
@@ -2035,7 +2036,7 @@ class WatchService:
                     )
                 if activation_id not in self.stopping:
                     # Archival alone is not a fence: in-flight deliveries may still reach a live runner.
-                    journal = self.instance_root / "activations" / activation_id / "events.jsonl"
+                    journal = runner_journal_path(self.instance_root / "activations" / activation_id)
                     self.web_store.recover_retired_agent_wakes(activation_id, journal)
         except (sqlite3.Error, OSError, RuntimeError) as exc:
             log.warning("could not archive or reconcile finished session %s: %s", activation_id, exc)

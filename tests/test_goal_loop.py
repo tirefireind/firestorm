@@ -20,6 +20,7 @@ from firestorm.bundles.manifest import build_stormfile, install
 from firestorm.flows.ledgers import Ledger, digest
 from firestorm.goal_loop import goal_loop_ledgers
 from firestorm.lookout import build_lookout
+from firestorm.runtime.runner_host import RunnerHost
 from firestorm.storm_ledgers import look_ledgers
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands
@@ -467,8 +468,11 @@ def test_only_the_directors_apex_session_crosses_into_another_storm(tmp_path: Pa
     ).apex
 
 
+@pytest.mark.parametrize("journal_name", ["events.jsonl", "lifecycle.jsonl"])
 def test_pipeline_telemetry_accounts_for_waits_and_uses_task_time_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    journal_name: str,
 ) -> None:
 
     rig = Rig(tmp_path)
@@ -507,18 +511,43 @@ def test_pipeline_telemetry_accounts_for_waits_and_uses_task_time_once(
         now=at(10),
         **common,
     )
-    for kind, seconds in (("tool_execution_start", 20), ("tool_execution_end", 32)):
-        rig.web.append(
-            "mender-1",
-            job,
-            kind,
-            {
-                "toolCallId": "verify",
-                "toolName": "bash",
-                "args": {"command": "bazel test //..."},
-                "recorded_at": at(seconds).isoformat(),
-            },
+    rig.web.register_activation(
+        activation_id="mender-1",
+        job_id=job,
+        role="mender",
+        task_ref=f"span:{task}",
+        tasking="Move state",
+    )
+    host = RunnerHost(
+        activation_id="mender-1",
+        cwd=tmp_path,
+        session_dir=tmp_path / "session",
+        journal_path=tmp_path / journal_name,
+        control_socket=tmp_path / "control.sock",
+        events_socket=tmp_path / "events.sock",
+    )
+    for kind, seconds, call_id, command in (
+        ("tool_execution_start", 11, "inspect", "git status"),
+        ("tool_execution_end", 16, "inspect", ""),
+        ("tool_execution_start", 20, "verify", "bazel test --build_tag_filters=-standalone-concept-bake //..."),
+        ("tool_execution_end", 32, "verify", ""),
+    ):
+        monkeypatch.setattr(host.journal, "_timestamp", lambda seconds=seconds: at(seconds).isoformat())
+        asyncio.run(
+            host._on_pi_event(
+                {
+                    "type": kind,
+                    "toolCallId": call_id,
+                    "toolName": "bash",
+                    **({"args": {"command": command}} if command else {}),
+                }
+            )
         )
+    for event in host.journal.read_after(0):
+        if journal_name == "lifecycle.jsonl" and event["type"] == "tool_execution_start":
+            assert event["is_test_command"] == (event["toolCallId"] == "verify")
+            assert "args" not in event and "input" not in event
+        rig.web.append_runner_event("mender-1", event)
     watch.mends.finish_case("mender-1", "opened", pr=pr, now=at(40))
     records.set_task_pr(job, task, pr)
 
