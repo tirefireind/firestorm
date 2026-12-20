@@ -2662,7 +2662,7 @@ def test_a_pull_request_waiting_on_review_holds_no_token_and_is_not_orphaned_for
     assert (usage["implementer"], usage["finisher"]) == (0, 0)
     reason = "free a finisher token for #1594"
     rig.ask(head, "stop_task", task="1", reason=reason)
-    command = rig.web.wq.supervisor_command(id=f"call-{rig.calls}")
+    command = rig.web.wq.job_command(id=f"call-{rig.calls}")
     assert json.loads(command.payload) == {"task": 1, "reason": reason}
     rig.tick(300)
     rig.settle(head)
@@ -3399,7 +3399,7 @@ def test_assignment_tokens_reserve_room_for_finishing_and_bound_child_supervisor
     assert rig.web.job("sv-child") and not rig.web.job("sv-excess")
     work = rig.service.work
     assert [row.title for row in work.records.tasks("sv-netauth")] == ["First", "Second", "Take over"]
-    assert len(rig.web.wq.pending_supervisor_commands(job_id="sv-netauth").fetchall()) == 0
+    assert len(rig.web.wq.pending_job_commands(job_id="sv-netauth").fetchall()) == 0
     # The shared queue uses its first worker slot on the open PR despite earlier fresh requests.
     workers = [launch["task_ref"] for launch in rig.runners.launched if launch["role"] == "mender"]
     assert workers[0].startswith("span:3@") and len(workers) == 3
@@ -3625,7 +3625,7 @@ def test_scout_refuses_unbounded_or_invalid_input(tmp_path: Path, payload: dict)
     head = rig.start()
     with pytest.raises(ValueError, match="scout"):
         rig.ask(head, "scout", **payload)
-    assert not rig.web.wq.pending_supervisor_commands(job_id="sv-netauth").fetchall()
+    assert not rig.web.wq.pending_job_commands(job_id="sv-netauth").fetchall()
 
 
 def test_scout_expires_while_worker_capacity_is_unavailable(tmp_path: Path):

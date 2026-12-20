@@ -47,7 +47,7 @@ def test_validate_oplog_conforms_and_flags_premature_victory_and_unauthenticated
         + "\n"
     )
     with rig.web.db:
-        rig.web.wq.insert_supervisor_command(
+        rig.web.wq.insert_job_command(
             id="g1",
             job_id="sv-netauth",
             activation_id=head,

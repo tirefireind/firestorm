@@ -988,7 +988,7 @@ def test_fork_live_non_apex_session_cannot_read_parent_or_revise_other_flowsets(
         with pytest.raises(ValueError, match="unavailable (in this conversation|to a local-only fork)"):
             commands.submit(p.store, dispatch_path=p.instance / "dispatch.sqlite3", command_id=action,
                             activation_id=activation, action=action, payload=payload)
-    assert not p.store.wq.pending_supervisor_commands(job_id=made["job_id"]).fetchall()
+    assert not p.store.wq.pending_job_commands(job_id=made["job_id"]).fetchall()
 
 
 def test_fork_queued_inputs_and_usage_are_not_replayed(fork_parent) -> None:

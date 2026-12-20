@@ -77,54 +77,55 @@ CREATE TABLE supervisor_assignment_reservation (
     command_id TEXT PRIMARY KEY REFERENCES supervisor_command (id)
 );
 
--- name: supervisor-assignment-reservations
+-- name: job-assignment-reservations
 SELECT
     id,
     action,
     payload
-FROM supervisor_command
+FROM job_command
 WHERE
     job_id = :job_id AND action IN ('spawn_task', 'spawn_supervisor')
-    AND (taken_at IS NULL OR id IN (SELECT command_id FROM supervisor_assignment_reservation));
+    AND (taken_at IS NULL OR id IN (SELECT command_id FROM job_command_claim));
 
--- name: reserve-taken-supervisor-command!
--- The table's historical name comes from capacity accounting. Reserve every
--- claimed command until its effects settle, but count only assignments above.
-INSERT INTO supervisor_assignment_reservation (command_id) VALUES (:id);
+-- name: insert-job-command-claim!
+-- Track every claim until its effects settle, but count only assignments above.
+INSERT INTO job_command_claim (command_id) VALUES (:id);
 
--- name: has-claimed-supervisor-command?
+-- name: has-claimed-job-command?
 SELECT 1 AS found
-FROM supervisor_assignment_reservation AS r
-JOIN supervisor_command AS c ON c.id = r.command_id
-WHERE c.job_id = :job_id
-LIMIT 1;
+WHERE EXISTS (
+    SELECT 1
+    FROM job_command_claim AS r
+    INNER JOIN job_command AS c ON r.command_id = c.id
+    WHERE c.job_id = :job_id
+);
 
--- name: settle-supervisor-command!
-DELETE FROM supervisor_assignment_reservation
+-- name: settle-job-command!
+DELETE FROM job_command_claim
 WHERE command_id = :id;
 
--- name: recover-supervisor-reservations!
-DELETE FROM supervisor_assignment_reservation
+-- name: recover-job-command-claims!
+DELETE FROM job_command_claim
 WHERE command_id IN (
-    SELECT id FROM supervisor_command
+    SELECT id FROM job_command
     WHERE job_id = :job_id
 );
 
--- name: supervisor-command?
-SELECT * FROM supervisor_command
+-- name: job-command?
+SELECT * FROM job_command
 WHERE id = :id;
 
--- name: insert-supervisor-command!
-INSERT INTO supervisor_command (id, job_id, activation_id, action, payload, payload_hash)
+-- name: insert-job-command!
+INSERT INTO job_command (id, job_id, activation_id, action, payload, payload_hash)
 VALUES (:id, :job_id, :activation_id, :action, :payload, :payload_hash);
 
--- name: pending-supervisor-commands
-SELECT * FROM supervisor_command
+-- name: pending-job-commands
+SELECT * FROM job_command
 WHERE job_id = :job_id AND taken_at IS NULL
 ORDER BY rowid;
 
--- name: take-supervisor-command!
-UPDATE supervisor_command SET taken_at = CURRENT_TIMESTAMP
+-- name: take-job-command!
+UPDATE job_command SET taken_at = CURRENT_TIMESTAMP
 WHERE id = :id AND taken_at IS NULL;
 
 -- name: instance-bundle?
@@ -258,13 +259,13 @@ WHERE job_id = :job_id AND revision = :expected_revision;
 -- name: migration_0009_prime_duty_commands#
 CREATE INDEX supervisor_command_by_time ON supervisor_command (job_id, created_at);
 
--- name: prime-duty-commands
+-- name: job-commands-in-window
 SELECT
     created_at,
     activation_id,
     action,
     json_extract(payload, '$.grade') AS grade
-FROM supervisor_command
+FROM job_command
 WHERE job_id = :job_id AND created_at >= :since AND created_at < :until
 ORDER BY created_at;
 
@@ -275,7 +276,7 @@ SELECT
     activation_id,
     payload,
     created_at
-FROM supervisor_command
+FROM job_command
 WHERE action = 'grade_turn' AND created_at >= :since
 ORDER BY created_at;
 
@@ -328,3 +329,106 @@ ALTER TABLE pr_review_submission ADD COLUMN report TEXT;
 
 -- name: migration_0011_pr_ci_unrelated_lookup#
 CREATE INDEX pr_ci_unrelated_lookup ON pr_review_submission (pr, head_sha) WHERE ci_unrelated != '[]';
+
+-- name: migration_0012_job_command_queue#
+-- Keep the previous release able to claim and settle commands during restart or rollback.
+-- As with dispatch bookkeeping, Queries.migrate commits the copy, bridge, and receipt together.
+BEGIN;
+
+CREATE TABLE job_command (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    "action" TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    taken_at TEXT
+);
+CREATE INDEX job_command_pending ON job_command (job_id)
+WHERE taken_at IS NULL;
+CREATE INDEX job_command_by_time ON job_command (job_id, created_at);
+
+CREATE TABLE job_command_claim (
+    command_id TEXT PRIMARY KEY REFERENCES job_command (id)
+);
+
+-- Queue order is rowid, not creation time: preserve it on copy and on every enqueue.
+INSERT INTO job_command (rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at)
+SELECT
+    rowid,
+    id,
+    job_id,
+    activation_id,
+    action,
+    payload,
+    payload_hash,
+    created_at,
+    taken_at
+FROM supervisor_command;
+
+INSERT INTO job_command_claim (rowid, command_id)
+SELECT
+    rowid,
+    command_id
+FROM supervisor_assignment_reservation;
+
+-- Commands are append-only apart from taken_at; claims are inserted and deleted.
+-- Mirror just those writes, with guards so paired triggers stop even with recursion enabled.
+CREATE TRIGGER job_command_from_previous_insert AFTER INSERT ON supervisor_command
+BEGIN
+    INSERT INTO job_command (rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at)
+    VALUES (
+        new.rowid, new.id, new.job_id, new.activation_id, new.action, new.payload, new.payload_hash,
+        new.created_at, new.taken_at
+    )
+    ON CONFLICT (rowid) DO NOTHING;
+END;
+
+CREATE TRIGGER job_command_to_previous_insert AFTER INSERT ON job_command
+BEGIN
+    INSERT INTO supervisor_command (
+        rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at
+    )
+    VALUES (
+        new.rowid, new.id, new.job_id, new.activation_id, new.action, new.payload, new.payload_hash,
+        new.created_at, new.taken_at
+    )
+    ON CONFLICT (rowid) DO NOTHING;
+END;
+
+CREATE TRIGGER job_command_from_previous_take AFTER UPDATE OF taken_at ON supervisor_command
+BEGIN
+    UPDATE job_command SET taken_at = new.taken_at
+    WHERE rowid = new.rowid AND taken_at IS NOT new.taken_at;
+END;
+
+CREATE TRIGGER job_command_to_previous_take AFTER UPDATE OF taken_at ON job_command
+BEGIN
+    UPDATE supervisor_command SET taken_at = new.taken_at
+    WHERE rowid = new.rowid AND taken_at IS NOT new.taken_at;
+END;
+
+CREATE TRIGGER job_command_claim_from_previous_insert AFTER INSERT ON supervisor_assignment_reservation
+BEGIN
+    INSERT INTO job_command_claim (rowid, command_id) VALUES (new.rowid, new.command_id)
+    ON CONFLICT (rowid) DO NOTHING;
+END;
+
+CREATE TRIGGER job_command_claim_to_previous_insert AFTER INSERT ON job_command_claim
+BEGIN
+    INSERT INTO supervisor_assignment_reservation (rowid, command_id) VALUES (new.rowid, new.command_id)
+    ON CONFLICT (rowid) DO NOTHING;
+END;
+
+CREATE TRIGGER job_command_claim_from_previous_delete AFTER DELETE ON supervisor_assignment_reservation
+BEGIN
+    DELETE FROM job_command_claim
+    WHERE rowid = old.rowid;
+END;
+
+CREATE TRIGGER job_command_claim_to_previous_delete AFTER DELETE ON job_command_claim
+BEGIN
+    DELETE FROM supervisor_assignment_reservation
+    WHERE rowid = old.rowid;
+END;

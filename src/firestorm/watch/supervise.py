@@ -1275,7 +1275,7 @@ class Supervising:
 
     async def _carry_queued_commands(self, now: datetime) -> None:
         config = self.config
-        for command in self.service.web_store.take_supervisor_commands(config.id):
+        for command in self.service.web_store.take_job_commands(config.id):
             root = self.service.web_store.envelopes.cause(command_cause(command["id"]))
             audited = command["action"].removeprefix(commands.WATCHDOG_PREFIX)
             try:
@@ -2322,9 +2322,7 @@ class Supervising:
     def _require_token(self, bucket: str, *, after_reservations: bool = False) -> None:
         job = self.config.id
         reservations = (
-            self.service.web_store.wq.supervisor_assignment_reservations(job_id=job).fetchall()
-            if after_reservations
-            else ()
+            self.service.web_store.wq.job_assignment_reservations(job_id=job).fetchall() if after_reservations else ()
         )
         usage = self.service.store.supervisor_usage(job)
         for row in reservations:

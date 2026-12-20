@@ -277,7 +277,7 @@ def test_spare_search_does_not_starve_a_storm_finish(
                 await rig.finish_pass(job)
                 assert rig.web.job(job)["state"] == "done"
                 assert not rig.web.watch_triggers(job)
-                assert not rig.web.wq.pending_supervisor_commands(job_id=job).fetchone()
+                assert not rig.web.wq.pending_job_commands(job_id=job).fetchone()
                 assert starts == ([job] if deferred else [])
             finally:
                 await rig.dispatch.close()
