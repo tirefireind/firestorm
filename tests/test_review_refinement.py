@@ -15,8 +15,10 @@ import pytest
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 
+from firestorm.app import Runtime
 from firestorm.bundles.manifest import BundleError, build_stormfile, bundle_loader, read, write
 from firestorm.bundles.rule_graph import RuleGraph
+from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import Store
 from firestorm.watch.cases import WatchStore
 from firestorm.watch.review_refinement import coverage_facts, refinement_pin
@@ -232,7 +234,10 @@ def _bridge(store, driver_path, dispatch, bundle, targets, checkout, base, head)
         emitted.append(kind)
         store.append(activation_id, JOB, kind, payload)
 
-    runtime = SimpleNamespace(store=store, driver_path=driver_path, emit=emit)
+    runtime = Runtime.__new__(Runtime)
+    runtime.store, runtime.driver_path, runtime.emit = store, driver_path, emit
+    runtime.runner_root = driver_path.parent / "activations"
+    runtime.journal_stamps = {}
     app = Starlette(routes=watch_routes(lambda: runtime, agent_session, None))
 
     def submit(command, verdict="request_changes", body=DRAFT, activation_id="critic", **overrides):
@@ -257,7 +262,7 @@ def _bridge(store, driver_path, dispatch, bundle, targets, checkout, base, head)
         response = asyncio.run(request())
         return response.status_code, response.json()
 
-    return SimpleNamespace(store=store, submit=submit, activate=activate, emitted=emitted)
+    return SimpleNamespace(store=store, submit=submit, activate=activate, emitted=emitted, runtime=runtime)
 
 
 def test_warm_draft_and_final_are_distinct_and_command_retries_are_idempotent(bridge):
@@ -328,6 +333,39 @@ def test_only_this_activations_structured_read_events_count(bridge):
     status, result = bridge.submit("approve", verdict="approve", body="Looks good.")
     assert status == 200 and result["refinement"]["mode"] == "unread_coverage"
     assert result["refinement"]["files"] == ["new\tname.py", "peer.py"]
+
+
+@pytest.mark.parametrize("journal_name", ["events.jsonl", "lifecycle.jsonl"])
+def test_draft_replays_read_receipts_before_refining_an_active_turn(bridge, journal_name):
+    bridge.activate()
+    root = bridge.runtime.runner_root / "critic"
+    host = RunnerHost(
+        activation_id="critic",
+        cwd=root,
+        session_dir=root / "pi-session",
+        journal_path=root / journal_name,
+        control_socket=root / "control.sock",
+        events_socket=root / "events.sock",
+    )
+    paths = ["./app.py", "new\tname.py", "peer.py"]
+    for i, path in enumerate(paths):
+        asyncio.run(
+            host._on_pi_event(
+                {
+                    "type": "tool_execution_start",
+                    "toolName": "read",
+                    "toolCallId": str(i),
+                    "args": {"path": path, "offset": 17},
+                }
+            )
+        )
+    assert bridge.store.session("critic")["runner_cursor"] == 0
+    status, result = bridge.submit("approve", verdict="approve", body="Looks good.")
+    assert status == 200 and result["verdict"] == "approve" and "refinement" not in result
+    assert bridge.store.session("critic")["runner_cursor"] == len(paths)
+    if journal_name == "lifecycle.jsonl":
+        assert [event["read_path"] for event in host.journal.read_after(0)] == paths
+        assert all("args" not in event for event in host.journal.read_after(0))
 
 
 @pytest.mark.parametrize(

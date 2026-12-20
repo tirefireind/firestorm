@@ -24,16 +24,19 @@ INSERT INTO event (job_id, session_id, kind, body)
 VALUES (:job_id, :session_id, 'consultation', :body);
 
 -- name: count-tool-calls?
-SELECT COUNT(*) AS calls FROM event
+SELECT COUNT(DISTINCT COALESCE(json_extract(body, '$.toolCallId'), seq)) AS calls FROM event
 WHERE
-    session_id = :session_id AND kind = 'tool_execution_start'
+    session_id = :session_id AND kind IN ('tool_execution_start', 'tool_call_summary')
     AND seq > :since_seq AND seq <= :cursor;
 
 -- name: latest-user-message-seq?
 SELECT COALESCE(MAX(seq), 0) AS marker FROM event
 WHERE
-    session_id = :session_id AND seq <= :cursor AND kind = 'message_end'
-    AND COALESCE(json_extract(body, '$.role'), json_extract(body, '$.message.role')) = 'user';
+    session_id = :session_id AND seq <= :cursor
+    AND (kind = 'native_user_input' OR (
+        kind = 'message_end'
+        AND COALESCE(json_extract(body, '$.role'), json_extract(body, '$.message.role')) = 'user'
+    ));
 
 -- name: latest-event-seq?
 SELECT COALESCE(MAX(seq), 0) AS cursor FROM event
@@ -105,7 +108,7 @@ WHERE
         SELECT 1 FROM event AS finish
         WHERE
             finish.session_id = start.session_id
-            AND finish.kind IN ('tool_execution_end', 'tool_cancel_confirmed')
+            AND finish.kind IN ('tool_execution_end', 'tool_cancel_confirmed', 'tool_call_summary')
             AND finish.seq > start.seq
             AND finish.seq <= :cursor
             AND json_extract(finish.body, '$.toolCallId') = json_extract(start.body, '$.toolCallId')

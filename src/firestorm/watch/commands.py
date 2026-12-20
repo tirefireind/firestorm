@@ -1265,6 +1265,58 @@ def _fork_message_fingerprint(message: dict[str, Any]) -> dict[str, Any]:
     return fingerprint
 
 
+def _compact_fork_boundary(events: list[dict[str, Any]], ready_index: int) -> int:
+    """Resolve the pinned compact receipts without borrowing a fence from an earlier turn."""
+    ready = events[ready_index]["body"].get("transcript")
+    boundary = ready.get("start_offset") if isinstance(ready, dict) else None
+    if type(boundary) is not int or boundary < 0:
+        raise ValueError("the parent Pi transcript has no registered byte boundary")
+
+    active_tools: set[str] = set()
+    unfenced_turn = unfenced_compaction = unfenced_progress = False
+    for event in events[ready_index + 1:]:
+        kind, body = event["kind"], event["body"]
+        if kind in {"agent_start", "turn_start", "message_end", "tool_execution_start", "tool_execution_end"}:
+            unfenced_turn = True
+        if isinstance(call := body.get("toolCallId"), str):
+            if kind == "tool_execution_start":
+                active_tools.add(call)
+            elif kind == "tool_execution_end":
+                active_tools.discard(call)
+        if kind in {"compaction_start", "auto_compaction_started"}:
+            unfenced_compaction = True
+
+        offset = body.get("native_through")
+        valid = type(offset) is int and offset >= boundary
+        advanced = valid and offset > boundary
+        if kind == "runner_stopped" or (kind == "agent_settled" and body.get("source") == "runner_recovery"):
+            # Process exit (including crash recovery) fences the full native tail.
+            unfenced_turn = unfenced_compaction = not valid
+        elif kind in {"turn_end", "agent_settled"}:
+            if not valid:
+                unfenced_turn = True
+            elif body.get("native_anchor") is not None:
+                # The store advances an anchored fence only if its entry was found.
+                unfenced_turn = not advanced
+        elif kind == "compaction_end":
+            unfenced_compaction = body.get("succeeded") is True and not advanced
+        elif kind == "auto_compaction_finished" and body.get("started") is True:
+            if body.get("recovery") == "stopping_runner":
+                unfenced_compaction = True
+            elif body.get("status") != "succeeded" or advanced:
+                unfenced_compaction = False
+        if kind == "native_progress" or advanced or (kind == "runner_stopped" and valid):
+            unfenced_progress = kind == "native_progress" and not advanced
+        if valid:
+            boundary = offset
+
+    if active_tools:
+        raise ValueError("cannot fork a transcript with outstanding tool calls; choose a settled cutoff")
+    if unfenced_turn or unfenced_compaction or unfenced_progress:
+        raise ValueError("the fork cutoff has no verified Pi transcript boundary; choose a settled cutoff")
+    return boundary
+
+
 def _fork_transcript(
     directory: Path, events: list[dict[str, Any]], *, new_session_id: str, cwd: Path
 ) -> tuple[str, list[dict[str, Any]], str | None]:
@@ -1272,8 +1324,8 @@ def _fork_transcript(
 
     A live Pi writer may already be ahead of the console, or halfway through its last line.
     Complete entries through the last entry_appended ID or uniquely matched message_end/
-    compaction_end at the pinned cutoff are copied. Missing/ambiguous mappings, broken ancestry and
-    outstanding tool calls fail closed.
+    compaction_end at the pinned cutoff are copied for old hosts. Compact hosts give
+    an explicit complete-byte fence. Broken ancestry and outstanding tool calls fail closed.
     """
     files = list(directory.glob("*.jsonl"))
     identities = [event["body"].get("pi", {}) for event in events if event["kind"] == "runner_ready"]
@@ -1282,13 +1334,22 @@ def _fork_transcript(
         files = [path for path in files if path.name.endswith(f"_{identity}.jsonl")]
     if len(files) != 1:
         raise ValueError("the parent Pi transcript is unavailable or ambiguous")
+    ready_index = next((i for i in reversed(range(len(events))) if events[i]["kind"] == "runner_ready"), None)
+    native_through = None
+    if ready_index is not None and events[ready_index]["body"].get("native_summaries") is True:
+        native_through = _compact_fork_boundary(events, ready_index)
     source = _fork_path(directory.resolve(), files[0].name)
     # O_NOFOLLOW also closes the final-component symlink race after path validation.
     fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("the parent Pi transcript must be a regular file")
-        data = stream.read()
+        if native_through == 0:
+            data = stream.readline()  # Fresh idle activation: the header only.
+        else:
+            data = stream.read() if native_through is None else stream.read(native_through)
+            if native_through is not None and (len(data) != native_through or not data.endswith(b"\n")):
+                raise ValueError("the parent Pi transcript no longer covers its saved byte boundary")
     lines = data.splitlines(keepends=True)
     if not lines:
         raise ValueError("the parent Pi transcript is empty")
@@ -1304,7 +1365,7 @@ def _fork_transcript(
         or (event["kind"] == "compaction_end"
             and not event["body"].get("aborted") and not event["body"].get("errorMessage"))
     ]
-    marker = markers[-1] if markers else None
+    marker = markers[-1] if markers and native_through is None else None
     marked_entry = marker["body"].get("entry") if marker and marker["kind"] == "entry_appended" else None
     cutoff = marked_entry.get("id") if isinstance(marked_entry, dict) else None
     message_cutoff = (
@@ -1347,7 +1408,7 @@ def _fork_transcript(
         cutoff = matches[0]
     copied, seen, pending = [], set(), set()
     found = marker is None
-    if marker is not None:
+    if marker is not None or native_through is not None:
         for line in lines[1:]:
             if not line.endswith(b"\n"):
                 break
@@ -1502,13 +1563,13 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
         staged_activation = _fork_path(root, "activations", bootstrap)
         if store.job(fork_id) or any(path.exists() for path in (staged_root, staged_ledger, staged_activation)):
             raise ValueError("fork identity collision; try again")
-        # Only artifacts successfully created by this call are eligible for rollback cleanup.
-        staged_root.mkdir(parents=True, mode=0o700)
-        fork_root = staged_root
-        new_head = fork_root / "head"
+        new_head = staged_root / "head"
         text, _, transcript_cwd = _fork_transcript(
             transcript_dir, transcript_events, new_session_id=str(uuid.uuid4()), cwd=new_head,
         )
+        # Only artifacts successfully created by this call are eligible for rollback cleanup.
+        staged_root.mkdir(parents=True, mode=0o700)
+        fork_root = staged_root
         parent_prefix = parent_config.policy.branch_prefix
         # Keep the project's namespace, not an ever-growing chain of ancestor job prefixes.
         namespace, slash, _ = parent_prefix.rpartition("/")
@@ -1578,7 +1639,8 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
         destination = activation_root / "pi-session"
         destination.mkdir(mode=0o700)
         header = json.loads(text.splitlines()[0])
-        (destination / f"fork_{header['id']}.jsonl").write_text(text)
+        transcript_path = destination / f"fork_{header['id']}.jsonl"
+        end_offset = transcript_path.write_bytes(text.encode())
         provenance = {
             "parent_job_id": job_id,
             "forked_from_seq": snapshot["seq"],
@@ -1610,7 +1672,9 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
                 defaults=_default_supervisor_defaults(),
                 provenance=provenance,
                 activation_id=bootstrap,
-                events=transcript_events,
+                transcript_path=transcript_path,
+                native_session_id=header["id"],
+                end_offset=end_offset,
             )
         # Cross-database staging is deliberately fail-closed. Only now is admission enabled;
         # a process crash before this point leaves a paused, inspectable conversation.

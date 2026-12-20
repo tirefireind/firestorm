@@ -15,6 +15,7 @@ from typing import Any, Callable
 from firestorm.envelopes import input_cause
 from firestorm.mailbox import Mailbox, failure_id
 from firestorm.mailbox_policy import resolve_policy
+from firestorm.runtime.journal import runner_journal_path
 from firestorm.runtime.runner_client import (
     RunnerBusy,
     RunnerClient,
@@ -70,7 +71,7 @@ class MailboxHost:
         Byte offsets and observed event effects commit together. A partial final line
         is retried, and journal gaps/corruption are never silently skipped.
         """
-        path = self.instance_root / "activations" / sid / "events.jsonl"
+        path = runner_journal_path(self.instance_root / "activations" / sid)
         key = f"file:{sid}"
         session = self.store.session(sid)
         web_cursor = int(session["runner_cursor"]) if session else None
@@ -105,6 +106,8 @@ class MailboxHost:
                         self.mailbox.observe(actor, sid, {**record, "runner_sequence": sequence})
                         self.mailbox.q.advance_cursor(self.mailbox.db, session_id=key, sequence=stream.tell())
                     mailbox_cursor = sequence
+            if session and session["status"] == "running":
+                self.store.recover_native_slice(sid)
         except (OSError, ValueError, TypeError):
             # Web-ingested copies below are also valid evidence. One absent/corrupt
             # runner journal must not stop other actors' delivery and TTL handling.

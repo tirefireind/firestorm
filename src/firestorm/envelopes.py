@@ -100,6 +100,23 @@ class PlanEnvelopes:
         turn = self.q.plan_turn(activation_id=activation_id)
         return turn.root_id if turn else self.root(activation_dispatch(activation_id))
 
+    def _turn_dispatch(self, activation_id: str, command: Any, sequence: int) -> str:
+        base = activation_dispatch(activation_id)
+        if command == f"initial:{activation_id}" and self.root(base):
+            return base
+        return (
+            input_cause(activation_id, command)
+            if isinstance(command, str)
+            else f"runner-turn:{activation_id}:{sequence}"
+        )
+
+    def historical_root(self, activation_id: str, turn: dict[str, Any] | None) -> str | None:
+        if turn is not None:
+            dispatch = self._turn_dispatch(activation_id, turn["causal_command_id"], turn["runner_sequence"])
+            if root := self.root(dispatch):
+                return root
+        return self.root(activation_dispatch(activation_id))
+
     def observe(self, activation_id: str, event: dict[str, Any], *, resident: bool) -> None:
         kind = event["type"]
         if kind not in {"agent_start", "agent_settled", "runner_stopped"}:
@@ -118,21 +135,17 @@ class PlanEnvelopes:
             if "causal_command_id" not in event:
                 return  # An older runner does not identify the input that started its turn.
             command = event["causal_command_id"]
-            if command == f"initial:{activation_id}" and self.root(base):
-                dispatch = base
-            else:
-                dispatch = (
-                    input_cause(activation_id, command)
-                    if isinstance(command, str)
-                    else f"runner-turn:{activation_id}:{event['sequence']}"
-                )
+            dispatch = self._turn_dispatch(activation_id, command, event["sequence"])
+            if dispatch != base:
                 root = self.cause(dispatch)
                 initial = command == f"initial:{activation_id}"
                 continuation = isinstance(command, str) and command.startswith("continue:")
                 if root is None and (initial or (not resident and continuation)):
                     root = self.root(base)
                 repair = root is not None and isinstance(command, str) and command.startswith("review-repair:")
-                self.begin(dispatch, "review-repair" if repair else "turn", at, root_id=root, activation_id=activation_id)
+                self.begin(
+                    dispatch, "review-repair" if repair else "turn", at, root_id=root, activation_id=activation_id
+                )
             self.q.set_plan_turn(activation_id=activation_id, dispatch_id=dispatch)
 
     def charge(self, event_seq: int, root_id: str) -> None:

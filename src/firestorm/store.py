@@ -56,6 +56,7 @@ from firestorm.schema import prepare, prepare_saved_revisions, prepare_session_c
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
+from firestorm.transcript import TranscriptStore
 from firestorm.watch.config import DIRECTOR_MCP_OWNER, SUPERVISE, TRACKER_BY_KIND, WatchConfig, validate_source
 from firestorm.watch.review_refinement import Refinement, blocking_coverage
 from firestorm.watch.review_subjects import review_subjects
@@ -446,6 +447,13 @@ class Store:
             "total_tokens": 0,
             "cost_usd": 0.0,
         }
+        if self.q.native_transcript_summary_cursors(activation_id=activation_id).fetchone():
+            for call in self.uq.model_calls_for_activation(activation_id=activation_id):
+                for field in ("input", "cache_read", "cache_write", "output", "reasoning"):
+                    usage[field] += getattr(call, f"{field}_tokens")
+                usage["total_tokens"] += call.total_tokens
+                usage["cost_usd"] += max(0, call.cost_usd or 0)
+            return usage
         seen: set[str] = set()
         for row in self.q.activation_model_usage(session_id=activation_id).fetchall():
             response_id = row.response_id
@@ -1018,8 +1026,7 @@ class Store:
         self.db.commit()
         return {"seq": seq, "job_id": job_id, "session_id": session_id, **payload}
 
-    @staticmethod
-    def _register_native_slice(tx: Queries, session_id: str, metadata: Any) -> None:
+    def _register_native_slice(self, tx: Queries, session_id: str, metadata: Any, *, summaries: bool = False) -> None:
         if not isinstance(metadata, dict):
             return  # An old host did not record a trustworthy slice boundary.
         path = metadata.get("path")
@@ -1049,19 +1056,103 @@ class Store:
                 activation_id=session_id, segment_id=segment_id, start_offset=start, end_offset=None
             )
         tx.close_previous_transcript_slices(segment_id=segment_id, activation_id=session_id, start_offset=start)
+        self._recover_native_predecessor(tx, session_id, segment_id, start)
         tx.reopen_transcript_slice(segment_id=segment_id, activation_id=session_id)
+        if summaries:
+            tx.enable_native_transcript_summaries(activation_id=session_id, segment_id=segment_id)
+
+    def _recover_native_predecessor(self, tx: Queries, session_id: str, segment_id: str, start: int) -> None:
+        if prior := tx.native_summary_predecessor(segment_id=segment_id, activation_id=session_id, start_offset=start):
+            if session := self.session(prior.activation_id):
+                self._recover_native_slice(tx, session)
+                self._summarize_native_tail(
+                    tx,
+                    session,
+                    through=start,
+                    final=True,
+                    segment_id=segment_id,
+                    root_id=self.envelopes.active_root(prior.activation_id),
+                )
 
     def recover_native_slice(self, session_id: str) -> None:
-        """An older web may already have consumed a newer host's ready record."""
-        if not self.q.activation_transcript_slices(activation_id=session_id).fetchall() and (
-            row := self.q.native_transcript_ready(session_id=session_id)
+        """Repair acknowledged receipts even when there is no new journal work."""
+        slices = self.q.activation_transcript_slices(activation_id=session_id).fetchall()
+        ready = self.q.native_transcript_ready(session_id=session_id)
+        recover_self = ready is not None and (
+            not slices
+            or (
+                json.loads(ready.body).get("native_summaries") is True
+                and (
+                    not self.q.native_transcript_summary_cursors(activation_id=session_id).fetchone()
+                    or self.q.native_fences_to_recover(session_id=session_id).fetchone() is not None
+                )
+            )
+        )
+        if not recover_self and not any(
+            self.q.native_summary_predecessor(
+                segment_id=slice_.segment_id, activation_id=session_id, start_offset=slice_.start_offset
+            )
+            for slice_ in slices
         ):
-            with self.q.transaction(mode="IMMEDIATE") as tx:
-                if not tx.activation_transcript_slices(activation_id=session_id).fetchall():
-                    self._register_native_slice(tx, session_id, json.loads(row.body).get("transcript"))
-                    last = tx.native_transcript_last_lifecycle(session_id=session_id)
-                    if last and last.kind == "runner_stopped":
-                        self._finish_native_slice(tx, session_id, json.loads(last.body))
+            return
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if session := self.session(session_id):
+                # Phase 2 may have registered both sides of the handoff. The
+                # successor (even a legacy one) makes only its adjacent slices
+                # reachable; do not walk the archived activation chain.
+                for slice_ in tx.activation_transcript_slices(activation_id=session_id).fetchall():
+                    self._recover_native_predecessor(tx, session_id, slice_.segment_id, slice_.start_offset)
+                self._recover_native_slice(tx, session)
+
+    def _recover_native_slice(self, tx: Queries, session: dict[str, Any]) -> None:
+        sid = session["id"]
+        if not (row := tx.native_transcript_ready(session_id=sid)):
+            return
+        ready = json.loads(row.body)
+        compact = ready.get("native_summaries") is True
+        metadata = ready["transcript"]
+        slices = tx.activation_transcript_slices(activation_id=sid).fetchall()
+        if not slices:
+            self._register_native_slice(tx, sid, metadata, summaries=compact)
+            last = tx.native_transcript_last_lifecycle(session_id=sid)
+            if last and last.kind == "runner_stopped":
+                self._finish_native_slice(tx, sid, json.loads(last.body))
+        elif compact and not tx.native_transcript_summary_cursors(activation_id=sid).fetchone():
+            # Phase 2 already registered and possibly closed this slice. Repair
+            # only its accounting cursor; never reopen it or change its bounds.
+            path = metadata.get("path")
+            segment = tx.transcript_segment_by_path(path=path) if isinstance(path, str) else None
+            if segment and segment.native_session_id == metadata.get("native_session_id"):
+                tx.enable_native_transcript_summaries(activation_id=sid, segment_id=segment.segment_id)
+        if compact:
+            for receipt in tx.native_fences_to_recover(session_id=sid).fetchall():
+                event = json.loads(receipt.body)
+                turn = json.loads(receipt.turn_body) if receipt.turn_body else None
+                event = self._apply_native_fence(tx, session, event, root_id=self.envelopes.historical_root(sid, turn))
+                tx.update_recovered_native_fence(seq=receipt.seq, body=json.dumps(event))
+
+    def _apply_native_fence(
+        self, tx: Queries, session: dict[str, Any], event: dict[str, Any], *, root_id: str | None
+    ) -> dict[str, Any]:
+        through = event.get("native_through", event.get("transcript_end_offset"))
+        if type(through) is not int or not 0 <= through < 2**63:
+            return event
+        committed = self._summarize_native_tail(
+            tx,
+            session,
+            through=through,
+            anchor=event.get("native_anchor"),
+            # A recovering host certifies the previous Pi has exited
+            # before synthesizing its abandoned turn's settlement.
+            final=event["type"] == "runner_stopped"
+            or (event["type"] == "agent_settled" and event.get("source") == "runner_recovery"),
+            root_id=root_id,
+        )
+        if "native_through" in event:
+            # Keep only the checked prefix for historical forks/replies. The
+            # marker distinguishes this from a raw sample acknowledged by Phase 2.
+            return {**event, "native_through": committed, "native_fence_checked": True}
+        return event
 
     @staticmethod
     def _finish_native_slice(tx: Queries, session_id: str, event: dict[str, Any]) -> None:
@@ -1101,10 +1192,18 @@ class Store:
                 )
                 return True
             event = projected
+            if "native_through" in event or event["type"] in {"runner_ready", "runner_stopped"}:
+                self._recover_native_slice(tx, session)
             if event["type"] == "runner_ready":
-                self._register_native_slice(tx, session_id, event.get("transcript"))
+                self._register_native_slice(
+                    tx, session_id, event.get("transcript"), summaries=event.get("native_summaries") is True
+                )
             elif event["type"] == "runner_stopped":
                 self._finish_native_slice(tx, session_id, event)
+            # Run before settle/stop closes the attributed turn. The journal
+            # sequence, byte checkpoint, and compact effects commit together.
+            if "native_through" in event or "transcript_end_offset" in event:
+                event = self._apply_native_fence(tx, session, event, root_id=self.envelopes.active_root(session_id))
             assistant_end = (
                 event["type"] == "message_end"
                 and isinstance(event.get("message"), dict)
@@ -1159,61 +1258,12 @@ class Store:
                     activation_id=session_id,
                 )
             if assistant_end and isinstance(event["message"].get("usage"), dict):
-                message, usage = event["message"], event["message"]["usage"]
-
-                def metric(key: str) -> int:
-                    value = usage.get(key)
-                    return value if type(value) is int and value >= 0 else 0
-
-                cost = usage.get("cost") or {}
-                input_tokens, cache_read, cache_write = (metric("input"), metric("cacheRead"), metric("cacheWrite"))
-                self.uq.record_model_call(
-                    event_seq=inserted_seq,
-                    job_id=session["job_id"],
-                    activation_id=session_id,
-                    role=session["persona"],
-                    task_ref=session["task_ref"],
-                    response_id=message.get("responseId"),
-                    recorded_at=event.get("recorded_at") or session["started_at"],
-                    provider=message.get("provider"),
-                    model=message.get("model"),
-                    input_tokens=input_tokens,
-                    cache_read_tokens=cache_read,
-                    cache_write_tokens=cache_write,
-                    output_tokens=metric("output"),
-                    reasoning_tokens=metric("reasoning"),
-                    total_tokens=metric("totalTokens"),
-                    context_tokens=input_tokens + cache_read + cache_write,
-                    cost_usd=(
-                        cost.get("total")
-                        if isinstance(cost, dict) and type(cost.get("total")) in (int, float)
-                        else None
-                    ),
-                )
-
-                def priced(key: str) -> float | None:
-                    value = cost.get(key) if isinstance(cost, dict) else None
-                    return value if type(value) in (int, float) else None
-
-                def text(key: str) -> str | None:
-                    value = message.get(key)
-                    return value[:100] if isinstance(value, str) else None
-
-                duration = message.get("durationMs")
-                from_provider = cost.get("totalFromProvider") if isinstance(cost, dict) else None
-                if root_id := self.envelopes.active_root(session_id):
-                    self.envelopes.charge(inserted_seq, root_id)
-                self.uq.record_model_call_detail(
-                    event_seq=inserted_seq,
-                    duration_ms=duration if type(duration) is int else None,
-                    stop_reason=text("stopReason"),
-                    thinking_level=text("thinkingLevel"),
-                    api=text("api"),
-                    cost_input_usd=priced("input"),
-                    cost_output_usd=priced("output"),
-                    cost_cache_read_usd=priced("cacheRead"),
-                    cost_cache_write_usd=priced("cacheWrite"),
-                    cost_from_provider=int(from_provider) if isinstance(from_provider, bool) else None,
+                self._record_model_call(
+                    inserted_seq,
+                    session,
+                    event.get("recorded_at") or session["started_at"],
+                    event["message"],
+                    root_id=self.envelopes.active_root(session_id),
                 )
             tx.advance_runner_cursor(
                 runner_cursor=sequence,
@@ -1228,6 +1278,202 @@ class Store:
             if event["type"] in {"agent_start", "agent_settled"}:
                 tx.read_stalled_input_incidents(session_id=session_id)
             return True
+
+    def _record_model_call(
+        self, event_seq: int, session: dict[str, Any], recorded_at: str, message: dict[str, Any], *, root_id: str | None
+    ) -> None:
+        usage = message["usage"]
+
+        def metric(key: str) -> int:
+            value = usage.get(key)
+            return value if type(value) is int and value >= 0 else 0
+
+        cost = usage.get("cost") or {}
+        input_tokens, cache_read, cache_write = (metric("input"), metric("cacheRead"), metric("cacheWrite"))
+        self.uq.record_model_call(
+            event_seq=event_seq,
+            job_id=session["job_id"],
+            activation_id=session["id"],
+            role=session["persona"],
+            task_ref=session["task_ref"],
+            response_id=message.get("responseId"),
+            recorded_at=recorded_at,
+            provider=message.get("provider"),
+            model=message.get("model"),
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            output_tokens=metric("output"),
+            reasoning_tokens=metric("reasoning"),
+            total_tokens=metric("totalTokens"),
+            context_tokens=input_tokens + cache_read + cache_write,
+            cost_usd=(
+                cost.get("total") if isinstance(cost, dict) and type(cost.get("total")) in (int, float) else None
+            ),
+        )
+
+        def priced(key: str) -> float | None:
+            value = cost.get(key) if isinstance(cost, dict) else None
+            return value if type(value) in (int, float) else None
+
+        def text(key: str) -> str | None:
+            value = message.get(key)
+            return value[:100] if isinstance(value, str) else None
+
+        duration = message.get("durationMs")
+        from_provider = cost.get("totalFromProvider") if isinstance(cost, dict) else None
+        if root_id:
+            self.envelopes.charge(event_seq, root_id)
+        self.uq.record_model_call_detail(
+            event_seq=event_seq,
+            duration_ms=duration if type(duration) is int else None,
+            stop_reason=text("stopReason"),
+            thinking_level=text("thinkingLevel"),
+            api=text("api"),
+            cost_input_usd=priced("input"),
+            cost_output_usd=priced("output"),
+            cost_cache_read_usd=priced("cacheRead"),
+            cost_cache_write_usd=priced("cacheWrite"),
+            cost_from_provider=int(from_provider) if isinstance(from_provider, bool) else None,
+        )
+
+    def summarize_exited_transcript(self, session_id: str) -> bool:
+        """Drain an exited runner's native tail; return false if ownership is still unknown."""
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if session := self.session(session_id):
+                self._recover_native_slice(tx, session)
+                # Dispatch registers the new activation before it can open the file.
+                # Check under the same write lock as the drain, not against discovery's
+                # earlier snapshot of running sessions. A closed slice is already safe.
+                if any(
+                    cursor.end_offset is None
+                    for cursor in tx.native_transcript_summary_cursors(activation_id=session_id)
+                ) and tx.pending_native_handoff(session_id=session_id):
+                    return False
+                self._summarize_native_tail(tx, session, final=True, root_id=self.envelopes.active_root(session_id))
+        return True
+
+    @staticmethod
+    def _is_native_anchor(raw: dict[str, Any], anchor: dict[str, Any]) -> bool:
+        if "entry_id" in anchor:
+            return raw.get("id") == anchor["entry_id"]
+        if raw["type"] != "message" or not isinstance(message := raw.get("message"), dict):
+            return False
+        if message.get("role") == "toolResult":
+            return "tool_call_id" in anchor and message.get("toolCallId") == anchor["tool_call_id"]
+        if message.get("role") == "assistant":
+            if "response_id" in anchor:
+                return message.get("responseId") == anchor["response_id"]
+            return "message_timestamp" in anchor and message.get("timestamp") == anchor["message_timestamp"]
+        return False
+
+    def _summarize_native_tail(
+        self,
+        tx: Queries,
+        session: dict[str, Any],
+        *,
+        root_id: str | None,
+        through: int | None = None,
+        anchor: object = None,
+        final: bool = False,
+        segment_id: str | None = None,
+    ) -> int | None:
+        sid = session["id"]
+        committed = None
+        for cursor in tx.native_transcript_summary_cursors(activation_id=sid).fetchall():
+            if segment_id is not None and cursor.segment_id != segment_id:
+                continue
+            end = cursor.end_offset
+            if end is not None and end < cursor.next_offset:
+                continue
+            committed = cursor.next_offset
+            if through is not None:
+                end = through if end is None else min(end, through)
+            if end is not None and end <= cursor.next_offset:
+                continue
+            source = TranscriptStore(
+                Path(cursor.path), pi_session_id=cursor.native_session_id, storage_tier=cursor.storage_tier
+            )
+            try:
+                with source.snapshot(start_offset=cursor.next_offset, end_offset=end) as view:
+                    stop = view.committed_bytes
+                    if isinstance(anchor, dict):
+                        stop = next(
+                            (
+                                entry.record.end_offset
+                                for entry in view.entries_from(cursor.next_offset)
+                                if self._is_native_anchor(entry.raw, anchor)
+                            ),
+                            cursor.next_offset,
+                        )
+                    for entry in view.entries_from(cursor.next_offset):
+                        raw, offset = entry.raw, entry.record.byte_offset
+                        if offset >= stop:
+                            break
+                        # Pi may append a later turn before the host handles
+                        # earlier stdout. Only an exact anchor (or process exit)
+                        # permits consuming model output across that boundary.
+                        if not final and anchor is None and raw["type"] == "message":
+                            break
+                        committed = entry.record.end_offset
+                        at = (
+                            datetime.fromtimestamp(entry.record.ts_ms / 1000, UTC).isoformat(timespec="milliseconds")
+                            if entry.record.ts_ms
+                            else session["started_at"]
+                        )
+                        message = raw.get("message")
+                        title = None
+                        body = {"recorded_at": at}
+                        if raw["type"] == "message" and isinstance(message, dict):
+                            role = message.get("role")
+                            if role == "assistant" and isinstance(message.get("usage"), dict):
+                                kind = "model_call_summary"
+                            elif role == "user":
+                                kind = "native_user_input"
+                            elif role == "toolResult":
+                                kind = "tool_call_summary"
+                                for key in ("toolCallId", "toolName"):
+                                    if isinstance(value := message.get(key), str):
+                                        body[key] = value[:500]
+                                body["isError"] = message.get("isError") is True
+                            else:
+                                continue
+                        elif raw["type"] == "custom" and raw.get("customType") == "firestorm_rate_limit":
+                            kind = "rate_limit_summary"
+                        elif raw["type"] == "compaction" and (title := compaction_title(raw.get("summary"))):
+                            kind = "compaction_title"
+                            body["title"] = title
+                        else:
+                            continue
+                        if tx.native_transcript_summarized(segment_id=cursor.segment_id, byte_offset=offset):
+                            continue
+                        seq = tx.insert_event(
+                            job_id=session["job_id"],
+                            session_id=sid,
+                            kind=kind,
+                            body=json.dumps({"type": kind, **body}),
+                        )
+                        tx.link_native_transcript_summary(
+                            segment_id=cursor.segment_id, byte_offset=offset, event_seq=seq
+                        )
+                        if kind == "model_call_summary":
+                            self._record_model_call(seq, session, at, message, root_id=root_id)
+                        elif kind == "rate_limit_summary":
+                            self._record_rate_limit(seq, session, sid, {"entry": raw, "recorded_at": at})
+                        elif title:
+                            tx.title_conversation_from_compaction(job_id=session["job_id"], session_id=sid, title=title)
+                    if committed > cursor.next_offset:
+                        tx.advance_native_transcript_summary(
+                            activation_id=sid, segment_id=cursor.segment_id, next_offset=committed
+                        )
+                        tx.advance_transcript_segment(
+                            segment_id=cursor.segment_id,
+                            committed_bytes=view.committed_bytes,
+                            entry_count=view.entry_count,
+                        )
+            except FileNotFoundError:
+                continue  # Pi may defer opening its log until the first assistant entry.
+        return committed
 
     def recent_transcript_cursor(self, session_id: str, limit: int) -> int:
         row = self.q.transcript_recent_cursor(session_id=session_id, limit=limit)
@@ -2002,16 +2248,17 @@ class Store:
     def _record_rate_limit(self, event_seq: int, session: Any, session_id: str, event: dict[str, Any]) -> None:
         """The provider's quota headers from one response, as Firestorm's Pi extension passed them on."""
         data = event["entry"].get("data") if isinstance(event["entry"].get("data"), dict) else {}
-        headers = {
-            str(key).lower(): str(value)[:200]
-            for key, value in (data.get("headers") or {}).items()
-            if isinstance(data.get("headers"), dict)
-        }
+        raw_headers = data.get("headers")
+        headers = (
+            {key.lower(): str(value)[:200] for key, value in raw_headers.items()}
+            if isinstance(raw_headers, dict)
+            else {}
+        )
 
         def number(name: str, kind: type) -> Any:
             try:
                 return kind(float(headers[name])) if name in headers else None
-            except ValueError:
+            except (OverflowError, ValueError):
                 return None
 
         def flag(name: str) -> int | None:
@@ -2019,12 +2266,15 @@ class Store:
 
         def reset(window: str) -> str | None:
             at = number(f"x-codex-{window}-reset-at", int)
-            if at is None and (after := number(f"x-codex-{window}-reset-after-seconds", int)) is not None:
-                recorded = datetime.fromisoformat(
-                    str(event.get("recorded_at") or session["started_at"]).replace("Z", "+00:00")
-                )
-                return (recorded + timedelta(seconds=after)).astimezone(timezone.utc).isoformat(timespec="seconds")
-            return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds") if at is not None else None
+            try:
+                if at is not None:
+                    return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
+                if (after := number(f"x-codex-{window}-reset-after-seconds", int)) is not None:
+                    recorded = datetime.fromisoformat(event.get("recorded_at") or session["started_at"])
+                    return (recorded + timedelta(seconds=after)).astimezone(timezone.utc).isoformat(timespec="seconds")
+            except (OSError, OverflowError, ValueError):
+                pass  # Malformed provider headers must not pin the durable cursor.
+            return None
 
         identity = self.q.session_agent_id(session_id=session_id)
         self.uq.record_rate_limit_sample(
@@ -4648,6 +4898,8 @@ class Store:
             session = self.q.fork_session(job_id=job_id, seq=seq, task_ref=f"goal:{job_id}")
             if session is None:
                 raise ValueError("this execution owner has no recorded head transcript at the cutoff")
+            if source := self.session(session.id):
+                self._recover_native_slice(self.q, source)
             history = self.q.fork_history(job_id=job_id, seq=seq, task_ref=f"goal:{job_id}").fetchall()
             return {
                 "seq": seq,
@@ -4664,6 +4916,8 @@ class Store:
             if job["state"] != "paused" or not self.fork_metadata(job_id):
                 raise ValueError("cannot discard a published fork")
             tx.delete_fork_events(job_id=job_id)
+            tx.delete_fork_transcript_slices(job_id=job_id)
+            tx.delete_fork_transcript_segments(job_id=job_id)
             tx.delete_fork_sessions(job_id=job_id)
             tx.delete_conversation(id=job_id)
             tx.delete_execution_fork(job_id=job_id)
@@ -4678,7 +4932,9 @@ class Store:
         defaults: dict[str, Any],
         provenance: dict[str, Any],
         activation_id: str,
-        events: list[dict[str, Any]],
+        transcript_path: Path,
+        native_session_id: str,
+        end_offset: int,
     ) -> None:
         """Publish a fully staged fork atomically, without replaying historical side effects."""
         config = validate_source(conversation_id, SUPERVISE, options)
@@ -4708,28 +4964,17 @@ class Store:
                 task_ref=f"goal:{conversation_id}",
                 status="archived",
             )
-            # Only inert transcript projections: no messages, replies, commands, usage or leases
-            # are re-ingested. A fresh runner owns every future effect.
-            for event in events:
-                if event["kind"] in {
-                    "entry_appended", "message_end", "compaction_end", "owner_message", "firestorm_notice",
-                }:
-                    body = {
-                        key: value for key, value in event["body"].items() if key not in {"activation_id", "sequence"}
-                    }
-                    if event["kind"] == "message_end" and isinstance(body.get("message"), dict):
-                        body["fork_message"] = body.get("fork_message", body["message"])
-                        body["message"] = {key: value for key, value in body["message"].items() if key != "usage"}
-                    if event["kind"] == "compaction_end" and isinstance(body.get("result"), dict):
-                        # Keep the entry mapping for nested forks, but never import model spend.
-                        body["result"] = {key: value for key, value in body["result"].items() if key != "usage"}
-                    if event["kind"] == "entry_appended" and str(
-                        body.get("entry", {}).get("customType", "")
-                    ).startswith("firestorm_"):
-                        continue  # Custom telemetry must not be re-projected as new spend/incidents.
-                    tx.insert_event(
-                        job_id=conversation_id, session_id=activation_id, kind=event["kind"], body=json.dumps(body)
-                    )
+            # Pin only the copied prefix. A resumed runner shares this segment but
+            # starts its own slice at the end of the prefix; no summary cursor is
+            # created for the bootstrap, so none of the inherited work is billed.
+            segment_id = uuid.uuid4().hex
+            tx.insert_transcript_segment(
+                segment_id=segment_id, session_id=activation_id, harness="pi",
+                native_session_id=native_session_id, path=str(transcript_path),
+            )
+            tx.insert_activation_transcript_slice(
+                activation_id=activation_id, segment_id=segment_id, start_offset=0, end_offset=end_offset,
+            )
 
     @staticmethod
     def _record_imported_session(

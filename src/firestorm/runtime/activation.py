@@ -18,6 +18,7 @@ from typing import Sequence
 from firestorm.plugins.agent import PROFILES, RUNNER_DEFAULT_SESSION_CLASS, profile_for
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
+from firestorm.runtime.journal import LIFECYCLE_LOG, last_complete_line, runner_journal_path
 from firestorm.runtime.paths import driver_directory, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
 from firestorm.runtime.suspension import resume_activation, suspend_activation
@@ -98,10 +99,13 @@ class ActivationManager:
         if fields.get("--activation-id") != activation_id:
             return None
         cwd = (proc / "cwd").resolve(strict=True)
-        for key, path in (("--control-socket", "control.sock"), ("--journal", "events.jsonl")):
-            value = fields.get(key)
-            if not value or (cwd / value).resolve() != (runner_root / path).resolve():
-                return None
+        control, journal = fields.get("--control-socket"), fields.get("--journal")
+        if not control or (cwd / control).resolve() != (runner_root / "control.sock").resolve():
+            return None
+        if not journal or (cwd / journal).resolve() not in {
+            (runner_root / name).resolve() for name in ("events.jsonl", LIFECYCLE_LOG)
+        }:
+            return None
         return fields
 
     @staticmethod
@@ -342,7 +346,7 @@ class ActivationManager:
         )
         if worker_pi_session_id is not None:
             worker_pi_transcript(session_dir, worker_pi_session_id)
-        journal = runner_root / "events.jsonl"
+        journal = runner_journal_path(runner_root)
         control = runner_root / "control.sock"
         events = runner_root / "events.sock"
         driver = driver_root / "driver.sock"
@@ -376,7 +380,7 @@ class ActivationManager:
                     raise ValueError("previous runner process is still alive outside its tmux pane")
             else:
                 with journal.open("rb") as stream:
-                    last = stream.readlines()[-1]
+                    last = last_complete_line(stream, journal.stat().st_size) or b"{}"
                 try:
                     stopped = json.loads(last)
                 except (ValueError, UnicodeDecodeError) as exc:

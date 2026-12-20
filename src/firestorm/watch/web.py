@@ -112,6 +112,9 @@ def watch_routes(
                 try:
                     passes = host.store.review_refinement_cursor(activation_id, command_id)
                     if passes is not None:
+                        # The draft can arrive before the socket tail commits the last read receipt.
+                        if prepare := getattr(host, "prepare_transcript", None):
+                            prepare([activation_id])
                         # Git and the Starlark evaluator don't run under the console's SQLite write lock.
                         refinement = await asyncio.to_thread(
                             decide_refinement,
