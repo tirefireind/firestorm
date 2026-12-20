@@ -68,6 +68,26 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
     store.db.close()
 
 
+def test_runner_tail_projects_activity_without_writing_an_event(console: Store) -> None:
+    def activity():
+        return console.session_activity("s-1", "running", include_since=False)["phase"]
+
+    async def tail(after, *, activity: bool):
+        assert after == 0 and activity is True
+        yield {"type": "turn_start", "activation_id": "s-1", "sequence": 1}
+        yield {"type": "runner_activity", "after_sequence": 1, "activity": {"phase": "thinking", "label": "Thinking"}}
+        assert console.session_activity("s-1", "running")["phase"] == "thinking"
+        assert console.session("s-1")["runner_cursor"] == 1
+        assert [event["type"] for event in console.events("s-1")] == ["turn_start"]
+        yield {"type": "agent_settled", "activation_id": "s-1", "sequence": 2}
+        assert console.session_activity("s-1", "running")["phase"] == "idle"
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(app_module.Runtime._tail_runner(app_module.runtime, "s-1", SimpleNamespace(tail=tail)))
+    assert activity() == "idle"
+
+
 @pytest.mark.parametrize("route", ["notifications", "sidebar", "sessions", "job"])
 def test_an_idle_feed_heartbeats(console: Store, route: str) -> None:
     handler, path, params = {

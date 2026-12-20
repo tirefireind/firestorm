@@ -1,4 +1,4 @@
-"""Small public activity projection from Pi's durable event stream."""
+"""Small public activity projection from live Pi events and durable milestones."""
 
 from __future__ import annotations
 

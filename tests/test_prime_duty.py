@@ -125,6 +125,7 @@ def test_projection_resumes_and_effectiveness_reads_the_same_duty(tmp_path, monk
                 "activation_id": "a",
                 "assistantMessageEvent": {"type": "text_delta"},
                 "message": {"role": "assistant", "durationMs": 19900},
+                **({"first_output_at": time(50).isoformat()} if kind == "message_end" else {}),
             },
         )
     duty_records.project(dispatch, web, job, time(100), {})
