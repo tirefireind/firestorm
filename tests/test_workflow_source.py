@@ -204,6 +204,47 @@ def test_store_validates_graph_revisions_and_preserves_source_job_edits(tmp_path
         reopened.db.close()
 
 
+def test_saved_actor_bundle_keeps_its_payload_and_revision(tmp_path: Path) -> None:
+    db = tmp_path / "web.sqlite3"
+    saved_config = {
+        "template": "prompts/critic.md.j2",
+        "provider": "openai",
+        "model": "gpt-6.2-sol",
+        "thinking": "medium",
+        "parameters": {},
+        "budget": {"max_elapsed_seconds": 1800},
+    }
+    saved_prompt = "Saved review prompt; do not replace with the installed default.\n"
+    store = Store(db)
+    with store.q.transaction(mode="IMMEDIATE") as tx:
+        tx.upsert_job(id="cl-review", title="Review", tracker="forgejo:o/r", dispatch_managed=0)
+        tx.insert_actor_bundle(
+            job_id="cl-review",
+            role="critic",
+            revision=3,
+            config=json.dumps(saved_config, sort_keys=True),
+            template_source=saved_prompt,
+            note="Historical review actor",
+        )
+        tx.insert_graph_revision(
+            job_id="cl-review", revision=2, source=REVIEW, actor_refs='{"critic": 3}', note="Historical graph"
+        )
+    store.db.close()
+
+    reopened = Store(db)
+    try:
+        bundle = reopened.current_graph_bundle("cl-review")
+        assert bundle["revision"] == 2
+        assert bundle["persona_refs"] == {"critic": 3}
+        assert bundle["personas"]["critic"]["revision"] == 3
+        workflow = OrchestrationWorkflow()
+        workflow.load(source=bundle["source"], personas=bundle["personas"])
+        assert workflow.actors == {"critic": saved_config}
+        assert workflow.templates == {"critic": saved_prompt}
+    finally:
+        reopened.db.close()
+
+
 def test_dispatch_config_rejects_inline_watches(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
     base = {"instance_root": str(tmp_path), "web_state": str(tmp_path / "web.sqlite3")}

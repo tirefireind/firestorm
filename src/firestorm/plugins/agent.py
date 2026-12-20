@@ -1,5 +1,6 @@
 """Host-owned agent capabilities. A bundle's role, name and label are not grants."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -64,6 +65,11 @@ PROFILES = MappingProxyType(
 def admitted_session_classes(surface: str) -> tuple[str, ...]:
     """List installed classes accepted at this entry point, in policy order."""
     return tuple(name for name, profile in PROFILES.items() if surface in profile.admission)
+
+
+def fallback_actor_config(session_class: str) -> dict[str, Any] | None:
+    """Return a detached copy of the installed default, independent of grants."""
+    return deepcopy(_HOST["fallback_actors"].get(session_class))
 
 
 RUNNER_DEFAULT_SESSION_CLASS = _HOST["runner_default"]
@@ -273,12 +279,10 @@ PLUGIN = NativePlugin(
     "agent",
     facts={"ModelRef": model_ref, "actor_bundle": actor_bundle},
     effects={
-        "follow_resolve": Effect(EffectSignature(
-            ("pull", "workspace", "conflicts"), "activation", "launch_session", "workspace"
-        )),
-        "follow_mend": Effect(EffectSignature(
-            ("pull", "workspace"), "activation", "launch_session", "workspace"
-        )),
+        "follow_resolve": Effect(
+            EffectSignature(("pull", "workspace", "conflicts"), "activation", "launch_session", "workspace")
+        ),
+        "follow_mend": Effect(EffectSignature(("pull", "workspace"), "activation", "launch_session", "workspace")),
         "spawn_actor": Effect(
             EffectSignature(
                 ("key", "actor", "inputs", "deadline", "retry"), "actor_future", "launch_session", "workspace"
