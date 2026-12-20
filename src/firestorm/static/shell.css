@@ -477,6 +477,7 @@ body.shell {
   bottom: -.9rem;  /* over the log's bottom padding, so nothing shows beneath it */
   z-index: 1;
   align-self: stretch;
+  max-width: none;  /* the log's chrome, not an entry: it spans the log, past the measure entries keep to */
   margin: auto -.6rem -.9rem;
   padding: .4rem 1rem .5rem;
   border: 0;
