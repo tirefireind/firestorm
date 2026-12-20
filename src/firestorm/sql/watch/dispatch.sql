@@ -2027,8 +2027,8 @@ FROM watch_observation o
 WHERE o.watch_id = :watch_id AND o.turn NOT IN ('out_of_scope', 'merged');
 
 -- name: scoreboard-reviews
--- Only published verdicts count: workflow reviewer cases are reports, not separate rounds.
--- Older workflow publications have no recorded timestamp; they still count as rounds.
+-- Only published verdicts count: reviewer cases linked to a run are reports, not separate rounds.
+-- Older publications have no recorded timestamp; they still count as rounds.
 WITH published AS (
     SELECT pr, activation_id AS id, review_id, verdict, finished_at AS published_at
     FROM watch_case
@@ -2036,7 +2036,7 @@ WITH published AS (
     UNION ALL
     SELECT pr, id, json_extract(result_json, '$.review_id'), json_extract(result_json, '$.verdict'),
            json_extract(result_json, '$.published_at')
-    FROM workflow_run
+    FROM review_run
     WHERE watch_id = :watch_id AND state = 'posted'
 )
 SELECT p.*,
