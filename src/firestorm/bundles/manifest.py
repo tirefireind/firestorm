@@ -33,7 +33,6 @@ from jinja2 import meta
 from starlark import StarlarkError
 
 from firestorm.bundles import params
-from firestorm.bundles.rule_graph import analyze_target
 from firestorm.bundles.stormfile import (
     PRELUDE,
     WEBHOOK_SOURCE_KIND,
@@ -82,6 +81,14 @@ class Bundle:
     @property
     def manifest_id(self) -> str:
         return "sha256:" + hashlib.sha256(canonical(self.manifest)).hexdigest()
+
+    @property
+    def deployments(self) -> list[dict[str, Any]]:
+        return self.manifest["flowsets"]
+
+    def deployment_view(self, deployments: list[dict[str, Any]]) -> Bundle:
+        """An inspection view, not the original manifest to persist or execute."""
+        return Bundle({**self.manifest, "flowsets": deployments}, self.layers)
 
 
 def _pins(pins: Mapping[str, str]) -> dict[str, dict[str, Any]]:
@@ -156,7 +163,7 @@ def _compile_params(
 
 
 def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> Bundle:
-    from firestorm.bundles.webhooks import check_webhook_graph  # noqa: PLC0415 -- same ceiling as delivery
+    from firestorm.bundles.topology import analyze_bundle, graph_problems  # noqa: PLC0415 -- analyzes built layers
 
     layers: dict[str, str] = {}
     problems: list[str] = []
@@ -219,29 +226,17 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
     ]
     if len(webhook_paths) != len(set(webhook_paths)):
         problems.append("webhook source paths must be unique across a bundle")
-    graph_loader = library_loader(evaluation.modules)
+    invalid_triggers = set()
     for deployment in flowsets:
         trigger_errors = _trigger_problems(deployment)
-        problems.extend(trigger_errors)
-        for flow in deployment["flows"]:
-            problems.extend(_auto_merge_problems(flow))
-            problems.extend(_contract_problems(flow, layers))
-            problems.extend(_action_problems(flow))
-            problems.extend(_decision_problems(flow, evaluation.modules))
-            try:
-                # Validate even graphs reachable only through a target attribute (not a decision slot).
-                implementation = flow.get("implementation")
-                for applied in analyze_target(flow, [] if trigger_errors else deployment["triggers"], graph_loader):
-                    label, symbol = applied.reference
-                    if implementation != {"kind": "graph_ref", "label": label, "name": symbol} or trigger_errors:
-                        continue
-                    if not any(source == WEBHOOK_SOURCE_KIND for source, _ in applied.triggers):
-                        raise ValueError(f"{applied.target}: a graph implementation requires source.webhook")
-                    check_webhook_graph(applied.graph)
-            except (ValueError, PermissionError) as exc:
-                problems.append(str(exc))
-    if problems:
-        raise BundleError(problems)
+        if trigger_errors:
+            invalid_triggers.add(deployment["name"])
+            problems.extend(trigger_errors)
+        for target in deployment["flows"]:
+            problems.extend(_auto_merge_problems(target))
+            problems.extend(_contract_problems(target, layers))
+            problems.extend(_action_problems(target))
+            problems.extend(_decision_problems(target, evaluation.modules))
     from firestorm.bundles.prompt_fragments import (  # noqa: PLC0415 -- composition reads bundle layers
         packaged_fragments,
     )
@@ -263,7 +258,11 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
         **({"bounded_params": bounded_params} if bounded_params else {}),
     }
     manifest["layers"] = sorted(layers)
-    return Bundle(manifest=manifest, layers=layers)
+    bundle = Bundle(manifest=manifest, layers=layers)
+    problems.extend(graph_problems(analyze_bundle(bundle), invalid_triggers=invalid_triggers))
+    if problems:
+        raise BundleError(problems)
+    return bundle
 
 
 def _auto_merge_problems(flow: Mapping[str, Any]) -> list[str]:
@@ -399,14 +398,20 @@ def _load_library(sources: tuple[tuple[str, str], ...], prelude: str | None, cha
 _libraries = local()
 
 
-def bundle_loader(bundle: Bundle) -> Any:
+def bundle_loader(bundle: Bundle, *, allow_missing_modules: bool = False) -> Any:
     """Reuse frozen libraries for the same pinned code and DSL on this thread."""
     # Per-host entrypoints can still bind Python callables. Only the library of
     # frozen imports (with a no-op apply and no host authority) is shared here.
     if not hasattr(_libraries, "load"):
         _libraries.load = lru_cache(maxsize=16)(_load_library)
     manifest = bundle.manifest
-    sources = tuple(sorted((label, bundle.layers[key]) for label, key in manifest["modules"].items()))
+    sources = tuple(
+        sorted(
+            (label, bundle.layers[key])
+            for label, key in manifest["modules"].items()
+            if not allow_missing_modules or key in bundle.layers
+        )
+    )
     return _libraries.load(
         sources,
         bundle.layers[manifest["prelude"]] if "prelude" in manifest else None,
@@ -548,14 +553,18 @@ def write(bundle: Bundle, directory: Path) -> Path:
     return directory
 
 
-def read(directory: Path) -> Bundle:
-    """A bundle written by `write`, checked against its own digests."""
+def read(directory: Path, *, allow_missing_layers: bool = False) -> Bundle:
+    """Read and verify a bundle; only inspection may tolerate absent (not corrupt) layers."""
     stored = json.loads((directory / "manifest.json").read_text())
     claimed = stored.pop("manifest_id")
-    bundle = Bundle(
-        manifest=stored,
-        layers={key: (directory / "layers" / key.removeprefix("sha256:")).read_text() for key in stored["layers"]},
-    )
+    layers = {}
+    for key in stored["layers"]:
+        try:
+            layers[key] = (directory / "layers" / key.removeprefix("sha256:")).read_text()
+        except FileNotFoundError:
+            if not allow_missing_layers:
+                raise
+    bundle = Bundle(manifest=stored, layers=layers)
     problems = [f"layer {key} does not match its digest" for key, text in bundle.layers.items() if digest(text) != key]
     if bundle.manifest_id != claimed:
         problems.append(f"the manifest is {bundle.manifest_id}, not the {claimed} it claims")
@@ -598,9 +607,9 @@ def install(
     provisioned = provisioned_secrets(instance)
     # A webhook-only credential belongs to the web service. Reconciliation can
     # install its policy before provisioning; receive() still fails closed.
-    references = Counter(_strings(bundle.manifest["flowsets"]))
+    references = Counter(_strings(bundle.deployments))
     ingress = set()
-    for flowset in bundle.manifest["flowsets"]:
+    for flowset in bundle.deployments:
         for trigger in flowset["triggers"]:
             source = trigger["source"]
             if source.get("kind") == WEBHOOK_SOURCE_KIND:
@@ -620,7 +629,7 @@ def install(
     store = instance / "bundles"
     destination = write(bundle, store / bundle.manifest_id.removeprefix("sha256:"))
     at = (now or datetime.now(UTC)).isoformat()
-    for flowset in bundle.manifest["flowsets"]:
+    for flowset in bundle.deployments:
         name = flowset["name"]
         if publish_flowsets is None or name in publish_flowsets:
             activate(instance, name, bundle.manifest_id, at)

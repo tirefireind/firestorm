@@ -56,7 +56,9 @@ def test_a_prime_sees_itself_and_what_each_of_its_minions_does(tmp_path: Path) -
     # A minion is no prime, and a job the bundle does not declare has no mirror; any prime storm is one
     # invoked from the template.
     assert mirror(instance, "cl-mend") is None and mirror(instance, "cl-elsewhere") is None
-    assert mirror(instance, "sv-elsewhere", repository=repo, invoke=True)["ascii"].startswith("prime sv-elsewhere (from cl-prime)")
+    assert mirror(instance, "sv-elsewhere", repository=repo, invoke=True)["ascii"].startswith(
+        "prime sv-elsewhere (from cl-prime)"
+    )
 
 
 def test_every_applied_target_draws_its_self_graph_for_the_console(tmp_path: Path) -> None:
@@ -83,7 +85,12 @@ def test_every_applied_target_draws_its_self_graph_for_the_console(tmp_path: Pat
     prime = self_graph(instance, "sv-no-sim-godot", repository=repo, invoke=True)
     assert prime["rule"] == "prime" and "cl-tasks" in prime["dot"]
     assert not drawn or "cl-tasks" in prime["svg"].replace("&#45;", "-")  # Graphviz escapes hyphens
-    assert prime["contracts"] == mirror(instance, "sv-no-sim-godot", repository=repo, invoke=True)["contracts"]
+    seen = mirror(instance, "sv-no-sim-godot", repository=repo, invoke=True)
+    assert prime["contracts"] == seen["contracts"]
+    assert prime["analysis"] == seen["analysis"]
+    assert prime["analysis"]["manifest_id"] == prime["manifest_id"]
+    assert prime["analysis"]["targets"]["sv-no-sim-godot"]["invoked_from"] == "cl-prime"
+    assert "cl-mend" not in prime["analysis"]["targets"]
 
 
 def test_the_workflow_page_draws_the_applied_graph(tmp_path: Path, monkeypatch) -> None:
@@ -143,10 +150,15 @@ def test_the_workflow_page_draws_the_applied_graph(tmp_path: Path, monkeypatch) 
             assert 'src="/app/graph_inspector.js"' in details
             metadata = json.loads(details.split("data-graph-metadata>", 1)[1].split("</script>", 1)[0])
             assert metadata["nodes"]["cl-tasks"]["scope"] == "actor:mend"
-            assert {node for edge in metadata["edges"] for node in (edge["from"], edge["to"])} <= metadata["nodes"].keys()
+            assert {node for edge in metadata["edges"] for node in (edge["from"], edge["to"])} <= metadata[
+                "nodes"
+            ].keys()
         runtime.store.register_bundle_job(
-            "cl-review", "Review watch", "forgejo:contact-light/source",
-            project="contact-light/source", forge="https://git.tirefireind.us",
+            "cl-review",
+            "Review watch",
+            "forgejo:contact-light/source",
+            project="contact-light/source",
+            forge="https://git.tirefireind.us",
         )
         standing = page("/jobs/cl-review", app_module.job_view, job_id="cl-review")
         assert 'data-job-id="cl-review" data-events-url="/api/events"' in standing

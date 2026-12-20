@@ -336,17 +336,20 @@ def library_loader(sources: dict[str, str], *, prelude: str | None = PRELUDE, ch
     return sl.FileLoader(load)
 
 
-def references(node: Any) -> Iterator[tuple[str, str, str]]:
+def reference_slots(
+    node: Any, path: tuple[str | int, ...] = ()
+) -> Iterator[tuple[tuple[str | int, ...], str, str, str]]:
+    """Each serialized policy pin, with its exact path (including repeated references)."""
     if isinstance(node, list):
-        for item in node:
-            yield from references(item)
+        for index, item in enumerate(node):
+            yield from reference_slots(item, (*path, index))
     elif isinstance(node, dict):
         if node.keys() == {"kind", "label", "name"} and node["kind"] in ("function", "machine_ref", "graph_ref"):
             label, name = function_parts(node)
-            yield label, name, node["kind"]
+            yield path, label, name, node["kind"]
         else:
-            for value in node.values():
-                yield from references(value)
+            for key, value in sorted(node.items()):
+                yield from reference_slots(value, (*path, key))
 
 
 def reference_kind(label: str, name: str, loader: Any) -> str:
@@ -362,7 +365,7 @@ def reference_kind(label: str, name: str, loader: Any) -> str:
 
 
 def _validate_references(flowset: dict[str, Any], loader: Any) -> None:
-    for label, name, kind in sorted(set(references(flowset))):
+    for label, name, kind in sorted({(label, name, kind) for _, label, name, kind in reference_slots(flowset)}):
         if reference_kind(label, name, loader) != kind:
             raise StormfileError(f"{label} {name} must be a {kind}")
 
