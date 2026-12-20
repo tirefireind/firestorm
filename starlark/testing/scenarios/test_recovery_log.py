@@ -12,6 +12,7 @@ from storm_modules.replay_without_repair import no_repair
 
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import read, write
+from firestorm.statechart import StateChart
 
 HEAD = "a1" * 20
 APPROVAL = {"user": "critic", "state": "APPROVED", "commit_id": HEAD, "dismissed": False, "stale": False}
@@ -25,11 +26,11 @@ def captured():
 
 @pytest.fixture
 def open_chart(tmp_path):
-    def open_pin(entry, name):
+    def open_pin(entry, name, *, kind="machine_ref"):
         # Read back the bundle just as a restarting host would. No checkout
         # lookup is needed after storm_test has captured the shipped sources.
         bundle = read(write(entry.bundle, tmp_path / "pins"))
-        return applied_chart(bundle, {"kind": "machine_ref", "label": entry.label, "name": name})
+        return applied_chart(bundle, {"kind": kind, "label": entry.label, "name": name})
 
     return open_pin
 
@@ -228,8 +229,24 @@ def test_recorded_ci_inspection_rerun_and_repair(captured, mend):
     ],
 )
 def test_catch_up_observes_publication_and_routes_result(captured, open_chart, case, requested, terminal, reason):
-    chart = open_chart(assess_topic, "catch_up_v2")
-    decisions = [chart.decide(facts) for facts in snapshots(captured["catch_up_" + case])]
+    chart = open_chart(assess_topic, "catch_up_v2", kind="graph_ref")
+    # Keep the same policy body and saved library layers, but compile the
+    # declaration an installed phased machine would have used.
+    old = json.loads(chart.definition)
+    old["source"] = old["source"].split("catch_up_v2 = storm.rule(", 1)[0] + (
+        'catch_up_v2 = storm.machine(name = "catch_up_v2", entry = assess, args = [Topic], decision = True)\n'
+    )
+    historical = StateChart.from_definition(json.dumps(old), "catch_up_v2")
+    assert chart.arity == historical.arity == 1
+    assert chart.entries == historical.entries == ("assess",)
+    assert chart.observation_fields == historical.observation_fields
+    decisions = []
+    for facts in snapshots(captured["catch_up_" + case]):
+        result = chart.decide(facts)
+        previous = historical.decide(facts)
+        assert result == previous
+        assert chart.trace(result).observation_json == historical.trace(previous).observation_json
+        decisions.append(result)
     assert_effects(requests(decisions), [[{"action": action}] if action else [] for action in [*requested, None]])
     assert (decisions[-1]["action"], decisions[-1]["reason"]) == (terminal, reason)
     if case == "late_ci":

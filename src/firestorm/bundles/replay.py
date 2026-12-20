@@ -113,18 +113,18 @@ def _decisions(
     dict[_DecisionKey, _Decision],
     set[tuple[tuple[str, str] | None, str]],
 ]:
-    """Bind by declared repository scope, target and slot, never a reusable machine symbol.
+    """Bind by declared repository scope, target and slot, never a reusable export name.
 
     As in WatchService.bind, a prime's turn policy belongs to its referenced task
     minion. That minion may also be bound directly under its own target name.
     """
     targets: dict[str, dict[str, Any]] = {}
     review_sources = set()
-    for flowset in bundle.manifest["flowsets"]:
+    for group in bundle.manifest["flowsets"]:
         review_sources.update(
-            trigger["target"] for trigger in flowset.get("triggers", []) if trigger["source"]["kind"] == ForgejoPulls.kind
+            trigger["target"] for trigger in group.get("triggers", []) if trigger["source"]["kind"] == ForgejoPulls.kind
         )
-        for target in flowset["flows"]:
+        for target in group["flows"]:
             if target["name"] in targets and targets[target["name"]] != target:
                 raise ValueError(f"ambiguous candidate target {target['name']!r}")
             targets[target["name"]] = target
@@ -580,7 +580,7 @@ def replay_bundle(bundle: Bundle, instance: Path, *, since: str = "24h") -> dict
                         if "handoffs" in observation:
                             key["before_handoffs"] = observation["handoffs"]
                     else:
-                        # The machine name distinguishes catch_up protocols without translating inputs.
+                        # The export, not the implementation kind, distinguishes catch_up input protocols.
                         if slot == "catch_up" and (row.chart == CATCH_UP_V2) != (policy.name == CATCH_UP_V2):
                             recorded = CATCH_UP_V2 if row.chart == CATCH_UP_V2 else "legacy"
                             candidate = CATCH_UP_V2 if policy.name == CATCH_UP_V2 else "legacy"
