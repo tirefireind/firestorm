@@ -410,8 +410,8 @@ class Supervising:
             storm
             if storm.is_dir() or (
                 not (config.interactive or service.conversation)
-                and service.web_store.q.job_has_session_persona(
-                    job_id=service.job_id, persona=INTERACTIVE_IMPLEMENTER
+                and service.web_store.q.job_has_session_class(
+                    job_id=service.job_id, session_class=INTERACTIVE_IMPLEMENTER
                 ).present
             )
             else self.root

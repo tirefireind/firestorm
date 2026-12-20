@@ -12,7 +12,7 @@ SELECT JSON_ARRAY('conversation', id, job_id, project, forge, mode, storm_id), N
 FROM conversation
 UNION ALL
 SELECT
-    JSON_ARRAY('session', s.id, s.job_id, s.persona, s.daemon, s.status, s.started_at, i.agent_id),
+    JSON_ARRAY('session', s.id, s.job_id, s.session_class, s.daemon, s.status, s.started_at, i.agent_id),
     CASE WHEN j.state NOT IN ('archived', 'done', 'paused', 'stopped') THEN s.id END,
     s.status
 FROM agent_session AS s

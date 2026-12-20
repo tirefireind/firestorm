@@ -474,7 +474,7 @@ def test_worktree_gc_indexes_on_existing_database_preserve_retention(tmp_path: P
                 id=job, job_id=job, project="owner/repo", forge="", mode="implementer", launch=None
             )
             web.q.register_session(
-                id=job, job_id=job, persona="implementer", daemon="pi", tasking="", task_ref="", status=status
+                id=job, job_id=job, session_class="implementer", daemon="pi", tasking="", task_ref="", status=status
             )
             web.set_job_state(job, state)
             if kind:
@@ -511,7 +511,8 @@ def test_transcript_slices_migrate_with_old_web_open_and_survive_restart(tmp_pat
         old_web.db.execute("DROP TABLE IF EXISTS transcript_segment")
         add_job(old_web, "job", "Transcript job", "forgejo:owner/repo")
         old_web.q.register_session(
-            id="activation", job_id="job", persona="implementer", daemon="pi", tasking="", task_ref="", status="running"
+            id="activation", job_id="job", session_class="implementer", daemon="pi", tasking="", task_ref="",
+            status="running",
         )
         old_web.append("job", "activation", "runner_ready", {})
         old_web.db.commit()

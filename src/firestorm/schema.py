@@ -13,7 +13,6 @@ import sqlite3
 
 from anosqlc_migrate import reconcile
 from anosqlc_migrate.introspect import reflect, target_schema
-
 from firestorm._queries import Queries
 
 
@@ -44,6 +43,27 @@ def upgrade_repair_dispatch(queries: Queries) -> None:
         tx.create_rekeyed_repair_dispatch()
         tx.copy_legacy_repair_dispatch()
         tx.drop_legacy_repair_dispatch()
+
+
+def prepare_session_classes(queries: Queries, *, migrate: bool) -> bool:
+    """Prepare class storage atomically; return False only before the console table is created."""
+    if queries.session_class_bridge_ready():
+        return True
+    if not migrate:
+        raise RuntimeError(
+            "Firestorm web schema is not prepared: it lacks the session class bridge; run the migration first"
+        )
+    with queries.transaction(mode="IMMEDIATE") as tx:
+        if tx.session_class_bridge_ready():
+            return True
+        columns = {column.name for column in tx.agent_session_columns()}
+        if not columns:
+            return False
+        if "session_class" not in columns:
+            tx.add_session_class()
+        tx.backfill_session_classes()
+        tx.mirror_session_class()
+    return True
 
 
 def prepare_saved_revisions(queries: Queries, *, migrate: bool) -> None:
