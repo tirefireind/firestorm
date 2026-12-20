@@ -14,7 +14,7 @@ from firestorm.bundles.runtime import FlowHost, record
 from firestorm.plugins.forgejo import Review, parse_pull
 from firestorm.plugins.protocol import HostAccess
 from firestorm.statechart import StateChart
-from firestorm.watch.efficacy import Activity, Thresholds, scorecard
+from firestorm.watch.efficacy import Activity, SamplingPolicy, Thresholds, scorecard
 from firestorm.watch.policy import Policy, decide, verdicts_at_head
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light" / "Stormfile"
@@ -56,6 +56,7 @@ def applied(applied_directory):
         ("watchdog", "wake"),
         ("watchdog", "cooldown_seconds"),
         ("watchdog", "initial_severity"),
+        ("watchdog", "priority_stall"),
     }
     return bundle, hooks
 
@@ -303,34 +304,41 @@ def test_prime_catch_up_preserves_green_and_in_flight_heads(applied) -> None:
 
 def test_watchdog_scores_observed_activity_and_suppresses_a_recent_alarm(applied) -> None:
     bundle, hooks = applied
-    host = FlowHost(bundle)
+    slots = {name: ref for (adapter, name), ref in hooks.items() if adapter == "watchdog"}
+    assert all(ref["kind"] == "graph_ref" for ref in slots.values())
+    graph = FlowHost(bundle).graph(slots["wake"])
+    assert graph.analysis.edges == {("run", "launch")}
+    assert set(graph.analysis.effects) == {"spawn_actor"}
+    assert graph.analysis.effects["spawn_actor"].signature.grant == "launch_session"
 
-    def decide(name, *args):
-        return host.call(hooks["watchdog", name], *args)
-
-    card = scorecard(
-        now=NOW,
-        last_merge=None,
-        window_start=NOW - timedelta(hours=1),
-        activities=[Activity(8, "no_fix", NOW - timedelta(minutes=30), NOW - timedelta(minutes=5))],
-        held=[],
-        tokens=2,
-        plan=[],
-        expired_consultations=0,
-        on_branch=lambda _: False,
-        branch_base=None,
-        thresholds=Thresholds(dry_spin_tasks=1),
-        decide=decide,
-    )
+    pinned = SamplingPolicy(bundle, slots)
+    installed = SamplingPolicy()
+    inputs = {
+        "now": NOW,
+        "last_merge": None,
+        "window_start": NOW - timedelta(hours=1),
+        "activities": [Activity(8, "no_fix", NOW - timedelta(minutes=30), NOW - timedelta(minutes=5))],
+        "held": [],
+        "tokens": 2,
+        "plan": [],
+        "expired_consultations": 0,
+        "on_branch": lambda _: False,
+        "branch_base": None,
+        "thresholds": Thresholds(dry_spin_tasks=1),
+    }
+    card = scorecard(**inputs, decide=pinned.decide)
+    assert card == scorecard(**inputs)
     assert card.dry_tasks == [8]
     assert [alarm["name"] for alarm in card.alarms] == ["dry_spin"]
-    first = decide("wake", card.as_dict(), [])
+    first = pinned.wake(card.as_dict(), [], has_auditor=True)
+    assert first == installed.wake(card.as_dict(), [], has_auditor=True)
     assert first["keys"] == ["dry_spin:8"]
     assert first["fresh"][0]["target"] == "8"
-    assert decide("initial_severity", first["fresh"], True) == "warning"
-    assert decide("initial_severity", first["fresh"], False) == "needs_director"
-    assert decide("cooldown_seconds") == 7200
-    assert decide("wake", card.as_dict(), first["keys"])["fresh"] == []
+    for policy in (pinned, installed):
+        assert policy.decide("initial_severity", first["fresh"], True) == "warning"
+        assert policy.decide("initial_severity", first["fresh"], False) == "needs_director"
+        assert policy.decide("cooldown_seconds") == 7200
+        assert policy.wake(card.as_dict(), first["keys"], has_auditor=True) == first | {"fresh": []}
 
 
 def test_custom_decisions_use_the_pinned_import_after_source_changes(tmp_path: Path) -> None:
