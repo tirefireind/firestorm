@@ -343,6 +343,39 @@ _lifecycle = {
     "legacy_storm_modes": {"interactive": "implementer", "control": "summit", "default": "prime"},
 }
 
+# Older saved charts and unbound sessions use these installed defaults. They
+# describe the saved actor payload, not admission or capability grants.
+_worker_fallback = {
+    "template": "prompts/mender.md.j2",
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "thinking": "high",
+    "parameters": {},
+    "budget": {"max_elapsed_seconds": 21600},
+}
+_fallback_actors = {
+    "critic": {
+        "template": "prompts/critic.md.j2",
+        "provider": "openai",
+        "model": "gpt-6.2-sol",
+        "thinking": "high",
+        "parameters": {},
+        "budget": {"max_elapsed_seconds": 7200},
+    },
+    "mender": _worker_fallback,
+    # Share defaults without aliasing the persisted class or its capabilities.
+    "implementer": _worker_fallback,
+    # A head lives as long as its goal: no elapsed budget.
+    "supervisor": {
+        "template": "prompts/prime.md.j2",
+        "provider": "openai",
+        "model": "gpt-6.3-astra",
+        "thinking": "high",
+        "parameters": {},
+        "budget": {},
+    },
+}
+
 def host_policy():
     return {
         "model_tiers": ["classical", "fast", "workhorse", "apex"],
@@ -365,4 +398,5 @@ def host_policy():
         "conversation_lifecycle": _lifecycle,
         "runner_default": "mender",
         "profiles": _classes,
+        "fallback_actors": _fallback_actors,
     }
