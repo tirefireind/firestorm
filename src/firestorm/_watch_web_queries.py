@@ -115,17 +115,38 @@ class StormConfiguration:
     note: str
 
 
+@dataclass(slots=True)
+class JobCommand:
+    """Row of `job_command`."""
+
+    id: str
+    job_id: str
+    activation_id: str
+    action: str
+    payload: str
+    payload_hash: str
+    created_at: str
+    taken_at: str | None
+
+
+@dataclass(slots=True)
+class JobCommandClaim:
+    """Row of `job_command_claim`."""
+
+    command_id: str
+
+
 # --- projection structs -----------------------------------------------------
 
 @dataclass(slots=True)
-class SupervisorAssignmentReservationsRow:
+class JobAssignmentReservationsRow:
     id: str
     action: str
     payload: str
 
 
 @dataclass(slots=True)
-class HasClaimedSupervisorCommandRow:
+class HasClaimedJobCommandRow:
     found: Any
 
 
@@ -178,7 +199,7 @@ class LegacyStormParentsRow:
 
 
 @dataclass(slots=True)
-class PrimeDutyCommandsRow:
+class JobCommandsInWindowRow:
     created_at: str
     activation_id: str
     action: str
@@ -226,7 +247,7 @@ class FeedTriggerCausesRow:
 
 # --- declarative schema (the reconcile target; see anosqlc_migrate.Migrator) -
 
-SCHEMA: str = "CREATE TABLE IF NOT EXISTS pr_review_submission (command_id TEXT PRIMARY KEY, activation_id TEXT NOT NULL UNIQUE, job_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, verdict TEXT NOT NULL, body TEXT NOT NULL, summary TEXT NOT NULL, checks TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ci_unrelated TEXT NOT NULL DEFAULT '[]', report TEXT);\nCREATE TABLE IF NOT EXISTS watch_trigger (id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, consumed_at TEXT, retry TEXT NOT NULL DEFAULT '[]');\nCREATE TABLE IF NOT EXISTS repair_submission (command_id TEXT PRIMARY KEY, activation_id TEXT NOT NULL UNIQUE, job_id TEXT NOT NULL, span INTEGER NOT NULL, outcome TEXT NOT NULL, pr INTEGER, summary TEXT NOT NULL, root_cause TEXT NOT NULL, evidence TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);\nCREATE TABLE IF NOT EXISTS instance_bundle (revision INTEGER PRIMARY KEY, source TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);\nCREATE TABLE IF NOT EXISTS supervisor_command (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, activation_id TEXT NOT NULL, \"action\" TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, taken_at TEXT);\nCREATE TABLE IF NOT EXISTS supervisor_assignment_reservation (command_id TEXT PRIMARY KEY REFERENCES supervisor_command (id));\nCREATE TABLE IF NOT EXISTS storm_configuration (job_id TEXT PRIMARY KEY REFERENCES job (id), revision INTEGER NOT NULL DEFAULT 1, source_name TEXT NOT NULL, kind TEXT NOT NULL, options TEXT NOT NULL, defaults TEXT NOT NULL, note TEXT NOT NULL);\nCREATE INDEX IF NOT EXISTS watch_trigger_pending ON watch_trigger (watch_id) WHERE consumed_at IS NULL;\nCREATE INDEX IF NOT EXISTS supervisor_command_pending ON supervisor_command (job_id) WHERE taken_at IS NULL;\nCREATE INDEX IF NOT EXISTS supervisor_command_by_time ON supervisor_command (job_id, created_at);\nCREATE INDEX IF NOT EXISTS pr_ci_unrelated_lookup ON pr_review_submission (pr, head_sha) WHERE ci_unrelated != '[]';\n"
+SCHEMA: str = "CREATE TABLE IF NOT EXISTS pr_review_submission (command_id TEXT PRIMARY KEY, activation_id TEXT NOT NULL UNIQUE, job_id TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, verdict TEXT NOT NULL, body TEXT NOT NULL, summary TEXT NOT NULL, checks TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ci_unrelated TEXT NOT NULL DEFAULT '[]', report TEXT);\nCREATE TABLE IF NOT EXISTS watch_trigger (id TEXT PRIMARY KEY, watch_id TEXT NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, consumed_at TEXT, retry TEXT NOT NULL DEFAULT '[]');\nCREATE TABLE IF NOT EXISTS repair_submission (command_id TEXT PRIMARY KEY, activation_id TEXT NOT NULL UNIQUE, job_id TEXT NOT NULL, span INTEGER NOT NULL, outcome TEXT NOT NULL, pr INTEGER, summary TEXT NOT NULL, root_cause TEXT NOT NULL, evidence TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);\nCREATE TABLE IF NOT EXISTS instance_bundle (revision INTEGER PRIMARY KEY, source TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);\nCREATE TABLE IF NOT EXISTS supervisor_command (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, activation_id TEXT NOT NULL, \"action\" TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, taken_at TEXT);\nCREATE TABLE IF NOT EXISTS supervisor_assignment_reservation (command_id TEXT PRIMARY KEY REFERENCES supervisor_command (id));\nCREATE TABLE IF NOT EXISTS storm_configuration (job_id TEXT PRIMARY KEY REFERENCES job (id), revision INTEGER NOT NULL DEFAULT 1, source_name TEXT NOT NULL, kind TEXT NOT NULL, options TEXT NOT NULL, defaults TEXT NOT NULL, note TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS job_command (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, activation_id TEXT NOT NULL, \"action\" TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, taken_at TEXT);\nCREATE TABLE IF NOT EXISTS job_command_claim (command_id TEXT PRIMARY KEY REFERENCES job_command (id));\nCREATE INDEX IF NOT EXISTS watch_trigger_pending ON watch_trigger (watch_id) WHERE consumed_at IS NULL;\nCREATE INDEX IF NOT EXISTS supervisor_command_pending ON supervisor_command (job_id) WHERE taken_at IS NULL;\nCREATE INDEX IF NOT EXISTS supervisor_command_by_time ON supervisor_command (job_id, created_at);\nCREATE INDEX IF NOT EXISTS pr_ci_unrelated_lookup ON pr_review_submission (pr, head_sha) WHERE ci_unrelated != '[]';\nCREATE INDEX IF NOT EXISTS job_command_pending ON job_command (job_id) WHERE taken_at IS NULL;\nCREATE INDEX IF NOT EXISTS job_command_by_time ON job_command (job_id, created_at);\nCREATE TRIGGER IF NOT EXISTS job_command_from_previous_insert AFTER INSERT ON supervisor_command BEGIN INSERT INTO job_command (rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at) VALUES (new.rowid, new.id, new.job_id, new.activation_id, new.action, new.payload, new.payload_hash, new.created_at, new.taken_at) ON CONFLICT (rowid) DO NOTHING; END;\nCREATE TRIGGER IF NOT EXISTS job_command_to_previous_insert AFTER INSERT ON job_command BEGIN INSERT INTO supervisor_command (rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at) VALUES (new.rowid, new.id, new.job_id, new.activation_id, new.action, new.payload, new.payload_hash, new.created_at, new.taken_at) ON CONFLICT (rowid) DO NOTHING; END;\nCREATE TRIGGER IF NOT EXISTS job_command_from_previous_take AFTER UPDATE OF taken_at ON supervisor_command BEGIN UPDATE job_command SET taken_at = new.taken_at WHERE rowid = new.rowid AND taken_at IS NOT new.taken_at; END;\nCREATE TRIGGER IF NOT EXISTS job_command_to_previous_take AFTER UPDATE OF taken_at ON job_command BEGIN UPDATE supervisor_command SET taken_at = new.taken_at WHERE rowid = new.rowid AND taken_at IS NOT new.taken_at; END;\nCREATE TRIGGER IF NOT EXISTS job_command_claim_from_previous_insert AFTER INSERT ON supervisor_assignment_reservation BEGIN INSERT INTO job_command_claim (rowid, command_id) VALUES (new.rowid, new.command_id) ON CONFLICT (rowid) DO NOTHING; END;\nCREATE TRIGGER IF NOT EXISTS job_command_claim_to_previous_insert AFTER INSERT ON job_command_claim BEGIN INSERT INTO supervisor_assignment_reservation (rowid, command_id) VALUES (new.rowid, new.command_id) ON CONFLICT (rowid) DO NOTHING; END;\nCREATE TRIGGER IF NOT EXISTS job_command_claim_from_previous_delete AFTER DELETE ON supervisor_assignment_reservation BEGIN DELETE FROM job_command_claim WHERE rowid = old.rowid; END;\nCREATE TRIGGER IF NOT EXISTS job_command_claim_to_previous_delete AFTER DELETE ON job_command_claim BEGIN DELETE FROM supervisor_assignment_reservation WHERE rowid = old.rowid; END;\n"
 
 # --- migrations (applied by Queries.migrate / AsyncQueries.migrate) ---------
 
@@ -242,6 +263,7 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("migration_0009_prime_duty_commands", "CREATE INDEX supervisor_command_by_time ON supervisor_command (job_id, created_at);"),
     ("migration_0010_pr_review_report", "ALTER TABLE pr_review_submission ADD COLUMN report TEXT;"),
     ("migration_0011_pr_ci_unrelated_lookup", "CREATE INDEX pr_ci_unrelated_lookup ON pr_review_submission (pr, head_sha) WHERE ci_unrelated != '[]';"),
+    ("migration_0012_job_command_queue", "BEGIN; CREATE TABLE job_command (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, activation_id TEXT NOT NULL, \"action\" TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, taken_at TEXT); CREATE INDEX job_command_pending ON job_command (job_id) WHERE taken_at IS NULL; CREATE INDEX job_command_by_time ON job_command (job_id, created_at); CREATE TABLE job_command_claim (command_id TEXT PRIMARY KEY REFERENCES job_command (id)); INSERT INTO job_command (rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at) SELECT rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at FROM supervisor_command; INSERT INTO job_command_claim (rowid, command_id) SELECT rowid, command_id FROM supervisor_assignment_reservation; CREATE TRIGGER job_command_from_previous_insert AFTER INSERT ON supervisor_command BEGIN INSERT INTO job_command (rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at) VALUES (new.rowid, new.id, new.job_id, new.activation_id, new.action, new.payload, new.payload_hash, new.created_at, new.taken_at) ON CONFLICT (rowid) DO NOTHING; END; CREATE TRIGGER job_command_to_previous_insert AFTER INSERT ON job_command BEGIN INSERT INTO supervisor_command (rowid, id, job_id, activation_id, action, payload, payload_hash, created_at, taken_at) VALUES (new.rowid, new.id, new.job_id, new.activation_id, new.action, new.payload, new.payload_hash, new.created_at, new.taken_at) ON CONFLICT (rowid) DO NOTHING; END; CREATE TRIGGER job_command_from_previous_take AFTER UPDATE OF taken_at ON supervisor_command BEGIN UPDATE job_command SET taken_at = new.taken_at WHERE rowid = new.rowid AND taken_at IS NOT new.taken_at; END; CREATE TRIGGER job_command_to_previous_take AFTER UPDATE OF taken_at ON job_command BEGIN UPDATE supervisor_command SET taken_at = new.taken_at WHERE rowid = new.rowid AND taken_at IS NOT new.taken_at; END; CREATE TRIGGER job_command_claim_from_previous_insert AFTER INSERT ON supervisor_assignment_reservation BEGIN INSERT INTO job_command_claim (rowid, command_id) VALUES (new.rowid, new.command_id) ON CONFLICT (rowid) DO NOTHING; END; CREATE TRIGGER job_command_claim_to_previous_insert AFTER INSERT ON job_command_claim BEGIN INSERT INTO supervisor_assignment_reservation (rowid, command_id) VALUES (new.rowid, new.command_id) ON CONFLICT (rowid) DO NOTHING; END; CREATE TRIGGER job_command_claim_from_previous_delete AFTER DELETE ON supervisor_assignment_reservation BEGIN DELETE FROM job_command_claim WHERE rowid = old.rowid; END; CREATE TRIGGER job_command_claim_to_previous_delete AFTER DELETE ON job_command_claim BEGIN DELETE FROM supervisor_assignment_reservation WHERE rowid = old.rowid; END;"),
 )
 
 # --- query API --------------------------------------------------------------
@@ -259,42 +281,41 @@ class Queries:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    def supervisor_assignment_reservations(self, *, job_id: str) -> Result[SupervisorAssignmentReservationsRow]:
-        return Result(self._conn, "SELECT id, action, payload FROM supervisor_command WHERE job_id = :job_id AND action IN ('spawn_task', 'spawn_supervisor') AND (taken_at IS NULL OR id IN (SELECT command_id FROM supervisor_assignment_reservation));", {"job_id": job_id}, lambda _r: SupervisorAssignmentReservationsRow(id=_r["id"], action=_r["action"], payload=_r["payload"]), ("id", "action", "payload", ), name="supervisor_assignment_reservations")
+    def job_assignment_reservations(self, *, job_id: str) -> Result[JobAssignmentReservationsRow]:
+        return Result(self._conn, "SELECT id, action, payload FROM job_command WHERE job_id = :job_id AND action IN ('spawn_task', 'spawn_supervisor') AND (taken_at IS NULL OR id IN (SELECT command_id FROM job_command_claim));", {"job_id": job_id}, lambda _r: JobAssignmentReservationsRow(id=_r["id"], action=_r["action"], payload=_r["payload"]), ("id", "action", "payload", ), name="job_assignment_reservations")
 
-    def reserve_taken_supervisor_command(self, *, id: str) -> int:
-        """The table's historical name comes from capacity accounting. Reserve every
-claimed command until its effects settle, but count only assignments above."""
-        _cur = self.__named_query(self._conn, "reserve_taken_supervisor_command", "execute", "INSERT INTO supervisor_assignment_reservation (command_id) VALUES (:id);", {"id": id})
+    def insert_job_command_claim(self, *, id: str) -> int:
+        """Track every claim until its effects settle, but count only assignments above."""
+        _cur = self.__named_query(self._conn, "insert_job_command_claim", "execute", "INSERT INTO job_command_claim (command_id) VALUES (:id);", {"id": id})
         return _cur.rowcount
 
-    def has_claimed_supervisor_command(self, *, job_id: str) -> HasClaimedSupervisorCommandRow | None:
-        _cur = self.__named_query(self._conn, "has_claimed_supervisor_command", "execute", "SELECT 1 AS found FROM supervisor_assignment_reservation AS r JOIN supervisor_command AS c ON c.id = r.command_id WHERE c.job_id = :job_id LIMIT 1;", {"job_id": job_id})
+    def has_claimed_job_command(self, *, job_id: str) -> HasClaimedJobCommandRow | None:
+        _cur = self.__named_query(self._conn, "has_claimed_job_command", "execute", "SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM job_command_claim AS r INNER JOIN job_command AS c ON r.command_id = c.id WHERE c.job_id = :job_id);", {"job_id": job_id})
         _row = _cur.fetchone()
-        return HasClaimedSupervisorCommandRow(found=_row["found"]) if _row is not None else None
+        return HasClaimedJobCommandRow(found=_row["found"]) if _row is not None else None
 
-    def settle_supervisor_command(self, *, id: str) -> int:
-        _cur = self.__named_query(self._conn, "settle_supervisor_command", "execute", "DELETE FROM supervisor_assignment_reservation WHERE command_id = :id;", {"id": id})
+    def settle_job_command(self, *, id: str) -> int:
+        _cur = self.__named_query(self._conn, "settle_job_command", "execute", "DELETE FROM job_command_claim WHERE command_id = :id;", {"id": id})
         return _cur.rowcount
 
-    def recover_supervisor_reservations(self, *, job_id: str) -> int:
-        _cur = self.__named_query(self._conn, "recover_supervisor_reservations", "execute", "DELETE FROM supervisor_assignment_reservation WHERE command_id IN (SELECT id FROM supervisor_command WHERE job_id = :job_id);", {"job_id": job_id})
+    def recover_job_command_claims(self, *, job_id: str) -> int:
+        _cur = self.__named_query(self._conn, "recover_job_command_claims", "execute", "DELETE FROM job_command_claim WHERE command_id IN (SELECT id FROM job_command WHERE job_id = :job_id);", {"job_id": job_id})
         return _cur.rowcount
 
-    def supervisor_command(self, *, id: str) -> SupervisorCommand | None:
-        _cur = self.__named_query(self._conn, "supervisor_command", "execute", "SELECT * FROM supervisor_command WHERE id = :id;", {"id": id})
+    def job_command(self, *, id: str) -> JobCommand | None:
+        _cur = self.__named_query(self._conn, "job_command", "execute", "SELECT * FROM job_command WHERE id = :id;", {"id": id})
         _row = _cur.fetchone()
-        return SupervisorCommand(id=_row["id"], job_id=_row["job_id"], activation_id=_row["activation_id"], action=_row["action"], payload=_row["payload"], payload_hash=_row["payload_hash"], created_at=_row["created_at"], taken_at=_row["taken_at"]) if _row is not None else None
+        return JobCommand(id=_row["id"], job_id=_row["job_id"], activation_id=_row["activation_id"], action=_row["action"], payload=_row["payload"], payload_hash=_row["payload_hash"], created_at=_row["created_at"], taken_at=_row["taken_at"]) if _row is not None else None
 
-    def insert_supervisor_command(self, *, id: str, job_id: str, activation_id: str, action: str, payload: str, payload_hash: str) -> int:
-        _cur = self.__named_query(self._conn, "insert_supervisor_command", "execute", "INSERT INTO supervisor_command (id, job_id, activation_id, action, payload, payload_hash) VALUES (:id, :job_id, :activation_id, :action, :payload, :payload_hash);", {"id": id, "job_id": job_id, "activation_id": activation_id, "action": action, "payload": payload, "payload_hash": payload_hash})
+    def insert_job_command(self, *, id: str, job_id: str, activation_id: str, action: str, payload: str, payload_hash: str) -> int:
+        _cur = self.__named_query(self._conn, "insert_job_command", "execute", "INSERT INTO job_command (id, job_id, activation_id, action, payload, payload_hash) VALUES (:id, :job_id, :activation_id, :action, :payload, :payload_hash);", {"id": id, "job_id": job_id, "activation_id": activation_id, "action": action, "payload": payload, "payload_hash": payload_hash})
         return _cur.rowcount
 
-    def pending_supervisor_commands(self, *, job_id: str) -> Result[SupervisorCommand]:
-        return Result(self._conn, "SELECT * FROM supervisor_command WHERE job_id = :job_id AND taken_at IS NULL ORDER BY rowid;", {"job_id": job_id}, lambda _r: SupervisorCommand(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], action=_r["action"], payload=_r["payload"], payload_hash=_r["payload_hash"], created_at=_r["created_at"], taken_at=_r["taken_at"]), ("id", "job_id", "activation_id", "action", "payload", "payload_hash", "created_at", "taken_at", ), name="pending_supervisor_commands")
+    def pending_job_commands(self, *, job_id: str) -> Result[JobCommand]:
+        return Result(self._conn, "SELECT * FROM job_command WHERE job_id = :job_id AND taken_at IS NULL ORDER BY rowid;", {"job_id": job_id}, lambda _r: JobCommand(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], action=_r["action"], payload=_r["payload"], payload_hash=_r["payload_hash"], created_at=_r["created_at"], taken_at=_r["taken_at"]), ("id", "job_id", "activation_id", "action", "payload", "payload_hash", "created_at", "taken_at", ), name="pending_job_commands")
 
-    def take_supervisor_command(self, *, id: str) -> int:
-        _cur = self.__named_query(self._conn, "take_supervisor_command", "execute", "UPDATE supervisor_command SET taken_at = CURRENT_TIMESTAMP WHERE id = :id AND taken_at IS NULL;", {"id": id})
+    def take_job_command(self, *, id: str) -> int:
+        _cur = self.__named_query(self._conn, "take_job_command", "execute", "UPDATE job_command SET taken_at = CURRENT_TIMESTAMP WHERE id = :id AND taken_at IS NULL;", {"id": id})
         return _cur.rowcount
 
     def instance_bundle(self) -> InstanceBundle | None:
@@ -385,11 +406,11 @@ claimed command until its effects settle, but count only assignments above."""
         _cur = self.__named_query(self._conn, "revise_storm_configuration", "execute", "UPDATE storm_configuration SET options = :options, revision = revision + 1, note = :note WHERE job_id = :job_id AND revision = :expected_revision;", {"options": options, "note": note, "job_id": job_id, "expected_revision": expected_revision})
         return _cur.rowcount
 
-    def prime_duty_commands(self, *, job_id: str, since: Any, until: Any) -> Result[PrimeDutyCommandsRow]:
-        return Result(self._conn, "SELECT created_at, activation_id, action, json_extract(payload, '$.grade') AS grade FROM supervisor_command WHERE job_id = :job_id AND created_at >= :since AND created_at < :until ORDER BY created_at;", {"job_id": job_id, "since": since, "until": until}, lambda _r: PrimeDutyCommandsRow(created_at=_r["created_at"], activation_id=_r["activation_id"], action=_r["action"], grade=_r["grade"]), ("created_at", "activation_id", "action", "grade", ), name="prime_duty_commands")
+    def job_commands_in_window(self, *, job_id: str, since: Any, until: Any) -> Result[JobCommandsInWindowRow]:
+        return Result(self._conn, "SELECT created_at, activation_id, action, json_extract(payload, '$.grade') AS grade FROM job_command WHERE job_id = :job_id AND created_at >= :since AND created_at < :until ORDER BY created_at;", {"job_id": job_id, "since": since, "until": until}, lambda _r: JobCommandsInWindowRow(created_at=_r["created_at"], activation_id=_r["activation_id"], action=_r["action"], grade=_r["grade"]), ("created_at", "activation_id", "action", "grade", ), name="job_commands_in_window")
 
     def oplog_grade_commands(self, *, since: Any) -> Result[OplogGradeCommandsRow]:
-        return Result(self._conn, "SELECT id, job_id, activation_id, payload, created_at FROM supervisor_command WHERE action = 'grade_turn' AND created_at >= :since ORDER BY created_at;", {"since": since}, lambda _r: OplogGradeCommandsRow(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], payload=_r["payload"], created_at=_r["created_at"]), ("id", "job_id", "activation_id", "payload", "created_at", ), name="oplog_grade_commands")
+        return Result(self._conn, "SELECT id, job_id, activation_id, payload, created_at FROM job_command WHERE action = 'grade_turn' AND created_at >= :since ORDER BY created_at;", {"since": since}, lambda _r: OplogGradeCommandsRow(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], payload=_r["payload"], created_at=_r["created_at"]), ("id", "job_id", "activation_id", "payload", "created_at", ), name="oplog_grade_commands")
 
     def oplog_repair_submissions(self) -> Result[OplogRepairSubmissionsRow]:
         return Result(self._conn, "SELECT activation_id, outcome, summary, root_cause FROM repair_submission;", {}, lambda _r: OplogRepairSubmissionsRow(activation_id=_r["activation_id"], outcome=_r["outcome"], summary=_r["summary"], root_cause=_r["root_cause"]), ("activation_id", "outcome", "summary", "root_cause", ), name="oplog_repair_submissions")
@@ -458,42 +479,41 @@ class AsyncQueries:
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self._conn = conn
 
-    def supervisor_assignment_reservations(self, *, job_id: str) -> AsyncResult[SupervisorAssignmentReservationsRow]:
-        return AsyncResult(self._conn, "SELECT id, action, payload FROM supervisor_command WHERE job_id = :job_id AND action IN ('spawn_task', 'spawn_supervisor') AND (taken_at IS NULL OR id IN (SELECT command_id FROM supervisor_assignment_reservation));", {"job_id": job_id}, lambda _r: SupervisorAssignmentReservationsRow(id=_r["id"], action=_r["action"], payload=_r["payload"]), ("id", "action", "payload", ))
+    def job_assignment_reservations(self, *, job_id: str) -> AsyncResult[JobAssignmentReservationsRow]:
+        return AsyncResult(self._conn, "SELECT id, action, payload FROM job_command WHERE job_id = :job_id AND action IN ('spawn_task', 'spawn_supervisor') AND (taken_at IS NULL OR id IN (SELECT command_id FROM job_command_claim));", {"job_id": job_id}, lambda _r: JobAssignmentReservationsRow(id=_r["id"], action=_r["action"], payload=_r["payload"]), ("id", "action", "payload", ))
 
-    async def reserve_taken_supervisor_command(self, *, id: str) -> int:
-        """The table's historical name comes from capacity accounting. Reserve every
-claimed command until its effects settle, but count only assignments above."""
-        _cur = await self._conn.execute("INSERT INTO supervisor_assignment_reservation (command_id) VALUES (:id);", {"id": id})
+    async def insert_job_command_claim(self, *, id: str) -> int:
+        """Track every claim until its effects settle, but count only assignments above."""
+        _cur = await self._conn.execute("INSERT INTO job_command_claim (command_id) VALUES (:id);", {"id": id})
         return _cur.rowcount
 
-    async def has_claimed_supervisor_command(self, *, job_id: str) -> HasClaimedSupervisorCommandRow | None:
-        _cur = await self._conn.execute("SELECT 1 AS found FROM supervisor_assignment_reservation AS r JOIN supervisor_command AS c ON c.id = r.command_id WHERE c.job_id = :job_id LIMIT 1;", {"job_id": job_id})
+    async def has_claimed_job_command(self, *, job_id: str) -> HasClaimedJobCommandRow | None:
+        _cur = await self._conn.execute("SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM job_command_claim AS r INNER JOIN job_command AS c ON r.command_id = c.id WHERE c.job_id = :job_id);", {"job_id": job_id})
         _row = await _cur.fetchone()
-        return HasClaimedSupervisorCommandRow(found=_row["found"]) if _row is not None else None
+        return HasClaimedJobCommandRow(found=_row["found"]) if _row is not None else None
 
-    async def settle_supervisor_command(self, *, id: str) -> int:
-        _cur = await self._conn.execute("DELETE FROM supervisor_assignment_reservation WHERE command_id = :id;", {"id": id})
+    async def settle_job_command(self, *, id: str) -> int:
+        _cur = await self._conn.execute("DELETE FROM job_command_claim WHERE command_id = :id;", {"id": id})
         return _cur.rowcount
 
-    async def recover_supervisor_reservations(self, *, job_id: str) -> int:
-        _cur = await self._conn.execute("DELETE FROM supervisor_assignment_reservation WHERE command_id IN (SELECT id FROM supervisor_command WHERE job_id = :job_id);", {"job_id": job_id})
+    async def recover_job_command_claims(self, *, job_id: str) -> int:
+        _cur = await self._conn.execute("DELETE FROM job_command_claim WHERE command_id IN (SELECT id FROM job_command WHERE job_id = :job_id);", {"job_id": job_id})
         return _cur.rowcount
 
-    async def supervisor_command(self, *, id: str) -> SupervisorCommand | None:
-        _cur = await self._conn.execute("SELECT * FROM supervisor_command WHERE id = :id;", {"id": id})
+    async def job_command(self, *, id: str) -> JobCommand | None:
+        _cur = await self._conn.execute("SELECT * FROM job_command WHERE id = :id;", {"id": id})
         _row = await _cur.fetchone()
-        return SupervisorCommand(id=_row["id"], job_id=_row["job_id"], activation_id=_row["activation_id"], action=_row["action"], payload=_row["payload"], payload_hash=_row["payload_hash"], created_at=_row["created_at"], taken_at=_row["taken_at"]) if _row is not None else None
+        return JobCommand(id=_row["id"], job_id=_row["job_id"], activation_id=_row["activation_id"], action=_row["action"], payload=_row["payload"], payload_hash=_row["payload_hash"], created_at=_row["created_at"], taken_at=_row["taken_at"]) if _row is not None else None
 
-    async def insert_supervisor_command(self, *, id: str, job_id: str, activation_id: str, action: str, payload: str, payload_hash: str) -> int:
-        _cur = await self._conn.execute("INSERT INTO supervisor_command (id, job_id, activation_id, action, payload, payload_hash) VALUES (:id, :job_id, :activation_id, :action, :payload, :payload_hash);", {"id": id, "job_id": job_id, "activation_id": activation_id, "action": action, "payload": payload, "payload_hash": payload_hash})
+    async def insert_job_command(self, *, id: str, job_id: str, activation_id: str, action: str, payload: str, payload_hash: str) -> int:
+        _cur = await self._conn.execute("INSERT INTO job_command (id, job_id, activation_id, action, payload, payload_hash) VALUES (:id, :job_id, :activation_id, :action, :payload, :payload_hash);", {"id": id, "job_id": job_id, "activation_id": activation_id, "action": action, "payload": payload, "payload_hash": payload_hash})
         return _cur.rowcount
 
-    def pending_supervisor_commands(self, *, job_id: str) -> AsyncResult[SupervisorCommand]:
-        return AsyncResult(self._conn, "SELECT * FROM supervisor_command WHERE job_id = :job_id AND taken_at IS NULL ORDER BY rowid;", {"job_id": job_id}, lambda _r: SupervisorCommand(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], action=_r["action"], payload=_r["payload"], payload_hash=_r["payload_hash"], created_at=_r["created_at"], taken_at=_r["taken_at"]), ("id", "job_id", "activation_id", "action", "payload", "payload_hash", "created_at", "taken_at", ))
+    def pending_job_commands(self, *, job_id: str) -> AsyncResult[JobCommand]:
+        return AsyncResult(self._conn, "SELECT * FROM job_command WHERE job_id = :job_id AND taken_at IS NULL ORDER BY rowid;", {"job_id": job_id}, lambda _r: JobCommand(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], action=_r["action"], payload=_r["payload"], payload_hash=_r["payload_hash"], created_at=_r["created_at"], taken_at=_r["taken_at"]), ("id", "job_id", "activation_id", "action", "payload", "payload_hash", "created_at", "taken_at", ))
 
-    async def take_supervisor_command(self, *, id: str) -> int:
-        _cur = await self._conn.execute("UPDATE supervisor_command SET taken_at = CURRENT_TIMESTAMP WHERE id = :id AND taken_at IS NULL;", {"id": id})
+    async def take_job_command(self, *, id: str) -> int:
+        _cur = await self._conn.execute("UPDATE job_command SET taken_at = CURRENT_TIMESTAMP WHERE id = :id AND taken_at IS NULL;", {"id": id})
         return _cur.rowcount
 
     async def instance_bundle(self) -> InstanceBundle | None:
@@ -584,11 +604,11 @@ claimed command until its effects settle, but count only assignments above."""
         _cur = await self._conn.execute("UPDATE storm_configuration SET options = :options, revision = revision + 1, note = :note WHERE job_id = :job_id AND revision = :expected_revision;", {"options": options, "note": note, "job_id": job_id, "expected_revision": expected_revision})
         return _cur.rowcount
 
-    def prime_duty_commands(self, *, job_id: str, since: Any, until: Any) -> AsyncResult[PrimeDutyCommandsRow]:
-        return AsyncResult(self._conn, "SELECT created_at, activation_id, action, json_extract(payload, '$.grade') AS grade FROM supervisor_command WHERE job_id = :job_id AND created_at >= :since AND created_at < :until ORDER BY created_at;", {"job_id": job_id, "since": since, "until": until}, lambda _r: PrimeDutyCommandsRow(created_at=_r["created_at"], activation_id=_r["activation_id"], action=_r["action"], grade=_r["grade"]), ("created_at", "activation_id", "action", "grade", ))
+    def job_commands_in_window(self, *, job_id: str, since: Any, until: Any) -> AsyncResult[JobCommandsInWindowRow]:
+        return AsyncResult(self._conn, "SELECT created_at, activation_id, action, json_extract(payload, '$.grade') AS grade FROM job_command WHERE job_id = :job_id AND created_at >= :since AND created_at < :until ORDER BY created_at;", {"job_id": job_id, "since": since, "until": until}, lambda _r: JobCommandsInWindowRow(created_at=_r["created_at"], activation_id=_r["activation_id"], action=_r["action"], grade=_r["grade"]), ("created_at", "activation_id", "action", "grade", ))
 
     def oplog_grade_commands(self, *, since: Any) -> AsyncResult[OplogGradeCommandsRow]:
-        return AsyncResult(self._conn, "SELECT id, job_id, activation_id, payload, created_at FROM supervisor_command WHERE action = 'grade_turn' AND created_at >= :since ORDER BY created_at;", {"since": since}, lambda _r: OplogGradeCommandsRow(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], payload=_r["payload"], created_at=_r["created_at"]), ("id", "job_id", "activation_id", "payload", "created_at", ))
+        return AsyncResult(self._conn, "SELECT id, job_id, activation_id, payload, created_at FROM job_command WHERE action = 'grade_turn' AND created_at >= :since ORDER BY created_at;", {"since": since}, lambda _r: OplogGradeCommandsRow(id=_r["id"], job_id=_r["job_id"], activation_id=_r["activation_id"], payload=_r["payload"], created_at=_r["created_at"]), ("id", "job_id", "activation_id", "payload", "created_at", ))
 
     def oplog_repair_submissions(self) -> AsyncResult[OplogRepairSubmissionsRow]:
         return AsyncResult(self._conn, "SELECT activation_id, outcome, summary, root_cause FROM repair_submission;", {}, lambda _r: OplogRepairSubmissionsRow(activation_id=_r["activation_id"], outcome=_r["outcome"], summary=_r["summary"], root_cause=_r["root_cause"]), ("activation_id", "outcome", "summary", "root_cause", ))

@@ -424,7 +424,7 @@ def test_legacy_retirement_refuses_claimed_open_pull(tmp_path: Path, monkeypatch
     opening, checked = Event(), Event()
 
     def open_pull(**fields):
-        assert not rig.web.wq.pending_supervisor_commands(job_id=job).fetchone()
+        assert not rig.web.wq.pending_job_commands(job_id=job).fetchone()
         assert not rig.web.q.conversation_has_unfinished_pulls(job_id=job)
         opening.set()
         assert checked.wait(timeout=10)

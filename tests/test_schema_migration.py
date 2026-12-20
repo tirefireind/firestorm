@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from job_fixtures import add_job
 
-from firestorm import _watch_queries
+from firestorm import _watch_queries, _watch_web_queries
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops import migrate
 from firestorm.ops.migrate import migrate_databases
@@ -221,6 +221,85 @@ def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.Monkey
         assert q.undelivered_dispatch_events(**job).fetchone() is None
         assert q.dispatch_ci_rerun(**receipt).run_ids == "[99]"
         assert q.dispatch_ci_rerun(**(receipt | {"head_sha": "head-b"})).run_ids == "[100]"
+
+
+def test_job_command_queue_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_path = tmp_path / "web.sqlite3"
+    cutover = "migration_0012_job_command_queue"
+    with monkeypatch.context() as m:
+        m.setattr(
+            _watch_web_queries,
+            "_MIGRATIONS",
+            [entry for entry in _watch_web_queries._MIGRATIONS if entry[0] < cutover],
+        )
+        migrate_databases(tmp_path, web_path)
+
+    # Keep the previous release's connection open through the cutover. Its SQL and
+    # UPDATE row counts must still work when rollback sends it back to this queue.
+    insert = """INSERT INTO supervisor_command
+        (id, job_id, activation_id, action, payload, payload_hash)
+        VALUES (?, 'watch-a', 'activation', ?, '{}', 'legacy-hash')"""
+    claim = "UPDATE supervisor_command SET taken_at = CURRENT_TIMESTAMP WHERE id = ? AND taken_at IS NULL"
+    reserve = "INSERT INTO supervisor_assignment_reservation (command_id) VALUES (?)"
+    with closing(sqlite3.connect(web_path)) as previous:
+        previous.execute("PRAGMA foreign_keys=ON")
+        previous.execute("PRAGMA recursive_triggers=ON")
+        with previous:
+            previous.executemany(insert, [("already-taken", "spawn_task"), ("z-first", "spawn_supervisor")])
+            assert previous.execute(claim, ("already-taken",)).rowcount == 1
+            previous.execute(reserve, ("already-taken",))
+        with pytest.raises(RuntimeError, match="web schema is not prepared: it lacks job_command"):
+            Store(web_path, migrate=False)
+
+        migrate_databases(tmp_path, web_path)
+        web = Store(web_path, migrate=False)
+        job = {"job_id": "watch-a"}
+        with closing(web.db) as db:
+            db.execute("PRAGMA recursive_triggers=ON")
+            q = web.wq
+            assert q.job_command(id="already-taken").payload_hash == "legacy-hash"
+            assert q.has_claimed_job_command(**job)
+            assert {row.id for row in q.job_assignment_reservations(**job)} == {"already-taken", "z-first"}
+
+            with db:
+                q.settle_job_command(id="already-taken")
+                q.insert_job_command(
+                    **job,
+                    id="b-second",
+                    activation_id="activation",
+                    action="spawn_task",
+                    payload="{}",
+                    payload_hash="new-hash",
+                )
+            assert previous.execute("SELECT * FROM supervisor_assignment_reservation").fetchall() == []
+            assert previous.execute("SELECT payload_hash FROM supervisor_command WHERE id = 'b-second'").fetchone() == (
+                "new-hash",
+            )
+
+            with previous:
+                previous.execute(insert, ("a-third", "grade_turn"))
+            assert [row.id for row in q.pending_job_commands(**job)] == ["z-first", "b-second", "a-third"]
+            with previous:
+                assert previous.execute(claim, ("z-first",)).rowcount == 1
+                previous.execute(reserve, ("z-first",))
+            assert {row.id for row in q.job_assignment_reservations(**job)} == {"z-first", "b-second"}
+
+            # Recovery drops interrupted claims without re-running a command that was taken.
+            # Both new claims are visible to the previous release, but only the assignment counts.
+            assert [row["id"] for row in web.take_job_commands(**job)] == ["b-second", "a-third"]
+            with previous:
+                assert previous.execute(claim, ("b-second",)).rowcount == 0
+                previous.execute("DELETE FROM supervisor_assignment_reservation WHERE command_id = 'b-second'")
+            assert not q.job_assignment_reservations(**job).fetchall()
+            assert q.has_claimed_job_command(**job)
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+        migrate_databases(tmp_path, web_path)
+        with closing(Store(web_path, migrate=False).db) as db:
+            assert [row[0] for row in db.execute("SELECT id FROM job_command ORDER BY rowid")] == [
+                row[0] for row in previous.execute("SELECT id FROM supervisor_command ORDER BY rowid")
+            ]
+            assert db.execute("SELECT command_id FROM job_command_claim").fetchone()[0] == "a-third"
 
 
 def test_managed_services_open_a_newer_schema(tmp_path: Path) -> None:

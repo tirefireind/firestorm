@@ -145,12 +145,12 @@ def submit_watchdog(store: Any, *, command_id: str, activation_id: str, action: 
     action = WATCHDOG_PREFIX + action
     digest = hashlib.sha256(json.dumps([action, payload], sort_keys=True).encode()).hexdigest()
     with store.q.transaction(mode="IMMEDIATE"):
-        prior = store.wq.supervisor_command(id=command_id)
+        prior = store.wq.job_command(id=command_id)
         if prior:
             if prior.payload_hash != digest:
                 raise ValueError("command id reused with different content")
             return {"command_id": command_id, "duplicate": True}
-        store.wq.insert_supervisor_command(
+        store.wq.insert_job_command(
             id=command_id,
             job_id=session["job_id"],
             activation_id=activation_id,
@@ -425,7 +425,7 @@ def _reserve_assignment(store: Any, dispatch_path: Path | None, job_id: str, buc
         raise ValueError("supervisor assignment admission is disabled")
     # Read reservations first. The dispatcher commits a new assignment before
     # releasing its reservation, so a concurrent handoff cannot disappear from both counts.
-    pending = store.wq.supervisor_assignment_reservations(job_id=job_id).fetchall()
+    pending = store.wq.job_assignment_reservations(job_id=job_id).fetchall()
     usage = read_supervisor_usage(dispatch_path, job_id)
     for row in pending:
         if reserved := assignment_bucket(row.action, json.loads(row.payload)):
@@ -523,7 +523,7 @@ def _queue(
     digest = hashlib.sha256(json.dumps([action, payload], sort_keys=True).encode()).hexdigest()
     # Serialize capacity checks and inserts across all broker connections.
     with store.q.transaction(mode="IMMEDIATE"):
-        prior = store.wq.supervisor_command(id=command_id)
+        prior = store.wq.job_command(id=command_id)
         if prior:
             if prior.job_id != job_id or prior.payload_hash != digest:
                 raise ValueError("command id reused with different content")
@@ -541,7 +541,7 @@ def _queue(
             store.envelopes.finish(control, at)
         if root:
             store.envelopes.link(command_cause(command_id), root)
-        store.wq.insert_supervisor_command(
+        store.wq.insert_job_command(
             id=command_id,
             job_id=job_id,
             activation_id=activation_id,
@@ -568,7 +568,7 @@ def _queue(
                 ),
             )
             # No result prompt back to the conversation: it would start another turn after finish.
-            store.wq.take_supervisor_command(id=command_id)
+            store.wq.take_job_command(id=command_id)
             return {"command_id": command_id, "duplicate": False}
     store.submit_watch_trigger(job_id, source=trigger, reason=action)
     return {"command_id": command_id, "duplicate": False}
@@ -579,17 +579,17 @@ def take(store: Any, job_id: str) -> list[dict[str, Any]]:
     with store.db:
         # A single dispatcher consumes commands serially. A previous claim still
         # held at the next sweep means its dispatcher was interrupted.
-        store.wq.recover_supervisor_reservations(job_id=job_id)
-        pending = store.wq.pending_supervisor_commands(job_id=job_id).fetchall()
+        store.wq.recover_job_command_claims(job_id=job_id)
+        pending = store.wq.pending_job_commands(job_id=job_id).fetchall()
         for command in pending:
-            if store.wq.take_supervisor_command(id=command.id):
-                store.wq.reserve_taken_supervisor_command(id=command.id)
+            if store.wq.take_job_command(id=command.id):
+                store.wq.insert_job_command_claim(id=command.id)
     return [{**asdict(command), "payload": json.loads(command.payload)} for command in pending]
 
 
 def settle(store: Any, command_id: str) -> None:
     with store.db:
-        store.wq.settle_supervisor_command(id=command_id)
+        store.wq.settle_job_command(id=command_id)
 
 
 def _literal(text: str) -> str:
