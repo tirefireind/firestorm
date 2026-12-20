@@ -212,7 +212,7 @@ class Rig:
         self.forge.others[pr.number] = [replace(approval, stale=False)]
         with self.review.cases.db:
             if panel:
-                q.insert_workflow_run(
+                q.insert_review_run(
                     id=source,
                     watch_id=self.service.config.id,
                     pr=pr.number,
@@ -229,7 +229,7 @@ class Rig:
                         }
                     ),
                 )
-                q.finish_workflow_run(id=source, state="posted", result_json=json.dumps({"verdict": "approve"}))
+                q.finish_review_run(id=source, state="posted", result_json=json.dumps({"verdict": "approve"}))
             else:
                 q.insert_case(
                     activation_id=source,

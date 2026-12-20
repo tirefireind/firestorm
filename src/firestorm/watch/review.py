@@ -231,7 +231,7 @@ class Reviewing(ReplayObservations):
         for case in self.running():
             pr = opened.get(case.pr)
             reason = self.snapshot_change(pr, case)
-            future = self.cases.q.workflow_future(activation_id=case.activation_id)
+            future = self.cases.q.review_run_future(activation_id=case.activation_id)
             if reason is None and future:
                 reason = self.workflows.inactive_reason(case.activation_id)
             if reason is None and pr and not future and self.patch_changed(pr, case):
@@ -2438,7 +2438,7 @@ class Reviewing(ReplayObservations):
         return {True: "equivalent", False: "stale", None: "unknown"}[matches]
 
     async def deliver(self, case: Any, review: dict[str, Any], now: datetime) -> dict[str, Any]:
-        if future := self.cases.q.workflow_future(activation_id=case.activation_id):
+        if future := self.cases.q.review_run_future(activation_id=case.activation_id):
             if self.workflows.expired(case.activation_id, now, received_at=review.get("created_at")):
                 return await self.service.close(
                     case.activation_id, "expired", now, detail="flow actor deadline elapsed"
@@ -2583,7 +2583,7 @@ class Reviewing(ReplayObservations):
             # A raced submission must not revive it, or publish a lens as a critic.
             review = self.result(case.activation_id)
             if review and (
-                case.detail == CIRCUIT_PAUSE_DETAIL or self.cases.q.workflow_future(activation_id=case.activation_id)
+                case.detail == CIRCUIT_PAUSE_DETAIL or self.cases.q.review_run_future(activation_id=case.activation_id)
             ):
                 review = None
             pr = self._observed_pulls.get(case.pr)

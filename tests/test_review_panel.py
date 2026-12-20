@@ -355,7 +355,7 @@ def test_review_retention_replays_the_admission_pin_after_rebind(tmp_path, monke
             async def report_during_interrupt(client, **kwargs):
                 assert rig.dispatch.watches.case(activation).state == "held"
                 if run:
-                    assert rig.dispatch.watches.q.workflow_run_by_id(id=run.id).state == "stale"
+                    assert rig.dispatch.watches.q.review_run_by_id(id=run.id).state == "stale"
                 rig.web.record_pr_review(
                     command_id="late-review", activation_id=activation, pr=pr.number, head_sha=pr.head_sha,
                     verdict="approve", body="Looks good", summary="Looks good", checks=[],
@@ -379,7 +379,7 @@ def test_review_retention_replays_the_admission_pin_after_rebind(tmp_path, monke
     )
     assert rig.runners.interrupted == ([] if retain else [activation])
     if run:
-        current_run = rig.dispatch.watches.q.workflow_run_by_id(id=run.id)
+        current_run = rig.dispatch.watches.q.review_run_by_id(id=run.id)
         assert current_run.state == ("stale" if defer == "circuit" and not retain else "running")
         if current_run.state == "stale":
             assert json.loads(current_run.result_json)["cancellation_reason"] == reason
@@ -514,7 +514,7 @@ def test_running_panel_is_fenced_and_aborted_on_supersession(tmp_path: Path, mon
         attempts.append(kwargs["activation_id"])
         assert kwargs["activation_id"] == activation
         assert rig.dispatch.watches.case(activation).state == "stale"
-        run = rig.dispatch.watches.q.workflow_run_by_id(id=original.id)
+        run = rig.dispatch.watches.q.review_run_by_id(id=original.id)
         assert run.state == "stale" and json.loads(run.result_json)["cancellation_reason"] == reason
         # Before binding after restart, the durable lease is still the source of truth.
         assert any(row.kind == "slot" for row in rig.dispatch.watches.q.held_resources(activation_id=activation))
@@ -977,7 +977,7 @@ def reactor(phase, facts):
             assert not rig.forgejo.posted and fresh.state == "held"
         assert rig.runners.launched == [launch]
         return
-    stale = rig.dispatch.watches.q.workflow_run_by_id(id=original.id)
+    stale = rig.dispatch.watches.q.review_run_by_id(id=original.id)
     assert stale.state == "stale" and json.loads(stale.result_json)["cancellation_reason"] == "patch_changed"
     assert not rig.forgejo.posted
     [_, replacement] = rig.runners.launched
@@ -1009,9 +1009,9 @@ def test_unselected_required_lens_has_no_deadline_until_selected(tmp_path: Path)
     rig.tick(65, watch)
     assert watch.work.workflows.run(pr).id == run.id
     assert len(rig.runners.launched) == 2
-    tests = q.workflow_effect(run_id=run.id, future_key="tests")
+    tests = q.review_run_effect(run_id=run.id, future_key="tests")
     assert tests.expires_at == (NOW + timedelta(seconds=125)).isoformat()
-    assert q.workflow_effect(run_id=run.id, future_key="logic").expires_at == effect.expires_at
+    assert q.review_run_effect(run_id=run.id, future_key="logic").expires_at == effect.expires_at
 
 
 @pytest.mark.parametrize("on_time", [True, False], ids=["before-deadline", "at-deadline"])
@@ -1154,7 +1154,7 @@ def test_operator_can_retry_the_same_head_after_required_lens_expires(tmp_path: 
     rig.tick(7206, watch, sweep=False)
     retried = watch.work.workflows.run(candidate)
     assert retried.id != failed.id and retried.head_sha == failed.head_sha
-    assert rig.dispatch.watches.q.workflow_run_by_id(id=failed.id).state == "stale"
+    assert rig.dispatch.watches.q.review_run_by_id(id=failed.id).state == "stale"
     assert len(rig.runners.launched) == 4
     for lens, launch in zip(_ALWAYS, rig.runners.launched[2:], strict=True):
         report(lens, launch)

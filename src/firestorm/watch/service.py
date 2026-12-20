@@ -2006,7 +2006,7 @@ class WatchService:
         return True
 
     def superseded_review_child(self, activation_id: str) -> bool:
-        run = self.store.review_workflow(activation_id)
+        run = self.store.review_run_for_activation(activation_id)
         return bool(run and run.watch_id == self.job_id and run.state in {"stale", "superseded"})
 
     async def reap(self, *, only: set[str] | None = None) -> list[str]:

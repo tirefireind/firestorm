@@ -2927,8 +2927,8 @@ SQLite can rank each stream by its own index without materializing the view."""
     def timer_receipts(self, *, scope: str, source_name: str, after_tick: Any, limit: Any) -> Result[TimerReceiptsRow]:
         return Result(self._conn, "SELECT tick, observed_at, manifest_id, payload_json, result_json FROM timer_receipt WHERE scope = :scope AND source_name = :source_name AND (:after_tick IS NULL OR tick > :after_tick) ORDER BY tick LIMIT :limit;", {"scope": scope, "source_name": source_name, "after_tick": after_tick, "limit": limit}, lambda _r: TimerReceiptsRow(tick=_r["tick"], observed_at=_r["observed_at"], manifest_id=_r["manifest_id"], payload_json=_r["payload_json"], result_json=_r["result_json"]), ("tick", "observed_at", "manifest_id", "payload_json", "result_json", ), name="timer_receipts")
 
-    def workflow_run_by_id(self, *, id: Any) -> WorkflowRun | None:
-        _cur = self.__named_query(self._conn, "workflow_run_by_id", "execute", "SELECT * FROM workflow_run WHERE id = :id;", {"id": id})
+    def review_run_by_id(self, *, id: Any) -> WorkflowRun | None:
+        _cur = self.__named_query(self._conn, "review_run_by_id", "execute", "SELECT * FROM workflow_run WHERE id = :id;", {"id": id})
         _row = _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
 
@@ -2956,20 +2956,20 @@ SQLite can rank each stream by its own index without materializing the view."""
         _row = _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
 
-    def insert_workflow_run(self, *, id: str, watch_id: str, pr: int, head_sha: str, base_ref: str, base_sha: str, manifest_id: str, event_json: str, flow_key: str | None, supersession_group: str | None) -> int:
-        _cur = self.__named_query(self._conn, "insert_workflow_run", "execute", "INSERT OR IGNORE INTO workflow_run (id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, flow_key, supersession_group) VALUES (:id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :manifest_id, :event_json, :flow_key, :supersession_group);", {"id": id, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_ref": base_ref, "base_sha": base_sha, "manifest_id": manifest_id, "event_json": event_json, "flow_key": flow_key, "supersession_group": supersession_group})
+    def insert_review_run(self, *, id: str, watch_id: str, pr: int, head_sha: str, base_ref: str, base_sha: str, manifest_id: str, event_json: str, flow_key: str | None, supersession_group: str | None) -> int:
+        _cur = self.__named_query(self._conn, "insert_review_run", "execute", "INSERT OR IGNORE INTO workflow_run (id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, flow_key, supersession_group) VALUES (:id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :manifest_id, :event_json, :flow_key, :supersession_group);", {"id": id, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_ref": base_ref, "base_sha": base_sha, "manifest_id": manifest_id, "event_json": event_json, "flow_key": flow_key, "supersession_group": supersession_group})
         return _cur.rowcount
 
     def supersede_workflow_group(self, *, watch_id: str, supersession_group: str | None, id: str) -> int:
         _cur = self.__named_query(self._conn, "supersede_workflow_group", "execute", "UPDATE workflow_run SET state = 'superseded' WHERE watch_id = :watch_id AND supersession_group = :supersession_group AND id <> :id AND state IN ('running', 'held');", {"watch_id": watch_id, "supersession_group": supersession_group, "id": id})
         return _cur.rowcount
 
-    def finish_workflow_run(self, *, state: str, result_json: str | None, id: str) -> int:
-        _cur = self.__named_query(self._conn, "finish_workflow_run", "execute", "UPDATE workflow_run SET state = :state, result_json = :result_json WHERE id = :id;", {"state": state, "result_json": result_json, "id": id})
+    def finish_review_run(self, *, state: str, result_json: str | None, id: str) -> int:
+        _cur = self.__named_query(self._conn, "finish_review_run", "execute", "UPDATE workflow_run SET state = :state, result_json = :result_json WHERE id = :id;", {"state": state, "result_json": result_json, "id": id})
         return _cur.rowcount
 
-    def workflow_future(self, *, activation_id: Any) -> WorkflowFuture | None:
-        _cur = self.__named_query(self._conn, "workflow_future", "execute", "SELECT * FROM workflow_future WHERE activation_id = :activation_id;", {"activation_id": activation_id})
+    def review_run_future(self, *, activation_id: Any) -> WorkflowFuture | None:
+        _cur = self.__named_query(self._conn, "review_run_future", "execute", "SELECT * FROM workflow_future WHERE activation_id = :activation_id;", {"activation_id": activation_id})
         _row = _cur.fetchone()
         return WorkflowFuture(run_id=_row["run_id"], future_key=_row["future_key"], request_hash=_row["request_hash"], activation_id=_row["activation_id"]) if _row is not None else None
 
@@ -2979,17 +2979,17 @@ SQLite can rank each stream by its own index without materializing the view."""
     def workflow_effects(self, *, run_id: str) -> Result[WorkflowEffect]:
         return Result(self._conn, "SELECT * FROM workflow_effect WHERE run_id = :run_id;", {"run_id": run_id}, lambda _r: WorkflowEffect(run_id=_r["run_id"], future_key=_r["future_key"], request_hash=_r["request_hash"], expires_at=_r["expires_at"]), ("run_id", "future_key", "request_hash", "expires_at", ), name="workflow_effects")
 
-    def workflow_effect(self, *, run_id: str, future_key: str) -> WorkflowEffect | None:
-        _cur = self.__named_query(self._conn, "workflow_effect", "execute", "SELECT * FROM workflow_effect WHERE run_id = :run_id AND future_key = :future_key;", {"run_id": run_id, "future_key": future_key})
+    def review_run_effect(self, *, run_id: str, future_key: str) -> WorkflowEffect | None:
+        _cur = self.__named_query(self._conn, "review_run_effect", "execute", "SELECT * FROM workflow_effect WHERE run_id = :run_id AND future_key = :future_key;", {"run_id": run_id, "future_key": future_key})
         _row = _cur.fetchone()
         return WorkflowEffect(run_id=_row["run_id"], future_key=_row["future_key"], request_hash=_row["request_hash"], expires_at=_row["expires_at"]) if _row is not None else None
 
-    def insert_workflow_effect(self, *, run_id: str, future_key: str, request_hash: str, expires_at: str) -> int:
-        _cur = self.__named_query(self._conn, "insert_workflow_effect", "execute", "INSERT OR IGNORE INTO workflow_effect (run_id, future_key, request_hash, expires_at) VALUES (:run_id, :future_key, :request_hash, :expires_at);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "expires_at": expires_at})
+    def insert_review_run_effect(self, *, run_id: str, future_key: str, request_hash: str, expires_at: str) -> int:
+        _cur = self.__named_query(self._conn, "insert_review_run_effect", "execute", "INSERT OR IGNORE INTO workflow_effect (run_id, future_key, request_hash, expires_at) VALUES (:run_id, :future_key, :request_hash, :expires_at);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "expires_at": expires_at})
         return _cur.rowcount
 
-    def insert_workflow_future(self, *, run_id: str, future_key: str, request_hash: str, activation_id: str) -> int:
-        _cur = self.__named_query(self._conn, "insert_workflow_future", "execute", "INSERT INTO workflow_future (run_id, future_key, request_hash, activation_id) VALUES (:run_id, :future_key, :request_hash, :activation_id);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "activation_id": activation_id})
+    def insert_review_run_future(self, *, run_id: str, future_key: str, request_hash: str, activation_id: str) -> int:
+        _cur = self.__named_query(self._conn, "insert_review_run_future", "execute", "INSERT INTO workflow_future (run_id, future_key, request_hash, activation_id) VALUES (:run_id, :future_key, :request_hash, :activation_id);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "activation_id": activation_id})
         return _cur.rowcount
 
     def ordinary_review_cases(self, *, watch_id: Any, pr: Any, head_sha: Any) -> Result[WatchCase]:
@@ -2999,8 +2999,8 @@ SQLite can rank each stream by its own index without materializing the view."""
         _cur = self.__named_query(self._conn, "stale_failed_workflow_revision", "execute", "UPDATE workflow_run SET state = 'stale' WHERE watch_id = :watch_id AND pr = :pr AND state = 'failed' AND manifest_id <> :manifest_id;", {"watch_id": watch_id, "pr": pr, "manifest_id": manifest_id})
         return _cur.rowcount
 
-    def retry_workflow_run(self, *, watch_id: str, pr: int) -> int:
-        _cur = self.__named_query(self._conn, "retry_workflow_run", "execute", "UPDATE workflow_run SET state = 'stale' WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld', 'dry_run');", {"watch_id": watch_id, "pr": pr})
+    def retry_review_run(self, *, watch_id: str, pr: int) -> int:
+        _cur = self.__named_query(self._conn, "retry_review_run", "execute", "UPDATE workflow_run SET state = 'stale' WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld', 'dry_run');", {"watch_id": watch_id, "pr": pr})
         return _cur.rowcount
 
     def live_acceptance_decisions(self, *, watch_id: Any) -> Result[WorkflowRun]:
@@ -4180,7 +4180,7 @@ SQLite can rank each stream by its own index without materializing the view."""
     def timer_receipts(self, *, scope: str, source_name: str, after_tick: Any, limit: Any) -> AsyncResult[TimerReceiptsRow]:
         return AsyncResult(self._conn, "SELECT tick, observed_at, manifest_id, payload_json, result_json FROM timer_receipt WHERE scope = :scope AND source_name = :source_name AND (:after_tick IS NULL OR tick > :after_tick) ORDER BY tick LIMIT :limit;", {"scope": scope, "source_name": source_name, "after_tick": after_tick, "limit": limit}, lambda _r: TimerReceiptsRow(tick=_r["tick"], observed_at=_r["observed_at"], manifest_id=_r["manifest_id"], payload_json=_r["payload_json"], result_json=_r["result_json"]), ("tick", "observed_at", "manifest_id", "payload_json", "result_json", ))
 
-    async def workflow_run_by_id(self, *, id: Any) -> WorkflowRun | None:
+    async def review_run_by_id(self, *, id: Any) -> WorkflowRun | None:
         _cur = await self._conn.execute("SELECT * FROM workflow_run WHERE id = :id;", {"id": id})
         _row = await _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
@@ -4209,7 +4209,7 @@ SQLite can rank each stream by its own index without materializing the view."""
         _row = await _cur.fetchone()
         return WorkflowRun(id=_row["id"], watch_id=_row["watch_id"], pr=_row["pr"], head_sha=_row["head_sha"], base_ref=_row["base_ref"], base_sha=_row["base_sha"], manifest_id=_row["manifest_id"], event_json=_row["event_json"], state=_row["state"], result_json=_row["result_json"], flow_key=_row["flow_key"], supersession_group=_row["supersession_group"], next_replay_at=_row["next_replay_at"]) if _row is not None else None
 
-    async def insert_workflow_run(self, *, id: str, watch_id: str, pr: int, head_sha: str, base_ref: str, base_sha: str, manifest_id: str, event_json: str, flow_key: str | None, supersession_group: str | None) -> int:
+    async def insert_review_run(self, *, id: str, watch_id: str, pr: int, head_sha: str, base_ref: str, base_sha: str, manifest_id: str, event_json: str, flow_key: str | None, supersession_group: str | None) -> int:
         _cur = await self._conn.execute("INSERT OR IGNORE INTO workflow_run (id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, flow_key, supersession_group) VALUES (:id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :manifest_id, :event_json, :flow_key, :supersession_group);", {"id": id, "watch_id": watch_id, "pr": pr, "head_sha": head_sha, "base_ref": base_ref, "base_sha": base_sha, "manifest_id": manifest_id, "event_json": event_json, "flow_key": flow_key, "supersession_group": supersession_group})
         return _cur.rowcount
 
@@ -4217,11 +4217,11 @@ SQLite can rank each stream by its own index without materializing the view."""
         _cur = await self._conn.execute("UPDATE workflow_run SET state = 'superseded' WHERE watch_id = :watch_id AND supersession_group = :supersession_group AND id <> :id AND state IN ('running', 'held');", {"watch_id": watch_id, "supersession_group": supersession_group, "id": id})
         return _cur.rowcount
 
-    async def finish_workflow_run(self, *, state: str, result_json: str | None, id: str) -> int:
+    async def finish_review_run(self, *, state: str, result_json: str | None, id: str) -> int:
         _cur = await self._conn.execute("UPDATE workflow_run SET state = :state, result_json = :result_json WHERE id = :id;", {"state": state, "result_json": result_json, "id": id})
         return _cur.rowcount
 
-    async def workflow_future(self, *, activation_id: Any) -> WorkflowFuture | None:
+    async def review_run_future(self, *, activation_id: Any) -> WorkflowFuture | None:
         _cur = await self._conn.execute("SELECT * FROM workflow_future WHERE activation_id = :activation_id;", {"activation_id": activation_id})
         _row = await _cur.fetchone()
         return WorkflowFuture(run_id=_row["run_id"], future_key=_row["future_key"], request_hash=_row["request_hash"], activation_id=_row["activation_id"]) if _row is not None else None
@@ -4232,16 +4232,16 @@ SQLite can rank each stream by its own index without materializing the view."""
     def workflow_effects(self, *, run_id: str) -> AsyncResult[WorkflowEffect]:
         return AsyncResult(self._conn, "SELECT * FROM workflow_effect WHERE run_id = :run_id;", {"run_id": run_id}, lambda _r: WorkflowEffect(run_id=_r["run_id"], future_key=_r["future_key"], request_hash=_r["request_hash"], expires_at=_r["expires_at"]), ("run_id", "future_key", "request_hash", "expires_at", ))
 
-    async def workflow_effect(self, *, run_id: str, future_key: str) -> WorkflowEffect | None:
+    async def review_run_effect(self, *, run_id: str, future_key: str) -> WorkflowEffect | None:
         _cur = await self._conn.execute("SELECT * FROM workflow_effect WHERE run_id = :run_id AND future_key = :future_key;", {"run_id": run_id, "future_key": future_key})
         _row = await _cur.fetchone()
         return WorkflowEffect(run_id=_row["run_id"], future_key=_row["future_key"], request_hash=_row["request_hash"], expires_at=_row["expires_at"]) if _row is not None else None
 
-    async def insert_workflow_effect(self, *, run_id: str, future_key: str, request_hash: str, expires_at: str) -> int:
+    async def insert_review_run_effect(self, *, run_id: str, future_key: str, request_hash: str, expires_at: str) -> int:
         _cur = await self._conn.execute("INSERT OR IGNORE INTO workflow_effect (run_id, future_key, request_hash, expires_at) VALUES (:run_id, :future_key, :request_hash, :expires_at);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "expires_at": expires_at})
         return _cur.rowcount
 
-    async def insert_workflow_future(self, *, run_id: str, future_key: str, request_hash: str, activation_id: str) -> int:
+    async def insert_review_run_future(self, *, run_id: str, future_key: str, request_hash: str, activation_id: str) -> int:
         _cur = await self._conn.execute("INSERT INTO workflow_future (run_id, future_key, request_hash, activation_id) VALUES (:run_id, :future_key, :request_hash, :activation_id);", {"run_id": run_id, "future_key": future_key, "request_hash": request_hash, "activation_id": activation_id})
         return _cur.rowcount
 
@@ -4252,7 +4252,7 @@ SQLite can rank each stream by its own index without materializing the view."""
         _cur = await self._conn.execute("UPDATE workflow_run SET state = 'stale' WHERE watch_id = :watch_id AND pr = :pr AND state = 'failed' AND manifest_id <> :manifest_id;", {"watch_id": watch_id, "pr": pr, "manifest_id": manifest_id})
         return _cur.rowcount
 
-    async def retry_workflow_run(self, *, watch_id: str, pr: int) -> int:
+    async def retry_review_run(self, *, watch_id: str, pr: int) -> int:
         _cur = await self._conn.execute("UPDATE workflow_run SET state = 'stale' WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'withheld', 'dry_run');", {"watch_id": watch_id, "pr": pr})
         return _cur.rowcount
 
