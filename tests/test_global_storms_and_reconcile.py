@@ -1502,7 +1502,9 @@ def test_terminal_fork_is_not_inspected_or_deleted_by_worktree_gc(fork_parent, m
         if state == "archived":
             storms.archive(p.store, fork_id, p.instance)
     now = datetime.now(UTC) + timedelta(days=365)
-    candidates = p.store.q.worktree_gc_candidates(cutoff=now.timestamp(), job_id=fork_id).fetchall()
+    candidates = p.store.q.worktree_gc_candidates(
+        cutoff=now.timestamp(), job_id=fork_id, worktree_modes='["implementer"]'
+    ).fetchall()
     assert [row.id for row in candidates] == [fork_id]
 
     def forbidden(*args, **kwargs):

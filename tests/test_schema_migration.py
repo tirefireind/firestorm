@@ -443,6 +443,7 @@ def test_managed_services_open_a_newer_schema(tmp_path: Path) -> None:
 
 
 def test_worktree_gc_indexes_on_existing_database_preserve_retention(tmp_path: Path) -> None:
+    worktree_modes = '["implementer"]'
     web_state = tmp_path / "state.sqlite3"
     web = Store(web_state)
     with closing(web.db):
@@ -477,12 +478,13 @@ def test_worktree_gc_indexes_on_existing_database_preserve_retention(tmp_path: P
         statements: list[str] = []
         web.db.set_trace_callback(statements.append)
         try:
-            rows = web.q.worktree_gc_candidates(cutoff=10**12, job_id=None).fetchall()
+            rows = web.q.worktree_gc_candidates(cutoff=10**12, job_id=None, worktree_modes=worktree_modes).fetchall()
         finally:
             web.db.set_trace_callback(None)
         assert [row.id for row in rows] == ["archived", "ordinary"]
-        assert not web.q.worktree_gc_candidates(cutoff=10**12, job_id="closed").fetchall()
-        assert [row.id for row in web.q.worktree_gc_candidates(cutoff=0, job_id=None).fetchall()] == ["archived"]
+        assert not web.q.worktree_gc_candidates(cutoff=10**12, job_id="closed", worktree_modes=worktree_modes).fetchall()
+        oldest = web.q.worktree_gc_candidates(cutoff=0, job_id=None, worktree_modes=worktree_modes).fetchall()
+        assert [row.id for row in oldest] == ["archived"]
 
         (sql,) = statements
         plan = [row[3] for row in web.db.execute("EXPLAIN QUERY PLAN " + sql)]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import shutil
@@ -13,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from firestorm.plugins.agent import worktree_conversation_modes
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
 
 log = logging.getLogger(__name__)
@@ -93,8 +95,9 @@ async def collect_worktrees(
     trash_root = instance_root / "worktree-gc"
     if trash_root.is_symlink():
         raise ValueError("worktree GC trash cannot be a symlink")
+    worktree_modes = json.dumps(worktree_conversation_modes())
     collected = []
-    for row in store.q.worktree_gc_candidates(cutoff=cutoff, job_id=None).fetchall():
+    for row in store.q.worktree_gc_candidates(cutoff=cutoff, worktree_modes=worktree_modes, job_id=None).fetchall():
         job_id = row.id
         if job_id in exclude:
             continue  # A dispatch worker still owns this job's runtime and checkout.
@@ -116,7 +119,9 @@ async def collect_worktrees(
             # Commit the checked-out branch before renaming the worktree. A crash after
             # rename but before the collection marker must not lose the restoration ref.
             with store.q.transaction(mode="IMMEDIATE") as tx:
-                candidate = tx.worktree_gc_candidates(cutoff=cutoff, job_id=job_id).fetchone()
+                candidate = tx.worktree_gc_candidates(
+                    cutoff=cutoff, worktree_modes=worktree_modes, job_id=job_id
+                ).fetchone()
                 if not candidate:
                     continue
                 watch = instance_root / "watch" / job_id
@@ -127,7 +132,7 @@ async def collect_worktrees(
                     branch = ReviewCheckout(watch, "", timeout=2).session_branch(head)
                     tx.remember_worktree_branch(job_id=job_id, branch=branch)
             with store.q.transaction(mode="IMMEDIATE") as tx:
-                if not tx.worktree_gc_candidates(cutoff=cutoff, job_id=job_id).fetchone():
+                if not tx.worktree_gc_candidates(cutoff=cutoff, worktree_modes=worktree_modes, job_id=job_id).fetchone():
                     continue
                 trash_root.mkdir(mode=0o700, exist_ok=True)
                 trash = Path(tempfile.mkdtemp(prefix="terminal-", dir=trash_root))

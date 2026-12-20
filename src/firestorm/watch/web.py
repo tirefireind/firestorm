@@ -26,7 +26,7 @@ from firestorm.bundles.reconcile import project_direction_source
 from firestorm.chat_models import validate_chat_model
 from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
-from firestorm.plugins.agent import profile_for
+from firestorm.plugins.agent import DEFAULT_CONVERSATION_MODE, conversation_policy, profile_for
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
@@ -458,10 +458,8 @@ def watch_routes(
         if action == "read":
             return JSONResponse({"ok": True, **editing.applied_payload(groups)})
         store = runtime().store
-        if (conversation := store.conversation_for_job(session["job_id"])) and conversation["mode"] not in (
-            "summit",
-            "implementer",
-        ):
+        conversation = store.conversation_for_job(session["job_id"])
+        if conversation and not conversation_policy(conversation["mode"]).bundle_edits:
             return JSONResponse({"error": "bundle revisions require a storm or Apex chat session"}, status_code=403)
         settings = commands.job_settings(store, session["job_id"], instance_root=instance)
         if action == "revise_capacity" and not settings.apex:
@@ -603,7 +601,7 @@ def watch_routes(
                 task=task,
                 readable=body.get("readable") or [],
                 project=body.get("project"),
-                mode=body.get("mode") or "implementer",
+                mode=body.get("mode") or DEFAULT_CONVERSATION_MODE,
                 template=body.get("template") or None,
                 instance_root=app.driver_path.parent if app.driver_path else None,
                 chat_model=chat_model,
@@ -735,7 +733,8 @@ def watch_routes(
             imported = await asyncio.to_thread(
                 _with_store_connection, app.store.path, commands.import_pi_conversation,
                 project=body.get("project"), session_jsonl=body.get("session_jsonl"), title=body.get("title"),
-                mode=body.get("mode", "implementer"), apex=body.get("apex", False), instance_root=app.driver_path.parent,
+                mode=body.get("mode", DEFAULT_CONVERSATION_MODE), apex=body.get("apex", False),
+                instance_root=app.driver_path.parent,
             )
         except (ValueError, RecursionError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)

@@ -2,10 +2,9 @@
     effort and compaction chip, send — so starting one looks and works like replying in one. Where it
     starts (project), how it works (role), its storm template and extra readable paths are the page's
     settings, in the gear (data-page-control), tied to this form by form="composer". -#}
-{% set initial_mode = default_mode|default('implementer') %}
 <form class="composer-box new-composer drop-zone" id="composer">
 <input type="hidden" name="project" value="{{ project }}">
-<input type="hidden" name="mode" value="{{ initial_mode }}">
+<input type="hidden" name="mode" value="{{ default_mode }}">
 <div class="attachment-tray" aria-live="polite" hidden></div>
 <textarea name="task" required rows="{{ 2 if project_bound else 3 }}" placeholder="What should the agent do?" aria-label="Task"></textarea>
 <div class="composer-toolbar">
@@ -20,7 +19,7 @@
   <h2>New session</h2>
   {% if not project_bound %}
   <div class="new-session-option"><span>Project</span><button type="button" class="composer-chip project-pick-open" title="The repository the agent works in"><span>{{ project }}</span><span aria-hidden="true">▾</span></button></div>
-  <div class="new-session-option"><span>Works as</span><button type="button" class="composer-chip role-pick-open" title="How the agent works"><span>{{ modes[initial_mode]['label'] }}</span><span aria-hidden="true">▾</span></button></div>
+  <div class="new-session-option"><span>Works as</span><button type="button" class="composer-chip role-pick-open" title="How the agent works"><span>{{ modes[default_mode]['label'] }}</span><span aria-hidden="true">▾</span></button></div>
   <div class="new-session-option" id="template-row" hidden>
   {% if templates %}
   <label for="composer-template">Storm template</label>

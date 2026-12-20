@@ -32,6 +32,7 @@ from firestorm.bundles.repair import (
     pinned_bundle,
     step,
 )
+from firestorm.plugins.agent import conversation_policy
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
 from firestorm.pr_events import location, revision
@@ -665,7 +666,9 @@ class ReviewRepairs:
             pr = observed.get(row.pr_number)
             conversation = web.conversation_for_job(row.owner_job_id)
             if (
-                not conversation or conversation["mode"] != "implementer" or conversation["state"] == storms.ARCHIVED
+                not conversation
+                or not conversation_policy(conversation["mode"]).owns_worktree
+                or conversation["state"] == storms.ARCHIVED
                 or (pr and (pr.head_repo, pr.base_repo) != (config.repo, config.repo))
             ):
                 pr = None
@@ -715,7 +718,11 @@ class ReviewRepairs:
             return
         for job_id, rows in queued.items():
             conversation = web.conversation_for_job(job_id)
-            if not conversation or conversation["mode"] != "implementer" or conversation["state"] == storms.ARCHIVED:
+            if (
+                not conversation
+                or not conversation_policy(conversation["mode"]).owns_worktree
+                or conversation["state"] == storms.ARCHIVED
+            ):
                 continue
             state = conversation["state"]
             session = web.pr_repair_session(job_id) if state == "running" else None

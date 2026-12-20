@@ -40,7 +40,7 @@ from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.runtime import FlowError, FlowHost
-from firestorm.plugins.agent import profile_for
+from firestorm.plugins.agent import conversation_policy, profile_for, worktree_conversation_modes
 from firestorm.plugins.chit import ChitCli, ChitError
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
@@ -873,7 +873,7 @@ class WatchService:
         parked = web.q.hibernated_conversation_head(job_id=job)
         if not parked or not (receipt := web.q.conversation_finish_request(session_id=parked.id, parked=True)):
             return
-        if self.conversation["mode"] == "implementer":
+        if conversation_policy(self.conversation["mode"]).owns_worktree:
             # A direct PR publication and finish can happen in the same turn.
             # Once parked the runner cannot publish another PR, so read the forge
             # now, before the transaction checks for unfinished owned work.
@@ -906,7 +906,10 @@ class WatchService:
     async def reconcile_conversation_closures(self, now: datetime) -> None:
         """Retry after a fresh PR snapshot, even if an owner was busy when its last PR finished."""
         web = self.web_store
-        for candidate in web.q.conversation_terminal_pr_candidates(repo=self.config.repo_key).fetchall():
+        candidates = web.q.conversation_terminal_pr_candidates(
+            repo=self.config.repo_key, worktree_modes=json.dumps(worktree_conversation_modes())
+        ).fetchall()
+        for candidate in candidates:
             conversation = web.conversation(candidate.id)
             if conversation is None:
                 continue
@@ -1831,7 +1834,7 @@ class WatchService:
             or receipt.get("stop_command_id") not in {f"hibernate:{sid}", f"stop:{sid}"}
         ):
             return False
-        if self.conversation and self.conversation["mode"] == "implementer":
+        if self.conversation and conversation_policy(self.conversation["mode"]).owns_worktree:
             parked = self.web_store.q.conversation_hibernation(session_id=sid)
             if parked and parked.checkout:
                 try:

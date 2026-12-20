@@ -28,7 +28,12 @@ from firestorm.directions import DirectionCapture, DirectionProject
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
 from firestorm.lookout import build_lookout, read_cross_storm_claims
 from firestorm.mailbox import Mailbox
-from firestorm.plugins.agent import admitted_session_classes
+from firestorm.plugins.agent import (
+    DEFAULT_CONVERSATION_MODE,
+    admitted_session_classes,
+    conversation_modes,
+    legacy_storm_mode,
+)
 from firestorm.statechart import StateChart
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands, duty_records
@@ -41,8 +46,9 @@ from firestorm.watch.telemetry import read_telemetry
 Lifecycle = Literal[
     "play", "pause", "stop", "archive", "instantiate_template", "start_conversation", "close_conversation"
 ]
-ConversationMode = Literal["implementer", "summit", "investigate", "prime"]
-LooseMode = Literal["implementer", "summit", "investigate"]
+# Keep the existing MCP enum schemas, sourced from the installed admission policy.
+ConversationMode = Literal[*conversation_modes("mcp_lifecycle")]
+LooseMode = Literal[*conversation_modes("mcp_conversation")]
 ConversationSteering = Literal["session_message", "consultation_reply", "consultation_ignore", "consultation_withdraw"]
 Steering = ConversationSteering | Literal["goal", "subgoals"]
 TaskAction = Literal[
@@ -113,9 +119,6 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
     def plan(job_id: str) -> Path:
         return instance / "ledgers" / job_id / "plan.jsonl"
 
-    def _mode(config: Any) -> str:
-        return "implementer" if config.interactive else "summit" if config.apex else "prime"
-
     def in_project(conversation: dict[str, Any]) -> bool:
         return conversation["project"] == repository_name and conversation["forge"].rstrip("/") == forge
 
@@ -147,7 +150,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
 
     def start_conversation(
         task: str,
-        mode: ConversationMode,
+        mode: str,
         model: str | None,
         readable: list[str] | None,
         parent_job_id: str | None,
@@ -201,7 +204,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
     @server.tool()
     def conversation_start(
         task: str,
-        mode: LooseMode = "implementer",
+        mode: LooseMode = DEFAULT_CONVERSATION_MODE,
         model: str | None = None,
         readable: list[str] | None = None,
         parent_job_id: str | None = None,
@@ -283,7 +286,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
                     "state": job["state"],
                     "project": job["project"],
                     "project_forge": job["project_forge"],
-                    "mode": _mode(config),
+                    "mode": legacy_storm_mode(interactive=config.interactive, control=config.apex),
                     "interactive": config.interactive,
                     "apex": config.apex,
                     "template": config.template,
@@ -331,7 +334,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
             "state": job["state"],
             "project": job["project"],
             "project_forge": job["project_forge"],
-            "mode": _mode(config),
+            "mode": legacy_storm_mode(interactive=config.interactive, control=config.apex),
             "interactive": config.interactive,
             "apex": config.apex,
             "goal": config.goal,
@@ -521,7 +524,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         name: str | None = None,
         title: str | None = None,
         goal: str | None = None,
-        mode: ConversationMode = "implementer",
+        mode: ConversationMode = DEFAULT_CONVERSATION_MODE,
         model: str | None = None,
         session_id: str | None = None,
         readable: list[str] | None = None,

@@ -329,7 +329,7 @@ FROM job AS j INNER JOIN conversation AS c ON j.id = c.job_id
 WHERE j.worktree_collected_at IS NULL AND (:job_id IS NULL OR j.id = :job_id)
     AND (
         j.state = 'archived' OR (
-            c.mode = 'implementer' AND j.state IN ('done', 'stopped')
+            c.mode IN (SELECT value FROM json_each(:worktree_modes)) AND j.state IN ('done', 'stopped')
             AND unixepoch(COALESCE(j.state_changed_at, j.updated_at)) <= :cutoff
             -- Completion proves nothing about later local work. Guarded retirement
             -- and auto-close retain the workspace until explicit archive.
@@ -348,7 +348,7 @@ ORDER BY j.id;
 
 -- name: refresh-conversation-worktree-branch!
 UPDATE conversation SET workspace_branch = :branch
-WHERE job_id = :job_id AND mode = 'implementer' AND workspace_branch IS NOT :branch
+WHERE job_id = :job_id AND mode IN (SELECT value FROM json_each(:worktree_modes)) AND workspace_branch IS NOT :branch
     AND EXISTS (SELECT 1 FROM job WHERE id = :job_id AND state NOT IN ('done', 'stopped', 'archived'));
 
 -- name: remember-worktree-branch!

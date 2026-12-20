@@ -13,7 +13,6 @@
 </form>
 {% else %}
 {% set before, after = ask.split('{}') %}
-{% set initial_mode = default_mode|default('implementer') %}
 <h1 class="composer-ask">{{ before }}<button type="button" class="composer-project project-pick-open" title="Pick another project">{{ project }}</button>{{ after }}</h1>
 {% include "composer.html" %}
 {% endif %}
@@ -47,7 +46,7 @@
 <dialog class="composer-modal role-pick" aria-labelledby="role-pick-title"><div class="modal-body">
 <h2 id="role-pick-title">How should it work?</h2>
 <div class="project-list" role="menu">
-{% for mode, shape in modes.items() %}<a role="menuitemradio" href="#" aria-checked="{{ 'true' if mode == initial_mode else 'false' }}" data-mode="{{ mode }}"><span>{{ shape['label'] }}</span><small>{{ shape['does'] }}</small></a>{% endfor %}
+{% for mode, shape in modes.items() %}<a role="menuitemradio" href="#" aria-checked="{{ 'true' if mode == default_mode else 'false' }}" data-mode="{{ mode }}" data-mode-kind="{{ shape.kind }}"><span>{{ shape['label'] }}</span><small>{{ shape['does'] }}</small></a>{% endfor %}
 </div>
 <div class="modal-actions"><button type="button" class="modal-secondary modal-close">Close</button></div>
 </div></dialog>
@@ -88,7 +87,8 @@
   const modes = [...roles.querySelectorAll('[data-mode]')];
   const templateRow = document.querySelector('#template-row');
   function syncTemplateRow() {
-    if (templateRow) templateRow.hidden = form.elements.mode.value !== 'prime';
+    const selected = modes.find(item => item.dataset.mode === form.elements.mode.value);
+    if (templateRow) templateRow.hidden = selected?.dataset.modeKind !== 'storm';
   }
   syncTemplateRow();
   for (const modal of [picker, adder, roles]) {

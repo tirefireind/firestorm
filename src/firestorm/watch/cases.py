@@ -15,6 +15,7 @@ from firestorm._watch_queries import MendCase, PrStatusProjection, Queries, Watc
 from firestorm.connections import read_only
 from firestorm.flows.ledgers import delta
 from firestorm.mailbox import Mailbox
+from firestorm.plugins.agent import worktree_conversation_modes
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import exact_sha, location, revision
 from firestorm.statechart import DecisionTrace
@@ -96,7 +97,9 @@ class WatchStore:
             owners = self._branch_owners(web, repo_key, project, branch)
             owners.update(row.owner_job_id for row in tx.open_pr_head_owners(repo=repo_key, branch=branch))
             if not owners - {job_id}:
-                tx.refresh_conversation_worktree_branch(job_id=job_id, branch=branch)
+                tx.refresh_conversation_worktree_branch(
+                    job_id=job_id, branch=branch, worktree_modes=json.dumps(worktree_conversation_modes())
+                )
 
     def observe_pr_owner(self, web: Any, repo_key: str, project: str, pr: PullRequest) -> str | None:
         if (pr.head_repo, pr.base_repo) != (project, project):

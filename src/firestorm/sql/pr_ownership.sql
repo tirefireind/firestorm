@@ -195,7 +195,8 @@ SELECT DISTINCT c.id
 FROM pr_ownership AS p
 JOIN conversation AS c ON c.job_id = p.owner_job_id
 JOIN job AS j ON j.id = c.job_id
-WHERE p.repo = :repo AND p.state IN ('merged', 'closed') AND p.merge_acknowledged = 0 AND c.mode = 'implementer'
+WHERE p.repo = :repo AND p.state IN ('merged', 'closed') AND p.merge_acknowledged = 0
+    AND c.mode IN (SELECT value FROM json_each(:worktree_modes))
     AND j.state NOT IN ('done', 'stopped', 'archived')
     AND json_extract(c.launch, '$.bounded') IS NOT 1
     AND NOT EXISTS (

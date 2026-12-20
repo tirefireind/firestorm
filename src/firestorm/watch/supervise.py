@@ -52,6 +52,7 @@ from firestorm.burndown_list import sync as sync_burndown_list
 from firestorm.envelopes import activation_dispatch, command_cause, input_cause, job_cause, pull_cause
 from firestorm.flows.ledgers import LedgerError
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
+from firestorm.plugins.agent import conversation_policy
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
 from firestorm.plugins.midden import Span
@@ -1242,7 +1243,7 @@ class Supervising:
             self.service.offer([head] if head else [], now)
             if (
                 self.service.conversation
-                and self.service.conversation["mode"] == "implementer"
+                and conversation_policy(self.service.conversation["mode"]).owns_worktree
                 and self._heads_running()
             ):
                 self.observe_conversation_publications()
@@ -3083,7 +3084,7 @@ class Supervising:
                 worktree = checkout.checkout_at(worktree, trunk_sha)
             if config.interactive and not existing_branches:
                 self.records.add_branch(config.id, branch, config.trusted_ref, trunk_sha, now)
-                if conversation and conversation["mode"] == "implementer":
+                if conversation and conversation_policy(conversation["mode"]).owns_worktree:
                     self.service.refresh_conversation_branch(branch)
         root = previous.session_root if previous else ""
         saved = self.service.saved_session(root) if root else None
