@@ -798,11 +798,25 @@ function ghostSend(label,status,key,text=label){
  labelGhost(node,status);withLogScroll(()=>pendingSends.append(node));return node
 }
 const promptedKeys=[];
-function settleGhost(text){
- const ghosts=[...pendingSends.children].filter(item=>!item.classList.contains('msg-error'));
- if(promptedKeys.length){const key=promptedKeys.shift();ghosts.find(item=>item.dataset.key===key)?.remove();return}
+// Where the transcript ended as the page read Pi's queue (app.py transcript_boundary): a user message logged past it,
+// in the operational log or the native transcript's current segment, may be a held message's echo; one before it, as
+// a page opened at an earlier entry catches up, cannot be.
+const heldAfter={{ session_pane.held_after|default({'seq': 0, 'segment': None, 'count': 0, 'runner_sequence': None})|tojson }};
+function loggedAfterHeld(e){
+ if(typeof e?.seq==='number')return e.seq>heldAfter.seq;
+ const native=/^pi:(.+):(\d+)$/.exec(typeof e?.seq==='string'?e.seq:'');
+ return !!native&&native[1]===heldAfter.segment&&Number(native[2])>=heldAfter.count}
+function settleGhost(text,e){
  // Pi's copy can carry attachment placeholders after the text, so match on the text it starts with.
- const logged=text.trim();ghosts.find(item=>item.dataset.text&&logged.startsWith(item.dataset.text))?.remove()
+ const logged=text.trim();
+ const ghosts=[...pendingSends.children].filter(item=>!item.classList.contains('msg-error'));
+ // A message Pi held when the page opened is settled by its own echo alone: its text, logged past the boundary. It was
+ // prompted before the page opened, so it holds no place among the prompts seen since.
+ // One with its send's key follows Pi's queue alone (pi_queue): an echo that merely starts like it is not its receipt.
+ const held=ghosts.find(item=>item.dataset.held!==undefined&&!item.dataset.key&&item.dataset.text&&logged.startsWith(item.dataset.text));
+ if(held&&loggedAfterHeld(e)){held.remove();return}
+ if(promptedKeys.length){const key=promptedKeys.shift();ghosts.find(item=>item.dataset.key===key)?.remove();return}
+ ghosts.find(item=>item.dataset.held===undefined&&item.dataset.text&&logged.startsWith(item.dataset.text))?.remove()
 }
 // Keep historical no-entry cases in sync with _history_event_is_displayable in store.py.
 function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message==='object'?e.message:null;const role=e.role||m?.role;
@@ -819,13 +833,20 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
    const at=promptedKeys.indexOf(e.command_id);if(at>=0)promptedKeys.splice(at,1);
    if(e.status!=='rejected')[...pendingSends.children].find(item=>item.dataset.key===e.command_id)?.remove();
  }
+ // Pi's queue changed: a message it held when the page opened is taken up once its send's key leaves the queue, however
+ // its echo is projected (a placeholder for a large paste, nothing to match for an upload with no text).
+ if(e.type==='pi_queue'){
+   // Only a change newer than the queue the page drew: a page opened at an earlier entry replays older ones.
+   const newer=typeof e.runner_sequence==='number'&&typeof heldAfter.runner_sequence==='number'&&e.runner_sequence>heldAfter.runner_sequence;
+   if(before===null&&!initializing&&newer){const held=new Set(e.command_ids||[]);for(const ghost of [...pendingSends.children])if(ghost.dataset.held!==undefined&&ghost.dataset.key&&!held.has(ghost.dataset.key))ghost.remove()}
+   return}
  if(e.type==='message_start'&&role==='assistant')return;
  if(e.native_summary&&['tool_execution_end','activation_prompt','owner_message'].includes(e.type))return;
  if(e.type==='firestorm_notice_echo'||(role==='custom'&&m?.customType==='firestorm_notice'))return;
  if(e.type==='message_update'){const delta=e.assistantMessageEvent?.delta;if(!archived&&before===null&&e.assistantMessageEvent?.type==='text_delta'&&delta){startLiveBubble();if(liveText.length<65536)liveText+=delta.slice(0,65536-liveText.length);liveBubble.querySelector('.content').textContent=liveText}return}
  if(before===null&&(e.type==='message_end'&&role==='assistant'||e.type==='agent_settled'||e.type==='pi_process_exited'))clearLiveBubble();
  if(e.type==='message_end'){
-   if(role==='user'){node=chatMessage('user',messageText(e.message),false,e.attachments,e);if(before===null&&!initializing)settleGhost(messageText(e.message))}
+   if(role==='user'){node=chatMessage('user',messageText(e.message),false,e.attachments,e);if(before===null&&!initializing)settleGhost(messageText(e.message),e)}
    else if(role==='assistant'){
      for(const text of thoughtTexts(m))insertLogEntry(thoughtEntry(text),before);
      const failed=m?.stopReason==='error',body=failed?(m.errorMessage||messageText(e.message)||'Pi reported a model error.'):messageText(e.message);
@@ -860,7 +881,12 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
 let nativeActive={{ session_pane.native_transcript|default(false)|tojson }};
 const initialEvents=JSON.parse(pane.querySelector('#initial-events').textContent);
 initialEvents.forEach(e=>appendEvent(e));initializing=false;
-for(const queued of {{ session_pane.queued_sends|tojson }})ghostSend(queued.text||'Attached files','queued',queued.key,queued.text);
+// Your messages not in the log yet: queued for a paused storm or a parked chat, or held by Pi for the agent's next turn.
+// A held one shows its preview (a long one's start, then an ellipsis). It is settled when its send's key leaves Pi's
+// queue (pi_queue), or, from a runner that gives no key, by its own echo (settleGhost).
+for(const queued of {{ session_pane.queued_sends|tojson }}){
+ const ghost=ghostSend(`${queued.text||'Attached files'}${queued.truncated?'…':''}`,queued.status,queued.key,queued.text);
+ if(queued.held)ghost.dataset.held=''}
 markToolRuns();if(focusEvent){markFocused(focusEvent);holdFocus=true;keepFocus();for(const kind of ['wheel','touchstart','keydown'])box.addEventListener(kind,()=>{holdFocus=false},{passive:true,once:true})}
 let oldest={{ session_pane.next_before|tojson }},lastTop=box.scrollTop;
 async function loadHistory(openAtBottom=false){

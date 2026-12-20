@@ -105,7 +105,7 @@ def _history_event_is_displayable(event: dict[str, Any]) -> bool:
     message = event.get("message")
     payload = message if isinstance(message, dict) else {}
     role = event.get("role") or payload.get("role")
-    if kind in {"message_update", "tool_execution_update", "firestorm_notice_echo"} or (
+    if kind in {"message_update", "tool_execution_update", "firestorm_notice_echo", "pi_queue"} or (
         role == "custom" and payload.get("customType") == "firestorm_notice"
     ):
         return False

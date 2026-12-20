@@ -2629,6 +2629,10 @@ async def _session_pane(
         else None
     )
     compact_at_tokens = (configured or {}).get("options", {}).get("compact_at_tokens")
+    held: list[dict[str, Any]] = []  # sent and accepted, held by Pi for the agent's next turn: not logged yet
+    # Where the transcript ends as the queue is read: only a user message logged after this can be a held one's echo.
+    # Read before the queue, so a message Pi takes up in between is neither held nor missed.
+    held_after = transcript_boundary(runtime.store, session_id)
     if session["status"] == "running" and (runner := runtime.runner_client(session_id)):
         try:
             # Optional metadata must not hold up the stored transcript or console controls.
@@ -2637,7 +2641,11 @@ async def _session_pane(
             tool_timeouts = snapshot.get("tool_timeouts", {})
             chat_model = snapshot.get("chat_model") or chat_model
             compact_at_tokens = snapshot.get("compact_at_tokens")
-        except (OSError, RuntimeError):
+            held = held_previews(snapshot.get("queued_prompts", ()))
+            # The runner's own sequence as it reported the queue: only a queue change journaled after it is newer.
+            if type(snapshot.get("last_sequence")) is int:
+                held_after["runner_sequence"] = snapshot["last_sequence"]
+        except (OSError, RuntimeError, ValueError):  # ValueError: a reply past the client's line limit
             pass
     label_subjects = [{"kind": "session", "ref": session_id, "title": "Session"}]
     display = session_display(session["session_class"])
@@ -2674,14 +2682,52 @@ async def _session_pane(
         "messageable": session["status"] == "running"
         or (session["status"] in {"hibernating", "hibernated"} and not runtime.store.conversation_closed(job["id"])),
         "focus_event": focus_event,
-        "queued_sends": [
-            {"key": m.idempotency_key, "text": m.message}
-            for m in runtime.store.pending_session_messages(session_id)
-            if m.status == "queued"
-        ],
+        "queued_sends": pending_sends(runtime.store.pending_session_messages(session_id), held),
+        "held_after": held_after,
         "focused_consultation": focused,
         "consultation": pending_question,
     }
+
+
+def held_previews(queued: Any) -> list[dict[str, Any]]:
+    """Pi's held prompts from a runner snapshot: previews with their send keys from this runner, bare strings from an older one."""
+    previews = []
+    for item in queued if isinstance(queued, list) else ():
+        if isinstance(item, str):
+            item = {"key": None, "text": item, "truncated": False}
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
+            key = item.get("key") if isinstance(item.get("key"), str) else None
+            previews.append({"key": key, "text": item["text"], "truncated": bool(item.get("truncated"))})
+    return previews
+
+
+def transcript_boundary(store: Store, session_id: str) -> dict[str, Any]:
+    """The newest operational event, and the native transcript's segment and entry count, for this session now."""
+    cursor = store.q.latest_event_seq(session_id=session_id)
+    boundary: dict[str, Any] = {
+        "seq": cursor.cursor if cursor else 0,
+        "segment": None,
+        "count": 0,
+        "runner_sequence": None,
+    }
+    if slices := session_transcript.native_slices(store, [session_id]):
+        tail = session_transcript.indexed_tail(slices[-1])
+        boundary.update(segment=slices[-1].segment_id, count=tail[1] if tail else 0)
+    return boundary
+
+
+def pending_sends(outbox: list[Any], held: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The director's messages not yet in the log, for a page opened now to draw as it drew them when sent.
+
+    Those still queued in Firestorm's outbox (for a paused storm or a parked chat), then those Pi holds for the agent's
+    next turn: delivered while the agent worked, they are logged only when it takes them up. Each is its own send,
+    though two may say the same thing.
+    """
+    queued = [{"key": m.idempotency_key, "text": m.message, "status": "queued"} for m in outbox if m.status == "queued"]
+    return queued + [
+        {"key": item["key"], "text": item["text"], "status": "accepted", "held": True, "truncated": item["truncated"]}
+        for item in held
+    ]
 
 
 async def session_labels(request: Request) -> JSONResponse:
