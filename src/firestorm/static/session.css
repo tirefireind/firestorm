@@ -138,7 +138,7 @@ body.standalone-session {
   .session-pane .content :is(th, td).prose { min-width: 65vw; }
 }
 .session-pane .content td code { white-space: nowrap; }
-.session-pane .content code { font-size: .9em; }
+.session-pane .content :not(pre) > code { font-size: .9em; }  /* inline code only: a block's code is its block's size */
 .session-pane .notice {
   align-self: stretch;
   border-left: 4px solid var(--tfi-yellow);
