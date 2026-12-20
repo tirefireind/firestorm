@@ -69,9 +69,7 @@ def load(instance: Path, revision: str | None, watch_id: str) -> RetentionPolicy
         raise RuleError(f"cannot load pinned review retention bundle {revision}: {exc}") from exc
     if bundle.manifest_id != revision:
         raise RuleError("review retention bundle does not match its recorded revision")
-    target = next(
-        (flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch_id), None
-    )
+    target = next(bundle.named_targets(watch_id), None)
     if target is None:
         raise RuleError(f"pinned review retention bundle has no target {watch_id}")
     return RetentionPolicy.bind(bundle, target)

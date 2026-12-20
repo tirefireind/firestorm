@@ -193,10 +193,7 @@ class ReviewWorkflow:
         except (BundleError, OSError) as exc:
             raise RuleError(f"cannot load the pinned flow bundle {manifest_id}: {exc}") from exc
         name = self.review.config.id
-        target = next(
-            (flow for flowset in bundle.manifest["flowsets"] for flow in flowset["flows"] if flow["name"] == name),
-            None,
-        )
+        target = next(bundle.named_targets(name), None)
         implementation = target and (target["attr"].get("workflow") or target.get("implementation"))
         if not implementation:
             raise RuleError(f"bundle {manifest_id} does not declare a pull flow for {name}")

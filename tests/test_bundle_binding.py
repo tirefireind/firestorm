@@ -25,7 +25,7 @@ from firestorm.bundles.binding import resolve
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.editing import revise_actor
-from firestorm.bundles.manifest import BundleError, build_stormfile, digest, install, read, write
+from firestorm.bundles.manifest import Bundle, BundleError, activate, build_stormfile, digest, install, read, write
 from firestorm.bundles.mirror import mirror, mirror_text, self_graph
 from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
@@ -34,9 +34,9 @@ from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUp
 from firestorm.plugins.git import CheckoutError, GitRebase
 from firestorm.plugins.midden import Span
 from firestorm.store import Store
-from firestorm.watch import commands
+from firestorm.watch import commands, review_retention
 from firestorm.watch.rebase import AutoRebaseResult, TaskCatchUp
-from firestorm.watch.review_repair import ReviewRepairDelivery
+from firestorm.watch.review_repair import ReviewRepairDelivery, ReviewRepairs
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records
 
@@ -47,6 +47,54 @@ SECRETS = {
     "FIRESTORM_MIDDEN_TOKEN": "m",
     "FIRESTORM_TEST_ACTOR_SECRET": "test-only",
 }
+
+
+def test_saved_review_targets_keep_consumer_specific_match_rules(tmp_path: Path) -> None:
+    label = "//:pin.star"
+    source = """
+def retain(facts):
+    return {"action": "retain", "reason": "from the recorded layer"}
+
+def verdict(facts):
+    return {"action": "ignore"}
+"""
+    layer = digest(source)
+    retain = {"kind": "function", "label": label, "name": "retain"}
+    verdict = {**retain, "name": "verdict"}
+    project = {"forge": "https://forge.test/", "repo": "owner/repo"}
+    first = {"name": "review", "attr": {"repo": project | {"forge": "https://other.test"}, "review_retention": retain}}
+    scoped = {"name": "review", "attr": {"repo": project, "on_verdict": verdict}}
+    deployments = [{"name": "first", "flows": [first]}, {"name": "second", "flows": [scoped]}]
+
+    def save(groups: list[dict]) -> Bundle:
+        bundle = Bundle({"flowsets": groups, "modules": {label: layer}, "layers": [layer]}, {layer: source})
+        write(bundle, tmp_path / "bundles" / bundle.manifest_id.removeprefix("sha256:"))
+        return bundle
+
+    saved = save(deployments)
+    replacement = save([{"name": "first", "flows": [scoped]}])
+    activate(tmp_path, "first", replacement.manifest_id, NOW.isoformat())
+
+    retention = review_retention.load(tmp_path, saved.manifest_id, "review")
+    assert retention.target == first  # Admission replay is first by name, not an active or scoped lookup.
+    assert retention.definition == {"manifest_id": saved.manifest_id, "ref": retain, "layer": layer}
+    assert retention.evaluate({}) == {"action": "retain", "reason": "from the recorded layer"}
+
+    watch = SimpleNamespace(
+        service=SimpleNamespace(instance_root=tmp_path),
+        config=SimpleNamespace(forgejo_url="https://forge.test", repo="owner/repo"),
+    )
+    repairs = ReviewRepairs(watch)
+    row = SimpleNamespace(watch_id="review", policy_revision=saved.manifest_id)
+    assert repairs._recover_verdict(row, {}) == (
+        {"action": "ignore"},
+        {"revision": saved.manifest_id, "function": verdict},
+    )
+    ambiguous = save([*deployments, {"name": "third", "flows": [scoped]}])
+    with pytest.raises(ValueError, match="cannot identify the original on_verdict policy"):
+        repairs._recover_verdict(SimpleNamespace(watch_id="review", policy_revision=ambiguous.manifest_id), {})
+    with pytest.raises(ValueError, match="Expected exactly one candidate review target review"):
+        replay_review_continuation(tmp_path, "review", "unused", candidate=saved)
 
 
 #: A library of the project's own actions, which its prime template declares beside every prime's.

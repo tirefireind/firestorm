@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from firestorm.bundles.manifest import BundleError, build_stormfile, install
+from firestorm.bundles.manifest import Bundle, BundleError, build_stormfile, install
 from firestorm.bundles.reconcile import reconcile_project_stormfile, reconcile_projects
 from firestorm.bundles.topology import analyze_bundle
 from firestorm.bundles.webhooks import WebhookBinding, find_webhook
@@ -177,6 +177,48 @@ def test_native_forgejo_signatures_commit_one_receipt(tmp_path: Path, monkeypatc
         with closing((reader := Store(tmp_path / "web.sqlite3", migrate=False)).db):
             [receipt] = _events(reader, "acme/repo")
             assert (receipt.id, receipt.payload) == (accepted.json()["event_id"], body)
+
+
+def test_webhook_lookup_joins_only_local_edges_and_checks_forge_before_selecting() -> None:
+    project = "acme/repo"
+
+    def target(forge: str) -> dict:
+        return {
+            "name": "receiver",
+            "attr": {"repo": {"kind": "git_repo", "repo": project, "forge": forge}},
+            "implementation": "receive",
+        }
+
+    def deployment(name: str, forge: str, secret: str) -> dict:
+        return {
+            "name": name,
+            "flows": [target(forge)],
+            "triggers": [
+                {
+                    "target": "receiver",
+                    "on": [],
+                    "source": {
+                        "kind": "ingress_webhook",
+                        "path": f"/api/webhooks/{project}/notice",
+                        "name": "notice",
+                        "verify": "bearer",
+                        "secret_ref": f"<SECRET:env:{secret}>",
+                    },
+                },
+            ],
+        }
+
+    first = deployment("first", "https://other.test", "OTHER")
+    intended = deployment("intended", FORGE + "/", "INTENDED")
+    later = deployment("later", FORGE, "LATER")
+    stored = Bundle({"flowsets": [first, intended, later]})
+    bound, selected = find_webhook(stored, project=project, forge=FORGE, name="notice")
+    assert (bound.credential, bound.manifest_id, selected) == ("env:INTENDED", stored.manifest_id, target(FORGE + "/"))
+    assert find_webhook(stored, project=project, forge=FORGE, name="unknown") is None
+
+    dangling = Bundle({"flowsets": [intended | {"flows": []}, later]})
+    with pytest.raises(KeyError, match="receiver"):
+        find_webhook(dangling, project=project, forge=FORGE, name="notice")
 
 
 @_MONOREPO
