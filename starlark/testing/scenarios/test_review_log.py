@@ -1,17 +1,18 @@
 """Review observation histories driven by shipped Starlark, with no forge or actors."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from firestorm.testing.scenario_log import assert_effects, replay
-from storm_modules.review import review_workflow
 from storm_modules.review_counterfactual import quiet_override
 from storm_modules.review_status import review_status
 from storm_modules.review_turn import scope, verdicts_at_head
 
 from firestorm.bundles.binding import applied_chart
-from firestorm.bundles.manifest import read, write
-from firestorm.bundles.runtime import record
+from firestorm.bundles.manifest import build_stormfile, digest, read, write
+from firestorm.plugins.agent import actor_bundle, model_ref
+from firestorm.watch.review_workflow import ReviewWorkflow
 
 HEAD, NEW, OLD = (digit * 40 for digit in "abc")
 CRITIC = "claude-reviewer"
@@ -44,6 +45,52 @@ def open_chart(tmp_path):
     return reopen
 
 
+DOCS_PROMPT = "Review documentation."
+
+
+@pytest.fixture
+def open_panel_plan(tmp_path):
+    stormfile = tmp_path / "Stormfile"
+    stormfile.write_text("""
+load("@firestorm//defs:review_panel.star", "review_lens", "review_panel")
+
+repo = storm.repo(name = "widget", forge = "https://forge.example", repo = "example/widget",
+                  clone = "ssh://git@forge.example/example/widget.git")
+identity = storm.identity(login = "claude-reviewer", token = storm.env_secret("REVIEWER_TOKEN"))
+docs = storm.actor(name = "docs", role = "critic", model = storm.model("openai/gpt-6.2-sol"),
+                   template = storm.prompt("docs.md.j2"))
+panel = review_panel(name = "docs-review", repo = repo, identity = identity, lenses = [
+    review_lens("docs", "Check the prose.", docs, paths = ["docs/**"]),
+    review_lens("links", "Check the links.", docs, paths = ["docs/**"]),
+])
+storm.apply([storm.flowset(name = "reviews", flows = [panel])])
+""")
+    prompt = tmp_path / "docs.md.j2"
+    prompt.write_text(DOCS_PROMPT)
+    bundle = build_stormfile(stormfile)
+    write(bundle, tmp_path / "bundles" / bundle.manifest_id.removeprefix("sha256:"))
+    stormfile.unlink()
+    prompt.unlink()
+
+    def reopen():
+        review = SimpleNamespace(
+            service=SimpleNamespace(instance_root=tmp_path), config=SimpleNamespace(id="docs-review")
+        )
+        binding = ReviewWorkflow(review)._load(bundle.manifest_id)
+        assert binding.implementation == {
+            "kind": "graph_ref",
+            "label": "@firestorm//defs:review_panel.star",
+            "name": "panel_workflow",
+        }
+
+        def evaluate(event, _attrs, replies, *, resources=None):
+            return binding.plan(event, replies)
+
+        return evaluate
+
+    return reopen
+
+
 def turns(chart, observations, policy=POLICY):
     # These are chart outputs, not effects already executed or observations fed back in.
     for pull in observations:
@@ -71,7 +118,7 @@ def assert_projection(reviews, technical, ci, expected, *, reviewable=True):
     assert_effects([projection(reviews, technical, ci, reviewable=reviewable)], [expected])
 
 
-def test_quiet_boundary_and_immediate_counterfactual(open_chart, storm_flow):
+def test_quiet_boundary_and_immediate_counterfactual(open_chart, open_panel_plan):
     # Measured ages at t0 (183s), t0+116, and t0+117. Only the clock advances.
     observations = [{"head_age_seconds": 183 + elapsed, "activity_seconds": 0} for elapsed in (0, 116, 117)]
     chart = open_chart()
@@ -92,55 +139,72 @@ def test_quiet_boundary_and_immediate_counterfactual(open_chart, storm_flow):
 
     # From that changed turn, branch the simulated world: start a fresh review at t0.
     patch = {"from_sha": OLD, "to_sha": HEAD, "files": [{"path": "docs/a.md"}]}
-    actor = {"kind": "actor_bundle", "name": "docs"}
-    attrs = {"workflow_options": record(reviewers=[record(name="docs", actor=actor)])}
+    actor = actor_bundle(
+        "docs",
+        "critic",
+        model_ref("openai/gpt-6.2-sol"),
+        {"kind": "prompt", "path": "docs.md.j2", "digest": digest(DOCS_PROMPT)},
+    )
     log = [
         {"kind": "clock", "now": 1000},
         {"kind": "facts", "event": {"change": {"patch": patch}}},
         {"kind": "clock", "now": 1001},
         {"kind": "reply", "key": "docs", "result": {"state": "failed"}},
         {"kind": "clock", "now": 1002},
+        {"kind": "reply", "key": "links", "result": {"state": "failed"}},
+        {"kind": "clock", "now": 1003},
     ]
-    assert_effects(
-        replay(storm_flow(review_workflow), log, attrs=attrs),
+    summary = "0 blocking, 0 advisory, 0 unverified; 2 required lens reports missing"
+    expected = [
+        [],
         [
-            [],
-            [
-                {
-                    "kind": "actor",
-                    "key": "docs",
-                    "request": {
-                        "actor": actor,
-                        "deadline": 7200,
-                        "retry": {"attempts": 2, "initial": 60, "cap": 300},
-                        "inputs": {"patch": patch, "novelty": patch | {"full": True}, "instructions": ""},
+            {
+                "kind": "actor",
+                "key": key,
+                "request": {
+                    "actor": actor,
+                    "deadline": 7200,
+                    "retry": {"attempts": 2, "initial": 60, "cap": 300},
+                    "inputs": {
+                        "patch": patch,
+                        "novelty": patch | {"full": True},
+                        "instructions": instructions,
                     },
-                }
-            ],
-            [],
-            [
-                {
-                    "kind": "publication",
-                    "publish": False,
-                    "max_body_chars": 59000,
-                    "result": {
-                        "schema_version": 1,
-                        "verdict": "no_verdict",
-                        "summary": "0 blocking, 0 advisory findings",
-                        "body": (
-                            "0 blocking, 0 advisory findings.\nRequired reports missing: docs.\n\n"
-                            "Reviewer coverage:\n- docs: failed"
-                        ),
-                        "findings": [],
-                        "checks": [],
-                        "missing": ["docs"],
-                        "coverage": [{"reviewer": "docs", "state": "failed", "limitations": []}],
-                    },
-                }
-            ],
-            [],
+                },
+            }
+            for key, instructions in [("docs", "Check the prose."), ("links", "Check the links.")]
         ],
-    )
+        [],
+        [],
+        [],
+        [
+            {
+                "kind": "publication",
+                "publish": False,
+                "max_body_chars": 59000,
+                "result": {
+                    "verdict": "no_verdict",
+                    "summary": summary,
+                    "body": (
+                        f"{summary}.\n\n"
+                        "**Required lens reports missing:** `docs`, `links`. This review does not have complete coverage.\n"
+                        "No verdict was posted. The watch can retry this head once coverage is restored.\n\n"
+                        "Lens coverage: `docs` (failed), `links` (failed)"
+                    ),
+                    "findings": [],
+                    "missing": ["docs", "links"],
+                },
+            },
+        ],
+        [],
+    ]
+    assert_effects(replay(open_panel_plan(), log, attrs={}), expected)
+
+    # Restart after the offers, after a partial reply, and after terminal settlement.
+    # Only input rows survive; no saved plan or effect is fed back into the evaluator.
+    for cut in (2, 4, 6):
+        prefix = json.loads(json.dumps(log[:cut]))
+        assert_effects(replay(open_panel_plan(), [*prefix, *log[cut:]], attrs={}), expected)
 
 
 @pytest.mark.parametrize("approver", ["joe", "arrdem"], ids=["external-bot", "human-owner"])
