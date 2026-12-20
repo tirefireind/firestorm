@@ -237,7 +237,7 @@ ORDER BY feed.at_key DESC, feed.id DESC LIMIT :limit;
 SELECT id FROM agent_session WHERE id IN (SELECT value FROM json_each(:ids));
 
 -- name: feed-active-sessions
-SELECT session_class AS persona, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');
+SELECT session_class, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');
 
 -- name: feed-reconcile-events
 SELECT

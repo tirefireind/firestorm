@@ -893,7 +893,7 @@ class PendingOwnerQuestionsRow:
     title: str
     project: Any
     job_title: Any
-    persona: str
+    session_class: str | None
     decision_needed: str
     asked_at: Any
 
@@ -1388,7 +1388,7 @@ class FeedSessionLinksRow:
 
 @dataclass(slots=True)
 class FeedActiveSessionsRow:
-    persona: str
+    session_class: str | None
     task_ref: str
 
 
@@ -1615,13 +1615,13 @@ class FirstRunningSessionRow:
 @dataclass(slots=True)
 class ScoreboardSessionsRow:
     hour: Any
-    persona: str
+    session_class: str | None
     started: Any
 
 
 @dataclass(slots=True)
 class ScoreboardLiveSessionsRow:
-    persona: str
+    session_class: str | None
     running: Any
 
 
@@ -2422,7 +2422,7 @@ Only INSERT needs bridging: both versions treat revisions as immutable and appen
     def pending_owner_questions(self) -> Result[PendingOwnerQuestionsRow]:
         """Questions awaiting the owner, newest first: who asks (the storm or conversation, and the asking
 agent's session class), what they need decided, and when the owner was first told."""
-        return Result(self._conn, "SELECT c.id AS consultation_id, c.job_id, c.session_id, c.title, COALESCE(chat.project, j.project) AS project, j.title AS job_title, s.session_class AS persona, c.decision_needed, (SELECT MIN(n.created_at) FROM notification AS n WHERE n.consultation_id = c.id) AS asked_at FROM consultation AS c INNER JOIN job AS j ON c.job_id = j.id LEFT JOIN conversation AS chat ON c.job_id = chat.job_id LEFT JOIN agent_session AS s ON c.session_id = s.id WHERE c.state = 'awaiting_owner' ORDER BY c.rowid DESC;", {}, lambda _r: PendingOwnerQuestionsRow(consultation_id=_r["consultation_id"], job_id=_r["job_id"], session_id=_r["session_id"], title=_r["title"], project=_r["project"], job_title=_r["job_title"], persona=_r["persona"], decision_needed=_r["decision_needed"], asked_at=_r["asked_at"]), ("consultation_id", "job_id", "session_id", "title", "project", "job_title", "persona", "decision_needed", "asked_at", ), name="pending_owner_questions")
+        return Result(self._conn, "SELECT c.id AS consultation_id, c.job_id, c.session_id, c.title, COALESCE(chat.project, j.project) AS project, j.title AS job_title, s.session_class, c.decision_needed, (SELECT MIN(n.created_at) FROM notification AS n WHERE n.consultation_id = c.id) AS asked_at FROM consultation AS c INNER JOIN job AS j ON c.job_id = j.id LEFT JOIN conversation AS chat ON c.job_id = chat.job_id LEFT JOIN agent_session AS s ON c.session_id = s.id WHERE c.state = 'awaiting_owner' ORDER BY c.rowid DESC;", {}, lambda _r: PendingOwnerQuestionsRow(consultation_id=_r["consultation_id"], job_id=_r["job_id"], session_id=_r["session_id"], title=_r["title"], project=_r["project"], job_title=_r["job_title"], session_class=_r["session_class"], decision_needed=_r["decision_needed"], asked_at=_r["asked_at"]), ("consultation_id", "job_id", "session_id", "title", "project", "job_title", "session_class", "decision_needed", "asked_at", ), name="pending_owner_questions")
 
     def unread_owner_questions(self) -> Result[UnreadOwnerQuestionsRow]:
         return Result(self._conn, "SELECT n.*, c.job_id, c.session_id, c.title, c.question, c.state FROM notification AS n INNER JOIN consultation AS c ON n.consultation_id = c.id WHERE n.recipient = 'owner' AND n.channel = 'in_app' AND n.read_at IS NULL AND c.state = 'awaiting_owner' AND n.revision = c.revision ORDER BY n.rowid DESC;", {}, lambda _r: UnreadOwnerQuestionsRow(id=_r["id"], consultation_id=_r["consultation_id"], revision=_r["revision"], recipient=_r["recipient"], channel=_r["channel"], delivery_state=_r["delivery_state"], read_at=_r["read_at"], created_at=_r["created_at"], payload=_r["payload"], attempts=_r["attempts"], next_attempt_at=_r["next_attempt_at"], last_error=_r["last_error"], delivered_at=_r["delivered_at"], job_id=_r["job_id"], session_id=_r["session_id"], title=_r["title"], question=_r["question"], state=_r["state"]), ("id", "consultation_id", "revision", "recipient", "channel", "delivery_state", "read_at", "created_at", "payload", "attempts", "next_attempt_at", "last_error", "delivered_at", "job_id", "session_id", "title", "question", "state", ), name="unread_owner_questions")
@@ -3021,7 +3021,7 @@ Walk the event index in feed order, looking up the matching session per candidat
         return Result(self._conn, "SELECT id FROM agent_session WHERE id IN (SELECT value FROM json_each(:ids));", {"ids": ids}, lambda _r: FeedSessionLinksRow(id=_r["id"]), ("id", ), name="feed_session_links")
 
     def feed_active_sessions(self, *, job_id: Any) -> Result[FeedActiveSessionsRow]:
-        return Result(self._conn, "SELECT session_class AS persona, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');", {"job_id": job_id}, lambda _r: FeedActiveSessionsRow(persona=_r["persona"], task_ref=_r["task_ref"]), ("persona", "task_ref", ), name="feed_active_sessions")
+        return Result(self._conn, "SELECT session_class, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');", {"job_id": job_id}, lambda _r: FeedActiveSessionsRow(session_class=_r["session_class"], task_ref=_r["task_ref"]), ("session_class", "task_ref", ), name="feed_active_sessions")
 
     def feed_reconcile_events(self, *, project: Any, kind: str, include_noop: Any, limit: Any) -> Result[FeedReconcileEventsRow]:
         return Result(self._conn, "SELECT 'reconcile:' || id AS id, strftime('%Y-%m-%dT%H:%M:%fZ', at) AS at, project, CASE WHEN status = 'error' THEN 'error' ELSE 'reconcile' END AS kind, 'project_reconcile' AS source, 'Stormfile reconcile \u00b7 ' || status AS summary, status = 'unchanged' AS noop, detail FROM project_reconcile_event WHERE (:project IS NULL OR project = :project) AND (:kind IS NULL OR :kind = CASE WHEN status = 'error' THEN 'error' ELSE 'reconcile' END) AND (:include_noop OR status != 'unchanged') ORDER BY at DESC, 'reconcile:' || project_reconcile_event.id DESC LIMIT :limit;", {"project": project, "kind": kind, "include_noop": include_noop, "limit": limit}, lambda _r: FeedReconcileEventsRow(id=_r["id"], at=_r["at"], project=_r["project"], kind=_r["kind"], source=_r["source"], summary=_r["summary"], noop=_r["noop"], detail=_r["detail"]), ("id", "at", "project", "kind", "source", "summary", "noop", "detail", ), name="feed_reconcile_events")
@@ -3251,11 +3251,11 @@ keep both values on candidate inserts and fill the neutral column on previous-re
     def scoreboard_sessions(self, *, since: Any) -> Result[ScoreboardSessionsRow]:
         """Agent sessions started in each UTC hour since :since, by class. started_at is SQLite's
 `YYYY-MM-DD HH:MM:SS`; :since is ISO, so the space becomes a T before comparing."""
-        return Result(self._conn, "SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, session_class AS persona, COUNT(*) AS started FROM agent_session WHERE replace(started_at, ' ', 'T') >= :since GROUP BY hour, session_class ORDER BY hour, session_class;", {"since": since}, lambda _r: ScoreboardSessionsRow(hour=_r["hour"], persona=_r["persona"], started=_r["started"]), ("hour", "persona", "started", ), name="scoreboard_sessions")
+        return Result(self._conn, "SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, session_class, COUNT(*) AS started FROM agent_session WHERE replace(started_at, ' ', 'T') >= :since GROUP BY hour, session_class ORDER BY hour, session_class;", {"since": since}, lambda _r: ScoreboardSessionsRow(hour=_r["hour"], session_class=_r["session_class"], started=_r["started"]), ("hour", "session_class", "started", ), name="scoreboard_sessions")
 
     def scoreboard_live_sessions(self) -> Result[ScoreboardLiveSessionsRow]:
         """Agent sessions running now, by class."""
-        return Result(self._conn, "SELECT session_class AS persona, COUNT(*) AS running FROM agent_session WHERE status = 'running' AND ended_at IS NULL GROUP BY session_class;", {}, lambda _r: ScoreboardLiveSessionsRow(persona=_r["persona"], running=_r["running"]), ("persona", "running", ), name="scoreboard_live_sessions")
+        return Result(self._conn, "SELECT session_class, COUNT(*) AS running FROM agent_session WHERE status = 'running' AND ended_at IS NULL GROUP BY session_class;", {}, lambda _r: ScoreboardLiveSessionsRow(session_class=_r["session_class"], running=_r["running"]), ("session_class", "running", ), name="scoreboard_live_sessions")
 
     def insert_label(self, *, session_id: str | None, job_id: str | None, subject_kind: str, subject_ref: str, namespace: str, label: str, note: str, metadata_json: str, labeled_by: str) -> int | None:
         _cur = self.__named_query(self._conn, "insert_label", "execute", "INSERT INTO session_label (session_id, job_id, subject_kind, subject_ref, namespace, label, note, metadata_json, labeled_by) VALUES (:session_id, :job_id, :subject_kind, :subject_ref, :namespace, :label, :note, :metadata_json, :labeled_by);", {"session_id": session_id, "job_id": job_id, "subject_kind": subject_kind, "subject_ref": subject_ref, "namespace": namespace, "label": label, "note": note, "metadata_json": metadata_json, "labeled_by": labeled_by})
@@ -4226,7 +4226,7 @@ Only INSERT needs bridging: both versions treat revisions as immutable and appen
     def pending_owner_questions(self) -> AsyncResult[PendingOwnerQuestionsRow]:
         """Questions awaiting the owner, newest first: who asks (the storm or conversation, and the asking
 agent's session class), what they need decided, and when the owner was first told."""
-        return AsyncResult(self._conn, "SELECT c.id AS consultation_id, c.job_id, c.session_id, c.title, COALESCE(chat.project, j.project) AS project, j.title AS job_title, s.session_class AS persona, c.decision_needed, (SELECT MIN(n.created_at) FROM notification AS n WHERE n.consultation_id = c.id) AS asked_at FROM consultation AS c INNER JOIN job AS j ON c.job_id = j.id LEFT JOIN conversation AS chat ON c.job_id = chat.job_id LEFT JOIN agent_session AS s ON c.session_id = s.id WHERE c.state = 'awaiting_owner' ORDER BY c.rowid DESC;", {}, lambda _r: PendingOwnerQuestionsRow(consultation_id=_r["consultation_id"], job_id=_r["job_id"], session_id=_r["session_id"], title=_r["title"], project=_r["project"], job_title=_r["job_title"], persona=_r["persona"], decision_needed=_r["decision_needed"], asked_at=_r["asked_at"]), ("consultation_id", "job_id", "session_id", "title", "project", "job_title", "persona", "decision_needed", "asked_at", ))
+        return AsyncResult(self._conn, "SELECT c.id AS consultation_id, c.job_id, c.session_id, c.title, COALESCE(chat.project, j.project) AS project, j.title AS job_title, s.session_class, c.decision_needed, (SELECT MIN(n.created_at) FROM notification AS n WHERE n.consultation_id = c.id) AS asked_at FROM consultation AS c INNER JOIN job AS j ON c.job_id = j.id LEFT JOIN conversation AS chat ON c.job_id = chat.job_id LEFT JOIN agent_session AS s ON c.session_id = s.id WHERE c.state = 'awaiting_owner' ORDER BY c.rowid DESC;", {}, lambda _r: PendingOwnerQuestionsRow(consultation_id=_r["consultation_id"], job_id=_r["job_id"], session_id=_r["session_id"], title=_r["title"], project=_r["project"], job_title=_r["job_title"], session_class=_r["session_class"], decision_needed=_r["decision_needed"], asked_at=_r["asked_at"]), ("consultation_id", "job_id", "session_id", "title", "project", "job_title", "session_class", "decision_needed", "asked_at", ))
 
     def unread_owner_questions(self) -> AsyncResult[UnreadOwnerQuestionsRow]:
         return AsyncResult(self._conn, "SELECT n.*, c.job_id, c.session_id, c.title, c.question, c.state FROM notification AS n INNER JOIN consultation AS c ON n.consultation_id = c.id WHERE n.recipient = 'owner' AND n.channel = 'in_app' AND n.read_at IS NULL AND c.state = 'awaiting_owner' AND n.revision = c.revision ORDER BY n.rowid DESC;", {}, lambda _r: UnreadOwnerQuestionsRow(id=_r["id"], consultation_id=_r["consultation_id"], revision=_r["revision"], recipient=_r["recipient"], channel=_r["channel"], delivery_state=_r["delivery_state"], read_at=_r["read_at"], created_at=_r["created_at"], payload=_r["payload"], attempts=_r["attempts"], next_attempt_at=_r["next_attempt_at"], last_error=_r["last_error"], delivered_at=_r["delivered_at"], job_id=_r["job_id"], session_id=_r["session_id"], title=_r["title"], question=_r["question"], state=_r["state"]), ("id", "consultation_id", "revision", "recipient", "channel", "delivery_state", "read_at", "created_at", "payload", "attempts", "next_attempt_at", "last_error", "delivered_at", "job_id", "session_id", "title", "question", "state", ))
@@ -4825,7 +4825,7 @@ Walk the event index in feed order, looking up the matching session per candidat
         return AsyncResult(self._conn, "SELECT id FROM agent_session WHERE id IN (SELECT value FROM json_each(:ids));", {"ids": ids}, lambda _r: FeedSessionLinksRow(id=_r["id"]), ("id", ))
 
     def feed_active_sessions(self, *, job_id: Any) -> AsyncResult[FeedActiveSessionsRow]:
-        return AsyncResult(self._conn, "SELECT session_class AS persona, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');", {"job_id": job_id}, lambda _r: FeedActiveSessionsRow(persona=_r["persona"], task_ref=_r["task_ref"]), ("persona", "task_ref", ))
+        return AsyncResult(self._conn, "SELECT session_class, task_ref FROM agent_session WHERE job_id = :job_id AND status IN ('running', 'unknown');", {"job_id": job_id}, lambda _r: FeedActiveSessionsRow(session_class=_r["session_class"], task_ref=_r["task_ref"]), ("session_class", "task_ref", ))
 
     def feed_reconcile_events(self, *, project: Any, kind: str, include_noop: Any, limit: Any) -> AsyncResult[FeedReconcileEventsRow]:
         return AsyncResult(self._conn, "SELECT 'reconcile:' || id AS id, strftime('%Y-%m-%dT%H:%M:%fZ', at) AS at, project, CASE WHEN status = 'error' THEN 'error' ELSE 'reconcile' END AS kind, 'project_reconcile' AS source, 'Stormfile reconcile \u00b7 ' || status AS summary, status = 'unchanged' AS noop, detail FROM project_reconcile_event WHERE (:project IS NULL OR project = :project) AND (:kind IS NULL OR :kind = CASE WHEN status = 'error' THEN 'error' ELSE 'reconcile' END) AND (:include_noop OR status != 'unchanged') ORDER BY at DESC, 'reconcile:' || project_reconcile_event.id DESC LIMIT :limit;", {"project": project, "kind": kind, "include_noop": include_noop, "limit": limit}, lambda _r: FeedReconcileEventsRow(id=_r["id"], at=_r["at"], project=_r["project"], kind=_r["kind"], source=_r["source"], summary=_r["summary"], noop=_r["noop"], detail=_r["detail"]), ("id", "at", "project", "kind", "source", "summary", "noop", "detail", ))
@@ -5055,11 +5055,11 @@ keep both values on candidate inserts and fill the neutral column on previous-re
     def scoreboard_sessions(self, *, since: Any) -> AsyncResult[ScoreboardSessionsRow]:
         """Agent sessions started in each UTC hour since :since, by class. started_at is SQLite's
 `YYYY-MM-DD HH:MM:SS`; :since is ISO, so the space becomes a T before comparing."""
-        return AsyncResult(self._conn, "SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, session_class AS persona, COUNT(*) AS started FROM agent_session WHERE replace(started_at, ' ', 'T') >= :since GROUP BY hour, session_class ORDER BY hour, session_class;", {"since": since}, lambda _r: ScoreboardSessionsRow(hour=_r["hour"], persona=_r["persona"], started=_r["started"]), ("hour", "persona", "started", ))
+        return AsyncResult(self._conn, "SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, session_class, COUNT(*) AS started FROM agent_session WHERE replace(started_at, ' ', 'T') >= :since GROUP BY hour, session_class ORDER BY hour, session_class;", {"since": since}, lambda _r: ScoreboardSessionsRow(hour=_r["hour"], session_class=_r["session_class"], started=_r["started"]), ("hour", "session_class", "started", ))
 
     def scoreboard_live_sessions(self) -> AsyncResult[ScoreboardLiveSessionsRow]:
         """Agent sessions running now, by class."""
-        return AsyncResult(self._conn, "SELECT session_class AS persona, COUNT(*) AS running FROM agent_session WHERE status = 'running' AND ended_at IS NULL GROUP BY session_class;", {}, lambda _r: ScoreboardLiveSessionsRow(persona=_r["persona"], running=_r["running"]), ("persona", "running", ))
+        return AsyncResult(self._conn, "SELECT session_class, COUNT(*) AS running FROM agent_session WHERE status = 'running' AND ended_at IS NULL GROUP BY session_class;", {}, lambda _r: ScoreboardLiveSessionsRow(session_class=_r["session_class"], running=_r["running"]), ("session_class", "running", ))
 
     async def insert_label(self, *, session_id: str | None, job_id: str | None, subject_kind: str, subject_ref: str, namespace: str, label: str, note: str, metadata_json: str, labeled_by: str) -> int | None:
         _cur = await self._conn.execute("INSERT INTO session_label (session_id, job_id, subject_kind, subject_ref, namespace, label, note, metadata_json, labeled_by) VALUES (:session_id, :job_id, :subject_kind, :subject_ref, :namespace, :label, :note, :metadata_json, :labeled_by);", {"session_id": session_id, "job_id": job_id, "subject_kind": subject_kind, "subject_ref": subject_ref, "namespace": namespace, "label": label, "note": note, "metadata_json": metadata_json, "labeled_by": labeled_by})

@@ -188,16 +188,16 @@ def _assemble(
         event["review_url"] = _http_url(detail.get("review_url"))
 
 
-def _actor(persona: str, task_ref: str) -> str:
-    if persona == "critic":
+def _actor(session_class: str, task_ref: str) -> str:
+    if session_class == "critic":
         return "review"
-    if persona in {"rebaser", "resolver"} or task_ref.startswith(("rebase:", "trusted-refresh:")):
+    if session_class in {"rebaser", "resolver"} or task_ref.startswith(("rebase:", "trusted-refresh:")):
         return "rebase"
-    if persona in {"mender", "finisher", "implementer"}:
+    if session_class in {"mender", "finisher", "implementer"}:
         return "mend"
-    if persona in {"watchdog", "search"}:
+    if session_class in {"watchdog", "search"}:
         return "watchdog"
-    return persona
+    return session_class
 
 
 def _health(
@@ -233,7 +233,8 @@ def _health(
         stats[name] = {
             "events": len(scoped),
             "active": sum(
-                scope is None or scope in (row.persona, "actor:" + _actor(row.persona, row.task_ref)) for row in active
+                scope is None or scope in (row.session_class, "actor:" + _actor(row.session_class, row.task_ref))
+                for row in active
             ),
             "errors": sum(event["kind"] == "error" for event in scoped),
             "classical": sum(

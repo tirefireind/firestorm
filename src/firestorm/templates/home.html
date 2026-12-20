@@ -23,7 +23,7 @@
   <ul>
     {% for question in pending_questions %}
     <li><a class="waiting-card" href="{{ question['url'] }}">
-      <span class="waiting-who">{{ question['job_title'] or 'An agent' }}{% if question['persona'] %} · {{ question['persona'] }}{% endif %}</span>
+      <span class="waiting-who">{{ question['job_title'] or 'An agent' }}{% if question['session_class'] %} · {{ question['session_class'] }}{% endif %}</span>
       <span class="waiting-what">{{ question['title'] }}</span>
       <span class="waiting-meta muted">{% if question['waited'] %}asked {{ question['waited'] }} ago{% endif %}{% if question['waited'] and question['project'] %} · {% endif %}{{ question['project'] or '' }}</span>
     </a></li>

@@ -10,6 +10,8 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from typing import Any
 
+from firestorm.plugins.agent import session_display
+
 
 def task_queue(
     snapshot: dict[str, Any], *, allowlist: set[str] | None = None, sessions: list[dict[str, Any]], limit: int = 20
@@ -80,7 +82,7 @@ def task_queue(
     live_sessions = {
         session["task_ref"]: session["id"]
         for session in sessions
-        if session["persona"] == "worker" and session["status"] != "archived"
+        if session_display(session["session_class"]).links_task and session["status"] != "archived"
     }
     # A plan item is held by an agent: its live session is the one that agent runs in now.
     by_agent = {

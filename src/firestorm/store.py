@@ -156,20 +156,22 @@ def dispatched(tracker: str) -> bool:
     return watched(tracker) or tracker.partition(":")[0] == CONVERSATION_TRACKER
 
 
-def display_name(session: dict[str, Any]) -> str:
-    """What the console calls an agent: a daemon name of its own when it was given one, else the one its
-    identity gives it. A stored `daemon` that only repeats its persona (`Mender`) is no name."""
-    stored = session.get("daemon") or ""
-    if stored and stored.lower() != str(session.get("persona", "")).lower():
-        return stored
-    return daemon_for(session.get("agent_id") or session["id"])
-
-
 def _session_record(row: Any) -> dict[str, Any]:
-    """Keep the public session shape independent of its storage column name."""
     session = asdict(row)
-    session["persona"] = session.pop("session_class")
-    return {**session, "display_name": display_name(session)}
+    # A stored daemon that just repeats the class is not an agent name.
+    stored = session["daemon"] or ""
+    session_class = session.pop("session_class")  # Keep the existing output field order at the Store boundary.
+    name = (
+        stored
+        if stored and stored.lower() != str(session_class).lower()
+        else daemon_for(session["agent_id"] or session["id"])
+    )
+    return {**session, "session_class": session_class, "display_name": name}
+
+
+def legacy_session_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """Serialize the class under the existing Store and browser payload key."""
+    return {"persona" if key == "session_class" else key: value for key, value in row.items()}
 
 
 class Store:
@@ -2154,6 +2156,9 @@ class Store:
         return self.conversation(conversation_id)
 
     def sessions(self, job_id: str) -> list[dict[str, Any]]:
+        return [legacy_session_fields(row) for row in self.console_sessions(job_id)]
+
+    def console_sessions(self, job_id: str) -> list[dict[str, Any]]:
         return [_session_record(row) for row in self.q.job_sessions(job_id=job_id).fetchall()]
 
     def _record_retry(self, event_seq: int, session: Any, session_id: str, event: dict[str, Any]) -> None:
@@ -2370,6 +2375,9 @@ class Store:
         return at if "T" in at else at.replace(" ", "T") + "Z"
 
     def sessions_with_activity(self, job_id: str) -> list[dict[str, Any]]:
+        return [legacy_session_fields(row) for row in self.console_sessions_with_activity(job_id)]
+
+    def console_sessions_with_activity(self, job_id: str) -> list[dict[str, Any]]:
         """Return live session state and the timestamp of each last durable event."""
         sessions = []
         for source in self.q.job_sessions_with_activity(job_id=job_id).fetchall():
@@ -2382,12 +2390,14 @@ class Store:
             question = self.consultation_for_session(row["id"])
             question_state = question["state"] if question else None
             activity = display_activity(activity, question_state=question_state)
-            sessions.append(
-                {**row, "activity": activity, "question_wait_state": question_state}
-            )
+            sessions.append({**row, "activity": activity, "question_wait_state": question_state})
         return sessions
 
     def session(self, session_id: str) -> dict[str, Any] | None:
+        row = self.console_session(session_id)
+        return legacy_session_fields(row) if row else None
+
+    def console_session(self, session_id: str) -> dict[str, Any] | None:
         row = self.q.session(id=session_id)
         return _session_record(row) if row else None
 
@@ -4434,6 +4444,9 @@ class Store:
         ]
 
     def pending_questions(self) -> list[dict[str, Any]]:
+        return [legacy_session_fields(row) for row in self.console_pending_questions()]
+
+    def console_pending_questions(self) -> list[dict[str, Any]]:
         """Questions still awaiting the owner, regardless of notification read state."""
         questions = [asdict(row) for row in self.q.pending_owner_questions().fetchall()]
         for row in questions:

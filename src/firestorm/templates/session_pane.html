@@ -1,6 +1,5 @@
 <section id="session-pane" class="session-pane" aria-label="Session transcript" data-session-id="{{ session_pane.session['id'] }}">
-{#- Grading a review's findings (labels.py): only a critic's session has findings to grade. -#}
-{% if session_pane.session['persona'] == 'critic' %}{% include "session_labels.html" %}{% endif %}
+{% if session_pane.review_labels %}{% include "session_labels.html" %}{% endif %}
 <div class="log-shell">
   <div id="events" class="chat-log" aria-label="Conversation" aria-live="polite">
     <button id="load-earlier" type="button" {% if not session_pane.has_earlier %}hidden{% endif %}>↑ Load earlier events</button>

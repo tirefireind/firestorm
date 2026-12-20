@@ -171,7 +171,7 @@ def navigation(
     for row in store.jobs():
         job = dict(row)
         home, family = flow_of(job)
-        sessions = store.sessions(job["id"])
+        sessions = store.console_sessions(job["id"])
         live_sessions = [session for session in sessions if session["status"] in ("running", "unknown")]
         state = job["state"]
         live = [] if state in CONVERSATION_END_STATES else live_sessions
@@ -212,14 +212,14 @@ def navigation(
         flow["active"] = bool(flow["live"] or flow["attention"] or flow["selected"])
         # Coordinators first, then other agents. Keep the historical order by stored class, not display label.
         ordered = sorted(
-            ((s, session_display(s["persona"])) for s in live),
-            key=lambda pair: (not pair[1].coordinates, pair[0]["persona"], str(pair[0]["started_at"])),
+            ((s, session_display(s["session_class"])) for s in live),
+            key=lambda pair: (not pair[1].coordinates, pair[0]["session_class"], str(pair[0]["started_at"])),
         )
         flow["agents"] = [
             {
                 "id": session["id"],
                 "name": session["display_name"],
-                "persona": session["persona"],
+                "session_class": session["session_class"],
                 "role": display.label,
                 # A prime's row is marked: a crown if it is the director's own apex session, else the prime's flag.
                 "glyph": (
@@ -242,7 +242,7 @@ def navigation(
     for conversation in store.conversations():
         owner = conversation["job_id"]
         selected = conversation["id"] == conversation_id
-        all_sessions = store.sessions(owner)
+        all_sessions = store.console_sessions(owner)
         state = conversation["state"]
         live_sessions = (
             []

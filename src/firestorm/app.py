@@ -90,7 +90,14 @@ from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.scoreboard import DEFAULT_WINDOW, read_scoreboard, waited
-from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, PR_REPAIR_MESSAGE_PREFIX, Store, TankBusy, watched
+from firestorm.store import (
+    AGENT_WAKE_MESSAGE_PREFIX,
+    PR_REPAIR_MESSAGE_PREFIX,
+    Store,
+    TankBusy,
+    legacy_session_fields,
+    watched,
+)
 from firestorm.trackers.tattle import TattleError, packaged_tracker
 from firestorm.version import SERVER_VERSION
 from firestorm.watch.briefings import BriefingQuery, read_briefing
@@ -218,7 +225,7 @@ class Runtime:
         return {"tracked": tracked, "tattle": tattle}
 
     def plan_ledger(self, job_id: str) -> Path | None:
-        """A supervisor job's tattle plan, in the job's ledger home; None until it has one."""
+        """The job's Tattle plan in its ledger home; None until it has one."""
         if not self.driver_path:
             return None
         plan = self.driver_path.parent / "ledgers" / job_id / "plan.jsonl"
@@ -237,7 +244,7 @@ class Runtime:
         return snapshot
 
     def task_queue(self, job_id: str, sessions: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Render the validated Tattle queue for a supervisor job's plan ledger when it changes."""
+        """Render the validated Tattle queue for the job's plan ledger when it changes."""
         plan = self.plan_ledger(job_id)
         if plan is None:
             return None
@@ -1397,7 +1404,7 @@ async def events_page(request: Request) -> HTMLResponse:
 def _waiting_questions() -> list[dict[str, Any]]:
     """Questions awaiting the owner, each with how long it has waited."""
     now = datetime.now(timezone.utc)
-    return [{**row, "waited": waited(row.get("asked_at"), now)} for row in runtime.store.pending_questions()]
+    return [{**row, "waited": waited(row.get("asked_at"), now)} for row in runtime.store.console_pending_questions()]
 
 
 async def index(request: Request) -> HTMLResponse:
@@ -1758,7 +1765,7 @@ def _activation_packet_and_result(session: dict[str, Any]) -> tuple[dict[str, An
     activation_id = session["id"]
     packet = read_packet(runtime.driver_path, activation_id) if runtime.driver_path else None
     try:
-        result = runtime.store.activation_result(activation_id, session["persona"])
+        result = runtime.store.activation_result(activation_id, session["session_class"])
     except ValueError:
         result = None
     return packet, result
@@ -1771,7 +1778,7 @@ async def job_drawer(request: Request) -> JSONResponse:
         return JSONResponse({"error": f"there is no job {job_id}"}, status_code=404)
     assignment = None
     if session_id := request.query_params.get("session"):
-        session = runtime.store.session(session_id)
+        session = runtime.store.console_session(session_id)
         if not session or session["job_id"] != job_id:
             return JSONResponse({"error": "Activation not found"}, status_code=404)
         packet, result = _activation_packet_and_result(session)
@@ -1913,7 +1920,7 @@ async def project_home_view(request: Request) -> HTMLResponse:
         chats=project_home.active_chats(chats),
         questions=[
             {**row, "owner": owners[row["job_id"]]["title"]}
-            for row in store.pending_questions()
+            for row in store.console_pending_questions()
             if row["job_id"] in owners
         ],
         default_chat_model=DEFAULT_CHAT_MODEL,
@@ -1987,7 +1994,7 @@ def _standalone_url(job_id: str) -> str | None:
 def _coordinator_tab(sessions: list[dict[str, Any]]) -> dict[str, str] | None:
     """Link the newest coordinator by its agent (stable across restarts), or else by its session."""
     newest = max(
-        (s for s in sessions if session_display(s["persona"]).coordinates),
+        (s for s in sessions if session_display(s["session_class"]).coordinates),
         key=lambda s: str(s["started_at"] or ""),
         default=None,
     )
@@ -1995,7 +2002,7 @@ def _coordinator_tab(sessions: list[dict[str, Any]]) -> dict[str, str] | None:
         return None
     return {
         "ref": newest["agent_id"] or newest["agent_name"] or newest["id"],
-        "label": session_display(newest["persona"]).label.capitalize(),
+        "label": session_display(newest["session_class"]).label.capitalize(),
     }
 
 
@@ -2004,14 +2011,14 @@ def _storm_sidebar(job_id: str) -> dict[str, Any]:
     return {
         "nav": navigation(runtime.store, job_id=job_id),
         "sidebar_context": {"job": job_id},
-        "prime": _coordinator_tab(runtime.store.sessions(job_id)),
+        "prime": _coordinator_tab(runtime.store.console_sessions(job_id)),
     }
 
 
 def _sidebar_job_sessions(job_id: str, job_state: str | None) -> list[dict[str, Any]]:
-    rows = runtime.store.sessions_with_activity(job_id)
+    rows = runtime.store.console_sessions_with_activity(job_id)
     for row in rows:
-        display = session_display(row["persona"])
+        display = session_display(row["session_class"])
         row["summary_label"] = display.summary_label
         row["interactive"] = display.interactive
         if row["status"] == "running" and runtime.session_paused(row["id"], job_state=job_state):
@@ -2059,10 +2066,12 @@ async def job_view(request: Request) -> HTMLResponse:
         mailbox=mailbox_snapshot(runtime.driver_path, job_id),
         job=job,
         fork=runtime.store.fork_metadata(job_id),
-        sessions=sessions,
+        sessions=[legacy_session_fields(row) for row in sessions],
         pipeline=telemetry["summary"] if telemetry and telemetry["tasks"] else None,
         self_graph=_self_graph(job_id),
-        storm_live=sum(1 for session in runtime.store.sessions(job_id) if session["status"] in ("running", "unknown")),
+        storm_live=sum(
+            1 for session in runtime.store.console_sessions(job_id) if session["status"] in ("running", "unknown")
+        ),
         flow=flow,
         working=working,
         mirrors=mirrors,
@@ -2404,13 +2413,13 @@ async def save_instance_bundle(request: Request) -> JSONResponse:
 async def activation_view(request: Request) -> HTMLResponse:
     job_id, activation_id = request.path_params["job_id"], request.path_params["activation_id"]
     job = runtime.store.job(job_id)
-    session = runtime.store.session(activation_id) if job else None
+    session = runtime.store.console_session(activation_id) if job else None
     if not job or not session or session["job_id"] != job_id:
         return HTMLResponse("Activation not found", status_code=404)
     packet, result = _activation_packet_and_result(session)
     activation = {
         "id": activation_id,
-        "role": session["persona"],
+        "role": session["session_class"],
         "state": session["status"],
         "trigger": session.get("tasking") or "",
         "created_at": session["started_at"],
@@ -2468,7 +2477,7 @@ def _conversation_query(request: Request, session_id: str | None) -> dict[str, s
 def _conversation_session(conversation: dict[str, Any], sessions: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Pick the present runner, or the latest transcript after a conversation ends."""
     session_class = conversation_display(conversation["mode"]).session_class
-    primary = [s for s in sessions if s["persona"] == session_class]
+    primary = [s for s in sessions if s["session_class"] == session_class]
     return max(
         primary or sessions,
         key=lambda s: (s["status"] in ("running", "unknown"), s["started_at"], s["id"]),
@@ -2499,7 +2508,7 @@ async def conversation_view(request: Request) -> HTMLResponse:
         question = runtime.store.consultation_by_id(question_id)
         if question and question["job_id"] == owner:
             focus = question["session_id"]
-    sessions = runtime.store.sessions(owner)
+    sessions = runtime.store.console_sessions(owner)
     focused_session = next((s for s in sessions if s["id"] == focus), None)
     session = focused_session or _conversation_session(conversation, sessions)
     job = runtime.store.job(owner)
@@ -2548,7 +2557,7 @@ async def conversation_wakes(request: Request) -> JSONResponse:
 
 async def session_view(request: Request) -> HTMLResponse:
     session_id = request.path_params["session_id"]
-    session = runtime.store.session(session_id)
+    session = runtime.store.console_session(session_id)
     if not session:
         return HTMLResponse("Session not found", status_code=404)
     job = runtime.store.job(session["job_id"])
@@ -2647,11 +2656,13 @@ async def _session_pane(
         except (OSError, RuntimeError):
             pass
     label_subjects = [{"kind": "session", "ref": session_id, "title": "Session"}]
-    if session["persona"] == "critic" and (review := runtime.store.pr_review_for_activation(session_id)):
+    display = session_display(session["session_class"])
+    if display.review_labels and (review := runtime.store.pr_review_for_activation(session_id)):
         label_subjects.extend(review_subjects(review))
     return {
         "session": session,
-        "coordinates": session_display(session["persona"]).coordinates,
+        "coordinates": display.coordinates,
+        "review_labels": display.review_labels,
         "job_id": job["id"],
         "label_subjects": label_subjects,
         "label_namespace": FINDING_QUALITY_NAMESPACE,
@@ -2728,7 +2739,7 @@ async def conversation_events(request: Request) -> JSONResponse:
         before = session_transcript.parse_before(request.query_params.get("before"))
     except ValueError:
         return JSONResponse({"error": "invalid history cursor"}, status_code=400)
-    sessions = runtime.store.sessions(conversation["job_id"])
+    sessions = runtime.store.console_sessions(conversation["job_id"])
     session = _conversation_session(conversation, sessions)
     scope = _conversation_history_sessions(session, sessions) if session else []
     runtime.prepare_transcript(scope)
@@ -3331,7 +3342,7 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                     "question_wait_state",
                 )
             }
-            for row in rows
+            for row in map(legacy_session_fields, rows)
         ]
         fingerprint = [
             (

@@ -24,7 +24,7 @@
 {% macro agent_rows(flow) -%}
 {% if flow['agents'] %}<ul class="sidebar-agents">
   {% for agent in flow['agents'] %}<li class="{% if agent['selected'] %}selected{% endif %}"
-      data-search="{{ (agent['name'] ~ ' ' ~ agent['persona'] ~ ' ' ~ agent['role'] ~ ' ' ~ (agent['summary'] or ''))|lower }}">
+      data-search="{{ (agent['name'] ~ ' ' ~ agent['session_class'] ~ ' ' ~ agent['role'] ~ ' ' ~ (agent['summary'] or ''))|lower }}">
     {#- What it is doing, on one line that clips; who and which role are its tooltip and its search. -#}
     <a class="agent-line" href="/jobs/{{ flow['id']|urlencode }}?session={{ agent['id']|urlencode }}"{% if agent['selected'] %} aria-current="page"{% endif %} title="{{ agent['name'] }} · {{ agent['role'] }}{% if agent['summary'] %} · {{ agent['summary'] }}{% endif %}">
       <span class="agent-summary">{{ role_glyph(agent['glyph']) }}{{ agent['summary'] or agent['name'] }}</span>{% if agent['attention'] %}<span class="flow-attention" title="Needs you">{{ agent['attention'] }}</span>{% endif %}{{ presence(agent['badge']) }}
