@@ -59,14 +59,14 @@ def commit(path: Path, name: str, content: str) -> str:
 @cache
 def replay_chart(extra: str = "", entry: str = "assess") -> StateChart:
     defs = files("firestorm_starlark") / "defs"
-    source = (defs / "auto_rebase.star").read_text().replace("entry = assess", "entry = " + entry)
+    source = (defs / "auto_rebase.star").read_text().replace("storm.node(assess,", f"storm.node({entry},")
     source = source.replace("\nauto_rebase_v1 =", f"\n{extra}\nauto_rebase_v1 =")
     return StateChart.from_source(source, modules={
         "@firestorm//defs:review_verdicts.star": (defs / "review_verdicts.star").read_text(),
     })
 
 
-REPLAY_REF = {"kind": "machine_ref", "label": "@firestorm//defs:auto_rebase.star", "name": "auto_rebase_v1"}
+REPLAY_REF = {"kind": "graph_ref", "label": "@firestorm//defs:auto_rebase.star", "name": "auto_rebase_v1"}
 
 
 @cache

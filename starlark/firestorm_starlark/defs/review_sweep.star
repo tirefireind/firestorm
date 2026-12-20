@@ -25,11 +25,16 @@ def select_review(facts):
     # ordering. A project can suppress candidates or prioritize them here.
     return step.classical(offers = [dict(key = item.key, priority = 0) for item in storm.wrap(facts.candidates)])
 
-review_sweep = storm.machine(
+_Step = storm.provider("dict")
+review_sweep = storm.rule(
     name = "review_sweep",
-    entry = review_sweep_turn,
-    entries = [review_sweep_turn, select_review],
-    args = [Sweep],
+    entry = "review_sweep_turn",
+    entries = ["review_sweep_turn", "select_review"],
+    arguments = [storm.provider(record = Sweep)],
+    graph = {
+        "review_sweep_turn": storm.node(review_sweep_turn, _Step),
+        "select_review": storm.node(select_review, _Step),
+    },
     decision = True,
 )
 
@@ -99,10 +104,15 @@ def admit_offer(pr, policy, intake):
         return step.dispatch(turn = previous.turn, reason = previous.reason, sha = previous.sha)
     return step.wait(turn = previous.turn, reason = previous.reason, sha = previous.sha)
 
-review_intake_compat = storm.machine(
-    name = "review_intake_compat",
-    entry = scope,
-    entries = [scope, observe_review, admit_offer],
-    args = [PullObservation, ReviewPolicy, ReviewIntake],
+review_admission = storm.rule(
+    name = "review_admission",
+    entry = "scope",
+    entries = ["scope", "observe_review", "admit_offer"],
+    arguments = [storm.provider(record = p) for p in [PullObservation, ReviewPolicy, ReviewIntake]],
+    graph = {
+        "scope": storm.node(scope, _Step),
+        "observe_review": storm.node(observe_review, _Step),
+        "admit_offer": storm.node(admit_offer, _Step),
+    },
     decision = True,
 )

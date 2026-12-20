@@ -80,9 +80,19 @@ Load and instantiate `pull_snapshot` in your `Stormfile`, then attach a `storm.t
 - Moving `base_ref` does not supersede an in-flight review or invalidate its posted verdict; the run retains its pinned patch and original base SHA for identity checks.
 - Use `supersedes` to cancel superseded older in-flight runs. A failed run is terminal for its bundle revision until rebound to a corrected revision.
 
+## Declarative decision graphs (`storm.rule`, `storm.provider`)
+
+A rule with `graph = {name: node, ...}` defines a program rather than a target constructor. Bind an exported program into a target's decision slot with `storm.graph_ref(label, name)`. The bundle pins both the program and its libraries. Review admission, publication, readiness and protected landing use these graphs.
+
+- `arguments` is a list of providers, one per input. `storm.provider("dict")` describes a value type; `storm.provider(record = PullObservation)` validates and normalizes a fact record using its `storm.record` constructor. Providers may allow multiple kinds or `nullable = True` where a host contract permits it.
+- `storm.node(run, returns, next = [], handoffs = {})` computes a typed result. A node may return one of its declared successor functions instead. `storm.select(argument, cases)` chooses a node by a string input, such as the review phase. `entry` defaults to `"run"`; `entries` may expose additional starts for the host, such as observing Git state separately from offering work.
+- `storm.effect(name)` names a registered plugin operation. A compute node's `handoffs` map describes which outcomes can request it. Evaluating a decision never invokes an effect: the host must accept the request, supply the effect inputs, and hold the operation's grant, lease and filesystem permissions. The protected landing graph emits only a request, not a credential or an executable merge.
+- The bundle builder follows declared edges from the applied target and rejects undeclared nodes, cycles, dead nodes and unregistered effects. Reachability is conservative where a Starlark function decides the branch; known selector inputs can narrow the analysis. It neither fetches facts nor grants permissions.
+- Set `decision = True` for a `step.*` decision with the same traced results and observation records as saved charts.
+
 ## Trampolined state machines (`storm.machine`, `storm.record`, `step.*`)
 
-Decision charts (`defs/review_turn.star`, `defs/mend_turn.star`, `defs/consultation.star`, `defs/landing.star`) are written as ordinary Starlark functions rather than explicit edge tables:
+Other charts (such as `defs/mend_turn.star` and `defs/consultation.star`) and saved review pins can use ordinary Starlark state functions without explicit edge tables:
 
 - **States are functions:** Each phase is `def <state>(...):`.
 - **Transitions are function returns:** Returning another state function jumps on a bounded 64-step trampoline with zero call-stack growth.
@@ -110,7 +120,7 @@ def ready(pr, policy):
 quiet_turn = storm.machine(name = "quiet_turn", entry = quiet, args = [PullObservation, ReviewPolicy], decision = True)
 ```
 
-- Override a rule's decision slot via `decisions = {"slot": ref}` (must match the slot's reference kind).
+- Override a rule's decision slot via `decisions = {"slot": ref}`. Preserve the slot's input and output contract; an existing machine or function override can still supply that contract.
 - `firestorm.statechart` abstractly interprets `storm.machine` ASTs to derive transition graphs, verify every path can settle, and render heat-shaded hotspot diagrams.
 - Turn decisions start from their entry state each sweep and record every visited state in `decision_chart_trace` alongside the pinned definition; persistent event-driven machines (such as `consultation`) advance from their stored state.
 - For protected landing charts (`defs/landing.star`), returning `step.classical(..., action = "squash", landing = squash_request(pr))` emits a request pinned to repo, PR, head, and base; the host independently validates grants and live state before executing. See [Watches: Protected landing](watches.md#protected-landing).

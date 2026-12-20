@@ -232,6 +232,8 @@ def _checked_static(target, rule, field, spec, value, legacy = False):
             fail("%s (%s) needs %s" % (target, rule, field))
         return None
     if kind in _KINDS:
+        if kind == "function" and _kind_of(value) == "graph_ref":
+            return value
         if _kind_of(value) != _KINDS[kind] or (kind == "actor_bundle" and not legacy and not _is_actor(value)):
             fail("%s must be a %s" % (where, _KINDS[kind]))
     elif kind == "ref":
@@ -332,7 +334,7 @@ def _target_attrs(name, rule, attrs, kwargs, legacy = False):
 
 def flow_rule(
         name,
-        attrs,
+        attrs = None,
         implementation = None,
         adapter = None,
         resources = {},
@@ -344,22 +346,35 @@ def flow_rule(
         attachments = {},
         template = False,
         require_one_of = [],
-        actions = []):
+        actions = [],
+        graph = None,
+        arguments = [],
+        entry = "run",
+        entries = [],
+        decision = False):
     """Build an applied target. A public entrypoint runs by replay or a named host adapter consumes
     the declaration. Function and resource references stay in the bundle, along with their sources."""
     rule = name
     rule_actions = list(actions)
     if not valid_key(rule):
         fail("rule name must use 1 to 80 letters, digits, dots, underscores or hyphens")
+    if graph != None:
+        if attrs != None or adapter != None or implementation != None:
+            fail("%s: a graph is a rule implementation, not a target adapter" % rule)
+        return struct(kind = "rule_graph", name = name, nodes = graph, arguments = arguments,
+                      entry = entry, entries = entries or [entry], decision = decision)
+    if attrs == None:
+        fail("%s: a target rule needs an attribute schema" % rule)
     if (adapter == None) == (implementation == None):
         fail("%s: rule needs exactly one implementation or adapter" % rule)
     entries = list(resources.items()) + [("implementation", implementation), ("key", key), ("supersedes", supersedes)]
     for field, reference in entries:
-        if reference != None and _kind_of(reference) != "function":
-            fail("%s: %s must be a storm.function reference" % (rule, field))
+        if reference != None and _kind_of(reference) != "function" and not (
+                field in ["key", "supersedes"] and _kind_of(reference) == "graph_ref"):
+            fail("%s: invalid %s reference" % (rule, field))
     for field, reference in decisions.items():
-        if _kind_of(reference) not in ["function", "machine_ref"]:
-            fail("%s: decision %s must be a function or machine reference" % (rule, field))
+        if _kind_of(reference) not in ["function", "machine_ref", "graph_ref"]:
+            fail("%s: decision %s must be a rule graph, function, or machine reference" % (rule, field))
     for path in inputs:
         field = path.split(".")[0]
         if field not in attrs or attrs[field]["type"] not in ["actor_bundle", "review_panel", "object"]:
@@ -375,7 +390,10 @@ def flow_rule(
 
     def instantiate(name, actions = [], decisions = {}, **kwargs):
         for slot, ref in decisions.items():
-            if slot not in decision_defaults or _kind_of(ref) != _kind_of(decision_defaults[slot]):
+            default_kind = _kind_of(decision_defaults.get(slot))
+            override_kind = _kind_of(ref)
+            if default_kind == None or override_kind == None or (override_kind != default_kind and
+                    sorted([default_kind, override_kind]) not in [["graph_ref", "machine_ref"], ["function", "graph_ref"]]):
                 fail("%s (%s): invalid decision override for %s" % (name, rule, slot))
         values = _target_attrs(name, rule, attrs, kwargs)
         for alternatives in require_one_of:
@@ -473,6 +491,27 @@ def _record(**defaults):
         merged.update(raw)
         return struct(**{k: _wrap(v) for k, v in merged.items()})
     return _build
+
+def _provider(kind = None, record = None, nullable = False):
+    """The boundary type of a graph argument or result. A record also normalizes its facts."""
+    if (kind == None) == (record == None):
+        fail("a provider declares exactly one kind or record")
+    kinds = kind if type(kind) == "list" else [kind]
+    if kind != None and (not kinds or [k for k in kinds if k not in ["dict", "struct", "list", "string", "int", "float", "bool"]]):
+        fail("unknown provider kind: %r" % kind)
+    if record != None and type(record) != "function":
+        fail("a record provider requires a record constructor")
+    return struct(kind = kind or "dict", record = record, nullable = nullable)
+
+def _node(run, returns, next = [], handoffs = {}):
+    return struct(kind = "compute", run = run, returns = returns, next = next, handoffs = handoffs)
+
+def _select(argument, cases):
+    return struct(kind = "select", argument = argument, cases = cases)
+
+def _effect(name):
+    # Host-owned inputs only. A declared effect names a handoff, not a capability.
+    return struct(kind = "effect", effect = name)
 
 def _machine(name, entry, entries = None, args = None, decision = False):
     return struct(

@@ -984,7 +984,7 @@ def apply_standing_review(
     decisions = []
     if review_turn is not None:
         (project / "intake.star").write_text(review_turn)
-        decisions.append('"turn": storm.machine_ref(":intake.star", "review_turn")')
+        decisions.append('"turn": storm.graph_ref(":intake.star", "review_turn")')
     if owner_ci_wake is not None:
         (project / "owner_ci_wake.star").write_text(owner_ci_wake)
         decisions.append('"owner_ci_wake": storm.function(":owner_ci_wake.star", "choose")')
@@ -3853,9 +3853,9 @@ def _apply_review_admission(
             "",
         )
         (project / "baseline.star").write_text(source)
-        other_refs = ', "turn_baseline": storm.machine_ref(":baseline.star", "review_turn")'
+        other_refs = ', "turn_baseline": storm.graph_ref(":baseline.star", "review_turn")'
         if not gate:
-            turn_ref = ', "turn": storm.machine_ref(":baseline.star", "review_turn")'
+            turn_ref = ', "turn": storm.graph_ref(":baseline.star", "review_turn")'
     elif flow in {"legacy", "legacy_stock"}:
         # The stock snapshot comes from trunk at 5f112ab37. The older fixture has no child fields.
         previous = "trunk_review_turn.star" if flow == "legacy_stock" else "review_turn.star"
@@ -3863,7 +3863,7 @@ def _apply_review_admission(
         turn_ref = ', "turn": storm.machine_ref(":previous.star", "review_turn")'
     if sweep_source is not None:
         (project / "sweep.star").write_text(sweep_source)
-        other_refs += ', "review_sweep": storm.machine_ref(":sweep.star", "review_sweep")'
+        other_refs += ', "review_sweep": storm.graph_ref(":sweep.star", "review_sweep")'
     if replay_source is not None:
         (project / "integration.star").write_text(replay_source)
         other_refs += ', "auto_rebase": storm.machine_ref(":integration.star", "integrate")'
@@ -3895,8 +3895,8 @@ review_rule = storm.rule(name = "custom_review", implementation = storm.function
                                   "critic": attr.actor_bundle(), "slots": attr.int(default = 1)},
                          roles = {"critic": ["critic"]}, inputs = {"critic": []},
                          decisions = {
-                            "turn": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
-                            "turn_baseline": storm.machine_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+                            "turn": storm.graph_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
+                            "turn_baseline": storm.graph_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
                             "landing": storm.machine_ref(":_landing.star", "ktf_landing"),
                          })
 """
@@ -4224,7 +4224,7 @@ def test_pinned_review_sweep_reorders_live_probes_and_scheduler_offers(
     base = stormfile.read_text()
     candidate = base.replace(
         'decisions = {"landing":',
-        'decisions = {"review_sweep": storm.machine_ref(":alternative.star", "review_sweep"), "landing":',
+        'decisions = {"review_sweep": storm.graph_ref(":alternative.star", "review_sweep"), "landing":',
     )
     (project / "alternative.star").write_text(alternate)
     if alternate_pin:
@@ -4328,7 +4328,7 @@ def test_shadow_selection_uses_candidate_offers(tmp_path: Path, monkeypatch, cha
         stormfile.write_text(
             stormfile.read_text().replace(
                 'decisions = {"landing":',
-                'decisions = {"turn": storm.machine_ref(":turn.star", "review_turn"), "landing":',
+                'decisions = {"turn": storm.graph_ref(":turn.star", "review_turn"), "landing":',
             )
         )
     since = NOW.isoformat()
@@ -4656,7 +4656,7 @@ def test_pre_admission_applied_turn_still_uses_the_strict_v1_schema(tmp_path: Pa
         expects_child_fields = flow == "legacy_stock" and not call["facts"].get("scope_only")
         assert call["facts"].keys() & child_fields == (child_fields if expects_child_fields else set())
         assert chart.decide(call["facts"], call["prior_state"], start=call["start"]) == call["outcome"]
-    fallback = [json.loads(row.observation_json) for row in rows if row.chart == "review_intake_compat"]
+    fallback = [json.loads(row.observation_json) for row in rows if row.chart == "review_admission"]
     assert fallback and all(not (call["facts"].keys() & child_fields) for call in fallback)
     replay = replay_bundle(rig.service.bound.bundle, tmp_path, since=NOW.isoformat())
     assert not replay["unmatched"] and not replay["unavailable"]
