@@ -46,7 +46,9 @@ CREATE TABLE agent_session (
     -- At most one timestamp pending for a legacy runner's current call.
     runner_first_output_at TEXT,
     started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    ended_at TEXT
+    ended_at TEXT,
+    -- Nullable on INSERT so an older binary can omit it; the bridge fills it before commit.
+    session_class TEXT
 );
 CREATE TABLE event (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,

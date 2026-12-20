@@ -147,11 +147,11 @@ ORDER BY assignment_id;
 
 -- name: pending-owner-questions
 -- Questions awaiting the owner, newest first: who asks (the storm or conversation, and the asking
--- agent's persona), what they need decided, and when the owner was first told.
+-- agent's session class), what they need decided, and when the owner was first told.
 SELECT
     c.id AS consultation_id, c.job_id, c.session_id, c.title, COALESCE(chat.project, j.project) AS project,
     j.title AS job_title,
-    s.persona,
+    s.session_class AS persona,
     c.decision_needed,
     (SELECT MIN(n.created_at) FROM notification AS n WHERE n.consultation_id = c.id) AS asked_at
 FROM consultation AS c
@@ -309,7 +309,7 @@ FROM consultation;
 SELECT id FROM agent_session
 WHERE
     job_id = :job_id AND status = 'running' AND task_ref = 'goal:' || job_id
-    AND persona IN ('supervisor', 'implementer')
+    AND session_class IN ('supervisor', 'implementer')
 ORDER BY started_at DESC, rowid DESC LIMIT 1;
 
 -- name: deliverable-replies
@@ -321,7 +321,7 @@ WHERE
         SELECT s.id FROM agent_session AS s
         WHERE
             s.job_id = c.job_id AND s.status = 'running' AND s.task_ref = 'goal:' || c.job_id
-            AND s.persona IN ('supervisor', 'implementer')
+            AND s.session_class IN ('supervisor', 'implementer')
         ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1
     ) ELSE c.session_id END)
     AND r.status IN ('queued', 'sending', 'uncertain')
@@ -540,7 +540,7 @@ LEFT JOIN reply AS r ON m.idempotency_key = r.idempotency_key AND c.id = r.consu
 WHERE
     c.job_id = :job_id AND m.role = 'owner' AND m.revision = c.revision
     -- A task session cannot issue storm-wide guidance, even when it omits scope tags.
-    AND s.persona = 'supervisor' AND s.task_ref = 'goal:' || c.job_id
+    AND s.session_class = 'supervisor' AND s.task_ref = 'goal:' || c.job_id
     AND COALESCE(TRIM(c.blocked_scope), '') = ''
     AND COALESCE(NULLIF(TRIM(c.affected_assignments), ''), '[]') = '[]'
     AND NOT EXISTS (

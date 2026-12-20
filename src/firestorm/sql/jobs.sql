@@ -74,10 +74,13 @@ LEFT JOIN (
     GROUP BY job_id
 ) AS live ON live.job_id = j.id;
 
+-- The previous release still writes its required column on INSERT. Both releases treat a
+-- session's class as immutable, including on registration retries. While rollback is supported,
+-- keep both values on candidate inserts and fill the neutral column on previous-release inserts.
 -- name: register-session!
-INSERT INTO agent_session (id, job_id, persona, daemon, tasking, task_ref, control, status, ended_at)
+INSERT INTO agent_session (id, job_id, session_class, persona, daemon, tasking, task_ref, control, status, ended_at)
 VALUES (
-    :id, :job_id, :persona, :daemon, :tasking, :task_ref, 'canonical', :status,
+    :id, :job_id, :session_class, :session_class, :daemon, :tasking, :task_ref, 'canonical', :status,
     CASE WHEN :status = 'archived' THEN CURRENT_TIMESTAMP END
 )
 ON CONFLICT (
@@ -86,6 +89,25 @@ ended_at = CASE
     WHEN excluded.status != 'archived' THEN NULL
     WHEN agent_session.status = 'archived' THEN agent_session.ended_at
     ELSE excluded.ended_at
+END;
+
+-- name: session-class-bridge-ready?
+SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name = 'mirror_session_class';
+
+-- name: agent-session-columns
+SELECT name FROM pragma_table_info('agent_session');
+
+-- name: add-session-class!
+ALTER TABLE agent_session ADD COLUMN session_class TEXT;
+
+-- name: backfill-session-classes!
+UPDATE agent_session SET session_class = persona WHERE session_class IS NULL;
+
+-- name: mirror-session-class!
+CREATE TRIGGER mirror_session_class AFTER INSERT ON agent_session
+WHEN NEW.session_class IS NULL
+BEGIN
+    UPDATE agent_session SET session_class = NEW.persona WHERE rowid = NEW.rowid;
 END;
 
 -- name: set-session-status!
@@ -102,7 +124,7 @@ WHERE id = :id;
 SELECT
     s.id,
     s.job_id,
-    s.persona,
+    s.session_class,
     s.daemon,
     s.tasking,
     s.task_ref,
@@ -120,7 +142,7 @@ WHERE s.id = :id;
 SELECT
     s.id,
     s.job_id,
-    s.persona,
+    s.session_class,
     s.daemon,
     s.tasking,
     s.task_ref,
@@ -135,9 +157,9 @@ FROM agent_session AS s LEFT JOIN agent_identity AS i ON s.id = i.session_id
 WHERE s.job_id = :job_id
 ORDER BY s.id;
 
--- name: job-has-session-persona?
+-- name: job-has-session-class?
 SELECT EXISTS (
-    SELECT 1 FROM agent_session WHERE job_id = :job_id AND persona = :persona
+    SELECT 1 FROM agent_session WHERE job_id = :job_id AND session_class = :session_class
 ) AS present;
 
 -- name: job-sessions-with-activity
@@ -145,7 +167,7 @@ SELECT EXISTS (
 SELECT
     s.id,
     s.job_id,
-    s.persona,
+    s.session_class,
     s.daemon,
     s.tasking,
     s.task_ref,
@@ -236,7 +258,10 @@ WHERE job_id = :job_id
 GROUP BY state;
 
 -- name: all-sessions
-SELECT * FROM agent_session;
+SELECT
+    id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status,
+    runner_cursor, runner_first_output_at, started_at, ended_at
+FROM agent_session;
 
 -- name: advance-runner-cursor!
 UPDATE agent_session SET
@@ -251,22 +276,25 @@ WHERE id = :id;
 SELECT runner_first_output_at FROM agent_session WHERE id = :id;
 
 -- name: first-running-session?
-SELECT * FROM agent_session
+SELECT
+    id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status,
+    runner_cursor, runner_first_output_at, started_at, ended_at
+FROM agent_session
 WHERE job_id = :job_id AND status = 'running'
 ORDER BY id LIMIT 1;
 
 -- name: scoreboard-sessions
--- Agent sessions started in each UTC hour since :since, by persona. started_at is SQLite's
+-- Agent sessions started in each UTC hour since :since, by class. started_at is SQLite's
 -- `YYYY-MM-DD HH:MM:SS`; :since is ISO, so the space becomes a T before comparing.
-SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, persona, COUNT(*) AS started
+SELECT substr(replace(started_at, ' ', 'T'), 1, 13) AS hour, session_class AS persona, COUNT(*) AS started
 FROM agent_session
 WHERE replace(started_at, ' ', 'T') >= :since
-GROUP BY hour, persona
-ORDER BY hour, persona;
+GROUP BY hour, session_class
+ORDER BY hour, session_class;
 
 -- name: scoreboard-live-sessions
--- Agent sessions running now, by persona.
-SELECT persona, COUNT(*) AS running
+-- Agent sessions running now, by class.
+SELECT session_class AS persona, COUNT(*) AS running
 FROM agent_session
 WHERE status = 'running' AND ended_at IS NULL
-GROUP BY persona;
+GROUP BY session_class;

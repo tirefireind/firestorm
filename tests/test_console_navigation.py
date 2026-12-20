@@ -2355,7 +2355,7 @@ def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_fe
         # Historical classes still exist in SQLite even if they cannot be dispatched now.
         with store.q.transaction(mode="IMMEDIATE") as tx:
             tx.register_session(
-                id=session_id, job_id=job, persona=role, status="running", daemon="Agent", task_ref="", tasking=""
+                id=session_id, job_id=job, session_class=role, status="running", daemon="Agent", task_ref="", tasking=""
             )
             store.db.execute(
                 "UPDATE agent_session SET started_at=? WHERE id=?", (f"2026-12-{day:02} 00:00:00", session_id)
