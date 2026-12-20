@@ -1045,7 +1045,7 @@ def test_fork_live_non_apex_session_cannot_read_parent_or_revise_other_flowsets(
         activation_id=activation, job_id=made["job_id"], role="implementer",
         task_ref=f"goal:{made['job_id']}", tasking="live fork",
     )
-    session = p.store.session(activation)
+    session = p.store.console_session(activation)
     assert not commands.job_settings(p.store, made["job_id"]).apex
     from firestorm.bundles.prompt_fragments import fragment
     prompt = fragment("prime_conversation", None, kind="implementer", repo="acme/widget",
@@ -1054,7 +1054,7 @@ def test_fork_live_non_apex_session_cannot_read_parent_or_revise_other_flowsets(
     runtime = SimpleNamespace(store=p.store, driver_path=p.instance / "dispatch.sqlite3")
 
     def authenticate(request, activation_id, grant):
-        assert activation_id == activation and session_allows(session["persona"], session["status"], grant)
+        assert activation_id == activation and session_allows(session["session_class"], session["status"], grant)
         return session, None
 
     routes = {route.path: route for route in watch_routes(lambda: runtime, authenticate, None)}

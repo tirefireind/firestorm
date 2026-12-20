@@ -51,9 +51,7 @@ ConversationMode = Literal[*conversation_modes("mcp_lifecycle")]
 LooseMode = Literal[*conversation_modes("mcp_conversation")]
 ConversationSteering = Literal["session_message", "consultation_reply", "consultation_ignore", "consultation_withdraw"]
 Steering = ConversationSteering | Literal["goal", "subgoals"]
-TaskAction = Literal[
-    "spawn_task", "stop_task", "close_pull", "dismiss_review", "track_ledger", "untrack_ledger", "exempt_ledger_rows"
-]
+TaskAction = Literal[*commands.SCOPED_TASK_ACTIONS]
 PlanAction = Literal["queue", "discard", "unblock"]
 
 
@@ -79,7 +77,7 @@ def _repository(value: str) -> tuple[str, str]:
     return f"{parsed.scheme}://{parsed.netloc}", repo
 
 
-def build_apex(runtime: Any, *, repository: str) -> FastMCP:
+def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
     """Build the external tools over the same state and queues used by the console."""
     store, dispatch = runtime.store, runtime.driver_path
     if dispatch is None or not dispatch.is_file():
@@ -167,7 +165,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
                 raise ValueError("model must be provider/model")
             prov, mod = model.split("/", 1)
             chat_model = {"provider": prov, "model": mod}
-        creator = commands.EXTERNAL_APEX
+        creator = commands.CONTROL_MCP_OWNER
         return commands.create_agent(
             store,
             task=task,
@@ -224,7 +222,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
         await commands.close_child_conversation(
             store,
             scoped_conversation(conversation_id),
-            caller=commands.EXTERNAL_APEX,
+            caller=commands.CONTROL_MCP_OWNER,
             instance_root=instance,
             has_pending_mail=has_pending_mail,
             force=force,
@@ -247,7 +245,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
             store.state_path,
             dispatch,
             scoped_conversation(conversation_id)["id"],
-            caller=commands.EXTERNAL_APEX,
+            caller=commands.CONTROL_MCP_OWNER,
             expected_head=expected_head,
             expected_event=expected_event,
             evidence=evidence,
@@ -738,7 +736,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
             if superseded_by and action == "discard":
                 operation["superseded_by"] = superseded_by
         result = packaged_tracker(path, writes=True).apply_operation(
-            _id(job_id, "plan", request_id), expected_revision, operation, actor=commands.EXTERNAL_APEX
+            _id(job_id, "plan", request_id), expected_revision, operation, actor=commands.CONTROL_MCP_OWNER
         )
         store.submit_watch_trigger(job_id, source="apex-mcp", reason=f"plan {action}")
         return result
@@ -747,7 +745,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
     def storm_task_control(job_id: str, action: TaskAction, payload: dict[str, Any], request_id: str) -> dict[str, Any]:
         """Queue an existing supervisor action on this storm, using its admission limits."""
         scoped(job_id, SUPERVISE)
-        return commands.submit_apex_task(
+        return commands.submit_scoped_task_command(
             store,
             dispatch_path=dispatch,
             command_id=_id(job_id, "task", request_id),
@@ -820,7 +818,7 @@ def build_apex(runtime: Any, *, repository: str) -> FastMCP:
     return server
 
 
-def apex_http_app(server: FastMCP, transport: str, token: str):
+def control_http_app(server: FastMCP, transport: str, token: str):
     """Require the operator's bearer on the MCP transport and on the SSE message endpoint."""
     if not token or not token.strip():
         raise ValueError("HTTP transports require FIRESTORM_APEX_TOKEN")
@@ -875,11 +873,11 @@ def main() -> int:
     )
     runtime = Runtime()
     try:
-        server = build_apex(runtime, repository=repository)
+        server = build_control_server(runtime, repository=repository)
         if args.transport == "stdio":
             server.run(transport="stdio")
         else:
-            uvicorn.run(apex_http_app(server, args.transport, token), host=args.host, port=args.port)
+            uvicorn.run(control_http_app(server, args.transport, token), host=args.host, port=args.port)
     finally:
         runtime.store.db.close()
     return 0

@@ -313,7 +313,7 @@ def test_a_new_alarm_wakes_the_model_auditor_once_with_its_dossier(tmp_path: Pat
     assert "Your authority is steer" in prompt and initial["evidence"] in prompt
     assert "`prune_deadlock`" in prompt and "`redrive_prime`" not in prompt
 
-    commands.submit_watchdog(
+    commands.submit_audit_command(
         rig.web,
         command_id="escalate",
         activation_id=auditor["activation_id"],
@@ -472,7 +472,7 @@ def test_a_watchdog_finding_is_recorded_without_waking_the_prime(tmp_path: Path,
     [case] = work._heads_running()
     assert work._idle(case) is not busy
 
-    commands.submit_watchdog(
+    commands.submit_audit_command(
         rig.web,
         command_id="finding",
         activation_id=auditor["activation_id"],
@@ -501,21 +501,21 @@ def test_the_auditor_acts_through_its_tool_only_as_far_as_its_authority_goes(tmp
     rig.tick(20 * 60)
     auditor = auditor_of(rig)[0]["activation_id"]
     with pytest.raises(ValueError, match="not a live watchdog"):
-        commands.submit_watchdog(
+        commands.submit_audit_command(
             rig.web,
             command_id="w0",
             activation_id=head,
             action="report_finding",
             payload={"severity": "info", "summary": "s"},
         )
-    commands.submit_watchdog(
+    commands.submit_audit_command(
         rig.web,
         command_id="w1",
         activation_id=auditor,
         action="prune_deadlock",
         payload={"stop_tasks": [6], "note": "dead for six hours"},
     )
-    commands.submit_watchdog(
+    commands.submit_audit_command(
         rig.web,
         command_id="w2",
         activation_id=auditor,
