@@ -304,10 +304,10 @@ def build(
 
     started = per_window(sessions, "started")
     spent = per_window(spend, "cost_usd")
-    personas: Counter[str] = Counter()
+    session_classes: Counter[str] = Counter()
     for row in sessions:
         if (at := hour(row)) and at >= since:
-            personas[row.persona] += row.started
+            session_classes[row.session_class] += row.started
     running = sum(row.running for row in live_sessions)
 
     questions = [
@@ -380,7 +380,7 @@ def build(
             count,
             lower=False,
             spark=_spark([(at, row.started) for row in sessions if (at := hour(row))], now, span),
-            note=" · ".join(f"{n} {p}" for p, n in personas.most_common(2)),
+            note=" · ".join(f"{n} {session_class}" for session_class, n in session_classes.most_common(2)),
         ),
         tile(
             "Spend",
@@ -512,7 +512,7 @@ def read_scoreboard(
         sessions=store.q.scoreboard_sessions(since=since).fetchall(),
         live_sessions=store.q.scoreboard_live_sessions().fetchall(),
         spend=store.uq.scoreboard_spend(since=since).fetchall(),
-        pending_questions=store.pending_questions(),
+        pending_questions=store.console_pending_questions(),
     )
     traffic = store.uq.scoreboard_model_traffic(since=(now - WINDOWS[window]).isoformat(), until=now.isoformat())
     board["model_traffic"] = [

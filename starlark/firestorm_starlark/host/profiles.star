@@ -386,6 +386,8 @@ def host_policy():
                 "supervisor": {"label": "prime", "coordinates": True},
                 "orchestrator": {"coordinates": True},
                 "implementer": {"summary_label": "interactive implementer", "interactive": True},
+                "critic": {"review_labels": True},
+                "worker": {"links_task": True},
             },
             "conversation_default": {"label": "Chat", "session_class": "supervisor"},
             "conversations": {

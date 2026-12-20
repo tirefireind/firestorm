@@ -151,7 +151,7 @@ ORDER BY assignment_id;
 SELECT
     c.id AS consultation_id, c.job_id, c.session_id, c.title, COALESCE(chat.project, j.project) AS project,
     j.title AS job_title,
-    s.session_class AS persona,
+    s.session_class,
     c.decision_needed,
     (SELECT MIN(n.created_at) FROM notification AS n WHERE n.consultation_id = c.id) AS asked_at
 FROM consultation AS c
