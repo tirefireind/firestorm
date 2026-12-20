@@ -156,6 +156,8 @@ def _compile_params(
 
 
 def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> Bundle:
+    from firestorm.bundles.webhooks import check_webhook_graph  # noqa: PLC0415 -- same ceiling as delivery
+
     layers: dict[str, str] = {}
     problems: list[str] = []
     pinned = _pins(pins or {})
@@ -228,8 +230,15 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
             problems.extend(_decision_problems(flow, evaluation.modules))
             try:
                 # Validate even graphs reachable only through a target attribute (not a decision slot).
-                list(analyze_target(flow, [] if trigger_errors else deployment["triggers"], graph_loader))
-            except ValueError as exc:
+                implementation = flow.get("implementation")
+                for applied in analyze_target(flow, [] if trigger_errors else deployment["triggers"], graph_loader):
+                    label, symbol = applied.reference
+                    if implementation != {"kind": "graph_ref", "label": label, "name": symbol} or trigger_errors:
+                        continue
+                    if not any(source == WEBHOOK_SOURCE_KIND for source, _ in applied.triggers):
+                        raise ValueError(f"{applied.target}: a graph implementation requires source.webhook")
+                    check_webhook_graph(applied.graph)
+            except (ValueError, PermissionError) as exc:
                 problems.append(str(exc))
     if problems:
         raise BundleError(problems)

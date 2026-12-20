@@ -1,5 +1,6 @@
 # Every standing watch, coordinated by a prime: agents take tasks toward a goal,
 # open pull requests, review them, rebase them and repair what review finds.
+load("@firestorm//defs:forgejo_webhook.star", "forgejo_receiver")
 load("@firestorm//defs:minions.star", "mend_minion", "prime", "rebase_minion", "review_minion", "watchdog_minion")
 
 # 1. The repository, host paths and forge accounts.
@@ -137,11 +138,6 @@ coordinator = prime(
 
 # Signed Forgejo deliveries wake the review watch as soon as something changes.
 # Point a Forgejo repository hook at this path with the same secret.
-forgejo_receiver = storm.rule(
-    name = "forgejo_receiver",
-    implementation = storm.function("@firestorm//defs:forgejo_webhook.star", "receive_forgejo"),
-    attrs = {"repo": attr.repo(), "watch": attr.string()},
-)
 forgejo_events = forgejo_receiver(name = "forgejo-events", repo = REPO, watch = "widget-review")
 
 storm.apply([
