@@ -237,6 +237,28 @@ def _seed_dispatch(path: Path, prefix: str) -> None:
             db.execute(f"INSERT INTO {prefix}_{suffix} VALUES ({marks})", values)
 
 
+def _interrupt_dispatch_migration(tmp_path: Path, web_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Interrupt after the copy, at the migration receipt. Neither can become durable alone.
+    migrate = _watch_queries.Queries.migrate
+
+    def interrupt_receipt(self):
+        def authorize(action, table, *_):
+            if action == sqlite3.SQLITE_INSERT and table == "anosqlc_migration":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self._conn.set_authorizer(authorize)
+        try:
+            return migrate(self)
+        finally:
+            self._conn.set_authorizer(None)
+
+    with monkeypatch.context() as m:
+        m.setattr(_watch_queries.Queries, "migrate", interrupt_receipt)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            migrate_databases(tmp_path, web_path)
+
+
 @pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgraded"])
 def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
     web_path = tmp_path / "web.sqlite3"
@@ -254,25 +276,7 @@ def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.Monkey
         with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks dispatch_head"):
             DispatchStore(dispatch_path, migrate=False)
 
-        # Interrupt after the copy, at the migration receipt. Neither can become durable alone.
-        migrate = _watch_queries.Queries.migrate
-
-        def interrupt_receipt(self):
-            def authorize(action, table, *_):
-                if action == sqlite3.SQLITE_INSERT and table == "anosqlc_migration":
-                    return sqlite3.SQLITE_DENY
-                return sqlite3.SQLITE_OK
-
-            self._conn.set_authorizer(authorize)
-            try:
-                return migrate(self)
-            finally:
-                self._conn.set_authorizer(None)
-
-        with monkeypatch.context() as m:
-            m.setattr(_watch_queries.Queries, "migrate", interrupt_receipt)
-            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
-                migrate_databases(tmp_path, web_path)
+        _interrupt_dispatch_migration(tmp_path, web_path, monkeypatch)
         with closing(sqlite3.connect(dispatch_path)) as db:
             assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'dispatch_head'").fetchone()
             assert not db.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_DISPATCH_CUTOVER,)).fetchone()
@@ -350,6 +354,155 @@ def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.Monkey
         assert q.undelivered_dispatch_events(**job).fetchone() is None
         assert q.dispatch_ci_rerun(**receipt).run_ids == "[99]"
         assert q.dispatch_ci_rerun(**(receipt | {"head_sha": "head-b"})).run_ids == "[100]"
+
+
+_REVIEW_JOURNAL_CUTOVER = "migration_0057_review_journal"
+_JOURNAL_SCOPE = dict(watch_id="watch-a", pr=42, head_sha="head-a", base_ref="trunk")
+_PIN = '{ "manifest_id" : "review-v1", "param_values" : {"model":"old"}, "change":{"patch":"pinned"} }'
+_PUBLICATION = f'{{"verdict":"approve","review_id":72,"published_at":"{_STAMP}"}}'
+_INSERT_OLD_RUN = """INSERT OR IGNORE INTO workflow_run (
+    id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, flow_key, supersession_group
+) VALUES (:id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :manifest_id, :event_json, :flow_key, :supersession_group)"""
+_INSERT_OLD_EFFECT = "INSERT OR IGNORE INTO workflow_effect VALUES (:run_id, :future_key, :request_hash, :expires_at)"
+
+
+def _journal_rows(db: sqlite3.Connection, prefix: str) -> dict:
+    return {
+        name: [tuple(row) for row in db.execute(f"SELECT rowid, * FROM {prefix}_{name} ORDER BY rowid")]
+        for name in ("run", "future", "effect")
+    }
+
+
+def _dispatch_feed(q):
+    return q.feed_dispatch_events(
+        job_id="watch-a", jobs=None, kind=None, node=None, since=None, limit=20, include_noop=1,
+    ).fetchall()
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgraded"])
+def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
+    web_path = tmp_path / "web.sqlite3"
+    dispatch_path = tmp_path / "dispatch.sqlite3"
+    with monkeypatch.context() as m:
+        if legacy:
+            m.setattr(
+                _watch_queries, "_MIGRATIONS",
+                [entry for entry in _watch_queries._MIGRATIONS if entry[0] < _REVIEW_JOURNAL_CUTOVER],
+            )
+        migrate_databases(tmp_path, web_path)
+
+    # A legacy connection stays open through preparation and resumes writing afterward.
+    with closing(sqlite3.connect(dispatch_path)) as old:
+        old.row_factory = sqlite3.Row
+        old.execute("PRAGMA recursive_triggers = ON")
+        old_q = _watch_queries.Queries(old)
+        with old:
+            old.executemany(
+                "INSERT INTO workflow_run (rowid, id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, "
+                "event_json, state, result_json, flow_key, supersession_group, next_replay_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (rowid, run_id, *_JOURNAL_SCOPE.values(), "base-a", "review-v1", _PIN, state, result, key, group, clock)
+                    for rowid, run_id, state, result, key, group, clock in (
+                        (4, "z-older", "posted", '{"review_id":71,"verdict":"request_changes"}', None, None, None),
+                        (18, "a-posted", "posted", _PUBLICATION, None, None, None),
+                        (25, "held", "held", None, "review", "review-group", _STAMP),
+                        (41, None, "stale", None, "review", "review-group", None),
+                    )
+                ],
+            )
+            for attempt, activation in enumerate(("linked", "ordinary", "old-actor"), start=1):
+                old_q.insert_case(
+                    **_JOURNAL_SCOPE, activation_id=activation, base_sha="base-a", attempt=attempt,
+                    slot="review", started_at=_STAMP, patch_base_sha=None,
+                )
+            old.execute("INSERT INTO workflow_future(rowid, run_id, future_key, request_hash, activation_id) "
+                        "VALUES (17, 'held', 'actor', 'actor-hash', 'linked')")
+            old.execute("INSERT INTO workflow_effect(rowid, run_id, future_key, request_hash, expires_at) "
+                        "VALUES (32, 'held', 'actor', 'actor-hash', ?)", (_STAMP,))
+            old_q.record_pr_feed_fact(watch_id="watch-a", at=_STAMP, pr=42, source="review_result",
+                                      detail=_PUBLICATION, dedupe_key="a-posted", session_id=None)
+        before = _journal_rows(old, "workflow")
+        feed = _dispatch_feed(old_q)
+        assert any(row.source == "review_result" for row in feed)
+
+        if legacy:
+            with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks review_run"):
+                DispatchStore(dispatch_path, migrate=False)
+            _interrupt_dispatch_migration(tmp_path, web_path, monkeypatch)
+            assert not old.execute("SELECT 1 FROM sqlite_schema WHERE name LIKE 'review_bridge_%' "
+                                   "OR name IN ('review_run', 'review_future', 'review_effect')").fetchall()
+            assert not old.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_REVIEW_JOURNAL_CUTOVER,)).fetchone()
+            assert _journal_rows(old, "workflow") == before
+
+        migrate_databases(tmp_path, web_path)
+        dispatch = DispatchStore(dispatch_path, migrate=False)
+        with closing(dispatch.db) as db:
+            db.execute("PRAGMA recursive_triggers = ON")
+            q = dispatch.watches.q
+            assert _journal_rows(db, "review") == before
+            assert _dispatch_feed(q) == feed
+            assert q.last_reviewed_workflow(watch_id="watch-a", pr=42).id == "a-posted"
+            assert {r.review_id: (r.id, r.published_at) for r in q.scoreboard_reviews(watch_id="watch-a")} == {
+                71: ("z-older", None), 72: ("a-posted", _STAMP),
+            }
+            held = q.review_run_by_id(id="held")
+            assert (held.manifest_id, held.event_json, held.flow_key, held.result_json) == ("review-v1", _PIN, "review", None)
+            assert q.workflow_replay_clock(watch_id="watch-a").next_at == _STAMP
+            assert q.workflow_futures(run_id="held").fetchone().activation_id == "linked"
+            assert [r.activation_id for r in q.ordinary_review_cases(watch_id="watch-a", pr=42, head_sha="head-a")] == [
+                "ordinary", "old-actor",
+            ]
+
+            run = dict(**_JOURNAL_SCOPE, id="later", base_sha="base-a", manifest_id="review-v2", event_json="{}",
+                       flow_key="review", supersession_group="review-group")
+            reservation = dict(run_id="held", future_key="actor", request_hash="actor-hash", expires_at=_STAMP)
+            legacy_effect = reservation | {"run_id": "later"}
+            with old:
+                assert old.execute(_INSERT_OLD_RUN, run).rowcount == 0  # The held run still owns the snapshot.
+                assert old.execute("UPDATE workflow_run SET state = 'stale' WHERE id = 'held'").rowcount == 1
+                assert old.execute(_INSERT_OLD_RUN, run).rowcount == 1
+                assert old.execute(_INSERT_OLD_EFFECT, reservation).rowcount == 0
+                assert old.execute(_INSERT_OLD_EFFECT, legacy_effect).rowcount == 1
+                old.execute("INSERT INTO workflow_future VALUES ('later', 'actor', 'actor-hash', 'old-actor')")
+                assert q.review_run_by_id(id="later") is None
+            assert q.workflow_matching_runs(**_JOURNAL_SCOPE).fetchone().id == "later"
+            assert q.workflow_replay_clock(watch_id="watch-a").next_at == ""
+            assert q.review_run_future(activation_id="old-actor").run_id == "later"
+            assert q.review_run_effect(run_id="later", future_key="actor").request_hash == "actor-hash"
+            assert q.insert_review_run(**(run | {"id": "duplicate"})) == 0
+            assert q.insert_review_run_effect(**(legacy_effect | {"request_hash": "wrong"})) == 0
+
+            new_run = run | {"id": "current", "flow_key": "other"}
+            new_effect = reservation | {"run_id": "current", "future_key": "report"}
+            with db:
+                assert q.insert_review_run(**new_run) == 1
+                assert q.insert_review_run_effect(**new_effect) == 1
+                q.insert_review_run_future(run_id="current", future_key="report", request_hash="actor-hash",
+                                           activation_id="ordinary")
+                assert q.schedule_workflow_replay(id="current", next_replay_at=_STAMP) == 1
+                assert q.finish_review_run(id="later", state="posted", result_json=_PUBLICATION) == 1
+                assert old.execute("SELECT state FROM workflow_run WHERE id = 'later'").fetchone()[0] == "running"
+            assert old.execute(_INSERT_OLD_RUN, new_run).rowcount == 0
+            assert old.execute(_INSERT_OLD_EFFECT, new_effect).rowcount == 0
+            old.rollback()
+            with pytest.raises(sqlite3.IntegrityError), db:
+                q.finish_review_run(id="current", state="failed", result_json=None)
+                q.insert_review_run_future(run_id="held", future_key="duplicate", request_hash="wrong",
+                                           activation_id="ordinary")
+            assert tuple(old.execute("SELECT state, next_replay_at FROM workflow_run WHERE id = 'current'").fetchone()) == (
+                "running", _STAMP,
+            )
+            assert _journal_rows(db, "review") == _journal_rows(old, "workflow")
+            assert _dispatch_feed(q) == feed  # Bridge writes cannot emit duplicate publication facts.
+
+    migrate_databases(tmp_path, web_path)
+    with closing(DispatchStore(dispatch_path, migrate=False).db) as db:
+        q = _watch_queries.Queries(db)
+        assert q.last_reviewed_workflow(watch_id="watch-a", pr=42).id == "later"
+        assert q.review_run_future(activation_id="ordinary").run_id == "current"
+        assert q.review_run_effect(run_id="current", future_key="report").expires_at == _STAMP
+        assert _journal_rows(db, "review") == _journal_rows(db, "workflow")
 
 
 def test_job_command_queue_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
