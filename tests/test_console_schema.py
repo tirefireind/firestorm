@@ -143,9 +143,23 @@ def test_session_classes_preserve_old_rows_and_mix_release_writes(tmp_path: Path
             assert current.events("existing") == [
                 {"seq": 31, "job_id": "job-a", "session_id": "existing", "type": "note", "message": "Previous history"}
             ]
+            event = {
+                "activation_id": "existing",
+                "sequence": 25,
+                "type": "message_end",
+                "recorded_at": "2026-12-01T00:00:00Z",
+                "message": {"role": "assistant", "usage": {"input": 2, "output": 1}},
+            }
+            assert current.append_runner_event("existing", event)
+            assert not current.append_runner_event("existing", event)
+            assert current.events("existing")[-1]["runner_sequence"] == 25
+            usage = current.effectiveness_report("job-a", since=event["recorded_at"])["by_role"]
+            assert list(usage) == ["Unknown.Legacy-Class"]
+            assert usage["Unknown.Legacy-Class"]["calls"] == 1
         reader = Store.open_read_only(path)
         with closing(reader.db):
             assert reader.session("from-previous")["persona"] == "mender"
+            assert reader.session("existing")["runner_cursor"] == 25
 
 
 def test_session_class_upgrade_rolls_back_column_backfill_and_bridge(tmp_path: Path, monkeypatch) -> None:

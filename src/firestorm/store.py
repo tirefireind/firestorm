@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from firestorm._queries import SCHEMA as CONSOLE_SCHEMA
-from firestorm._queries import Queries
+from firestorm._queries import JobSessionsRow, Queries, SessionRow
 from firestorm._usage_queries import Queries as UsageQueries
 from firestorm._watch_web_queries import SCHEMA as WATCH_WEB_SCHEMA
 from firestorm._watch_web_queries import Queries as WatchWebQueries
@@ -346,12 +346,12 @@ class Store:
                 if label in BINARY_FINDING_LABELS and not text.strip():
                     raise ValueError("binary review finding label requires nonblank metadata.text")
             if session_id is not None:
-                session = self.session(session_id)
+                session = tx.session(id=session_id)
                 if session is None:
                     raise ValueError("unknown session_id")
-                if job_id is not None and session["job_id"] != job_id:
+                if job_id is not None and session.job_id != job_id:
                     raise ValueError("session does not belong to job_id")
-                job_id = session["job_id"]
+                job_id = session.job_id
             elif job_id is not None and self.job(job_id) is None:
                 raise ValueError("unknown job_id")
             row_id = tx.insert_label(
@@ -674,10 +674,10 @@ class Store:
                     "duplicate": True,
                     "refinement": requested.response(draft.pass_index),
                 }
-            session = self.session(activation_id)
-            if not session or session["persona"] != "critic" or session["status"] != "running":
+            session = tx.session(id=activation_id)
+            if not session or session.session_class != "critic" or session.status != "running":
                 raise ValueError("critic activation is not live")
-            if session["task_ref"] != f"pr:{pr}@{head_sha}":
+            if session.task_ref != f"pr:{pr}@{head_sha}":
                 raise ValueError("verdict does not match the assigned pull request head")
             if self.wq.pr_review_for_activation(activation_id=activation_id):
                 raise ValueError("critic activation already submitted a verdict")
@@ -694,7 +694,7 @@ class Store:
                 raise ValueError("review advanced while evaluating the draft; retry after reading the previous result")
             if passes and report is not None:
                 raise ValueError("a standalone review draft requires a standalone final verdict")
-            job_id = session["job_id"]
+            job_id = session.job_id
             if refinement is not None:
                 if report is not None or verdict == "no_verdict" or not 0 <= len(passes) < 2:
                     raise ValueError("ineligible review refinement")
@@ -743,7 +743,7 @@ class Store:
             self.wq.insert_pr_review(
                 command_id=command_id,
                 activation_id=activation_id,
-                job_id=session["job_id"],
+                job_id=session.job_id,
                 pr=pr,
                 head_sha=head_sha,
                 verdict=verdict,
@@ -859,16 +859,16 @@ class Store:
             "evidence": evidence,
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        with self.q.transaction(mode="IMMEDIATE"):
+        with self.q.transaction(mode="IMMEDIATE") as tx:
             prior = self.wq.repair_by_command(command_id=command_id)
             if prior:
                 if prior.payload_hash != digest:
                     raise ValueError("repair command ID reused with different content")
                 return {"command_id": command_id, "outcome": prior.outcome, "duplicate": True}
-            session = self.session(activation_id)
-            if not session or session["persona"] != "mender" or session["status"] != "running":
+            session = tx.session(id=activation_id)
+            if not session or session.session_class != "mender" or session.status != "running":
                 raise ValueError("mender activation is not live")
-            task = session["task_ref"] or ""
+            task = session.task_ref or ""
             refresh = task.startswith(f"trusted-refresh:{span}@")
             if type(span) is not int or not (refresh or task.startswith(f"span:{span}@")):
                 raise ValueError("repair does not match the assigned flake span")
@@ -879,7 +879,7 @@ class Store:
             self.wq.insert_repair(
                 command_id=command_id,
                 activation_id=activation_id,
-                job_id=session["job_id"],
+                job_id=session.job_id,
                 span=span,
                 outcome=outcome,
                 pr=pr,
@@ -990,20 +990,20 @@ class Store:
             return None
         return {"tokens": tokens, "context_window": window, "percent": tokens * 100 / window, "source": "last_response"}
 
-    def _persist_head_chat_model(self, session: dict[str, Any], choice: Any) -> None:
+    def _persist_head_chat_model(self, session: SessionRow, choice: Any) -> None:
         """Apply a verified model change in journal order, in the same transaction as its replay cursor."""
-        if session["persona"] not in ("supervisor", INTERACTIVE_IMPLEMENTER):
+        if session.session_class not in ("supervisor", INTERACTIVE_IMPLEMENTER):
             return  # A worker's model must not become the head's launch override.
         try:
             choice = validate_chat_model(choice)
         except ValueError:
             return
-        job_id = session["job_id"]
+        job_id = session.job_id
         if any(
-            row["persona"] == session["persona"]
-            and row["task_ref"] == session["task_ref"]
-            and (row["started_at"], row["id"]) > (session["started_at"], session["id"])
-            for row in self.sessions(job_id)
+            row.session_class == session.session_class
+            and row.task_ref == session.task_ref
+            and (row.started_at, row.id) > (session.started_at, session.id)
+            for row in self.q.job_sessions(job_id=job_id).fetchall()
         ):
             return  # A late replay from a replaced head is historical evidence only.
         self.note_chat_model_choice(choice)  # in the caller's transaction, with the change itself
@@ -1014,13 +1014,13 @@ class Store:
                 # The live dispatcher rebinds launch settings by revision, including on hibernation wake.
                 launch["revision"] += 1
                 self.q.update_conversation_launch(id=conversation["id"], launch=json.dumps(launch))
-        elif session["persona"] == "supervisor" and (config := self.storm_configuration(job_id)):
+        elif session.session_class == "supervisor" and (config := self.storm_configuration(job_id)):
             if config["options"].get("chat_model") != choice:
                 self.wq.revise_storm_configuration(
                     job_id=job_id,
                     expected_revision=config["revision"],
                     options=json.dumps({**config["options"], "chat_model": choice}),
-                    note=f"Director switched the live head model via /model ({session['id']})",
+                    note=f"Director switched the live head model via /model ({session.id})",
                 )
 
     def latest_chat_model(self, activation_id: str) -> dict[str, str | None] | None:
@@ -1111,7 +1111,7 @@ class Store:
 
     def _recover_native_predecessor(self, tx: Queries, session_id: str, segment_id: str, start: int) -> None:
         if prior := tx.native_summary_predecessor(segment_id=segment_id, activation_id=session_id, start_offset=start):
-            if session := self.session(prior.activation_id):
+            if session := tx.session(id=prior.activation_id):
                 self._recover_native_slice(tx, session)
                 self._summarize_native_tail(
                     tx,
@@ -1144,7 +1144,7 @@ class Store:
         ):
             return
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            if session := self.session(session_id):
+            if session := tx.session(id=session_id):
                 # Phase 2 may have registered both sides of the handoff. The
                 # successor (even a legacy one) makes only its adjacent slices
                 # reachable; do not walk the archived activation chain.
@@ -1152,8 +1152,8 @@ class Store:
                     self._recover_native_predecessor(tx, session_id, slice_.segment_id, slice_.start_offset)
                 self._recover_native_slice(tx, session)
 
-    def _recover_native_slice(self, tx: Queries, session: dict[str, Any]) -> None:
-        sid = session["id"]
+    def _recover_native_slice(self, tx: Queries, session: SessionRow) -> None:
+        sid = session.id
         if not (row := tx.native_transcript_ready(session_id=sid)):
             return
         ready = json.loads(row.body)
@@ -1180,7 +1180,7 @@ class Store:
                 tx.update_recovered_native_fence(seq=receipt.seq, body=json.dumps(event))
 
     def _apply_native_fence(
-        self, tx: Queries, session: dict[str, Any], event: dict[str, Any], *, root_id: str | None
+        self, tx: Queries, session: SessionRow, event: dict[str, Any], *, root_id: str | None
     ) -> dict[str, Any]:
         through = event.get("native_through", event.get("transcript_end_offset"))
         if type(through) is not int or not 0 <= through < 2**63:
@@ -1219,10 +1219,10 @@ class Store:
         ):
             raise ValueError("invalid runner journal event")
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            session = self.session(session_id)
+            session = tx.session(id=session_id)
             if session is None:
                 raise ValueError("runner session is not registered")
-            cursor = int(session["runner_cursor"])
+            cursor = int(session.runner_cursor)
             if sequence <= cursor:
                 return False
             if sequence != cursor + 1:
@@ -1267,16 +1267,16 @@ class Store:
                 **{key: value for key, value in event.items() if key not in {"type", "sequence", "activation_id"}},
             }
             inserted_seq = tx.insert_event(
-                job_id=session["job_id"], session_id=session_id, kind=event["type"], body=json.dumps(payload)
+                job_id=session.job_id, session_id=session_id, kind=event["type"], body=json.dumps(payload)
             )
             self.envelopes.observe(
-                session_id, event, resident=session["persona"] in {"supervisor", INTERACTIVE_IMPLEMENTER}
+                session_id, event, resident=session.session_class in {"supervisor", INTERACTIVE_IMPLEMENTER}
             )
             if event["type"] == "chat_model_changed":
                 self._persist_head_chat_model(session, event.get("chat_model"))
-            if event["type"] == "agent_start" and session["ended_at"]:
+            if event["type"] == "agent_start" and session.ended_at:
                 # Late journal replay must not re-open a dead actor's envelope.
-                self.uq.finish_plan_activation(activation_id=session_id, ended_at=timestamp(session["ended_at"]))
+                self.uq.finish_plan_activation(activation_id=session_id, ended_at=timestamp(session.ended_at))
             if event["type"] == "agent_named" and isinstance(event.get("name"), str):
                 agent = event.get("agent_id") if isinstance(event.get("agent_id"), str) else None
                 previous = tx.session_agent_id(session_id=session_id)
@@ -1285,7 +1285,7 @@ class Store:
                     agent_id=agent or (previous.agent_id if previous else None),
                     agent_name=event["name"][:200],
                     source=str(event.get("source") or "pi"),
-                    named_at=event.get("recorded_at") or session["started_at"],
+                    named_at=event.get("recorded_at") or session.started_at,
                 )
             if (
                 event["type"] == "entry_appended"
@@ -1296,12 +1296,12 @@ class Store:
             if event["type"] == "compaction_end" and not event.get("aborted") and not event.get("errorMessage"):
                 result = event.get("result")
                 if isinstance(result, dict) and (title := compaction_title(result.get("summary"))):
-                    tx.title_conversation_from_compaction(job_id=session["job_id"], session_id=session_id, title=title)
+                    tx.title_conversation_from_compaction(job_id=session.job_id, session_id=session_id, title=title)
             if event["type"] == "auto_retry_start":
                 self._record_retry(inserted_seq, session, session_id, event)
             if event["type"] == "auto_retry_end":
                 self.uq.close_provider_retries(
-                    ended_at=event.get("recorded_at") or session["started_at"],
+                    ended_at=event.get("recorded_at") or session.started_at,
                     success=int(bool(event.get("success"))),
                     activation_id=session_id,
                 )
@@ -1309,7 +1309,7 @@ class Store:
                 self._record_model_call(
                     inserted_seq,
                     session,
-                    event.get("recorded_at") or session["started_at"],
+                    event.get("recorded_at") or session.started_at,
                     event["message"],
                     root_id=self.envelopes.active_root(session_id),
                 )
@@ -1325,7 +1325,7 @@ class Store:
                 if type(failed_at) is int and 0 < failed_at < sequence:
                     # Commit the notice with the settlement and replay cursor, not
                     # from a polling snapshot that could miss a short-lived failure.
-                    self._insert_owner_incident(tx, session["job_id"], session_id, "model_error", str(failed_at))
+                    self._insert_owner_incident(tx, session.job_id, session_id, "model_error", str(failed_at))
             elif event["type"] == "owner_message":
                 tx.read_earlier_model_errors(session_id=session_id, sequence=sequence)
             if event["type"] == "agent_start":
@@ -1335,7 +1335,7 @@ class Store:
             return True
 
     def _record_model_call(
-        self, event_seq: int, session: dict[str, Any], recorded_at: str, message: dict[str, Any], *, root_id: str | None
+        self, event_seq: int, session: SessionRow, recorded_at: str, message: dict[str, Any], *, root_id: str | None
     ) -> None:
         usage = message["usage"]
 
@@ -1347,10 +1347,10 @@ class Store:
         input_tokens, cache_read, cache_write = (metric("input"), metric("cacheRead"), metric("cacheWrite"))
         self.uq.record_model_call(
             event_seq=event_seq,
-            job_id=session["job_id"],
-            activation_id=session["id"],
-            role=session["persona"],
-            task_ref=session["task_ref"],
+            job_id=session.job_id,
+            activation_id=session.id,
+            role=session.session_class,
+            task_ref=session.task_ref,
             response_id=message.get("responseId"),
             recorded_at=recorded_at,
             provider=message.get("provider"),
@@ -1395,7 +1395,7 @@ class Store:
     def summarize_exited_transcript(self, session_id: str) -> bool:
         """Drain an exited runner's native tail; return false if ownership is still unknown."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            if session := self.session(session_id):
+            if session := tx.session(id=session_id):
                 self._recover_native_slice(tx, session)
                 # Dispatch registers the new activation before it can open the file.
                 # Check under the same write lock as the drain, not against discovery's
@@ -1425,7 +1425,7 @@ class Store:
     def _summarize_native_tail(
         self,
         tx: Queries,
-        session: dict[str, Any],
+        session: SessionRow,
         *,
         root_id: str | None,
         through: int | None = None,
@@ -1433,7 +1433,7 @@ class Store:
         final: bool = False,
         segment_id: str | None = None,
     ) -> int | None:
-        sid = session["id"]
+        sid = session.id
         committed = None
         for cursor in tx.native_transcript_summary_cursors(activation_id=sid).fetchall():
             if segment_id is not None and cursor.segment_id != segment_id:
@@ -1474,7 +1474,7 @@ class Store:
                         at = (
                             datetime.fromtimestamp(entry.record.ts_ms / 1000, UTC).isoformat(timespec="milliseconds")
                             if entry.record.ts_ms
-                            else session["started_at"]
+                            else session.started_at
                         )
                         message = raw.get("message")
                         title = None
@@ -1503,7 +1503,7 @@ class Store:
                         if tx.native_transcript_summarized(segment_id=cursor.segment_id, byte_offset=offset):
                             continue
                         seq = tx.insert_event(
-                            job_id=session["job_id"],
+                            job_id=session.job_id,
                             session_id=sid,
                             kind=kind,
                             body=json.dumps({"type": kind, **body}),
@@ -1516,7 +1516,7 @@ class Store:
                         elif kind == "rate_limit_summary":
                             self._record_rate_limit(seq, session, sid, {"entry": raw, "recorded_at": at})
                         elif title:
-                            tx.title_conversation_from_compaction(job_id=session["job_id"], session_id=sid, title=title)
+                            tx.title_conversation_from_compaction(job_id=session.job_id, session_id=sid, title=title)
                     if committed > cursor.next_offset:
                         tx.advance_native_transcript_summary(
                             activation_id=sid, segment_id=cursor.segment_id, next_offset=committed
@@ -1694,10 +1694,10 @@ class Store:
         cursor = self.q.latest_event_seq(session_id=session_id)
         marker = self.q.latest_user_message_seq(session_id=session_id, cursor=cursor.cursor)
         count = self.q.count_tool_calls(session_id=session_id, since_seq=marker.marker, cursor=cursor.cursor)
-        session = self.session(session_id)
+        session = self.q.session(id=session_id)
         pending = (
             self.q.pending_tool_calls(session_id=session_id, cursor=cursor.cursor).fetchall()
-            if session and session["status"] != "archived"
+            if session and session.status != "archived"
             else []
         )
         return {
@@ -2205,7 +2205,7 @@ class Store:
     def console_sessions(self, job_id: str) -> list[dict[str, Any]]:
         return [_session_record(row) for row in self.q.job_sessions(job_id=job_id).fetchall()]
 
-    def _record_retry(self, event_seq: int, session: Any, session_id: str, event: dict[str, Any]) -> None:
+    def _record_retry(self, event_seq: int, session: SessionRow, session_id: str, event: dict[str, Any]) -> None:
         """One retry Pi started after a failed provider request, with the status and code that caused it."""
         message = str(event.get("errorMessage") or "")
         status = re.search(r"error \((\d{3})\)", message)
@@ -2223,10 +2223,10 @@ class Store:
         identity = self.q.session_agent_id(session_id=session_id)
         self.uq.record_provider_retry(
             event_seq=event_seq,
-            job_id=session["job_id"],
+            job_id=session.job_id,
             activation_id=session_id,
             agent_id=identity.agent_id if identity else None,
-            started_at=event.get("recorded_at") or session["started_at"],
+            started_at=event.get("recorded_at") or session.started_at,
             attempt=whole("attempt"),
             max_attempts=whole("maxAttempts"),
             delay_ms=whole("delayMs"),
@@ -2294,7 +2294,7 @@ class Store:
         """Each job's provider backpressure since a time, by the status and code that caused it."""
         return [asdict(row) for row in self.uq.backpressure(since=since).fetchall()]
 
-    def _record_rate_limit(self, event_seq: int, session: Any, session_id: str, event: dict[str, Any]) -> None:
+    def _record_rate_limit(self, event_seq: int, session: SessionRow, session_id: str, event: dict[str, Any]) -> None:
         """The provider's quota headers from one response, as Firestorm's Pi extension passed them on."""
         data = event["entry"].get("data") if isinstance(event["entry"].get("data"), dict) else {}
         raw_headers = data.get("headers")
@@ -2319,7 +2319,7 @@ class Store:
                 if at is not None:
                     return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
                 if (after := number(f"x-codex-{window}-reset-after-seconds", int)) is not None:
-                    recorded = datetime.fromisoformat(event.get("recorded_at") or session["started_at"])
+                    recorded = datetime.fromisoformat(event.get("recorded_at") or session.started_at)
                     return (recorded + timedelta(seconds=after)).astimezone(timezone.utc).isoformat(timespec="seconds")
             except (OSError, OverflowError, ValueError):
                 pass  # Malformed provider headers must not pin the durable cursor.
@@ -2328,10 +2328,10 @@ class Store:
         identity = self.q.session_agent_id(session_id=session_id)
         self.uq.record_rate_limit_sample(
             event_seq=event_seq,
-            job_id=session["job_id"],
+            job_id=session.job_id,
             activation_id=session_id,
             agent_id=identity.agent_id if identity else None,
-            recorded_at=event.get("recorded_at") or session["started_at"],
+            recorded_at=event.get("recorded_at") or session.started_at,
             status=data.get("status") if type(data.get("status")) is int else None,
             primary_used_percent=number("x-codex-primary-used-percent", float),
             primary_window_minutes=number("x-codex-primary-window-minutes", int),
@@ -2537,8 +2537,8 @@ class Store:
         job_id = message["from_actor"]
         if not self.job(job_id):
             job_id = message["to_actor"]
-        sessions = self.sessions(job_id)
-        session_id = sessions[0]["id"] if sessions else ""
+        sessions = self.q.job_sessions(job_id=job_id).fetchall()
+        session_id = sessions[0].id if sessions else ""
         title = "Actor mailbox delivery failed"
         question = f"Message {message_id} from {message['from_actor']} to {message['to_actor']} failed: {message['dead_letter_reason']}. The sender is absent or failed."
         content = {
@@ -2842,8 +2842,8 @@ class Store:
     def claim_consultation_reply(self, session_id: str, key: str) -> dict[str, Any] | None:
         """Serialize the send claim against parking, withdrawal and outbox handoff."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            session = self.session(session_id)
-            if not session or session["status"] != "running" or self.conversation_closed(session["job_id"]):
+            session = tx.session(id=session_id)
+            if not session or session.status != "running" or self.conversation_closed(session.job_id):
                 return None
             reply = next((r for r in tx.deliverable_replies(session_id=session_id) if r.idempotency_key == key), None)
             if not reply:
@@ -2969,14 +2969,14 @@ class Store:
         head = self.q.conversation_message_session(job_id=job_id)
         if not head or head.id != session_id:
             return False
-        asker, current = self.session(c["session_id"]), self.session(session_id)
+        asker, current = self.q.session(id=c["session_id"]), self.q.session(id=session_id)
         return bool(
             asker
             and current
-            and asker["status"] == "hibernated"
-            and current["status"] == "running"
-            and asker["task_ref"] == current["task_ref"] == f"goal:{job_id}"
-            and asker["persona"] == current["persona"]
+            and asker.status == "hibernated"
+            and current.status == "running"
+            and asker.task_ref == current.task_ref == f"goal:{job_id}"
+            and asker.session_class == current.session_class
         )
 
     def unread_question_notification(self, consultation_id: str, revision: int) -> bool:
@@ -2993,8 +2993,8 @@ class Store:
 
     def undriven_settled_sequence(self, session_id: str, runner_last_sequence: int) -> int | None:
         """Use event metadata only; never expose a transcript to dispatch."""
-        session = self.session(session_id)
-        if not session or session["runner_cursor"] < runner_last_sequence:
+        session = self.q.session(id=session_id)
+        if not session or session.runner_cursor < runner_last_sequence:
             return None
         row = self.q.last_settled_sequence(session_id=session_id)
         if not row or not row.sequence or row.model_error_sequence is not None:
@@ -3004,13 +3004,16 @@ class Store:
         return None if input_after else sequence
 
     def queue_continuation(self, session_id: str, settled_sequence: int) -> str:
-        session = self.session(session_id)
-        if not session or session["status"] != "running" or settled_sequence < 1:
+        session = self.q.session(id=session_id)
+        if not session or session.status != "running" or settled_sequence < 1:
             raise ValueError("continuation requires a live settled session")
         command_id = f"continue:{session_id}:{settled_sequence}"
         if len(command_id) > 128:
             raise ValueError("continuation command ID is too long")
-        message = f"Your {session['persona']} session for {session['task_ref']} settled without submitting its result. Submit it now or report why it cannot finish."
+        message = (
+            f"Your {session.session_class} session for {session.task_ref} settled without submitting its result. "
+            "Submit it now or report why it cannot finish."
+        )
         with self.q.transaction(mode="IMMEDIATE"):
             self.q.queue_continuation(
                 command_id=command_id, session_id=session_id, settled_sequence=settled_sequence, message=message
@@ -3363,10 +3366,10 @@ class Store:
             ):
                 tx.enqueue_pr_repair(**snapshot, prompt=decision["prompt"], policy_pin=policy_pin)
         elif decision["action"] == "escalate_consultation":
-            session = self.pr_repair_session(job_id, running=False)
+            session = self._pr_repair_session(job_id, running=False)
             cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"firestorm:repair-limit:{repo}:{pr}:{facts['head_sha']}"))
             if session and not tx.consultation(id=cid):
-                self._escalate_pr_repair(tx, cid, facts, decision["reason"], session["id"])
+                self._escalate_pr_repair(tx, cid, facts, decision["reason"], session.id)
 
     def is_pr_repair_owner(self, job_id: str) -> bool:
         # Supervised PRs have a separate task/minion lifecycle, not a conversation worktree.
@@ -3428,10 +3431,10 @@ class Store:
         )
         tx.cancel_circuit_repair_messages(repo=repo, pr_number=pr)
         tx.supersede_circuit_repairs(repo=repo, pr_number=pr)
-        session = self.pr_repair_session(job_id, running=False)
+        session = self._pr_repair_session(job_id, running=False)
         # A zero-round policy can trip before the owner has a receiver. The question
         # is still available to the director from the job and consultation lists.
-        session_id = session["id"] if session else ""
+        session_id = session.id if session else ""
         self._escalate_pr_repair(tx, cid, facts, reason, session_id, extension=extension)
         kind = "review_repair_circuit_open"
         forge, namespace, name = repo.rsplit("/", 2)
@@ -3526,21 +3529,25 @@ class Store:
             self._open_system_consultation(tx, cid, job_id, session_id, details)
 
     def pr_repair_session(self, job_id: str, *, running: bool = True) -> dict[str, Any] | None:
+        row = self._pr_repair_session(job_id, running=running)
+        return legacy_session_fields(_session_record(row)) if row else None
+
+    def _pr_repair_session(self, job_id: str, *, running: bool = True) -> JobSessionsRow | None:
         return next(
             (
                 session
-                for session in self.sessions(job_id)
-                if self._pr_repair_receiver(session, job_id) and (not running or session["status"] == "running")
+                for session in self.q.job_sessions(job_id=job_id).fetchall()
+                if self._pr_repair_receiver(session, job_id) and (not running or session.status == "running")
             ),
             None,
         )
 
     @staticmethod
-    def _pr_repair_receiver(session: dict[str, Any], job_id: str) -> bool:
+    def _pr_repair_receiver(session: SessionRow | JobSessionsRow, job_id: str) -> bool:
         return (
-            session["job_id"] == job_id
-            and session["persona"] == INTERACTIVE_IMPLEMENTER
-            and session["task_ref"] == f"goal:{job_id}"
+            session.job_id == job_id
+            and session.session_class == INTERACTIVE_IMPLEMENTER
+            and session.task_ref == f"goal:{job_id}"
         )
 
     def _escalate_pr_repair(
@@ -3746,8 +3753,8 @@ class Store:
         with self.q.transaction(mode="IMMEDIATE") as tx:
             key = dict(self._repair_key(row), message_key=row.message_key)
             message = tx.session_message(idempotency_key=row.message_key) if row.message_key else None
-            session = self.session(message.session_id) if message else None
-            receiver_gone = message and (session is None or session["status"] == "archived")
+            session = tx.session(id=message.session_id) if message else None
+            receiver_gone = message and (session is None or session.status == "archived")
             turn_settled = message and tx.repair_message_turn_settled(
                 session_id=message.session_id, message_key=row.message_key,
             )
@@ -3806,7 +3813,8 @@ class Store:
                 key = self._insert_watch_trigger(job_id, "console", "reopen conversation")
             elif action == "wake" and conversation["state"] == "running":
                 parked = tx.conversation_message_session(job_id=job_id)
-                if not parked or self.session(parked.id)["status"] not in {"hibernating", "hibernated"}:
+                session = tx.session(id=parked.id) if parked else None
+                if not session or session.status not in {"hibernating", "hibernated"}:
                     return False
                 if any(t.source == "review-repair" for t in self.wq.pending_watch_triggers(watch_id=job_id)):
                     return False  # An existing trigger already has its own decision; don't overwrite it.
@@ -3825,11 +3833,11 @@ class Store:
             return False
         repo, pr, job_id = row.repo, row.pr_number, row.owner_job_id
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            session = self.pr_repair_session(job_id)
+            session = self._pr_repair_session(job_id)
             route = tx.repair_decision(repo=repo, publication=row.publication)
             owner = tx.pr_owner(repo=repo, pr_number=pr)
             if (
-                not session or session["id"] != session_id or (self.job(job_id) or {}).get("state") != "running"
+                not session or session.id != session_id or (self.job(job_id) or {}).get("state") != "running"
                 or not self.is_pr_repair_owner(job_id)
                 or not route or route.watch_id != watch_id or (route.requires_standing_target and not trigger_bound)
                 or not owner or owner.owner_job_id != job_id or owner.state != "open"
@@ -3869,11 +3877,11 @@ class Store:
         # A replacement receiver needs its own outbox key; the old delivery remains audited.
         key = PR_REPAIR_MESSAGE_PREFIX + uuid.uuid4().hex
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            session, conversation = self.session(session_id), self.conversation_for_job(job_id)
+            session, conversation = tx.session(id=session_id), self.conversation_for_job(job_id)
             if (
                 not session
                 or not self._pr_repair_receiver(session, job_id)
-                or session["status"] != "running"
+                or session.status != "running"
                 or not conversation
                 or not conversation_policy(conversation["mode"]).owns_worktree
                 or conversation["state"] != "running"
@@ -3930,9 +3938,9 @@ class Store:
             raise ValueError(f"{label} needs 1 to {limit} characters")
         return value.strip()
 
-    def _signal_owner(self, session_id: str) -> dict[str, Any]:
-        session = self.session(session_id)
-        if not session or session["status"] != "running":
+    def _signal_owner(self, session_id: str) -> SessionRow:
+        session = self.q.session(id=session_id)
+        if not session or session.status != "running":
             raise ValueError("this activation is no longer running")
         return session
 
@@ -3949,7 +3957,7 @@ class Store:
         wake_at = (now + timedelta(seconds=max(10, min(86400, seconds)))).astimezone(UTC).isoformat()
         with self.q.transaction(mode="IMMEDIATE") as tx:
             session = self._signal_owner(session_id)
-            job_id = session["job_id"]
+            job_id = session.job_id
             prior = tx.agent_wake(id=wake_id)
             if prior:
                 if (prior.reason, prior.wake_key) != (reason, key):
@@ -3977,7 +3985,7 @@ class Store:
                     raise ValueError("idempotency key was reused with a different wake key")
                 cancelled = prior.cancelled
             else:
-                cancelled = tx.cancel_agent_wake(job_id=session["job_id"], key=key)
+                cancelled = tx.cancel_agent_wake(job_id=session.job_id, key=key)
                 tx.record_agent_wake_cancellation(id=cancel_id, wake_key=key, cancelled=int(bool(cancelled)))
             return {"key": key, "cancelled": bool(cancelled)}
 
@@ -4111,7 +4119,7 @@ class Store:
                 existing = tx.unread_agent_notification_by_dedupe(dedupe_key=dedupe_key).fetchone()
                 if existing is not None and existing.id != nid:
                     return {"notification_id": existing.id, "deduped": True}
-            job_id = session["job_id"]
+            job_id = session.job_id
             conversation = self.conversation_for_job(job_id)
             self._write_agent_notification(
                 tx, nid, job_id, session_id, conversation["id"] if conversation else None,
@@ -4173,24 +4181,24 @@ class Store:
     ) -> dict[str, Any]:
         """Queue for a live or parked conversation, including messages sent to an old parked link."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            session = self.session(session_id)
-            if not session or session["job_id"] != job_id:
+            session = tx.session(id=session_id)
+            if not session or session.job_id != job_id:
                 raise ValueError("messages need a session from this storm")
             conversation = self.conversation_for_job(job_id)
             prior = tx.session_message(idempotency_key=key)
             if prior is not None:
-                owner = self.session(prior.session_id)
-                same_target = prior.session_id == session_id or (conversation and owner and owner["job_id"] == job_id)
+                owner = tx.session(id=prior.session_id)
+                same_target = prior.session_id == session_id or (conversation and owner and owner.job_id == job_id)
                 if not same_target or prior.message != message or json.loads(prior.attachments) != attachments:
                     raise ValueError("idempotency key was reused with a different message")
                 return {"status": prior.status, "duplicate": True}
             if conversation and conversation["state"] in (ARCHIVED, STOPPED, DONE):
                 raise ValueError("this conversation is closed")
-            if session["status"] in {"hibernating", "hibernated"} and conversation:
+            if session.status in {"hibernating", "hibernated"} and conversation:
                 target = tx.conversation_message_session(job_id=job_id)
                 if target:
                     session_id = target.id
-            elif session["status"] != "running":
+            elif session.status != "running":
                 raise ValueError("messages need a live session from this storm")
             tx.insert_session_message(
                 idempotency_key=key,
@@ -4211,17 +4219,17 @@ class Store:
     def begin_hibernation(self, job_id: str, session_id: str, *, finish_sequence: int | None = None) -> bool:
         """Fence outbox delivery before asking the runner to stop, without moving in-flight commands."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            session = self.session(session_id)
+            session = tx.session(id=session_id)
             if (
                 not self.conversation_for_job(job_id)
                 or self.job(job_id)["state"] not in {"running", "needs_owner"}
                 or not session
-                or session["job_id"] != job_id
-                or session["status"] != "running"
+                or session.job_id != job_id
+                or session.status != "running"
             ):
                 return False
             if finish_sequence is not None and (
-                session["runner_cursor"] < finish_sequence
+                session.runner_cursor < finish_sequence
                 or not tx.conversation_finish_request(session_id=session_id, parked=False)
             ):
                 return False
@@ -4243,10 +4251,8 @@ class Store:
             return
         with self.q.transaction(mode="IMMEDIATE") as tx:
             target = tx.conversation_message_session(job_id=job_id)
-            if (
-                target and target.id == session_id and self.session(session_id)["status"] == "running"
-                and not self.conversation_closed(job_id)
-            ):
+            session = tx.session(id=session_id) if target and target.id == session_id else None
+            if session and session.status == "running" and not self.conversation_closed(job_id):
                 tx.carry_queued_conversation_messages(session_id=session_id)
                 tx.carry_queued_conversation_replies(session_id=session_id)
                 row = tx.conversation_reopen_prompt(job_id=job_id)
@@ -4347,11 +4353,11 @@ class Store:
             if publisher != config or repair.validated_base_sha != base_sha:
                 return journal("settings_or_base_changed")
             message = tx.session_message(idempotency_key=message_key)
-            session = self.session(message.session_id) if message else None
+            session = tx.session(id=message.session_id) if message else None
             if (
                 not session
                 or message.status != expected_status
-                or session["status"] != "running"
+                or session.status != "running"
                 or not self._pr_repair_receiver(session, repair.owner_job_id)
                 or self.conversation_closed(repair.owner_job_id)
                 or (self.job(repair.owner_job_id) or {}).get("state") == PAUSED
@@ -4501,8 +4507,8 @@ class Store:
         self._record_repair_delivery(tx, message_key, "delivery_result", policy, inputs, effect, outcome)
 
     def continuation_current(self, session_id: str, settled_sequence: int, runner_last_sequence: int) -> str:
-        session = self.session(session_id)
-        if not session or session["runner_cursor"] < runner_last_sequence:
+        session = self.q.session(id=session_id)
+        if not session or session.runner_cursor < runner_last_sequence:
             return "wait"
         row = self.q.last_settled_sequence(session_id=session_id)
         if not row or row.sequence != settled_sequence:
@@ -4515,8 +4521,8 @@ class Store:
 
     def accepted_inputs_without_turn(self, session_id: str, runner_last_sequence: int) -> list[str]:
         """Find acknowledged owner/drive input with no later Pi activity after one minute."""
-        session = self.session(session_id)
-        if not session or session["runner_cursor"] < runner_last_sequence:
+        session = self.q.session(id=session_id)
+        if not session or session.runner_cursor < runner_last_sequence:
             return []
         stalled = []
         for row in self.q.settled_owner_messages(session_id=session_id).limit(32).fetchall():
@@ -4683,10 +4689,10 @@ class Store:
         return self.q.initial_prompt_incident(session_id=session_id) is not None
 
     def _record_owner_incident(self, session_id: str, kind: str, dedupe_key: str) -> None:
-        session = self.session(session_id)
+        session = self.q.session(id=session_id)
         if not session:
             raise ValueError("owner incident requires a registered session")
-        self._insert_owner_incident(self.q, session["job_id"], session_id, kind, dedupe_key)
+        self._insert_owner_incident(self.q, session.job_id, session_id, kind, dedupe_key)
         self.db.commit()
 
     @staticmethod
@@ -5007,7 +5013,7 @@ class Store:
             session = self.q.fork_session(job_id=job_id, seq=seq, task_ref=f"goal:{job_id}")
             if session is None:
                 raise ValueError("this execution owner has no recorded head transcript at the cutoff")
-            if source := self.session(session.id):
+            if source := self.q.session(id=session.id):
                 self._recover_native_slice(self.q, source)
             history = self.q.fork_history(job_id=job_id, seq=seq, task_ref=f"goal:{job_id}").fetchall()
             return {
