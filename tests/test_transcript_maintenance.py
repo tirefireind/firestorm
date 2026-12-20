@@ -249,6 +249,43 @@ def _pi_slice(store, path, sid, *messages):
     return original
 
 
+@pytest.mark.parametrize("harness", ["pi", "legacy"])
+def test_queue_updates_do_not_require_native_entries(instance, harness):
+    root, _ = instance
+    sid = "queued"
+    path = root / "activations" / sid / "pi-session" / "queue_pi-id.jsonl"
+    message = _record("committed answer")
+    queue = {
+        "type": "queue_update",
+        "runner_sequence": 27,
+        "steering": ["pending steer"],
+        "followUp": ["pending follow-up"],
+    }
+    store = Store(root / "state.sqlite3", migrate=False)
+    with closing(store.db):
+        _register(store, sid)
+        if harness == "pi":
+            original = _pi_slice(store, path, sid, message["message"])
+        store.append(sid, "job", "message_end", message)
+        store.append(sid, "job", "queue_update", queue)
+        exported = run(_applied(instance, "export-legacy", "export.sqlite3"))
+        purged = run(_applied(instance, "purge-db", "purge.sqlite3"))
+        for report in (exported, purged):
+            assert (report.pi_slices, report.legacy_segments) == (int(harness == "pi"), int(harness == "legacy"))
+            assert report.spam_rows_to_delete == report.transcript_rows_to_slim == 1
+        (summary,) = store.events(sid, after=0)
+        assert summary["message"] == {"role": "assistant"}
+        if harness == "pi":
+            assert path.read_bytes() == original
+            assert not path.with_suffix(".idx").exists()
+        else:
+            slices = native_slices(store, [sid])
+            _, update = native_mcp_page(slices[0], 0, 10)["items"]
+            replayed = native_point(slices, update["seq"])
+            assert {key: replayed[key] for key in queue} == queue
+    assert run(_args(instance, "purge-db")).spam_rows_to_delete == 0
+
+
 @pytest.mark.parametrize(
     ("case", "failure"),
     [
@@ -517,6 +554,49 @@ def test_export_pre_registry_with_saved_pi_file(instance):
     assert pi_file.read_bytes() == original
     assert not pi_file.with_suffix(".idx").exists()
     assert run(_args(instance, "export-legacy")).legacy_segments == 1
+
+
+@pytest.mark.parametrize("command", ["export-legacy", "purge-db"])
+@pytest.mark.parametrize(
+    "evidence", [None, "startup-receipts", "pi-file", "row", "metadata-row", "spam", "journal", "native-receipt"]
+)
+def test_lifecycle_without_pi_slice_requires_other_transcript_evidence(instance, command, evidence):
+    root, archive = instance
+    sid = "startup-crash"
+    live = root / "activations" / sid
+    lifecycle = EventJournal(live / "lifecycle.jsonl", sid)
+    lifecycle.append({"type": "runner_stopped"})
+    original = lifecycle.path.read_bytes()
+    (live / "pi-session").mkdir()
+    store = Store(root / "state.sqlite3", migrate=False)
+    with closing(store.db):
+        _register(store, sid)
+        if evidence == "pi-file":
+            pi_dir = archive / sid / "pi-session"
+            pi_dir.mkdir(parents=True)
+            (pi_dir / "orphan.jsonl").touch()
+        elif evidence == "row":
+            store.append(sid, "job", "message_end", _record("ambiguous"))
+        elif evidence == "metadata-row":
+            store.append(sid, "job", "message_start", {"message": {"role": "assistant"}})
+        elif evidence == "spam":
+            store.append(sid, "job", "queue_update", {"steering": [], "followUp": []})
+        elif evidence == "journal":
+            EventJournal(archive / sid / "events.jsonl", sid).append({"type": "runner_stopped"})
+        elif evidence == "native-receipt":
+            store.append(sid, "job", "runner_ready", {"transcript": {"path": "missing.jsonl"}})
+        elif evidence == "startup-receipts":
+            store.append(sid, "job", "runner_ready", {})
+            store.append(sid, "job", "runner_stopped", {})
+    args = _applied(instance, command, "backup.sqlite3")
+    if evidence in (None, "startup-receipts"):
+        report = run(args)
+        assert report.archived_checked == report.legacy_segments == report.pi_slices == 0
+    else:
+        with pytest.raises(ValueError, match="native Pi transcript evidence exists without a registered Pi slice"):
+            run(args)
+    assert lifecycle.path.read_bytes() == original
+    assert not (root / "legacy-transcripts").exists()
 
 
 @pytest.mark.parametrize("receipt", ["sqlite", "archive", "lifecycle"])

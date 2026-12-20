@@ -129,18 +129,37 @@ def _source_files(roots: list[Path], sid: str) -> tuple[set[Path], Journal | Non
     return paths, Journal.read(journals[0], sid) if journals else None
 
 
-def _db_sources(q: Queries, sid: str) -> tuple[list[Source], list[tuple[int, str]], bool]:
-    sources, changes = [], []
-    native_receipt = False
+def _has_pi_log(paths: set[Path]) -> bool:
+    for path in sorted(paths):
+        directory = path / "pi-session"
+        # Enumerate exactly; an unreadable or redirected directory isn't proof
+        # of an empty startup. Even an empty *.jsonl leaves the slice ambiguous.
+        if _maybe(directory) and any(entry.name.endswith(".jsonl") for entry in _dir(directory).iterdir()):
+            return True
+    return False
+
+
+@dataclass
+class _DatabaseSources:
+    sources: list[Source] = field(default_factory=list)
+    changes: list[tuple[int, str]] = field(default_factory=list)
+    native_receipt: bool = False
+    has_transcript_rows: bool = False
+
+
+def _db_sources(q: Queries, sid: str) -> _DatabaseSources:
+    result = _DatabaseSources()
     for row in q.transcript_cleanup_events(
         session_id=sid, kinds=json.dumps(sorted(BODY_KINDS | SPAM_KINDS | RECEIPTS))
     ):
         event = json.loads(row.body)
         if not isinstance(event, dict) or event.get("type") != row.kind:
             raise ValueError(f"event {row.seq} does not match SQLite kind {row.kind}")
-        native_receipt |= declares_native_transcript(event)
+        result.native_receipt |= declares_native_transcript(event)
         if row.kind in RECEIPTS:
             continue
+        # A metadata-only transcript row is evidence even when it has no body to export.
+        result.has_transcript_rows = True
         if not source_payload(event):
             continue
         runner_seq = event.get("runner_sequence")
@@ -148,10 +167,12 @@ def _db_sources(q: Queries, sid: str) -> tuple[list[Source], list[tuple[int, str
             raise ValueError(f"event {row.seq} has invalid runner_sequence")
         if not isinstance(event.get("recorded_at", row.created_at), str):
             raise TypeError(f"event {row.seq} has invalid timestamp")
-        sources.append(Source({**event, "recorded_at": event.get("recorded_at", row.created_at)}, row.seq, runner_seq))
+        result.sources.append(
+            Source({**event, "recorded_at": event.get("recorded_at", row.created_at)}, row.seq, runner_seq)
+        )
         if row.kind not in SPAM_KINDS:
-            changes.append((row.seq, encoded(compact(event)).decode()))
-    return sources, changes, native_receipt
+            result.changes.append((row.seq, encoded(compact(event)).decode()))
+    return result
 
 
 def _backup(db: sqlite3.Connection, path: Path) -> None:
@@ -321,22 +342,22 @@ def _process(
         try:
             paths, journal = _source_files(roots, sid)
             owner_paths = paths | {args.instance_root / "driver" / sid}
-            rows, changes, native_db_receipt = _db_sources(q, sid)
+            database = _db_sources(q, sid)
             slices = q.native_transcript_slices(session_ids=json.dumps([sid])).fetchall()
             spam = q.transcript_cleanup_count_spam(session_id=sid).count
-            # Pre-registry runners also saved Pi logs. Only actual registry-era
-            # evidence makes a missing Pi slice ambiguous; never infer a slice
-            # (or touch the Pi log) from an old runner's pi-session directory.
+            has_lifecycle = any(_maybe(path / "lifecycle.jsonl") for path in paths)
+            if not (database.sources or journal is not None or slices or spam or database.native_receipt):
+                # A runner can write lifecycle.jsonl before Pi starts. Check for
+                # metadata-only transcript rows or a Pi log before treating it
+                # as an empty start. Never infer a slice from that Pi log.
+                if not has_lifecycle or not (database.has_transcript_rows or _has_pi_log(paths)):
+                    continue
             native_evidence = (
-                native_db_receipt
-                or (journal is not None and journal.native_receipt)
-                or any(_maybe(path / "lifecycle.jsonl") for path in paths)
+                has_lifecycle or database.native_receipt or (journal is not None and journal.native_receipt)
             )
-            if not (rows or journal or slices or spam or native_evidence):
-                continue
             if reason := _resident(owner_paths, sid):
                 raise ValueError(reason)
-            sources = merge_sources(rows, journal)
+            sources = merge_sources(database.sources, journal)
             if len(slices) > 1:
                 raise ValueError("more than one registered slice for the activation")
             if (not slices or slices[0].harness == "legacy") and native_evidence:
@@ -354,7 +375,7 @@ def _process(
                 journal.recheck()
                 journal.sources.clear()  # Do not retain bodies across the instance-wide pass.
             report.archived_checked += 1
-            report.transcript_rows_to_slim += len(changes)
+            report.transcript_rows_to_slim += len(database.changes)
             report.spam_rows_to_delete += spam
             if args.command != "purge-db":
                 continue
@@ -366,7 +387,7 @@ def _process(
                     report.journal_bytes_to_reclaim += journal.stamp[2]
                     reclaim.append((journal, owner_paths, sid))
             if args.apply:
-                for seq, body in changes:
+                for seq, body in database.changes:
                     q.transcript_cleanup_update(seq=seq, body=body)
                 if spam:
                     q.transcript_cleanup_delete_spam(session_id=sid)

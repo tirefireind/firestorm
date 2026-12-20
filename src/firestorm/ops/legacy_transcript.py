@@ -594,6 +594,10 @@ def verify_native(store: TranscriptStore, start: int, end: int, sources: list[So
     used: Counter[tuple[str, bytes]] = Counter()
     for source in sources:
         kind = source.event["type"]
+        # Queue snapshots are RPC UI state, not Pi session entries. Keep their
+        # payload in legacy exports, but don't require native proof for it.
+        if kind == "queue_update":
+            continue
         # These historical runner copies are snapshots, not committed entries.
         # agent_end can even echo messages from an earlier activation's slice.
         # Retain them in legacy exports, but do not require them of native Pi.
