@@ -122,7 +122,7 @@ from firestorm.watch.duty_records import read as read_prime_duty
 from firestorm.watch.review_subjects import review_subjects
 from firestorm.watch.telemetry import read_telemetry
 from firestorm.watch.web import watch_routes
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 from tfi_livery.statics import app as livery_statics
 
 _LOG = logging.getLogger(__name__)
@@ -138,7 +138,7 @@ class Runtime:
         if self.owner_question_ttl < 1:
             raise ValueError("FIRESTORM_OWNER_QUESTION_TTL_SECONDS must be positive")
         self.ci_diagnostics = RunnerDiagnostics.from_environment(os.environ)
-        self.workflow = OrchestrationWorkflow()
+        self.workflow = SavedGraph()
         self.workflow.load()
         workspace_root = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY", Path.cwd()))
         state_path = Path(os.environ.get("FIRESTORM_STATE", ".tmp/firestorm-prototype-v6/state.sqlite3"))
@@ -2172,7 +2172,7 @@ async def effectiveness_json(request: Request) -> JSONResponse:
     return JSONResponse(report)
 
 
-def _workflow_metrics(workflow: OrchestrationWorkflow, job_id: str) -> dict[str, Any]:
+def _workflow_metrics(workflow: SavedGraph, job_id: str) -> dict[str, Any]:
     status = read_watch_status(runtime.driver_path, job_id) if runtime.driver_path else None
     running = sum(case["state"] == "running" for case in status["cases"] + status["repairs"]) if status else 0
     return {
@@ -2230,15 +2230,15 @@ async def job_settings_view(request: Request) -> HTMLResponse:
     consultation = runtime.store.consultation(job_id)
     drawn = _self_graph(job_id)
     objective, sources = job["title"], {}
-    workflow_svg = drawn["svg"] if drawn else None
-    workflow_svg_tall = drawn.get("svg_tall") if drawn else None
+    graph_svg = drawn["svg"] if drawn else None
+    graph_svg_tall = drawn.get("svg_tall") if drawn else None
     row = runtime.store.storm_configuration(job_id)
     if row and drawn:
         config = job_settings(runtime.store, job_id, instance_root=_instance())
         objective = config.goal or job["title"]
         sources = {row["source_name"]: {"kind": config.kind, "settings": config}}
     elif graph_bundle := runtime.store.current_graph_bundle(job_id):
-        workflow = OrchestrationWorkflow()
+        workflow = SavedGraph()
         workflow.load(source=graph_bundle["source"], personas=graph_bundle["personas"])
         overrides = runtime.store.tunable_overrides(job_id)
         for entry in workflow.sources.values():
@@ -2247,7 +2247,7 @@ async def job_settings_view(request: Request) -> HTMLResponse:
             )
         objective, sources = workflow.objective, workflow.sources
         if not drawn:
-            workflow_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
+            graph_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
     dynamic = _job_params(job_id)
     unrestricted_model = any(
         state["schema"] and state["schema"]["kind"] == "model" and state["schema"]["allowed"] is None
@@ -2263,8 +2263,8 @@ async def job_settings_view(request: Request) -> HTMLResponse:
         consultation_url=runtime.store.session_url(job_id, consultation["session_id"], consultation["id"])
         if consultation
         else None,
-        workflow_svg=workflow_svg,
-        workflow_svg_tall=workflow_svg_tall,
+        graph_svg=graph_svg,
+        graph_svg_tall=graph_svg_tall,
         dynamic_params=dynamic,
         effort_levels=params.EFFORTS,
         model_catalog=await runtime.pi_models.available() if unrestricted_model else [],
@@ -2318,14 +2318,14 @@ async def workflow_view(request: Request) -> HTMLResponse:
     if not job:
         return HTMLResponse("Job not found", status_code=404)
     drawn = _self_graph(job_id)
-    workflow_svg = None
+    graph_svg = None
     if drawn is None:
         current = runtime.store.current_graph_bundle(job_id)
         if current is not None:
-            workflow = OrchestrationWorkflow()
+            workflow = SavedGraph()
             workflow.load(source=current["source"], personas=current["personas"])
-            workflow_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
-    return render("workflow.html", job=job, self_graph=drawn, workflow_svg=workflow_svg, **_storm_sidebar(job_id))
+            graph_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
+    return render("workflow.html", job=job, self_graph=drawn, graph_svg=graph_svg, **_storm_sidebar(job_id))
 
 
 def _instance_status() -> dict[str, Any]:

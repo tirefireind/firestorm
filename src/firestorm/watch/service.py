@@ -95,7 +95,7 @@ from firestorm.watch.review_sweep import SWEEP, ReviewSweep
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 
 #: What drives each kind of source.
 WORK = {REVIEW: Reviewing, MEND: Mending, LEDGER: Mending, CHIT: Frontier, SUPERVISE: Supervising}
@@ -128,7 +128,7 @@ class Bound:
 
     graph_revision: int
     persona_revisions: dict[str, int]
-    workflow: OrchestrationWorkflow | None
+    workflow: SavedGraph | None
     config: WatchConfig
     templates: dict[str, jinja2.Template]
     inputs: dict[str, tuple[str, ...]]
@@ -364,7 +364,7 @@ class WatchService:
             sources = dict(defaults["templates"])
             inputs = {role: tuple(names) for role, names in defaults["inputs"].items()}
         else:
-            workflow = OrchestrationWorkflow()
+            workflow = SavedGraph()
             workflow.load(source=definition["source"], personas=definition["personas"])
             if len(workflow.sources) != 1:
                 raise ValueError("a watched job's workflow declares exactly one source")

@@ -17,7 +17,7 @@ import json
 from firestorm.bundles.personas import default_persona
 from firestorm.store import Store
 from firestorm.watch.commands import _default_supervisor_defaults
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 
 #: The inputs each packaged persona template reads, by the kind of work it is given.
 REVIEW_INPUTS = (
@@ -209,7 +209,7 @@ def seed_graph_job(
 ) -> int:
     """Write `source` as the job's first graph revision, with a default persona for each of its
     roles, and `configured_source`, when given, as its second. Returns its current graph revision."""
-    workflow = OrchestrationWorkflow()
+    workflow = SavedGraph()
     workflow.load(source=source)
     with store.q.transaction(mode="IMMEDIATE") as tx:
         if store.job(job_id):

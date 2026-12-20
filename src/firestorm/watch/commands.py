@@ -211,12 +211,12 @@ def job_template(store: Any, job_id: str) -> str | None:
 
 def job_settings(store: Any, job_id: str, *, instance_root: Path | None = None) -> WatchConfig:
     """Effective settings, combining an applied target with its saved operator controls."""
-    from firestorm.workflow import OrchestrationWorkflow  # noqa: PLC0415 -- workflow imports this package
+    from firestorm.workflow import SavedGraph  # noqa: PLC0415 -- workflow imports this package
 
     conversation = store.conversation_configuration(job_id)
     row = conversation or store.storm_configuration(job_id)
     if row is None and (bundle := store.current_graph_bundle(job_id)):
-        workflow = OrchestrationWorkflow()
+        workflow = SavedGraph()
         workflow.load(source=bundle["source"], personas=bundle["personas"])
         [row] = workflow.sources.values()
     overrides = store.tunable_overrides(job_id) if instance_root and not conversation else {}

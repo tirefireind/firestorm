@@ -20,7 +20,7 @@ from firestorm.driver.main import _config, _source_jobs
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.config import resolve_credential, validate_source
-from firestorm.workflow import OrchestrationWorkflow
+from firestorm.workflow import SavedGraph
 
 OPTIONS = {
     "forge": "https://forge",
@@ -50,8 +50,8 @@ GRAPHS = {
 }
 
 
-def load(source: str) -> OrchestrationWorkflow:
-    workflow = OrchestrationWorkflow()
+def load(source: str) -> SavedGraph:
+    workflow = SavedGraph()
     workflow.load(source=source)
     return workflow
 
@@ -237,7 +237,7 @@ def test_saved_actor_bundle_keeps_its_payload_and_revision(tmp_path: Path) -> No
         assert bundle["revision"] == 2
         assert bundle["persona_refs"] == {"critic": 3}
         assert bundle["personas"]["critic"]["revision"] == 3
-        workflow = OrchestrationWorkflow()
+        workflow = SavedGraph()
         workflow.load(source=bundle["source"], personas=bundle["personas"])
         assert workflow.actors == {"critic": saved_config}
         assert workflow.templates == {"critic": saved_prompt}

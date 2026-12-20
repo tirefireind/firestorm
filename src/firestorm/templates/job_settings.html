@@ -6,10 +6,10 @@
 {% block main %}
 {#- Only what this storm has: its tunable parameters, its execution graph. Nothing to set says so once. -#}
 {% if dynamic_params %}{% include "job_params.html" %}{% endif %}
-{% if workflow_svg or sources %}<section class="settings-section graph-panel"><h2>Execution graph</h2>{% if sources %}<p>Objective: {{ objective }}. Work comes from {% for name, entry in sources|dictsort %}<code>{{ name }}</code> ({{ entry['kind'] }}, {{ entry['settings'].repo }}, every {{ entry['settings'].interval_seconds }} s, {% if entry['settings'].role %}{{ entry['settings'].slots }} slots{% else %}starts no agent{% endif %}){% if not loop.last %}, {% endif %}{% endfor %}. What a source polls, with which credential and under what policy is its <code>source(...)</code> declaration in the graph Starlark, and nowhere else.</p>{% endif %}
-{% if workflow_svg %}{{ drawing.graph(workflow_svg, workflow_svg_tall) }}{% endif %}
+{% if graph_svg or sources %}<section class="settings-section graph-panel"><h2>Execution graph</h2>{% if sources %}<p>Objective: {{ objective }}. Work comes from {% for name, entry in sources|dictsort %}<code>{{ name }}</code> ({{ entry['kind'] }}, {{ entry['settings'].repo }}, every {{ entry['settings'].interval_seconds }} s, {% if entry['settings'].role %}{{ entry['settings'].slots }} slots{% else %}starts no agent{% endif %}){% if not loop.last %}, {% endif %}{% endfor %}. What a source polls, with which credential and under what policy is its <code>source(...)</code> declaration in the graph Starlark, and nowhere else.</p>{% endif %}
+{% if graph_svg %}{{ drawing.graph(graph_svg, graph_svg_tall) }}{% endif %}
 </section>{% endif %}
-{% if not dynamic_params and not workflow_svg and not sources %}<p class="muted">Nothing to set for this storm.</p>{% endif %}
+{% if not dynamic_params and not graph_svg and not sources %}<p class="muted">Nothing to set for this storm.</p>{% endif %}
 <p class="settings-links"><a href="/jobs/{{ job['id']|urlencode }}/workflow">{{ 'Applied workflow' if self_graph else 'Storm graph' }} →</a>{% if sources %} · <a href="/watches/{{ job['id']|urlencode }}">whose turn →</a>{% endif %}</p>
 {% if consultation %}
 <section class="plain-section needs-you">
