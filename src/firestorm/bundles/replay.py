@@ -29,7 +29,6 @@ from firestorm._watch_queries import Queries
 from firestorm.bundles.binding import (
     CATCH_UP_V2,
     adapter,
-    applied_chart,
     bundle_targets,
     review_turn_slot,
     target_scope,
@@ -40,10 +39,10 @@ from firestorm.bundles.continuation_replay import (
     recorded_review_refusal,
     replay_review_intent,
 )
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import AMBIENT, SupervisorFollow, conflict_phase
-from firestorm.bundles.manifest import Bundle, build_stormfile, bundle_loader
+from firestorm.bundles.manifest import Bundle, build_stormfile
 from firestorm.bundles.repair import RepairPolicy, choose_offer, pinned_bundle
-from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.connections import read_only
 from firestorm.plugins.forgejo import ForgejoPulls
 from firestorm.projects import describe
@@ -134,7 +133,7 @@ def _decisions(
     by_target: dict[_DecisionKey, _Decision] = {}
     repair_targets: set[tuple[tuple[str, str] | None, str]] = set()
     compiled: dict[str, StateChart] = {}
-    graph_loader = bundle_loader(bundle)
+    rules = PinnedRules(bundle)
     for name, target in targets.items():
         decisions = dict(target.get("decisions", {}))
         capability = adapter(target)
@@ -168,12 +167,12 @@ def _decisions(
             kind = reference.get("kind")
             mend_turn = slot == "turn" and (scope, name) in repair_targets
             if not mend_turn and kind != "machine_ref" and not (
-                kind == "graph_ref" and RuleGraph(reference, graph_loader).decision
+                kind == "graph_ref" and rules.native.graph(reference).decision
             ):
                 continue
             key = json.dumps(reference, sort_keys=True)
             if key not in compiled:
-                compiled[key] = applied_chart(bundle, reference)
+                compiled[key] = rules.decision(reference)
             by_target[scope, name, slot] = compiled[key]
         turn = by_target.get((scope, name, "turn"))
         if (scope, name) in repair_targets:

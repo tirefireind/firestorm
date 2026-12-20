@@ -17,6 +17,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
@@ -570,6 +571,16 @@ def read(directory: Path, *, allow_missing_layers: bool = False) -> Bundle:
         problems.append(f"the manifest is {bundle.manifest_id}, not the {claimed} it claims")
     if problems:
         raise BundleError(problems)
+    return bundle
+
+
+def read_pin(instance: Path, manifest_id: str, *, inspection: bool = False) -> Bundle:
+    """Read an applied or recorded revision, never a replacement installed under the same path."""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_id):
+        raise BundleError(["invalid bundle manifest id"])
+    bundle = read(instance / "bundles" / manifest_id.removeprefix("sha256:"), allow_missing_layers=inspection)
+    if bundle.manifest_id != manifest_id:
+        raise BundleError(["pinned bundle does not match its recorded revision"])
     return bundle
 
 

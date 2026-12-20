@@ -35,7 +35,7 @@ def open_chart(tmp_path):
         return applied_chart(
             bundle,
             {
-                "kind": "machine_ref",
+                "kind": "graph_ref",
                 "label": scope.label,
                 "name": "review_turn",
             },

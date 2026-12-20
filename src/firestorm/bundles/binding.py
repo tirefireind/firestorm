@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles import params
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, BundleError, read
-from firestorm.bundles.stormfile import PRELUDE, function_parts
 from firestorm.plugins.saved import actor_paths, source_sessions, target_binding
 from firestorm.plugins.saved import adapter as adapter
 from firestorm.statechart import StateChart
@@ -762,16 +762,7 @@ def standing_job_settings(
 
 def applied_chart(bundle: Bundle, reference: dict[str, str]) -> StateChart:
     """Compile a pinned decision graph or historical machine with its saved libraries."""
-    label, name = function_parts(reference)
-    sources = {key: bundle.layers[layer] for key, layer in bundle.manifest["modules"].items()}
-    return StateChart.from_source(
-        sources[label],
-        name,
-        filename=label,
-        modules=sources,
-        prelude=bundle.layers[bundle.manifest["prelude"]] if "prelude" in bundle.manifest else PRELUDE,
-        chart_prelude=bundle.layers[bundle.manifest["machine_prelude"]] if "machine_prelude" in bundle.manifest else None,
-    )
+    return PinnedRules(bundle).decision(reference)
 
 
 def review_turn_slot(phase: str, turn: StateChart | None, baseline: StateChart | None) -> str:

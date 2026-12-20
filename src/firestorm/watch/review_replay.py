@@ -14,7 +14,7 @@ from starlark import StarlarkError
 from firestorm import storms
 from firestorm.bundles.binding import applied_chart, review_turn_slot, target_scope
 from firestorm.bundles.repair import pinned_bundle
-from firestorm.bundles.runtime import FlowError
+from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest, Review
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.statechart import StateChart
@@ -99,14 +99,14 @@ def _path(
                 or result.get("_exit") != "active"
                 or result.get("dispatch") is not False
             ):
-                raise FlowError("invalid or repeated integration replay effect")
+                raise RuleError("invalid or repeated integration replay effect")
             request = {"action": action}
             if action == "replay":
                 request["carry_approval"] = result.get("carry_approval") is True
                 if publication:
                     return request
             if publication and action not in READS:
-                raise FlowError(f"integration replay publication cannot perform {action!r}")
+                raise RuleError(f"integration replay publication cannot perform {action!r}")
             if action == "route_conflict":
                 request["approval"] = result.get("approval")
             if action == "notify":
@@ -115,7 +115,7 @@ def _path(
                 request["code"] = result.get("code")
             try:
                 receipt = perform(request)
-            except FlowError:
+            except RuleError:
                 receipt = {"outcome": "invalid"}
             steps.append(
                 {"request": request, "receipt": receipt, "reason": result.get("reason"), "path": result["path"]}
@@ -141,7 +141,7 @@ def _path(
                 return {"action": "stop", "cause": "repair_queued"}
     except MissingReplayEvidence:
         raise
-    except (FlowError, StarlarkError, ValueError):
+    except (RuleError, StarlarkError, ValueError):
         return {"action": "stop", "cause": "policy_refused"}
 
 
@@ -443,7 +443,7 @@ class ReplaySweep:
                         or request["code"] != expected
                         or not (phase == "needs_update" and shared or got_conflict() and selected_approval())
                     ):
-                        raise FlowError("blocker does not match observed branch or owner evidence")
+                        raise RuleError("blocker does not match observed branch or owner evidence")
                     watch._record_rebase_blocker(pr, shared=shared, owner=self.owner, now=self.now)
                     receipt = {"outcome": "recorded"}
                 case _:
@@ -472,7 +472,7 @@ class ReplaySweep:
                 return {"outcome": "refused", "detail": "shared head or managed restack"}
             selected = effects.get("observe_approval")
             if selected is None or selected["outcome"] != "observed":
-                raise FlowError("integration replay requires CI and review evidence at the selecting head")
+                raise RuleError("integration replay requires CI and review evidence at the selecting head")
             receipt = {}
 
             def reauthorize(live: PullRequest, opened: list[PullRequest]) -> Callable[[], None]:
@@ -635,7 +635,7 @@ def conflict_pickup_refusal(
                     {"outcome": "witness_unavailable"},
                 )
             case _:
-                raise FlowError("effect is not available at owner pickup")
+                raise RuleError("effect is not available at owner pickup")
 
     steps: list[dict] = []
     outcome = _path(chart, facts, perform, steps, pickup=True)

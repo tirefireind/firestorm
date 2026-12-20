@@ -15,9 +15,9 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from firestorm.bundles.manifest import Bundle
+from firestorm.bundles.manifest import Bundle, read_pin
 from firestorm.bundles.reconcile import project_clone_id, read_reconcile_state
-from firestorm.bundles.webhooks import WebhookBinding, find_webhook, read_pinned_bundle
+from firestorm.bundles.webhooks import WebhookBinding, find_webhook
 from firestorm.watch import commands
 from firestorm.watch.config import resolve_credential
 
@@ -53,7 +53,7 @@ def _reconciled_bundle(instance: Path, project: dict[str, Any]) -> Bundle | None
         or not isinstance(manifest_id := state.get("manifest_id"), str)
     ):
         return None
-    return read_pinned_bundle(instance, manifest_id)
+    return read_pin(instance, manifest_id)
 
 
 async def receive(request: Request, store: Store, instance: Path | None) -> JSONResponse:

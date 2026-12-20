@@ -26,7 +26,7 @@ def captured():
 
 @pytest.fixture
 def open_chart(tmp_path):
-    def open_pin(entry, name, *, kind="machine_ref"):
+    def open_pin(entry, name, *, kind):
         # Read back the bundle just as a restarting host would. No checkout
         # lookup is needed after storm_test has captured the shipped sources.
         bundle = read(write(entry.bundle, tmp_path / "pins"))
@@ -37,7 +37,7 @@ def open_chart(tmp_path):
 
 @pytest.fixture
 def mend(open_chart):
-    return open_chart(scope, "mend_turn")
+    return open_chart(scope, "mend_turn", kind="graph_ref")
 
 
 def snapshots(patches):
@@ -254,8 +254,8 @@ def test_catch_up_observes_publication_and_routes_result(captured, open_chart, c
 
 
 def test_same_integration_conflict_can_route_repair_or_return_to_review(open_chart):
-    stock = open_chart(assess_integration, "auto_rebase_v1")
-    alternate = open_chart(no_repair, "replay_without_repair")
+    stock = open_chart(assess_integration, "auto_rebase_v1", kind="graph_ref")
+    alternate = open_chart(no_repair, "replay_without_repair", kind="machine_ref")
     pull = {
         "pr": 1192,
         "head_sha": HEAD,

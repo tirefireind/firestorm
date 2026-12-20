@@ -1,6 +1,6 @@
 # Pinned flow scenario logs
 
-This test-only package drives one pinned `FlowHost` without running any actors or
+This test-only package drives a pinned coroutine evaluator without running any actors or
 publishing anything. Keep the input log and expected effect steps in separate
 lists; expected effects never enter the evaluator.
 
@@ -12,9 +12,9 @@ Each input row is a map:
 | `clock` | `now`: integer Unix seconds | Set `ctx.event["now"]` without using real time. Clock rows before the first facts row seed the clock without starting the flow. |
 | `reply` | `key`: string, `result`: value | Settle a previously offered actor future exactly once, with the supplied result. |
 
-Open a host from an applied Stormfile or use `storm_flow(imported_function)`
+Bind `HistoricalRules.replay` to the saved implementation reference from an applied Stormfile or use `storm_flow(imported_function)`
 under [`storm_test`](../README.md). Pass the target's attributes and any captured
-resources to `replay(host, inputs, attrs=attrs, resources=resources)`. It yields one ordered
+resources to `replay(evaluate, inputs, attrs=attrs, resources=resources)`. It yields one ordered
 list of effects per input row, even when the list is empty. An actor request is
 new only on its first appearance; a replay that omits a previously declared
 future or changes its request is an error. Completion and publication are
@@ -23,7 +23,7 @@ terminal: subsequent clock and fact rows emit no effects.
 Use `assert_effects(replay(...), expected_steps)` to report the first differing
 input row and effect. Request and effect comparisons use canonical JSON: map
 key order is irrelevant, but `false` and `0` are distinct. For a restart, open
-a fresh host from the same bundle and feed the saved input prefix before the
+a fresh evaluator from the same bundle and feed the saved input prefix before the
 new rows. Compare the entire replay to the same expectations, or consume the
 prefix and compare only the suffix. Never feed earlier plans or effects into
 replay. For an alternate policy, use the same input log with a separate set of
@@ -31,7 +31,7 @@ expectations. Comparing it to the original expectations can also locate its
 first changed effect.
 
 Time and facts are explicit scenario inputs, not a simulated scheduler.
-`FlowHost` still evaluates the bundled Starlark and enforces its contract.
+The historical runtime still evaluates the bundled Starlark and enforces its contract.
 The harness does not manufacture replies, apply retry or deadline policy, or
 stand in for production integration or authorization checks. See
 `test_scenario_log.py` for a multi-step example using a real bundle rebuilt from

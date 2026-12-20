@@ -30,7 +30,7 @@ from firestorm.app import Runtime
 from firestorm.bundles.manifest import digest
 from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
-from firestorm.bundles.runtime import FlowError
+from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.agent import session_allows
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.watch import commands
@@ -508,7 +508,7 @@ def decide(phase, facts):
         error, message = (
             (ValueError, "must reference an observed review")
             if phase == "verdicts_at_head"
-            else (FlowError, f"invalid {phase} intent")
+            else (RuleError, f"invalid {phase} intent")
         )
         with pytest.raises(error, match=message):
             rig.tick(40, watch)

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
 from itertools import zip_longest
 from typing import Any
 
 from firestorm.bundles.manifest import canonical
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 
 Row = dict[str, Any]
 Effects = list[Row]
@@ -16,7 +16,7 @@ _MISSING = object()
 
 
 def replay(
-    host: FlowHost,
+    evaluate: Callable[..., dict[str, Any]],
     log: Iterable[Row],
     *,
     attrs: dict[str, Any],
@@ -59,16 +59,16 @@ def replay(
             continue
 
         try:
-            plan = host.replay(event, attrs, replies, resources=resources)
-        except FlowError as exc:
+            plan = evaluate(event, attrs, replies, resources=resources)
+        except RuleError as exc:
             exc.add_note(f"While applying {where} ({row['kind']}).")
             raise
         actors = plan["actors"]
         for key, previous in seen.items():
             if key not in actors:
-                raise FlowError(f"{where}: flow omitted previously declared actor future {key!r}")
+                raise RuleError(f"{where}: flow omitted previously declared actor future {key!r}")
             if canonical(actors[key]) != canonical(previous):
-                raise FlowError(f"{where}: flow reused actor future {key!r} with a different request")
+                raise RuleError(f"{where}: flow reused actor future {key!r} with a different request")
 
         effects = [
             {"kind": "actor", "key": key, "request": request} for key, request in actors.items() if key not in seen

@@ -5,8 +5,9 @@ from __future__ import annotations
 from functools import cache
 from typing import Any
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 
 OWNER_CI_WAKE = "owner_ci_wake"
@@ -16,8 +17,7 @@ _COMPAT_DIGEST = "sha256:20b2023a87388683b5fa6967d3d6fb543d56d731e72a2f0e600cb0c
 
 class OwnerCIWakePolicy:
     def __init__(self, bundle: Bundle, ref: dict[str, str]) -> None:
-        self.host = FlowHost(bundle)
-        self.ref = ref
+        self._decide = PinnedRules(bundle).policy(ref)
         self.definition = {
             "manifest_id": bundle.manifest_id,
             "ref": ref,
@@ -30,13 +30,13 @@ class OwnerCIWakePolicy:
         if ref is None:
             return compatibility_policy()
         if ref.get("kind") not in {"function", "graph_ref"} or bundle is None:
-            raise FlowError("owner_ci_wake requires a bundled decision")
+            raise RuleError("owner_ci_wake requires a bundled decision")
         return cls(bundle, ref)
 
     def evaluate(self, facts: dict[str, Any]) -> dict[str, Any]:
         try:
-            result = self.host.call(self.ref, facts)
-        except FlowError as exc:
+            result = self._decide(facts)
+        except RuleError as exc:
             return {"intent": None, "reason": str(exc)}
         action = result.get("action") if isinstance(result, dict) else None
         if action not in ("notify", "skip"):
@@ -59,7 +59,7 @@ class OwnerCIWakePolicy:
 def compatibility_policy() -> OwnerCIWakePolicy:
     source = (DEFS / "owner_ci_wake.star").read_text()
     if digest(source) != _COMPAT_DIGEST:
-        raise FlowError("immutable owner CI wake v1 module has changed")
+        raise RuleError("immutable owner CI wake v1 module has changed")
     label = f"{REPOSITORY_DEFS_LABEL}:{_FILENAME}"
     return OwnerCIWakePolicy(
         Bundle({"modules": {label: _COMPAT_DIGEST}}, {_COMPAT_DIGEST: source}),

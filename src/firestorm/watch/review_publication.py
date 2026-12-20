@@ -9,9 +9,9 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, BundleError, digest, read
-from firestorm.bundles.runtime import FlowError as PublicationError
-from firestorm.bundles.runtime import FlowHost
+from firestorm.bundles.runtime import RuleError as PublicationError
 from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 from firestorm.plugins.protocol import Effect, HostAccess
 from firestorm.plugins.registry import PLUGINS
@@ -54,7 +54,9 @@ class PublicationPolicy:
         continuation: ContinuationPolicy | None = None,
     ) -> None:
         self.continuation = continuation
-        self.host = FlowHost(bundle)
+        rules = PinnedRules(bundle)
+        self.evaluate = rules.traced_policy(reference)
+        self.native = rules.native
         self.reference = reference
         self.target = target or {}
         self.revision = bundle.manifest_id
@@ -68,7 +70,7 @@ class PublicationPolicy:
         """Check that a post plan has a host binding, without using live authority."""
         if self.reference.get("kind") == "graph_ref":
             try:
-                return self.host.graph(self.reference).resolve_handoff(trace.path[-1], "post", "post_review")
+                return self.native.graph(self.reference).resolve_handoff(trace.path[-1], "post", "post_review")
             except ValueError as exc:
                 raise PublicationError(str(exc)) from exc
         return PLUGINS.effects["post_review"]
@@ -80,7 +82,7 @@ class PublicationPolicy:
         return lambda access: effect.run(access, forge, **inputs)
 
     def decide(self, phase: str, facts: dict[str, Any]) -> tuple[Any, DecisionTrace]:
-        outcome, path = self.host.evaluate(self.reference, phase, facts)
+        outcome, path = self.evaluate(phase, facts)
         definition = json.dumps(self.definition, sort_keys=True)
         action = phase
         if isinstance(outcome, dict):

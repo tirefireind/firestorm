@@ -9,8 +9,9 @@ from functools import cache, partial
 
 import starlark
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, REPOSITORY_DEFS_LABEL
 from firestorm.plugins.forgejo import VERDICT_STATES, PullRequest, Review
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
@@ -269,9 +270,9 @@ def review_status_baseline() -> tuple[dict, Callable[..., dict]]:
     ref = {"kind": "function", "label": label, "name": "review_status"}
     source = (DEFS / "review_status.star").read_text()
     if digest(source) != layer:
-        raise FlowError("immutable review status v1 module has changed")
+        raise RuleError("immutable review status v1 module has changed")
     bundle = Bundle({"modules": {label: layer}}, {layer: source})
-    return {"ref": ref, "layer": layer}, partial(FlowHost(bundle).call, ref)
+    return {"ref": ref, "layer": layer}, PinnedRules(bundle).policy(ref)
 
 
 def evaluate_review_status(

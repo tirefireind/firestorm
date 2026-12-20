@@ -16,11 +16,11 @@ from uuid import uuid4
 import jinja2
 
 from firestorm.bundles.binding import actor_settings, apply_param_values
-from firestorm.bundles.manifest import Bundle, BundleError, read
+from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.manifest import Bundle, BundleError, read_pin
 from firestorm.bundles.prompt_fragments import packaged_fragments
 from firestorm.bundles.review_report import ACCEPTANCE_ACTOR, validate_acceptance_report
-from firestorm.bundles.runtime import FlowError as RuleError
-from firestorm.bundles.runtime import FlowHost, actor_requests, record
+from firestorm.bundles.runtime import RuleError, actor_requests, is_graph, record
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
 from firestorm.pr_events import revision
@@ -85,10 +85,11 @@ def _declared_actors(value: Any) -> Iterator[dict[str, Any]]:
 
 
 @dataclass(frozen=True)
-class ReviewFlow:
+class ReviewRule:
     bundle: Bundle
     target: dict[str, Any]
-    host: FlowHost
+    rules: PinnedRules
+    implementation: dict[str, str] | str
 
     @property
     def attrs(self) -> dict[str, Any]:
@@ -96,8 +97,8 @@ class ReviewFlow:
 
     def identity(self, pr: PullRequest) -> tuple[str, str | None]:
         item = record(**_pull_input(pr))
-        key = self.host.call(self.target["key"], item) if self.target.get("key") else f"{pr.number}@{pr.head_sha}"
-        group = self.host.call(self.target["supersedes"], item) if self.target.get("supersedes") else None
+        key = self.rules.policy(self.target["key"])(item) if self.target.get("key") else f"{pr.number}@{pr.head_sha}"
+        group = self.rules.policy(self.target["supersedes"])(item) if self.target.get("supersedes") else None
         if not isinstance(key, str) or not key.strip() or len(key) > 512:
             raise RuleError("a flow key must return a nonempty string up to 512 characters")
         if group is not None and (not isinstance(group, str) or not group.strip() or len(group) > 512):
@@ -112,25 +113,29 @@ class ReviewFlow:
         if not isinstance(specs, dict):
             return {}
         ctx = record(attr=record(**self.attrs), item=record(**_pull_input(pr)), name=self.target["name"])
-        return {name: self.host.call(spec, ctx) for name, spec in specs.items()}
+        return {name: self.rules.policy(spec)(ctx) for name, spec in specs.items()}
+
+    @property
+    def legacy_options(self) -> bool:
+        return isinstance(self.implementation, str)
 
     def replay_attrs(self) -> dict[str, Any]:
-        return (self.attrs.get("workflow_options") or {}) if self.host.legacy else self.attrs
+        return (self.attrs.get("workflow_options") or {}) if self.legacy_options else self.attrs
 
     def plan(self, event: dict[str, Any], settled: dict[str, Any]) -> dict[str, Any]:
-        ref = self.host.implementation
-        if not isinstance(ref, dict) or ref.get("kind") != "graph_ref":
-            return self.host.replay(event, self.replay_attrs(), settled, resources=event.get("resources"))
+        ref = self.implementation
+        if not is_graph(ref):
+            return self.rules.history.replay(ref, event, self.replay_attrs(), settled, resources=event.get("resources"))
 
         # The roster and patch come from the admission pin. The host, not the graph,
         # owns the durable wait and only supplies results for the offered futures.
         roster = self.attrs.get("workflow_options") or record(reviewers=[])
         args = (event["change"]["patch"], roster)
-        offered, path = self.host.evaluate(ref, "offer", *args, {})
+        offered, path = self.rules.native.evaluate(ref, "offer", *args, {})
         if not isinstance(offered, list):
             raise RuleError("a pull workflow offer must return a list of actor requests")
         actors = {}
-        graph = self.host.graph(ref)
+        graph = self.rules.native.graph(ref)
 
         def effect_inputs(node: str, effect: str) -> set[str]:
             try:
@@ -155,7 +160,7 @@ class ReviewFlow:
             "suspended": bool(actors.keys() - settled.keys()),
         }
         if not plan["suspended"]:
-            publication, path = self.host.evaluate(ref, "aggregate", *args, {key: settled[key] for key in actors})
+            publication, path = self.rules.native.evaluate(ref, "aggregate", *args, {key: settled[key] for key in actors})
             # This binds even record-only settlement to the publication runner; it grants no forge write.
             fields = effect_inputs(path[-1], "post")
             if (
@@ -177,19 +182,16 @@ class ReviewFlow:
 class ReviewWorkflow:
     def __init__(self, review: Any) -> None:
         self.review = review
-        self._prepared: ReviewFlow | None = None
+        self._prepared: ReviewRule | None = None
         self._base_checks: OrderedDict[tuple, bool] = OrderedDict()
 
-    def _load(self, manifest_id: str) -> ReviewFlow:
+    def _load(self, manifest_id: str) -> ReviewRule:
         if self._prepared is not None and self._prepared.bundle.manifest_id == manifest_id:
             return self._prepared
-        path = self.review.service.instance_root / "bundles" / manifest_id.removeprefix("sha256:")
         try:
-            bundle = read(path)
+            bundle = read_pin(self.review.service.instance_root, manifest_id)
         except (BundleError, OSError) as exc:
             raise RuleError(f"cannot load the pinned flow bundle {manifest_id}: {exc}") from exc
-        if bundle.manifest_id != manifest_id:
-            raise RuleError("pinned flow bundle does not match its recorded revision")
         name = self.review.config.id
         target = next(
             (flow for flowset in bundle.manifest["flowsets"] for flow in flowset["flows"] if flow["name"] == name),
@@ -198,10 +200,10 @@ class ReviewWorkflow:
         implementation = target and (target["attr"].get("workflow") or target.get("implementation"))
         if not implementation:
             raise RuleError(f"bundle {manifest_id} does not declare a pull flow for {name}")
-        self._prepared = ReviewFlow(bundle, target, FlowHost(bundle, implementation))
+        self._prepared = ReviewRule(bundle, target, PinnedRules(bundle, manifest_id), implementation)
         return self._prepared
 
-    def _pinned_flow(self, manifest_id: str, values: dict[str, Any]) -> ReviewFlow:
+    def _pinned_flow(self, manifest_id: str, values: dict[str, Any]) -> ReviewRule:
         """Replay against the immutable definition and the effective values saved at admission."""
         flow = self._load(manifest_id)
         if not values:
@@ -542,7 +544,7 @@ class ReviewWorkflow:
             binding = self._pinned_flow(manifest_id, values)
             key, group = binding.identity(pr)
             resources = binding.resources(pr)
-            legacy = binding.host.legacy
+            legacy = binding.legacy_options
             pinned_directions = review._storm_instructions(pr, bundle=binding.bundle)
             if acceptance_required:
                 assignment = review.acceptance_assignment(pr)
@@ -694,7 +696,7 @@ class ReviewWorkflow:
                     row
                     and row.request_hash != fingerprint
                     and not (
-                        binding.host.legacy
+                        binding.legacy_options
                         and row.request_hash == _digest({name: request[name] for name in ("actor", "inputs")})
                     )
                 ):
@@ -761,7 +763,7 @@ class ReviewWorkflow:
                 publication,
                 now,
                 sign=binding.attrs.get("sign"),
-                legacy=binding.host.legacy,
+                legacy=binding.legacy_options,
                 # Pinned attrs also cover runs persisted before the effective execution guard was recorded.
                 dry_run=bool(event.get("dry_run") or binding.attrs.get("dry_run")),
                 policy=bind_publication(binding.bundle, binding.target),
@@ -799,7 +801,7 @@ class ReviewWorkflow:
         request: dict[str, Any],
         expires_at: datetime,
         fingerprint: str,
-        binding: ReviewFlow,
+        binding: ReviewRule,
         args: tuple[Any, ...],
         event: dict[str, Any],
     ) -> Request:

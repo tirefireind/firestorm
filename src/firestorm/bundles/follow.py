@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from typing import Any
 
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest
-from firestorm.bundles.runtime import FlowHost, record
+from firestorm.bundles.runtime import record
 from firestorm.bundles.stormfile import DEFS, PRELUDE
 from firestorm.statechart import DecisionTrace
 
@@ -28,8 +29,8 @@ class _Pin:
     manifest_id: str | None
 
     @cached_property
-    def host(self) -> FlowHost:
-        return FlowHost(self.bundle)
+    def rules(self) -> PinnedRules:
+        return PinnedRules(self.bundle)
 
 
 @lru_cache(maxsize=1)
@@ -128,18 +129,18 @@ class SupervisorFollow:
             pin = packaged or self.applied
             if pin is None:
                 raise ValueError("a pinned follow decision requires a bundle")
-            host = pin.host
+            rules = pin.rules
             receipt = {
                 "policy": {
                     "manifest_id": pin.manifest_id,
                     "ref": ref,
-                    "layer": host.modules[ref["label"]],
+                    "layer": pin.bundle.manifest["modules"][ref["label"]],
                 },
                 "facts": fields,
             }
             if ref["kind"] == "graph_ref":
                 args = (follow_stage, fields) if follow_stage is not None else (fields,)
-                result, path = host.evaluate(ref, *args)
+                result, path = rules.traced_policy(ref)(*args)
                 receipt["path"] = path
                 if follow_stage is not None and follow_stage not in _VALUE_STAGES:
                     if not isinstance(result, dict) or set(result) != {"result", "actions"}:
@@ -151,13 +152,13 @@ class SupervisorFollow:
                         or len(set(actions)) != len(actions)
                     ):
                         raise ValueError(f"invalid {follow_stage} handoff result")
-                    graph = host.graph(ref)
+                    graph = rules.native.graph(ref)
                     effects = ["follow_" + action for action in actions]
                     for action, effect in zip(actions, effects, strict=True):
                         graph.resolve_handoff(path[-1], action, effect)
                     receipt["handoffs"] = effects
             else:
-                result = host.call(ref, record(**fields))
+                result = rules.policy(ref)(record(**fields))
             calls.append(receipt | {"result": result})
             return result
 

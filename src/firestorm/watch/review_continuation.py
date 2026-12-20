@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -10,8 +11,9 @@ from functools import cache, partial
 from typing import TYPE_CHECKING, Any
 
 from firestorm.bundles.binding import target_scope
+from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest
-from firestorm.bundles.runtime import FlowError, FlowHost
+from firestorm.bundles.runtime import RuleError
 from firestorm.bundles.stormfile import DEFS, REPOSITORY_DEFS_LABEL
 from firestorm.plugins.forgejo import ANNOTATIONS
 from firestorm.statechart import DecisionTrace, StateChart
@@ -80,7 +82,7 @@ class StatusPolicy:
         override = None
         if ref is not None:
             assert bundle is not None
-            self.select = partial(FlowHost(bundle).call, ref)
+            self.select = PinnedRules(bundle).policy(ref)
             override = {
                 "manifest_id": bundle.manifest_id,
                 "ref": ref,
@@ -93,26 +95,26 @@ class StatusPolicy:
 
 
 @cache
-def _verdict_baseline() -> tuple[dict, FlowHost]:
+def _verdict_baseline() -> tuple[dict, Callable[..., Any]]:
     filename = "review_verdicts_v1.star"
     layer = "sha256:3c477e9797d3a5a184ea2b3464aa52bb3e4c0bfd8dec6f122be1bd237beea96a"
     label = f"{REPOSITORY_DEFS_LABEL}:{filename}"
     ref = {"kind": "function", "label": label, "name": VERDICTS}
     source = (DEFS / "review_verdicts.star").read_text()
     if digest(source) != layer:
-        raise FlowError("immutable review verdicts v1 module has changed")
-    return {"ref": ref, "layer": layer}, FlowHost(Bundle({"modules": {label: layer}}, {layer: source}))
+        raise RuleError("immutable review verdicts v1 module has changed")
+    bundle = Bundle({"modules": {label: layer}}, {layer: source})
+    return {"ref": ref, "layer": layer}, PinnedRules(bundle).policy(ref)
 
 
 class VerdictPolicy:
     def __init__(self, bundle: Bundle | None = None, ref: dict[str, str] | None = None) -> None:
-        baseline, host = _verdict_baseline()
-        self.baseline = partial(host.call, baseline["ref"])
+        baseline, self.baseline = _verdict_baseline()
         self.select = None
         override = None
         if ref is not None:
             assert bundle is not None
-            self.select = partial(FlowHost(bundle).call, ref)
+            self.select = PinnedRules(bundle).policy(ref)
             override = {
                 "manifest_id": bundle.manifest_id,
                 "ref": ref,
@@ -148,7 +150,7 @@ class ContinuationPolicy:
         status: StatusPolicy | None = None,
         verdicts: VerdictPolicy | None = None,
     ) -> None:
-        self.host = FlowHost(bundle)
+        self.evaluate = PinnedRules(bundle).policy(ref)
         self.status = status or StatusPolicy()
         self.verdicts = verdicts or VerdictPolicy()
         self.definition = {
@@ -176,14 +178,14 @@ class ContinuationPolicy:
         return policy
 
     def decide(self, phase: str, facts: dict[str, Any]) -> Any:
-        return self.host.call(self.definition["ref"], phase, facts)
+        return self.evaluate(phase, facts)
 
 
 @cache
 def compatibility_policy() -> ContinuationPolicy:
     text = (DEFS / "review_continuation.star").read_text()
     if digest(text) != _COMPAT_DIGEST:
-        raise FlowError("immutable review continuation v1 module has changed")
+        raise RuleError("immutable review continuation v1 module has changed")
     bundle = Bundle({"modules": {_REFERENCE["label"]: _COMPAT_DIGEST}}, {_COMPAT_DIGEST: text})
     return ContinuationPolicy(bundle, _REFERENCE)
 
@@ -309,7 +311,7 @@ class Continuation:
         fault = continuation_fault(phase, facts, intent, allowed=allowed)
         self._record(phase, facts, intent, self.policy.definition, refused=bool(fault))
         if fault:
-            raise FlowError(fault)
+            raise RuleError(fault)
         return intent
 
     def _record(

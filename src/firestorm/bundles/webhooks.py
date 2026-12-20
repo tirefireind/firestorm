@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from firestorm.bundles.manifest import Bundle, BundleError, read
+from firestorm.bundles.manifest import Bundle
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, valid_key
 from firestorm.plugins.agent import HOST_ONLY_ENV
@@ -85,15 +84,6 @@ def evaluate_webhook_graph(
         if hint.keys() - {"action"} != set(handoff.signature.inputs):
             raise ValueError(f"a webhook graph returned invalid fields for {action}")
     return plan["completion"], plan["hints"]
-
-
-def read_pinned_bundle(instance: Path, manifest_id: str) -> Bundle:
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_id):
-        raise BundleError(["invalid webhook manifest id"])
-    bundle = read(instance / "bundles" / manifest_id.removeprefix("sha256:"))
-    if bundle.manifest_id != manifest_id:
-        raise BundleError(["webhook manifest id does not match the installed bundle"])
-    return bundle
 
 
 def find_webhook(
