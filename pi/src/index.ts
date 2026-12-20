@@ -338,7 +338,7 @@ export default function (pi: ExtensionAPI) {
 		name: "firestorm_submit_review",
 		label: "Submit pull request review",
 		description: "Submit the result for the assigned pull request head. Supply report for a structured reviewer assignment, or verdict, body, summary and checks for a standalone verdict.",
-		promptSnippet: "Submit one report or verdict for the assigned pull request head, then stop",
+		promptSnippet: "Submit a report or verdict for the assigned head; stop when recorded, or follow any requested refinement and resubmit",
 		parameters: {
 			type: "object",
 			properties: {
@@ -420,8 +420,15 @@ export default function (pi: ExtensionAPI) {
 			}
 			const response = await postBridge(`${baseUrl.replace(/\/$/, "")}/api/agent/pr-review`, token,
 				{ activation_id: activationId, idempotency_key: toolCallId, ...params });
-			const result = await response.json() as { error?: string; command_id?: string; verdict?: string };
+			const result = await response.json() as {
+				error?: string; command_id?: string; verdict?: string; status?: string; refinement?: { instruction: string };
+			};
 			if (!response.ok) throw new Error(result.error ?? `Firestorm returned HTTP ${response.status}`);
+			if (result.status === "refinement_requested") {
+				const instruction = result.refinement?.instruction;
+				if (!instruction) throw new Error("Firestorm requested refinement without instructions");
+				return { content: [{ type: "text", text: instruction }], details: result };
+			}
 			return {
 				content: [{ type: "text", text: params.report
 					? `Report recorded as ${result.command_id} for the workflow.`

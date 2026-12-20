@@ -432,3 +432,48 @@ BEGIN
     DELETE FROM supervisor_assignment_reservation
     WHERE rowid = old.rowid;
 END;
+-- name: migration_0013_review_refinement#
+CREATE TABLE review_refinement (
+    activation_id TEXT NOT NULL,
+    pass_index INTEGER NOT NULL CHECK (pass_index BETWEEN 0 AND 1),
+    job_id TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    uncovered_files_json TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    draft_command_id TEXT NOT NULL UNIQUE,
+    draft_payload_hash TEXT NOT NULL,
+    draft_verdict TEXT NOT NULL,
+    draft_blocking_count INTEGER NOT NULL,
+    draft_body TEXT NOT NULL,
+    final_verdict TEXT,
+    final_blocking_count INTEGER,
+    verdict_changed INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TEXT,
+    PRIMARY KEY (activation_id, pass_index)
+);
+
+-- name: review-refinement-by-command?
+SELECT * FROM review_refinement WHERE draft_command_id = :command_id;
+
+-- name: review-refinements-for-activation
+SELECT * FROM review_refinement WHERE activation_id = :activation_id ORDER BY pass_index;
+
+-- name: insert-review-refinement!
+INSERT INTO review_refinement (
+    activation_id, pass_index, job_id, pr, head_sha, mode, uncovered_files_json, instruction,
+    draft_command_id, draft_payload_hash, draft_verdict, draft_blocking_count, draft_body
+) VALUES (
+    :activation_id, :pass_index, :job_id, :pr, :head_sha, :mode, :uncovered_files_json, :instruction,
+    :draft_command_id, :draft_payload_hash, :draft_verdict, :draft_blocking_count, :draft_body
+);
+
+-- name: complete-review-refinement!
+UPDATE review_refinement
+SET final_verdict = :final_verdict,
+    final_blocking_count = :final_blocking_count,
+    verdict_changed = :verdict_changed,
+    completed_at = CURRENT_TIMESTAMP
+WHERE activation_id = :activation_id AND pass_index = :pass_index AND completed_at IS NULL;

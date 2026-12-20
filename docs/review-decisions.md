@@ -93,3 +93,9 @@ queueing. `firestorm-bundle replay` compares selections without reading the
 forge or queuing anything. A recorded `queued` receipt is not a claim that the
 runner accepted the notice, or that a candidate would have passed the live
 fences.
+
+## Standalone review refinement
+
+Before saving a standalone verdict for publication, the pinned `on_review_draft` decision can ask the same Pi session to make a focused pass. It uses the pinned Git diff, this activation’s recorded `read` calls, and the paths cited in the draft’s blocking findings. The default skips patches of at most 40 production lines in at most one production file. On larger changes it checks uncited files or unexamined paths after a change request, and revisits approvals at 120 changed production lines or two unread production files. The P0/P1 bar does not change.
+
+`refinement_max_passes` defaults to one; set it to zero to turn refinement off, or two to permit a second pass on a change request. Structured reports and `no_verdict` bypass refinement. Drafts are private and retries return the same response; only the final verdict can be posted. If coverage or policy evaluation fails, verdict intake proceeds normally.

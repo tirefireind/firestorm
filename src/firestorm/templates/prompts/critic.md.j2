@@ -102,10 +102,10 @@ Earlier reviews, oldest first:{% for review in reviews %}
 >>>{% else %}
 - none{% endfor %}
 
-Finish by calling `firestorm_submit_review` exactly once with pr {{ pr }} and head_sha {{ head_sha }}:
+Call `firestorm_submit_review` with pr {{ pr }} and head_sha {{ head_sha }}:
 
 - `approve` when there are no blocking findings and the evidence supports the change;
 - `request_changes` for a demonstrated P0 or P1 defect or an unmet repository requirement of that severity;
 - `no_verdict` when essential evidence is unavailable and no blocking finding is established. Say what prevented a verdict.
 
-`body` is the review exactly as it should read on the pull request. Put blocking findings first, one Markdown bullet per finding, starting with `- **P0**` or `- **P1**`, a backticked `path:line`, and a short headline. Indent any continuation with the failure scenario and the correction or acceptance condition under its bullet. Put verification under `### Checks` and any advisory notes under `### Non-blocking`. Do not repeat an earlier finding whose status has not changed. After the tool returns, stop.
+`body` is the review exactly as it should read on the pull request. Put blocking findings first, one Markdown bullet per finding, starting with `- **P0**` or `- **P1**`, a backticked `path:line`, and a short headline. Indent any continuation with the failure scenario and the correction or acceptance condition under its bullet. Put verification under `### Checks` and any advisory notes under `### Non-blocking`. Do not repeat an earlier finding whose status has not changed. Stop when the tool confirms the verdict was recorded. If it requests refinement instead, take the focused pass it describes and submit the complete review again (even if your verdict and findings are unchanged).

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import sqlite3
 from collections.abc import Callable
@@ -32,6 +33,9 @@ from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
 from firestorm.watch.cases import read_agent_audit, read_watch_status
 from firestorm.watch.config import SUPERVISE
+from firestorm.watch.review_refinement import decide_refinement
+
+log = logging.getLogger(__name__)
 
 #: What a supervisor's head may read through `firestorm_look`: the MCP's read tools.
 LOOKS = (
@@ -87,28 +91,62 @@ def watch_routes(
         """Save a critic's verdict for its assigned head; the watch decides whether to post it."""
         body = await request.json()
         activation_id = body.get("activation_id")
-        _session, error = agent_session(request, activation_id, "review_result")
+        session, error = agent_session(request, activation_id, "review_result")
         if error:
             return error
+        host = runtime()
         try:
+            command_id, pr, head_sha = body["idempotency_key"], body["pr"], body["head_sha"]
             report = body.get("report")
-            result = runtime().store.record_pr_review(
-                command_id=body["idempotency_key"],
+            verdict = body["verdict"] if report is None else "no_verdict"
+            review_body = body["body"] if report is None else "Structured review report submitted."
+            passes, refinement = None, None
+            if (
+                verdict in ("approve", "request_changes")
+                and session["task_ref"] == f"pr:{pr}@{head_sha}"
+                and isinstance(command_id, str)
+                and 1 <= len(command_id) <= 128
+                and isinstance(review_body, str)
+                and 1 <= len(review_body) <= 60000
+            ):
+                try:
+                    passes = host.store.review_refinement_cursor(activation_id, command_id)
+                    if passes is not None:
+                        # Git and the Starlark evaluator don't run under the console's SQLite write lock.
+                        refinement = await asyncio.to_thread(
+                            decide_refinement,
+                            host.driver_path,
+                            host.store.path,
+                            activation_id,
+                            pr,
+                            head_sha,
+                            verdict,
+                            review_body,
+                            passes,
+                        )
+                except Exception:
+                    log.warning(
+                        "Review refinement unavailable for %s; accepting verdict normally", activation_id, exc_info=True
+                    )
+            result = host.store.record_pr_review(
+                command_id=command_id,
                 activation_id=activation_id,
-                pr=body["pr"],
-                head_sha=body["head_sha"],
-                verdict=body["verdict"] if report is None else "no_verdict",
-                body=body["body"] if report is None else "Structured review report submitted.",
+                pr=pr,
+                head_sha=head_sha,
+                verdict=verdict,
+                body=review_body,
                 summary=body["summary"] if report is None else "Structured review report submitted.",
                 checks=body.get("checks", []),
                 ci_unrelated=body.get("ci_unrelated", []),
                 max_severity=body.get("max_severity"),
                 report=report,
+                expected_passes=passes,
+                refinement=refinement,
             )
         except (KeyError, TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
-        if not result["duplicate"]:
-            await runtime().emit(
+        if result.get("status") != "refinement_requested" and not result["duplicate"]:
+            await host.emit(
                 activation_id,
                 "pr_review_recorded",
                 verdict=result["verdict"] if report is None else "report",
@@ -676,6 +714,7 @@ def watch_routes(
         store = runtime().store
         conversation_id = request.path_params["conversation_id"]
         conversation = store.conversation(conversation_id)
+
         if conversation is None:
             return JSONResponse({"error": "conversation not found"}, status_code=404)
         if request.method == "GET":
