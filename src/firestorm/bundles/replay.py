@@ -34,9 +34,8 @@ from firestorm.bundles.continuation_replay import (
 )
 from firestorm.bundles.follow import AMBIENT, SupervisorFollow, conflict_phase
 from firestorm.bundles.manifest import Bundle, build_stormfile, bundle_loader
-from firestorm.bundles.repair import bind_step, pinned_bundle
+from firestorm.bundles.repair import RepairPolicy, choose_offer, pinned_bundle
 from firestorm.bundles.rule_graph import RuleGraph
-from firestorm.bundles.runtime import record
 from firestorm.connections import read_only
 from firestorm.plugins.forgejo import ForgejoPulls
 from firestorm.projects import describe
@@ -379,14 +378,14 @@ def _project_binding(instance: Path, project: str | None, web_state: Path | None
 
 
 def replay_repair_arbitration(instance: Path, effect_key: str, *, web_state: Path | None = None) -> dict[str, Any]:
-    """Re-evaluate a repair effect's exact arbitration inputs under its recorded function."""
+    """Re-evaluate exact arbitration facts under the recorded pin, without consuming the offer."""
     with closing(read_only((web_state or (instance / "state.sqlite3")).resolve(), database="web")) as db:
         receipt = ConsoleQueries(db).pr_repair_arbitration(effect_key=effect_key)
     if receipt is None:
         raise ValueError(f"No repair arbitration recorded for {effect_key}")
     decision = json.loads(receipt.decision)
-    arbitrate = bind_step(pinned_bundle(instance, decision["revision"]), decision["function"])
-    choice = arbitrate(record(**decision["facts"]))
+    arbitrate = RepairPolicy(pinned_bundle(instance, decision["revision"]), decision["function"], "arbitration")
+    choice = choose_offer(arbitrate, decision["facts"])
     return {
         **asdict(receipt), "decision": decision, "replayed_choice": choice,
         "matches": type(choice) is int and choice == decision["choice"],

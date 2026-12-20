@@ -24,14 +24,14 @@ from firestorm.bundles.repair import (
     DEFAULT_VERDICT,
     LEGACY_VERDICT_REVISION,
     RepairPolicy,
-    bind_step,
+    choose_offer,
+    decide_repair,
     installed_policy,
     offer_identity,
     pin_fallback,
     pinned_bundle,
     step,
 )
-from firestorm.bundles.runtime import FlowError, FlowHost, record
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
 from firestorm.pr_events import location, revision
@@ -49,35 +49,6 @@ log = logging.getLogger(__name__)
 
 REVIEW_CONTEXT = "firestorm/review"
 CONFLICT_SELECTING_CHART = "auto_rebase_v1"
-
-
-def decide_repair(facts: dict[str, Any], policy: Any = None) -> dict[str, Any]:
-    """Evaluate the effect and fence it to the exact owner, PR and head in the input."""
-    args = record(**facts)
-    result = policy(args) if policy else installed_policy()[0].call(DEFAULT_VERDICT, args)
-    if not isinstance(result, dict):
-        raise FlowError("on_verdict must return a repair decision map")
-    action = result.get("action")
-    if action == "ignore" and result.keys() == {"action"}:
-        return result
-    if not facts["owner_job_id"] or result.get("job_id") != facts["owner_job_id"] or result.get("pr") != facts["pr"]:
-        raise FlowError("on_verdict may only act on the reviewed PR and its recorded owner")
-    if action == "enqueue_repair":
-        prompt = result.get("prompt")
-        if (
-            result.keys() == {"action", "job_id", "pr", "branch", "prompt"}
-            and result["branch"] == facts["head_ref"]
-            and isinstance(prompt, str) and prompt.strip() and len(prompt) <= 32768
-        ):
-            return result
-    if action == "escalate_consultation":
-        reason = result.get("reason")
-        if (
-            result.keys() == {"action", "job_id", "pr", "reason"}
-            and isinstance(reason, str) and reason.strip() and len(reason) <= 4000
-        ):
-            return result
-    raise FlowError("on_verdict returned an invalid repair effect")
 
 
 def recorded_rebase_conflict(cases: WatchStore, repo: str, pr: PullRequest) -> bool:
@@ -132,7 +103,7 @@ def _pinned_policy(instance_root: Path, pin: tuple[str, dict[str, str] | None]) 
     revision, reference = pin
     if reference is None:
         revision, reference = pin_fallback(instance_root), DEFAULT_STEP
-    return RepairPolicy(revision, reference, bind_step(pinned_bundle(instance_root, revision), reference))
+    return RepairPolicy(pinned_bundle(instance_root, revision), reference, "step")
 
 
 class ReviewRepairDelivery:
@@ -357,10 +328,10 @@ class ReviewRepairs:
         return pin_fallback(self.service.instance_root), DEFAULT_STEP
 
     def _repair_policy(self) -> RepairPolicy:
-        revision, reference = self._repair_ref()
-        if self.service.bound.repair_step is not None:
-            return RepairPolicy(revision, reference, self.service.bound.repair_policy)
-        return RepairPolicy(revision, reference, bind_step(installed_policy()[1], reference))
+        if self.service.bound.repair_policy is not None:
+            return self.service.bound.repair_policy
+        pin_fallback(self.service.instance_root)
+        return RepairPolicy(installed_policy(), DEFAULT_STEP, "step")
 
     def _arbitrator(self) -> tuple[Bundle, dict[str, str]]:
         """Bind one arbitrator per applied revision, independent of the repairs' pins."""
@@ -499,7 +470,7 @@ class ReviewRepairs:
             decision = decide_repair(
                 {key: value for key, value in facts.items() if key != "require_exact_base"}, bound.on_review_verdict,
             )
-        except FlowError as exc:
+        except ValueError as exc:
             # A bad override must neither duplicate a published review nor wake an actor.
             decision = {"action": "ignore", "error": str(exc)[:1200]}
             self.watch.cases.note(config.id, facts["pr"], f"repair policy refused: {str(exc)[:250]}")
@@ -592,10 +563,10 @@ class ReviewRepairs:
                 if target["name"] == row.watch_id and target_scope(target) == (config.forgejo_url, config.repo)
             ]
             if len(targets) != 1 or not (reference := targets[0]["attr"].get("on_verdict")):
-                raise FlowError("cannot identify the original on_verdict function in the recorded bundle")
+                raise ValueError("cannot identify the original on_verdict policy in the recorded bundle")
         # The dispatch transaction rechecks owner and current budget after validation.
         inputs = {key: value for key, value in facts.items() if key not in ("base_max_repairs", "require_exact_base")}
-        effect = decide_repair(inputs, lambda args: FlowHost(bundle).call(reference, args))
+        effect = decide_repair(inputs, RepairPolicy(bundle, reference, "verdict"))
         return effect, {"revision": revision, "function": reference}
 
     def _resumptions(self) -> list[Any]:
@@ -738,7 +709,7 @@ class ReviewRepairs:
             return
         try:
             arbitration_bundle, arbitrator = self._arbitrator()
-            arbitrate = bind_step(arbitration_bundle, arbitrator)
+            arbitrate = RepairPolicy(arbitration_bundle, arbitrator, "arbitration")
         except (OSError, ValueError, KeyError):
             log.exception("Cannot load repair arbitrator for %s", config.id)
             return
@@ -769,9 +740,9 @@ class ReviewRepairs:
                     revision, reference = _policy_ref(route, row.policy_pin)
                     key = json.dumps((revision, reference) if reference is not None else None, sort_keys=True)
                     if key not in policies:
-                        pinned = installed_policy()[1] if reference is None else pinned_bundle(self.service.instance_root, revision)
+                        pinned = installed_policy() if reference is None else pinned_bundle(self.service.instance_root, revision)
                         reference = DEFAULT_STEP if reference is None else reference
-                        policies[key] = offer_identity(pinned, reference), bind_step(pinned, reference)
+                        policies[key] = offer_identity(pinned, reference), RepairPolicy(pinned, reference, "step")
                     identity, policy = policies[key]
                 except (OSError, ValueError, KeyError):
                     log.warning("Cannot load publisher policy for %s#%s", row.repo, row.pr_number)
@@ -826,16 +797,16 @@ class ReviewRepairs:
                 for index, (row, _, effect) in offers.items()
             ]}
             try:
-                chosen = arbitrate(record(**facts))
-            except FlowError:
+                chosen = choose_offer(arbitrate, facts)
+            except ValueError:
                 log.exception("Repair arbitrator refused offers for %s", job_id)
                 continue
-            if type(chosen) is not int or chosen not in offers:
+            if chosen is None:
                 continue
             row, policy, effect = offers[chosen]
             action = effect["action"]
             arbitration = json.dumps({
-                "revision": arbitration_bundle.manifest_id, "function": arbitrator, "facts": facts, "choice": chosen,
+                "revision": arbitrate.revision, "function": arbitrator, "facts": facts, "choice": chosen,
             })
             if action in ("reopen", "wake"):
                 if web.trigger_pr_repair_owner(row, action, watch_id=config.id, arbitration=arbitration):
