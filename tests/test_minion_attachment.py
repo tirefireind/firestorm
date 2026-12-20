@@ -65,7 +65,7 @@ def test_a_minion_is_invoked_only_once_attached_and_review_always_serves(tmp_pat
         rig.ask(head, "invoke_minion", minion="rebase", title="x")
     # The review watch serves every prime: invoking it asks it to review a pull request now.
     rig.ask(head, "invoke_minion", minion="review", pr=1401, note="It moves the ledger by one row.")
-    [stored] = [row for row in rig.web.wq.pending_supervisor_commands(job_id="sv-netauth").fetchall()]
+    [stored] = [row for row in rig.web.wq.pending_job_commands(job_id="sv-netauth").fetchall()]
     assert (stored.action, json.loads(stored.payload)) == (
         "request_review",
         {"pr": 1401, "note": "It moves the ledger by one row."},

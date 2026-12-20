@@ -289,7 +289,7 @@ class SpareSearches:
         }
 
     def _reserved(self, lead: Lead, paths: set[str] | None = None) -> bool:
-        for row in self.service.web_store.wq.supervisor_assignment_reservations(job_id=self.job).fetchall():
+        for row in self.service.web_store.wq.job_assignment_reservations(job_id=self.job).fetchall():
             if row.action != "spawn_task" or (p := json.loads(row.payload)).get("base") != lead.ref:
                 continue
             if p.get("item") == lead.item.id and (not p.get("rows") or set(p["rows"]) & set(lead.uncovered)):

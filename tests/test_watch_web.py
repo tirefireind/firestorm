@@ -721,7 +721,7 @@ def test_an_investigator_can_read_its_session_and_has_no_orchestration_commands(
         body={"activation_id": session, "action": "attach_minion", "idempotency_key": "investigator", "minion": "mend"},
     )
     assert code == 409
-    assert not console.web.take_supervisor_commands(owner)
+    assert not console.web.take_job_commands(owner)
     assert (
         call(
             console.routes["/api/agent/bundles"],

@@ -22,7 +22,7 @@ Start units in that order after `systemctl --user daemon-reload`. Enable `loginc
 
 Both `web` and `dispatch` run the serialized `migrate` pre-start command under an instance file lock and refuse mismatched schema versions.
 
-- **`state.sqlite3` (web/durable state):** `job`, `conversation`, `pr_ownership`, `model_call`, `supervisor_command`, `owner_incident`.
+- **`state.sqlite3` (web/durable state):** `job`, `conversation`, `pr_ownership`, `model_call`, `job_command`, `job_command_claim`, `owner_incident`.
   - `agent_session` uses `status` (not `state`).
   - `consultation` is ordered by `rowid` (no `created_at` column).
   - `agent_notification` marks unread rows with `read_at IS NULL` (no `state` column).

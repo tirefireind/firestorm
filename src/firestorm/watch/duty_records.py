@@ -172,7 +172,7 @@ def read(path: Path | None, web: Any, watch_id: str, start: datetime, end: datet
     until = _sql_time(max(b, command_end) + 1)
     commands = [
         (_timestamp(r.created_at), r.action, r.grade or "", r.activation_id)
-        for r in web.wq.prime_duty_commands(job_id=watch_id, since=since, until=until).fetchall()
+        for r in web.wq.job_commands_in_window(job_id=watch_id, since=since, until=until).fetchall()
     ]
     report = summarize(a, b, spans, commands=commands, decisions=decisions)
     report["last_evidenced_decision"] = (

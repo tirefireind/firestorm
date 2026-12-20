@@ -18,6 +18,7 @@ from urllib.parse import quote, urlencode
 from firestorm._queries import SCHEMA as CONSOLE_SCHEMA
 from firestorm._queries import Queries
 from firestorm._usage_queries import Queries as UsageQueries
+from firestorm._watch_web_queries import SCHEMA as WATCH_WEB_SCHEMA
 from firestorm._watch_web_queries import Queries as WatchWebQueries
 
 from firestorm.activity import ACTIVITY_EVENTS, activity_for_event, display_activity, sidebar_activity
@@ -174,13 +175,15 @@ class Store:
         try:
             if migrate:
                 upgrade_repair_dispatch(self.q)
-            prepare(self.db, CONSOLE_SCHEMA, migrate=migrate, store="web")
+                prepare(self.db, CONSOLE_SCHEMA, migrate=True, store="web")
+                self.uq.migrate()
+                self.wq.migrate()
+            else:
+                prepare(self.db, CONSOLE_SCHEMA + "\n" + WATCH_WEB_SCHEMA, migrate=False, store="web")
         except Exception:
             self.db.close()
             raise
         if migrate:
-            self.uq.migrate()
-            self.wq.migrate()
             # Older delegated primes recorded their parent only in the workflow options.
             parents = self.wq.legacy_storm_parents().fetchall()
             if parents:
@@ -756,8 +759,8 @@ class Store:
                 seed=int(seed),
             )
 
-    def take_supervisor_commands(self, job_id: str) -> list[dict[str, Any]]:
-        """Every command a supervisor's head has queued and the dispatcher has not taken, consumed."""
+    def take_job_commands(self, job_id: str) -> list[dict[str, Any]]:
+        """Claim every pending command for this job."""
         from firestorm.watch.commands import take  # noqa: PLC0415 -- commands reads this store
 
         return take(self, job_id)
@@ -1526,7 +1529,7 @@ class Store:
                 idle_sessions != tuple(row.id for row in tx.active_conversation_sessions(job_id=job_id))
                 or tx.conversation_has_pending_input(job_id=job_id)
                 or tx.conversation_has_pending_reply(job_id=job_id)
-                or self.wq.pending_supervisor_commands(job_id=job_id).fetchone()
+                or self.wq.pending_job_commands(job_id=job_id).fetchone()
                 or (has_pending_mail is not None and has_pending_mail(job_id))
             ):
                 return False
