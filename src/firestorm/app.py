@@ -84,7 +84,7 @@ from firestorm.runtime.attachments import (
     decode_text,
 )
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, runner_pid_absent
-from firestorm.runtime.journal import LIVE_ONLY_EVENTS, last_complete_line
+from firestorm.runtime.journal import LIVE_ONLY_EVENTS, last_complete_line, runner_journal_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
@@ -281,26 +281,38 @@ class Runtime:
         self._retiring_runners.difference_update(running)
         # Archiving shuts off delivery, not journal writes. Only revisit IDs this
         # web process saw running; do not discover archived sessions at startup.
-        for sid in tuple(self._retiring_runners):
-            if self._replay_runner_journal(sid, retiring=True):
-                self._retiring_runners.remove(sid)
-                self.journal_stamps.pop(sid, None)
-                self.store.recover_native_slice(sid)
-                await self._index_runner_transcript(sid)
+        exited = [sid for sid in self._retiring_runners if self._replay_runner_journal(sid, retiring=True)]
+        if exited:
+            # Dispatch can resume and prompt a successor without waiting for web.
+            # Replay its durable ready receipt before accounting for any abandoned tail.
+            self.prepare_transcript(list(running))
+        for sid in exited:
+            try:
+                if not self.store.summarize_exited_transcript(sid):
+                    continue
+            except (OSError, ValueError) as exc:
+                _LOG.warning("Could not summarize exited runner %s: %s", sid, exc)
+                continue
+            self._retiring_runners.remove(sid)
+            self.journal_stamps.pop(sid, None)
+            await self._index_runner_transcript(sid)
         for sid in running:
             if client := self.runner_client(sid):
                 if sid not in self.runner_polls:
                     task = asyncio.create_task(self._poll_runner(sid, client))
                     self.runner_polls[sid] = task
                     task.add_done_callback(lambda poll, sid=sid: self._runner_poll_done(sid, poll))
-            else:
-                self._replay_runner_journal(sid)
+            elif not exited:
+                self.prepare_transcript([sid])
 
     def prepare_transcript(self, session_ids: list[str]) -> None:
         """Drain only requested journals, including runners that retired while web was down."""
         for sid in session_ids:
+            try:
+                self.store.recover_native_slice(sid)
+            except (OSError, ValueError) as exc:
+                _LOG.warning("Could not recover runner transcript %s: %s", sid, exc)
             self._replay_runner_journal(sid)
-            self.store.recover_native_slice(sid)
 
     async def _index_runner_transcript(self, sid: str) -> None:
         for slice_ in session_transcript.native_slices(self.store, [sid]):
@@ -317,6 +329,8 @@ class Runtime:
     async def _poll_runner(self, sid: str, client: RunnerClient) -> None:
         # Never await socket I/O from the discovery loop, or poll the same outbox concurrently.
         try:
+            # Recover disk receipts and handoffs even if the successor's socket is stale.
+            self.prepare_transcript([sid])
             await asyncio.wait_for(client.snapshot(), timeout=5)
             task = self.runner_tasks.get(sid)
             if task is None or task.done():
@@ -324,7 +338,6 @@ class Runtime:
             await self._deliver_pending_replies(sid, client)
             await self._deliver_pending_session_messages(sid, client)
             await self._deliver_pending_continuations(sid, client)
-            self.prepare_transcript([sid])
             await self._index_runner_transcript(sid)
             snapshot = await asyncio.wait_for(client.snapshot(), timeout=5)
             if not snapshot["is_streaming"] and not self.session_paused(sid):
@@ -354,7 +367,7 @@ class Runtime:
                     exited = marker["boot_id"] != current_boot_id() or runner_pid_absent(marker["runner_pid"])
             except (OSError, RuntimeError, ValueError):
                 pass  # Still drain; without exit evidence we will check again.
-        path = self.runner_root / session_id / "events.jsonl"
+        path = runner_journal_path(self.runner_root / session_id)
         try:
             stat = path.stat()
             cursor = int(self.store.session(session_id)["runner_cursor"])

@@ -17,10 +17,12 @@ from typing import Any
 from libtmux.exc import LibTmuxException
 
 from firestorm.runtime.activation import ActivationManager
+from firestorm.runtime.journal import runner_journal_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.roles import TANK_CONTEXT_FILE, TANK_READER, TANK_WRITER
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.store import Store
+from firestorm.transcript import TranscriptStore
 
 _LOG = logging.getLogger(__name__)
 READY_SECONDS = 45
@@ -80,6 +82,8 @@ class TurnJournal:
         self.context_path = (path.parent / "pi-session" / TANK_CONTEXT_FILE).resolve()
         self.offset = 0
         self.assistant: dict[str, Any] = {}
+        self.native: TranscriptStore | None = None
+        self.start_offset = 0
         self.context_reads: set[str] = set()
         self.context_records: set[int] = set()
 
@@ -115,6 +119,27 @@ class TurnJournal:
             count = json.loads(stream.readline())["records"]
         return all(number in self.context_records for number in range(1, count + 1))
 
+    def _read_native_turn(self, end: int) -> None:
+        assert self.native is not None
+        with self.native.snapshot(start_offset=self.start_offset, end_offset=end) as view:
+            for entry in view.entries_from(self.start_offset):
+                if entry.raw["type"] != "message" or not isinstance(message := entry.raw.get("message"), dict):
+                    continue
+                if message.get("role") == "assistant":
+                    self.assistant = message
+                    for part in message.get("content", []):
+                        if isinstance(part, dict) and part.get("type") == "toolCall":
+                            self._observe_read(
+                                {
+                                    "type": "tool_execution_start",
+                                    "toolName": part.get("name"),
+                                    "toolCallId": part.get("id"),
+                                    "args": part.get("arguments"),
+                                }
+                            )
+                elif message.get("role") == "toolResult":
+                    self._observe_read({**message, "type": "tool_execution_end", "result": message})
+
     def reply(self) -> tuple[str, str] | None:
         try:
             with self.path.open("rb") as stream:
@@ -124,14 +149,27 @@ class TurnJournal:
                         break
                     event = json.loads(line)
                     self.offset += len(line)
+                    if event.get("type") == "runner_ready" and event.get("native_summaries") is True:
+                        if isinstance(meta := event.get("transcript"), dict):
+                            self.native = TranscriptStore(Path(meta["path"]), pi_session_id=meta["native_session_id"])
+                            self.start_offset = meta["start_offset"]
                     if (
-                        event.get("type") == "message_end"
+                        self.native is None
+                        and event.get("type") == "message_end"
                         and (msg := event.get("message") or {}).get("role") == "assistant"
                     ):
                         self.assistant = msg
-                    if event.get("type") in {"tool_execution_start", "tool_execution_end"}:
+                    if self.native is None and event.get("type") in {"tool_execution_start", "tool_execution_end"}:
                         self._observe_read(event)
                     if event.get("type") == "agent_settled":
+                        if self.native is not None and not event.get("aborted"):
+                            end = event.get("native_through")
+                            if type(end) is not int:
+                                return "", "The runner did not commit a room reply."
+                            try:
+                                self._read_native_turn(end)
+                            except (OSError, ValueError):
+                                return "", "The native room reply could not be read."
                         if event.get("aborted") or self.assistant.get("stopReason") != "stop":
                             return "", "The model did not finish a room reply."
                         if not self._context_delivered():
@@ -278,7 +316,7 @@ class TankService:
         session = fish.session_id
         runner = self.root / "activations" / session
         client = DriverClient(driver_directory(runner.parent, session) / "driver.sock")
-        journal = TurnJournal(runner / "events.jsonl")
+        journal = TurnJournal(runner_journal_path(runner))
         prompt_sent = False
         while True:
             current, _ = self.store.tank_work(room.id)

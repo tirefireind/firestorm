@@ -386,7 +386,10 @@ def test_agent_rejects_missing_unknown_and_duplicate_annotations(reply):
         findings_driver._proposals(reply, {"ref"})
 
 
-def test_agent_label_model_override_uses_real_launch_route_and_keeps_proposals_separate(state, monkeypatch, capsys):
+@pytest.mark.parametrize("native", [False, True])
+def test_agent_label_model_override_uses_real_launch_route_and_keeps_proposals_separate(
+    state, monkeypatch, capsys, native
+):
     db, store = state
     origin = "https://forge.example"
     project = {"name": "example/source", "forge": origin}
@@ -424,15 +427,27 @@ def test_agent_label_model_override_uses_real_launch_route_and_keeps_proposals_s
             "review#finding-1": {"label": "contrived", "note": "Depends on three faults."},
             "review#finding-2": {"label": "genuine_p1", "note": "A direct failure."},
         }
-        store.append(
-            "labeler",
-            owner,
-            "message_end",
-            {
-                "type": "message_end",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": json.dumps(proposals)}]},
-            },
-        )
+        message = {"role": "assistant", "content": [{"type": "text", "text": json.dumps(proposals)}]}
+        if native:
+            path = db.parent / "time_pi-id.jsonl"
+            path.write_text(
+                json.dumps({"type": "session", "id": "pi-id"})
+                + "\n"
+                + json.dumps({"type": "message", "message": message})
+                + "\n"
+            )
+            store.append_runner_event(
+                "labeler",
+                {
+                    "type": "runner_ready",
+                    "activation_id": "labeler",
+                    "sequence": 1,
+                    "native_summaries": True,
+                    "transcript": {"path": str(path), "native_session_id": "pi-id", "start_offset": 0},
+                },
+            )
+        else:
+            store.append("labeler", owner, "message_end", {"message": message})
         return result
 
     monkeypatch.setattr(findings_driver, "_post", post)

@@ -35,6 +35,7 @@ from firestorm.plugins.forgejo import Forgejo, ForgejoError, parse_pull
 from firestorm.plugins.git import CheckoutError, GitRebase, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
 from firestorm.runtime.journal import EventJournal
+from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
 from firestorm.watch.config import TEXT_ONLY_MODE
@@ -928,17 +929,15 @@ def test_chat_model_switch_survives_hibernation_with_the_same_dispatcher(tmp_pat
     transcript = _saved_chat(tmp_path, first)
     assert {key: launch["model_config"][key] for key in original} == original
 
-    # The running web process ingests the verified Pi switch. Keep the existing
-    # WatchService bound through both parking and waking the conversation.
-    rig.web.append_runner_event(
-        first,
-        {
-            "type": "chat_model_changed",
-            "activation_id": first,
-            "sequence": rig.web.session(first)["runner_cursor"] + 1,
-            "chat_model": switched,
-        },
+    # Replay the actual compact host receipt, then park and wake with the same dispatcher.
+    host = RunnerHost(
+        activation_id=first, cwd=tmp_path, session_dir=transcript.parent,
+        journal_path=transcript.parent.parent / "lifecycle.jsonl",
+        control_socket=tmp_path / "control.sock", events_socket=tmp_path / "events.sock",
     )
+    asyncio.run(host._on_pi_event({"type": "chat_model_changed", "chat_model": switched, "context_window": 200_000}))
+    [receipt] = host.journal.read_after(rig.web.session(first)["runner_cursor"])
+    rig.web.append_runner_event(first, receipt)
     rig.runners.summaries[first]["phase"] = "running"
     rig.settle(first)
     rig.tick(1, service, sweep=False)

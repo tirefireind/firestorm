@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 ACTIVITY_EVENTS = (
@@ -132,3 +133,14 @@ def display_activity(activity: dict[str, str], *, question_state: str | None = N
         phase, label = waits[question_state]
         return {"phase": phase, "label": label}
     return activity
+
+
+_TEST_COMMAND = re.compile(
+    r"\b(?:bazel(?:isk)?\b[^\n;&|]*\btest\b|cargo\s+test\b|"
+    r"pytest\b|(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|go\s+test\b)"
+)
+
+
+def is_test_command(command: object) -> bool:
+    """Classify bash activity without preserving command text in a receipt."""
+    return isinstance(command, str) and bool(_TEST_COMMAND.search(command))

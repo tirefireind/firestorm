@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-
 LIVE_ONLY_EVENTS = frozenset({"message_update", "tool_execution_update"})
 CLEAR_FIRST_OUTPUT_EVENTS = frozenset(
     {
@@ -54,6 +53,15 @@ def durable_runner_event(event: dict[str, Any]) -> dict[str, Any] | None:
                 "message": {key: message[key] for key in ("role", "toolCallId", "toolName") if key in message},
             }
     return event
+
+
+LIFECYCLE_LOG = "lifecycle.jsonl"
+
+
+def runner_journal_path(root: Path) -> Path:
+    """Keep the original sequence and byte cursors for pre-upgrade activations."""
+    legacy = root / "events.jsonl"
+    return legacy if legacy.exists() else root / LIFECYCLE_LOG
 
 
 def last_complete_line(stream: BinaryIO, size: int) -> bytes | None:
@@ -146,7 +154,15 @@ class EventJournal:
     def _timestamp() -> str:
         return datetime.now(UTC).isoformat(timespec="milliseconds")
 
+    @property
+    def compact(self) -> bool:
+        return self.path.name == LIFECYCLE_LOG
+
     def append(self, event: dict[str, Any], *, durable: bool = False) -> dict[str, Any]:
+        if self.compact and event["type"] in {"activation_prompt", "owner_message", "firestorm_notice"}:
+            # Intent and delivery survive even if Pi never admits the input. Its
+            # body, if admitted, belongs only to Pi's native transcript.
+            event = {key: event[key] for key in ("type", "command_id", "role") if key in event}
         with self._lock:
             self._sequence += 1
             record = {

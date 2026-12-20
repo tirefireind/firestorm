@@ -715,12 +715,13 @@ def test_incompatible_resident_wait_uses_original_ttl_and_sender_first_recovery(
     assert host.mailbox.q.delivery(host.mailbox.db, id="wait-for-compatible") is None
 
 
-def test_retirement_journal_excludes_runner_before_session_is_archived(host_rig):
+@pytest.mark.parametrize("log_name", ["events.jsonl", "lifecycle.jsonl"])
+def test_retirement_journal_excludes_runner_before_session_is_archived(host_rig, log_name):
     host, store, sends = host_rig
     record = event(1, "runner_stopped", 1)
     record["sequence"] = record.pop("runner_sequence")
     record["activation_id"] = "b-runner"
-    path = host.instance_root / "activations/b-runner/events.jsonl"
+    path = host.instance_root / "activations" / "b-runner" / log_name
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(record) + "\n")
     post(host.mailbox, "fresh", ttl_seconds=10)

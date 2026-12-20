@@ -1359,6 +1359,8 @@ def test_apex_send_during_fork_publication(tmp_path: Path, monkeypatch, timeout:
                 assert send_at_begin.wait(15)
                 if not timeout:
                     assert send_finished.wait(15)
+                transcript = tmp_path / "fork_race.jsonl"
+                end_offset = transcript.write_bytes(b'{"type":"session","id":"race"}\n')
                 fork_console.register_fork(
                     "fork-race",
                     "Concurrent fork",
@@ -1372,7 +1374,9 @@ def test_apex_send_during_fork_publication(tmp_path: Path, monkeypatch, timeout:
                         "commit_sha": "a" * 40,
                     },
                     activation_id="fork-race-bootstrap",
-                    events=[],
+                    transcript_path=transcript,
+                    native_session_id="race",
+                    end_offset=end_offset,
                 )
 
     def trace(statement: str) -> None:

@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
@@ -17,6 +17,7 @@ from firestorm.bundles.personas import SEARCH
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError
 from firestorm.runtime.suspension import suspension_clock
+from firestorm.session_transcript import native_slices
 from firestorm.trackers.tattle import TattleError
 from firestorm.watch.commands import scout_input
 from firestorm.watch.scheduler import Request
@@ -596,8 +597,29 @@ class SpareSearches:
         return await self.service.close(case.activation_id, outcome, now, detail=detail)
 
     def _final_message(self, activation: str, through: int) -> dict[str, Any] | None:
-        for ev in reversed(self.service.web_store.events(activation)):
-            if ev.get("sequence", 0) > through:
+        store = self.service.web_store
+        store.recover_native_slice(activation)
+        if store.q.native_transcript_summary_cursors(activation_id=activation).fetchone():
+            fence = store.q.native_settled_fence(session_id=activation, through=through)
+            if fence is None or fence.aborted or type(fence.end_offset) is not int:
+                return None
+            slices = native_slices(store, [activation])
+            if not slices:
+                return None
+            try:
+                with replace(slices[0], end_offset=fence.end_offset).snapshot() as view:
+                    before = view.entry_count
+                    while rows := view.page(32, before=before):
+                        for row in reversed(rows):
+                            message = row.raw.get("message")
+                            if isinstance(message, dict) and message.get("role") == "assistant":
+                                return message
+                        before = rows[0].seq
+            except (OSError, ValueError):
+                pass
+            return None
+        for ev in reversed(store.events(activation)):
+            if ev.get("runner_sequence", ev.get("sequence", 0)) > through:
                 continue
             if ev["type"] == "agent_settled" and ev.get("aborted"):
                 return None

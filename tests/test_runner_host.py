@@ -32,7 +32,7 @@ from firestorm.runtime import control_sandbox, runner_main
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
-from firestorm.runtime.journal import EventJournal
+from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
@@ -2240,8 +2240,10 @@ def test_a_job_held_for_acknowledgements_nobody_sends_goes_back_to_running(
         runtime.store.db.close()
 
 
+@pytest.mark.parametrize("journal_name", ["events.jsonl", "lifecycle.jsonl"])
 def test_chat_settings_are_handed_to_pi_and_its_extension_never_decided_by_the_runner(
     tmp_path: Path,
+    journal_name: str,
 ) -> None:
     calls: list[tuple[str, dict]] = []
     state = {
@@ -2276,7 +2278,7 @@ def test_chat_settings_are_handed_to_pi_and_its_extension_never_decided_by_the_r
         activation_id="chat-head",
         cwd=tmp_path,
         session_dir=tmp_path / "session",
-        journal_path=tmp_path / "events.jsonl",
+        journal_path=tmp_path / journal_name,
         control_socket=tmp_path / "c.sock",
         events_socket=tmp_path / "e.sock",
         compact_at_tokens=300_000,
@@ -2311,7 +2313,7 @@ def test_chat_settings_are_handed_to_pi_and_its_extension_never_decided_by_the_r
     # The same guarded switch as /model: prompts, compaction and hibernation wait while it runs.
     assert switching == [True] and host._model_switching is False
     [switched] = [event for event in host.journal.read_after(0) if event["type"] == "chat_model_changed"]
-    assert switched["chat_model"]["model"] == "google/gemini-4-carbon"
+    assert switched["chat_model"] == result["chat_model"]
     assert host.snapshot()["compact_at_tokens"] == 200_000
     [changed] = [event for event in host.journal.read_after(0) if event["type"] == "chat_settings_changed"]
     assert changed["compact_at_tokens"] == 200_000 and "chat_model" not in changed
@@ -2409,5 +2411,66 @@ def test_slow_live_reader_does_not_backpressure_pi_or_write_updates(tmp_path):
         finally:
             release.set()
             await client
+
+    asyncio.run(exercise())
+
+
+def test_compact_runner_hands_off_live_text_and_recovers_budget_from_native_bytes(tmp_path):
+    async def exercise():
+        native = tmp_path / "time_pi-id.jsonl"
+        header = b'{"type":"session","id":"pi-id"}\n'
+        native.write_bytes(header)
+        options = dict(
+            activation_id="live",
+            cwd=tmp_path,
+            session_dir=tmp_path,
+            journal_path=runner_journal_path(tmp_path),
+            control_socket=tmp_path / "control",
+            events_socket=tmp_path / "events",
+            driver_socket=tmp_path / "driver",
+        )
+        host = RunnerHost(**options)
+        host._transcript_path = native
+        host.journal.append(
+            {
+                "type": "runner_ready",
+                "native_summaries": True,
+                "transcript": {
+                    "path": str(native),
+                    "native_session_id": "pi-id",
+                    "start_offset": 0,
+                },
+            }
+        )
+        await host._on_pi_event({"type": "agent_start"})
+        await host._on_pi_event(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "live only"},
+            }
+        )
+        assert host._live_transcript.snapshot()[0]["base_committed_offset"] == len(header)
+        response = {"role": "assistant", "content": "native only", "usage": {"input": 42}, "timestamp": 10}
+        await host._on_pi_event({"type": "message_end", "message": response})
+        with native.open("ab") as stream:
+            stream.write(json.dumps({"type": "message", "id": "one", "message": response}).encode() + b"\n")
+        await host._on_pi_event({"type": "turn_end", "message": response, "toolResults": ["tool body"]})
+        await host._on_pi_event({"type": "agent_settled", "aborted": False})
+        records = host.journal.read_after(0)
+        assert [r["type"] for r in records] == [
+            "runner_ready",
+            "agent_start",
+            "message_end",
+            "turn_end",
+            "agent_settled",
+        ]
+        assert records[-2]["native_through"] == native.stat().st_size
+        assert records[2]["first_output_at"]
+        assert records[2]["message"] == {"role": "assistant"}
+        assert not any(
+            text in host.journal.path.read_text() for text in ("live only", "native only", "tool body", "usage")
+        )
+        assert not (tmp_path / "events.jsonl").exists()
+        assert RunnerHost(**options).driver_summary()["usage"]["input"] == 42
 
     asyncio.run(exercise())

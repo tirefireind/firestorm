@@ -15,7 +15,10 @@ from types import SimpleNamespace
 
 import pytest
 from job_fixtures import add_job, seed_graph_job, supervisor_graph
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
 
+from firestorm import app as web
 from firestorm.bundles.binding import available_templates, resolve
 from firestorm.bundles.cli import main as bundle_cli
 from firestorm.bundles.editing import revise_capacity
@@ -973,9 +976,9 @@ def test_fork_http_at_redacted_image_prompt_keeps_complete_pi_entry_without_jour
         return
     assert code == 201, made
     assert _fork_files(p, made)[1][1:] == [*p.entries, image]
-    fork = p.store.fork_snapshot(made["job_id"], None)
-    for snapshot in (p.store.fork_snapshot(p.cid, cutoff), fork):
-        assert "aW1hZ2UtYnl0ZXM=" not in json.dumps(snapshot["events"])
+    bootstrap = p.records.heads(made["job_id"])[-1].activation_id
+    assert not p.store.events(bootstrap)
+    assert "aW1hZ2UtYnl0ZXM=" not in json.dumps(p.store.fork_snapshot(p.cid, cutoff)["events"])
     with pytest.raises(ValueError, match="nested forks"):
         commands.fork_conversation(p.store, made["job_id"], instance_root=p.instance)
     assert _fork_files(p, made)[1][-1] == image
@@ -1868,11 +1871,15 @@ def test_fork_special_files_fail_without_blocking(fork_parent, artifact) -> None
     assert [row["id"] for row in p.store.conversations()] == [p.cid]
 
 
-def test_fork_publication_failure_rolls_back_scheduler_and_artifacts(fork_parent, monkeypatch) -> None:
+@pytest.mark.parametrize("after_console_commit", [False, True])
+def test_fork_publication_failure_rolls_back_scheduler_and_artifacts(fork_parent, monkeypatch, after_console_commit):
     p = fork_parent
     before = _parent_state(p)
+    register = p.store.register_fork
 
     def reject(*args, **kwargs):
+        if after_console_commit:
+            register(*args, **kwargs)
         raise ValueError("injected publication rejection")
 
     monkeypatch.setattr(p.store, "register_fork", reject)
@@ -1961,3 +1968,182 @@ def test_detached_chat_promotes_to_storm_preserving_history_and_ledgers(tmp_path
         assert store.conversation_wake_pending(cid)
     finally:
         store.db.close()
+
+
+@pytest.mark.parametrize("collection", ["conversations", "jobs"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_fork_rejects_pending_tool_at_pinned_cutoff(fork_parent, compact, collection):
+    p = fork_parent
+    if collection == "jobs":
+        p.store.promote_conversation(p.cid, template="parent-only-template")
+
+    def append(kind, **body):
+        if not compact:
+            return p.store.append(p.activation, p.cid, kind, body)["seq"]
+        p.store.append_runner_event(
+            p.activation,
+            {
+                "type": kind,
+                "activation_id": p.activation,
+                "sequence": p.store.session(p.activation)["runner_cursor"] + 1,
+                **body,
+            },
+        )
+        return p.store.events(p.activation)[-1]["seq"]
+
+    boundary = p.transcript.stat().st_size
+    if compact:
+        p.store.q.delete_fork_events(job_id=p.cid)
+        append(
+            "runner_ready",
+            native_summaries=True,
+            pi={"sessionId": p.pi_id},
+            transcript={"path": str(p.transcript), "native_session_id": p.pi_id, "start_offset": 0},
+        )
+        append("agent_settled", native_through=boundary, native_anchor={"message_timestamp": 4})
+
+    call = {"role": "assistant", "timestamp": 20, "content": [{"type": "toolCall", "id": "shell", "name": "bash"}]}
+    with p.transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "message", "id": "call", "parentId": "e4", "message": call}) + "\n")
+    append("message_end", message={"role": "assistant"} if compact else call)
+    cutoff = append("tool_execution_start", toolCallId="shell", toolName="bash")
+    checkpoint = append("git_checkpoint", commit=p.initial)
+    before = _parent_state(p)
+    status, rejected = _fork_http(p, at_seq=cutoff, collection=collection)
+    assert status == 409, rejected
+    assert "outstanding tool calls" in rejected["error"]
+    assert _fork_http(p, at_seq=checkpoint, collection=collection)[0] == 409
+    assert _fork_http(p, collection=collection)[0] == 409
+    assert _parent_state(p) == before
+
+    result = {"role": "toolResult", "toolCallId": "shell", "toolName": "bash", "timestamp": 21, "content": []}
+    with p.transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "message", "id": "result", "parentId": "call", "message": result}) + "\n")
+    tool_end = append("tool_execution_end", toolCallId="shell")
+    if compact:
+        # A tool-end receipt doesn't establish that its result was acknowledged.
+        assert _fork_http(p, at_seq=tool_end, collection=collection)[0] == 409
+        through = p.transcript.stat().st_size
+        stale = append("turn_end", native_through=through, native_anchor={"tool_call_id": "missing"})
+        assert p.store.events(p.activation)[-1]["native_through"] == boundary
+        assert _fork_http(p, at_seq=stale, collection=collection)[0] == 409
+        append("turn_end", native_through=through, native_anchor={"tool_call_id": "shell"})
+        # A later agent_settled commonly repeats the turn_end fence.
+        append("agent_settled", native_through=through)
+    else:
+        append("message_end", message=result)
+    assert _fork_http(p, at_seq=cutoff, collection=collection)[0] == 409
+    status, made = _fork_http(p, collection=collection)
+    assert status == 201, made
+    assert [row["message"] for row in _fork_files(p, made)[1][-2:]] == [call, result]
+
+
+def test_fork_uses_acknowledged_native_byte_fence_not_file_tail(tmp_path):
+    native = tmp_path / "time_native.jsonl"
+    header = {"type": "session", "id": "native", "cwd": str(tmp_path)}
+    kept = {"type": "message", "id": "kept", "message": {"role": "user", "content": "at cutoff"}}
+    ahead = {"type": "message", "id": "ahead", "parentId": "kept", "message": {"role": "user", "content": "too new"}}
+    prefix = "".join(json.dumps(row) + "\n" for row in (header, kept))
+    native.write_text(prefix + json.dumps(ahead) + "\n")
+    events = [
+        {
+            "kind": "runner_ready",
+            "body": {
+                "native_summaries": True,
+                "pi": {"sessionId": "native"},
+                "transcript": {"start_offset": 0},
+            },
+        },
+        {"kind": "turn_end", "body": {"native_through": len(prefix.encode())}},
+    ]
+    text, entries, cwd = commands._fork_transcript(tmp_path, events, new_session_id="fork", cwd=tmp_path / "fork")
+    assert entries == [kept]
+    assert cwd == str(tmp_path)
+    assert "too new" not in text
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_fork_public_history_keeps_the_native_prefix_after_resume(fork_parent, monkeypatch, compact):
+    p = fork_parent
+    cutoff = p.seqs["message-e2"]
+    if compact:
+        # Same source file, but nothing in the parent database can supply message bodies.
+        p.store.q.delete_fork_events(job_id=p.cid)
+        p.store.append_runner_event(
+            p.activation,
+            {
+                "type": "runner_ready",
+                "activation_id": p.activation,
+                "sequence": 1,
+                "native_summaries": True,
+                "pi": {"sessionId": p.pi_id},
+                "transcript": {"path": str(p.transcript), "native_session_id": p.pi_id, "start_offset": 0},
+            },
+        )
+        boundary = sum(len(line) for line in p.transcript.read_bytes().splitlines(keepends=True)[:4])
+        cutoff = p.store.append(p.activation, p.cid, "agent_settled", {"native_through": boundary})["seq"]
+
+    status, made = _fork_http(p, at_seq=cutoff)
+    assert status == 201, made
+    copied, rows = _fork_files(p, made)
+    boundary = copied.stat().st_size
+    fork_id = made["job_id"]
+    bootstrap = p.records.heads(fork_id)[-1].activation_id
+    monkeypatch.setattr(
+        web,
+        "runtime",
+        SimpleNamespace(
+            store=p.store,
+            driver_path=p.instance / "dispatch.sqlite3",
+            prepare_transcript=lambda _: None,
+        ),
+        raising=False,
+    )
+
+    def messages(client):
+        response = client.get(f"/api/conversations/{fork_id}/events")
+        assert response.status_code == 200, response.text
+        return [
+            event["message"]["content"][0]["text"]
+            for event in response.json()["items"]
+            if event["type"] == "message_end"
+        ]
+
+    with TestClient(Starlette(routes=web.app.routes)) as client:
+        assert messages(client) == ["message 1", "message 2"]
+        assert not p.store.events(bootstrap)
+        p.store.register_activation(
+            activation_id="resumed-fork",
+            job_id=fork_id,
+            role="supervisor",
+            task_ref=f"goal:{fork_id}",
+            tasking="Continue",
+        )
+        p.store.append_runner_event(
+            "resumed-fork",
+            {
+                "type": "runner_ready",
+                "activation_id": "resumed-fork",
+                "sequence": 1,
+                "native_summaries": True,
+                "transcript": {"path": str(copied), "native_session_id": rows[0]["id"], "start_offset": boundary},
+            },
+        )
+        new = {
+            "type": "message",
+            "id": "new",
+            "parentId": "e2",
+            "message": {
+                "role": "assistant",
+                "timestamp": 3000,
+                "content": [{"type": "text", "text": "fork reply"}],
+            },
+        }
+        with copied.open("a") as stream:
+            stream.write(json.dumps(new) + "\n")
+        assert messages(client) == ["message 1", "message 2", "fork reply"]
+    [prefix] = p.store.q.activation_transcript_slices(activation_id=bootstrap).fetchall()
+    [resumed] = p.store.q.activation_transcript_slices(activation_id="resumed-fork").fetchall()
+    assert prefix.segment_id == resumed.segment_id
+    assert prefix.end_offset == resumed.start_offset == boundary
+    assert not p.store.q.native_transcript_summary_cursors(activation_id=bootstrap).fetchall()

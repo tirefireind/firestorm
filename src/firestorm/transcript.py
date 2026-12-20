@@ -319,6 +319,14 @@ class TranscriptSnapshot:
 
         return self._retry(rows)
 
+    def entries_from(self, offset: int) -> Iterator[TranscriptEntry]:
+        """Tail the physical slice from a committed byte boundary, not the visible branch."""
+        if not self.start_offset <= offset <= self.committed_bytes:
+            raise ValueError("transcript tail offset outside the slice")
+        start = self._retry(lambda: self._boundary(offset))
+        for seq in range(start, self.entry_count):
+            yield self._retry(lambda seq=seq: self._read(seq))
+
     def branch(self, *, leaf_seq: int | None = None, include_compacted: bool = False) -> tuple[int, ...]:
         """Resolve visible sequences on the Pi branch at the slice's leaf.
 

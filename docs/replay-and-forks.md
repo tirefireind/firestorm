@@ -176,9 +176,12 @@ changes. Ledger copying is a snapshot of current ledger files, not a historical
 ledger replay. Invalid or unavailable cutoffs are rejected without changing the
 parent. The source must have a recorded head transcript; a chat that has never
 started cannot yet be forked. Cutoffs with outstanding tool calls or ambiguous
-transcript mappings are rejected; choose a settled event instead. Redacted image
-prompts are matched against the complete Pi message after applying the same image
-redaction to a fingerprint; image bytes stay out of the console journal. Successful
+transcript mappings are rejected; choose a settled event instead. For compact
+runner receipts, a tool-end receipt alone does not verify the native result. A
+cutoff after an unfenced turn or tool event is rejected rather than silently
+rewound to the previous turn's byte boundary. Redacted image prompts are matched
+against the complete Pi message after applying the same image redaction to a
+fingerprint; image bytes stay out of the console journal. Successful
 compaction events map to their persisted compaction entries, including the summary.
 Unavailable or ambiguous compaction mappings are rejected rather than silently
 restoring the preceding pre-compaction context. The response

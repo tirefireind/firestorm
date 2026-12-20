@@ -304,7 +304,8 @@ def test_online_restart_ignores_bazel_server_sibling_of_pi(monkeypatch):
         verify_survival(before, online_restart.protected_processes(Path("/instance/tmux.sock")), ({}, {}), ({}, {}))
 
 
-def test_online_restart_allows_only_a_durable_clean_runner_exit(tmp_path):
+@pytest.mark.parametrize("log_name", ["events.jsonl", "lifecycle.jsonl"])
+def test_online_restart_allows_only_a_durable_clean_runner_exit(tmp_path, log_name):
     activation_id = "worker-1"
     session = f"firestorm-{activation_id}"
     markers = tmp_path / "driver" / activation_id
@@ -324,8 +325,16 @@ def test_online_restart_allows_only_a_durable_clean_runner_exit(tmp_path):
             }
         )
     )
-    (private / "events.jsonl").write_text(
-        json.dumps({"type": "runner_stopped", "sequence": 42, "stop_command_id": "stop:worker-1"}) + "\n"
+    (private / log_name).write_text(
+        json.dumps(
+            {
+                "activation_id": activation_id,
+                "type": "runner_stopped",
+                "sequence": 42,
+                "stop_command_id": "stop:worker-1",
+            }
+        )
+        + "\n"
     )
     before = {100: (100, 10), 101: (101, 11), 102: (102, 12)}
     owners = {100: session, 101: session, 102: session}

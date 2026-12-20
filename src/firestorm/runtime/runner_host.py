@@ -17,7 +17,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from firestorm.activity import activity_for_event
+from firestorm.activity import activity_for_event, is_test_command
 from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
 from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
 from firestorm.plugins.agent import RUNNER_HOST_DEFAULT_SESSION_CLASS, profile_for
@@ -44,6 +44,7 @@ from firestorm.runtime.paths import valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
+from firestorm.transcript import TranscriptStore
 
 MAX_COMMAND_BYTES = 24 << 20
 MAX_DRIVER_COMMAND_BYTES = 16 << 20
@@ -85,6 +86,115 @@ _DURABLE_EVENTS = {
     "auto_compaction_started",
     "auto_compaction_finished",
 }
+
+
+# Pi RPC fields with operational meaning that cannot be recovered from its log.
+# Do not forward arbitrary Pi events: new kinds can carry entire transcripts.
+_PI_LIFECYCLE_FIELDS = {
+    "chat_model_changed": ("context_window",),
+    "agent_start": ("causal_command_id",),
+    "agent_end": ("willRetry",),
+    "agent_settled": ("aborted", "source"),
+    "turn_start": (),
+    "turn_end": (),
+    "tool_execution_start": ("toolCallId", "toolName"),
+    "tool_execution_end": ("toolCallId", "toolName", "isError"),
+    "auto_retry_start": ("attempt", "maxAttempts", "delayMs", "errorMessage"),
+    "auto_retry_end": ("success",),
+    "compaction_start": ("reason",),
+    "compaction_end": ("aborted", "willRetry", "errorMessage"),
+    "auto_compaction_started": ("reason", "context_sequence", "context_tokens"),
+    "auto_compaction_finished": (
+        "reason",
+        "context_sequence",
+        "started",
+        "status",
+        "error",
+        "recovery",
+        "tokensBefore",
+        "estimatedTokensAfter",
+    ),
+    "rpc_error": ("error", "errorMessage"),
+    "rpc_protocol_error": ("detail",),
+}
+# Pi emits message_end before appending it. turn_end occurs after the assistant
+# and tool results have been appended; agent_settled also covers retries and
+# the context entries that Pi can flush after turn_end.
+_NATIVE_FENCES = {"turn_end", "compaction_end", "auto_compaction_finished", "agent_settled", "native_progress"}
+
+
+def _pi_lifecycle(event: dict[str, Any]) -> dict[str, Any] | None:
+    kind = event["type"]
+    if (
+        kind == "message_end"
+        and isinstance(message := event.get("message"), dict)
+        and message.get("role") == "assistant"
+    ):
+        # The timing/error transition is a runner observation, not usage data.
+        return {
+            "type": kind,
+            "native_summary": True,
+            "message": {
+                "role": "assistant",
+                **{
+                    key: value[:500] if isinstance(value, str) else value
+                    for key in ("durationMs", "stopReason", "errorMessage")
+                    if type(value := message.get(key)) in (str, int)
+                },
+            },
+            **({"first_output_at": event["first_output_at"]} if "first_output_at" in event else {}),
+        }
+    if (
+        kind == "entry_appended"
+        and isinstance(entry := event.get("entry"), dict)
+        and entry.get("customType") == "firestorm_rate_limit"
+        and isinstance(entry_id := entry.get("id"), str)
+    ):
+        return {"type": "native_progress", "native_anchor": {"entry_id": entry_id}}
+    fields = _PI_LIFECYCLE_FIELDS.get(kind)
+    if fields is None:
+        return None
+    result = {"type": kind}
+    for key in fields:
+        value = event.get(key)
+        if isinstance(value, str):
+            result[key] = value[:500]
+        elif key in event and (value is None or type(value) in (bool, int)):
+            result[key] = value
+    if kind == "compaction_end" and event.get("result") and not event.get("aborted"):
+        result["succeeded"] = True
+    if kind == "chat_model_changed" and isinstance(choice := event.get("chat_model"), dict):
+        result["chat_model"] = {
+            key: value[:500] for key in ("provider", "model", "thinking") if isinstance(value := choice.get(key), str)
+        }
+    if kind == "tool_execution_start":
+        tool = result.get("toolName")
+        args = event.get("args")
+        if not isinstance(args, dict):
+            args = {}
+        if tool == "firestorm_supervise" and args.get("action") == "grade_turn":
+            result["args"] = {"action": "grade_turn"}
+        if tool == "read" and isinstance(path := args.get("path"), str) and 0 < len(path) <= 4096:
+            result["read_path"] = path
+        if tool == "bash":
+            command = args.get("command")
+            if command is None and isinstance(inputs := event.get("input"), dict):
+                command = inputs.get("command")
+            result["is_test_command"] = is_test_command(command)
+    return result
+
+
+def _message_anchor(message: object) -> dict[str, Any] | None:
+    if not isinstance(message, dict):
+        return None
+    if message.get("role") == "toolResult" and isinstance(call_id := message.get("toolCallId"), str):
+        return {"tool_call_id": call_id}
+    if message.get("role") == "assistant":
+        if isinstance(response := message.get("responseId"), str) and response:
+            return {"response_id": response}
+        if type(at := message.get("timestamp")) is int:
+            return {"message_timestamp": at}
+    return None
 
 
 def _bothash_event(message: dict[str, Any]) -> dict[str, Any] | None:
@@ -320,6 +430,7 @@ class RunnerHost:
         self._live_activity: tuple[int, dict[str, str]] | None = None
         self._live_transcript = LiveTranscript()
         self._transcript_path: Path | None = None
+        self._pending_native_anchor: dict[str, Any] | None = None
         self._first_output_at: str | None = None
         self._state: dict[str, Any] = {}
         self._context_usage: dict[str, Any] | None = None
@@ -388,14 +499,18 @@ class RunnerHost:
         self._recover_commands()
 
     def _recover_commands(self) -> None:
+        native: dict[str, Any] | None = None
         for event in self.journal.iter_after(0):
             kind = event.get("type")
             self._summary["last_event_at"] = event.get("recorded_at")
             self._track_compaction_activity(event)
             if kind == "runner_started":
                 self._ever_started = True
-            elif kind == "runner_ready" and event.get("start_idle") is True:
-                self.start_idle = True
+            elif kind == "runner_ready":
+                if event.get("start_idle") is True:
+                    self.start_idle = True
+                if event.get("native_summaries") and native is None:
+                    native = event.get("transcript")
             elif kind == "agent_start":
                 self._recovered_unsettled_turn = True
             if kind == "activation_prompt" and event.get("command_id") == f"initial:{self.activation_id}":
@@ -449,6 +564,19 @@ class RunnerHost:
                     self._commands[command_id]["triggers_turn"] = True
                 elif kind in {"command_result", "command_uncertain"}:
                     self._commands[command_id].update({"status": event["status"], "result": event.get("result")})
+        if native is not None:
+            # This is same-activation crash recovery, not a history scan on a
+            # normal launch. Accumulate only this activation's original slice.
+            transcript = TranscriptStore(Path(native["path"]), pi_session_id=native["native_session_id"])
+            try:
+                with transcript.snapshot(start_offset=native["start_offset"]) as view:
+                    for entry in view.entries_from(view.start_offset):
+                        message = entry.raw.get("message")
+                        if isinstance(message, dict) and message.get("role") == "assistant":
+                            self._accumulate_usage(message)
+            except FileNotFoundError:
+                pass  # Pi has not started persisting messages yet.
+
         if self._summary["budget"]["state"] in {"reached", "stopped"}:
             reasons, _ = self._budget_excess(elapsed="max_elapsed_seconds" in self.budget)
             if not reasons:
@@ -725,6 +853,11 @@ class RunnerHost:
             }
         )
         ready = {"type": "runner_ready", "pi": self._state}
+        if self.journal.compact:
+            ready["native_summaries"] = True
+            ready["pi"] = {key: self._state.get(key) for key in ("sessionId", "sessionFile", "thinkingLevel")}
+            if isinstance(model := self._state.get("model"), dict):
+                ready["pi"]["model"] = {key: model.get(key) for key in ("provider", "id", "contextWindow")}
         native_id = self._state.get("sessionId")
         if isinstance(opened, str) and valid_pi_session_id(native_id):
             path = Path(opened)
@@ -802,6 +935,9 @@ class RunnerHost:
         result["start_idle"] = self.start_idle
         result["settled_sequence"] = self._last_settled_sequence
         result["initial_status"] = "accepted" if self.start_idle and self._phase == "running" else self._initial_status()
+        if self.journal.compact and self._transcript_path is not None:
+            with suppress(OSError):
+                result["native_committed_offset"] = complete_offset(self._transcript_path)
         return result
 
     def _initial_status(self) -> str:
@@ -838,7 +974,7 @@ class RunnerHost:
         kind = event["type"]
         if kind == "message_end":
             self._context_sequence = event["sequence"]
-        elif kind == "compaction_end" and event.get("result") and not event.get("aborted"):
+        elif kind == "compaction_end" and (event.get("succeeded") or event.get("result")) and not event.get("aborted"):
             # Pi can also compact as part of a normal turn. It already covered these messages.
             self._compaction_checked = self._context_sequence
         elif kind in {"auto_compaction_started", "auto_compaction_finished"}:
@@ -1090,6 +1226,13 @@ class RunnerHost:
                 self._live_transcript.observe(event, self._transcript_path)
             except (OSError, UnicodeError):
                 pass  # Disposable updates cannot take the durable runner offline.
+        native_anchor = None
+        if self.journal.compact:
+            if event_type == "message_end" and (anchor := _message_anchor(event.get("message"))) is not None:
+                self._pending_native_anchor = anchor
+            elif event_type in {"turn_end", "agent_settled"}:
+                native_anchor = self._pending_native_anchor
+                self._pending_native_anchor = None
         projected = durable_runner_event(event)
         if projected is None:
             if self._first_output_at is None and is_assistant_delta(event):
@@ -1103,7 +1246,12 @@ class RunnerHost:
                     async with self._event_condition:
                         self._event_condition.notify_all()
             return
-        event = copy.deepcopy(projected)
+        if self.journal.compact:
+            event = projected.copy()
+            if event_type == "message_end" and isinstance(message := event.get("message"), dict):
+                event["message"] = message.copy()  # _bothash_event mutates its input.
+        else:
+            event = copy.deepcopy(projected)
         if event_type == "session_info_changed":
             name = event.get("name")
             if isinstance(name, str) and name.strip() and name != self._summary.get("agent_name"):
@@ -1140,14 +1288,15 @@ class RunnerHost:
             self._state["isStreaming"] = False
         message = event.get("message")
         if (
-            event_type in {"message_start", "message_end"}
+            not self.journal.compact
+            and event_type in {"message_start", "message_end"}
             and isinstance(message, dict)
             and message.get("role") == "user"
         ):
             attachments = self._public_user_message(message)
             if attachments:
                 event["attachments"] = attachments
-        elif event_type == "queue_update":
+        elif not self.journal.compact and event_type == "queue_update":
             for key in ("steering", "followUp"):
                 queued = event.get(key)
                 if isinstance(queued, list):
@@ -1155,7 +1304,23 @@ class RunnerHost:
                         if isinstance(text, str) and (matched := attached_prompt(text)):
                             queued[index] = matched[0]
         try:
-            record = self.journal.append(event, durable=event_type in _DURABLE_EVENTS)
+            if self.journal.compact:
+                lifecycle = _pi_lifecycle(event)
+                if lifecycle is None:
+                    if (activity := activity_for_event(event)) is not None:
+                        self._live_activity = (self.journal.sequence, activity)
+                    async with self._event_condition:
+                        self._event_condition.notify_all()
+                    return
+                if lifecycle["type"] in _NATIVE_FENCES and self._transcript_path is not None:
+                    lifecycle["native_through"] = complete_offset(self._transcript_path)
+                    if native_anchor is not None:
+                        lifecycle["native_anchor"] = native_anchor
+            else:
+                lifecycle = event
+            record = self.journal.append(
+                lifecycle, durable=event_type in _DURABLE_EVENTS or "native_through" in lifecycle
+            )
             if bothash is not None:
                 self.journal.append({**bothash, "message_sequence": record["sequence"]}, durable=True)
         except OSError:
@@ -2008,6 +2173,8 @@ class RunnerHost:
         if self._transcript_path is not None:
             try:
                 exit_event["transcript_end_offset"] = complete_offset(self._transcript_path)
+                if self.journal.compact:
+                    exit_event["native_through"] = exit_event["transcript_end_offset"]
             except OSError:
                 pass  # The next activation can still close the slice at its starting boundary.
         stopped = self.journal.append(exit_event, durable=True)
