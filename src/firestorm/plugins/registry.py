@@ -9,6 +9,24 @@ _WATCH = NativePlugin(
     "watch",
     effects={
         "follow_offer_restack": Effect(EffectSignature(("pull", "head", "base"), "offer", "schedule_restack")),
+        # The review reactor can request these operations only on the bound watch's
+        # observations. The service still checks the live fences and owns execution.
+        "review_take_triggers": Effect(
+            EffectSignature(("selected", "dropped"), "pull_hints", "consume_review_triggers")
+        ),
+        "review_sweep": Effect(EffectSignature(("reason", "pull_hints"), "pull_observations", "schedule_review_sweep")),
+        "review_collect": Effect(EffectSignature(("running_reviews",), "settlements", "collect_reviews")),
+        "review_fire_wakes": Effect(EffectSignature(("watch", "now"), "wake_receipts", "fire_agent_wakes")),
+        "review_release": Effect(EffectSignature(("held_review",), "settlement", "release_held_review")),
+        "review_retire": Effect(EffectSignature(("case", "inactive_reason"), "settlement", "retire_review")),
+        "review_deliver": Effect(EffectSignature(("case", "report"), "settlement", "deliver_review")),
+        "review_expire": Effect(EffectSignature(("case", "deadline"), "settlement", "expire_review")),
+        "review_inspect_runner": Effect(EffectSignature(("activation",), "runner_observation", "inspect_runner")),
+        "review_abandon_missing": Effect(EffectSignature(("case",), "settlement", "abandon_review")),
+        "review_abandon_budget": Effect(EffectSignature(("case",), "settlement", "abandon_review")),
+        "review_abandon_settled": Effect(EffectSignature(("case",), "settlement", "abandon_review")),
+        "review_restart": Effect(EffectSignature(("activation", "runner"), "activation", "restart_runner")),
+        "review_continue": Effect(EffectSignature(("activation", "sequence"), "message_receipt", "nudge_runner")),
         "follow_restack": Effect(EffectSignature(("pull", "head", "base"), "restack", "schedule_restack")),
         "follow_current": Effect(EffectSignature(("pull", "head", "base"), "settlement", "record_restack")),
         "follow_escalate": Effect(EffectSignature(("pull", "head", "base"), "settlement", "record_restack")),

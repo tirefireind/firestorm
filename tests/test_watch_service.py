@@ -998,7 +998,7 @@ def apply_standing_review(
     instance: Path, *, target: str = "cl-review", repair_policy: str | None = None, integration_base: str | None = None,
     reactor_policy: str | None = None, slots: int = 3, hold_labels: tuple[str, ...] = ("wip",),
     webhook_only: bool = False, dry_run_tunable: bool = False,
-    legacy_reactor: bool = False,
+    legacy_reactor: bool = False, reactor_graph: str | None = None,
     publication_policy: str | None = None,
     repair_step: str | None = None, repair_arbitrator: str | None = None, max_repairs: int | None = None,
     legacy_binding: bool = False, auto_rebase: str | None = None, review_turn: str | None = None,
@@ -1031,6 +1031,11 @@ def apply_standing_review(
             'load("//projects/firestorm/defs:review_reactor.star", "review_reactor")\n' + reactor_policy,
         )
         review_options += ', reactor = storm.function(":reactor.star", "reactor")'
+    if reactor_graph is not None:
+        (project / "reactor.star").write_text(
+            'load("@firestorm//defs:review_rules.star", stock = "review_reactor")\n' + reactor_graph,
+        )
+        review_options += ', reactor = storm.graph_ref(":reactor.star", "reactor")'
     if publication_policy is not None:
         (project / "publication.star").write_text(publication_policy)
         review_options += ', review_publication = storm.function(":publication.star", "publication")'
@@ -2082,6 +2087,42 @@ def reactor(phase, facts):
     assert not rig.forgejo.reviews(10)
 
 
+@pytest.mark.parametrize("binding", ["missing", "wrong"])
+def test_typed_reactor_refuses_unbound_wake_in_live_and_replay(tmp_path: Path, binding: str) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    apply_standing_review(tmp_path)
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(sid)
+    wake = rig.web.schedule_agent_wake(sid, "follow-up", 10, "Check this review", now=NOW)
+    trigger = rig.web.submit_watch_trigger("cl-review", source="api")["trigger_id"]
+    bindings = {
+        "missing": '{key: target for key, target in before.handoffs.items() if key != "fire_wakes"}',
+        "wrong": 'dict(before.handoffs, fire_wakes = "review_collect")',
+    }
+    apply_standing_review(tmp_path, reactor_graph=f'''
+before = stock.nodes["before_collect"]
+
+def redirect(phase, facts):
+    return before.run
+
+# The phase node declares the right effects, but the computation exits elsewhere.
+nodes = dict(stock.nodes)
+nodes["before_collect"] = storm.node(redirect, before.returns, next = ["alternate"], handoffs = before.handoffs)
+nodes["alternate"] = storm.node(before.run, before.returns, handoffs = {bindings[binding]})
+reactor = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes)
+''')
+    tick = rig.tick(10)
+    refusal = "alternate.fire_wakes does not bind the host's review_fire_wakes effect"
+    assert refusal in tick["fault"]
+    assert tick["collected"] == []
+    assert tick["sweep"] is None
+    assert not rig.forgejo.reviews(10)
+    assert rig.web.q.agent_wake(id=wake["wake_id"]).state == "pending"
+    assert [row["id"] for row in rig.web.watch_triggers("cl-review")] == [trigger]
+    with pytest.raises(ValueError, match=refusal):
+        replay_bundle(rig.service.bound.bundle, tmp_path, since=NOW.isoformat())
+
+
 @pytest.mark.parametrize("select_after_collect", [False, True])
 def test_pinned_reactor_sweeps_for_a_trigger_submitted_during_collection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, select_after_collect: bool
@@ -2093,13 +2134,20 @@ def test_pinned_reactor_sweeps_for_a_trigger_submitted_during_collection(
         # The bundle change forces a poll to fence the running review before collection.
         apply_standing_review(
             tmp_path,
-            reactor_policy='''
-def reactor(phase, facts):
-    if phase == "before_collect":
-        return {"effects": ["collect"]}
-    if phase == "after_collect" and facts["triggers"]:
-        return {"reason": "trigger:api", "triggers": [t["id"] for t in facts["triggers"]]}
-    return review_reactor(phase, facts)
+            reactor_graph='''
+def before_collect(phase, facts):
+    return {"effects": ["collect"]}
+
+def after_collect(phase, facts):
+    return {"reason": "trigger:api", "triggers": [t["id"] for t in facts["triggers"]]}
+
+def override(phase, run):
+    node = stock.nodes[phase]
+    return storm.node(run, node.returns, handoffs = node.handoffs)
+
+nodes = dict(stock.nodes, before_collect = override("before_collect", before_collect),
+             after_collect = override("after_collect", after_collect))
+reactor = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes)
 ''',
         )
     first = rig.web.submit_watch_trigger("cl-review", source="api")
@@ -2125,6 +2173,18 @@ def reactor(phase, facts):
     tick = rig.tick(10)
     assert tick["sweep"]["reason"] == "trigger:api"
     [second] = submitted
+    bundle = rig.service.bound.bundle
+    since = (NOW + timedelta(seconds=10)).isoformat()
+    replayed = replay_bundle(bundle, tmp_path, since=since)
+    phase = "after_collect" if select_after_collect else "before_collect"
+    [schedule] = [row for row in replayed["samples"]["unchanged"] if row["phase"] == phase]
+    assert schedule["before"] == schedule["after"]
+    assert schedule["after"]["triggers"] == [first["trigger_id"]]
+    assert schedule["after"]["reason"] == "trigger:api"
+    handoffs = ["review_take_triggers", "review_sweep"]
+    if not select_after_collect:
+        handoffs += ["review_collect", "review_fire_wakes"]
+    assert schedule["before_handoffs"] == schedule["after_handoffs"] == handoffs
     if select_after_collect:
         # Coalescing was safe because the trigger had not been selected for a snapshot yet.
         assert second == {"trigger_id": first["trigger_id"], "coalesced": True}

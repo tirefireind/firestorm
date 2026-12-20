@@ -262,6 +262,22 @@ def test_follow_graph_exposes_only_phase_local_handoffs(applied) -> None:
         graph.resolve_handoff("prepared", "resolve", "follow_publish")
 
 
+def test_review_reactor_exposes_only_phase_local_handoffs(applied) -> None:
+    bundle, _ = applied
+    [deployment] = bundle.manifest["flowsets"]
+    review = next(target for target in deployment["flows"] if target["adapter"] == "review")
+    reactor = FlowHost(bundle).graph(review["attr"]["reactor"])
+    expected = {
+        "before_collect": {"take_triggers", "sweep", "collect", "fire_wakes"},
+        "after_collect": {"take_triggers", "sweep"},
+        "held": {"release"},
+        "collect": {"retire", "deliver", "expire", "inspect_runner"},
+        "runner": {"abandon_missing", "abandon_budget", "restart", "abandon_settled", "continue"},
+    }
+    for phase, actions in expected.items():
+        assert set(reactor.reachable(cases={0: phase}).effects) == {"review_" + action for action in actions}
+
+
 def test_prime_catch_up_preserves_green_and_in_flight_heads(applied) -> None:
     bundle, hooks = applied
     chart = applied_chart(bundle, hooks["prime", "catch_up"])

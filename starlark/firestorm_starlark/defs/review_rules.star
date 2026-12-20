@@ -43,12 +43,24 @@ review_status = _leaf(
     [_List, _Text, _Text, _Text, _Text, _Text, _MaybeText, storm.provider("bool")],
     _Dict,
 )
+# The leaf chooses intent; the graph declares what each phase may hand to the
+# watch. A wait is a value only, not a host effect.
+_reactor_actions = {
+    "before_collect": ["take_triggers", "sweep", "collect", "fire_wakes"],
+    "after_collect": ["take_triggers", "sweep"],
+    "held": ["release"],
+    "collect": ["retire", "deliver", "expire", "inspect_runner"],
+    "runner": ["abandon_missing", "abandon_budget", "restart", "abandon_settled", "continue"],
+}
 review_reactor = _phases("review_reactor", _reactor, _Dict, {
     "before_collect": _Dict,
     "after_collect": _Dict,
     "held": _Text,
     "collect": _Text,
     "runner": _Text,
+}, handoffs = {
+    phase: {action: "review_" + action for action in actions}
+    for phase, actions in _reactor_actions.items()
 })
 review_continuation = _phases("review_continuation", _continuation, _Dict, {
     "entry": _Text,
