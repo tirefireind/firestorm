@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import uuid
 from collections import Counter
@@ -538,9 +539,32 @@ def _projected_keys(event: dict) -> list[bytes]:
     return []
 
 
+_NESTED_CALL_INDEX = re.compile(r"[1-9][0-9]*")
+_NESTED_TOOL_EVENTS = {"tool_execution_start", "tool_execution_update", "tool_execution_end"}
+
+
+def _covered_by_codemode(event: dict, native_tools: set[str], completed_codemode: set[str]) -> bool:
+    call_id = event.get("toolCallId")
+    if not isinstance(call_id, str) or call_id in native_tools:
+        return False  # A native call must still match its own records exactly.
+    if "parentToolCallId" in event and event["parentToolCallId"] != call_id.rpartition("/")[0]:
+        return False
+    while True:
+        call_id, _, index = call_id.rpartition("/")
+        if not call_id or not _NESTED_CALL_INDEX.fullmatch(index):
+            return False
+        if call_id in native_tools:
+            # Stop at the closest native ancestor; do not skip an incomplete or
+            # unrelated native call on the way to an outer codemode call.
+            return call_id in completed_codemode
+
+
 def verify_native(store: TranscriptStore, start: int, end: int, sources: list[Source]) -> None:
     """Verify a single registered slice. A neighbouring activation cannot satisfy it."""
     counts: Counter[bytes] = Counter()
+    native_tools: set[str] = set()
+    codemode_calls: set[str] = set()
+    codemode_results: set[str] = set()
     with store.snapshot(start_offset=start, end_offset=end) as view:
         for entry in view.entries_from(start):
             counts[_key("entry", entry.raw)] += 1
@@ -548,6 +572,25 @@ def verify_native(store: TranscriptStore, start: int, end: int, sources: list[So
                 counts.update(_projected_keys(event))
                 if key := _native_user_key(event):
                     counts[key] += 1
+                message = event.get("message")
+                if not isinstance(message, dict):
+                    continue
+                role, content = message.get("role"), message.get("content")
+                if role == "assistant" and isinstance(content, list):
+                    for part in content:
+                        if (
+                            isinstance(part, dict)
+                            and part.get("type") == "toolCall"
+                            and isinstance(call_id := part.get("id"), str)
+                        ):
+                            native_tools.add(call_id)
+                            if part.get("name") == "codemode":
+                                codemode_calls.add(call_id)
+                elif role == "toolResult" and isinstance(call_id := message.get("toolCallId"), str):
+                    native_tools.add(call_id)
+                    if message.get("toolName") == "codemode":
+                        codemode_results.add(call_id)
+    completed_codemode = codemode_calls & codemode_results
     used: Counter[tuple[str, bytes]] = Counter()
     for source in sources:
         kind = source.event["type"]
@@ -557,6 +600,11 @@ def verify_native(store: TranscriptStore, start: int, end: int, sources: list[So
         if kind in {"turn_end", "agent_end"} or (
             kind == "message_start" and not payload(durable_runner_event(source.event))
         ):
+            continue
+        # Pi emits nested lifecycles (including progress) for the live UI, but
+        # commits only the outer codemode call and result. Historical updates
+        # outside this scope still need proof; they may contain unique drafts.
+        if kind in _NESTED_TOOL_EVENTS and _covered_by_codemode(source.event, native_tools, completed_codemode):
             continue
         keys = _projected_keys(source.event)
         if not keys:
