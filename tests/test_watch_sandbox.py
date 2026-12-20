@@ -28,6 +28,7 @@ from firestorm.runtime.control_sandbox import (
 from firestorm.runtime.pi_rpc import PiRpcProcess
 from firestorm.runtime.runner_host import RunnerHost, firestorm_extension
 from firestorm.store import Store
+from firestorm.transcript import TranscriptStore
 
 # Reads the monorepo itself through Bazel's runfiles, so it has nothing to check
 # in Firestorm's exported repo.
@@ -996,7 +997,8 @@ def test_only_a_critic_takes_a_watch_cache_and_it_gets_review_tools_only(
 
 @pytest.mark.skipif(not Path("/usr/bin/pi").is_file(), reason="requires system Pi")
 @pytest.mark.parametrize("unsandboxed", [False, True], ids=["sandboxed-mender", "unsandboxed-head"])
-def test_real_pi_opens_saved_history_from_another_slot(tmp_path, forge, monkeypatch, unsandboxed):
+@pytest.mark.parametrize("shorter", [False, True], ids=["longer-cwd", "shorter-cwd"])
+def test_real_pi_opens_saved_history_from_another_slot(tmp_path, forge, monkeypatch, unsandboxed, shorter):
     if not unsandboxed:
         if not shutil.which("bwrap"):
             pytest.skip("requires bubblewrap")
@@ -1007,7 +1009,8 @@ def test_real_pi_opens_saved_history_from_another_slot(tmp_path, forge, monkeypa
             pytest.skip("bubblewrap namespaces unavailable")
     checkout = ReviewCheckout(tmp_path / "watch", str(forge))
     head = checkout.fetch_ref("trunk")
-    first, second = (checkout.prepare_slot(slot, head).resolve() for slot in (1, 0))
+    slots = (100, 0) if shorter else (0, 100)
+    first, second = (checkout.prepare_slot(slot, head).resolve() for slot in slots)
     home = tmp_path / "home"
     home.mkdir()
     env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
@@ -1040,13 +1043,20 @@ export default function(pi) {
         finally:
             await initial.close(timeout=1)
         saved = Path(state["sessionFile"])
-        before = saved.read_text()
+        before = saved.read_bytes()
         assert json.loads(before.splitlines()[0])["cwd"] == str(first)
-        assert "cross-slot history" in before
+        store = TranscriptStore.for_pi(session_dir, state["sessionId"])
+        with store.snapshot() as predecessor:
+            boundary = predecessor.committed_bytes
+            history = [entry.raw for entry in predecessor.page(20)]
+        assert boundary == len(before)
+        assert history[-1]["message"]["content"] == "cross-slot history"
+        sidecar_prefix = store.index_path.read_bytes()
+        inode = saved.stat().st_ino
 
         host = RunnerHost(
             activation_id="second", role="supervisor" if unsandboxed else "mender",
-            cwd=second, session_dir=session_dir, executable="/usr/bin/pi",
+            cwd=second, session_dir=session_dir,
             journal_path=root / "events.jsonl", control_socket=root / "control.sock",
             events_socket=root / "events.sock", driver_socket=root / "driver.sock",
             extra_args=pi_args, resume_pi_session_id=state["sessionId"], start_idle=unsandboxed,
@@ -1062,9 +1072,20 @@ export default function(pi) {
             assert host.snapshot()["pi_session_id"] == state["sessionId"]
             assert host.snapshot()["pi_session_file"] == str(saved)
             assert list(session_dir.glob("*.jsonl")) == [saved]
-            new_header, _, history = saved.read_text().partition("\n")
-            assert json.loads(new_header)["cwd"] == str(second)
-            assert history.startswith(before.partition("\n")[2])
+            # Pi's own bash execution uses its runtime cwd and appends a record to the native log.
+            result = await host.rpc.command("bash", command="pwd")
+            assert result["success"], result
+            assert result["data"]["output"].strip() == str(second)
+            with store.snapshot(end_offset=boundary) as predecessor:
+                assert [entry.raw for entry in predecessor.page(20)] == history
+            assert saved.read_bytes().startswith(before)
+            assert saved.stat().st_ino == inode
+            with store.snapshot(start_offset=boundary) as successor:
+                appended = [entry.raw["message"] for entry in successor.page(20) if entry.raw["type"] == "message"]
+                assert [(message["role"], message["output"].strip()) for message in appended] == [
+                    ("bashExecution", str(second)),
+                ]
+            assert store.index_path.read_bytes().startswith(sidecar_prefix)
         finally:
             await host.close()
 

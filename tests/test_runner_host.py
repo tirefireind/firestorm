@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -839,18 +840,20 @@ def test_interrupt_stops_an_active_critic_pi_turn(tmp_path: Path, monkeypatch: p
 
 
 @pytest.mark.parametrize(
-    ("opened_saved_file", "session_id", "error"),
+    ("version", "opened_saved_file", "session_id", "error"),
     [
-        (True, "local_pi-123", None),
-        (False, "local_pi-123", "Pi did not open the selected saved transcript"),
-        (True, "different-id", "Pi opened a different session ID"),
+        (3, True, "local_pi-123", None),
+        (3, False, "local_pi-123", "Pi did not open the selected saved transcript"),
+        (3, True, "different-id", "Pi opened a different session ID"),
+        (2, True, "local_pi-123", "saved Pi transcript is not in append-only Pi session format (version 3)"),
     ],
 )
-def test_exact_pi_resume_verifies_the_id_and_file(tmp_path, monkeypatch, opened_saved_file, session_id, error):
+def test_exact_pi_resume_verifies_the_id_and_file(tmp_path, monkeypatch, version, opened_saved_file, session_id, error):
     session_dir = tmp_path / "previous" / "pi-session"
     session_dir.mkdir(parents=True)
     saved = session_dir / "imported_local_pi-123.jsonl"
-    saved.write_text('{"type":"session","version":3,"id":"local_pi-123"}\n')
+    before = f'{{"type":"session","version":{version},"id":"local_pi-123"}}\n'
+    saved.write_text(before)
     blank = session_dir / "fresh_local_pi-123.jsonl"
     rpc_calls, listeners = [], []
 
@@ -889,13 +892,15 @@ def test_exact_pi_resume_verifies_the_id_and_file(tmp_path, monkeypatch, opened_
         assert host.snapshot()["pi_session_file"] == str(saved)
         assert len(listeners) == 3
     else:
-        with pytest.raises(RuntimeError, match=error):
+        error_type = RuntimeError if version == 3 else ValueError
+        with pytest.raises(error_type, match=re.escape(error)):
             asyncio.run(host.start())
         assert not listeners
         assert not any(event["type"] == "runner_ready" for event in host.journal.iter_after(0))
         failure = json.loads((tmp_path / "failure.json").read_text())
         assert (failure["activation_id"], failure["startup_error"]) == ("resumed", error)
-    assert rpc_calls == [(session_dir, ("--session", str(saved)))]
+    assert rpc_calls == ([(session_dir, ("--session", str(saved)))] if version == 3 else [])
+    assert saved.read_text() == before
 
 
 def test_a_restored_runner_waits_for_the_wake_message_without_a_model_turn(tmp_path: Path) -> None:
@@ -903,7 +908,7 @@ def test_a_restored_runner_waits_for_the_wake_message_without_a_model_turn(tmp_p
         root = tmp_path / "resumed"
         session_dir = tmp_path / "previous" / "pi-session"
         session_dir.mkdir(parents=True)
-        (session_dir / "saved_fake-session.jsonl").write_text('{"type":"session","id":"fake-session"}\n')
+        (session_dir / "saved_fake-session.jsonl").write_text('{"type":"session","version":3,"id":"fake-session"}\n')
         host = RunnerHost(
             activation_id="resumed",
             role="supervisor",
