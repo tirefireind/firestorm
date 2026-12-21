@@ -2463,7 +2463,7 @@ class Supervising:
             return self._queue_plan_item(payload)
         if action == "attach_minion":
             from firestorm.watch.commands import (  # noqa: PLC0415 -- commands imports watch peers
-                MINION_KINDS,
+                ATTACHMENT_CAPABILITIES,
                 attach_minion,
             )
 
@@ -2474,7 +2474,8 @@ class Supervising:
                 note=f"{config.id} attached the {payload['minion']} minion",
                 instance_root=self.service.instance_root,
             )
-            return f"attached the {kind} minion: {MINION_KINDS[kind]['attached']}. Attached: {', '.join(attached) or 'none'}"
+            message = ATTACHMENT_CAPABILITIES[kind].attached_message
+            return f"attached the {kind} minion: {message}. Attached: {', '.join(attached) or 'none'}"
         if action == "spawn_task" and "mend" not in config.minions:
             raise ValueError(f"no mend minion is attached to {config.id}; attach_minion mend first")
         if action == "rebase_pull":
