@@ -22,7 +22,7 @@ from firestorm import app as web
 from firestorm.bundles.binding import available_templates, resolve
 from firestorm.bundles.cli import main as bundle_cli
 from firestorm.bundles.editing import revise_capacity
-from firestorm.bundles.manifest import BundleError, build_stormfile, install, read
+from firestorm.bundles.manifest import Bundle, BundleError, build_stormfile, install, read
 from firestorm.bundles.personas import coordinator_actor_defaults
 from firestorm.bundles.reconcile import read_reconcile_state, reconcile_project_stormfile
 from firestorm.driver.main import _register_applied_jobs
@@ -236,6 +236,40 @@ def test_global_storm_graph_can_be_invoked_for_any_specific_repository(tmp_path:
         assert commands.job_template(store, "sv-beta-run") == "standard-prime"
     finally:
         store.db.close()
+
+
+def test_catalog_order_does_not_determine_the_resolved_target(tmp_path: Path) -> None:
+    def publish(name: str, *targets: dict) -> str:
+        deployment = {"name": name, "flows": list(targets), "triggers": []}
+        bundle = Bundle({"flowsets": [deployment], "layers": [], "secrets": []})
+        install(bundle, tmp_path, environ={})
+        return bundle.manifest_id
+
+    repo = {"forge": "https://git.example.com/", "repo": "acme/widget"}
+    scope = ("https://git.example.com", "acme/widget")
+    shared = {"name": "shared", "rule": "prime", "attr": {"repo": repo}}
+    direct = {"name": "direct", "rule": "review_minion", "attr": {"repo": repo}}
+    global_pin = publish("a-global", {**shared, "attr": {"repo": None}})
+    custom = {**shared, "name": "custom", "rule": "project_rule", "template": True}
+    project_pin = publish("b-project", shared, direct, custom)
+    publish("c-later", {**direct, "name": "later"})
+
+    assert available_templates(tmp_path, repository=scope) == [
+        {"name": "shared", "scope": "global", "manifest_id": global_pin}
+    ]
+    invoked = resolve(tmp_path, "sv-new", repository=scope, template="shared")
+    assert invoked is not None and invoked.manifest_id == project_pin
+    assert invoked.target["name"] == "sv-new" and invoked.target["invoked_from"] == "shared"
+
+    # An explicit template flag allows resolution but does not supply a catalog binding.
+    explicit = resolve(tmp_path, "sv-custom", repository=scope, template="custom")
+    assert explicit is not None and explicit.target["rule"] == "project_rule"
+
+    standing = resolve(tmp_path, "direct", repository=scope, invoke=True)
+    assert standing is not None and standing.target == direct
+
+    default = resolve(tmp_path, "later", repository=scope, project_default=True, invoke=True)
+    assert default is not None and default.manifest_id == project_pin and default.target == shared
 
 
 def test_standing_trigger_rejects_global_target_without_concrete_repo(tmp_path: Path) -> None:

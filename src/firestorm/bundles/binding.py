@@ -309,6 +309,33 @@ def _target_repo_key(target: dict[str, Any]) -> tuple[str, str] | None:
     return str(repo.get("forge") or "").rstrip("/"), str(repo["repo"])
 
 
+@dataclass(frozen=True)
+class _AppliedTarget:
+    target: dict[str, Any]
+
+    @property
+    def repository(self) -> tuple[str, str] | None:
+        return _target_repo_key(self.target)
+
+    @property
+    def template(self) -> bool:
+        return is_template(self.target)
+
+    @property
+    def template_binding(self) -> bool:
+        return target_binding(self.target).template
+
+
+def _applied_targets(
+    instance: Path, *, inspection: bool = False
+) -> Iterator[tuple[str, Bundle, dict[str, _AppliedTarget]]]:
+    """Ordered target facts for each bundle, without deciding which candidates a caller accepts."""
+    bundles = _inspection_bundles(instance) if inspection else ((b.manifest_id, b) for b in active_bundles(instance))
+    for pin, bundle in bundles:
+        targets, _ = bundle_targets(bundle)
+        yield pin, bundle, {name: _AppliedTarget(target) for name, target in targets.items()}
+
+
 def resolve(
     instance: Path,
     job_id: str,
@@ -348,46 +375,26 @@ def resolve(
         return Resolved(pin, bound, targets[name], targets, triggers).with_overrides(overrides)
 
     wanted = _repo_key(repository)
-    global_match: tuple[str, Bundle, dict[str, Any]] | None = None
-    bundles = _inspection_bundles(instance) if inspection else ((b.manifest_id, b) for b in active_bundles(instance))
-    for pin, bundle in bundles:
-        targets, _ = bundle_targets(bundle)
-
-        def matches_repo(target: dict[str, Any]) -> bool:
-            target_repo = _target_repo_key(target)
-            if target_repo is None:
-                return False
-            return wanted is not None and target_repo == wanted
-
-        def is_global_template(target: dict[str, Any]) -> bool:
-            return is_template(target) and _target_repo_key(target) is None
-
-        target = targets.get(job_id)
-        if target and (template is None or template == job_id):
-            target_repo = _target_repo_key(target)
-            if (target_repo is None and wanted is None) or (
-                target_repo is not None and (wanted is None or target_repo == wanted)
-            ):
-                capacity = bundle.manifest.get("invocations", {}).get(job_id)
-                return bind(pin, bundle, target, instantiate=is_template(target) and bool(capacity))
-        primes = [
-            candidate
-            for candidate in targets.values()
-            if is_template(candidate)
-            and matches_repo(candidate)
-            and (template is None or candidate["name"] == template)
-        ]
-        if project_default and primes:
-            return bind(pin, bundle, primes[0])
-        if (invoke or template is not None) and primes:
-            return bind(pin, bundle, primes[0], instantiate=True)
-        if global_match is None and template is not None and wanted is not None:
-            for candidate in targets.values():
-                if is_global_template(candidate) and candidate["name"] == template:
-                    global_match = (pin, bundle, candidate)
-                    break
+    global_match: tuple[str, Bundle, _AppliedTarget] | None = None
+    for pin, bundle, targets in _applied_targets(instance, inspection=inspection):
+        # Direct names outrank invocation within a bundle, not across earlier bundles.
+        direct = targets.get(job_id)
+        if direct is not None and (template is None or template == job_id) and wanted in (None, direct.repository):
+            capacity = bundle.manifest.get("invocations", {}).get(job_id)
+            return bind(pin, bundle, direct.target, instantiate=direct.template and bool(capacity))
+        if wanted is None or not (project_default or invoke or template is not None):
+            continue
+        for name, candidate in targets.items():
+            if (template is not None and name != template) or not candidate.template:
+                continue
+            scope = candidate.repository
+            if scope == wanted:
+                return bind(pin, bundle, candidate.target, instantiate=not project_default)
+            if scope is None and template is not None and global_match is None:
+                global_match = (pin, bundle, candidate)
     if global_match is not None:
-        return bind(*global_match, instantiate=True)
+        pin, bundle, candidate = global_match
+        return bind(pin, bundle, candidate.target, instantiate=True)
     return None
 
 
@@ -431,27 +438,20 @@ def _explicit_skills(actor: dict[str, Any], attributes: dict[str, Any]) -> tuple
 
 
 def available_templates(instance: Path, *, repository: tuple[str, str] | None = None) -> list[dict[str, Any]]:
-    """Every prime template invocable for `repository`: repo-scoped templates matching it, plus
-    global templates (with `repo = None`) that can be bound to any repository."""
+    """List the first catalog-eligible declaration per name, not the winner of job resolution."""
     wanted = _repo_key(repository)
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for bundle in active_bundles(instance):
-        targets, _ = bundle_targets(bundle)
-        for flow in targets.values():
-            if not is_template(flow) or not target_binding(flow).template:
+    for pin, _, targets in _applied_targets(instance):
+        for name, candidate in targets.items():
+            if name in seen or not (candidate.template and candidate.template_binding):
                 continue
-            target_repo = _target_repo_key(flow)
-            if target_repo is not None:
-                if wanted is None or target_repo != wanted:
-                    continue
-                scope = "repo"
-            else:
-                scope = "global"
-            if flow["name"] in seen:
+            target_repo = candidate.repository
+            if target_repo is not None and target_repo != wanted:
                 continue
-            seen.add(flow["name"])
-            found.append({"name": flow["name"], "scope": scope, "manifest_id": bundle.manifest_id})
+            seen.add(name)
+            scope = "global" if target_repo is None else "repo"
+            found.append({"name": name, "scope": scope, "manifest_id": pin})
     return found
 
 
