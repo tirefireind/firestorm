@@ -12,7 +12,11 @@ import pytest
 
 from firestorm.cli import main
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.ops import dispatch_cli
 from firestorm.ops.dispatch_cli import run
+from firestorm.plugins.embeddings import EmbeddingCache, text_sha256
+from firestorm.plugins.protocol import HostAccess
+from firestorm.plugins.workflow_effects import WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.runtime.maintenance import owner_lock
 
 NOW = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
@@ -39,6 +43,172 @@ def _args(root, *, apply=False, vacuum=False):
 
 def _traces(db):
     return db.execute("SELECT id, last_seen_at, (observation_json IS NOT NULL OR payload_id IS NOT NULL) FROM decision_chart_trace ORDER BY id").fetchall()
+
+
+def _workflow(store, run_id="flow"):
+    q = store.watches.q
+    with store.db:
+        assert (
+            q.insert_review_run(
+                id=run_id,
+                watch_id="storm",
+                pr=12,
+                head_sha="head",
+                base_ref="trunk",
+                base_sha="base",
+                manifest_id="pin",
+                rule_key=run_id,
+                supersession_group=None,
+                event_json="{}",
+            )
+            == 1
+        )
+
+
+def _runner(db, now, backend=None, *, run_id="flow"):
+    return WorkflowHostEffects(
+        db,
+        HostAccess(WORKFLOW_HOST_GRANTS, lambda _: False, storm_id="storm"),
+        run_id,
+        now,
+        lambda: backend,
+    )
+
+
+def _effect(key, name, **args):
+    return {"actors": {}, "host_effects": {key: {"effect": name, "args": args}}}
+
+
+def test_document_write_rolls_back_if_receipt_cannot_commit(tmp_path):
+    store = DispatchStore(tmp_path / "dispatch.sqlite3")
+    plan = _effect("put", "docs_put", collection="records", documents=[{"doc_id": "a", "doc": {}}])
+    with closing(store.db) as db:
+        _workflow(store)
+        db.execute("""CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON workflow_host_effect
+                      BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END""")
+        runner = _runner(db, NOW)
+        with pytest.raises(sqlite3.IntegrityError, match="journal unavailable"):
+            runner.advance(plan, {})
+        assert store.watches.q.storm_document(storm_id="storm", collection="records", doc_id="a") is None
+        assert list(store.watches.q.workflow_host_effects(run_id="flow")) == []
+        db.execute("DROP TRIGGER reject_receipt")
+        settled = {}
+        runner.advance(plan, settled)
+        assert settled["put"]["documents"] == [{"doc_id": "a", "rev": 1, "changed": True}]
+
+
+def test_interrupted_http_reservation_never_reissues_request(tmp_path):
+    class ProcessLost(BaseException):
+        pass
+
+    class Backend:
+        space = "fixture"
+        calls = 0
+
+        def embed(self, _texts):
+            self.calls += 1
+            raise ProcessLost()
+
+    backend = Backend()
+    path = tmp_path / "dispatch.sqlite3"
+    store = DispatchStore(path)
+    plan = _effect("embed", "embed", texts=["private input"], profile="default")
+    with closing(store.db) as db:
+        _workflow(store)
+        with pytest.raises(ProcessLost):
+            _runner(db, NOW, backend).advance(plan, {})
+        reservation = store.watches.q.workflow_host_effect(run_id="flow", future_key="embed")
+        assert (reservation.status, reservation.receipt_json) == ("pending", None)
+    store = DispatchStore(path, migrate=False)
+    with closing(store.db) as db:
+        settled = {}
+        _runner(db, NOW, backend).advance(plan, settled)
+        assert settled["embed"]["status"] == "unavailable"
+        assert backend.calls == 1
+        receipt = store.watches.q.workflow_host_effect(run_id="flow", future_key="embed")
+        assert (receipt.status, json.loads(receipt.receipt_json)) == ("settled", settled["embed"])
+
+
+def test_offline_prunes_expired_docs_and_unreferenced_vectors_but_preserves_receipts(tmp_path, monkeypatch):
+    monkeypatch.setattr(dispatch_cli, "DEFAULT_CACHE_ENTRIES", 1)
+    backend = SimpleNamespace(space="fixture", embed=lambda texts: [(3.0, 4.0)] * len(texts))
+    path = tmp_path / "dispatch.sqlite3"
+    store = DispatchStore(path)
+    put = _effect(
+        "put",
+        "docs_put",
+        collection="records",
+        documents=[
+            {"doc_id": "a", "doc": {"durable": "snapshot"}, "expires_at": NOW.isoformat()},
+        ],
+    )
+    read = _effect("get", "docs_get", collection="records", doc_id="a")
+    embed = _effect("embed", "embed", texts=["keep"], profile="default")
+    plan = {"actors": {}, "host_effects": put["host_effects"] | read["host_effects"] | embed["host_effects"]}
+    before = {}
+    with closing(store.db) as db:
+        _workflow(store)
+        _runner(db, OLD, backend).advance(plan, before)
+        with db:
+            EmbeddingCache(db).put("fixture", text_sha256("drop"), [1.0, 0.0], now=NOW)
+    dry_run = run(_args(tmp_path), now=NOW)
+    assert (dry_run.expired_documents_to_delete, dry_run.embedding_vectors_to_prune) == (1, 1)
+    applied = run(_args(tmp_path, apply=True), now=NOW)
+    assert (applied.expired_documents_to_delete, applied.embedding_vectors_to_prune) == (1, 1)
+    store = DispatchStore(path, migrate=False)
+    with closing(store.db) as db:
+        assert store.watches.q.storm_document(storm_id="storm", collection="records", doc_id="a") is None
+        assert EmbeddingCache(db).get("fixture", text_sha256("drop")) is None
+        replay = {}
+        _runner(db, NOW).advance(plan, replay)
+        assert replay == before
+        assert replay["get"]["document"]["doc"] == {"durable": "snapshot"}
+
+
+def test_expiry_and_recreation_do_not_reuse_a_replayed_patch_fence(tmp_path):
+    path = tmp_path / "dispatch.sqlite3"
+    store = DispatchStore(path)
+    put = _effect(
+        "put",
+        "docs_put",
+        collection="records",
+        documents=[{"doc_id": "a", "doc": {"owner": "original"}, "expires_at": NOW.isoformat()}],
+    )
+    read = _effect("read", "docs_get", collection="records", doc_id="a")
+    plan = {"actors": {}, "host_effects": put["host_effects"] | read["host_effects"]}
+    before = {}
+    with closing(store.db) as db:
+        _workflow(store)
+        _runner(db, OLD).advance(plan, before)
+
+    assert run(_args(tmp_path, apply=True, vacuum=True), now=NOW).expired_documents_to_delete == 1
+    store = DispatchStore(path, migrate=False)
+    with closing(store.db) as db:
+        _workflow(store, "replacement")
+        replacement = {}
+        _runner(db, NOW, run_id="replacement").advance(
+            _effect("put", "docs_put", collection="records", documents=[{"doc_id": "a", "doc": {"owner": "new"}}]),
+            replacement,
+        )
+        runner = _runner(db, NOW)
+        replay = {}
+        runner.advance(plan, replay)
+        assert replay == before
+        stale_patch = _effect(
+            "patch",
+            "docs_patch",
+            collection="records",
+            doc_id="a",
+            patch={"owner": "stale"},
+            expected_rev=replay["read"]["document"]["rev"],
+        )
+        plan["host_effects"].update(stale_patch["host_effects"])
+        runner.advance(plan, replay)
+        new_rev = replacement["put"]["documents"][0]["rev"]
+        assert replay["patch"] == {"status": "conflict", "doc_id": "a", "rev": new_rev}
+        assert new_rev > before["read"]["document"]["rev"]
+        row = store.watches.q.storm_document(storm_id="storm", collection="records", doc_id="a")
+        assert (row.run_id, row.rev, json.loads(row.doc_json)) == ("replacement", new_rev, {"owner": "new"})
 
 
 def test_dry_run_backup_apply_and_vacuum(tmp_path: Path):

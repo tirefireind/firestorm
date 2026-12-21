@@ -2899,6 +2899,7 @@ DELETE FROM embedding_cache WHERE (embedding_space, text_sha256) IN (
     WHERE (embedding_space, text_sha256) NOT IN (
         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(:protected_json)
     )
+    AND (embedding_space, text_sha256) NOT IN (SELECT embedding_space, text_sha256 FROM workflow_embedding_ref)
     ORDER BY last_used_at, embedding_space, text_sha256
     LIMIT max(0, (SELECT count(*) FROM embedding_cache) - :max_entries)
 );
@@ -2906,3 +2907,152 @@ DELETE FROM embedding_cache WHERE (embedding_space, text_sha256) IN (
 -- name: migration_0060_mend_observation_draft#
 -- A live pull refused a follow-up that would acquire a visible hold.
 ALTER TABLE mend_observation ADD COLUMN draft_pr INTEGER;
+
+-- name: migration_0061_workflow_host_effects#
+-- A retained read can outlive all document rows. Keep one revision high-water
+-- mark per storm, independent of document TTL and run retention.
+CREATE TABLE storm_document_clock (
+    storm_id TEXT NOT NULL PRIMARY KEY,
+    last_rev INTEGER NOT NULL CHECK (typeof(last_rev) = 'integer' AND last_rev > 0)
+);
+
+CREATE TABLE storm_document (
+    storm_id TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    partition_key TEXT NOT NULL,
+    sort_key TEXT NOT NULL,
+    schema_ver INTEGER NOT NULL,
+    rev INTEGER NOT NULL CHECK (typeof(rev) = 'integer' AND rev > 0),
+    run_id TEXT NOT NULL,
+    doc_json TEXT NOT NULL CHECK (json_valid(doc_json)),
+    doc_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT,
+    PRIMARY KEY (storm_id, collection, doc_id)
+);
+CREATE INDEX storm_document_partition ON storm_document (storm_id, collection, partition_key, sort_key DESC);
+CREATE INDEX storm_document_updated ON storm_document (storm_id, collection, updated_at DESC);
+CREATE INDEX storm_document_run ON storm_document (run_id, collection);
+CREATE INDEX storm_document_expiry ON storm_document (expires_at) WHERE expires_at IS NOT NULL;
+
+-- Advance only on a real change, in the same transaction as the receipt.
+CREATE TRIGGER storm_document_clock_insert AFTER INSERT ON storm_document BEGIN
+    INSERT INTO storm_document_clock (storm_id, last_rev) VALUES (NEW.storm_id, NEW.rev)
+    ON CONFLICT (storm_id) DO UPDATE SET last_rev = excluded.last_rev;
+END;
+CREATE TRIGGER storm_document_clock_update AFTER UPDATE ON storm_document BEGIN
+    UPDATE storm_document_clock SET last_rev = NEW.rev WHERE storm_id = NEW.storm_id;
+END;
+
+CREATE TABLE workflow_host_effect (
+    run_id TEXT NOT NULL REFERENCES review_run (id) ON DELETE CASCADE,
+    future_key TEXT NOT NULL,
+    effect_name TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'settled')),
+    receipt_json TEXT CHECK (json_valid(receipt_json)),
+    settled_at TEXT,
+    CHECK ((status = 'pending' AND effect_name = 'embed' AND receipt_json IS NULL AND settled_at IS NULL)
+        OR (status = 'settled' AND receipt_json IS NOT NULL AND settled_at IS NOT NULL)),
+    PRIMARY KEY (run_id, future_key)
+);
+
+CREATE VIEW workflow_embedding_ref AS
+SELECT json_extract(effect.receipt_json, '$.embedding_space') AS embedding_space, hashes.value AS text_sha256
+FROM workflow_host_effect AS effect, json_each(effect.receipt_json, '$.text_hashes') AS hashes
+WHERE effect.effect_name = 'embed' AND effect.status = 'settled';
+
+-- name: bind-workflow-host-run?
+SELECT state FROM review_run WHERE id = :run_id AND watch_id = :storm_id;
+
+-- name: workflow-host-effects
+-- Plans verify fingerprints without re-reading potentially large read receipts.
+SELECT future_key, effect_name, request_hash
+FROM workflow_host_effect WHERE run_id = :run_id ORDER BY future_key;
+
+-- name: workflow-host-effect?
+SELECT effect_name, request_hash, status, receipt_json FROM workflow_host_effect
+WHERE run_id = :run_id AND future_key = :future_key;
+
+-- name: journal-workflow-host-effect!
+INSERT INTO workflow_host_effect (run_id, future_key, effect_name, request_hash, status, receipt_json, settled_at)
+VALUES (:run_id, :future_key, :effect_name, :request_hash,
+        CASE WHEN :receipt_json IS NULL THEN 'pending' ELSE 'settled' END, :receipt_json, :settled_at);
+
+-- name: settle-workflow-host-effect!
+UPDATE workflow_host_effect SET status = 'settled', receipt_json = :receipt_json, settled_at = :now
+WHERE run_id = :run_id AND future_key = :future_key AND status = 'pending';
+
+-- name: begin-workflow-host-write!
+BEGIN IMMEDIATE;
+
+-- name: storm-document?
+SELECT doc_id, partition_key, sort_key, schema_ver, rev, run_id, doc_json, doc_sha256, created_at, updated_at, expires_at
+FROM storm_document WHERE storm_id = :storm_id AND collection = :collection AND doc_id = :doc_id;
+
+-- name: write-storm-document!
+INSERT INTO storm_document (
+    storm_id, collection, doc_id, partition_key, sort_key, schema_ver, rev, run_id,
+    doc_json, doc_sha256, created_at, updated_at, expires_at
+)
+VALUES (:storm_id, :collection, :doc_id, :partition_key, :sort_key, :schema_ver,
+        COALESCE((SELECT last_rev FROM storm_document_clock WHERE storm_id = :storm_id), 0) + 1, :run_id,
+        :doc_json, :doc_sha256, :now, :now, :expires_at)
+ON CONFLICT (storm_id, collection, doc_id) DO UPDATE SET
+    partition_key = excluded.partition_key, sort_key = excluded.sort_key, schema_ver = excluded.schema_ver,
+    rev = excluded.rev, run_id = excluded.run_id, doc_json = excluded.doc_json,
+    doc_sha256 = excluded.doc_sha256, updated_at = excluded.updated_at, expires_at = excluded.expires_at
+WHERE storm_document.doc_sha256 != excluded.doc_sha256 OR storm_document.partition_key != excluded.partition_key
+   OR storm_document.sort_key != excluded.sort_key OR storm_document.schema_ver != excluded.schema_ver
+   OR storm_document.expires_at IS NOT excluded.expires_at;
+
+-- name: query-storm-documents
+WITH predicates AS MATERIALIZED (
+    SELECT json_extract(value, '$.path') AS path, json_extract(value, '$.op') AS op,
+           json_extract(value, '$.args') AS args FROM json_each(:predicates)
+)
+SELECT doc_id, partition_key, sort_key, schema_ver, rev, run_id, doc_json, doc_sha256, created_at, updated_at, expires_at
+FROM storm_document AS doc
+WHERE storm_id = :storm_id AND collection = :collection
+  AND (expires_at IS NULL OR expires_at > :now)
+  AND (:partition_key IS NULL OR partition_key = :partition_key)
+  AND (:sort_prefix IS NULL OR instr(sort_key, :sort_prefix) = 1)
+  AND (:sort_gt IS NULL OR sort_key > :sort_gt) AND (:sort_gte IS NULL OR sort_key >= :sort_gte)
+  AND (:sort_lt IS NULL OR sort_key < :sort_lt) AND (:sort_lte IS NULL OR sort_key <= :sort_lte)
+  AND NOT EXISTS (
+      SELECT 1 FROM predicates AS p
+      WHERE NOT CASE p.op
+        WHEN '$exists' THEN (json_type(doc.doc_json, p.path) IS NOT NULL) = json_extract(p.args, '$[0]')
+        ELSE (p.op IN ('$ne', '$nin')) != EXISTS (
+            SELECT 1 FROM json_each(p.args) AS arg
+            WHERE (json_type(doc.doc_json, p.path) = arg.type OR (
+                json_type(doc.doc_json, p.path) IN ('integer', 'real') AND arg.type IN ('integer', 'real')
+            )) AND CASE p.op
+              WHEN '$gt' THEN json_extract(doc.doc_json, p.path) > arg.value
+              WHEN '$gte' THEN json_extract(doc.doc_json, p.path) >= arg.value
+              WHEN '$lt' THEN json_extract(doc.doc_json, p.path) < arg.value
+              WHEN '$lte' THEN json_extract(doc.doc_json, p.path) <= arg.value
+              WHEN '$prefix' THEN instr(json_extract(doc.doc_json, p.path), arg.value) = 1
+              ELSE json_extract(doc.doc_json, p.path) IS arg.value
+            END
+        )
+      END
+  )
+ORDER BY sort_key DESC, doc_id ASC
+LIMIT :limit;
+
+-- name: count-expired-storm-documents?
+SELECT count(*) AS total FROM storm_document WHERE expires_at <= :now;
+
+-- name: delete-expired-storm-documents!
+DELETE FROM storm_document WHERE expires_at <= :now;
+
+-- name: count-prunable-workflow-embeddings?
+SELECT min(
+    max(0, (SELECT count(*) FROM embedding_cache) - :max_entries),
+    (SELECT count(*) FROM embedding_cache WHERE (embedding_space, text_sha256) NOT IN (
+        SELECT embedding_space, text_sha256 FROM workflow_embedding_ref
+    ))
+) AS total;

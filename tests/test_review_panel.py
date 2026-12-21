@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import timedelta
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,9 @@ from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
 from firestorm.bundles.runtime import RuleError
 from firestorm.driver.main import _register_applied_jobs
+from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
+from firestorm.plugins import embeddings
 from firestorm.statechart import DEFS
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_retention import RETENTION
@@ -977,6 +980,105 @@ def run(ctx):
     assert rig.runners.launched == [launch]
     settled = watch.work.workflows.run(candidate)
     assert (settled.id, settled.state) == (run.id, "posted")
+
+
+@pytest.mark.parametrize("have_backend", [True, False], ids=["document-order", "unavailable-embedding-order"])
+def test_review_workflow_reopens_dispatch_and_hydrates_host_receipts(tmp_path, monkeypatch, have_backend):
+    (tmp_path / "coroutine.star").write_text("""
+def run(ctx):
+    docs = ctx.actions.docs
+    record = {"payload": {"phases": ["started"]}}
+    put = docs.put("put", "records", "item", record)
+    record["payload"]["phases"].append("patch")
+    before = docs.get("before", "records", "item")
+    texts = ["text", "text"]
+    embedding = ctx.actions.embed("embed", texts)
+    texts.append("not embedded")
+    receipt = put["documents"][0] if embedding["status"] == "ok" else embedding
+    record["receipt_keys"] = receipt.keys()
+    patch = docs.patch("patch", "records", "item", record, expected_rev = put["documents"][0]["rev"])
+    record["payload"]["phases"].append("not written")
+    lens = ctx.attr.workflow_options.reviewers[0]
+    future = ctx.actions.spawn_actor(key = lens.name, actor = lens.actor, deadline = duration.hours(2))
+    [actor] = ctx.actions.await_all([future])
+    read = docs.get("read", "records", "item")
+    ctx.actions.done({
+        "before": before["document"], "patch": patch, "read": read["document"],
+        "actor": actor["state"], "embedding": embedding,
+    })
+""")
+    requests = []
+
+    def response(request, *, timeout):
+        requests.append(json.loads(request.data))
+        assert timeout == 2
+        return BytesIO(b'{"data": [{"index": 0, "embedding": [3, 4]}]}')
+
+    monkeypatch.setattr(embeddings, "urlopen", response)
+    rig = Rig(tmp_path)
+    lens = 'review_lens("logic", "Check logic", critic)'
+    bundle = _bundle(
+        tmp_path,
+        target="review_minion",
+        options=f'workflow = storm.function(":coroutine.star", "run"), workflow_options = struct(reviewers = [{lens}])',
+    )
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
+    if have_backend:
+        watch.environ["FIRESTORM_EMBEDDING_URL"] = "http://127.0.0.1:1/v1"
+        watch.environ["FIRESTORM_EMBEDDING_MODEL"] = "fixture"
+    rig.tick(0, watch)
+    run = watch.work.workflows.run(candidate)
+    assert run.state != "failed", run.result_json
+    [launch] = rig.runners.launched
+    run_id = run.id
+    q = rig.dispatch.watches.q
+    receipts = {row.future_key: row for row in q.workflow_host_effects(run_id=run_id)}
+    assert receipts.keys() == {"put", "before", "patch", "embed"}
+    before = q.workflow_host_effect(run_id=run_id, future_key="before")
+    assert json.loads(before.receipt_json)["document"]["doc"] == {"payload": {"phases": ["started"]}}
+    row = q.storm_document(storm_id=watch.config.id, collection="records", doc_id="item")
+    compact = json.loads(q.workflow_host_effect(run_id=run_id, future_key="embed").receipt_json)
+    if have_backend:
+        assert compact["text_hashes"] == [embeddings.text_sha256("text")] * 2
+        assert "vectors" not in compact
+    else:
+        assert compact == {"status": "unavailable", "embedding_space": None, "vectors": []}
+    cache_before = rig.dispatch.db.execute("SELECT * FROM embedding_cache").fetchone()
+    rig.dispatch.db.close()
+    rig.dispatch = DispatchStore(rig.dispatch_path, migrate=False)
+    watch = rig.make("matrix")  # Reopen with no backend configured; must hydrate the old space.
+    rig.web.record_pr_review(
+        command_id="journal-test",
+        activation_id=launch["activation_id"],
+        pr=candidate.number,
+        head_sha=candidate.head_sha,
+        checks=[],
+        verdict="no_verdict",
+        body="Report.",
+        summary="Report.",
+        report=_report("logic"),
+    )
+    rig.tick(6, watch)
+    run = watch.work.workflows.run(candidate)
+    assert (run.id, run.state) == (run_id, "done"), run.result_json
+    result = json.loads(run.result_json)
+    assert result["actor"] == "reported"
+    assert result["patch"] == {"status": "ok", "doc_id": "item", "rev": row.rev, "changed": True}
+    assert result["before"]["doc"] == {"payload": {"phases": ["started"]}}
+    expected_keys = ["changed", "doc_id", "rev"] if have_backend else ["embedding_space", "status", "vectors"]
+    patched_doc = {"payload": {"phases": ["started", "patch"]}, "receipt_keys": expected_keys}
+    assert json.loads(row.doc_json) == patched_doc
+    assert (result["read"]["run_id"], result["read"]["rev"], result["read"]["doc"]) == (run_id, row.rev, patched_doc)
+    if have_backend:
+        assert result["embedding"]["embedding_space"] == compact["embedding_space"]
+        first, second = result["embedding"]["vectors"]
+        assert first == second == pytest.approx([0.6, 0.8])
+        assert requests == [{"model": "fixture", "input": ["text"]}]
+    else:
+        assert result["embedding"] == compact
+        assert not requests
+    assert rig.dispatch.db.execute("SELECT * FROM embedding_cache").fetchone() == cache_before
+    assert not rig.forgejo.posted
 
 
 @pytest.mark.parametrize("handoff", [True, False])

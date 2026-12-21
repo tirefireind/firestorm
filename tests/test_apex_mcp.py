@@ -426,8 +426,9 @@ def test_direction_refresh_timeout_does_not_stall_dispatch(tmp_path: Path, monke
 
     async def exercise() -> None:
         loop = asyncio.get_running_loop()
-        fetching, mailbox_ran = asyncio.Event(), asyncio.Event()
+        fetching, mailbox_ran, reconciled = asyncio.Event(), asyncio.Event(), asyncio.Event()
         release, finished = Event(), Event()
+        reconcile_once = dispatch._reconcile
 
         def stalled_fetch(*_args, **_kwargs):
             loop.call_soon_threadsafe(fetching.set)
@@ -439,8 +440,13 @@ def test_direction_refresh_timeout_does_not_stall_dispatch(tmp_path: Path, monke
             if fetching.is_set() and not finished.is_set():
                 mailbox_ran.set()
 
+        def run_reconcile(web_store, instance_root):
+            reconcile_once(web_store, instance_root)
+            loop.call_soon_threadsafe(reconciled.set)
+
         monkeypatch.setattr(reconcile, "_fetch_mirror", stalled_fetch)
         monkeypatch.setattr(dispatch.MailboxHost, "run_once", run_mailbox)
+        monkeypatch.setattr(dispatch, "_reconcile", run_reconcile)
         task = asyncio.create_task(dispatch._run(SimpleNamespace(config=config, once=False, interval=0.01)))
         try:
             await asyncio.wait_for(mailbox_ran.wait(), timeout=5)
@@ -448,6 +454,8 @@ def test_direction_refresh_timeout_does_not_stall_dispatch(tmp_path: Path, monke
             assert store.directions.search(source, **scope) == []
             with pytest.raises(ValueError, match="refresh is already in progress"):
                 reconcile.project_direction_source(project, tmp_path, refresh=True)
+            # A mailbox tick does not imply the separate reconcile worker has published state.
+            await asyncio.wait_for(reconciled.wait(), timeout=5)
             [outcome] = reconcile.read_reconcile_state(tmp_path).values()
             assert outcome["status"] == "absent" and outcome["standing_targets"] == []
         finally:

@@ -5,6 +5,7 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,8 @@ from firestorm.bundles.personas import default_persona
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops import migrate
 from firestorm.ops.migrate import migrate_databases
+from firestorm.plugins.protocol import HostAccess
+from firestorm.plugins.workflow_effects import WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.schema import prepare
 from firestorm.store import Store
 
@@ -361,6 +364,7 @@ def test_dispatch_bookkeeping_cutover(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 _REVIEW_JOURNAL_CUTOVER = "migration_0057_review_journal"
+_TRACE_READY = "migration_0058_decision_trace_runs"
 _JOURNAL_SCOPE = dict(watch_id="watch-a", pr=42, head_sha="head-a", base_ref="trunk")
 _PIN = '{ "manifest_id" : "review-v1", "param_values" : {"model":"old"}, "change":{"patch":"pinned"} }'
 _PUBLICATION = f'{{"verdict":"approve","review_id":72,"published_at":"{_STAMP}"}}'
@@ -383,15 +387,82 @@ def _dispatch_feed(q):
     ).fetchall()
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgraded"])
-def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
+def _seed_trace_ready_feed(db, q):
+    observation = '{"input":"retained"}'
+    with db:
+        q.insert_decision_definition(chart="review_turn", digest="pin", definition_json="{}")
+        q.intern_decision_payload(digest="input", observation_json=observation)
+        payload = q.decision_payload_id(digest="input", observation_json=observation).id
+        q.insert_decision_trace(
+            watch_id="watch-a",
+            entity_key="pr:42",
+            revision="head-a",
+            chart="review_turn",
+            digest="pin",
+            phase="settled",
+            path='["ready"]',
+            exit_kind="active",
+            effect="",
+            observed_at=_STAMP,
+            observation_json=None,
+            payload_id=payload,
+            latest_sweep="sweep-a",
+        )
+        trace = q.latest_decision_trace(watch_id="watch-a", entity_key="pr:42", chart="review_turn", phase="settled")
+        q.insert_watch_sweep_event(
+            watch_id="watch-a",
+            at=_STAMP,
+            reason="fixture",
+            error=None,
+            noop=0,
+            triggers='["fixture"]',
+            first_trace=trace.id,
+            last_trace=trace.id,
+            sweep_token="sweep-a",
+        )
+        q.record_dispatch_decision_cause(
+            watch_id="watch-a",
+            entity_key="pr:42",
+            revision="head-a",
+            activation_id="linked",
+            at=_STAMP,
+        )
+    return trace.id, observation
+
+
+def _replay_cutover_document(db):
+    runner = WorkflowHostEffects(
+        db,
+        HostAccess(WORKFLOW_HOST_GRANTS, lambda _: False, storm_id="watch-a"),
+        "held",
+        datetime.fromisoformat(_STAMP),
+        lambda: None,
+    )
+    plan = {
+        "actors": {"actor": {}},
+        "host_effects": {
+            "put": {
+                "effect": "docs_put",
+                "args": {"collection": "records", "documents": [{"doc_id": "a", "doc": {"ok": True}}]},
+            }
+        },
+    }
+    settled = {}
+    runner.advance(plan, settled, actor_keys={"actor"})
+    return settled["put"]
+
+
+@pytest.mark.parametrize("starting_schema", ["fresh", "pre-bridge", "trace-ready"])
+def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, starting_schema: str) -> None:
+    legacy = starting_schema == "pre-bridge"
+    trace_ready = starting_schema == "trace-ready"
     web_path = tmp_path / "web.sqlite3"
     dispatch_path = tmp_path / "dispatch.sqlite3"
     with monkeypatch.context() as m:
-        if legacy:
+        cutoff = {"pre-bridge": _REVIEW_JOURNAL_CUTOVER, "trace-ready": "migration_0059"}.get(starting_schema)
+        if cutoff:
             m.setattr(
-                _watch_queries, "_MIGRATIONS",
-                [entry for entry in _watch_queries._MIGRATIONS if entry[0] < _REVIEW_JOURNAL_CUTOVER],
+                _watch_queries, "_MIGRATIONS", [entry for entry in _watch_queries._MIGRATIONS if entry[0] < cutoff],
             )
         migrate_databases(tmp_path, web_path)
 
@@ -458,7 +529,19 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             assert not old.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_REVIEW_JOURNAL_CUTOVER,)).fetchone()
             assert _journal_rows(old, "workflow") == before
         else:
+            if trace_ready:
+                assert old.execute("SELECT MAX(name) FROM anosqlc_migration").fetchone()[0] == _TRACE_READY
+                assert not old.execute("SELECT 1 FROM sqlite_schema WHERE name = 'workflow_host_effect'").fetchone()
+                trace_id, observation = _seed_trace_ready_feed(old, old_q)
+                initial_traces = old_q.replay_decision_observations(since=_STAMP).fetchall()
+                assert [(row.id, row.observation_json) for row in initial_traces] == [(trace_id, observation)]
+                assert _journal_rows(old, "review") == before
+                assert old_q.review_run_by_id(id="held").state == "held"
             initial_feed = _dispatch_feed(old_q)
+            if trace_ready:
+                linked = next(row for row in initial_feed if row.session_id == "linked")
+                assert json.loads(linked.detail)["decision"] == trace_id
+                assert json.loads(linked.detail)["triggers"] == ["fixture"]
 
         migrate_databases(tmp_path, web_path)
         dispatch = DispatchStore(dispatch_path, migrate=False)
@@ -490,6 +573,13 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             assert [r.activation_id for r in q.ordinary_review_cases(watch_id="watch-a", pr=42, head_sha="head-a")] == [
                 "ordinary", "old-actor",
             ]
+
+            if trace_ready:
+                assert q.replay_decision_observations(since=_STAMP).fetchall() == initial_traces
+                receipt = _replay_cutover_document(db)
+                assert receipt["status"] == "ok" and receipt["documents"][0]["changed"]
+                persisted = q.workflow_host_effect(run_id="held", future_key="put")
+                assert persisted.status == "settled" and json.loads(persisted.receipt_json) == receipt
 
             run = dict(**_JOURNAL_SCOPE, base_sha="base-a", manifest_id="review-v2", event_json="{}",
                        supersession_group="review-group")
@@ -542,6 +632,11 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         assert q.review_run_effect(run_id="current", future_key="report").expires_at == _STAMP
         assert _journal_rows(db, "review") == _journal_rows(db, "workflow")
         assert _dispatch_feed(q) == feed
+        if trace_ready:
+            # Reopen after the legacy writer superseded the run. Only replay is
+            # allowed now; no host write can run again on this terminal run.
+            assert q.review_run_by_id(id="held").state == "stale"
+            assert _replay_cutover_document(db) == receipt
 
 
 def test_job_command_queue_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
