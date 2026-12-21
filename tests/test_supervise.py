@@ -3324,6 +3324,44 @@ def test_external_merge_reconciles_reassigned_pull_after_observed_close(tmp_path
     assert (receipt["kind"], receipt["event_key"]) == ("pr_merged", str(number))
 
 
+def test_cross_job_control_cannot_dismiss_reviews_at_submission_or_dispatch(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, apex=True)
+    head = rig.start()
+    job = rig.service.config.id
+    assert commands.has_cross_job_control(commands.job_settings(rig.web, job))
+
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(60)
+    config = rig.service.config
+    assert rig.dispatch.watches.branch_owner(rig.web, config.repo_key, config.repo, WORKING) == job
+    pr = pull(1401, base_ref=WORKING, head_repo=config.repo, base_repo=config.repo)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.review(pr.number, "critic", "REQUEST_CHANGES", pr.head_sha, "P1: Broken API.")
+
+    payload = {"pr": pr.number, "reason": "Superseded"}
+    refusal = "dismiss_review is for the prime that owns the pull request's target branch"
+    with pytest.raises(ValueError, match=refusal):
+        rig.ask(head, "dismiss_review", **payload)
+    assert not rig.web.wq.pending_job_commands(job_id=job).fetchall()
+
+    # The repository-scoped queue bypasses runner admission, so dispatch must refuse on its own.
+    commands.submit_scoped_task_command(
+        rig.web,
+        dispatch_path=rig.dispatch_path,
+        command_id="scoped-dismiss",
+        job_id=job,
+        action="dismiss_review",
+        payload=payload,
+    )
+    rig.tick(120, sweep=False)
+    assert any(
+        row.text == f"The director asked dismiss_review (scoped-dismiss): refused: {refusal}"
+        for row in rig.service.work.records.events(job)
+    )
+    [review] = rig.forgejo.reviews(pr.number)
+    assert review.state == "REQUEST_CHANGES" and not review.dismissed
+
+
 def test_only_director_answered_consultations_can_unlock_p0_review_dismissal(tmp_path: Path):
     rig = Rig(tmp_path)
     head = rig.start()
