@@ -34,6 +34,7 @@ from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES
+from firestorm.runtime.paths import control_cwd
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
 from firestorm.runtime.runner_host import RunnerHost, _queue_entries, _queued_prompts, run_host
@@ -1622,7 +1623,12 @@ def test_runner_close_drains_open_tail_with_terminal_event(tmp_path: Path) -> No
         await host.start()
         tail = RunnerClient(root / "control.sock", root / "events.sock").tail(0)
         try:
-            assert (await asyncio.wait_for(anext(tail), timeout=2))["type"] == "runner_started"
+            started = await asyncio.wait_for(anext(tail), timeout=2)
+            assert started["type"] == "runner_started"
+            # The workspace, and the directory Pi itself runs in, where a relative path it names starts: this
+            # fixture's read-only sandbox runs Pi in its private directory beside the session.
+            private = control_cwd((root / "pi-session").resolve())
+            assert (started["cwd"], started["pi_cwd"]) == (str(tmp_path), str(private))
             closing = asyncio.create_task(host.close())
             observed = []
             while True:

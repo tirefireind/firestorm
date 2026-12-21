@@ -847,6 +847,12 @@ ORDER BY a.created_at, a.agent_id;
 INSERT INTO resource_event (at, watch_id, agent_id, activation_id, kind, resource, action, detail)
 VALUES (:at, :watch_id, :agent_id, :activation_id, :kind, :resource, :action, :detail);
 
+-- name: workspace-holder?
+-- The last record of a workspace path: which activation acquired or released it last.
+SELECT activation_id, "action" FROM resource_event
+WHERE kind = 'workspace' AND resource = :resource
+ORDER BY seq DESC LIMIT 1;
+
 -- name: held-resources
 -- What an activation acquired and has not released, oldest first.
 SELECT

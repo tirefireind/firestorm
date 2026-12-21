@@ -38,6 +38,62 @@ WHERE
         AND COALESCE(json_extract(body, '$.role'), json_extract(body, '$.message.role')) = 'user'
     ));
 
+-- name: migration_0031_runner_working_directories#
+-- Which runners started in a directory, for the file viewer to tell whether a workspace was handed on.
+CREATE INDEX IF NOT EXISTS event_runner_working_directory ON event (json_extract(body, '$.cwd'), seq)
+WHERE kind = 'runner_started';
+
+-- name: session-working-directory?
+-- Where the session's runner last started: its workspace, and Pi's own directory within it (older runners
+-- recorded only the workspace).
+SELECT
+    seq,
+    json_extract(body, '$.cwd') AS cwd,
+    json_extract(body, '$.pi_cwd') AS pi_cwd
+FROM event
+WHERE session_id = :session_id AND kind = 'runner_started'
+ORDER BY seq DESC LIMIT 1;
+
+-- name: working-directory-handed-on?
+-- A runner of another storm or chat started in this workspace after this session's did: what is there now
+-- is that one's. (A chat that wakes starts a new session in its own worktree: that is still its own.)
+SELECT 1 AS handed_on FROM event
+WHERE
+    kind = 'runner_started' AND json_extract(body, '$.cwd') = :cwd
+    AND seq > :since AND job_id != :job_id
+LIMIT 1;
+
+-- name: migration_0032_artifact_delivery#
+-- Who each attachment was given to. Artifact rows are keyed by content and name only their first uploader;
+-- the same file attached in two chats is one row and two deliveries.
+CREATE TABLE artifact_delivery (
+    artifact_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    PRIMARY KEY (artifact_id, recipient)
+);
+
+-- name: record-artifact-delivery!
+-- A session, or a chat (a job: a landing page's opening attachments), was given this attachment.
+INSERT OR IGNORE INTO artifact_delivery (artifact_id, recipient) VALUES (:artifact_id, :recipient);
+
+-- name: session-received-attachment?
+-- Whether an attachment reached this session: given to it or to its chat. Before deliveries were recorded,
+-- the artifact row (its first uploader), and a message sent to the session or one it received, said so.
+SELECT 1 AS received
+WHERE
+    EXISTS (SELECT 1 FROM artifact_delivery WHERE artifact_id = :artifact_id AND recipient IN (:session_id, :job_id))
+    OR EXISTS (SELECT 1 FROM artifact WHERE id = :artifact_id AND session_id IN (:session_id, :job_id))
+    OR EXISTS (
+        SELECT 1 FROM session_message AS m, json_each(m.attachments) AS a
+        WHERE m.session_id = :session_id AND json_extract(a.value, '$.id') = :artifact_id
+    )
+    OR EXISTS (
+        SELECT 1 FROM event AS e, json_each(e.body, '$.attachments') AS a
+        WHERE
+            e.session_id = :session_id AND e.kind IN ('message_start', 'message_end')
+            AND json_extract(a.value, '$.id') = :artifact_id
+    );
+
 -- name: latest-event-seq?
 SELECT COALESCE(MAX(seq), 0) AS cursor FROM event
 WHERE session_id = :session_id;

@@ -662,6 +662,7 @@ def watch_routes(
                         app.store.q.record_artifact(
                             session_id=made["job_id"], path=str(app.store.artifact_root / ref["id"]), **ref
                         )
+                        app.store.q.record_artifact_delivery(artifact_id=ref["id"], recipient=made["job_id"])
         except (KeyError, TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
         return JSONResponse({"ok": True, **made})
