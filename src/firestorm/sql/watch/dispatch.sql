@@ -2847,3 +2847,38 @@ FROM trusted_refresh WHERE activation_id IS NOT NULL AND (state = 'resolving' OR
 -- name: migration_0056_dispatch_task_plan_assignment#
 -- Only insert at task creation. NULL distinguishes legacy tasks from a captured empty selection.
 ALTER TABLE dispatch_task ADD COLUMN plan_assignment_json TEXT;
+
+-- name: migration_0059_embedding_cache#
+CREATE TABLE embedding_cache (
+    embedding_space TEXT NOT NULL,
+    text_sha256 TEXT NOT NULL CHECK (length(text_sha256) = 64 AND text_sha256 NOT GLOB '*[^0-9a-f]*'),
+    dim INTEGER NOT NULL CHECK (typeof(dim) = 'integer' AND dim BETWEEN 1 AND 8192),
+    vector_blob BLOB NOT NULL CHECK (typeof(vector_blob) = 'blob' AND length(vector_blob) = 4 * dim),
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    PRIMARY KEY (embedding_space, text_sha256)
+);
+CREATE INDEX embedding_cache_lru ON embedding_cache (last_used_at, embedding_space, text_sha256);
+
+-- name: cached-embedding?
+SELECT dim, vector_blob FROM embedding_cache
+WHERE embedding_space = :embedding_space AND text_sha256 = :text_sha256;
+
+-- name: insert-embedding!
+INSERT INTO embedding_cache (embedding_space, text_sha256, dim, vector_blob, created_at, last_used_at)
+VALUES (:embedding_space, :text_sha256, :dim, :vector_blob, :now, :now)
+ON CONFLICT (embedding_space, text_sha256) DO NOTHING;
+
+-- name: touch-embedding!
+UPDATE embedding_cache SET last_used_at = max(last_used_at, :now)
+WHERE embedding_space = :embedding_space AND text_sha256 = :text_sha256;
+
+-- name: prune-embeddings!
+DELETE FROM embedding_cache WHERE (embedding_space, text_sha256) IN (
+    SELECT embedding_space, text_sha256 FROM embedding_cache
+    WHERE (embedding_space, text_sha256) NOT IN (
+        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(:protected_json)
+    )
+    ORDER BY last_used_at, embedding_space, text_sha256
+    LIMIT max(0, (SELECT count(*) FROM embedding_cache) - :max_entries)
+);

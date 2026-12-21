@@ -100,6 +100,18 @@ bazel run //projects/firestorm:firestorm-bundle -- apply "$PWD/.firestorm" \
   --instance "$FIRESTORM_INSTANCE_ROOT" --env-file ~/.config/firestorm/instance.env
 ```
 
+## Vector math (`vector`)
+
+Stormfiles and their libraries can call `vector.norm(v)`, `vector.dot(a, b)`,
+`vector.cosine(a, b)`, and `vector.cosine_distance(a, b)` (`1 - cosine`).
+`vector.pairwise_cosine(left, right)` returns a list of rows in `left` order,
+with a column for each vector in `right` order. These operations are pure.
+
+A vector is a list or tuple of 1–8192 finite numbers. Compared vectors must
+have matching dimensions, and cosine operations require nonzero vectors.
+Pairwise cosine accepts at most 16,384 cells (an empty side counts as one for
+this limit); empty inputs produce an empty matrix or rows with no columns.
+
 ## Dynamic parameters (`storm.param`)
 
 Declare runtime-tunable parameters once and pass them directly as target/actor values (not in Starlark control flow):

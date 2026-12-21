@@ -9,7 +9,7 @@ from typing import Any
 
 import starlark as sl
 
-from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts
+from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, new_starlark_module
 from firestorm.plugins.protocol import Effect, EffectSignature, HostAccess, PluginRegistry
 from firestorm.plugins.registry import PLUGINS
 
@@ -108,7 +108,7 @@ class InvalidRuleSelector(ValueError):
 class RuleGraph:
     def __init__(self, ref: dict[str, str], loader: Any, registry: PluginRegistry = PLUGINS) -> None:
         label, name = function_parts(ref)
-        module = sl.Module()
+        module = new_starlark_module()
         source = f"load({json.dumps(label)}, _rule = {json.dumps(name)})\n" + _BRIDGE
         sl.eval(module, sl.parse("rule_graph.star", source, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
         self._module = module.freeze()
@@ -270,7 +270,7 @@ class RuleGraph:
     def call_helper(self, symbol: str, *args: Any) -> Any:
         if symbol not in self._helpers:
             _, name = function_parts({"kind": "function", "label": self._label, "name": symbol})
-            module = sl.Module()
+            module = new_starlark_module()
             source = f"load({json.dumps(self._label)}, helper = {json.dumps(name)})\ninvoke = helper\n"
             sl.eval(
                 module, sl.parse("rule_helper.star", source, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, self._loader
