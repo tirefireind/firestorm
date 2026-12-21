@@ -1,47 +1,18 @@
 // What an agent's tool call ran, as a person reads it: the blocks a command row draws above its output.
 // Pure functions over the call's name and arguments (session_pane.html turns the blocks into DOM):
 //   commandView(name, args) -> [{kind: 'line' | 'path' | 'code' | 'diff' | 'prose' | 'list' | 'field', ...}]
-//   highlight(text, lang)   -> [[className | null, text], ...], which together are the text exactly
+//   highlight(text, lang)   -> [[className | null, text], ...], which together are the text exactly (Prism's)
 //   lineDiff(before, after) -> [{op: ' ' | '-' | '+', text}, ...]
 // Shaped by real calls: bash heredoc scripts (Python fed to python3, test files written with tee), Pi's JS API
 // (codemode: tools.write with whole files in template literals), edits as old and new text, whole-file writes, and
 // Firestorm's own tools whose arguments are Markdown briefs.
 (root => {
-  const KEYWORDS = {
-    python: 'and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield None True False self',
-    js: 'async await break case catch class const continue default delete do else export extends finally for from function if import in instanceof let new of return static super switch this throw try typeof var void while yield null undefined true false',
-    shell: 'case do done elif else esac exit export fi for function if in local readonly return set shift then trap unset until while',
-  };
-  // Comments, strings, numbers and words, in the order they are tried at each position.
-  const TOKENS = {
-    python: /(#[^\n]*)|("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|[rbfu]{0,2}"(?:\\.|[^"\\\n])*"?|[rbfu]{0,2}'(?:\\.|[^'\\\n])*'?)|(\b\d[\d_]*(?:\.\d+)?\b)|([A-Za-z_]\w*)/g,
-    js: /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|(`(?:\\[\s\S]|[^`\\])*`?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)|(\b\d[\d_]*(?:\.\d+)?\b)|([A-Za-z_$][\w$]*)/g,
-    shell: /((?:^|(?<=\s))#[^\n]*)|('[^']*'?|"(?:\\.|[^"\\])*"?)|(\$\{[^}\n]*\}?|\$\w+|\$[@#?$!*0-9])|([A-Za-z_][\w-]*)/g,
-  };
-  const LANGS = {py: 'python', pyi: 'python', js: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', jsx: 'js', json: 'js', sh: 'shell', bash: 'shell', zsh: 'shell'};
+  // Languages by Prism's names (code_highlight.js highlights them); Starlark files are highlighted as Python.
+  const LANGS = {py: 'python', pyi: 'python', bzl: 'starlark', star: 'starlark', bazel: 'starlark', js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', ts: 'typescript', tsx: 'typescript', json: 'json', sh: 'bash', bash: 'bash', zsh: 'bash'};
+  const FILES = {BUILD: 'starlark', WORKSPACE: 'starlark', Stormfile: 'starlark', Tillerfile: 'starlark'};
 
-  function highlight(text, lang) {
-    const pattern = TOKENS[lang];
-    if (!pattern || !text) return [[null, text || '']];
-    const keywords = new Set(KEYWORDS[lang].split(' '));
-    const tokens = [];
-    let at = 0;
-    const push = (cls, value) => {
-      const last = tokens.at(-1);
-      if (last && last[0] === cls) last[1] += value; else tokens.push([cls, value]);
-    };
-    pattern.lastIndex = 0;
-    for (let match; (match = pattern.exec(text));) {
-      if (match[0] === '') { pattern.lastIndex++; continue; }
-      if (match.index > at) push(null, text.slice(at, match.index));
-      const [whole, comment, string, number, word] = match;
-      push(comment ? 'tok-comment' : string ? 'tok-string' : number ? (lang === 'shell' ? 'tok-var' : 'tok-number')
-        : word && keywords.has(word) ? 'tok-keyword' : null, whole);
-      at = match.index + whole.length;
-    }
-    if (at < text.length) push(null, text.slice(at));
-    return tokens;
-  }
+  // Code in [className | null, text] pieces: Prism's, through code_highlight.js, or the text as it is without them.
+  const highlight = (text, lang) => root.FirestormHighlight ? root.FirestormHighlight.tokens(text, lang) : [[null, text || '']];
 
   // A line diff (longest common subsequence). Past a size where that would be slow, the old lines go and the new come.
   function lineDiff(before, after) {
@@ -67,13 +38,18 @@
 
   const lines = text => text.split('\n').length;
   const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
-  const langOf = path => LANGS[String(path || '').split('.').pop().toLowerCase()] || null;
+  const langOf = path => {
+    const name = String(path || '').split('/').pop();
+    // Own keys only: a file named like an object's own property ("constructor") is not a language.
+    const own = (map, key) => (Object.hasOwn(map, key) ? map[key] : null);
+    return own(FILES, name) || (name.includes('.') ? own(LANGS, name.split('.').pop().toLowerCase()) : null);
+  };
 
   // A shell command: its own lines highlighted as shell, and each heredoc's body set apart in its own language.
   function shellBlocks(command) {
     const blocks = [];
     let shell = [];
-    const flush = () => { if (shell.length) blocks.push({kind: 'code', lang: 'shell', text: shell.join('\n'), prompt: !blocks.length}); shell = []; };
+    const flush = () => { if (shell.length) blocks.push({kind: 'code', lang: 'bash', text: shell.join('\n'), prompt: !blocks.length}); shell = []; };
     const source = command.split('\n');
     for (let index = 0; index < source.length; index++) {
       const line = source[index];
@@ -86,8 +62,9 @@
       while (end < source.length && (strip ? source[end].replace(/^\t+/, '') : source[end]) !== tag) body.push(source[end++]);
       if (!body.length) continue;
       flush();
-      const named = {PY: 'python', PYTHON: 'python', JS: 'js', NODE: 'js', TS: 'js', SH: 'shell', BASH: 'shell'}[tag.toUpperCase()];
-      const lang = named || (/\bpython3?\b|uv run python/.test(line) ? 'python' : /\bnode\b/.test(line) ? 'js' : null);
+      const tags = {PY: 'python', PYTHON: 'python', JS: 'javascript', NODE: 'javascript', TS: 'typescript', SH: 'bash', BASH: 'bash', JSON: 'json'};
+      const named = Object.hasOwn(tags, tag.toUpperCase()) ? tags[tag.toUpperCase()] : null;
+      const lang = named || (/\bpython3?\b|uv run python/.test(line) ? 'python' : /\bnode\b/.test(line) ? 'javascript' : null);
       blocks.push({kind: 'code', lang, text: body.join('\n'), label: `<<${tag}${lang ? ` · ${lang}` : ''} · ${plural(body.length, 'line')}`, nested: true});
       index = end - 1;  // the closing tag is the shell's again
     }
@@ -132,7 +109,7 @@
       return [...shellBlocks(command), ...rest];
     }
     if (name === 'codemode' && typeof code === 'string')
-      return [{kind: 'code', lang: 'js', text: code, label: `Pi JS · ${plural(lines(code), 'line')}`}];
+      return [{kind: 'code', lang: 'javascript', text: code, label: `Pi JS · ${plural(lines(code), 'line')}`}];
     if (name === 'edit' && typeof path === 'string' && Array.isArray(args.edits) && args.edits.length && args.edits.every(validEdit))
       return [{kind: 'path', text: path, note: plural(args.edits.length, 'edit')}, {kind: 'diff', hunks: args.edits.map(editHunk)}];
     if (name === 'write' && typeof path === 'string' && typeof args.content === 'string')
