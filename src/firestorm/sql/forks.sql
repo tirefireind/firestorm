@@ -51,13 +51,13 @@ SELECT seq FROM event WHERE job_id = :job_id AND seq = :seq;
 
 -- name: fork-session?
 SELECT s.id FROM agent_session AS s INNER JOIN event AS e ON e.session_id = s.id
-WHERE s.job_id = :job_id AND e.seq <= :seq
-    AND s.session_class IN ('supervisor', 'implementer') AND s.task_ref = :task_ref
+INNER JOIN goal_session_routing_v1 AS route ON route.session_class = s.session_class
+WHERE s.job_id = :job_id AND e.seq <= :seq AND route.receiver AND s.task_ref = :task_ref
 ORDER BY e.seq DESC LIMIT 1;
 
 -- name: fork-history
 SELECT e.seq, e.session_id, e.kind, e.body FROM event AS e
 INNER JOIN agent_session AS s ON e.session_id = s.id
-WHERE e.job_id = :job_id AND e.seq <= :seq
-    AND s.session_class IN ('supervisor', 'implementer') AND s.task_ref = :task_ref
+INNER JOIN goal_session_routing_v1 AS route ON route.session_class = s.session_class
+WHERE e.job_id = :job_id AND e.seq <= :seq AND route.receiver AND s.task_ref = :task_ref
 ORDER BY e.seq;
