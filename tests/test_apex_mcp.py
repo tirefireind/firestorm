@@ -15,13 +15,13 @@ from test_bundle_binding import SECRETS, apply
 from test_supervise import DEFAULT_PROJECT, NOW, WORKING, Rig, register_test_project
 
 from firestorm import app as app_module
-from firestorm.bundles import reconcile
-from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.bundles import binding, reconcile
+from firestorm.bundles.manifest import Bundle, build_stormfile, install
 from firestorm.driver import main as dispatch
 from firestorm.mcp import build_control_server, control_http_app
 from firestorm.store import Store
 from firestorm.trackers.tattle import packaged_tracker
-from firestorm.watch import commands
+from firestorm.watch import commands, cross_storm
 
 
 def test_external_apex_can_dry_run_but_not_retire_someone_elses_legacy_helper(tmp_path: Path) -> None:
@@ -147,6 +147,51 @@ def test_apex_can_instantiate_a_named_applied_template_and_authenticate_http(tmp
         assert client.get("/mcp").status_code == 401
         assert client.get("/mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert client.get("/mcp", headers={"Authorization": "Bearer test-shell-token"}).status_code != 401
+
+
+def test_mcp_checks_selected_rule_but_queued_creation_checks_catalog_then_resolves_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path)
+    repo = {"forge": DEFAULT_PROJECT["forge"], "repo": DEFAULT_PROJECT["name"]}
+
+    def publish(deployment: str, name: str, rule: str) -> None:
+        target = {"name": name, "rule": rule, "attr": {"repo": repo}}
+        bundle = Bundle(
+            {"flowsets": [{"name": deployment, "flows": [target], "triggers": []}], "layers": [], "secrets": []}
+        )
+        install(bundle, tmp_path, environ={})
+
+    publish("a-standing", "choice", "review_minion")
+    publish("b-templates", "choice", "prime")
+    payload = {"template": "choice", "name": "new-storm", "title": "New storm", "goal": "Do work."}
+    server = build_control_server(
+        SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path), repository=f"{repo['forge']}/{repo['repo']}"
+    )
+    with pytest.raises(Exception, match="no such applied prime template"):
+        asyncio.run(server._tool_manager.call_tool("storm_lifecycle", {"action": "instantiate_template", **payload}))
+    assert rig.web.job("sv-new-storm") is None
+
+    # The queue catalog still lists the later template. Reapply it between listing and creation.
+    catalog = binding.available_templates
+
+    def catalog_then_reapply(*args, **kwargs):
+        choices = catalog(*args, **kwargs)
+        assert [choice["name"] for choice in choices] == ["choice"]
+        publish("b-templates", "replacement", "prime")
+        return choices
+
+    work = SimpleNamespace(
+        config=SimpleNamespace(id="sv-netauth", repo=repo["repo"]),
+        service=SimpleNamespace(instance_root=tmp_path, web_store=rig.web),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(binding, "available_templates", catalog_then_reapply)
+        with pytest.raises(ValueError, match="storm template 'choice' is not applied"):
+            asyncio.run(cross_storm.carry_out(work, "create_storm", payload, NOW))
+    with pytest.raises(ValueError, match="eligible prime template choice"):
+        asyncio.run(cross_storm.carry_out(work, "create_storm", payload, NOW))
+    assert rig.web.job("sv-new-storm") is None
 
 
 def test_apex_queues_owner_messages_and_unblocks_a_plan_under_its_revision(tmp_path: Path) -> None:
