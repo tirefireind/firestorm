@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+ROOM_CONTEXT_FILE = "room-context.jsonl"
+
 # Pi's CLI session ID grammar, bounded to fit a filename component.
 _PI_SESSION_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?")
 
@@ -18,9 +20,7 @@ def worker_pi_transcript(session_dir: Path, session_id: str) -> Path:
     """Select one regular saved transcript for this exact Pi ID."""
     if not valid_pi_session_id(session_id):
         raise ValueError("invalid worker Pi session ID")
-    files = [
-        path for path in session_dir.glob(f"*_{session_id}.jsonl") if path.stem.partition("_")[2] == session_id
-    ]
+    files = [path for path in session_dir.glob(f"*_{session_id}.jsonl") if path.stem.partition("_")[2] == session_id]
     if len(files) > 1:
         raise ValueError("previous worker Pi transcript is ambiguous")
     if not files or files[0].is_symlink() or not files[0].is_file():

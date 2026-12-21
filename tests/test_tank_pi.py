@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from firestorm.runtime.activation import ActivationManager
-from firestorm.runtime.roles import TANK_CONTEXT_FILE, TANK_WRITER
+from firestorm.runtime.paths import ROOM_CONTEXT_FILE
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.runtime.runner_main import _parser, _run
 from firestorm.store import Store
@@ -160,7 +160,7 @@ async def _take_turn(root, monkeypatch, context, read_all):
         monkeypatch.setattr(manager.tmux, "launch", lambda **launch: launch["command"])
         activation = manager.launch(
             activation_id="fish-test",
-            role=TANK_WRITER,
+            role="tank-writer",
             cwd=checkout,
             bazel_cache_dir=root / "unused-cache",
             model_config={
@@ -189,12 +189,12 @@ async def _take_turn(root, monkeypatch, context, read_all):
                 room, _ = store.tank_work(tank_id)
                 service = TankService(store, manager, Path(short_root))
                 prompt = service._prompt(room, fish, activation.runner_root)
-                path = activation.runner_root / "pi-session" / TANK_CONTEXT_FILE
+                path = activation.runner_root / "pi-session" / ROOM_CONTEXT_FILE
                 assert path.stat().st_size > 50 * 1024
                 context["path"] = str(path)
                 await client.start_activation(
                     activation_id="fish-test",
-                    role=TANK_WRITER,
+                    role="tank-writer",
                     task_ref=None,
                     message=prompt,
                 )

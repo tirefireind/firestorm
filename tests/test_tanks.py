@@ -10,9 +10,10 @@ from starlette.websockets import WebSocketDisconnect
 
 from firestorm import app as web
 from firestorm.driver.main import _source_jobs
+from firestorm.plugins import agent
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal
-from firestorm.runtime.roles import TANK_CONTEXT_FILE, TANK_READER, TANK_WRITER
+from firestorm.runtime.paths import ROOM_CONTEXT_FILE
 from firestorm.store import Store, TankBusy
 from firestorm.watch import tanks
 
@@ -153,9 +154,12 @@ class FakeRunner:
 
         async def start_activation(**kwargs):
             assert kwargs["activation_id"] == self.active
+            assert kwargs["role"] == self.launches[-1]["role"]
             self.prompts.append(kwargs)
             if self.auto_reply:
-                self.publish("pass" if kwargs["role"] == TANK_READER or len(self.prompts) % 2 == 0 else "Another idea")
+                self.publish(
+                    "pass" if kwargs["role"] == "tank-reader" or len(self.prompts) % 2 == 0 else "Another idea"
+                )
 
         return SimpleNamespace(summary=summary, start_activation=start_activation)
 
@@ -184,7 +188,7 @@ def test_room_run_uses_one_checkout_and_broadcasts_unread(room_data, tmp_path, m
             launches = fake.launches.copy()
             checkout = root / "watch" / tank_id / "head"
             assert {launch["cwd"] for launch in launches} == {checkout}
-            assert {launch["role"] for launch in launches} == {TANK_READER if read_only else TANK_WRITER}
+            assert {launch["role"] for launch in launches} == {"tank-reader" if read_only else "tank-writer"}
             assert {launch["model_config"]["provider"] for launch in launches} == {"anthropic", "openai"}
             assert {launch["model_config"]["model"] for launch in launches} == {"claude-sonnet", "gpt-6.2-sol"}
             assert (checkout / "notes.txt").read_text() == "trusted snapshot\n"
@@ -214,6 +218,36 @@ def test_room_run_uses_one_checkout_and_broadcasts_unread(room_data, tmp_path, m
             assert all(launch["agent_id"] == "Builder" for launch in fake.launches[len(launches) + 2 :])
         finally:
             await service.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("read_only", "shipped_class"), [(True, "tank-reader"), (False, "tank-writer")])
+def test_restart_starts_the_prompt_on_the_existing_room_runner(
+    room_data, tmp_path, monkeypatch, read_only, shipped_class
+):
+    store, _ = room_data
+    root = tmp_path / "instance"
+    tank_id = make(store, read_only=read_only, max_rounds_per_prompt=1)["id"]
+    role = "test-room-class"
+    monkeypatch.setattr(agent, "PROFILES", {role: agent.profile_for(shipped_class)})
+    fake = FakeRunner(root)
+    monkeypatch.setattr(tanks, "DriverClient", fake.client)
+    monkeypatch.setattr(tanks, "time", SimpleNamespace(time=lambda: 1))
+    # The fake runner publishes its reply during start_activation; the loop only needs to yield.
+    monkeypatch.setattr(tanks, "POLL_SECONDS", 0)
+
+    async def run():
+        store.post_tank_message(tank_id, "@Scout review the plan")
+        # The old dispatcher launched the runner but stopped before sending its prompt.
+        claim = store.claim_tank_turn(tank_id, "fish-before-restart", started_at=1)
+        fake.launch(activation_id=claim.session_id, role=role)
+        restarted = tanks.TankService(store, fake, root)
+        await asyncio.wait_for(restarted._drive(tank_id), timeout=8)
+        assert store.tank(tank_id)["state"] == "idle"
+        assert [(call["activation_id"], call["role"]) for call in fake.prompts] == [(claim.session_id, role)]
+        assert len(fake.launches) == 1
+        assert fake.stopped == [claim.session_id]
 
     asyncio.run(run())
 
@@ -341,7 +375,7 @@ def test_console_routes_and_websocket_replay(room_data, tmp_path, monkeypatch):
 def test_room_turn_reads_reply_and_attests_context_from_native_log(tmp_path, records_read):
     native = tmp_path / "pi-session" / "time_pi-id.jsonl"
     native.parent.mkdir()
-    context = native.parent / TANK_CONTEXT_FILE
+    context = native.parent / ROOM_CONTEXT_FILE
     context.write_text('{"records":2}\n')
     journal = EventJournal(tmp_path / "lifecycle.jsonl", "fish")
     journal.append(

@@ -78,6 +78,21 @@ def admitted_session_classes(surface: str) -> tuple[str, ...]:
     return tuple(name for name, profile in PROFILES.items() if surface in profile.admission)
 
 
+def room_session_class(*, read_only: bool) -> str:
+    """Select the unique installed runner for the room's checkout access."""
+    if type(read_only) is not bool:
+        raise ValueError("room read_only selector must be a boolean")
+    filesystem = "room_read_only" if read_only else "room_writable"
+    matches = [
+        name
+        for name, profile in PROFILES.items()
+        if profile.scope == "room" and profile.filesystem == filesystem and {"room", "runner"} <= profile.admission
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one installed room runner for {filesystem}, found {len(matches)}")
+    return matches[0]
+
+
 def fallback_actor_config(session_class: str) -> dict[str, Any] | None:
     """Return a detached copy of the installed default, independent of grants."""
     return deepcopy(_HOST["fallback_actors"].get(session_class))

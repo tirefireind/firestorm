@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from firestorm.plugins.agent import PROFILES, admitted_session_classes
+from firestorm.plugins.agent import PROFILES, admitted_session_classes, room_session_class
 from firestorm.runtime import activation, activation_main, control_sandbox, runner_main
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
 from firestorm.runtime.control_sandbox import ControlSandbox
@@ -227,8 +227,10 @@ def test_every_filesystem_policy_reads_the_transcripts_kept_files(tmp_path, monk
     assert binds == [("--ro-bind", kept, kept)]
 
 
-@pytest.mark.parametrize(("role", "bind"), [("tank-reader", "--ro-bind"), ("tank-writer", "--bind")])
-def test_room_launch_mounts_only_its_workspace_and_room_resources(tmp_path_factory, monkeypatch, role, bind):
+@pytest.mark.parametrize(
+    ("read_only", "role", "bind"), [(True, "tank-reader", "--ro-bind"), (False, "tank-writer", "--bind")]
+)
+def test_room_launch_mounts_only_its_workspace_and_room_resources(tmp_path_factory, monkeypatch, read_only, role, bind):
     root = tmp_path_factory.mktemp("room")
     manager, launched = _manager(root)
     checkout = root / "room"
@@ -266,7 +268,9 @@ def test_room_launch_mounts_only_its_workspace_and_room_resources(tmp_path_facto
 
     monkeypatch.setattr(PiRpcProcess, "start", staticmethod(capture))
     monkeypatch.setattr(runner_main, "run_host", RunnerHost.start)
-    manager.launch(activation_id="fish", cwd=checkout, role=role, bazel_cache_dir=cache, pi=sys.executable)
+    session_class = room_session_class(read_only=read_only)
+    assert session_class == role
+    manager.launch(activation_id="fish", cwd=checkout, role=session_class, bazel_cache_dir=cache, pi=sys.executable)
     # Skip the env prefix that clears inherited Bazel runfiles for the room runner.
     command = launched["command"]
     args = _parser().parse_args(command[command.index("runner") + 1 :])
@@ -510,9 +514,12 @@ def test_a_heads_own_actions_reach_its_tool_whole_from_the_runner(tmp_path) -> N
 
 def test_ci_diagnostics_runner_flag_reaches_only_source_roles(tmp_path) -> None:
     args = _parser().parse_args([*_required("cr-1"), "--ci-diagnostics"])
-    assert _host(tmp_path, "cr-1", "critic", ci_diagnostics=args.ci_diagnostics).pi_environment()[
-        "FIRESTORM_CI_DIAGNOSTICS"
-    ] == "1"
+    assert (
+        _host(tmp_path, "cr-1", "critic", ci_diagnostics=args.ci_diagnostics).pi_environment()[
+            "FIRESTORM_CI_DIAGNOSTICS"
+        ]
+        == "1"
+    )
     assert _host(tmp_path, "wd-1", "watchdog", ci_diagnostics=True).pi_environment()["FIRESTORM_CI_DIAGNOSTICS"] == "0"
 
 

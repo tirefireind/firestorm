@@ -2,12 +2,14 @@
 
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from job_fixtures import add_job
 
 from firestorm.bundles.actions import prime_actions
+from firestorm.plugins import agent
 from firestorm.plugins.agent import admitted_session_classes, profile_for
 from firestorm.runtime.runner_main import _parser
 from firestorm.store import Store
@@ -34,7 +36,10 @@ CONVERSATION_CONTROL = {
 @pytest.mark.parametrize(
     ("mode", "extra"),
     [
-        ("implementer", CONVERSATION_CONTROL | {"create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"}),
+        (
+            "implementer",
+            CONVERSATION_CONTROL | {"create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"},
+        ),
         ("summit", CONVERSATION_CONTROL),
         ("investigate", set()),
         ("text-only", set()),
@@ -47,6 +52,7 @@ def test_conversation_action_ceiling_preserves_the_legacy_allowlist(mode, extra)
     # Finish is handled separately against the durable launch provenance, not
     # admitted by the ordinary command/dispatch allowlist.
     assert not commands.conversation_allows_action(mode, "finish")
+
 
 # Previous-release contracts, deliberately independent of the installed profiles.
 CONSOLE_CLASSES = ("critic", "mender", "supervisor", "implementer", "watchdog", "search")
@@ -174,6 +180,7 @@ def test_installed_presets_preserve_exact_capabilities(role, filesystem, scope, 
 
 
 def test_installed_memberships_preserve_legacy_sets():
+    assert admitted_session_classes("room") == ROOM_CLASSES
     assert admitted_session_classes("console") == CONSOLE_CLASSES
     assert admitted_session_classes("persona") == CONSOLE_CLASSES
     assert admitted_session_classes("owner_question") == CONSOLE_CLASSES
@@ -181,6 +188,33 @@ def test_installed_memberships_preserve_legacy_sets():
     for role in NOT_ADMITTED:
         with pytest.raises(ValueError, match="invalid activation role"):
             profile_for(role)
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_room_selection_requires_one_matching_installed_profile(monkeypatch, read_only):
+    profile = profile_for("tank-reader" if read_only else "tank-writer")
+    profiles = {
+        "new-class": profile,
+        "wrong-scope": replace(profile, scope="job"),
+        "wrong-filesystem": replace(profile, filesystem="source_writable"),
+        "runner-only": replace(profile, admission=frozenset({"runner"})),
+        "not-a-runner": replace(profile, admission=frozenset({"room"})),
+    }
+    monkeypatch.setattr(agent, "PROFILES", profiles)
+    assert agent.room_session_class(read_only=read_only) == "new-class"
+
+    profiles["duplicate"] = profile
+    with pytest.raises(ValueError, match="found 2"):
+        agent.room_session_class(read_only=read_only)
+    del profiles["new-class"]
+    del profiles["duplicate"]
+    with pytest.raises(ValueError, match="found 0"):
+        agent.room_session_class(read_only=read_only)
+
+
+def test_room_selection_rejects_non_boolean_access_mode():
+    with pytest.raises(ValueError, match="must be a boolean"):
+        agent.room_session_class(read_only=None)
 
 
 def test_runner_cli_preserves_choices_order_and_default() -> None:
