@@ -89,6 +89,37 @@ def _api():
     )
 
 
+@pytest.mark.parametrize(
+    ("role", "status", "goal", "diagnostic"),
+    [
+        ("implementer", "running", "A goal", "only available on a prime with a goal"),
+        ("unrecognized", "running", "A goal", "only available on a prime with a goal"),
+        ("supervisor", "archived", "A goal", "This command needs a live session"),
+        ("supervisor", "unknown", "A goal", "This command needs a live session"),
+        ("supervisor", "running", None, "only available on a prime with a goal"),
+    ],
+)
+def test_console_does_not_advertise_or_execute_ineligible_goal_edits(
+    tmp_path, monkeypatch, role, status, goal, diagnostic
+):
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    monkeypatch.setattr(app_module, "job_goal", lambda _store, _job: goal)
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(runtime, "runner_client", lambda _: None)
+    session = {"id": "head", "job_id": "job", "session_class": role, "status": status}
+
+    async def exercise():
+        assert {item["name"] for item in await runtime.commands(session)}.isdisjoint({"/goal", "/subgoal"})
+        for name in ("/goal", "/subgoal"):
+            with pytest.raises(ValueError, match=diagnostic):
+                await runtime._run_slash(session, name, "Edit", f"{name} Edit", "key")
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        runtime.store.db.close()
+
+
 @pytest.mark.parametrize("prime", [False, True])
 def test_composer_messages_dispatch_slash_commands_without_user_turns(tmp_path, monkeypatch, prime):
     async def exercise():
