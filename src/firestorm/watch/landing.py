@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import datetime
 
-    from firestorm.plugins.forgejo import PullRequest
+    from firestorm.plugins.forgejo import Forgejo, PullRequest
     from firestorm.statechart import StateChart
     from firestorm.watch.review import Reviewing
 
@@ -38,6 +38,19 @@ _ANCESTRY_CACHE_SIZE = 8192
 _STACK_PARENT = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?\**stack[ \t]+parent\**[ \t]*:\**[ \t]*(.*)$",
     re.IGNORECASE | re.MULTILINE,
+)
+
+
+# Don't interpret declarations in fenced examples or hidden PR template comments.
+_MARKDOWN_LITERAL = re.compile(
+    r"<!--[\s\S]*?(?:-->|\Z)"
+    r"|^ {0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n[\s\S]*?"
+    r"(?:^ {0,3}(?P=fence)(?P=marker)*[ \t\r]*$|\Z)",
+    re.MULTILINE,
+)
+_RETIRE_DIRECTIVE = re.compile(
+    r"^ {0,3}(?:[-*+][ \t]+)?(supersedes|closes)(?:[ \t]*:[ \t]*|[ \t]+)(.*)$",
+    re.IGNORECASE | re.MULTILINE | re.ASCII,
 )
 
 
@@ -52,6 +65,58 @@ def _stack_parents(body: str, repo: str, trusted_ref: str) -> list[str | None]:
     return [
         trusted_ref if parent.strip().removesuffix(".") in allowed else None for parent in _STACK_PARENT.findall(body)
     ]
+
+
+def _retire_targets(body: str, repo: str, merged_number: int) -> dict[int, str]:
+    """Map up to ten unique same-repo numbers to their first directive, in body order."""
+    qualified = re.escape("/".join(repo.rsplit("/", 2)[-2:]))
+    pull_url = re.escape(f"{repo}/pulls/")
+    number = r"[1-9][0-9]{0,18}"
+    reference = re.compile(
+        rf"\[#(?P<link>{number})\]\({pull_url}(?P=link)\)"
+        rf"|(?:#|{qualified}#|{pull_url})(?P<bare>{number})"
+    )
+    targets: dict[int, str] = {}
+    for match in _RETIRE_DIRECTIVE.finditer(_MARKDOWN_LITERAL.sub("\0", body)):
+        directive, refs = match.groups()
+        for ref in refs.split(","):
+            if parsed := reference.fullmatch(ref.strip()):
+                target = int(parsed["link"] or parsed["bare"])
+                if target != merged_number:
+                    targets.setdefault(target, directive.lower())
+                    if len(targets) == 10:
+                        return targets
+    return targets
+
+
+def _retire_pulls(merger: Forgejo, merged: PullRequest, repo: str) -> None:
+    """Use only the landing client; the usual forge observation will sync ownership."""
+    for number, directive in _retire_targets(merged.body, repo, merged.number).items():
+        try:
+            try:
+                target = merger.pull(number)
+            except ForgejoError as exc:
+                if exc.status == 404:
+                    continue  # Issues and missing numbers are not ours to close.
+                raise
+            if (target.number, target.base_repo, target.state, target.merged) != (
+                number, merged.base_repo, "open", False,
+            ):
+                continue
+            reason = "Superseded by" if directive == "supersedes" else "Closed on merge of"
+            merger.comment(
+                number,
+                f"{reason} #{merged.number} (merged into {merged.base_ref} at {merged.head_sha[:10]}). "
+                "Closing; branch and commits remain on the forge.",
+            )
+            merger.close_pull(number)
+        except Exception as exc:
+            # The irreversible merge is already acknowledged. Even unexpected response
+            # shapes (e.g. a missing field in parse_pull) must not change its receipt.
+            log.warning(
+                "After merging #%s, could not retire PR #%s: %s", merged.number, number, exc,
+                exc_info=not isinstance(exc, (ForgejoError, ValueError)),
+            )
 
 
 def _pins(pr: PullRequest) -> tuple[str, ...]:
@@ -494,6 +559,7 @@ class ProtectedLanding:
         except ForgejoError as exc:
             log.warning("%s could not confirm protected merge for #%s: %s", service.job_id, request.pr, exc)
             return MergeReceipt(MergeOutcome.UNCONFIRMED, reason="Forgejo did not acknowledge the squash")
+        _retire_pulls(merger, final, grant.repo)
         return MergeReceipt(MergeOutcome.MERGED, pull=final, reason="Squash accepted by Forgejo")
 
     def consider(

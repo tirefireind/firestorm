@@ -85,6 +85,10 @@ Add `visible_follow_up_hold = True` (default `hold_label = "wip"`) on `mend_mini
 - The host acquires the label before launching a follow-up (skipping if already present) and releases its own hold only after the runner stops, verifying via Forgejo's label timeline that its addition was not replaced.
 - Applies to task follow-ups only (not initial repairs or rebase effects) and disables legacy unowned-label sweeps on opted-in primes.
 
+## Retiring PRs on protected landing
+
+After Forgejo acknowledges a [protected squash](watches.md#protected-landing), the landing identity attempts to comment on and close open same-repo PRs named by `Supersedes: #N` or `Closes: #N` in the landed PR body. It handles up to ten distinct targets, regardless of author or base branch. Cleanup failures do not change the merge result; branches and commits are kept.
+
 ## Auto-merge into integration branches
 
 Set `auto_merge_bases = ["integration"]` (`auto_merge_method` defaults to `"squash"`) on a `review_minion` to merge approved, unheld, non-draft, mergeable PRs targeting named integration branches:
