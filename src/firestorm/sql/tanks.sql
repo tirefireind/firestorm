@@ -55,7 +55,7 @@ VALUES (:id, :job_id, :project, :forge, :title, :read_only, :max_rounds_per_prom
 
 -- name: insert-tank-member!
 INSERT INTO tank_member (tank_id, name, position, provider, model, thinking, persona)
-VALUES (:tank_id, :name, :position, :provider, :model, :thinking, :persona);
+VALUES (:tank_id, :name, :position, :provider, :model, :thinking, :member_prompt);
 
 -- name: tanks
 SELECT * FROM tank
@@ -71,13 +71,13 @@ SELECT * FROM tank
 WHERE id = :id;
 
 -- name: tank-members
-SELECT * FROM tank_member
-WHERE tank_id = :tank_id
+-- One projection for the roster and its current floor holder.
+SELECT
+    tank_id, name, position, provider, model, thinking, persona AS member_prompt,
+    session_id, state, last_seen_seq, delivery_seq, started_at
+FROM tank_member
+WHERE tank_id = :tank_id AND (:floor_only = 0 OR state = 'working')
 ORDER BY position;
-
--- name: tank-floor?
-SELECT * FROM tank_member
-WHERE tank_id = :tank_id AND state = 'working';
 
 -- name: tank-next-member?
 SELECT name FROM tank_member

@@ -135,6 +135,10 @@ def test_session_classes_preserve_old_rows_and_mix_release_writes(tmp_path: Path
             }
             previous_rows = previous.execute("SELECT id, persona, status FROM agent_session")
             assert {sid: (cls, status) for sid, cls, status in previous_rows} == expected
+            assert {row.id: (row.session_class, row.status) for row in current.q.all_sessions().fetchall()} == expected
+            first_running = current.first_running_session("job-a")
+            assert (first_running["id"], first_running["session_class"]) == ("existing", "Unknown.Legacy-Class")
+            assert "persona" not in first_running
             assert {row["id"]: (row["persona"], row["status"]) for row in current.sessions("job-a")} == expected
             for session in (current.session("existing"), *current.sessions_with_activity("job-a")):
                 assert session["persona"] == expected[session["id"]][0]

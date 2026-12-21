@@ -77,7 +77,7 @@ def session_roots(store: Store, session_id: str, holds: Holds | None = None) -> 
     row = store.q.session_working_directory(session_id=session_id)
     workspace = row.cwd if row and isinstance(row.cwd, str) and row.cwd else None
     own = row.pi_cwd if row and isinstance(row.pi_cwd, str) and row.pi_cwd else workspace
-    session = store.session(session_id) or {}
+    session = store.console_session(session_id) or {}
     if workspace and (
         not (holds and holds(session_id, workspace))
         if _reusable_slot(workspace)

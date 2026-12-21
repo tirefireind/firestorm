@@ -1739,7 +1739,7 @@ class WatchService:
             sid = case.activation_id
             is_head = self.keeps_alive(case)
             detached_head = bool(self.conversation and is_head)
-            session = self.web_store.session(sid) if is_head else None
+            session = self.web_store.console_session(sid) if is_head else None
             # Promotion can remove the conversation while its head is still parking.
             parking = bool(session and session["status"] in {"hibernating", "hibernated"})
             if parking and self._finish_hibernation(sid, now):
@@ -2053,7 +2053,7 @@ class WatchService:
 
     async def _interrupt_and_stop(self, driver: Any, activation_id: str) -> bool | None:
         """True on accepted stop, False on graceful shutdown in progress, None if unconfirmed."""
-        session = self.web_store.session(activation_id)
+        session = self.web_store.console_session(activation_id)
         if not session or session["job_id"] != self.job_id:
             return None
         try:
@@ -2061,7 +2061,7 @@ class WatchService:
                 driver.interrupt_activation(
                     activation_id=activation_id,
                     outcome="cancelled",
-                    role=session["persona"],
+                    role=session["session_class"],
                     task_ref=session["task_ref"],
                     task_revision=None,
                 ),
@@ -2116,7 +2116,7 @@ class WatchService:
         if activation_id in self.stopping and (self.web_store.job(self.job_id) or {}).get("state") == STOPPED:
             return
         try:
-            session = self.web_store.session(activation_id)
+            session = self.web_store.console_session(activation_id)
             if session and session["job_id"] == self.job_id:
                 if session["status"] != "archived" or session["ended_at"] is None:
                     self.web_store.set_session_status(

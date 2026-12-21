@@ -739,7 +739,7 @@ class ReviewRepairs:
                     pass
             elif state == "running":
                 parked = web.q.conversation_message_session(job_id=job_id)
-                parked = parked and web.session(parked.id)["status"] in {"hibernating", "hibernated"}
+                parked = parked and web.console_session(parked.id)["status"] in {"hibernating", "hibernated"}
             cohorts, policies = {}, {}
             for queue_index, row in enumerate(rows):
                 route = web.q.repair_decision(repo=row.repo, publication=row.publication)

@@ -1642,7 +1642,7 @@ class ConsultationStateCountsRow:
 class AllSessionsRow:
     id: Any
     job_id: Any
-    persona: str
+    session_class: Any
     daemon: str
     tasking: str
     task_ref: str
@@ -1663,7 +1663,7 @@ class RunnerFirstOutputRow:
 class FirstRunningSessionRow:
     id: Any
     job_id: Any
-    persona: str
+    session_class: Any
     daemon: str
     tasking: str
     task_ref: str
@@ -1920,6 +1920,22 @@ class SidebarEntriesRow:
 @dataclass(slots=True)
 class ActiveTanksRow:
     id: Any
+
+
+@dataclass(slots=True)
+class TankMembersRow:
+    tank_id: str
+    name: str
+    position: int
+    provider: str
+    model: str
+    thinking: str
+    member_prompt: Any
+    session_id: Any
+    state: str
+    last_seen_seq: int
+    delivery_seq: int
+    started_at: Any
 
 
 @dataclass(slots=True)
@@ -3393,7 +3409,7 @@ keep both values on candidate inserts and fill the neutral column on previous-re
         return Result(self._conn, "SELECT state, COUNT(*) AS count FROM consultation WHERE job_id = :job_id GROUP BY state;", {"job_id": job_id}, lambda _r: ConsultationStateCountsRow(state=_r["state"], count=_r["count"]), ("state", "count", ), name="consultation_state_counts")
 
     def all_sessions(self) -> Result[AllSessionsRow]:
-        return Result(self._conn, "SELECT id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session;", {}, lambda _r: AllSessionsRow(id=_r["id"], job_id=_r["job_id"], persona=_r["persona"], daemon=_r["daemon"], tasking=_r["tasking"], task_ref=_r["task_ref"], control=_r["control"], status=_r["status"], runner_cursor=_r["runner_cursor"], runner_first_output_at=_r["runner_first_output_at"], started_at=_r["started_at"], ended_at=_r["ended_at"]), ("id", "job_id", "persona", "daemon", "tasking", "task_ref", "control", "status", "runner_cursor", "runner_first_output_at", "started_at", "ended_at", ), name="all_sessions")
+        return Result(self._conn, "SELECT id, job_id, session_class, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session;", {}, lambda _r: AllSessionsRow(id=_r["id"], job_id=_r["job_id"], session_class=_r["session_class"], daemon=_r["daemon"], tasking=_r["tasking"], task_ref=_r["task_ref"], control=_r["control"], status=_r["status"], runner_cursor=_r["runner_cursor"], runner_first_output_at=_r["runner_first_output_at"], started_at=_r["started_at"], ended_at=_r["ended_at"]), ("id", "job_id", "session_class", "daemon", "tasking", "task_ref", "control", "status", "runner_cursor", "runner_first_output_at", "started_at", "ended_at", ), name="all_sessions")
 
     def advance_runner_cursor(self, *, runner_cursor: int, clear_first_output: Any, first_output_at: Any, id: str) -> int:
         _cur = self.__named_query(self._conn, "advance_runner_cursor", "execute", "UPDATE agent_session SET runner_cursor = :runner_cursor, runner_first_output_at = CASE WHEN :clear_first_output THEN NULL ELSE coalesce(runner_first_output_at, :first_output_at) END WHERE id = :id;", {"runner_cursor": runner_cursor, "clear_first_output": clear_first_output, "first_output_at": first_output_at, "id": id})
@@ -3405,9 +3421,9 @@ keep both values on candidate inserts and fill the neutral column on previous-re
         return RunnerFirstOutputRow(runner_first_output_at=_row["runner_first_output_at"]) if _row is not None else None
 
     def first_running_session(self, *, job_id: Any) -> FirstRunningSessionRow | None:
-        _cur = self.__named_query(self._conn, "first_running_session", "execute", "SELECT id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session WHERE job_id = :job_id AND status = 'running' ORDER BY id LIMIT 1;", {"job_id": job_id})
+        _cur = self.__named_query(self._conn, "first_running_session", "execute", "SELECT id, job_id, session_class, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session WHERE job_id = :job_id AND status = 'running' ORDER BY id LIMIT 1;", {"job_id": job_id})
         _row = _cur.fetchone()
-        return FirstRunningSessionRow(id=_row["id"], job_id=_row["job_id"], persona=_row["persona"], daemon=_row["daemon"], tasking=_row["tasking"], task_ref=_row["task_ref"], control=_row["control"], status=_row["status"], runner_cursor=_row["runner_cursor"], runner_first_output_at=_row["runner_first_output_at"], started_at=_row["started_at"], ended_at=_row["ended_at"]) if _row is not None else None
+        return FirstRunningSessionRow(id=_row["id"], job_id=_row["job_id"], session_class=_row["session_class"], daemon=_row["daemon"], tasking=_row["tasking"], task_ref=_row["task_ref"], control=_row["control"], status=_row["status"], runner_cursor=_row["runner_cursor"], runner_first_output_at=_row["runner_first_output_at"], started_at=_row["started_at"], ended_at=_row["ended_at"]) if _row is not None else None
 
     def scoreboard_sessions(self, *, since: Any) -> Result[ScoreboardSessionsRow]:
         """Agent sessions started in each UTC hour since :since, by class. started_at is SQLite's
@@ -3743,8 +3759,8 @@ Sort so storage order and repeated writes of identical data cannot invalidate th
         _cur = self.__named_query(self._conn, "insert_tank", "execute", "INSERT INTO tank (id, job_id, project, forge, title, read_only, max_rounds_per_prompt) VALUES (:id, :job_id, :project, :forge, :title, :read_only, :max_rounds_per_prompt);", {"id": id, "job_id": job_id, "project": project, "forge": forge, "title": title, "read_only": read_only, "max_rounds_per_prompt": max_rounds_per_prompt})
         return _cur.rowcount
 
-    def insert_tank_member(self, *, tank_id: str, name: str, position: int, provider: str, model: str, thinking: str, persona: str) -> int:
-        _cur = self.__named_query(self._conn, "insert_tank_member", "execute", "INSERT INTO tank_member (tank_id, name, position, provider, model, thinking, persona) VALUES (:tank_id, :name, :position, :provider, :model, :thinking, :persona);", {"tank_id": tank_id, "name": name, "position": position, "provider": provider, "model": model, "thinking": thinking, "persona": persona})
+    def insert_tank_member(self, *, tank_id: str, name: str, position: int, provider: str, model: str, thinking: str, member_prompt: Any) -> int:
+        _cur = self.__named_query(self._conn, "insert_tank_member", "execute", "INSERT INTO tank_member (tank_id, name, position, provider, model, thinking, persona) VALUES (:tank_id, :name, :position, :provider, :model, :thinking, :member_prompt);", {"tank_id": tank_id, "name": name, "position": position, "provider": provider, "model": model, "thinking": thinking, "member_prompt": member_prompt})
         return _cur.rowcount
 
     def tanks(self) -> Result[Tank]:
@@ -3758,13 +3774,9 @@ Sort so storage order and repeated writes of identical data cannot invalidate th
         _row = _cur.fetchone()
         return Tank(id=_row["id"], job_id=_row["job_id"], project=_row["project"], forge=_row["forge"], title=_row["title"], read_only=_row["read_only"], max_rounds_per_prompt=_row["max_rounds_per_prompt"], state=_row["state"], prompt_seq=_row["prompt_seq"], round_num=_row["round_num"], rounds_left=_row["rounds_left"], round_spoke=_row["round_spoke"], created_at=_row["created_at"]) if _row is not None else None
 
-    def tank_members(self, *, tank_id: str) -> Result[TankMember]:
-        return Result(self._conn, "SELECT * FROM tank_member WHERE tank_id = :tank_id ORDER BY position;", {"tank_id": tank_id}, lambda _r: TankMember(tank_id=_r["tank_id"], name=_r["name"], position=_r["position"], provider=_r["provider"], model=_r["model"], thinking=_r["thinking"], persona=_r["persona"], session_id=_r["session_id"], state=_r["state"], last_seen_seq=_r["last_seen_seq"], delivery_seq=_r["delivery_seq"], started_at=_r["started_at"]), ("tank_id", "name", "position", "provider", "model", "thinking", "persona", "session_id", "state", "last_seen_seq", "delivery_seq", "started_at", ), name="tank_members")
-
-    def tank_floor(self, *, tank_id: str) -> TankMember | None:
-        _cur = self.__named_query(self._conn, "tank_floor", "execute", "SELECT * FROM tank_member WHERE tank_id = :tank_id AND state = 'working';", {"tank_id": tank_id})
-        _row = _cur.fetchone()
-        return TankMember(tank_id=_row["tank_id"], name=_row["name"], position=_row["position"], provider=_row["provider"], model=_row["model"], thinking=_row["thinking"], persona=_row["persona"], session_id=_row["session_id"], state=_row["state"], last_seen_seq=_row["last_seen_seq"], delivery_seq=_row["delivery_seq"], started_at=_row["started_at"]) if _row is not None else None
+    def tank_members(self, *, tank_id: str, floor_only: Any) -> Result[TankMembersRow]:
+        """One projection for the roster and its current floor holder."""
+        return Result(self._conn, "SELECT tank_id, name, position, provider, model, thinking, persona AS member_prompt, session_id, state, last_seen_seq, delivery_seq, started_at FROM tank_member WHERE tank_id = :tank_id AND (:floor_only = 0 OR state = 'working') ORDER BY position;", {"tank_id": tank_id, "floor_only": floor_only}, lambda _r: TankMembersRow(tank_id=_r["tank_id"], name=_r["name"], position=_r["position"], provider=_r["provider"], model=_r["model"], thinking=_r["thinking"], member_prompt=_r["member_prompt"], session_id=_r["session_id"], state=_r["state"], last_seen_seq=_r["last_seen_seq"], delivery_seq=_r["delivery_seq"], started_at=_r["started_at"]), ("tank_id", "name", "position", "provider", "model", "thinking", "member_prompt", "session_id", "state", "last_seen_seq", "delivery_seq", "started_at", ), name="tank_members")
 
     def tank_next_member(self, *, tank_id: str) -> TankNextMemberRow | None:
         _cur = self.__named_query(self._conn, "tank_next_member", "execute", "SELECT name FROM tank_member WHERE tank_id = :tank_id AND state = 'queued' ORDER BY position LIMIT 1;", {"tank_id": tank_id})
@@ -5325,7 +5337,7 @@ keep both values on candidate inserts and fill the neutral column on previous-re
         return AsyncResult(self._conn, "SELECT state, COUNT(*) AS count FROM consultation WHERE job_id = :job_id GROUP BY state;", {"job_id": job_id}, lambda _r: ConsultationStateCountsRow(state=_r["state"], count=_r["count"]), ("state", "count", ))
 
     def all_sessions(self) -> AsyncResult[AllSessionsRow]:
-        return AsyncResult(self._conn, "SELECT id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session;", {}, lambda _r: AllSessionsRow(id=_r["id"], job_id=_r["job_id"], persona=_r["persona"], daemon=_r["daemon"], tasking=_r["tasking"], task_ref=_r["task_ref"], control=_r["control"], status=_r["status"], runner_cursor=_r["runner_cursor"], runner_first_output_at=_r["runner_first_output_at"], started_at=_r["started_at"], ended_at=_r["ended_at"]), ("id", "job_id", "persona", "daemon", "tasking", "task_ref", "control", "status", "runner_cursor", "runner_first_output_at", "started_at", "ended_at", ))
+        return AsyncResult(self._conn, "SELECT id, job_id, session_class, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session;", {}, lambda _r: AllSessionsRow(id=_r["id"], job_id=_r["job_id"], session_class=_r["session_class"], daemon=_r["daemon"], tasking=_r["tasking"], task_ref=_r["task_ref"], control=_r["control"], status=_r["status"], runner_cursor=_r["runner_cursor"], runner_first_output_at=_r["runner_first_output_at"], started_at=_r["started_at"], ended_at=_r["ended_at"]), ("id", "job_id", "session_class", "daemon", "tasking", "task_ref", "control", "status", "runner_cursor", "runner_first_output_at", "started_at", "ended_at", ))
 
     async def advance_runner_cursor(self, *, runner_cursor: int, clear_first_output: Any, first_output_at: Any, id: str) -> int:
         _cur = await self._conn.execute("UPDATE agent_session SET runner_cursor = :runner_cursor, runner_first_output_at = CASE WHEN :clear_first_output THEN NULL ELSE coalesce(runner_first_output_at, :first_output_at) END WHERE id = :id;", {"runner_cursor": runner_cursor, "clear_first_output": clear_first_output, "first_output_at": first_output_at, "id": id})
@@ -5337,9 +5349,9 @@ keep both values on candidate inserts and fill the neutral column on previous-re
         return RunnerFirstOutputRow(runner_first_output_at=_row["runner_first_output_at"]) if _row is not None else None
 
     async def first_running_session(self, *, job_id: Any) -> FirstRunningSessionRow | None:
-        _cur = await self._conn.execute("SELECT id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session WHERE job_id = :job_id AND status = 'running' ORDER BY id LIMIT 1;", {"job_id": job_id})
+        _cur = await self._conn.execute("SELECT id, job_id, session_class, daemon, tasking, task_ref, control, status, runner_cursor, runner_first_output_at, started_at, ended_at FROM agent_session WHERE job_id = :job_id AND status = 'running' ORDER BY id LIMIT 1;", {"job_id": job_id})
         _row = await _cur.fetchone()
-        return FirstRunningSessionRow(id=_row["id"], job_id=_row["job_id"], persona=_row["persona"], daemon=_row["daemon"], tasking=_row["tasking"], task_ref=_row["task_ref"], control=_row["control"], status=_row["status"], runner_cursor=_row["runner_cursor"], runner_first_output_at=_row["runner_first_output_at"], started_at=_row["started_at"], ended_at=_row["ended_at"]) if _row is not None else None
+        return FirstRunningSessionRow(id=_row["id"], job_id=_row["job_id"], session_class=_row["session_class"], daemon=_row["daemon"], tasking=_row["tasking"], task_ref=_row["task_ref"], control=_row["control"], status=_row["status"], runner_cursor=_row["runner_cursor"], runner_first_output_at=_row["runner_first_output_at"], started_at=_row["started_at"], ended_at=_row["ended_at"]) if _row is not None else None
 
     def scoreboard_sessions(self, *, since: Any) -> AsyncResult[ScoreboardSessionsRow]:
         """Agent sessions started in each UTC hour since :since, by class. started_at is SQLite's
@@ -5675,8 +5687,8 @@ Sort so storage order and repeated writes of identical data cannot invalidate th
         _cur = await self._conn.execute("INSERT INTO tank (id, job_id, project, forge, title, read_only, max_rounds_per_prompt) VALUES (:id, :job_id, :project, :forge, :title, :read_only, :max_rounds_per_prompt);", {"id": id, "job_id": job_id, "project": project, "forge": forge, "title": title, "read_only": read_only, "max_rounds_per_prompt": max_rounds_per_prompt})
         return _cur.rowcount
 
-    async def insert_tank_member(self, *, tank_id: str, name: str, position: int, provider: str, model: str, thinking: str, persona: str) -> int:
-        _cur = await self._conn.execute("INSERT INTO tank_member (tank_id, name, position, provider, model, thinking, persona) VALUES (:tank_id, :name, :position, :provider, :model, :thinking, :persona);", {"tank_id": tank_id, "name": name, "position": position, "provider": provider, "model": model, "thinking": thinking, "persona": persona})
+    async def insert_tank_member(self, *, tank_id: str, name: str, position: int, provider: str, model: str, thinking: str, member_prompt: Any) -> int:
+        _cur = await self._conn.execute("INSERT INTO tank_member (tank_id, name, position, provider, model, thinking, persona) VALUES (:tank_id, :name, :position, :provider, :model, :thinking, :member_prompt);", {"tank_id": tank_id, "name": name, "position": position, "provider": provider, "model": model, "thinking": thinking, "member_prompt": member_prompt})
         return _cur.rowcount
 
     def tanks(self) -> AsyncResult[Tank]:
@@ -5690,13 +5702,9 @@ Sort so storage order and repeated writes of identical data cannot invalidate th
         _row = await _cur.fetchone()
         return Tank(id=_row["id"], job_id=_row["job_id"], project=_row["project"], forge=_row["forge"], title=_row["title"], read_only=_row["read_only"], max_rounds_per_prompt=_row["max_rounds_per_prompt"], state=_row["state"], prompt_seq=_row["prompt_seq"], round_num=_row["round_num"], rounds_left=_row["rounds_left"], round_spoke=_row["round_spoke"], created_at=_row["created_at"]) if _row is not None else None
 
-    def tank_members(self, *, tank_id: str) -> AsyncResult[TankMember]:
-        return AsyncResult(self._conn, "SELECT * FROM tank_member WHERE tank_id = :tank_id ORDER BY position;", {"tank_id": tank_id}, lambda _r: TankMember(tank_id=_r["tank_id"], name=_r["name"], position=_r["position"], provider=_r["provider"], model=_r["model"], thinking=_r["thinking"], persona=_r["persona"], session_id=_r["session_id"], state=_r["state"], last_seen_seq=_r["last_seen_seq"], delivery_seq=_r["delivery_seq"], started_at=_r["started_at"]), ("tank_id", "name", "position", "provider", "model", "thinking", "persona", "session_id", "state", "last_seen_seq", "delivery_seq", "started_at", ))
-
-    async def tank_floor(self, *, tank_id: str) -> TankMember | None:
-        _cur = await self._conn.execute("SELECT * FROM tank_member WHERE tank_id = :tank_id AND state = 'working';", {"tank_id": tank_id})
-        _row = await _cur.fetchone()
-        return TankMember(tank_id=_row["tank_id"], name=_row["name"], position=_row["position"], provider=_row["provider"], model=_row["model"], thinking=_row["thinking"], persona=_row["persona"], session_id=_row["session_id"], state=_row["state"], last_seen_seq=_row["last_seen_seq"], delivery_seq=_row["delivery_seq"], started_at=_row["started_at"]) if _row is not None else None
+    def tank_members(self, *, tank_id: str, floor_only: Any) -> AsyncResult[TankMembersRow]:
+        """One projection for the roster and its current floor holder."""
+        return AsyncResult(self._conn, "SELECT tank_id, name, position, provider, model, thinking, persona AS member_prompt, session_id, state, last_seen_seq, delivery_seq, started_at FROM tank_member WHERE tank_id = :tank_id AND (:floor_only = 0 OR state = 'working') ORDER BY position;", {"tank_id": tank_id, "floor_only": floor_only}, lambda _r: TankMembersRow(tank_id=_r["tank_id"], name=_r["name"], position=_r["position"], provider=_r["provider"], model=_r["model"], thinking=_r["thinking"], member_prompt=_r["member_prompt"], session_id=_r["session_id"], state=_r["state"], last_seen_seq=_r["last_seen_seq"], delivery_seq=_r["delivery_seq"], started_at=_r["started_at"]), ("tank_id", "name", "position", "provider", "model", "thinking", "member_prompt", "session_id", "state", "last_seen_seq", "delivery_seq", "started_at", ))
 
     async def tank_next_member(self, *, tank_id: str) -> TankNextMemberRow | None:
         _cur = await self._conn.execute("SELECT name FROM tank_member WHERE tank_id = :tank_id AND state = 'queued' ORDER BY position LIMIT 1;", {"tank_id": tank_id})

@@ -151,7 +151,7 @@ async def carry_out(
         if not conversation:
             raise ValueError(f"there is no conversation {target}")
         if sid := payload.get("session_id"):
-            session = store.session(sid)
+            session = store.console_session(sid)
             if not session or session["job_id"] != conversation["job_id"]:
                 raise ValueError("this conversation has no such session")
         await commands.close_child_conversation(
@@ -204,7 +204,7 @@ async def carry_out(
         # Unqualified actor mail must survive rotation while queued or parked.
         sid = payload.get("session_id") or None
         if sid:
-            session = store.session(sid)
+            session = store.console_session(sid)
             if not session or session["job_id"] != job or session["status"] != "running":
                 raise ValueError("messages need a live session from the target storm")
         mailbox = work.service.store.mailbox

@@ -551,7 +551,7 @@ class SpareSearches:
             return {"activation_id": case.activation_id, "state": "expired"}
         if summary.get("agent_phase") != "settled" or summary.get("is_streaming"):
             return None
-        session, through = self.service.web_store.session(case.activation_id), summary.get("last_sequence", 0)
+        session, through = self.service.web_store.console_session(case.activation_id), summary.get("last_sequence", 0)
         if not session or session["runner_cursor"] < through:
             return None
         message = self._final_message(case.activation_id, through)
