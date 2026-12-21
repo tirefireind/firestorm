@@ -27,7 +27,7 @@ def _job(store: Any, job_id: str) -> dict[str, Any]:
 
 
 def live_sessions(store: Any, job_id: str) -> int:
-    return sum(1 for session in store.sessions(job_id) if session["status"] in _LIVE)
+    return sum(1 for session in store.console_sessions(job_id) if session["status"] in _LIVE)
 
 
 def pause(store: Any, job_id: str) -> str:

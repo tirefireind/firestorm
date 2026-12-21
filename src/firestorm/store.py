@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from firestorm._queries import SCHEMA as CONSOLE_SCHEMA
-from firestorm._queries import JobSessionsRow, Queries, SessionRow
+from firestorm._queries import JobSessionsRow, Queries, SessionRow, Tank, TankMembersRow
 from firestorm._usage_queries import Queries as UsageQueries
 from firestorm._watch_web_queries import SCHEMA as WATCH_WEB_SCHEMA
 from firestorm._watch_web_queries import Queries as WatchWebQueries
@@ -194,6 +194,7 @@ def console_message_event(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 TANK_TRACKER = "tank"
 TANK_MESSAGE_CHARS = 8_000
+_TANK_MEMBER_PROMPT_FIELD = "persona"
 _TANK_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,23}")
 _TANK_MENTION = re.compile(r"(?<![\w@-])@([a-zA-Z][a-zA-Z0-9_-]{0,23})(?![\w-])")
 
@@ -212,6 +213,10 @@ def _tank_text(value: Any, label: str, limit: int, *, multiline: bool = False) -
     ):
         raise ValueError(f"{label} must be {'text' if multiline else 'one line'} (1–{limit} characters)")
     return value.strip()
+
+
+def _tank_member_payload(row: TankMembersRow) -> dict[str, Any]:
+    return {_TANK_MEMBER_PROMPT_FIELD if key == "member_prompt" else key: value for key, value in asdict(row).items()}
 
 
 def _tank_message(row: Any) -> dict[str, Any]:
@@ -1910,7 +1915,8 @@ class Store:
                 raise ValueError("Tank names must be unique and cannot be Director or Room")
             seen.add(name.lower())
             model = validate_chat_model({key: fish.get(key) for key in ("provider", "model", "thinking")})
-            roster.append({"name": name, "persona": _tank_text(fish.get("persona"), "Persona", 200), **model})
+            member_prompt = _tank_text(fish.get(_TANK_MEMBER_PROMPT_FIELD), "Persona", 200)
+            roster.append({"name": name, "member_prompt": member_prompt, **model})
         if not isinstance(project, str) or not (mounted := self.project(project)) or mounted.get("error"):
             raise ValueError("Choose a mounted project")
         tank_id = f"tank-{uuid.uuid4().hex[:16]}"
@@ -1945,7 +1951,9 @@ class Store:
                 return None
             return {
                 **asdict(room),
-                "members": [asdict(fish) for fish in tx.tank_members(tank_id=tank_id).fetchall()],
+                "members": [
+                    _tank_member_payload(fish) for fish in tx.tank_members(tank_id=tank_id, floor_only=0).fetchall()
+                ],
                 "messages": [
                     _tank_message(row)
                     for row in tx.tank_messages(
@@ -1985,7 +1993,7 @@ class Store:
             body = _tank_text(body, "Message", TANK_MESSAGE_CHARS, multiline=True)
             if room.state != "idle":
                 raise TankBusy("Wait for the room to settle or stop the active round before posting")
-            roster = {fish.name.lower(): fish.name for fish in tx.tank_members(tank_id=tank_id).fetchall()}
+            roster = {fish.name.lower(): fish.name for fish in tx.tank_members(tank_id=tank_id, floor_only=0).fetchall()}
             mentions = []
             for name in _TANK_MENTION.findall(body):
                 if name.lower() not in roster:
@@ -2017,19 +2025,19 @@ class Store:
         with self.q.transaction(mode="IMMEDIATE") as tx:
             if not tx.tank(id=tank_id):
                 raise KeyError(tank_id)
-            state = "stopping" if tx.tank_floor(tank_id=tank_id) else "idle"
+            state = "stopping" if tx.tank_members(tank_id=tank_id, floor_only=1).fetchone() else "idle"
             tx.clear_tank_queue(tank_id=tank_id)
             tx.settle_tank(id=tank_id, state=state)
             return state
 
-    def tank_work(self, tank_id: str) -> tuple[Any, Any]:
-        return self.q.tank(id=tank_id), self.q.tank_floor(tank_id=tank_id)
+    def tank_work(self, tank_id: str) -> tuple[Tank | None, TankMembersRow | None]:
+        return self.q.tank(id=tank_id), self.q.tank_members(tank_id=tank_id, floor_only=1).fetchone()
 
-    def claim_tank_turn(self, tank_id: str, session_id: str, *, started_at: int) -> Any:
+    def claim_tank_turn(self, tank_id: str, session_id: str, *, started_at: int) -> TankMembersRow | None:
         """Record ownership and a fixed context high-water mark before starting the runner."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             room = tx.tank(id=tank_id)
-            if not room or room.state != "running" or tx.tank_floor(tank_id=tank_id):
+            if not room or room.state != "running" or tx.tank_members(tank_id=tank_id, floor_only=1).fetchone():
                 return None
             fish = tx.tank_next_member(tank_id=tank_id)
             if fish is None:
@@ -2041,13 +2049,13 @@ class Store:
                 delivery_seq=tx.tank_last_seq(tank_id=tank_id).seq,
                 started_at=started_at,
             )
-            return tx.tank_floor(tank_id=tank_id)
+            return tx.tank_members(tank_id=tank_id, floor_only=1).fetchone()
 
     def finish_tank_turn(self, tank_id: str, session_id: str, *, body: str = "", error: str = "") -> None:
         """Fence stale/late replies and advance the floor atomically with the publication."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             room = tx.tank(id=tank_id)
-            fish = tx.tank_floor(tank_id=tank_id)
+            fish = tx.tank_members(tank_id=tank_id, floor_only=1).fetchone()
             if not room or not fish or fish.session_id != session_id:
                 return
             state, delivered, spoke = "idle", False, False
@@ -2611,6 +2619,10 @@ class Store:
     def console_session(self, session_id: str) -> dict[str, Any] | None:
         row = self.q.session(id=session_id)
         return _session_record(row) if row else None
+
+    def first_running_session(self, job_id: str) -> dict[str, Any] | None:
+        row = self.q.first_running_session(job_id=job_id)
+        return asdict(row) if row else None
 
     def resolve_session(self, job_id: str, ref: str | None, event: int | None = None) -> str | None:
         """The session a link names: by its id, or by its agent's name or id. A name covers every
@@ -3758,7 +3770,7 @@ class Store:
 
     def pr_repair_session(self, job_id: str, *, running: bool = True) -> dict[str, Any] | None:
         row = self._pr_repair_session(job_id, running=running)
-        return legacy_session_fields(_session_record(row)) if row else None
+        return _session_record(row) if row else None
 
     def _pr_repair_session(self, job_id: str, *, running: bool = True) -> JobSessionsRow | None:
         return next(

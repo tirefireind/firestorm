@@ -54,7 +54,7 @@ class MailboxHost:
             return None
         sessions = [
             s
-            for s in self.store.sessions(actor)
+            for s in self.store.console_sessions(actor)
             if s["status"] == "running"
             and self.mailbox.q.ended(self.mailbox.db, session_id=s["id"]) is None
             and self.mailbox.q.unsupported(self.mailbox.db, session_id=s["id"]) is None
@@ -62,7 +62,7 @@ class MailboxHost:
         if sid:
             return sid if any(s["id"] == sid for s in sessions) else None
         role = self.mailbox.policy(actor)["primary_role"]
-        candidates = [s for s in sessions if s["persona"] == role]
+        candidates = [s for s in sessions if s["session_class"] == role]
         return candidates[0]["id"] if len(candidates) == 1 else None
 
     def _journal(self, actor: str, sid: str) -> None:
@@ -73,7 +73,7 @@ class MailboxHost:
         """
         path = runner_journal_path(self.instance_root / "activations" / sid)
         key = f"file:{sid}"
-        session = self.store.session(sid)
+        session = self.store.console_session(sid)
         web_cursor = int(session["runner_cursor"]) if session else None
         mailbox_cursor = self.mailbox.cursor(sid)
         try:
@@ -115,7 +115,7 @@ class MailboxHost:
 
     def replay(self) -> None:
         for job in self.store.jobs(include_conversations=True):
-            for session in self.store.sessions(job["id"]):
+            for session in self.store.console_sessions(job["id"]):
                 sid = session["id"]
                 self._journal(job["id"], sid)
                 cursor_key = f"web:{sid}"
@@ -161,7 +161,7 @@ class MailboxHost:
                 continue
             delivery = self.mailbox.q.delivery(self.mailbox.db, id=row["id"])
             if delivery:
-                session = self.store.session(delivery["session_id"])
+                session = self.store.console_session(delivery["session_id"])
                 if not session or session["status"] == "archived":
                     self.mailbox.settle(
                         row["id"], now=now, rejected=True, reason="runner ended before processing settled"

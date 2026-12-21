@@ -259,7 +259,7 @@ GROUP BY state;
 
 -- name: all-sessions
 SELECT
-    id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status,
+    id, job_id, session_class, daemon, tasking, task_ref, control, status,
     runner_cursor, runner_first_output_at, started_at, ended_at
 FROM agent_session;
 
@@ -277,7 +277,7 @@ SELECT runner_first_output_at FROM agent_session WHERE id = :id;
 
 -- name: first-running-session?
 SELECT
-    id, job_id, session_class AS persona, daemon, tasking, task_ref, control, status,
+    id, job_id, session_class, daemon, tasking, task_ref, control, status,
     runner_cursor, runner_first_output_at, started_at, ended_at
 FROM agent_session
 WHERE job_id = :job_id AND status = 'running'

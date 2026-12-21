@@ -197,12 +197,12 @@ class Runtime:
 
     def session_paused(self, session_id: str, *, job_state: str | None = None) -> bool:
         if job_state is None:
-            session = self.store.session(session_id)
+            session = self.store.console_session(session_id)
             job_state = (self.store.job(session["job_id"]) or {}).get("state") if session else None
         return job_state == "paused" or bool(self.runner_root and suspension_clock(self.runner_root / session_id)[0])
 
     def delivery_blocked(self, session_id: str) -> bool:
-        session = self.store.session(session_id)
+        session = self.store.console_session(session_id)
         return bool(session and self.store.conversation_closed(session["job_id"])) or self.session_paused(session_id)
 
     def ledger_panel(self, job_id: str) -> dict[str, Any] | None:
@@ -388,7 +388,7 @@ class Runtime:
         path = runner_journal_path(self.runner_root / session_id)
         try:
             stat = path.stat()
-            cursor = int(self.store.session(session_id)["runner_cursor"])
+            cursor = int(self.store.console_session(session_id)["runner_cursor"])
             stamp = (cursor, stat.st_size, stat.st_mtime_ns)
             if not retiring and self.journal_stamps.get(session_id) == stamp:
                 return False
@@ -419,7 +419,7 @@ class Runtime:
                         break
                     if int(event.get("sequence", 0)) > cursor:
                         self.store.append_runner_event(session_id, event)
-            cursor = int(self.store.session(session_id)["runner_cursor"])
+            cursor = int(self.store.console_session(session_id)["runner_cursor"])
             self.journal_stamps[session_id] = (cursor, stat.st_size, stat.st_mtime_ns)
             return exited and tail_sequence is not None and tail_sequence <= cursor
         except FileNotFoundError:
@@ -475,7 +475,7 @@ class Runtime:
 
     async def _deliver_pending_session_messages(self, session_id: str, client: RunnerClient) -> None:
         pending = self.store.pending_session_messages(session_id)
-        job_id = self.store.session(session_id)["job_id"]
+        job_id = self.store.console_session(session_id)["job_id"]
         if self.store.conversation_for_job(job_id) and (
             pending or self.store.conversation_wake_pending(job_id)
         ):
@@ -580,7 +580,7 @@ class Runtime:
 
     async def _tail_runner(self, session_id: str, client: RunnerClient) -> None:
         while True:
-            row = self.store.session(session_id)
+            row = self.store.console_session(session_id)
             cursor = int(row["runner_cursor"])
             try:
                 # Replay the last record too: an older host may have journaled
@@ -605,7 +605,7 @@ class Runtime:
             await asyncio.sleep(delay)
 
     async def emit(self, session_id: str, kind: str, **payload: Any) -> None:
-        session = self.store.session(session_id)
+        session = self.store.console_session(session_id)
         self.store.append(session_id, session["job_id"], kind, payload)
 
     async def question(
@@ -704,21 +704,20 @@ class Runtime:
         if self.store.conversation_closed(job_id):
             raise ValueError("this conversation is closed")
         if session_id:
-            session = self.store.session(session_id)
+            session = self.store.console_session(session_id)
             if (
                 not session
                 or session["job_id"] != job_id
-                or session["persona"] not in admitted_session_classes("owner_question")
+                or session["session_class"] not in admitted_session_classes("owner_question")
                 or session["status"] not in {"running", "unknown"}
             ):
                 raise ValueError("question session must be an active agent in this job")
         else:
-            session = self.store.q.first_running_session(job_id=job_id)
-            session = asdict(session) if session else None
+            session = self.store.first_running_session(job_id)
         if not session:
             raise ValueError("this job has no live agent session")
         if (
-            session["persona"] == "supervisor"
+            session["session_class"] == "supervisor"
             and sum(ref.startswith("plan:") for ref in normalized["evidence_refs"]) > 1
         ):
             raise ValueError("Ask for one decision per consultation with at most one plan item reference.")
@@ -739,7 +738,7 @@ class Runtime:
         with self.store.q.transaction(mode="IMMEDIATE"):
             if prior := self.store.q.consultation_for_message(idempotency_key=idempotency_key):
                 return prior.consultation_id
-            if self.store.conversation_closed(job_id) or self.store.session(session["id"])["status"] not in {
+            if self.store.conversation_closed(job_id) or self.store.console_session(session["id"])["status"] not in {
                 "running",
                 "unknown",
             }:
@@ -756,7 +755,7 @@ class Runtime:
                     or not self.store.owns_agent_question(explicit, session["id"])
                 ):
                     raise ValueError("the revision must name this agent's current consultation")
-            if session["persona"] == "supervisor":
+            if session["session_class"] == "supervisor":
                 plan = {ref for ref in normalized["evidence_refs"] if ref.startswith("plan:")}
 
                 def same_decision(row):
@@ -905,7 +904,7 @@ class Runtime:
                     job_id=question["job_id"], session_id=question["session_id"], body=json.dumps(event)
                 )
                 job_id, session_id = question["job_id"], question["session_id"]
-                session = self.store.session(session_id)
+                session = self.store.console_session(session_id)
                 if (
                     session
                     and session["task_ref"] == f"goal:{job_id}"
@@ -1021,7 +1020,7 @@ class Runtime:
         return {"status": status, "duplicate": False}
 
     def _prime_commands_available(self, session: dict[str, Any]) -> bool:
-        return session["persona"] == "supervisor" and job_goal(self.store, session["job_id"]) is not None
+        return session["session_class"] == "supervisor" and job_goal(self.store, session["job_id"]) is not None
 
     async def commands(self, session: dict[str, Any]) -> list[Command]:
         live = session["status"] == "running"
@@ -1085,11 +1084,11 @@ class Runtime:
             raise ValueError("The session's Pi runner is unavailable")
         try:
             result = await runner.run_slash(key, message)
-            if (sequence := result.pop("model_sequence", None)) and self.store.session(sid)["runner_cursor"] < sequence:
+            if (sequence := result.pop("model_sequence", None)) and self.store.console_session(sid)["runner_cursor"] < sequence:
                 # A successful change is already durable in the runner journal. Project it before replying
                 # so an immediate restart uses the new launch configuration, even if the tail is behind.
                 self._replay_runner_journal(sid)
-                if self.store.session(sid)["runner_cursor"] < sequence:
+                if self.store.console_session(sid)["runner_cursor"] < sequence:
                     result["error"] = (
                         result.get("error") or result.pop("feedback")
                     ) + " Firestorm could not confirm persistence."
@@ -1098,7 +1097,7 @@ class Runtime:
             raise ValueError(str(exc) or "The runner did not confirm the command outcome") from exc
 
     async def message(self, session_id: str, message: str, key: str, uploads: list[dict[str, Any]]) -> dict[str, Any]:
-        session = self.store.session(session_id)
+        session = self.store.console_session(session_id)
         if not session or session["status"] not in {"running", "hibernating", "hibernated"}:
             raise ValueError("messages can only be sent to a live or hibernated agent session")
         conversation = self.store.conversation_for_job(session["job_id"])
@@ -1496,7 +1495,7 @@ async def commands_api(request: Request) -> JSONResponse:
         if project_name is not None and (not (project := runtime.store.project(project_name)) or project.get("error")):
             return JSONResponse({"error": "project not found"}, status_code=404)
         return JSONResponse([], headers={"Cache-Control": "no-store"})
-    session = runtime.store.session(session_id)
+    session = runtime.store.console_session(session_id)
     if not session:
         return JSONResponse({"error": "session not found"}, status_code=404)
     return JSONResponse(await runtime.commands(session), headers={"Cache-Control": "no-store"})
@@ -2837,7 +2836,7 @@ async def conversation_events(request: Request) -> JSONResponse:
 
 async def session_events(request: Request) -> JSONResponse:
     session_id = request.path_params["session_id"]
-    if not runtime.store.session(session_id):
+    if not runtime.store.console_session(session_id):
         return JSONResponse({"error": "session not found"}, status_code=404)
     raw_before = request.query_params.get("before")
     raw_after = request.query_params.get("after")
@@ -2869,7 +2868,7 @@ async def session_events(request: Request) -> JSONResponse:
 
 async def session_context_usage(request: Request) -> JSONResponse:
     session_id = request.path_params["session_id"]
-    session = runtime.store.session(session_id)
+    session = runtime.store.console_session(session_id)
     if not session:
         return JSONResponse({"error": "session not found"}, status_code=404)
     runner = runtime.runner_client(session_id) if session["status"] == "running" else None
@@ -2906,12 +2905,12 @@ async def session_event_detail(request: Request) -> JSONResponse:
 def _session_file(request: Request) -> tuple[Path, str]:
     """The file a viewer request names for its session: a path the agent named, or an attachment sent to it."""
     session_id = request.path_params["session_id"]
-    if not runtime.store.session(session_id):
+    if not runtime.store.console_session(session_id):
         raise session_files.FileRefused("no such session")
     artifact_id = request.query_params.get("artifact")
     if artifact_id is not None:
         row = runtime.store.artifact(artifact_id)
-        job_id = runtime.store.session(session_id)["job_id"]
+        job_id = runtime.store.console_session(session_id)["job_id"]
         if not row or not runtime.store.q.session_received_attachment(
             artifact_id=artifact_id, session_id=session_id, job_id=job_id
         ):
@@ -3258,7 +3257,7 @@ async def session_chat_settings(request: Request) -> JSONResponse:
     """The director changes a live session's model, effort or compaction threshold. Pi and Firestorm's Pi
     extension apply them, and a head's settings keep them, so the session resumes with them too."""
     session_id = request.path_params["session_id"]
-    session = runtime.store.session(session_id)
+    session = runtime.store.console_session(session_id)
     if not session or session["status"] != "running":
         return JSONResponse({"error": "Send a message to wake the session first."}, status_code=409)
     runner = runtime.runner_client(session_id)
@@ -3291,7 +3290,7 @@ async def session_chat_settings(request: Request) -> JSONResponse:
 
 async def cancel_tool_call(request: Request) -> JSONResponse:
     session_id = request.path_params["session_id"]
-    session = runtime.store.session(session_id)
+    session = runtime.store.console_session(session_id)
     if not session or session["status"] != "running":
         return JSONResponse({"error": "session is not live"}, status_code=409)
     if runtime.session_paused(session_id):
@@ -3377,7 +3376,7 @@ async def _serve_feed(
 
 async def websocket(ws: WebSocket) -> None:
     session_id = ws.path_params["session_id"]
-    session = runtime.store.session(session_id)
+    session = runtime.store.console_session(session_id)
     if not session or session["status"] not in {"running", "unknown"}:
         await ws.close(code=4404)
         return
