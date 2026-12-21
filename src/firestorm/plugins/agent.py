@@ -99,6 +99,16 @@ def fallback_actor_config(session_class: str) -> dict[str, Any] | None:
     return deepcopy(_HOST["fallback_actors"].get(session_class))
 
 
+def coordinator_launch_defaults() -> dict[str, Any]:
+    """Native launch options, copied so context-specific overrides stay local."""
+    return deepcopy(_HOST["coordinator_creation"]["options"])
+
+
+def coordinator_actor_presets() -> dict[str, Any]:
+    """Prompt overrides, input names and tool timeouts keyed by saved actor class."""
+    return deepcopy(_HOST["coordinator_creation"]["actors"])
+
+
 RUNNER_DEFAULT_SESSION_CLASS = _HOST["runner_default"]
 RUNNER_HOST_DEFAULT_SESSION_CLASS = _HOST["runner_host_default"]
 if not {RUNNER_DEFAULT_SESSION_CLASS, RUNNER_HOST_DEFAULT_SESSION_CLASS} <= set(admitted_session_classes("runner")):

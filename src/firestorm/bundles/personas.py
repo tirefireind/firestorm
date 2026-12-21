@@ -9,7 +9,7 @@ from typing import Any
 import jinja2
 
 from firestorm.chat_models import PARAMETER_BOUNDS
-from firestorm.plugins.agent import admitted_session_classes, fallback_actor_config
+from firestorm.plugins.agent import admitted_session_classes, coordinator_actor_presets, fallback_actor_config
 
 INTERACTIVE_IMPLEMENTER = "implementer"
 SEARCH = "search"
@@ -18,8 +18,8 @@ BUDGET_KEYS = {"max_input_tokens", "max_output_tokens", "max_elapsed_seconds", "
 
 
 def default_persona(role: str, template: str | None = None) -> tuple[dict[str, Any], str]:
-    """A role's packaged persona. `template` names another packaged prompt for it: a
-    workflow whose agent does a different job in the same role declares its own."""
+    """Load packaged actor settings and prompt. A workflow may name a different
+    installed `template` for an agent doing a different job in the same role."""
     config = fallback_actor_config(role)
     if config is None:
         raise ValueError("no packaged persona for this role")
@@ -33,6 +33,17 @@ def default_persona(role: str, template: str | None = None) -> tuple[dict[str, A
         raise ValueError(f"no packaged persona template {config['template']}") from exc
     _validate_template_source(source)
     return config, source
+
+
+def coordinator_actor_defaults() -> dict[str, Any]:
+    """Snapshot installed actor settings and prompt bytes in the native bundle format."""
+    templates, inputs, actors = {}, {}, {}
+    for session_class, preset in coordinator_actor_presets().items():
+        config, templates[session_class] = default_persona(session_class, preset.get("template"))
+        if "inputs" in preset:
+            inputs[session_class] = preset["inputs"]
+        actors[session_class] = {**config, "tool_timeouts": preset["tool_timeouts"]}
+    return {"templates": templates, "inputs": inputs, "actors": actors}
 
 
 def _validate_template_name(template: Any) -> None:

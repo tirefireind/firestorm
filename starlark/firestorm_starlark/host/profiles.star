@@ -379,6 +379,39 @@ _fallback_actors = {
     },
 }
 
+# New native goals and conversations snapshot these defaults at creation. They
+# do not select grants and do not override actors supplied by an applied template.
+_coordinator_worker = {
+    "template": "prompts/implementer.md.j2",
+    "tool_timeouts": {"default": 1800, "bash": 3600},
+}
+_coordinator_creation = {
+    "options": {
+        "role": "supervisor",
+        "every_seconds": 60,
+        "slots": 4,
+        "allocation": {"tokens": 4},
+        "repair": {"max_pull_requests": 3, "burnin_days": 1, "max_open": 12},
+        "follow_up": {"max_rounds": 5, "hold_label": "wip", "hold_hours": 12, "verdict_wait_hours": 4},
+        "retry": {"after_seconds": 1800, "cap_seconds": 21600, "attempts": 3, "nudges": 2},
+    },
+    "actors": {
+        "supervisor": {
+            "tool_timeouts": {"default": 120},
+            "inputs": [
+                "job", "title", "goal", "parent", "repo", "forge_url", "trusted_ref", "trusted_sha",
+                "checkout", "readable", "branch_prefix", "login", "slots", "resumed", "state",
+            ],
+        },
+        "mender": dict(_coordinator_worker, inputs = [
+            "repo", "goal", "span", "label", "brief", "branch", "trusted_ref", "trusted_sha",
+            "attempts", "login", "author_name", "author_email", "push_url", "hold_label",
+            "branch_sha", "follow_up", "resumed", "wip",
+        ]),
+        "implementer": _coordinator_worker,
+    },
+}
+
 def host_policy():
     return {
         "model_tiers": ["classical", "fast", "workhorse", "apex"],
@@ -425,4 +458,5 @@ def host_policy():
         "runner_host_default": "supervisor",
         "profiles": _classes,
         "fallback_actors": _fallback_actors,
+        "coordinator_creation": _coordinator_creation,
     }
