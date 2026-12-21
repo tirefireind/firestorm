@@ -72,3 +72,48 @@ def packet(rules, base: str | None = None, target: str | None = None) -> str | N
 
 def default_ship_when_green_packet() -> str:
     return json.dumps({"rules": DEFAULT_SHIP_WHEN_GREEN_RULES}, separators=(",", ":"))
+
+
+def resolve_worker_checks(
+    checks_json: str | None,
+    *,
+    allowed: bool,
+    ship_when_green: bool,
+    ship_grant_error: str,
+    packet_grant_error: str,
+) -> str | None:
+    """Validate the launch packet, preserving its bytes and caller's grant diagnostics."""
+    if ship_when_green:
+        if not allowed:
+            raise ValueError(ship_grant_error)
+        if checks_json is None:
+            checks_json = default_ship_when_green_packet()
+    if checks_json is not None:
+        if not allowed:
+            raise ValueError(packet_grant_error)
+        check_packet(json.loads(checks_json))
+    return checks_json
+
+
+def validate_test_policy(
+    test_policy: str | None,
+    test_base: str | None,
+    test_target: str | None,
+    *,
+    allowed: bool,
+    strict: bool,
+    invalid_policy_error: str,
+) -> None:
+    """Require the grant and base for a test policy; the runner additionally validates pins."""
+    if test_policy is None and (not strict or (test_base is None and test_target is None)):
+        return
+    if (
+        not allowed
+        or (strict and test_policy not in {"existing_first", "open"})
+        or test_base is None
+        or (
+            strict
+            and (not _SHA.fullmatch(test_base or "") or (test_target is not None and not _SHA.fullmatch(test_target)))
+        )
+    ):
+        raise ValueError(invalid_policy_error)
