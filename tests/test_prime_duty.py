@@ -129,10 +129,15 @@ def test_projection_resumes_and_effectiveness_reads_the_same_duty(tmp_path, monk
             },
         )
     duty_records.project(dispatch, web, job, time(100), {})
-    with dispatch.db:
-        assert dispatch.q.prime_duty_cursor(activation_id="a").event_seq == 3
-    for now in (100, 100):
-        duty_records.project(dispatch, web, job, time(now), {"a": (6, 100)})
+    assert dispatch.q.coordination_duty_cursor(activation_id="a").event_seq == 3
+    duty_records.project(dispatch, web, job, time(100), {"a": (6, 100)})
+    cursor = dispatch.q.coordination_duty_cursor(activation_id="a")
+    # The database cursor excludes the omitted delta; the settled watermark uses the journal sequence.
+    assert (cursor.event_seq, cursor.idle_through) == (5, 100)
+    window = {"watch_id": job, "since": 0, "until": 101}
+    spans = dispatch.q.coordination_duty_spans(**window).fetchall()
+    duty_records.project(dispatch, web, job, time(100), {"a": (6, 100)})
+    assert dispatch.q.coordination_duty_spans(**window).fetchall() == spans
     for at, kind in ((65, "outstanding"), (85, "outstanding"), (95, "verified_wait"), (100, "verified_wait")):
         duty_records.observe_decision(
             dispatch,
