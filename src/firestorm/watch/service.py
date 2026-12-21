@@ -37,7 +37,7 @@ from firestorm.bundles.binding import (
 )
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import conflict_phase
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH, SavedGraphBundle
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.agent import conversation_policy, profile_for, worktree_conversation_modes
@@ -284,8 +284,7 @@ class WatchService:
             self.job_id
         )
         bundle = None if settings else self.web_store.current_graph_bundle(self.job_id)
-        current = settings or bundle
-        revision = current["revision"] if current else 0
+        revision = settings["revision"] if settings else bundle.revision if bundle else 0
         if self.faulted and self.faulted[0] == revision and now - self.faulted[1] < REBIND_AFTER:
             return self.fault
         try:
@@ -309,32 +308,39 @@ class WatchService:
                     settings_revision = settings["revision"] if settings else revision
                     config = standing_job_settings(direct, settings)
                     self._bind(
-                        {"revision": settings_revision}, seen=seen, native=True,
-                        direct=(config, direct[1]), overrides=overrides,
+                        {"revision": settings_revision},
+                        seen=seen,
+                        direct=(config, direct[1]),
+                        overrides=overrides,
                     )
                 elif self.bound and self.bound.config.trigger_bound:
                     self.bound = replace(
                         self.bound, config=replace(self.config, enabled=False), bundles=seen, overrides=overrides
                     )
                 else:
-                    if current is None:
+                    definition: dict[str, Any] | SavedGraphBundle
+                    if settings is not None:
+                        definition = settings
+                    elif bundle is None:
                         raise ValueError("the job has no workflow")
-                    if settings is None and seen and not self.conversation:
-                        forge = job.get("project_forge")
-                        applied = (
-                            resolve(
-                                self.instance_root,
-                                self.job_id,
-                                title=job.get("title"),
-                                repository=(forge, repository),
-                                invoke=job.get("tracker", "").startswith("goal:"),
+                    else:
+                        definition = bundle
+                        if seen and not self.conversation:
+                            forge = job.get("project_forge")
+                            applied = (
+                                resolve(
+                                    self.instance_root,
+                                    self.job_id,
+                                    title=job.get("title"),
+                                    repository=(forge, repository),
+                                    invoke=job.get("tracker", "").startswith("goal:"),
+                                )
+                                if forge and repository
+                                else None
                             )
-                            if forge and repository
-                            else None
-                        )
-                        if applied and applied.target["attr"].get("repo", {}).get("repo") == repository:
-                            settings = self.web_store.import_storm_configuration(self.job_id, bundle)
-                    self._bind(settings or bundle, seen=seen, native=settings is not None, overrides=overrides)
+                            if applied and applied.target["attr"].get("repo", {}).get("repo") == repository:
+                                definition = self.web_store.import_storm_configuration(self.job_id, bundle)
+                    self._bind(definition, seen=seen, overrides=overrides)
             fault, self.faulted = None, None
         except (ValueError, ForgejoError, MiddenError, jinja2.TemplateError) as exc:
             fault, self.faulted = f"workflow revision cannot run: {exc}"[:300], (revision, now)
@@ -345,10 +351,9 @@ class WatchService:
 
     def _bind(
         self,
-        definition: dict[str, Any],
+        definition: dict[str, Any] | SavedGraphBundle,
         *,
         seen: str | None,
-        native: bool,
         overrides: dict[str, Any],
         direct: tuple[WatchConfig, Resolved] | None = None,
     ) -> None:
@@ -357,15 +362,8 @@ class WatchService:
         if direct is not None:
             config, _ = direct
             actors, sources, inputs = {}, {}, {}
-        elif native:
-            config = validate_source(self.job_id, definition["kind"], definition["options"])
-            defaults = definition["defaults"]
-            actors = dict(defaults["actors"])
-            sources = dict(defaults["templates"])
-            inputs = {role: tuple(names) for role, names in defaults["inputs"].items()}
-        else:
-            workflow = SavedGraph()
-            workflow.load(source=definition["source"], personas=definition["personas"])
+        elif isinstance(definition, SavedGraphBundle):
+            workflow = SavedGraph.from_bundle(definition)
             if len(workflow.sources) != 1:
                 raise ValueError("a watched job's workflow declares exactly one source")
             [entry] = workflow.sources.values()
@@ -373,13 +371,21 @@ class WatchService:
             for role in config.roles:
                 if "workspace" not in workflow.resources.get(role, {}):
                     raise ValueError(f"the workflow declares no workspace for {role}")
-            sources = dict(workflow.templates)
+            sources = {
+                session_class: profile.template_source for session_class, profile in workflow.actor_profiles.items()
+            }
             inputs = dict(workflow.inputs)
             actors = {
-                role: {**workflow.actors[role], "tool_timeouts": workflow.tool_timeouts.get(role, {})}
+                role: {**workflow.actor_profiles[role].config, "tool_timeouts": workflow.tool_timeouts.get(role, {})}
                 for role in config.roles
             }
-            actor_profile_revisions = {role: definition["persona_refs"][role] for role in config.roles}
+            actor_profile_revisions = {role: definition.actor_revisions[role].revision for role in config.roles}
+        else:
+            config = validate_source(self.job_id, definition["kind"], definition["options"])
+            defaults = definition["defaults"]
+            actors = dict(defaults["actors"])
+            sources = dict(defaults["templates"])
+            inputs = {role: tuple(names) for role, names in defaults["inputs"].items()}
         environment = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
         job = self.web_store.job(self.job_id) or {}
         repo_spec = (
@@ -515,7 +521,7 @@ class WatchService:
             work = WORK[config.kind](self, config)
             source = bind_event_source(config.kind, work)
         bound = Bound(
-            graph_revision=definition["revision"],
+            graph_revision=definition.revision if isinstance(definition, SavedGraphBundle) else definition["revision"],
             workflow=workflow,
             config=config,
             inputs=inputs,

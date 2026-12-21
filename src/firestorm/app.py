@@ -2296,8 +2296,7 @@ async def job_settings_view(request: Request) -> HTMLResponse:
         objective = config.goal or job["title"]
         sources = {row["source_name"]: {"kind": config.kind, "settings": config}}
     elif graph_bundle := runtime.store.current_graph_bundle(job_id):
-        workflow = SavedGraph()
-        workflow.load(source=graph_bundle["source"], personas=graph_bundle["personas"])
+        workflow = SavedGraph.from_bundle(graph_bundle)
         overrides = runtime.store.tunable_overrides(job_id)
         for entry in workflow.sources.values():
             entry["settings"] = applied_job_settings(
@@ -2380,8 +2379,7 @@ async def workflow_view(request: Request) -> HTMLResponse:
     if drawn is None:
         current = runtime.store.current_graph_bundle(job_id)
         if current is not None:
-            workflow = SavedGraph()
-            workflow.load(source=current["source"], personas=current["personas"])
+            workflow = SavedGraph.from_bundle(current)
             graph_svg = workflow.render_svg(_workflow_metrics(workflow, job_id))
     return render("workflow.html", job=job, self_graph=drawn, graph_svg=graph_svg, **_storm_sidebar(job_id))
 

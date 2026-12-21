@@ -11,7 +11,7 @@ import pytest
 from job_fixtures import ledger_graph, seed_graph_job
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 
-from firestorm.bundles.personas import default_persona
+from firestorm.bundles.personas import default_actor_profile
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.ledger import LedgerItems, item_id, parse_ledger
 from firestorm.store import Store
@@ -104,12 +104,12 @@ def test_a_ledger_workflow_starts_its_mender_from_its_own_prompt():
         "sinbin_ledger",
         LEDGER,
     )
-    assert workflow.persona_templates == {"mender": "prompts/isolated.md.j2"}
-    config, template = default_persona("mender", "prompts/isolated.md.j2")
-    assert workflow.actors["mender"]["template"] == config["template"] == "prompts/isolated.md.j2"
-    assert workflow.templates["mender"] == template and "from its isolated CI worker" in template
+    profile = default_actor_profile("mender", "prompts/isolated.md.j2")
+    assert workflow.actor_profiles == {"mender": profile}
+    assert profile.config["template"] == "prompts/isolated.md.j2"
+    assert "from its isolated CI worker" in profile.template_source
     with pytest.raises(ValueError, match="no packaged persona template prompts/absent.md.j2"):
-        default_persona("mender", "prompts/absent.md.j2")
+        default_actor_profile("mender", "prompts/absent.md.j2")
 
 
 def chart(**options) -> str:
@@ -132,9 +132,9 @@ class Rig:
         current = self.web.graph_bundle("cl-isolated")
         self.web.add_graph_bundle(
             "cl-isolated",
-            expected_revision=current["revision"],
+            expected_revision=current.revision,
             source=chart(**options),
-            persona_refs=current["persona_refs"],
+            actor_refs=current.actor_refs,
             note="test forge",
         )
         self.service = WatchService(
@@ -164,7 +164,7 @@ class Rig:
 def test_each_entry_is_repaired_by_one_pull_request_and_is_done_when_it_leaves_the_ledger(tmp_path: Path):
     rig = Rig(tmp_path, [ROLL, DOCK], slots=1)
     # The job's mender was seeded from the workflow's own prompt.
-    assert rig.web.persona_bundle("cl-isolated", "mender")["config"]["template"] == "prompts/isolated.md.j2"
+    assert rig.web.actor_revision("cl-isolated", "mender").config["template"] == "prompts/isolated.md.j2"
     [first] = rig.sweep(0)["sweep"]["dispatched"]
     launch = rig.runners.launched[0]
     label = DOCK if launch["task_ref"] == f"span:{item_id(DOCK)}@{TRUNK}" else ROLL

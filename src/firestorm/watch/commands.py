@@ -208,8 +208,7 @@ def job_settings(store: Any, job_id: str, *, instance_root: Path | None = None) 
     conversation = store.conversation_configuration(job_id)
     row = conversation or store.storm_configuration(job_id)
     if row is None and (bundle := store.current_graph_bundle(job_id)):
-        workflow = SavedGraph()
-        workflow.load(source=bundle["source"], personas=bundle["personas"])
+        workflow = SavedGraph.from_bundle(bundle)
         [row] = workflow.sources.values()
     overrides = store.tunable_overrides(job_id) if instance_root and not conversation else {}
     if instance_root and not conversation:
@@ -349,22 +348,22 @@ def attach_minion(
     bundle = store.graph_bundle(job_id)
     listed = json.dumps(attached)
     source, count = re.subn(
-        r"(?m)^(\s*minions = )\[[^\]\n]*\],$", lambda found: f"{found.group(1)}{listed},", bundle["source"], count=1
+        r"(?m)^(\s*minions = )\[[^\]\n]*\],$", lambda found: f"{found.group(1)}{listed},", bundle.source, count=1
     )
     if not count:
         source, count = re.subn(
             r'(?m)^(\s*)(role = "supervisor",)$',
             lambda found: f"{found.group(1)}{found.group(2)}\n{found.group(1)}minions = {listed},",
-            bundle["source"],
+            bundle.source,
             count=1,
         )
     if not count:
         raise ValueError(f"the workflow of {job_id} names no role to attach minions beside")
     store.add_graph_bundle(
         job_id,
-        expected_revision=bundle["revision"],
+        expected_revision=bundle.revision,
         source=source,
-        persona_refs=bundle["persona_refs"],
+        actor_refs=bundle.actor_refs,
         note=note[:200],
     )
     return kind, attached
@@ -582,7 +581,7 @@ def job_goal(store: Any, job_id: str) -> str | None:
     if row := store.storm_configuration(job_id):
         return row["options"].get("goal")
     bundle = store.graph_bundle(job_id)
-    found = re.search(r'(?m)^\s*goal = ("(?:[^"\\]|\\.)*"),$', bundle["source"]) if bundle else None
+    found = re.search(r'(?m)^\s*goal = ("(?:[^"\\]|\\.)*"),$', bundle.source) if bundle else None
     return ast.literal_eval(found.group(1)) if found else None
 
 
@@ -597,15 +596,15 @@ def set_job_goal(store: Any, job_id: str, goal: str, *, note: str) -> bool:
         )
         return True
     bundle = store.graph_bundle(job_id)
-    found = re.search(r'(?m)^(\s*goal = )("(?:[^"\\]|\\.)*"),$', bundle["source"]) if bundle else None
+    found = re.search(r'(?m)^(\s*goal = )("(?:[^"\\]|\\.)*"),$', bundle.source) if bundle else None
     if not found:
         return False
-    source = bundle["source"][: found.start(2)] + _literal(goal) + bundle["source"][found.end(2) :]
+    source = bundle.source[: found.start(2)] + _literal(goal) + bundle.source[found.end(2) :]
     store.add_graph_bundle(
         job_id,
-        expected_revision=bundle["revision"],
+        expected_revision=bundle.revision,
         source=source,
-        persona_refs=bundle["persona_refs"],
+        actor_refs=bundle.actor_refs,
         note=note[:200],
     )
     return True
@@ -654,22 +653,22 @@ def set_job_subgoals(store: Any, job_id: str, subgoals: list[str], *, note: str)
         return False
     listed = "[" + ", ".join(_literal(subgoal) for subgoal in subgoals) + "]"
     source, count = re.subn(
-        r"(?m)^(\s*subgoals = )\[.*\],$", lambda found: f"{found.group(1)}{listed},", bundle["source"], count=1
+        r"(?m)^(\s*subgoals = )\[.*\],$", lambda found: f"{found.group(1)}{listed},", bundle.source, count=1
     )
     if not count:
         source, count = re.subn(
             r'(?m)^(\s*)(goal = "(?:[^"\\]|\\.)*",)$',
             lambda found: f"{found.group(1)}{found.group(2)}\n{found.group(1)}subgoals = {listed},",
-            bundle["source"],
+            bundle.source,
             count=1,
         )
     if not count:
         return False
     store.add_graph_bundle(
         job_id,
-        expected_revision=bundle["revision"],
+        expected_revision=bundle.revision,
         source=source,
-        persona_refs=bundle["persona_refs"],
+        actor_refs=bundle.actor_refs,
         note=note[:200],
     )
     return True

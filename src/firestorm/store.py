@@ -26,7 +26,11 @@ from firestorm.activity import ACTIVITY_EVENTS, activity_for_event, display_acti
 from firestorm.bundles import params
 from firestorm.bundles.personas import (
     INTERACTIVE_IMPLEMENTER,
-    validate_persona,
+    ActorRefs,
+    ActorRevision,
+    GraphRevision,
+    SavedGraphBundle,
+    validate_actor_profile,
 )
 from firestorm.bundles.repair import RepairPolicy, delivery_intent, pickup_intent
 from firestorm.bundles.repair import step as repair_step
@@ -240,6 +244,18 @@ def _session_record(row: Any) -> dict[str, Any]:
 def legacy_session_fields(row: dict[str, Any]) -> dict[str, Any]:
     """Serialize the class under the existing Store and browser payload key."""
     return {"persona" if key == "session_class" else key: value for key, value in row.items()}
+
+
+def _actor_revision(row: Any) -> ActorRevision:
+    return ActorRevision(
+        job_id=row.job_id,
+        session_class=row.role,
+        revision=row.revision,
+        config=json.loads(row.config),
+        template_source=row.template_source,
+        note=row.note,
+        created_at=row.created_at,
+    )
 
 
 class Store:
@@ -5104,29 +5120,29 @@ class Store:
         )
         self.db.commit()
 
-    def persona_bundle(self, job_id: str, role: str, revision: int | None = None) -> dict[str, Any] | None:
-        if role not in admitted_session_classes("persona"):
+    def actor_revision(self, job_id: str, session_class: str, revision: int | None = None) -> ActorRevision | None:
+        if session_class not in admitted_session_classes("persona"):
             raise ValueError("unknown persona role")
         row = (
-            self.q.latest_actor_bundle(job_id=job_id, role=role)
+            self.q.latest_actor_bundle(job_id=job_id, role=session_class)
             if revision is None
-            else self.q.actor_bundle(job_id=job_id, role=role, revision=revision)
+            else self.q.actor_bundle(job_id=job_id, role=session_class, revision=revision)
         )
-        return {**asdict(row), "config": json.loads(row.config)} if row else None
+        return _actor_revision(row) if row else None
 
-    def persona_bundle_history(
-        self, job_id: str, role: str, *, limit: int = 30, before: int | None = None
-    ) -> list[dict[str, Any]]:
+    def actor_revision_history(
+        self, job_id: str, session_class: str, *, limit: int = 30, before: int | None = None
+    ) -> list[ActorRevision]:
         if (
-            role not in admitted_session_classes("persona")
+            session_class not in admitted_session_classes("persona")
             or not 1 <= limit <= 100
             or (before is not None and before < 1)
         ):
             raise ValueError("invalid persona history request")
-        rows = self.q.actor_bundle_history(job_id=job_id, role=role, before=before).limit(limit).fetchall()
-        return [{**asdict(row), "config": json.loads(row.config)} for row in rows]
+        rows = self.q.actor_bundle_history(job_id=job_id, role=session_class, before=before).limit(limit).fetchall()
+        return [_actor_revision(row) for row in rows]
 
-    def graph_bundle(self, job_id: str, revision: int | None = None) -> dict[str, Any] | None:
+    def graph_bundle(self, job_id: str, revision: int | None = None) -> GraphRevision | None:
         row = (
             self.q.latest_graph_revision(job_id=job_id)
             if revision is None
@@ -5134,9 +5150,7 @@ class Store:
         )
         if row is None:
             return None
-        graph = asdict(row)
-        graph["persona_refs"] = json.loads(graph.pop("actor_refs"))
-        return graph
+        return GraphRevision(**{**asdict(row), "actor_refs": json.loads(row.actor_refs)})
 
     def instance_bundle(self, revision: int | None = None) -> dict[str, Any]:
         """The instance policy at `revision`, or its current one. The packaged policy is
@@ -5616,10 +5630,9 @@ class Store:
             assignment += "\n\nInitial subgoals:\n" + "\n".join(f"{i}. {goal}" for i, goal in enumerate(subgoals, 1))
         tx.insert_original_assignment(job_id=job_id, original_assignment=assignment)
 
-    def import_storm_configuration(self, job_id: str, bundle: dict[str, Any]) -> dict[str, Any]:
+    def import_storm_configuration(self, job_id: str, bundle: SavedGraphBundle) -> dict[str, Any]:
         """Import the saved settings and actor defaults of an existing storm once."""
-        workflow = SavedGraph()
-        workflow.load(source=bundle["source"], personas=bundle["personas"])
+        workflow = SavedGraph.from_bundle(bundle)
         name, source, defaults = self._source_definition(workflow)
         with self.db:
             self._save_storm_configuration(job_id, name, source, defaults)
@@ -5646,11 +5659,13 @@ class Store:
             raise ValueError("a watched job declares exactly one source")
         [(name, source)] = workflow.sources.items()
         defaults = {
-            "templates": workflow.templates,
+            "templates": {
+                session_class: profile.template_source for session_class, profile in workflow.actor_profiles.items()
+            },
             "inputs": workflow.inputs,
             "actors": {
-                role: {**config, "tool_timeouts": workflow.tool_timeouts.get(role, {})}
-                for role, config in workflow.actors.items()
+                session_class: {**profile.config, "tool_timeouts": workflow.tool_timeouts.get(session_class, {})}
+                for session_class, profile in workflow.actor_profiles.items()
             },
         }
         return name, source, defaults
@@ -5670,34 +5685,42 @@ class Store:
             )
         return expected_revision + 1
 
-    def _bundle_actors(self, job_id: str, refs: dict[str, int]) -> dict[str, dict[str, Any]]:
+    def _resolve_actor_refs(self, job_id: str, refs: ActorRefs) -> dict[str, ActorRevision]:
         if (
             not isinstance(refs, dict)
             or not set(refs) <= set(admitted_session_classes("source"))
             or any(type(revision) is not int or revision < 1 for revision in refs.values())
         ):
             raise ValueError("graph needs one versioned pointer per persona")
-        actors = {role: self.persona_bundle(job_id, role, refs[role]) for role in refs}
-        if any(bundle is None for bundle in actors.values()):
-            raise ValueError("graph points to a missing persona revision")
+        actors = {}
+        for session_class, pinned_revision in refs.items():
+            actor = self.actor_revision(job_id, session_class, pinned_revision)
+            if actor is None:
+                raise ValueError("graph points to a missing persona revision")
+            actors[session_class] = actor
         return actors
 
-    def current_graph_bundle(self, job_id: str) -> dict[str, Any] | None:
-        graph = self.graph_bundle(job_id)
-        if graph is None:
-            return None
-        return {**graph, "personas": self._bundle_actors(job_id, graph["persona_refs"])}
+    def current_graph_bundle(self, job_id: str) -> SavedGraphBundle | None:
+        return self.resolved_graph_bundle(job_id, None)
 
-    def resolved_graph_bundle(self, job_id: str, revision: int) -> dict[str, Any] | None:
+    def resolved_graph_bundle(self, job_id: str, revision: int | None) -> SavedGraphBundle | None:
         graph = self.graph_bundle(job_id, revision)
         if graph is None:
             return None
-        return {**graph, "personas": self._bundle_actors(job_id, graph["persona_refs"])}
+        return SavedGraphBundle(
+            job_id=graph.job_id,
+            revision=graph.revision,
+            source=graph.source,
+            actor_refs=graph.actor_refs,
+            note=graph.note,
+            created_at=graph.created_at,
+            actor_revisions=self._resolve_actor_refs(job_id, graph.actor_refs),
+        )
 
-    def add_persona_bundle(
+    def add_actor_revision(
         self,
         job_id: str,
-        role: str,
+        session_class: str,
         *,
         expected_revision: int,
         config: dict[str, Any],
@@ -5705,7 +5728,7 @@ class Store:
         note: str,
         select_in_graph: bool = True,
     ) -> dict[str, int]:
-        config = validate_persona(role, config, template_source)
+        profile = validate_actor_profile(session_class, config, template_source)
         if type(expected_revision) is not int or expected_revision < 1:
             raise ValueError("expected persona revision is required")
         if not isinstance(note, str) or not 1 <= len(note.strip()) <= 500:
@@ -5713,38 +5736,38 @@ class Store:
         if type(select_in_graph) is not bool:
             raise ValueError("select_in_graph must be a boolean")
         with self.q.transaction(mode="IMMEDIATE") as tx:
-            current = self.persona_bundle(job_id, role)
-            if current is None or current["revision"] != expected_revision:
+            current = self.actor_revision(job_id, session_class)
+            if current is None or current.revision != expected_revision:
                 raise ValueError("persona changed; reload before saving")
             revision = expected_revision + 1
             tx.insert_actor_bundle(
                 job_id=job_id,
-                role=role,
+                role=session_class,
                 revision=revision,
-                config=json.dumps(config, sort_keys=True),
-                template_source=template_source,
+                config=json.dumps(profile.config, sort_keys=True),
+                template_source=profile.template_source,
                 note=note.strip(),
             )
             graph = self.graph_bundle(job_id)
-            graph_revision = graph["revision"]
+            graph_revision = graph.revision
             if select_in_graph:
-                refs = dict(graph["persona_refs"])
-                refs[role] = revision
-                actors = self._bundle_actors(job_id, refs)
+                refs = dict(graph.actor_refs)
+                refs[session_class] = revision
+                actors = self._resolve_actor_refs(job_id, refs)
                 workflow = SavedGraph()
-                workflow.load(source=graph["source"], personas=actors)
+                workflow.load(source=graph.source, actor_profiles=actors)
                 graph_revision += 1
                 tx.insert_graph_revision(
                     job_id=job_id,
                     revision=graph_revision,
-                    source=graph["source"],
+                    source=graph.source,
                     actor_refs=json.dumps(refs, sort_keys=True),
-                    note=f"Select {role} revision {revision}: {note.strip()}",
+                    note=f"Select {session_class} revision {revision}: {note.strip()}",
                 )
             return {"persona_revision": revision, "graph_revision": graph_revision}
 
     def add_graph_bundle(
-        self, job_id: str, *, expected_revision: int, source: str, persona_refs: dict[str, int], note: str
+        self, job_id: str, *, expected_revision: int, source: str, actor_refs: ActorRefs, note: str
     ) -> dict[str, int]:
         if self.storm_configuration(job_id):
             raise ValueError("this job takes its workflow from an applied Stormfile")
@@ -5754,20 +5777,20 @@ class Store:
             raise ValueError("revision note must contain 1 to 500 characters")
         with self.q.transaction(mode="IMMEDIATE"):
             current = self.graph_bundle(job_id)
-            if current is None or current["revision"] != expected_revision:
+            if current is None or current.revision != expected_revision:
                 raise ValueError("graph changed; reload before saving")
-            return {"graph_revision": self._insert_graph_bundle(job_id, expected_revision, source, persona_refs, note)}
+            return {"graph_revision": self._insert_graph_bundle(job_id, expected_revision, source, actor_refs, note)}
 
     def _insert_graph_bundle(
-        self, job_id: str, previous_revision: int, source: str, persona_refs: dict[str, int], note: str
+        self, job_id: str, previous_revision: int, source: str, actor_refs: ActorRefs, note: str
     ) -> int:
         probe = SavedGraph()
         probe.load(source=source)
-        if not isinstance(persona_refs, dict) or set(persona_refs) != set(probe.roles):
+        if not isinstance(actor_refs, dict) or set(actor_refs) != set(probe.actor_profiles):
             raise ValueError("graph needs one versioned pointer per persona")
-        actors = self._bundle_actors(job_id, persona_refs)
+        actors = self._resolve_actor_refs(job_id, actor_refs)
         workflow = SavedGraph()
-        workflow.load(source=source, personas=actors)
+        workflow.load(source=source, actor_profiles=actors)
         if len(workflow.sources) == 1:
             [entry] = workflow.sources.values()
             config = entry["settings"]
@@ -5777,7 +5800,8 @@ class Store:
             job_id=job_id,
             revision=revision,
             source=source,
-            actor_refs=json.dumps(persona_refs, sort_keys=True),
+            actor_refs=json.dumps(actor_refs, sort_keys=True),
             note=note.strip(),
         )
         return revision
+            # Keep the existing save receipt keys.

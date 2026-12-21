@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from firestorm.bundles.personas import default_persona
+from firestorm.bundles.personas import ActorProfile, default_actor_profile
 from firestorm.bundles.stormfile import BUILTINS
 from firestorm.plugins import agent
 from firestorm.plugins.protocol import HostAccess, NativePlugin, PluginRegistry
@@ -122,7 +122,7 @@ def test_saved_target_selection_does_not_rewrite_manifest():
 )
 def test_packaged_actor_defaults_match_legacy_payload(role, prompt, model, budget):
     path = f"prompts/{prompt}.md.j2"
-    assert default_persona(role) == (
+    assert default_actor_profile(role) == ActorProfile(
         {
             "template": path,
             "provider": "openai",
@@ -136,23 +136,23 @@ def test_packaged_actor_defaults_match_legacy_payload(role, prompt, model, budge
 
 
 def test_packaged_actor_alias_and_prompt_override_do_not_change_policy():
-    original, original_source = default_persona("mender")
-    assert default_persona("implementer") == (original, original_source)
+    original = default_actor_profile("mender")
+    assert default_actor_profile("implementer") == original
     assert agent.profile_for("mender").grants != agent.profile_for("implementer").grants
 
     path = "prompts/implementer.md.j2"
-    overridden, source = default_persona("implementer", path)
-    assert overridden == original | {"template": path}
-    assert source == files("firestorm").joinpath("templates", path).read_text()
-    overridden["budget"]["max_elapsed_seconds"] = 1
-    overridden["parameters"]["temperature"] = 0.5
-    assert default_persona("implementer") == default_persona("mender") == (original, original_source)
+    overridden = default_actor_profile("implementer", path)
+    assert overridden.config == original.config | {"template": path}
+    assert overridden.template_source == files("firestorm").joinpath("templates", path).read_text()
+    overridden.config["budget"]["max_elapsed_seconds"] = 1
+    overridden.config["parameters"]["temperature"] = 0.5
+    assert default_actor_profile("implementer") == default_actor_profile("mender") == original
 
 
 @pytest.mark.parametrize("role", ["watchdog", "search", "tank-reader", "worker"])
 def test_packaged_actor_defaults_do_not_follow_profile_admission(role):
     with pytest.raises(ValueError, match="no packaged persona"):
-        default_persona(role)
+        default_actor_profile(role)
 
 
 @pytest.mark.parametrize(
@@ -161,7 +161,7 @@ def test_packaged_actor_defaults_do_not_follow_profile_admission(role):
 )
 def test_packaged_actor_prompt_override_is_confined_to_installed_prompts(path, error):
     with pytest.raises(ValueError, match=error):
-        default_persona("critic", path)
+        default_actor_profile("critic", path)
 
 
 @pytest.mark.parametrize(
@@ -175,7 +175,7 @@ def test_packaged_actor_prompt_override_is_confined_to_installed_prompts(path, e
     ],
 )
 def test_invalid_installed_actor_config_is_rejected_even_with_an_override(monkeypatch, role, change, error):
-    config, _ = default_persona("critic")
+    config = default_actor_profile("critic").config
     monkeypatch.setitem(agent._HOST["fallback_actors"], role, config | change)
     with pytest.raises(ValueError, match=error):
-        default_persona(role, "prompts/critic.md.j2")
+        default_actor_profile(role, "prompts/critic.md.j2")

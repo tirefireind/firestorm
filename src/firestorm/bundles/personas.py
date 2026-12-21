@@ -1,8 +1,9 @@
-"""Defaults and validation for immutable workflow and persona bundles."""
+"""Saved actor and graph records, and validation of actor profiles."""
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any
 
@@ -17,13 +18,46 @@ SEARCH = "search"
 BUDGET_KEYS = {"max_input_tokens", "max_output_tokens", "max_elapsed_seconds", "max_prompt_chars"}
 
 
-def default_persona(role: str, template: str | None = None) -> tuple[dict[str, Any], str]:
+@dataclass(frozen=True)
+class ActorProfile:
+    config: dict[str, Any]
+    template_source: str
+
+
+@dataclass(frozen=True)
+class ActorRevision(ActorProfile):
+    job_id: str
+    session_class: str
+    revision: int
+    note: str
+    created_at: str
+
+
+ActorRefs = dict[str, int]  # Session class to exact saved actor revision.
+
+
+@dataclass(frozen=True)
+class GraphRevision:
+    job_id: str
+    revision: int
+    source: str
+    actor_refs: ActorRefs
+    note: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class SavedGraphBundle(GraphRevision):
+    actor_revisions: dict[str, ActorRevision]
+
+
+def default_actor_profile(session_class: str, template: str | None = None) -> ActorProfile:
     """Load packaged actor settings and prompt. A workflow may name a different
     installed `template` for an agent doing a different job in the same role."""
-    config = fallback_actor_config(role)
+    config = fallback_actor_config(session_class)
     if config is None:
         raise ValueError("no packaged persona for this role")
-    config = _validate_config(role, config)
+    config = _validate_config(session_class, config)
     if template is not None:
         _validate_template_name(template)
         config["template"] = template
@@ -32,17 +66,18 @@ def default_persona(role: str, template: str | None = None) -> tuple[dict[str, A
     except FileNotFoundError as exc:
         raise ValueError(f"no packaged persona template {config['template']}") from exc
     _validate_template_source(source)
-    return config, source
+    return ActorProfile(config, source)
 
 
 def coordinator_actor_defaults() -> dict[str, Any]:
     """Snapshot installed actor settings and prompt bytes in the native bundle format."""
     templates, inputs, actors = {}, {}, {}
     for session_class, preset in coordinator_actor_presets().items():
-        config, templates[session_class] = default_persona(session_class, preset.get("template"))
+        profile = default_actor_profile(session_class, preset.get("template"))
+        templates[session_class] = profile.template_source
         if "inputs" in preset:
             inputs[session_class] = preset["inputs"]
-        actors[session_class] = {**config, "tool_timeouts": preset["tool_timeouts"]}
+        actors[session_class] = {**profile.config, "tool_timeouts": preset["tool_timeouts"]}
     return {"templates": templates, "inputs": inputs, "actors": actors}
 
 
@@ -51,9 +86,9 @@ def _validate_template_name(template: Any) -> None:
         raise ValueError("invalid persona template name")
 
 
-def _validate_config(role: str, config: Any) -> dict[str, Any]:
+def _validate_config(session_class: str, config: Any) -> dict[str, Any]:
     if (
-        role not in admitted_session_classes("persona")
+        session_class not in admitted_session_classes("persona")
         or not isinstance(config, dict)
         or set(config) != {"template", "provider", "model", "thinking", "parameters", "budget"}
     ):
@@ -88,7 +123,7 @@ def _validate_template_source(template_source: Any) -> None:
     jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).parse(template_source)
 
 
-def validate_persona(role: str, config: Any, template_source: Any) -> dict[str, Any]:
-    config = _validate_config(role, config)
+def validate_actor_profile(session_class: str, config: Any, template_source: Any) -> ActorProfile:
+    config = _validate_config(session_class, config)
     _validate_template_source(template_source)
-    return config
+    return ActorProfile(config, template_source)
