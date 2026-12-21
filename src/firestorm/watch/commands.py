@@ -414,7 +414,7 @@ def submit(
     payload = _checked(action, payload, actions)
     if action == "scout":
         scout_input(payload)
-    if action == "dismiss_review" and settings.apex:
+    if action == "dismiss_review" and has_cross_job_control(settings):
         raise ValueError("dismiss_review is for the prime that owns the pull request's target branch")
     require_control_authority(action, settings)
     if action == "start_conversation":
