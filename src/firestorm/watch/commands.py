@@ -532,7 +532,7 @@ def _queue(
         conversation = store.conversation_for_job(job_id) if action == "finish" else None
         if conversation and conversation_can_finish(store, conversation):
             # Commit the typed receipt with command deduplication, before the runner can take more input.
-            if store.session(activation_id)["status"] != "running":
+            if store.console_session(activation_id)["status"] != "running":
                 raise ValueError("the conversation's activation is no longer running")
             store.q.insert_event(
                 job_id=job_id,
@@ -1670,8 +1670,8 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
 
 
 def close_implementer(store: Any, job_id: str, session_id: str) -> None:
-    session = store.session(session_id)
-    if not session or session["job_id"] != job_id or session["persona"] != INTERACTIVE_IMPLEMENTER:
+    session = store.console_session(session_id)
+    if not session or session["job_id"] != job_id or session["session_class"] != INTERACTIVE_IMPLEMENTER:
         raise ValueError("this storm has no such interactive conversation")
     if session["status"] == "archived":
         return

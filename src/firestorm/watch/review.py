@@ -2115,12 +2115,12 @@ class Reviewing(ReplayObservations):
     ) -> None:
         web, watch_id = self.service.web_store, self.config.id
         owner = self.repairs.observe_owner(pr)
-        owner_session = next(iter(web.sessions(owner)), None) if owner else None
+        owner_session = next(iter(web.console_sessions(owner)), None) if owner else None
         recipients = [("owner", owner, owner_session["id"])] if owner_session else []
-        if web.session(case.activation_id):
+        if web.console_session(case.activation_id):
             recipients.append(("critic", watch_id, case.activation_id))
         for future in self.cases.q.workflow_futures(run_id=case.activation_id):
-            if web.session(future.activation_id):
+            if web.console_session(future.activation_id):
                 recipients.append(("critic", watch_id, future.activation_id))
         recipients.append(("watch", watch_id, case.activation_id))
         index = choose("recipient", {"roles": [role for role, _, _ in recipients]})

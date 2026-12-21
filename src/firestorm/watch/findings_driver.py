@@ -96,7 +96,7 @@ def _wait(store: Store, owner: str, expected: set[str], timeout: float) -> tuple
     cursors: dict[str, int] = {}
     native_cursors: dict[tuple[str, str], int | str] = {}
     while time.monotonic() < deadline:
-        for session in store.sessions(owner):
+        for session in store.console_sessions(owner):
             sid = session["id"]
             slices = native_slices(store, [sid])
             if slices:

@@ -107,7 +107,7 @@ async def collect_worktrees(
             continue
         try:
             _safe_id(job_id)
-            sessions = [_safe_id(s["id"]) for s in store.sessions(job_id)]
+            sessions = [_safe_id(s["id"]) for s in store.console_sessions(job_id)]
             # An ended DB row doesn't prove that the runner (or its children) exited.
             exited = True
             for sid in sessions:
