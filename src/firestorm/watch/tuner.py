@@ -11,9 +11,9 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from firestorm.activity import WORKING_PHASES
-from firestorm.bundles.personas import SEARCH
 from firestorm.bundles.reconcile import read_reconcile_state
 from firestorm.instance import CLASSES, InstancePolicy
+from firestorm.plugins.saved import SEARCH
 from firestorm.storms import DONE, HELD
 
 if TYPE_CHECKING:

@@ -38,7 +38,7 @@ from firestorm.bundles.binding import (
 )
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import conflict_phase
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH, SavedGraphBundle
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SavedGraphBundle
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import RuleError
@@ -54,6 +54,7 @@ from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.plugins.midden import Midden, MiddenError
 from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.registry import PLUGINS
+from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.journal import runner_journal_path
 from firestorm.runtime.paths import driver_directory

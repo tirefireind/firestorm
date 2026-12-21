@@ -486,4 +486,6 @@ def host_policy():
         "fallback_actors": _fallback_actors,
         "coordinator_creation": _coordinator_creation,
         "assignment": _assignment,
+        # Minimum compute reserved per recovering lease, before its cost key is known.
+        "scheduler_recovery_compute_floor": 1,
     }

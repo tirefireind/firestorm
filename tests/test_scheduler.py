@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,11 +12,12 @@ import pytest
 
 from firestorm import app as app_module
 from firestorm.driver.scheduler import DispatchStore
-from firestorm.instance import CLASSES, load_policy, packaged_policy
+from firestorm.instance import CLASSES, InstancePolicy, load_policy, packaged_policy
 from firestorm.watch.cases import read_queue, record_queue
 from firestorm.watch.scheduler import Request, Scheduler
+from firestorm.watch.spare_search import Case as SearchCase
 
-NOW = datetime(2026, 11, 24, 12, tzinfo=timezone.utc)
+NOW = datetime(2026, 11, 24, 12, tzinfo=UTC)
 
 POLICY = """
 capacity(slots = 3, compute = 4)
@@ -108,6 +109,120 @@ def test_unbound_watch_leases_reserve_compute_without_freezing_other_admissions(
     granted = asyncio.run(queue.scheduler.grant(queue.jobs, NOW, recovering_slots=1))
     assert [row["key"] for row in granted] == ["0", "1"]
     assert ("ready", "2") in queue.scheduler.waiting
+
+
+def test_tick_charges_recovery_and_pending_workers_but_bypasses_heads(monkeypatch):
+    seen = []
+
+    def admit(_policy, request, usage):
+        seen.append((request, usage))
+        return "hook held this request"
+
+    monkeypatch.setattr(InstancePolicy, "admit", admit)
+    queue = Queue(
+        policy=POLICY.replace("compute = 4", "compute = 7") + '\ncost("historical", compute = 4)\n',
+        chat=Job("chat", "supervisor", slots=0),
+        running=Job("running", "historical"),
+        ready=Job("ready", "critic"),
+        pending=Job("pending", "mender"),
+    )
+    queue.jobs["chat"].conversation = True
+    queue.jobs["running"].cases.extend(
+        [
+            SimpleNamespace(slot=-1, request_class="unblock", phase="responding"),
+            SimpleNamespace(slot=0, request_class="new", phase="paused"),
+            SimpleNamespace(slot=1, request_class="follow_up", phase="tool", role="retired_class"),
+        ]
+    )
+    head = queue.request("chat", "head", "unblock")
+    head.worker = False
+    waiting = queue.request("ready", "later", "review")
+    waiting.priority = -1
+    queue.scheduler.offer("chat", [head], NOW)
+    queue.scheduler.offer("ready", [waiting], NOW)
+    pending = queue.request("pending", "in-flight", "new")
+    outcomes = asyncio.run(
+        queue.scheduler.grant(queue.jobs, NOW + timedelta(seconds=5), recovering_slots=1, starting=[pending])
+    )
+    assert [(row["job"], row["key"], row["reason"]) for row in outcomes] == [("chat", "head", "started in slot 0")]
+    state, rows = queue.recorded[-1]
+    assert rows[0]["held"] == "the instance has 0 of 7 compute free; this needs 1"
+    assert (state["slots_used"], state["compute_used"], state["activity"]) == (
+        3,
+        7,
+        {"active": 4, "idle": 0, "paused": 1, "unknown": 1},
+    )
+    assert not seen  # The compute ceiling runs before admit(); heads bypass both.
+
+    queue.jobs["chat"].cases.clear()  # The detached head ends before the next tick.
+    queue.policy = [2, queue.policy[1].replace("compute = 7", "compute = 8")]
+    asyncio.run(queue.scheduler.grant(queue.jobs, NOW + timedelta(seconds=6), recovering_slots=1, starting=[pending]))
+    assert seen == [
+        (
+            {
+                "job": "ready",
+                "key": "later",
+                "class": "review",
+                "role": "critic",
+                "compute": 1,
+                "priority": -1,
+                "waited_seconds": 6,
+            },
+            {
+                "slots": 3,
+                "compute": 8,
+                "slots_used": 3,
+                "compute_used": 7,
+                "running": {"unblock": 1, "review": 1, "follow_up": 2, "new": 2},
+            },
+        )
+    ]
+    assert queue.recorded[-1][1][0]["held"] == "hook held this request"
+
+
+@pytest.mark.parametrize("yield_result", [False, None, True], ids=["refused", "pending", "confirmed"])
+def test_search_charge_is_released_only_after_confirmed_yield(yield_result):
+    queue = Queue(
+        policy=POLICY
+        + """
+cost("search", compute = 3)
+def admit(request, usage):
+    if usage["running"].get("new", 0):
+        return "waiting for the search to yield"
+    return None
+""",
+        storm=Job("storm", "mender", slots=1),
+    )
+    storm = queue.jobs["storm"]
+    search = SimpleNamespace(
+        **vars(SearchCase("sr-1", NOW.isoformat(), 0)), role="search", request_class="new", phase="thinking"
+    )
+    storm.cases.append(search)
+    yields = []
+
+    async def yield_search(case, now):
+        yields.append((case, now))
+        if yield_result:
+            storm.cases.remove(case)
+        return yield_result
+
+    storm.yield_search = yield_search
+    queue.scheduler.offer("storm", [queue.request("storm", "pr:7", "review")], NOW)
+    outcomes = queue.grant()
+    assert yields == [(search, NOW)]
+    if not yield_result:
+        assert outcomes == []
+        state, waiting = queue.recorded[-1]
+        assert (state["slots_used"], state["compute_used"], state["activity"]["active"]) == (1, 3, 1)
+        assert waiting[0]["held"] == "no free slot"
+        if yield_result is False:
+            return
+        # The watch thread publishes a fresh snapshot only when the yield is confirmed.
+        storm.cases.remove(search)
+        outcomes = queue.grant(1)
+    assert [(row["key"], row["reason"]) for row in outcomes] == [("pr:7", "started in slot 0")]
+    state, waiting = queue.recorded[-1]
+    assert (state["slots_used"], state["compute_used"], state["activity"]["active"], waiting) == (1, 2, 1, [])
 
 
 # --- the policy ---------------------------------------------------------------------------

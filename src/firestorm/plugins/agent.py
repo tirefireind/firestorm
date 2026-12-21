@@ -47,6 +47,9 @@ def _load_host_policy() -> dict[str, Any]:
 _HOST = _load_host_policy()
 AUDIT_REPORT_GRANT = _HOST["audit_report_grant"]
 DELEGATED_ANSWER_NAMESPACE = _HOST["consultation_author"]["namespace"]
+SCHEDULER_RECOVERY_COMPUTE_FLOOR: int = _HOST["scheduler_recovery_compute_floor"]
+if type(SCHEDULER_RECOVERY_COMPUTE_FLOOR) is not int or SCHEDULER_RECOVERY_COMPUTE_FLOOR < 1:
+    raise ValueError("installed scheduler charge policy needs a positive recovery compute floor")
 
 PROFILES = MappingProxyType(
     {

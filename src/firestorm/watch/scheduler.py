@@ -20,8 +20,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from firestorm.activity import WORKING_PHASES
-from firestorm.bundles.personas import SEARCH
 from firestorm.instance import CLASSES, UNBOUNDED, InstancePolicy, load_policy
+from firestorm.plugins.agent import SCHEDULER_RECOVERY_COMPUTE_FLOOR
+from firestorm.plugins.saved import SEARCH
 
 
 @dataclass
@@ -70,6 +71,14 @@ class Request:
             "priority": self.priority,
             "waited_seconds": int(waited),
         }
+
+
+@dataclass(frozen=True)
+class _WorkerCharge:
+    """One active worker slot, its configured compute, and its admission bucket."""
+
+    request_class: str
+    compute: int
 
 
 @dataclass
@@ -128,48 +137,48 @@ class Scheduler:
         now = now or datetime.now(UTC)
         self.refresh()
         policy = self.policy
-        running = [
-            (service, case, service.admission_phase(case))
-            for service in services.values()
-            if service.work is not None
-            for case in service.admission_cases()
-        ]
-        active_workers = [
-            (service, case) for service, case, phase in running if case.slot >= 0 and phase in WORKING_PHASES
-        ]
-        used = {
-            "slots": len(active_workers) + recovering_slots,
-            "compute": sum(policy.cost(service.role_of(case)) for service, case in active_workers)
-            + recovering_slots * max((1, *policy.costs.values())),
-        }
+        # At startup an unbound watch can have durable leases before it publishes
+        # case roles/classes. Reserve their load pessimistically, not the entire queue.
+        slots_used = recovering_slots
+        compute_used = recovering_slots * max((SCHEDULER_RECOVERY_COMPUTE_FLOOR, *policy.costs.values()))
+        by_class = dict.fromkeys(CLASSES, recovering_slots) if recovering_slots else {}
         activity = dict.fromkeys(("active", "idle", "paused", "unknown"), 0)
         activity["unknown"] = recovering_slots
 
-        def activity_bucket(phase: str) -> str:
-            if phase in WORKING_PHASES:
-                return "active"
-            return phase if phase in {"idle", "paused"} else "unknown"
+        def apply_charge(charge: _WorkerCharge, change: int) -> None:
+            nonlocal slots_used, compute_used
+            slots_used += change
+            compute_used += change * charge.compute
+            cls = charge.request_class
+            by_class[cls] = by_class.get(cls, 0) + change
 
-        for _, _, phase in running:
-            activity[activity_bucket(phase)] += 1
-        # At startup an unbound watch can have durable leases before it publishes
-        # case roles/classes. Reserve their load pessimistically, not the entire queue.
-        by_class = dict.fromkeys(CLASSES, recovering_slots) if recovering_slots else {}
-        for service, case in active_workers:
-            cls = service.request_class(case)
-            by_class[cls] = by_class.get(cls, 0) + 1
+        running = []
+        for service in services.values():
+            if service.work is None:
+                continue
+            for case in service.admission_cases():
+                phase = service.admission_phase(case)
+                active = phase in WORKING_PHASES
+                bucket = "active" if active else phase if phase in {"idle", "paused"} else "unknown"
+                activity[bucket] += 1
+                charge = None
+                if case.slot >= 0 and active:
+                    charge = _WorkerCharge(service.request_class(case), policy.cost(service.role_of(case)))
+                    apply_charge(charge, 1)
+                running.append((service, case, bucket, charge))
         started = []
 
-        def charge(request: Request) -> None:
+        def request_compute(request: Request) -> int:
+            return policy.cost(request.role) if request.worker else 0
+
+        def charge_start(request: Request) -> None:
             activity["active"] += 1
             if request.worker:
-                used["slots"] += 1
-                used["compute"] += policy.cost(request.role)
-                by_class[request.request_class] = by_class.get(request.request_class, 0) + 1
+                apply_charge(_WorkerCharge(request.request_class, request_compute(request)), 1)
 
         # A dispatched start might still be fetching, before any lease or runner exists.
         for request in starting:
-            charge(request)
+            charge_start(request)
 
         def order(request: Request) -> tuple[bool, bool, int, bool, int, datetime, str, str]:
             service = services.get(request.job_id)
@@ -185,24 +194,22 @@ class Scheduler:
                 request.key,
             )
 
-        def load_without_search(*, yielding_active: bool = False) -> dict[str, Any]:
-            load = {
+        def load_without(released: _WorkerCharge | None = None) -> dict[str, Any]:
+            classes = dict(by_class)
+            if released is not None:
+                classes[released.request_class] -= 1
+            return {
                 "slots": policy.slots,
                 "compute": policy.compute,
-                "slots_used": used["slots"],
-                "compute_used": used["compute"],
-                "running": dict(by_class),
+                "slots_used": slots_used - (released is not None),
+                "compute_used": compute_used - (released.compute if released is not None else 0),
+                "running": classes,
             }
-            if yielding_active:
-                load["slots_used"] -= 1
-                load["compute_used"] -= policy.cost(SEARCH)
-                load["running"]["new"] -= 1
-            return load
 
         def held(request: Request, load: dict[str, Any]) -> str:
             if not request.worker:
                 return ""
-            compute = policy.cost(request.role)
+            compute = request_compute(request)
             if policy.compute is not None and load["compute_used"] + compute > policy.compute:
                 return (
                     f"the instance has {policy.compute - load['compute_used']} of {policy.compute} compute "
@@ -228,17 +235,16 @@ class Scheduler:
                     request.capacity_lost()
                 continue
             free = service.free_slots() if request.worker else [0]  # The head has a dedicated checkout.
-            hold = held(request, load_without_search())
+            hold = held(request, load_without())
             if (not free or hold) and not request.background and request.role != SEARCH:
-                for owner, case, phase in running.copy():
+                for owner, case, bucket, charge in running.copy():
                     if (
                         getattr(case, "kind", "") != SEARCH
                         or (unavailable and owner.job_id in unavailable)
                         or (not free and owner is not service)
                     ):
                         continue
-                    active = phase in WORKING_PHASES
-                    if (free and not active) or held(request, load_without_search(yielding_active=active)):
+                    if (free and charge is None) or held(request, load_without(charge)):
                         continue
                     yielded = await owner.yield_search(case, now)
                     if yielded is None:
@@ -246,13 +252,11 @@ class Scheduler:
                         break  # Don't release its charge until the watch confirms the yield.
                     if not yielded:
                         continue
-                    running.remove((owner, case, phase))
-                    activity[activity_bucket(phase)] -= 1
-                    if active:
-                        used["slots"] -= 1
-                        used["compute"] -= policy.cost(SEARCH)
-                        by_class["new"] -= 1
-                    free, hold = service.free_slots(), held(request, load_without_search())
+                    running.remove((owner, case, bucket, charge))
+                    activity[bucket] -= 1
+                    if charge is not None:
+                        apply_charge(charge, -1)
+                    free, hold = service.free_slots(), held(request, load_without())
                     break
             if not free or hold:
                 request.slots_only_wait = not free and not hold
@@ -269,11 +273,11 @@ class Scheduler:
             if result is None:
                 unavailable.add(request.job_id)
                 request.held = "starting"
-                charge(request)
+                charge_start(request)
                 continue  # The watch will deliver the result and a new snapshot together.
             if (outcome := self.finish_start(request, result, now=now)) is not None:
                 if result.get("activation_id"):
-                    charge(request)
+                    charge_start(request)
                 started.append(outcome)
         for request in self.waiting.values():
             if request.job_id in unavailable:
@@ -289,8 +293,8 @@ class Scheduler:
                     "fault": self.fault,
                     "slots": policy.slots,
                     "compute": policy.compute,
-                    "slots_used": used["slots"],
-                    "compute_used": used["compute"],
+                    "slots_used": slots_used,
+                    "compute_used": compute_used,
                     "activity": activity,
                     "resources": {
                         job_id: service.resource_usage()
@@ -301,7 +305,7 @@ class Scheduler:
                 },
                 [
                     {
-                        **request.view(now, policy.cost(request.role) if request.worker else 0),
+                        **request.view(now, request_compute(request)),
                         "reason": request.reason,
                         "held": request.held,
                         "waiting_since": (request.first_offered or now).isoformat(),

@@ -42,7 +42,7 @@ from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
 from firestorm.bundles.binding import CATCH_UP_V2, applied_chart, target_scope
 from firestorm.bundles.follow import AMBIENT
 from firestorm.bundles.mirror import mirror, mirror_text
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.bundles.prompt_fragments import fragment
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, library_loader
@@ -57,6 +57,7 @@ from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
 from firestorm.plugins.midden import Span
+from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.activation import prime_harness_digests
 from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.topics import TopicStore

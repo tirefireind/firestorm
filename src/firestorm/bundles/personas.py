@@ -13,7 +13,6 @@ from firestorm.chat_models import PARAMETER_BOUNDS
 from firestorm.plugins.agent import admitted_session_classes, coordinator_actor_presets, fallback_actor_config
 
 INTERACTIVE_IMPLEMENTER = "implementer"
-SEARCH = "search"
 
 BUDGET_KEYS = {"max_input_tokens", "max_output_tokens", "max_elapsed_seconds", "max_prompt_chars"}
 
