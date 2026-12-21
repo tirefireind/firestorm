@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from firestorm.bundles.binding import target_scope
 from firestorm.bundles.prompt_fragments import director_context, fragment
@@ -16,7 +16,7 @@ from firestorm.envelopes import branch_cause, pull_cause
 from firestorm.plugins.forgejo import ANNOTATIONS, ForgejoError, PullRequest, Review, failed_action_runs
 from firestorm.plugins.git import CheckoutError
 from firestorm.plugins.ledger import LedgerItems
-from firestorm.plugins.midden import Midden, MiddenError, Span
+from firestorm.plugins.midden import Midden, MiddenError, Span, SpanReader
 from firestorm.watch.ci_triage import (
     TriageResult,
     attribute_targets,
@@ -63,6 +63,23 @@ def _requests_new_test(brief: str) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class RepairAssignment:
+    """Durable launch and collection facts supplied by an assigned repair's item source."""
+
+    root_id: str | None
+    origin_task: int | None
+    base_ref: str | None
+
+
+class AssignedRepairItems(SpanReader, Protocol):
+    def assignment_of(self, span: int, /) -> RepairAssignment: ...
+
+    def signal(self, sha: str, label: str, /) -> dict[str, Any] | None: ...
+
+    def commit_url(self, sha: str, /) -> str: ...
+
+
 class Mending:
     owed = "an outcome"
 
@@ -71,7 +88,7 @@ class Mending:
         service: Any,
         config: WatchConfig,
         *,
-        items: Any = None,
+        items: AssignedRepairItems | None = None,
         role: str | None = None,
         checkout_root: Path | None = None,
         ci_midden: Callable[[], Midden] | None = None,
@@ -98,6 +115,7 @@ class Mending:
             if config.kind == MEND
             else LedgerItems(self.checkout, config.ledger_path, config.forgejo_url, config.repo)
         )
+        self._read_assignment = items.assignment_of if items is not None else None
         self.ci_midden = ci_midden
         self.cases = service.store.mends
         self.rebases = Rebasing(self)
@@ -163,6 +181,11 @@ class Mending:
         return case.session_root if case is not None and case.session_root else None
 
     # -- sweeping -----------------------------------------------------------
+
+    def _assignment_of(self, span: int) -> RepairAssignment:
+        if self._read_assignment is not None:
+            return self._read_assignment(span)
+        return RepairAssignment(root_id=None, origin_task=None, base_ref=None)
 
     def base(self, span: Span) -> str:
         """The branch this item's repair is cut from and opened against."""
@@ -626,12 +649,11 @@ class Mending:
         context = self._context(span, name, trunk_sha, judged_sha, branch_sha=self.checkout.remote_branch(name))
         attempt = len(self.cases.for_span(config.id, span.id)) + 1
         activation_id = self.service.activation_id("mn", span.id, trunk_sha, attempt)
-        task = self.cases.q.dispatch_task(watch_id=config.id, task=span.id) if config.kind == SUPERVISE else None
         reason = await self.service.launch(
             activation_id=activation_id,
             task_ref=f"span:{span.id}@{trunk_sha}",
             tasking=f"Repair {span.label} (flake span {span.id})",
-            root_id=task.plan_root_id if task else None,
+            root_id=self._assignment_of(span.id).root_id,
             causes=(branch_cause(config.repo_key, name),),
             worktree=worktree,
             context=context,
@@ -662,10 +684,7 @@ class Mending:
     def plan_pull_root(self, span: Span, pr: PullRequest) -> str | None:
         config = self.config
         root = self.service.web_store.envelopes.pull_root(config.repo_key, config.repo, pr)
-        if root is None and config.kind == SUPERVISE:
-            task = self.cases.q.dispatch_task(watch_id=config.id, task=span.id)
-            root = task.plan_root_id if task else None
-        return root
+        return root if root is not None else self._assignment_of(span.id).root_id
 
     async def _follow_up(self, span: Span, decision: MendDecision, slot: int, now: datetime) -> dict[str, Any]:
         config = self.config
@@ -869,14 +888,13 @@ class Mending:
         if web.q.pr_owner(repo=config.repo_key, pr_number=pr.number) is None:
             # Publish ownership and its original assignment in one claim. The task's
             # mutable PR field is for workflow bookkeeping, not assignment provenance.
-            origin_task = case.span if config.kind == SUPERVISE else None
+            origin_task = self._assignment_of(case.span).origin_task
             web.register_pr_ownership(config.repo_key, pr, config.id, origin_task=origin_task)
 
     def _base_of(self, case: Any) -> str:
         """The base a case's repair was to be opened against. An item source whose items name
         their own bases says which, durably: a case may be collected before any sweep has run."""
-        lookup = getattr(self.items, "base_of", None)
-        return (lookup(case.span) if lookup else None) or self.config.trusted_ref
+        return self._assignment_of(case.span).base_ref or self.config.trusted_ref
 
     async def _collect_follow_up(
         self, case: Any, repair: dict[str, Any] | None, detail: str, now: datetime,

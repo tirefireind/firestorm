@@ -75,7 +75,7 @@ from firestorm.watch.duty_records import observe_decision
 from firestorm.watch.incidents import ExternalIncidents
 from firestorm.watch.investigator import Investigators
 from firestorm.watch.ledger_tracking import LedgerTracking
-from firestorm.watch.mend import Mending
+from firestorm.watch.mend import Mending, RepairAssignment
 from firestorm.watch.policy import review_status, verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
 from firestorm.watch.pull_checkout import pull_merges_cleanly
@@ -369,13 +369,19 @@ class TaskItems:
             if row.state == "open"
         ]
 
+    def assignment_of(self, task: int) -> RepairAssignment:
+        # Collection can precede polling or outlive the open task. The task number
+        # remains its origin even if the row is missing and cannot supply a root or base.
+        row = self.owner.records.task(self.owner.config.id, task)
+        return RepairAssignment(
+            root_id=row.plan_root_id if row is not None else None,
+            origin_task=task,
+            base_ref=row.base if row is not None else None,
+        )
+
     def pr_of(self, task: int) -> int | None:
         row = self.owner.records.task(self.owner.config.id, task)
         return row.pr if row else None
-
-    def base_of(self, task: int) -> str | None:
-        row = self.owner.records.task(self.owner.config.id, task)
-        return row.base if row else None
 
     def signal(self, _sha: str, _label: str) -> None:
         return None
