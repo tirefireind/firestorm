@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -13,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from firestorm._watch_queries import MendCase, PrStatusProjection, Queries, WatchCase
+from firestorm._watch_web_queries import JobAssignmentReservationsRow
 
 from firestorm.connections import read_only
 from firestorm.flows.ledgers import delta
@@ -22,6 +24,7 @@ from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import exact_sha, location, revision
 from firestorm.statechart import DecisionTrace
 from firestorm.watch.audit import ResourceAudit, pull_resource
+from firestorm.watch.config import AssignmentOccupancy
 from firestorm.watch.decision_history import (
     OBSERVATION_RETENTION,
     intern_trace_payload,
@@ -805,7 +808,8 @@ class WatchStore:
                     ),
                 )
 
-    def supervisor_usage(self, watch_id: str) -> dict[str, int]:
+    def assignment_occupancy(self, watch_id: str) -> AssignmentOccupancy:
+        """Count committed assignments only, including zeroes for idle buckets."""
         usage = dict.fromkeys(ASSIGNMENT_POLICY.keys, 0)
         rows = self.q.dispatch_allocation_usage(
             watch_id=watch_id,
@@ -814,7 +818,7 @@ class WatchStore:
             child_bucket=ASSIGNMENT_POLICY.child_bucket,
         )
         usage.update((row.bucket, row.used) for row in rows.fetchall())
-        return usage
+        return AssignmentOccupancy(usage)
 
     def status(self, watch_id: str, *, limit: int = 50) -> dict[str, Any]:
         """A watch is of one kind, so the lists of the others are always empty."""
@@ -1082,11 +1086,22 @@ def read_packet(path: Path, activation_id: str) -> dict[str, Any] | None:
     return _read_db(path, lambda store: store.packet(activation_id))
 
 
-def read_supervisor_usage(path: Path | None, watch_id: str) -> dict[str, int]:
-    usage = _read_db(path, lambda store: store.supervisor_usage(watch_id))
-    if usage is None:
+def read_assignment_occupancy(path: Path | None, watch_id: str) -> AssignmentOccupancy:
+    occupancy = _read_db(path, lambda store: store.assignment_occupancy(watch_id))
+    if occupancy is None:
         raise ValueError("assignment capacity is temporarily unavailable")
-    return usage
+    return occupancy
+
+
+def with_assignment_reservations(
+    occupancy: AssignmentOccupancy, reservations: Iterable[JobAssignmentReservationsRow]
+) -> AssignmentOccupancy:
+    """Overlay previously read reservations for admission, never for status."""
+    counts = dict(occupancy.by_bucket)
+    for row in reservations:
+        if bucket := ASSIGNMENT_POLICY.reservation_bucket(row.action, json.loads(row.payload)):
+            counts[bucket] += 1
+    return AssignmentOccupancy(counts)
 
 
 def read_watch_status(path: Path, watch_id: str, *, limit: int = 50) -> dict[str, Any] | None:

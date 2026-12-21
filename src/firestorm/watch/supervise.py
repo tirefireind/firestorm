@@ -52,7 +52,7 @@ from firestorm.burndown_list import sync as sync_burndown_list
 from firestorm.envelopes import activation_dispatch, command_cause, input_cause, job_cause, pull_cause
 from firestorm.flows.ledgers import LedgerError
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
-from firestorm.plugins.agent import ASSIGNMENT_POLICY, EFFICACY_AUDIT, AssignmentAllocation, conversation_policy
+from firestorm.plugins.agent import ASSIGNMENT_POLICY, EFFICACY_AUDIT, conversation_policy
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
@@ -63,7 +63,8 @@ from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.topics import TopicStore
 from firestorm.trackers.tattle import TattleError
 from firestorm.watch import commands, cross_storm
-from firestorm.watch.config import WatchConfig
+from firestorm.watch.cases import with_assignment_reservations
+from firestorm.watch.config import AssignmentAllocation, WatchConfig
 from firestorm.watch.duty_records import observe_decision
 from firestorm.watch.incidents import ExternalIncidents
 from firestorm.watch.investigator import Investigators
@@ -2360,24 +2361,23 @@ class Supervising:
         reservations = (
             self.service.web_store.wq.job_assignment_reservations(job_id=job).fetchall() if after_reservations else ()
         )
-        usage = self.service.store.supervisor_usage(job)
-        for row in reservations:
-            if reserved := ASSIGNMENT_POLICY.reservation_bucket(row.action, json.loads(row.payload)):
-                usage[reserved] += 1
-        reason = self.allocation.hold_reason(bucket, usage)
+        occupancy = self.service.store.assignment_occupancy(job)
+        if reservations:
+            occupancy = with_assignment_reservations(occupancy, reservations)
+        reason = self.allocation.hold_reason(bucket, occupancy)
         if reason:
             raise ValueError(reason)
 
     def _allocation_guidance(self, *, compact: bool = False) -> str:
         allocation = self.allocation
-        usage = self.service.store.supervisor_usage(self.config.id)
+        occupancy = self.service.store.assignment_occupancy(self.config.id)
         buckets = ", ".join(
-            f"{ASSIGNMENT_POLICY.label(bucket)} {usage[bucket]}/{allocation.limits[bucket]}"
+            f"{ASSIGNMENT_POLICY.label(bucket)} {occupancy.by_bucket[bucket]}/{allocation.limits[bucket]}"
             for bucket in ASSIGNMENT_POLICY.keys
         )
         summary, separator, advice = self._wake_text(
             "allocation",
-            used=sum(usage.values()),
+            used=occupancy.total,
             capacity=allocation.tokens,
             buckets=buckets,
             # Older pinned fragments use this boolean to assert a fixed beneficiary.
@@ -2386,7 +2386,7 @@ class Supervising:
         ).partition("\n")
         # The first line of the shipped or pinned fragment is its compact framing.
         # Include the policy-owned reminder in that summary, not just the full advice.
-        if allocation.reserves_last_token(usage):
+        if allocation.reserves_last_token(occupancy):
             notice = f"The pool reserves one token for {ASSIGNMENT_POLICY.last_token_recipient}."
             summary = f"{summary} {notice}" if summary else notice
         return summary if compact else summary + separator + advice
