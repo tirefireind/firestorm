@@ -1712,7 +1712,7 @@ def test_fork_next_normal_implementer_activation_resumes_independent_snapshot(fo
         actors=commands._default_supervisor_defaults()["actors"],
         manifest_id="",
         graph_revision=1,
-        persona_revisions={},
+        actor_profile_revisions={},
         actions_manifest=None,
     )
     service.bound.actors["implementer"]["secret_env"] = {"FORGEJO_TOKEN": "env:FIRESTORM_AUTHOR_TOKEN"}

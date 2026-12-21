@@ -245,7 +245,7 @@ def test_the_critic_is_launched_sandboxed_with_a_packet_naming_the_pinned_commit
     assert read_packet(tmp_path / "dispatch.sqlite3", activation_id) == {
         "activation_id": activation_id,
         "graph_revision": 2,
-        "persona_revision": 1,
+        "actor_profile_revision": 1,
         "actor": {**actor, "publication_pins": {"head_ref": pull(10).head_ref, "head_repo": "o/r", "base_repo": "o/r"}},
         "prompt": prompt,
     }
@@ -354,7 +354,7 @@ def test_critic_waits_when_a_task_pull_opens_before_outcome_collection(tmp_path:
     rig.dispatch.watches.mends.start_case(
         activation_id="implementer", watch_id=owner, span=task, label="Read both formats",
         branch=pr.head_ref, trunk_sha=TRUNK, attempt=1, slot=0, now=NOW,
-        graph_revision=1, persona_revision=1, actor={}, prompt="Implement both formats.",
+        graph_revision=1, actor_profile_revision=1, actor={}, prompt="Implement both formats.",
     )
 
     # The ready PR is visible from Forgejo, but the worker has not reported its result.
@@ -4056,7 +4056,7 @@ def test_a_review_started_before_launch_records_were_kept_is_still_posted(tmp_pa
     activation_id = rig.tick()["sweep"]["dispatched"][0]
     # As an upgrade finds them: running, or holding an approval for CI, with no record of the launch.
     with rig.dispatch.db:
-        rig.dispatch.db.execute("DELETE FROM watch_packet")
+        rig.dispatch.db.execute("DELETE FROM activation_packet")
     rig.submit(activation_id)
     assert rig.tick(10)["collected"][0]["state"] == "posted"
     assert rig.forgejo.posted[0]["body"].endswith(f"<sub>firestorm cl-review · {activation_id}</sub>")
@@ -5886,7 +5886,7 @@ def test_a_saved_revision_takes_effect_on_the_next_tick_and_a_review_keeps_what_
     assert "Answer in under 300 words." not in rig.runners.prompts[ten]
     assert rig.runners.prompts[eleven].endswith("Answer in under 300 words.")
     packets = [rig.dispatch.watches.packet(activation_id) for activation_id in (ten, eleven)]
-    assert [(row["graph_revision"], row["persona_revision"], row["actor"]["model"]) for row in packets] == [
+    assert [(row["graph_revision"], row["actor_profile_revision"], row["actor"]["model"]) for row in packets] == [
         (2, 1, "gpt-6.2-sol"),
         (4, 2, "gpt-6-sol"),
     ]

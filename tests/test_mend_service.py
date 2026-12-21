@@ -631,7 +631,7 @@ def test_a_sweep_starts_one_mender_at_trunk_head_for_the_oldest_span_that_is_its
     assert read_packet(tmp_path / "dispatch.sqlite3", activation_id) == {
         "activation_id": activation_id,
         "graph_revision": 2,
-        "persona_revision": 1,
+        "actor_profile_revision": 1,
         "actor": actor,
         "prompt": prompt,
     }
