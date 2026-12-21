@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 from firestorm._watch_queries import Queries as DispatchQueries
 
 from firestorm.connections import read_only
+from firestorm.plugins.agent import FEED_SESSION_PRESENTATION, FEED_SOURCE_ALIASES, session_actor_node
 from firestorm.store import Store
 
 KINDS = ("trigger", "decision", "dispatch", "verdict", "lifecycle", "reconcile", "notification", "error")
@@ -86,11 +87,20 @@ def _rows(
         job_scope = None
     sources = [
         store.q.feed_pr_merges(project=filters.project, jobs=job_scope if job_ids is not None else None, **opts),
-        store.q.feed_web_events(project=filters.project, jobs=job_scope if job_ids is not None else None, **opts),
+        store.q.feed_web_events(
+            project=filters.project,
+            jobs=job_scope if job_ids is not None else None,
+            presentation=FEED_SESSION_PRESENTATION,
+            **opts,
+        ),
         store.wq.feed_watch_web_events(jobs=job_scope, **opts),
     ]
     if dispatch:
-        sources.append(dispatch.feed_dispatch_events(jobs=job_scope, include_noop=int(filters.include_noop), **opts))
+        sources.append(
+            dispatch.feed_dispatch_events(
+                jobs=job_scope, include_noop=int(filters.include_noop), **FEED_SOURCE_ALIASES, **opts
+            )
+        )
     if not (filters.job_id or filters.node or since):
         sources.append(
             store.q.feed_reconcile_events(
@@ -189,18 +199,6 @@ def _assemble(
         event["review_url"] = _http_url(detail.get("review_url"))
 
 
-def _actor(session_class: str, task_ref: str) -> str:
-    if session_class == "critic":
-        return "review"
-    if session_class in {"rebaser", "resolver"} or task_ref.startswith(("rebase:", "trusted-refresh:")):
-        return "rebase"
-    if session_class in {"mender", "finisher", "implementer"}:
-        return "mend"
-    if session_class in {"watchdog", "search"}:
-        return "watchdog"
-    return session_class
-
-
 def _health(
     store: Store, dispatch: DispatchQueries | None, filters: EventFilters, jobs: dict[str, Any], graph: dict[str, Any]
 ) -> dict[str, Any]:
@@ -227,16 +225,16 @@ def _health(
         for source, dest in pairwise(path)
     )
     nodes = graph.get("nodes", {}) or {filters.node or filters.job_id: {"scope": filters.node}}
+    active_scopes = Counter(
+        scope for row in active for scope in {row.session_class, session_actor_node(row.session_class, row.task_ref)}
+    )
     stats = {}
     for name, node in nodes.items():
         scope = node["scope"]
         scoped = [event for event in events if scope is None or scope in event["nodes"]]
         stats[name] = {
             "events": len(scoped),
-            "active": sum(
-                scope is None or scope in (row.session_class, "actor:" + _actor(row.session_class, row.task_ref))
-                for row in active
-            ),
+            "active": len(active) if scope is None else active_scopes[scope],
             "errors": sum(event["kind"] == "error" for event in scoped),
             "classical": sum(
                 event["kind"] == "dispatch" and event["detail"].get("tier") == "classical" for event in scoped

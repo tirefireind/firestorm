@@ -14,6 +14,7 @@ from watch_rig import NOW, pull, sha
 
 from firestorm.bundles.replay import replay_bundle
 from firestorm.plugins import embeddings
+from firestorm.plugins.agent import FEED_SOURCE_ALIASES
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.watch import finding_similarity as similarity
 from firestorm.watch.review_publication import PUBLICATION, compatibility_policy
@@ -160,6 +161,7 @@ def test_repeat_is_not_posted_or_routed_and_escalates_once(tmp_path, monkeypatch
         node=f"pr:{PR}",
         since=None,
         limit=30,
+        **FEED_SOURCE_ALIASES,
     )
     [event] = [event for event in events if event.source == "review_finding_oscillation"]
     detail = json.loads(event.detail)

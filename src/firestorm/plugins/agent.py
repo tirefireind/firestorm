@@ -1,5 +1,6 @@
 """Host-owned agent capabilities. A bundle's role, name and label are not grants."""
 
+import json
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib.resources import files
@@ -133,6 +134,26 @@ def session_display(session_class: str) -> SessionDisplay:
         review_labels=fields.get("review_labels", False),
         links_task=fields.get("links_task", False),
     )
+
+
+_EVENT_FEED = _HOST["console"]["event_feed"]
+FEED_SOURCE_ALIASES = MappingProxyType(_EVENT_FEED["source_aliases"])
+FEED_SESSION_PRESENTATION = json.dumps(
+    {key: _EVENT_FEED[key] for key in ("fixed_actors", "task_actors", "class_actors")}
+)
+
+
+def session_actor_node(session_class: str | None, task_ref: str | None) -> str | None:
+    """Project stored session facts onto a public feed scope, without resolving grants."""
+    if (actor := _EVENT_FEED["fixed_actors"].get(session_class)) is not None:
+        return "actor:" + actor
+    # Match the original SQLite LIKE behavior for the installed ASCII task prefixes.
+    task = (task_ref or "").lower()
+    for prefix, actor in _EVENT_FEED["task_actors"].items():
+        if task.startswith(prefix):
+            return "actor:" + actor
+    actor = _EVENT_FEED["class_actors"].get(session_class, session_class)
+    return "actor:" + actor if actor is not None else None
 
 
 def conversation_display(mode: str) -> ConversationDisplay:
