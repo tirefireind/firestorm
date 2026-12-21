@@ -22,6 +22,7 @@ from typing import Any
 from firestorm.bundles.binding import active_manifest, standing_targets
 from firestorm.bundles.reconcile import reconcile_projects, refresh_project_directions
 from firestorm.driver.notifications import NotificationDelivery, validate_notification_url
+from firestorm.driver.quota import maintain_quota_samples, sample_interval
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.driver.watches import WatchDispatch, make_worker_service, needs_watch, source_jobs, sweep
 from firestorm.mailbox_host import MailboxHost
@@ -150,6 +151,7 @@ def _maintain_projects(web_state: Path, instance_root: Path, stop: Event, wake: 
 
 async def _run(args: argparse.Namespace) -> int:
     instance_root, web_state, notification_webhook = _config(args.config)
+    quota_interval = sample_interval(json.loads(args.config.read_text()))
     instance_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (instance_root / "dispatch.lock").open("w") as lock:
         try:
@@ -221,6 +223,18 @@ async def _run(args: argparse.Namespace) -> int:
             background.append(
                 asyncio.create_task(
                     asyncio.to_thread(_maintain_projects, web_state, instance_root, stop_maintenance, wake)
+                )
+            )
+            background.append(
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        maintain_quota_samples,
+                        web_state,
+                        instance_root,
+                        stop_maintenance,
+                        interval=quota_interval,
+                        pi=os.environ.get("FIRESTORM_PI", "pi"),
+                    )
                 )
             )
         try:

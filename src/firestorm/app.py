@@ -2134,7 +2134,8 @@ async def job_view(request: Request) -> HTMLResponse:
 
 async def usage_json(request: Request) -> JSONResponse:
     """Model usage since a time (24 hours by default): each job's calls by model with their tokens
-    and credits, and the provider's latest quota reading."""
+    and credits, the provider's latest quota reading from response headers, and each provider's
+    latest sampled plan quota and balance."""
     since = request.query_params.get("since") or (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     credits = runtime.store.usage_credits(since)
     return JSONResponse(
@@ -2144,6 +2145,7 @@ async def usage_json(request: Request) -> JSONResponse:
             "credits_total": sum(row["credits"] or 0 for row in credits),
             "backpressure": runtime.store.backpressure(since),
             "quota": runtime.store.latest_quota(),
+            "plans": runtime.store.latest_quota_samples(),
         }
     )
 

@@ -326,6 +326,109 @@ def test_the_console_answers_backpressure_and_a_flow_shows_its_own(
         runtime.store.db.close()
 
 
+@pytest.mark.parametrize("titled", [False, True])
+def test_native_compaction_usage_is_charged_once_without_changing_the_chat_model(tmp_path, monkeypatch, titled):
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    runtime = Runtime()
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    store = runtime.store
+    try:
+        add_job(store, "job-a", "Job A", "goal:o/r")
+        store.q.insert_conversation(id="job-a", job_id="job-a", project="", forge="", mode="interactive", launch=None)
+        store.db.commit()
+        sid = "sv-1"
+        store.register_activation(
+            activation_id=sid, job_id="job-a", role="supervisor", task_ref="goal:job-a", tasking="Coordinate"
+        )
+        journal = EventJournal(runner_journal_path(tmp_path / sid), sid)
+        path = tmp_path / "time_pi-id.jsonl"
+        header = json.dumps({"type": "session", "id": "pi-id"}) + "\n"
+        billed_model = "gpt-6.1-sol" if titled else "other-chat-model"
+        entry = {
+            "type": "compaction",
+            "id": "compacted",
+            "parentId": None,
+            "timestamp": "2026-11-29T00:00:00Z",
+            "summary": "Title: Native title" if titled else "Unstructured summary",
+            "usage": {**MESSAGE["usage"], "cacheWrite": 15, "totalTokens": 51215},
+            **({"provider": "openai", "model": billed_model} if titled else {}),
+        }
+        path.write_text(header + json.dumps(entry) + "\n")
+        store.append_runner_event(
+            sid,
+            journal.append(
+                {
+                    "type": "runner_ready",
+                    "pi": {"model": {"provider": "other-provider", "id": "other-chat-model", "contextWindow": 200000}},
+                    "native_summaries": True,
+                    "transcript": {"path": str(path), "native_session_id": "pi-id", "start_offset": len(header)},
+                }
+            ),
+        )
+        store.append_runner_event(sid, journal.append({"type": "agent_start", "causal_command_id": "work"}))
+        fence = journal.append(
+            {
+                "type": "native_progress",
+                "native_through": path.stat().st_size,
+                "native_anchor": {"entry_id": entry["id"]},
+            }
+        )
+        assert store.append_runner_event(sid, fence)
+        assert not store.append_runner_event(sid, fence)
+        cursor = store.q.native_transcript_summary_cursors(activation_id=sid).fetchone()
+        # Re-scan the native bytes, not just the journal event: the summary receipt is independent.
+        store.q.advance_native_transcript_summary(
+            activation_id=sid, segment_id=cursor.segment_id, next_offset=len(header)
+        )
+        store.db.commit()
+        assert store.summarize_exited_transcript(sid)
+
+        [call] = store.uq.model_calls_for_activation(activation_id=sid).fetchall()
+        assert call.response_id == f"compaction:{cursor.segment_id}:{entry['id']}"
+        assert (call.stop_reason, call.provider, call.model) == (
+            "compaction",
+            "openai" if titled else "other-provider",
+            billed_model,
+        )
+        assert (
+            call.input_tokens,
+            call.output_tokens,
+            call.cache_read_tokens,
+            call.cache_write_tokens,
+            call.reasoning_tokens,
+            call.total_tokens,
+        ) == (1000, 200, 50000, 15, 80, 51215)
+        assert (
+            call.cost_usd,
+            call.cost_input_usd,
+            call.cost_output_usd,
+            call.cost_cache_read_usd,
+            call.cost_cache_write_usd,
+            call.cost_from_provider,
+        ) == (0.011, 0.002, 0.004, 0.005, 0, 0)
+        assert store.job("job-a")["title"] == ("Native title" if titled else "Job A")
+        assert store.latest_chat_model(sid)["model"] == "other-chat-model"
+        assert store.context_estimate(sid) is None
+        assert store.envelopes.usage(input_cause(sid, "work"))["model_calls"] == 1
+        assert store.activation_usage(sid)["cost_usd"] == 0.011
+        page = asyncio.run(
+            app_module.usage_json(
+                Request(
+                    {
+                        "type": "http",
+                        "path": "/api/usage",
+                        "query_string": b"since=2026-11-28T00:00:00Z",
+                    }
+                )
+            )
+        )
+        [row] = json.loads(page.body)["credits"]
+        assert (row["model"], row["calls"], row["input_tokens"], row["output_tokens"]) == (billed_model, 1, 1000, 200)
+        assert row["credits"] == (pytest.approx(0.7) if titled else None)
+    finally:
+        store.db.close()
+
+
 def test_native_summary_replay_across_web_restart_and_a_legacy_to_native_resume(tmp_path, monkeypatch):
     roots = tmp_path / "activations"
     monkeypatch.setenv("FIRESTORM_RUNNER_ROOT", str(roots))
