@@ -1308,6 +1308,12 @@ class AgentsRow:
 
 
 @dataclass(slots=True)
+class WorkspaceHolderRow:
+    activation_id: Any
+    action: str
+
+
+@dataclass(slots=True)
 class HeldResourcesRow:
     kind: Any
     resource: str
@@ -2407,6 +2413,12 @@ CI or a review holds none, and neither does an assignment parked with the direct
     def insert_resource_event(self, *, at: str, watch_id: str, agent_id: str, activation_id: str, kind: str, resource: str, action: str, detail: str) -> int | None:
         _cur = self.__named_query(self._conn, "insert_resource_event", "execute", "INSERT INTO resource_event (at, watch_id, agent_id, activation_id, kind, resource, action, detail) VALUES (:at, :watch_id, :agent_id, :activation_id, :kind, :resource, :action, :detail);", {"at": at, "watch_id": watch_id, "agent_id": agent_id, "activation_id": activation_id, "kind": kind, "resource": resource, "action": action, "detail": detail})
         return _cur.lastrowid
+
+    def workspace_holder(self, *, resource: str) -> WorkspaceHolderRow | None:
+        """The last record of a workspace path: which activation acquired or released it last."""
+        _cur = self.__named_query(self._conn, "workspace_holder", "execute", "SELECT activation_id, \"action\" FROM resource_event WHERE kind = 'workspace' AND resource = :resource ORDER BY seq DESC LIMIT 1;", {"resource": resource})
+        _row = _cur.fetchone()
+        return WorkspaceHolderRow(activation_id=_row["activation_id"], action=_row["action"]) if _row is not None else None
 
     def held_resources(self, *, activation_id: Any) -> Result[HeldResourcesRow]:
         """What an activation acquired and has not released, oldest first."""
@@ -3771,6 +3783,12 @@ CI or a review holds none, and neither does an assignment parked with the direct
     async def insert_resource_event(self, *, at: str, watch_id: str, agent_id: str, activation_id: str, kind: str, resource: str, action: str, detail: str) -> int | None:
         _cur = await self._conn.execute("INSERT INTO resource_event (at, watch_id, agent_id, activation_id, kind, resource, action, detail) VALUES (:at, :watch_id, :agent_id, :activation_id, :kind, :resource, :action, :detail);", {"at": at, "watch_id": watch_id, "agent_id": agent_id, "activation_id": activation_id, "kind": kind, "resource": resource, "action": action, "detail": detail})
         return _cur.lastrowid
+
+    async def workspace_holder(self, *, resource: str) -> WorkspaceHolderRow | None:
+        """The last record of a workspace path: which activation acquired or released it last."""
+        _cur = await self._conn.execute("SELECT activation_id, \"action\" FROM resource_event WHERE kind = 'workspace' AND resource = :resource ORDER BY seq DESC LIMIT 1;", {"resource": resource})
+        _row = await _cur.fetchone()
+        return WorkspaceHolderRow(activation_id=_row["activation_id"], action=_row["action"]) if _row is not None else None
 
     def held_resources(self, *, activation_id: Any) -> AsyncResult[HeldResourcesRow]:
         """What an activation acquired and has not released, oldest first."""

@@ -875,7 +875,12 @@ class RunnerHost:
         transcript = worker_pi_transcript(self.session_dir, expected_id) if expected_id is not None else None
         # Capture the shared file boundary before Pi can append any entries for this activation.
         start_offset = complete_offset(transcript) if transcript is not None else 0
-        started = self.journal.append({"type": "runner_started", "cwd": str(self.cwd)}, durable=True)
+        # Pi's own directory, where a relative path it names starts: a read-only sandbox puts it in a private
+        # one, with the checkout mounted beside it. `cwd` stays the workspace, which forks find their source by.
+        pi_cwd = sandbox.cwd if sandbox else self.cwd.resolve()
+        started = self.journal.append(
+            {"type": "runner_started", "cwd": str(self.cwd), "pi_cwd": str(pi_cwd)}, durable=True
+        )
         write_birth_marker(
             self.driver_socket.parent / "birth.json",
             activation_id=self.activation_id,
@@ -883,7 +888,6 @@ class RunnerHost:
             replace_stopped=self.allow_restart,
         )
         self._ever_started = True
-        pi_cwd = sandbox.cwd if sandbox else self.cwd.resolve()
         resume_args = self.extra_args
         resume_in_cwd = None
         if transcript is not None and expected_id is not None:

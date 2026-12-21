@@ -846,6 +846,8 @@ send({type: 'tool_execution_start', toolCallId: 'edit-1', toolName: 'edit'});
 send({type: 'tool_execution_end', toolCallId: 'edit-1', toolName: 'edit', result: {content: [{type: 'text', text: 'Edited store.py'}]}});
 const editRow = rowOf('edit');
 assert.equal(shownText(editRow.querySelector('.cmd-path')), 'store.py1 edit');
+assert.deepEqual([editRow.querySelector('.cmd-path-name').dataset.path, editRow.querySelector('.cmd-path-name').classList.contains('file-ref')],
+  ['store.py', true], 'the file it edited opens in the file viewer');
 assert.deepEqual(editRow.querySelector('.cmd-hunk').children.map(line => [line.className, line.textContent]),
   [['diff-del', '- return 1\n'], ['diff-add', '+ return 2\n']]);
 assert.equal(outputOf(editRow), 'Edited store.py');

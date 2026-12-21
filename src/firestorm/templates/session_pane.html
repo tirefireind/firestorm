@@ -509,7 +509,9 @@ function commandBlock(block){
  const label=text=>{const head=document.createElement('div');head.className='cmd-label';head.textContent=text;node.append(head)};
  if(block.kind==='line')node.textContent=block.text;
  else if(block.kind==='path'){
-  const path=document.createElement('span');path.className='cmd-path-name';path.textContent=block.text;node.append(path);
+  // The file a call read, wrote or edited opens in the file viewer, as one a reply names does.
+  const path=document.createElement('span');path.className='cmd-path-name file-ref';path.textContent=block.text;path.dataset.path=block.text;
+  path.setAttribute('role','button');path.setAttribute('tabindex','0');path.title=`Open ${block.text}`;node.append(path);
   if(block.note){const note=document.createElement('span');note.className='cmd-note';note.textContent=block.note;node.append(note)}}
  else if(block.kind==='code'){
   if(block.label)label(block.label);
@@ -800,7 +802,11 @@ function copyButton(text){
   const label=copied?'Copied':'Copy failed';button.title=label;button.setAttribute('aria-label',label);clearTimeout(reset);
   reset=setTimeout(()=>{delete button.dataset.copied;delete button.dataset.failed;button.title='Copy as Markdown';button.setAttribute('aria-label','Copy reply as Markdown')},1500)});
  return button}
-function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body,{typed:role!=='assistant'});renderAttachments(body,attachments);
+function chatMessage(role,content,failed=false,attachments=[],e=null){const node=document.createElement('article');node.className='msg '+(role==='assistant'?'msg-assistant':'msg-user')+(failed?' msg-error':'');const head=document.createElement('header');head.className='msg-head';const who=document.createElement('span');who.className='role';who.textContent=failed?'Agent turn failed':role==='assistant'?'Agent':'You';head.append(who);if(e?.seq)head.append(stamp(e));const body=document.createElement('div');body.className='content markdown';body.textContent=content;node.append(head,body);markdown(body,{typed:role!=='assistant'});
+ // The session it came from: a file it names, or one attached to it, is read back from that session (openFileRef).
+ node.dataset.sessionId=e?.session_id||activationId;
+ if(role==='assistant')window.FirestormFileView?.linkFiles(body);
+ renderAttachments(body,attachments);
  // Under a reply, where reading it ends: its copy button.
  if(role==='assistant'&&!failed&&content){const foot=document.createElement('footer');foot.className='msg-foot';foot.append(copyButton(content));node.append(foot)}
  return node}
@@ -808,7 +814,7 @@ function renderAttachments(parent,attachments){
   for(const item of attachments||[]){
     if(!item.url){const chip=document.createElement('span');chip.className='attachment file-chip';chip.textContent=item.name||'Attachment';parent.append(chip);continue}
     const link=document.createElement('a'),caption=document.createElement('span');
-    link.href=item.url;link.className='attachment';
+    link.href=item.url;link.className='attachment';if(item.id)link.dataset.artifact=item.id;  // opens in the file viewer
     if(item.mime_type?.startsWith('image/')){
       link.target='_blank';link.rel='noreferrer';
       const img=document.createElement('img');img.src=item.url;img.alt=item.name||'Image attachment';img.loading='lazy';
@@ -919,7 +925,8 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
  else {node=document.createElement('details');node.className='event-status';const summary=document.createElement('summary');summary.textContent=`${e.type||'event'}${e.toolName?' · '+e.toolName:''}`;const detail=document.createElement('pre');detail.textContent=JSON.stringify(e,null,2);node.append(summary,detail)}
  if((e.original_type||e.type)==='tool_execution_end')noteOutcome(e.toolCallId,e.type==='large_event'?`${e.preview||''}…`:messageText(e.result),e.isError);
  if(node&&(e.original_type||e.type)==='tool_execution_start'){toolCalls.set(node,{id:e.toolCallId,name:e.toolName,args:e.args??e.arguments?JSON.stringify(e.args??e.arguments,null,2):''});if(e.toolCallId)callStarts.set(e.toolCallId,node)}
- if(node){if(e.seq)node.id=`event-${e.seq}`;insertLogEntry(node,before,(e.original_type||e.type)==='tool_execution_start')}}
+ // Its session, for the files it names to be read back from (openFileRef): a combined transcript mixes activations.
+ if(node){if(e.seq)node.id=`event-${e.seq}`;if(e.session_id&&!node.dataset.sessionId)node.dataset.sessionId=e.session_id;insertLogEntry(node,before,(e.original_type||e.type)==='tool_execution_start')}}
 let nativeActive={{ session_pane.native_transcript|default(false)|tojson }};
 const initialEvents=JSON.parse(pane.querySelector('#initial-events').textContent);
 initialEvents.forEach(e=>appendEvent(e));initializing=false;
@@ -963,6 +970,21 @@ if(!initialEvents.length&&oldest!==null)void loadHistory(true);
 // Initial load always opens at the newest conversation turn after markdown layout.
 requestAnimationFrame(()=>{scrollBottom();requestAnimationFrame(()=>{const linked=focusEvent&&document.getElementById(`event-${focusEvent}`);if(linked){markFocused(focusEvent);for(const delay of [0,150,500,1000])setTimeout(()=>{if(holdFocus)keepFocus()},delay);return}const card=focusedQuestion?[...box.querySelectorAll('.consultation-card')].reverse().find(item=>item.dataset.consultationId===focusedQuestion.id&&Number(item.dataset.revision)===Number(focusedQuestion.revision)):null;if(card){const focus=()=>{box.scrollTop=Math.max(0,card.offsetTop-12);updateJump()};focus();setTimeout(focus,150)}else scrollBottom()})});
 box.addEventListener('scroll',updateJump,{passive:true});
+// A file the agent named, or an attachment, opens in the file viewer (file_view.js), read from its message's session.
+// A modified click keeps the link's own behavior: a new tab, a download.
+function openFileRef(ref){
+ const sessionId=ref.closest('[data-session-id]')?.dataset.sessionId||activationId;
+ window.FirestormFileView.open(sessionId,ref.dataset.artifact?{artifact:ref.dataset.artifact,name:ref.textContent}:{path:ref.dataset.path},{markdown});
+}
+box.addEventListener('click',event=>{
+ const ref=event.target.closest?.('.file-ref, a[data-artifact]');
+ if(!ref||!window.FirestormFileView||event.metaKey||event.ctrlKey||event.shiftKey||event.button)return;
+ event.preventDefault();openFileRef(ref);
+});
+box.addEventListener('keydown',event=>{
+ const ref=event.target.closest?.('.file-ref[role=button]');
+ if(ref&&(event.key==='Enter'||event.key===' ')){event.preventDefault();openFileRef(ref)}
+});
 // Scrolling up to the top of what is loaded loads the page before it, as the button would.
 // A history too short to scroll is already at its top, so a wheel upward there asks too.
 const atTop=()=>box.scrollTop<=threshold&&!loadEarlier.hidden&&!loadEarlier.disabled;

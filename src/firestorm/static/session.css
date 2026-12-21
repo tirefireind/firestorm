@@ -491,3 +491,42 @@ body.standalone-session {
   /* Your side of the conversation sits in from the left, so it reads as yours without the room of a wide screen. */
   .session-pane .chat-log :is(.msg-user, .send-status) { max-width: 88%; }
 }
+
+/* A file the agent names, or an attachment: a dotted underline says it opens. */
+.session-pane .file-ref { cursor: pointer; text-decoration: underline dotted; text-underline-offset: .2em; }
+.session-pane code.file-ref:focus-visible { outline: 2px solid var(--tfi-orange); outline-offset: 1px; }
+/* The file viewer: a popover over the log, its header the file's path, size and download, its body the file. */
+dialog.file-view {
+  position: fixed;
+  inset: 0;
+  margin: auto;  /* centred over the page, whatever the page does to dialogs' margins */
+  height: fit-content;
+  width: min(56rem, 92vw);
+  max-height: 84vh;
+  padding: 0;
+  border: 1px solid var(--tfi-light-grey);
+  border-radius: 10px;
+  background: var(--tfi-white);
+  color: var(--tfi-black);
+}
+dialog.file-view::backdrop { background: rgb(0 0 0 / 45%); }
+dialog.file-view header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: baseline;
+  gap: .8rem;
+  padding: .6rem .9rem;
+  border-bottom: 1px solid var(--tfi-light-grey);
+  background: var(--tfi-white);
+}
+dialog.file-view #file-view-path { overflow-wrap: anywhere; }
+dialog.file-view .file-view-meta { color: var(--tfi-dark-grey); font-size: .8rem; margin-right: auto; }
+dialog.file-view .file-view-close { border: 0; background: none; color: inherit; font-size: 1.2rem; cursor: pointer; }
+dialog.file-view .file-view-body { padding: .8rem .9rem; overflow: auto; max-height: calc(84vh - 3rem); }
+dialog.file-view .file-view-body pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
+dialog.file-view .file-view-body img { max-width: 100%; height: auto; }
+dialog.file-view .file-view-body ul { padding-left: 0; }
+dialog.file-view .file-view-body li button { border: 0; background: none; color: var(--tfi-blue); cursor: pointer; font: inherit; }
+dialog.file-view .file-view-error { color: var(--tfi-red); }
+dialog.file-view .file-view-note { color: var(--tfi-dark-grey); font-size: .8rem; }
