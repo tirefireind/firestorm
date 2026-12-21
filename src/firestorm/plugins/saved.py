@@ -16,12 +16,16 @@ class SavedTarget:
     template: bool = False
     slot_path: tuple[str, ...] = ()
     attachments: Mapping[str, str] = field(default_factory=dict)
+    inspection_contract: str = ""
 
 
 _DATA = json.loads(files("firestorm_starlark").joinpath("host/saved_bindings.json").read_text())
 # Immutable IDs used by the command queue and saved allocation limits, not session classes.
 ASSIGNMENT_ACTION_IDS = tuple(_DATA["assignment_wire"]["actions"])
 ASSIGNMENT_BUCKET_KEYS = tuple(_DATA["assignment_wire"]["buckets"])
+# Ordered display links, not the invocation's optional attachment selectors or the full graph edges.
+INSPECTION_CONTRACT_REFS = tuple(_DATA["inspection_contract_refs"])
+_SESSION_RESULTS = MappingProxyType(_DATA["session_results"])
 _TARGETS = {
     key: SavedTarget(
         overlay=value.get("overlay", ""),
@@ -30,10 +34,16 @@ _TARGETS = {
         template=value.get("template", False),
         slot_path=tuple(value.get("slot_path", ())),
         attachments=MappingProxyType(value.get("attachments", {})),
+        inspection_contract=value.get("inspection_contract", ""),
     )
     for key, value in _DATA["targets"].items()
 }
 _SOURCE_SESSIONS = MappingProxyType({kind: tuple(sessions) for kind, sessions in _DATA["sources"].items()})
+
+
+def session_result_kind(session_class: str | None) -> str | None:
+    """The saved result shape for a class; this lookup grants no submission authority."""
+    return _SESSION_RESULTS.get(session_class)
 
 
 def source_sessions(kind: str) -> tuple[str, ...]:
