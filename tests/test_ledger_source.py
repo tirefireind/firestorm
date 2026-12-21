@@ -105,7 +105,8 @@ def test_a_ledger_workflow_starts_its_mender_from_its_own_prompt():
         LEDGER,
     )
     profile = default_actor_profile("mender", "prompts/isolated.md.j2")
-    assert workflow.actor_profiles == {"mender": profile}
+    assert list(workflow.actors) == ["mender"]
+    assert workflow.actors["mender"].profile == profile
     assert profile.config["template"] == "prompts/isolated.md.j2"
     assert "from its isolated CI worker" in profile.template_source
     with pytest.raises(ValueError, match="no packaged persona template prompts/absent.md.j2"):
