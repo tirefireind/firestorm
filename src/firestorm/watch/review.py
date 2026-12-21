@@ -64,6 +64,7 @@ from firestorm.watch.policy import (
     unavailable_offer_trace,
 )
 from firestorm.watch.pr_outcomes import record_host_merge
+from firestorm.watch.pull_checkout import fetch_pull
 from firestorm.watch.rebase import HostAutoRebase
 from firestorm.watch.review_continuation import (
     Continuation,
@@ -1252,7 +1253,7 @@ class Reviewing(ReplayObservations):
         config = self.config
         if self.cases.pull_held(config.repo_key, pr.number):
             return {"activation_id": None, "reason": "pull request held by a Firestorm activation"}
-        fetched = self.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
+        fetched = fetch_pull(self.checkout, pr, config.trusted_ref)
         # A workflow future already has a pinned patch; only its head needs to be checked out.
         if fetched.head_sha != pr.head_sha:
             return {"activation_id": None, "reason": "head moved during the sweep"}

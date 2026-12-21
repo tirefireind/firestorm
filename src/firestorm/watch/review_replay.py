@@ -23,6 +23,7 @@ from firestorm.watch import commands
 from firestorm.watch.config import LEDGER, MEND, SUPERVISE, TRACKER_BY_KIND, WatchConfig
 from firestorm.watch.merge_rejection import verify_merge_conflict
 from firestorm.watch.policy import Decision, scope
+from firestorm.watch.pull_checkout import fetch_pull, pull_merges_cleanly
 from firestorm.watch.rebase import (
     SHA,
     HostAutoRebase,
@@ -199,7 +200,7 @@ class ReplayObservations:
         return authors, branches, restacks
 
     def _awaiting_rebase(self, pr: PullRequest, restacks: list[WatchConfig], *, managed: bool) -> bool:
-        if managed and not pr.mergeable and self.checkout.pull_merges_cleanly(pr, self.config.trusted_ref) is False:
+        if managed and not pr.mergeable and pull_merges_cleanly(self.checkout, pr, self.config.trusted_ref) is False:
             return True
         queued, tips = self._restack_facts(pr, restacks)
         return queued or self._probe_restack(pr, tips)
@@ -245,7 +246,7 @@ class ReplayObservations:
             if fetched is None:
                 if local_only:
                     raise CheckoutError("restack evidence is not available locally at pickup")
-                fetched = self.checkout.fetch(pr.number, pr.base_ref, self.config.trusted_ref)
+                fetched = fetch_pull(self.checkout, pr, self.config.trusted_ref)
             if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
                 return False
             fork = self.checkout.fork_point(fetched, tips)
@@ -294,7 +295,7 @@ class ReplaySweep:
 
     def probe_git(self) -> bool | None:
         if not self.git_probed:
-            self.git_clean = self.watch.checkout.pull_merges_cleanly(self.pr, self.watch.config.trusted_ref)
+            self.git_clean = pull_merges_cleanly(self.watch.checkout, self.pr, self.watch.config.trusted_ref)
             self.git_probed = True
         return self.git_clean
 

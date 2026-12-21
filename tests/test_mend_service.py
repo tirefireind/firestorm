@@ -25,6 +25,7 @@ from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.cases import read_packet, read_watch_status
+from firestorm.watch.pull_checkout import pull_merges_cleanly
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
 
@@ -275,12 +276,12 @@ def test_merge_tree_uses_exact_commits_in_the_mirror(tmp_path: Path, monkeypatch
     checkout.ensure_clone()
     git.run("switch", "-qc", "feature")
     head = commit("shared", "feature\n")
-    git.run("update-ref", "refs/pull/1501/head", head)
+    git.run("update-ref", "refs/pull/1501/head", origin)  # The API sees the new head but the pull ref is stale.
     git.run("switch", "-q", "trunk")
     clean_base = commit("sibling", "already landed\n")
-    request = pull(1501, base_sha=clean_base, head_sha=head, mergeable=False)
+    request = pull(1501, head_ref="feature", base_sha=clean_base, head_sha=head, mergeable=False)
     assert checkout.merges_cleanly(clean_base, head) is None
-    assert checkout.pull_merges_cleanly(request, "trunk") is True
+    assert pull_merges_cleanly(checkout, request, "trunk") is True
 
     original_git = checkout._git_process
     monkeypatch.setattr(
@@ -290,13 +291,13 @@ def test_merge_tree_uses_exact_commits_in_the_mirror(tmp_path: Path, monkeypatch
             pytest.fail(command) if command == "merge-tree" else original_git(command, *args, **kwargs)
         ),
     )
-    assert checkout.pull_merges_cleanly(request, "trunk") is True
+    assert pull_merges_cleanly(checkout, request, "trunk") is True
     monkeypatch.setattr(checkout, "_git_process", original_git)
 
     assert git.run("merge-base", origin, clean_base).strip() == origin
     conflict_base = commit("shared", "different work\n")
     branch = replace(request, base_sha=conflict_base)
-    assert checkout.pull_merges_cleanly(branch, "trunk") is False
+    assert pull_merges_cleanly(checkout, branch, "trunk") is False
     assert checkout.merges_cleanly(clean_base, head) is True
 
 

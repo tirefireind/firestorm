@@ -30,6 +30,7 @@ from firestorm.watch import commands
 from firestorm.watch.config import RebasePolicy, WatchConfig
 from firestorm.watch.mend_policy import MendPolicy
 from firestorm.watch.policy import Decision, Policy
+from firestorm.watch.pull_checkout import pull_merges_cleanly
 from firestorm.watch.rebase import AutoRebaseResult, Rebasing, TaskCatchUp
 from firestorm.watch.review import READY_CONTEXT, REVIEW_CONTEXT, Reviewing
 from firestorm.watch.review_reactor import ReviewReactor
@@ -835,7 +836,7 @@ def test_structured_merge_rebase_rejection(tmp_path: Path, monkeypatch, method, 
     if case == "protected":
         rig.forge.protected_branches.add(HEAD)
     web, config = rig.service.web_store, rig.service.config
-    assert rig.checkout.pull_merges_cleanly(rig.pr, config.trusted_ref) is True
+    assert pull_merges_cleanly(rig.checkout, rig.pr, config.trusted_ref) is True
 
     # The final tree merges cleanly. Only a commit-by-commit replay can find this conflict.
     style = "rebase-merge" if case == "wrong-style" else method
@@ -974,11 +975,11 @@ def test_transient_merge_check_fetch_does_not_strand_same_conflict(tmp_path: Pat
     calls = []
     clock = 0.0
 
-    def fail_once(*args):
+    def fail_once(*args, **kwargs):
         calls.append(args)
         if len(calls) == 1:
             raise CheckoutError("transient transport failure")
-        return fetch(*args)
+        return fetch(*args, **kwargs)
 
     monkeypatch.setattr("firestorm.plugins.git.monotonic", lambda: clock, raising=False)
     monkeypatch.setattr(rig.checkout, "fetch", fail_once)

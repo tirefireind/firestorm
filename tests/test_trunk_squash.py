@@ -18,7 +18,7 @@ from firestorm.bundles.manifest import install
 from firestorm.bundles.replay import replay_bundle, replay_stormfile
 from firestorm.bundles.stormfile import DEFS
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
-from firestorm.plugins.git import Fetched, ReviewCheckout
+from firestorm.plugins.git import ReviewCheckout
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
 from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
@@ -1010,11 +1010,12 @@ def test_ancestry_does_not_cache_incomplete_evidence(ancestry_repo, monkeypatch)
     fetches = []
     fetched_head = sha(1000)
 
-    def fetch(number, base_ref, trusted_ref):
-        fetches.append((number, base_ref, trusted_ref))
-        return Fetched(fetched_head, trunk, trunk, trunk)
+    def fetch_head(number, *, head_ref, expected_head_sha):
+        fetches.append((number, expected_head_sha))
+        assert head_ref is None  # The head lives in a fork.
+        return fetched_head
 
-    monkeypatch.setattr(checkout, "fetch", fetch)
+    monkeypatch.setattr(checkout, "fetch_pull_head", fetch_head)
     assert landing._ancestry(pr, [pr, replace(fork, head_sha="not-a-commit")]) == "unknown"
     assert not fetches
     assert landing._ancestry(pr, [pr, fork]) == "unknown"  # The fetched pin differs.
@@ -1028,16 +1029,76 @@ def test_ancestry_does_not_cache_incomplete_evidence(ancestry_repo, monkeypatch)
             return (trunk,)
         return compare(left, right)
 
-    def fetch_with_object(*args):
+    def fetch_with_object(*args, **kwargs):
         nonlocal fetched
         fetched = True
-        return fetch(*args)
+        return fetch_head(*args, **kwargs)
 
     monkeypatch.setattr(checkout, "merge_bases", merge_bases)
-    monkeypatch.setattr(checkout, "fetch", fetch_with_object)
+    monkeypatch.setattr(checkout, "fetch_pull_head", fetch_with_object)
     assert landing._ancestry(pr, [pr, fork]) == "independent"
     assert landing._ancestry(pr, [pr, fork]) == "independent"
-    assert fetches == [(fork.number, fork.base_ref, "trunk")] * 3
+    assert fetches == [(fork.number, fork.head_sha)] * 3
+
+
+@pytest.mark.parametrize(
+    ("scenario", "verdict"),
+    [
+        ("peer-stale", "independent"),
+        ("peer-advanced", "independent"),
+        ("peer-shared", "shared"),
+        ("candidate-stale", "independent"),
+        ("candidate-advanced", "independent"),
+        ("fork", "unknown"),
+        ("branch-deleted", "unknown"),
+    ],
+)
+def test_ancestry_with_stale_forge_pull_refs(tmp_path, ancestry_repo, caplog, scenario, verdict):
+    origin, commit = ancestry_repo
+    trunk = commit("trunk")
+    origin._git("update-ref", "refs/heads/trunk", trunk)
+    origin._git("symbolic-ref", "HEAD", "refs/heads/trunk")
+    checkout = ReviewCheckout(tmp_path / "mirror", str(origin.repo))
+    checkout.ensure_clone()  # Neither PR object is present when the mirror is created.
+    landing = ProtectedLanding(SimpleNamespace(checkout=checkout, config=SimpleNamespace(trusted_ref="trunk")))
+
+    stale = commit("stale pull head", trunk)
+    topic = commit("candidate", trunk)
+    peer = commit("peer pin", topic if scenario == "peer-shared" else trunk)
+    pr = _merge_pull(37, head_ref="candidate", head_sha=topic, base_ref="trunk", base_sha=trunk)
+    other = _merge_pull(38, head_ref="peer", head_sha=peer, base_ref="already-deleted-base")
+    if scenario == "fork":
+        other = replace(other, head_repo="someone/fork")
+    candidate_stale = scenario in ("candidate-stale", "candidate-advanced")
+    origin._git("update-ref", f"refs/pull/{pr.number}/head", stale if candidate_stale else topic)
+    origin._git("update-ref", f"refs/pull/{other.number}/head", peer if candidate_stale else stale)
+    candidate_tip = commit("candidate advanced", topic, peer) if scenario == "candidate-advanced" else topic
+    origin._git("update-ref", f"refs/heads/{pr.head_ref}", candidate_tip)
+    # The advanced branch now shares unpublished history with the candidate, unlike the API's pin.
+    tip = commit("peer advanced", peer, topic) if scenario == "peer-advanced" else peer
+    origin._git("update-ref", f"refs/heads/{other.head_ref}", tip)
+    if scenario == "branch-deleted":
+        origin._git("update-ref", "-d", f"refs/heads/{other.head_ref}")
+
+    assert checkout.merge_bases(trunk, topic) is None
+    assert checkout.merge_bases(trunk, peer) is None
+    assert landing._ancestry(pr, [pr, other]) == verdict
+    if verdict == "unknown":
+        # The fork's namesake branch was available at the exact pin but was never fetched.
+        assert checkout.merge_bases(topic, peer) is None
+        assert (
+            f"landing ancestry unknown for PR #{pr.number}: blocked by PR #{other.number} "
+            f"(expected_head_sha={peer}, fetched_head_sha={stale})" in caplog.text
+        )
+    else:
+        assert checkout.merge_bases(topic, peer) == ((topic,) if verdict == "shared" else (trunk,))
+        rescued = pr if candidate_stale else other
+        assert f"stale refs/pull/{rescued.number}/head" in caplog.text
+        assert f"after fetching refs/heads/{rescued.head_ref}" in caplog.text
+    if scenario == "peer-advanced":
+        assert checkout.merge_bases(topic, tip) == (topic,)
+    if scenario == "candidate-advanced":
+        assert checkout.merge_bases(candidate_tip, peer) == (peer,)
 
 
 @pytest.mark.parametrize("stack", ["parent", "shared-head", "common-commits", "unrelated", "orphan", "missing"])

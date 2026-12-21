@@ -230,6 +230,26 @@ def test_checkout_pins_the_three_commits_and_reuses_a_slot_without_losing_its_bu
         checkout.fetch(8, "trunk", "trunk")
 
 
+def test_checkout_rescues_stale_pull_head_only_at_the_exact_branch_tip(tmp_path: Path, forge: Path) -> None:
+    checkout = ReviewCheckout(tmp_path / "watch", str(forge))
+    stale = checkout.fetch(7, "trunk", "trunk")
+    git(forge, *IDENTITY, "commit", "--allow-empty", "-qm", "advance trunk")
+    base = git(forge, "rev-parse", "trunk")
+    git(forge, "checkout", "-qB", "feature")
+    git(forge, *IDENTITY, "commit", "--allow-empty", "-qm", "rewrite feature onto the new base")
+    head = git(forge, "rev-parse", "feature")
+
+    assert checkout.fetch(7, "trunk", "trunk", head_ref="feature", expected_head_sha=head[:12]).head_sha == stale.head_sha
+    assert checkout.merge_base(base, head) is None  # An abbreviated pin did not trigger the branch fetch.
+    fetched = checkout.fetch(7, "trunk", "trunk", head_ref="feature", expected_head_sha=head)
+    assert fetched.head_sha == head
+    assert fetched.base_sha == fetched.trusted_sha == fetched.merge_base == base
+
+    git(forge, *IDENTITY, "commit", "--allow-empty", "-qm", "advance feature past the pin")
+    fetched = checkout.fetch(7, "trunk", "trunk", head_ref="feature", expected_head_sha=head)
+    assert fetched.head_sha == stale.head_sha  # Do not present an old pin as the current head to a workflow.
+
+
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="critic namespace requires bubblewrap")
 def test_critic_namespace_reads_history_and_builds_but_cannot_move_a_ref(tmp_path: Path, forge: Path) -> None:
     checkout = ReviewCheckout(tmp_path / "watch", str(forge))

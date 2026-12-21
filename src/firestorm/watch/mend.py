@@ -42,6 +42,7 @@ from firestorm.watch.mend_policy import (
     scope,
 )
 from firestorm.watch.policy import verdicts_at_head
+from firestorm.watch.pull_checkout import fetch_pull
 from firestorm.watch.rebase import Rebasing
 from firestorm.watch.review_snapshot import review_base_matches
 from firestorm.watch.scheduler import Request
@@ -267,7 +268,7 @@ class Mending:
             except CheckoutError:
                 bases = None
             if bases is None:
-                self.checkout.fetch(pr.number, pr.base_ref, self.config.trusted_ref)
+                fetch_pull(self.checkout, pr, self.config.trusted_ref)
                 bases = self.checkout.merge_bases(pr.base_sha, pr.head_sha)
             if not bases or len(bases) != 1 or (pr.merge_base and pr.merge_base != bases[0]):
                 return triage
@@ -696,7 +697,7 @@ class Mending:
             if not await self.service.stop(root):
                 self.service.stopping.add(root)
             return {"activation_id": None, "reason": f"{decision.reason}; waiting for its repair session to stop"}
-        fetched = self.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
+        fetched = fetch_pull(self.checkout, pr, config.trusted_ref)
         if fetched.head_sha != pr.head_sha or (review_triggered and fetched.base_sha != pr.base_sha):
             return {"activation_id": None, "reason": "head or reviewed base moved during the sweep"}
         # An execution pin can decline a restack, not create the authority to do one.
