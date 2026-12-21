@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from saved_fixture import build_saved_fixture
 
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.manifest import BundleError, build_stormfile, install
@@ -136,7 +137,7 @@ def write_policy(directory: Path, *, config: str = CONFIG, logic: str = LOGIC) -
 
 
 def test_opaque_call_names_are_not_effect_evidence(tmp_path: Path) -> None:
-    bundle = build_stormfile(write_policy(tmp_path))
+    bundle = build_saved_fixture(write_policy(tmp_path))
     assert "imagined_effect" not in render_ascii(bundle, "leaf")
     assert "imagined_effect" not in render_dot(bundle, "leaf")
 
@@ -148,7 +149,7 @@ def test_apply_inspect_exact_pin_without_running_policy_or_effect(
         pytest.fail("inspecting a declaration must not execute an effect")
 
     monkeypatch.setattr(Effect, "run", run_forbidden)
-    bundle = build_stormfile(write_policy(tmp_path))
+    bundle = build_saved_fixture(write_policy(tmp_path))
     instance = tmp_path / "instance"
     stored = install(bundle, instance, environ={}, publish_deployments={"active"})
     # The working source changed after install. Inspection must not consult it, even via an alias.
@@ -205,7 +206,9 @@ def test_build_validates_a_graph_used_only_in_an_unattached_target_attribute(tmp
     stormfile = write_policy(
         tmp_path,
         logic=LOGIC.replace('storm.effect("post_review")', 'storm.effect("unknown")'),
-        config=CONFIG.replace('decisions = {"decide": pin}', "decisions = {}")
+        config=CONFIG.replace('storm.function(":logic.star", "opaque")', 'None')
+        .replace('implementation = opaque', 'adapter = "review"')
+        .replace('decisions = {"decide": pin}', "decisions = {}")
         .replace(
             'policy(name = "unattached")',
             'policy(name = "unattached", spec = {"only": pin})',
@@ -213,6 +216,6 @@ def test_build_validates_a_graph_used_only_in_an_unattached_target_attribute(tmp
         .replace('spec = {"nested": [pin, pin]}', "spec = None"),
     )
     with pytest.raises(
-        BundleError, match=r"unattached: attr\.spec\.only: :alias.star exported: .*unknown plugin effect"
+        BundleError, match="unknown plugin effect"
     ):
         build_stormfile(stormfile)

@@ -6,9 +6,10 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from saved_fixture import build_saved_fixture
 
 from firestorm.bundles.actions import Actions, for_job
-from firestorm.bundles.manifest import Bundle, build_stormfile, digest, install
+from firestorm.bundles.manifest import Bundle, digest, install
 
 _ACTION = """storm.action(
     storm.function(":implementation.star", "record_disposition"),
@@ -65,7 +66,7 @@ def render(notes, metadata):
         f'target = fixture(name = "review-tool"{target_arguments})\n'
         'storm.apply([storm.flowset(name = "action-fixture", flows = [target])])\n'
     )
-    bundle = build_stormfile(stormfile)
+    bundle = build_saved_fixture(stormfile)
     if legacy_ref:
         manifest = deepcopy(bundle.manifest)
         [flowset] = manifest["flowsets"]

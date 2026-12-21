@@ -722,33 +722,37 @@ def test_replay_route_returns_behavioral_differences_without_applying(console, m
 def test_replay_http_compiles_a_real_candidate_against_persisted_observations(console) -> None:
     from firestorm.statechart import StateChart
 
-    source = '''
+    source = """
 def choose(facts):
     return step.wait(turn = "waiting", reason = "recorded")
-policy = storm.machine(name = "policy", entry = choose, decision = True)
-'''
-    chart = StateChart.from_source(source, "policy")
+catch_up_v2 = storm.machine(name = "catch_up_v2", entry = choose, decision = True)
+"""
+    chart = StateChart.from_source(source, "catch_up_v2")
     store = DispatchStore(console.runtime.driver_path)
-    store.watches.record_decision("watch", "pr:7", HEAD, chart.trace(chart.decide({"pr": 7})), NOW)
+    store.watches.record_decision(
+        "watch", "pr:7", HEAD, chart.trace(chart.decide({"pr": 7})), NOW, decision_slot="catch_up"
+    )
     store.db.close()
     candidate = console.tmp_path / "candidate"
     candidate.mkdir()
-    (candidate / "policy.star").write_text(source.replace(
-        'step.wait(turn = "waiting", reason = "recorded")',
-        'step.dispatch(turn = "worker", reason = "candidate", action = "review")',
-    ))
-    (candidate / "rules.star").write_text('''
-def run(ctx):
-    fail("replay must never execute effects")
+    (candidate / "policy.star").write_text(
+        source.split("catch_up_v2 =", 1)[0].replace(
+            'step.wait(turn = "waiting", reason = "recorded")',
+            'step.dispatch(turn = "worker", reason = "candidate", action = "review")',
+        )
+        + 'catch_up_v2 = storm.rule(name = "catch_up_v2", arguments = [storm.provider("dict")], decision = True, '
+        'graph = {"run": storm.node(choose, storm.provider("dict"))})\n'
+    )
+    (candidate / "rules.star").write_text("""
 rule = storm.rule(name = "policy-rule", attrs = {},
-    implementation = storm.function(":rules.star", "run"),
-    decisions = {"turn": storm.machine_ref(":policy.star", "policy")})
-''')
+    adapter = "prime",
+    decisions = {"catch_up": storm.graph_ref(":policy.star", "catch_up_v2")})
+""")
     stormfile = candidate / "Stormfile"
-    stormfile.write_text('''
+    stormfile.write_text("""
 load(":rules.star", "rule")
 apply([flowset(name = "shadow", flows = [rule(name = "watch")])])
-''')
+""")
     code, body = call(console.routes["/api/bundles/replay"], body={
         "stormfile": str(stormfile), "since": "2000-01-01T00:00:00Z",
     })

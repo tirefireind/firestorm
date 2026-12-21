@@ -12,6 +12,7 @@ from storm_modules.replay_without_repair import no_repair
 
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.manifest import read, write
+from firestorm.bundles.stormfile import _PRELAYER_PRELUDE
 from firestorm.statechart import StateChart
 
 HEAD = "a1" * 20
@@ -233,6 +234,7 @@ def test_catch_up_observes_publication_and_routes_result(captured, open_chart, c
     # Keep the same policy body and saved library layers, but compile the
     # declaration an installed phased machine would have used.
     old = json.loads(chart.definition)
+    old["prelude"] = _PRELAYER_PRELUDE
     old["source"] = old["source"].split("catch_up_v2 = storm.rule(", 1)[0] + (
         'catch_up_v2 = storm.machine(name = "catch_up_v2", entry = assess, args = [Topic], decision = True)\n'
     )
@@ -255,7 +257,7 @@ def test_catch_up_observes_publication_and_routes_result(captured, open_chart, c
 
 def test_same_integration_conflict_can_route_repair_or_return_to_review(open_chart):
     stock = open_chart(assess_integration, "auto_rebase_v1", kind="graph_ref")
-    alternate = open_chart(no_repair, "replay_without_repair", kind="machine_ref")
+    alternate = open_chart(no_repair, "replay_without_repair", kind="graph_ref")
     pull = {
         "pr": 1192,
         "head_sha": HEAD,

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pin_conformance import assert_pinned_graph, assert_review_sweep
 
-from firestorm.bundles.manifest import build_stormfile, digest, read, write
+from firestorm.bundles.manifest import build_stormfile, digest, read, validate_current, write
 from firestorm.bundles.stormfile import DEFS
 from firestorm.bundles.topology import analyze_bundle
 
@@ -158,6 +158,7 @@ def stock_pins(tmp_path_factory):
         built = build_stormfile(root / relative)
         reopened = read(write(built, tmp_path_factory.mktemp(name)))
         assert reopened.manifest_id == built.manifest_id
+        validate_current(reopened)
         pins[name] = reopened, analyze_bundle(reopened)
     return pins
 

@@ -1,0 +1,87 @@
+{
+  "mend": {
+    "decisions.follow": {
+      "inputs": ["string", "dict"],
+      "calls": [
+        {"phase": "managed", "result": ["string", "NoneType"]},
+        {"phase": "parent", "result": "bool"},
+        {"phase": "scope", "result": "bool"},
+        {"phase": "snapshot", "result": "dict"},
+        {"phase": "observe", "result": "dict", "handoffs": {"record_merge": "follow_record_merge", "retarget": "follow_retarget", "link": "follow_link", "close_tasks": "follow_close_tasks", "release_hold": "follow_release_hold"}},
+        {"phase": "hold", "result": "dict", "handoffs": {"release_hold": "follow_release_hold"}},
+        {"phase": "collect", "result": "dict", "handoffs": {"publish": "follow_publish", "escalate": "follow_escalate"}},
+        {"phase": "intake", "result": "dict", "handoffs": {"offer_restack": "follow_offer_restack"}},
+        {"phase": "follow_up", "result": "dict", "handoffs": {"restack": "follow_restack", "mend": "follow_mend"}},
+        {"phase": "fetched", "result": "dict", "handoffs": {"current": "follow_current", "prepare": "follow_prepare"}},
+        {"phase": "prepared", "result": "dict", "handoffs": {"publish": "follow_publish", "resolve": "follow_resolve", "escalate": "follow_escalate"}},
+        {"phase": "landing", "result": "dict", "handoffs": {"land": "follow_land", "retarget": "follow_retarget"}},
+        {"phase": "notice", "result": "dict", "handoffs": {"close_tasks": "follow_close_tasks", "record_signature": "follow_record_signature", "notify": "follow_notify"}}
+      ]
+    },
+    "decisions.turn": {
+      "inputs": ["dict", "dict"],
+      "decision": true,
+      "calls": [
+        {"result": "dict", "handoffs": {"observe_repairs": "mend_observe_repairs", "offer_follow_up": "mend_offer_follow_up", "offer_repair": "mend_offer_repair", "inspect_ci": "mend_inspect_ci", "rerun_ci": "mend_rerun_ci"}},
+        {"entry": "after_ci_rerun", "result": "dict", "handoffs": {"reobserve_turn": "mend_reobserve_turn", "offer_follow_up": "mend_offer_follow_up"}},
+        {"entry": "execute_follow_up", "result": "dict", "handoffs": {"start_follow_up": "mend_start_follow_up", "start_restack": "mend_start_restack"}},
+        {"entry": "follow_up_result", "result": "dict", "handoffs": {"close_follow_up": "mend_close_follow_up"}}
+      ]
+    }
+  },
+  "prime": {
+    "decisions.follow": "mend:decisions.follow",
+    "decisions.catch_up": {
+      "inputs": ["dict"],
+      "decision": true,
+      "calls": [
+        {"result": "dict"}
+      ]
+    },
+    "decisions.prime_event_ambient": {
+      "inputs": ["dict"],
+      "calls": [
+        {"result": "bool"}
+      ]
+    },
+    "attr.investigator": {
+      "inputs": ["struct"],
+      "result_by_attr": {"field": "investigator_abi", "overrides": {"v2": "dict"}},
+      "calls": [
+        {"result": "string"}
+      ]
+    }
+  },
+  "watchdog": {
+    "decisions.wake": {
+      "inputs": ["dict", "list"],
+      "calls": [
+        {"result": "dict", "handoffs": {"audit": "spawn_actor"}, "required": ["audit", "spawn_actor"]}
+      ]
+    },
+    "decisions.score": {
+      "inputs": ["struct"],
+      "calls": [
+        {"result": "dict"}
+      ]
+    },
+    "decisions.cooldown_seconds": {
+      "inputs": [],
+      "calls": [
+        {"result": "int"}
+      ]
+    },
+    "decisions.initial_severity": {
+      "inputs": ["list", "bool"],
+      "calls": [
+        {"result": "string"}
+      ]
+    },
+    "decisions.priority_stall": {
+      "inputs": ["dict"],
+      "calls": [
+        {"result": ["dict", "NoneType"]}
+      ]
+    }
+  }
+}

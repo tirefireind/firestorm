@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from saved_fixture import SAVED_PRELUDE, build_saved_fixture, replay_saved_fixture
 
 from firestorm.bundles import manifest
 from firestorm.bundles.cli import main
@@ -19,7 +20,7 @@ from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.replay import CATEGORIES, SAMPLE_LIMIT, parse_since, replay_bundle, replay_stormfile
 from firestorm.bundles.runtime import RuleError
-from firestorm.bundles.stormfile import DEFS, PRELUDE
+from firestorm.bundles.stormfile import DEFS
 from firestorm.connections import read_only
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.statechart import DecisionTrace, StateChart
@@ -81,7 +82,7 @@ not_decision = storm.rule(name = "not-decision", arguments = [storm.provider("di
 """,
         ":helper.star": "def reason():\n    return saved_marker\n",
     }
-    prelude = PRELUDE + '\nsaved_marker = "snapshot"\n'
+    prelude = SAVED_PRELUDE + '\nsaved_marker = "snapshot"\n'
     layers = {manifest.digest(source): source for source in [*modules.values(), prelude]}
     ref = {"kind": "graph_ref", "label": label, "name": "exported"}
     bundle = manifest.Bundle(
@@ -275,6 +276,10 @@ apply([flowset(name = "shadow", flows = [rule(name = "watch")])])
     return stormfile
 
 
+def _saved_candidate(stormfile):
+    return manifest.write(build_saved_fixture(stormfile), stormfile.parent / "saved")
+
+
 def _record(store, *, item="same", dispatch=False, now=NOW, chart=None, watch="watch", entity=None):
     chart = chart or StateChart.from_source(SOURCE, "policy")
     result = chart.decide({"item": item, "dispatch": dispatch}, {"reason": "recorded reason"})
@@ -331,7 +336,7 @@ policy = storm.machine(name = "policy", entry = observe, args = [dict, dict], de
     store = DispatchStore(tmp_path / "dispatch.sqlite3")
     try:
         store.watches.record_decision("watch", "ordered", "sha", chart.trace(result), NOW)
-        report = replay_stormfile(_candidate(tmp_path / "candidate", source), tmp_path, since=SINCE)
+        report = replay_saved_fixture(_candidate(tmp_path / "candidate", source), tmp_path, since=SINCE)
         assert report["counts"] == {**dict.fromkeys(CATEGORIES, 0), "unchanged": 1}
         observation = json.loads(_rows(store)[0].observation_json)
         assert list(observation["facts"]) == ["z", "a", "nested"]
@@ -350,7 +355,7 @@ def test_legacy_sorted_snapshots_are_unavailable_not_behavioral_differences(tmp_
         observation["version"] = 1
         legacy = replace(trace, observation_json=json.dumps(observation, sort_keys=True))
         store.watches.record_decision("watch", "legacy", "sha", legacy, NOW)
-        report = replay_stormfile(_candidate(tmp_path / "candidate", SOURCE), tmp_path, since=SINCE)
+        report = replay_saved_fixture(_candidate(tmp_path / "candidate", SOURCE), tmp_path, since=SINCE)
         assert report["total"] == report["unavailable"] == 1
         assert report["replayed"] == 0
         assert report["counts"] == dict.fromkeys(CATEGORIES, 0)
@@ -373,14 +378,14 @@ def test_repeat_extends_replay_coverage_without_moving_the_event(tmp_path):
     [anchor] = _rows(store, last.isoformat())
     assert (anchor.id, anchor.observed_at, anchor.last_seen_at) == (rows[1].id, first.isoformat(), last.isoformat())
     candidate = _candidate(tmp_path / "candidate", SOURCE)
-    report = replay_stormfile(candidate, tmp_path, since=last.isoformat())
+    report = replay_saved_fixture(candidate, tmp_path, since=last.isoformat())
     assert report["total"] == report["replayed"] == 1
     assert report["unavailable"] == 0
-    assert replay_stormfile(candidate, tmp_path, since=(last + timedelta(microseconds=1)).isoformat())["total"] == 0
+    assert replay_saved_fixture(candidate, tmp_path, since=(last + timedelta(microseconds=1)).isoformat())["total"] == 0
     assert store.maintenance(now=last + timedelta(days=30)) == 1
     assert _rows(store, last.isoformat())[0].id == anchor.id
     assert store.maintenance(now=last + timedelta(days=30, microseconds=1)) == 1
-    report = replay_stormfile(candidate, tmp_path, since=last.isoformat())
+    report = replay_saved_fixture(candidate, tmp_path, since=last.isoformat())
     assert (report["total"], report["replayed"], report["unavailable"]) == (1, 0, 1)
     store.db.close()
 
@@ -414,7 +419,7 @@ def test_replay_reads_pre_run_schema_without_modifying_database(tmp_path):
             row.observed_at, row.observation_json,
         ))
     before = state.read_bytes()
-    report = replay_stormfile(_candidate(tmp_path / "candidate", SOURCE), tmp_path, since=row.observed_at)
+    report = replay_saved_fixture(_candidate(tmp_path / "candidate", SOURCE), tmp_path, since=row.observed_at)
     assert report["total"] == report["replayed"] == report["counts"]["unchanged"] == 1
     assert state.read_bytes() == before
 
@@ -426,7 +431,7 @@ def test_legacy_traces_remain_readable_and_are_reported_unavailable(tmp_path):
     store.watches.record_decision("watch", "legacy", "sha", trace, NOW)
     store.watches.record_decision("watch", "legacy", "sha", trace, last)
     assert len(store.watches.q.oplog_decision_traces(since=SINCE).fetchall()) == 2
-    report = replay_stormfile(_candidate(tmp_path / "source", SOURCE), tmp_path, since=SINCE)
+    report = replay_saved_fixture(_candidate(tmp_path / "source", SOURCE), tmp_path, since=SINCE)
     assert report["total"] == 2
     assert report["unavailable"] == 1
     assert report["replayed"] == 1
@@ -473,8 +478,8 @@ def test_replay_classifies_all_four_outcomes_with_keys_and_reasons(tmp_path):
     for item in ("same", "wake", "suppress", "reason"):
         _record(store, item=item, dispatch=item == "suppress")
     stormfile = _candidate(tmp_path / "candidate")
-    first = replay_stormfile(stormfile, tmp_path, since=SINCE)
-    assert first == replay_stormfile(stormfile, tmp_path, since=SINCE)
+    first = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
+    assert first == replay_saved_fixture(stormfile, tmp_path, since=SINCE)
     assert first["counts"] == dict.fromkeys(CATEGORIES, 1)
     assert first["replayed"] == first["total"] == 4
     assert first["unavailable"] == first["unmatched"] == 0
@@ -510,7 +515,7 @@ def test_replay_is_read_only_and_never_installs_resolves_secrets_or_executes_eff
     monkeypatch.setattr("socket.socket.connect", forbidden)
     from firestorm.runtime.activation import ActivationManager
     monkeypatch.setattr(ActivationManager, "__init__", forbidden)
-    report = replay_stormfile(stormfile, tmp_path, since=SINCE)
+    report = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
     assert report["counts"]["newly_dispatched"] == 1
     assert contents() == before
     with read_only((tmp_path / "dispatch.sqlite3").resolve(), database="dispatch") as db:
@@ -524,12 +529,12 @@ def test_since_is_inclusive_uses_timezone_order_and_samples_are_bounded(tmp_path
     _record(store, item="too-old", now=NOW - timedelta(days=2))
     for index in range(SAMPLE_LIMIT + 3):
         _record(store, item=f"same-{index}", now=NOW)
-    report = replay_stormfile(_candidate(tmp_path / "candidate", SOURCE), tmp_path, since=NOW.isoformat())
+    report = replay_saved_fixture(_candidate(tmp_path / "candidate", SOURCE), tmp_path, since=NOW.isoformat())
     assert report["counts"]["unchanged"] == SAMPLE_LIMIT + 3
     assert len(report["samples"]["unchanged"]) == SAMPLE_LIMIT
     assert [s["entity_key"] for s in report["samples"]["unchanged"]] == [f"item:same-{i}" for i in range(SAMPLE_LIMIT)]
     # The equivalent timestamp has a different lexical date, but the same lower bound.
-    assert replay_stormfile(tmp_path / "candidate" / "Stormfile", tmp_path, since="2026-12-16T02:00:00+14:00")["total"] == SAMPLE_LIMIT + 3
+    assert replay_saved_fixture(tmp_path / "candidate" / "Stormfile", tmp_path, since="2026-12-16T02:00:00+14:00")["total"] == SAMPLE_LIMIT + 3
     store.db.close()
 
 
@@ -541,7 +546,7 @@ def test_missing_candidate_decision_slot_is_explicit_not_unchanged(tmp_path):
     ))
     rules = stormfile.parent / "rules.star"
     rules.write_text(rules.read_text().replace('"turn":', '"other":').replace('":policy.star", "policy"', '":policy.star", "different"'))
-    report = replay_stormfile(stormfile, tmp_path, since=SINCE)
+    report = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
     assert report["unmatched"] == 1
     assert report["replayed"] == 0
     assert not any(report["counts"].values())
@@ -569,7 +574,7 @@ policy = storm.machine(name = "policy", entry = observe, entries = [observe, exp
         snapshot = json.loads(_rows(store)[0].observation_json)
         assert snapshot["arity"] == arity
         assert snapshot["start"] == "explicit"
-        report = replay_stormfile(_candidate(root / "candidate", source), root, since=SINCE)
+        report = replay_saved_fixture(_candidate(root / "candidate", source), root, since=SINCE)
         assert report["counts"]["unchanged"] == 1
         assert report["samples"]["unchanged"][0]["after"]["dispatch"] is True
         assert report["samples"]["unchanged"][0]["phase"] == "inspect"
@@ -583,7 +588,7 @@ def test_internal_traversal_change_is_not_a_behavioral_difference(tmp_path):
         'policy = storm.machine(name = "policy", entry = observe',
         'def preflight(facts, prior):\n    return observe\npolicy = storm.machine(name = "policy", entry = preflight',
     )
-    report = replay_stormfile(_candidate(tmp_path / "candidate", source), tmp_path, since=SINCE)
+    report = replay_saved_fixture(_candidate(tmp_path / "candidate", source), tmp_path, since=SINCE)
     assert report["counts"]["unchanged"] == 1
     store.db.close()
 
@@ -601,7 +606,7 @@ def test_replay_uses_one_consistent_snapshot_while_dispatcher_writes(tmp_path, m
         return coverage
 
     monkeypatch.setattr(Queries, "replay_observation_coverage", coverage_then_write)
-    report = replay_stormfile(_candidate(tmp_path / "candidate"), tmp_path, since=SINCE)
+    report = replay_saved_fixture(_candidate(tmp_path / "candidate"), tmp_path, since=SINCE)
     assert report["total"] == report["replayed"] == 1
     assert len(_rows(store)) == 2
     store.db.close()
@@ -622,10 +627,10 @@ other = storm.rule(name = "other-rule", attrs = {},
 load(":rules.star", "rule", "other")
 apply([flowset(name = "shadow", flows = [rule(name = "watch"), other(name = "other-watch")])])
 ''')
-    report = replay_stormfile(stormfile, tmp_path, since=SINCE)
+    report = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
     assert report["counts"]["newly_dispatched"] == 1
     _record(store, watch="unbound-watch")
-    report = replay_stormfile(stormfile, tmp_path, since=SINCE)
+    report = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
     assert report["unmatched"] == 1
     assert report["unmatched_samples"][0]["watch_id"] == "unbound-watch"
     assert report["counts"]["newly_dispatched"] == 1
@@ -653,7 +658,7 @@ other = storm.rule(name = "other-rule", attrs = {},
 load(":rules.star", "rule", "other")
 apply([flowset(name = "shadow", flows = [rule(name = "watch"), other(name = "other-watch")])])
 ''')
-        report = replay_stormfile(stormfile, tmp_path, since=SINCE)
+        report = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
         assert report["counts"]["newly_suppressed"] == 1
         assert report["samples"]["newly_suppressed"][0]["watch_id"] == "watch"
         assert report["counts"]["unchanged"] == 1
@@ -736,7 +741,7 @@ catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], deci
             ref = f'storm.machine_ref(":historical.star", "{name}")'
         rules = candidate.parent / "rules.star"
         rules.write_text(rules.read_text().replace('decisions = {"turn":', f'decisions = {{"catch_up": {ref}, "turn":'))
-        report = replay_stormfile(candidate, tmp_path, since=SINCE)
+        report = replay_saved_fixture(candidate, tmp_path, since=SINCE)
         assert report["total"] == 10
         assert report["unmatched"] == 0
         assert report["replayed"] == report["counts"]["unchanged"] == (2 if legacy_candidate else 9)
@@ -775,7 +780,7 @@ policy = storm.machine(name = "policy", entry = observe, decision = True)
         stormfile = _candidate(tmp_path / "candidate", source)
         rules = stormfile.parent / "rules.star"
         rules.write_text(rules.read_text().replace('"turn":', '"gate":'))
-        report = replay_stormfile(stormfile, tmp_path, since=SINCE)
+        report = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
         assert report["counts"]["unchanged"] == 1
         assert report["samples"]["unchanged"][0]["decision_slot"] == "gate"
     finally:
@@ -795,14 +800,14 @@ def test_recorded_template_binding_takes_precedence_over_runtime_job_name(tmp_pa
         observation = json.loads(_rows(store)[0].observation_json)
         assert observation["invoked_from"] == "watch" and observation["decision_slot"] == "turn"
         candidate = _candidate(tmp_path / "candidate", SOURCE)
-        report = replay_stormfile(candidate, tmp_path, since=SINCE)
+        report = replay_saved_fixture(candidate, tmp_path, since=SINCE)
         assert report["counts"]["unchanged"] == 1
         sample = report["samples"]["unchanged"][0]
         assert (sample["watch_id"], sample["target"], sample["phase"]) == ("sv-live", "watch", phase)
         # Removing the template cannot redirect the observation to a target
         # coincidentally named after the runtime job, even with the same machine.
         candidate.write_text(candidate.read_text().replace('name = "watch"', 'name = "sv-live"'))
-        report = replay_stormfile(candidate, tmp_path, since=SINCE)
+        report = replay_saved_fixture(candidate, tmp_path, since=SINCE)
         assert report["unmatched"] == 1 and report["replayed"] == 0
     finally:
         store.db.close()
@@ -829,14 +834,14 @@ load(":rules.star", "rule")
 REPO = storm.repo(name = "a", forge = "https://a.test", repo = "owner/a", clone = "https://a.test/owner/a.git")
 apply([flowset(name = "shadow", flows = [rule(name = "watch", repo = REPO)])])
 ''')
-        report = replay_stormfile(candidate, tmp_path, since=SINCE)
+        report = replay_saved_fixture(candidate, tmp_path, since=SINCE)
         assert report["replayed"] == report["counts"]["unchanged"] == 1
         assert report["samples"]["unchanged"][0]["watch_id"] == "runtime-0"
         assert report["samples"]["unchanged"][0]["target_scope"] == ["https://a.test", "owner/a"]
         assert report["unmatched"] == 3 and report["unavailable"] == 0
         assert {sample["watch_id"] for sample in report["unmatched_samples"]} == {"runtime-1", "runtime-2", "runtime-3"}
         global_candidate = _candidate(tmp_path / "global-candidate", SOURCE)
-        report = replay_stormfile(global_candidate, tmp_path, since=SINCE)
+        report = replay_saved_fixture(global_candidate, tmp_path, since=SINCE)
         assert report["replayed"] == report["counts"]["unchanged"] == 1
         assert report["samples"]["unchanged"][0]["watch_id"] == "runtime-3"
         assert report["unmatched"] == 3
@@ -857,7 +862,7 @@ def test_legacy_observation_without_declared_scope_is_unavailable_not_guessed(tm
                 observation_json=trace.observation_json, payload_id=None, latest_sweep=None,
             )
         candidate = _candidate(tmp_path / "candidate", SOURCE)
-        report = replay_stormfile(candidate, tmp_path, since=SINCE)
+        report = replay_saved_fixture(candidate, tmp_path, since=SINCE)
         assert report["counts"]["unchanged"] == report["replayed"] == 1
         assert report["unavailable"] == 1 and report["unmatched"] == 0
         assert "declared repository scope" in report["unavailable_samples"][0]["reason"]
@@ -880,7 +885,7 @@ load(":rules.star", "rule", "prime")
 tasks = rule(name = "tasks")
 apply([flowset(name = "shadow", flows = [tasks, prime(name = "watch", minion_ref = tasks)])])
 ''')
-        report = replay_stormfile(stormfile, tmp_path, since=SINCE)
+        report = replay_saved_fixture(stormfile, tmp_path, since=SINCE)
         assert report["counts"]["unchanged"] == 1
         assert report["unmatched"] == 0
     finally:
@@ -903,14 +908,14 @@ def observe(facts, prior):
 policy = storm.machine(name = "policy", entry = observe, decision = True)
 '''
         stormfile = _candidate(tmp_path / "candidate", source)
-        assert main(["replay", str(stormfile), "--instance", str(tmp_path), "--since", SINCE]) == 1
+        assert main(["replay", str(_saved_candidate(stormfile)), "--instance", str(tmp_path), "--since", SINCE]) == 1
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "cannot replay observation" in captured.err
         assert "invalid turn decision result" in captured.err
         # A real wait is valid, and a behavioral suppression remains successful data.
         _candidate(stormfile.parent, source.replace(exit_expression, 'step.wait(turn = "waiting", reason = "valid")'))
-        assert main(["replay", str(stormfile), "--instance", str(tmp_path), "--since", SINCE]) == 0
+        assert main(["replay", str(_saved_candidate(stormfile)), "--instance", str(tmp_path), "--since", SINCE]) == 0
         assert json.loads(capsys.readouterr().out)["counts"]["newly_suppressed"] == 1
     finally:
         store.db.close()
@@ -918,7 +923,7 @@ policy = storm.machine(name = "policy", entry = observe, decision = True)
 
 def test_empty_history_is_a_successful_report(tmp_path):
     store = DispatchStore(tmp_path / "dispatch.sqlite3")
-    report = replay_stormfile(_candidate(tmp_path / "candidate"), tmp_path, since=SINCE)
+    report = replay_saved_fixture(_candidate(tmp_path / "candidate"), tmp_path, since=SINCE)
     assert report["total"] == report["replayed"] == 0
     assert report["counts"] == dict.fromkeys(CATEGORIES, 0)
     assert not any(report["samples"].values())
@@ -952,7 +957,7 @@ def test_cli_differences_are_successful_json(tmp_path, capsys):
     store = DispatchStore(tmp_path / "dispatch.sqlite3")
     _record(store, item="wake")
     stormfile = _candidate(tmp_path / "candidate")
-    assert main(["replay", str(stormfile), "--instance", str(tmp_path), "--since", SINCE]) == 0
+    assert main(["replay", str(_saved_candidate(stormfile)), "--instance", str(tmp_path), "--since", SINCE]) == 0
     captured = capsys.readouterr()
     assert captured.err == ""
     assert json.loads(captured.out)["counts"]["newly_dispatched"] == 1
@@ -971,12 +976,12 @@ def test_cli_default_window_and_explicit_window(tmp_path, monkeypatch, capsys):
 def test_cli_errors_are_nonzero_not_tracebacks_and_do_not_create_instance(tmp_path, capsys):
     stormfile = _candidate(tmp_path / "candidate")
     instance = tmp_path / "missing-instance"
-    assert main(["replay", str(stormfile), "--instance", str(instance), "--since", SINCE]) == 1
+    assert main(["replay", str(_saved_candidate(stormfile)), "--instance", str(instance), "--since", SINCE]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Traceback" not in captured.err
     assert not instance.exists()
-    assert main(["replay", str(stormfile), "--instance", str(instance), "--since", "bad"]) == 1
+    assert main(["replay", str(_saved_candidate(stormfile)), "--instance", str(instance), "--since", "bad"]) == 1
     assert "--since" in capsys.readouterr().err
     stormfile.write_text("not a Stormfile!")
     assert main(["replay", str(stormfile), "--instance", str(instance)]) == 1
@@ -988,6 +993,6 @@ def test_corrupt_snapshot_is_a_contextual_replay_error(tmp_path, capsys):
     trace = _record(store)
     store.watches.record_decision("watch", "corrupt", "sha", replace(trace, observation_json="{}"), NOW)
     stormfile = _candidate(tmp_path / "candidate")
-    assert main(["replay", str(stormfile), "--instance", str(tmp_path), "--since", SINCE]) == 1
+    assert main(["replay", str(_saved_candidate(stormfile)), "--instance", str(tmp_path), "--since", SINCE]) == 1
     assert "cannot replay observation 2 (watch/corrupt)" in capsys.readouterr().err
     store.db.close()

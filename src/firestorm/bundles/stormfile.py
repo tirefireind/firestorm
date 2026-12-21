@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -160,7 +161,9 @@ def _reference(kind: str):
     return reference
 
 
-def _timer_source(name: str, every: Any, payload: Any, policy: str = "coalesce", max_catch_up: int = 10) -> dict[str, Any]:
+def _timer_source(
+    name: str, every: Any, payload: Any, policy: str = "coalesce", max_catch_up: int = 10
+) -> dict[str, Any]:
     duration = require(every, "duration", "a timer source's interval")
     timer = TimerSource(name, duration.get("seconds"), payload, policy, max_catch_up)
     return {
@@ -182,8 +185,6 @@ BUILTINS: dict[str, Any] = {
     "onepassword": _secret("1password"),
     **PLUGINS.facts,
     "PromptRef": prompt_ref,
-    "FunctionRef": _reference("function"),
-    "MachineRef": _reference("machine_ref"),
     "GraphRef": _reference("graph_ref"),
     "valid_key": valid_key,
     "SkillRef": lambda repo, path: {
@@ -223,6 +224,11 @@ class Evaluation:
     directory: Path
     #: Declarations actually made via storm.param(), by name.
     params: dict[str, dict[str, Any]] = field(default_factory=dict)
+    staged: list[dict[str, Any]] = field(default_factory=list)
+    targets: list[dict[str, Any]] = field(default_factory=list)
+    validation_modules: dict[str, str] = field(default_factory=dict)
+    entries: tuple[str, ...] = ()
+    current_repo: dict[str, Any] | None = None
 
 
 def workspace_root(path: Path, *, fallback: Path | None = None) -> Path:
@@ -287,6 +293,12 @@ def _namespaces(prelude: str) -> str:
         if "def _provider(" in prelude
         else ""
     )
+    if "def _rule(" not in prelude:
+        policy = (
+            "machine = _machine, machine_ref = MachineRef, rule = flow_rule, action = action, function = FunctionRef, "
+        )
+    else:
+        policy = "rule = _rule, "
     return (
         "duration = struct(minutes = minutes, hours = hours, days = days)\n"
         "source = struct(timer = _timer_source, "
@@ -295,8 +307,8 @@ def _namespaces(prelude: str) -> str:
         "webhook = webhook_source)\n"
         "storm = struct(repo = git_repo, current_repo = _current_repo, mount = host_mount, identity = forge_identity, "
         "model = ModelRef, param = _param, prompt = PromptRef, skill = SkillRef, budget = budget, allocation = allocation, "
-        "actor = actor_bundle, record = _record, machine = _machine, wrap = _wrap, "
-        f"machine_ref = MachineRef, {graph}rule = flow_rule, action = action, function = FunctionRef, trigger = trigger, "
+        "actor = actor_bundle, record = _record, wrap = _wrap, "
+        f"{graph}{policy}trigger = trigger, "
         "timer = timer, webhook = webhook, view = view, "
         "flowset = flowset, apply = apply, env_secret = env_secret, onepassword = onepassword)\n"
     )
@@ -317,9 +329,42 @@ def new_module(
     *,
     current_repo: dict[str, Any] | None = None,
     declare_param: Any = param,
+    register_target: Any = None,
+    register_deployment: Any = None,
 ) -> Any:
     """A module a Stormfile or one of its libraries is evaluated in: constructors, prelude, and namespaces."""
     made = new_starlark_module()
+    definitions = _PRELAYER_PRELUDE if prelude is None else prelude
+    if "def _rule(" not in definitions:
+        made.add_callable("FunctionRef", _reference("function"))
+        made.add_callable("MachineRef", _reference("machine_ref"))
+    else:
+        registration = """
+def _register_graph(graph): pass
+
+def _register_target(target): pass
+
+def _register_deployment(deployment): return deployment
+"""
+        if register_target is not None:
+            from firestorm.bundles.rule_graph import DECLARATION_BRIDGE, GraphDeclaration  # noqa: PLC0415
+
+            def inspect(spec: dict[str, Any]) -> None:
+                GraphDeclaration(spec).verify()
+
+            made.add_callable("_inspect_graph", inspect)
+            made.add_callable("_register_target", register_target)
+            made.add_callable("_register_deployment", register_deployment)
+            registration = (
+                DECLARATION_BRIDGE
+                + """
+def _register_graph(graph):
+    _check_graph_shape(graph)
+    _check_graph_providers(graph)
+    _inspect_graph(_describe_graph(graph))
+"""
+            )
+        sl.eval(made, sl.parse("graph_registration.star", registration, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
     for name, constructor in BUILTINS.items():
         made.add_callable(name, constructor)
 
@@ -331,7 +376,6 @@ def new_module(
     made.add_callable("_current_repo", _current_repo)
     made.add_callable("_param", declare_param)
     made.add_callable("_apply", apply)
-    definitions = _PRELAYER_PRELUDE if prelude is None else prelude
     sl.eval(
         made,
         sl.parse("prelude.star", definitions, dialect=STARLARK_DIALECT),
@@ -347,7 +391,12 @@ def new_module(
     return made
 
 
-def library_loader(sources: dict[str, str], *, prelude: str | None = PRELUDE, chart_prelude: str | None = None) -> Any:
+def library_loader(
+    sources: dict[str, str],
+    *,
+    prelude: str | None = PRELUDE,
+    chart_prelude: str | None = None,
+) -> Any:
     """A loader over a bundle's own record of its modules (source by label), each evaluated as when the bundle
     was built. Its apply() does nothing, so even the Stormfile can be loaded for a function it defines."""
     frozen: dict[str, Any] = {}
@@ -358,7 +407,9 @@ def library_loader(sources: dict[str, str], *, prelude: str | None = PRELUDE, ch
                 raise StormfileError(f"the bundle holds no module {label}")
             loaded = new_module(lambda _flowsets: None, prelude, chart_prelude)
             # Do not have a native loader retain a callback that closes over the same loader.
-            sl.eval(loaded, sl.parse(label, sources[label], dialect=STARLARK_DIALECT), STARLARK_GLOBALS, sl.FileLoader(load))
+            sl.eval(
+                loaded, sl.parse(label, sources[label], dialect=STARLARK_DIALECT), STARLARK_GLOBALS, sl.FileLoader(load)
+            )
             frozen[label] = loaded.freeze()
         return frozen[label]
 
@@ -366,19 +417,26 @@ def library_loader(sources: dict[str, str], *, prelude: str | None = PRELUDE, ch
 
 
 def reference_slots(
-    node: Any, path: tuple[str | int, ...] = ()
+    node: Any,
+    path: tuple[str | int, ...] = (),
+    *,
+    strict: bool = False,
 ) -> Iterator[tuple[tuple[str | int, ...], str, str, str]]:
     """Each serialized policy pin, with its exact path (including repeated references)."""
     if isinstance(node, list):
         for index, item in enumerate(node):
-            yield from reference_slots(item, (*path, index))
+            yield from reference_slots(item, (*path, index), strict=strict)
     elif isinstance(node, dict):
-        if node.keys() == {"kind", "label", "name"} and node["kind"] in ("function", "machine_ref", "graph_ref"):
+        if node.get("kind") in ("function", "machine_ref", "graph_ref") and (
+            strict or node.keys() == {"kind", "label", "name"}
+        ):
+            if node.keys() != {"kind", "label", "name"}:
+                raise ValueError(f"not a canonical policy reference at {'.'.join(map(str, path))}")
             label, name = function_parts(node)
             yield path, label, name, node["kind"]
         else:
             for key, value in sorted(node.items()):
-                yield from reference_slots(value, (*path, key))
+                yield from reference_slots(value, (*path, key), strict=strict)
 
 
 def reference_kind(label: str, name: str, loader: Any) -> str:
@@ -393,38 +451,66 @@ def reference_kind(label: str, name: str, loader: Any) -> str:
     return sl.eval(new_starlark_module(), ast, STARLARK_GLOBALS, loader)
 
 
-def _validate_references(flowset: dict[str, Any], loader: Any) -> None:
-    for label, name, kind in sorted({(label, name, kind) for _, label, name, kind in reference_slots(flowset)}):
+def _validate_references(flowset: dict[str, Any], loader: Any, *, current: bool) -> None:
+    for label, name, kind in sorted(
+        {(label, name, kind) for _, label, name, kind in reference_slots(flowset, strict=current)}
+    ):
+        if current and kind != "graph_ref":
+            raise StormfileError(f"{label} {name} must be a storm.graph_ref; opaque policy is replay-only")
         if reference_kind(label, name, loader) != kind:
             raise StormfileError(f"{label} {name} must be a {kind}")
 
 
 def _evaluate_entry(
-    entry: Path, text: str, loader: Any, current_repo: dict[str, Any] | None, declare_param: Any,
-) -> list[dict[str, Any]]:
+    entry: Path,
+    text: str,
+    loader: Any,
+    make_module: Any,
+    *,
+    current: bool,
+    deployments: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], set[int]]:
     applied: list[list[dict[str, Any]]] = []
+    selected: set[int] = set()
 
-    def apply(flowsets: list[dict[str, Any]]) -> None:
+    def apply(selection: Any) -> None:
         if applied:
             raise ValueError("a Stormfile calls apply() once")
-        applied.append(flowsets)
+        if not isinstance(selection, list):
+            raise ValueError("apply() takes a list of deployment declarations")
+        if current:
+            if any(type(index) is not int or not 0 <= index < len(deployments) for index in selection):
+                raise ValueError("apply() takes a list of deployment declarations")
+            selected.update(selection)
+            applied.append([deployments[index] for index in selection])
+        else:
+            if any(_kind(deployment) != "flowset" for deployment in selection):
+                raise ValueError("apply() takes a list of deployment declarations")
+            applied.append(selection)
 
-    module = new_module(apply, current_repo=current_repo, declare_param=declare_param)
+    module = make_module(apply)
     sl.eval(module, sl.parse(entry.name, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
     if not applied:
         raise StormfileError(f"{entry.name} applies nothing: end it with apply([flowset(...)])")
-    flowsets = applied[0]
-    if not isinstance(flowsets, list) or any(_kind(flowset) != "flowset" for flowset in flowsets):
-        raise StormfileError(f"{entry.name}: apply() takes a list of flowset(...)")
-    for flowset in flowsets:
-        _validate_references(flowset, loader)
-    return flowsets
+    for deployment in applied[0]:
+        _validate_references(deployment, loader, current=current)
+    return applied[0], selected
 
 
 def evaluate(
     stormfile: Path, *, current_repo: dict[str, Any] | None = None, repo_root: Path | None = None
 ) -> Evaluation:
     """Evaluate one Stormfile or a directory of entrypoints into a single bundle graph."""
+    return _evaluate(stormfile, current_repo=current_repo, repo_root=repo_root, prelude=PRELUDE)
+
+
+def _evaluate(
+    stormfile: Path,
+    *,
+    current_repo: dict[str, Any] | None,
+    repo_root: Path | None,
+    prelude: str,
+) -> Evaluation:
     stormfile = stormfile.resolve()
     if repo_root is not None:
         repo_root = repo_root.resolve()
@@ -437,14 +523,60 @@ def evaluate(
         workspace = repo_root or workspace_root(directory / "Stormfile", fallback=directory.parent)
     else:
         workspace = workspace_root(stormfile)
-    entries = discover_stormfiles(stormfile) if is_directory else [stormfile]
+    paths = discover_stormfiles(stormfile) if is_directory else [stormfile]
+    entries = {entry.relative_to(workspace).as_posix() if is_directory else entry.name: entry for entry in paths}
+    return _evaluate_sources(
+        tuple(entries),
+        lambda label: entries[label].read_text(),
+        lambda label: resolve_label(label, paths[0], repo_root=repo_root, workspace=workspace).read_text(),
+        directory=directory,
+        current_repo=current_repo,
+        prelude=prelude,
+    )
+
+
+def evaluate_frozen(
+    entries: tuple[str, ...],
+    sources: Mapping[str, str],
+    current_repo: dict[str, Any] | None,
+) -> Evaluation:
+    """Re-run current authoring against explicit, digest-verified inputs, without checkout access."""
+    if not entries or len(set(entries)) != len(entries):
+        raise StormfileError("invalid authoring entrypoints; rebuild the bundle")
+    return _evaluate_sources(
+        entries,
+        sources.__getitem__,
+        sources.__getitem__,
+        directory=Path("."),
+        current_repo=current_repo,
+        prelude=PRELUDE,
+    )
+
+
+def _evaluate_sources(
+    entries: tuple[str, ...],
+    read_entry: Callable[[str], str],
+    read_import: Callable[[str], str],
+    *,
+    directory: Path,
+    current_repo: dict[str, Any] | None,
+    prelude: str,
+) -> Evaluation:
     modules: dict[str, str] = {}
     frozen: dict[str, Any] = {}
-    flowsets: list[dict[str, Any]] = []
+    applied_deployments: list[dict[str, Any]] = []
     declared: dict[tuple[str, str], Path] = {}
     declarations: dict[str, dict[str, Any]] = {}
+    targets: list[dict[str, Any]] = []
+    deployments: list[dict[str, Any]] = []
+    selected: set[int] = set()
 
-    def no_apply(_flowsets: Any) -> None:
+    def register_deployment(deployment: dict[str, Any]) -> int:
+        index = len(deployments)
+        deployments.append(deployment)
+        return index
+
+    def no_apply(_selection: Any) -> None:
         raise ValueError("apply() belongs in the Stormfile, not in a library it loads")
 
     def declare_param(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -455,32 +587,61 @@ def evaluate(
         declarations[name] = declared
         return declared
 
+    make_module = partial(
+        new_module,
+        prelude=prelude,
+        current_repo=current_repo,
+        declare_param=declare_param,
+        register_target=targets.append,
+        register_deployment=register_deployment,
+    )
+
     def load(label: str) -> Any:
         if label not in frozen:
-            text = resolve_label(label, entries[0], repo_root=repo_root, workspace=workspace).read_text()
+            text = read_import(label)
             modules[label] = text
-            loaded = new_module(no_apply, current_repo=current_repo, declare_param=declare_param)
+            loaded = make_module(no_apply)
             sl.eval(loaded, sl.parse(label, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
             frozen[label] = loaded.freeze()
         return frozen[label]
 
+    current = "def _rule(" in prelude
     loader = sl.FileLoader(load)
     try:
-        for entry in entries:
-            text = entry.read_text()
-            applied = _evaluate_entry(entry, text, loader, current_repo, declare_param)
-            for flowset in applied:
-                names = [("flowset", flowset["name"])] + [("flow target", flow["name"]) for flow in flowset["flows"]]
+        for label in entries:
+            entry, text = Path(label), read_entry(label)
+            applied, chosen = _evaluate_entry(
+                entry, text, loader, make_module, current=current, deployments=deployments
+            )
+            selected.update(chosen)
+            for deployment in applied:
+                names = [("flowset", deployment["name"])] + [
+                    ("flow target", target["name"]) for target in deployment["flows"]
+                ]
                 for kind, name in names:
                     first = declared.setdefault((kind, name), entry)
                     if first != entry:
                         raise StormfileError(f"duplicate {kind} name {name!r} in {first.name} and {entry.name}")
-            label = entry.relative_to(workspace).as_posix() if is_directory else entry.name
             modules.setdefault(label, text)
-            flowsets.extend(applied)
+            applied_deployments.extend(applied)
+        pinned_modules = dict(modules)
+        # Reference discovery may load more declarations. Drain both queues without
+        # persisting modules reached only through unapplied targets or deployments.
+        target_index = deployment_index = 0
+        while target_index < len(targets) or deployment_index < len(deployments):
+            while target_index < len(targets):
+                _validate_references(targets[target_index], loader, current=current)
+                target_index += 1
+            while deployment_index < len(deployments):
+                _validate_references(deployments[deployment_index], loader, current=current)
+                deployment_index += 1
     except sl.StarlarkError as exc:
         raise StormfileError(str(exc)) from exc
-    return Evaluation(flowsets=flowsets, modules=modules, directory=directory, params=declarations)
+    staged = [deployment for index, deployment in enumerate(deployments) if index not in selected]
+    unattached = [target for target in targets if not any(target in deployment["flows"] for deployment in deployments)]
+    return Evaluation(
+        applied_deployments, pinned_modules, directory, declarations, staged, unattached, modules, entries, current_repo
+    )
 
 
 def _kind(value: Any) -> str | None:

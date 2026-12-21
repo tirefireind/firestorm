@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from saved_fixture import build_saved_fixture
 
 from firestorm.bundles.binding import applied_chart
 from firestorm.bundles.execution import PinnedRules
@@ -412,7 +413,7 @@ storm.apply([storm.flowset(name = "local", flows = [watch], triggers = [
 ])])
 """
     )
-    directory = write(build_stormfile(stormfile), tmp_path / "bundle")
+    directory = write(build_saved_fixture(stormfile), tmp_path / "bundle")
     evidence.write_text("def eligible(facts):\n    return False\n")
     bundle = read(directory)
     [flowset] = bundle.manifest["flowsets"]

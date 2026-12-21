@@ -56,7 +56,7 @@ def bind_webhook(target: dict[str, Any], trigger: dict[str, Any], manifest_id: s
     return WebhookBinding(project, forge, name, manifest_id, match[1].removeprefix("1password:"), verify)
 
 
-_HINT_ACTIONS = frozenset({"trigger_watch", "wake_pr_owner"})
+WEBHOOK_HANDOFFS = {action: f"ingress_{action}" for action in ("trigger_watch", "wake_pr_owner")}
 _INGRESS_ACCESS = HostAccess(frozenset({"queue_ingress_hint"}), holds=lambda _: False)
 
 
@@ -78,9 +78,9 @@ def evaluate_webhook_graph(
         raise ValueError("a webhook graph must return one completion and a list of hints")
     for hint in plan["hints"]:
         action = hint.get("action") if isinstance(hint, dict) else None
-        if not isinstance(action, str) or action not in _HINT_ACTIONS:
+        if not isinstance(action, str) or action not in WEBHOOK_HANDOFFS:
             raise ValueError("a webhook graph can return only watch hints")
-        handoff = graph.resolve_handoff(path[-1], action, f"ingress_{action}")
+        handoff = graph.resolve_handoff(path[-1], action, WEBHOOK_HANDOFFS[action])
         if hint.keys() - {"action"} != set(handoff.signature.inputs):
             raise ValueError(f"a webhook graph returned invalid fields for {action}")
     return plan["completion"], plan["hints"]
