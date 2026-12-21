@@ -20,6 +20,7 @@ from firestorm.bundles.personas import ActorProfile
 from firestorm.driver.main import _config, _source_jobs
 from firestorm.store import Store
 from firestorm.watch import commands
+from firestorm.watch import config as watch_config
 from firestorm.watch.config import resolve_credential, validate_source
 from firestorm.workflow import SavedGraph
 
@@ -44,6 +45,8 @@ MENDING = {
 }
 REVIEW = review_graph(review_source(**OPTIONS))
 LEDGER = {**{key: value for key, value in MENDING.items() if not key.startswith("midden")}, "ledger": "l.sinbin"}
+FRONTIER = {"repo": "o/r", "root": "/shared/chit"}
+COORDINATOR = {**OPTIONS, "role": "supervisor", "goal": "Go", "repair": MENDING["repair"]}
 GRAPHS = {
     "review": REVIEW,
     "mend": mend_graph(source_call("flakes", "midden_flake_spans", "Flake spans", MENDING)),
@@ -112,6 +115,90 @@ def test_a_workflow_rejects_invalid_source_declarations() -> None:
     ):
         with pytest.raises(ValueError, match=complaint):
             load(source_text)
+
+
+@pytest.mark.parametrize(
+    ("kind", "options", "roles"),
+    [
+        ("forgejo_pull_requests", OPTIONS, ("critic",)),
+        ("midden_flake_spans", MENDING, ("mender",)),
+        ("sinbin_ledger", LEDGER, ("mender",)),
+        ("chit_frontier", FRONTIER, ()),
+        ("supervisor", COORDINATOR, ("supervisor", "mender")),
+    ],
+)
+def test_source_session_rosters(kind: str, options: dict, roles: tuple[str, ...]) -> None:
+    config = validate_source("src", kind, options)
+    assert config.role == (roles[0] if roles else None)
+    assert config.other_roles == roles[1:]
+    assert config.roles == roles
+    assert config.runner_secrets == {}
+    if roles:
+        secrets = {role: {"RUNNER_KEY": f"runner-{role}"} for role in roles}
+        assert validate_source("src", kind, {**options, "runner_secrets": secrets}).runner_secrets == secrets
+    else:
+        assert not config.agent_token
+        with pytest.raises(ValueError, match=r"^source src: unknown settings \['runner_secrets'\]$"):
+            validate_source("src", kind, {**options, "runner_secrets": {}})
+
+
+@pytest.mark.parametrize(
+    ("kind", "base", "change", "error"),
+    [
+        (
+            "chit_frontier",
+            FRONTIER,
+            {"role": None, "runner_secrets": {}},
+            "a chit_frontier source starts no agent, so it names no role",
+        ),
+        ("supervisor", COORDINATOR, {"role": None, "runner_secrets": None}, "role is required"),
+        (
+            "supervisor",
+            COORDINATOR,
+            {"role": "mender", "repo": "bad", "runner_secrets": None},
+            "a supervisor source feeds the supervisor role",
+        ),
+        (
+            "supervisor",
+            COORDINATOR,
+            {"credential": "bad", "runner_secrets": None},
+            "credential names where the token is: env:NAME or an op:// reference",
+        ),
+        ("supervisor", COORDINATOR, {"slots": 0, "runner_secrets": None}, "slots must be an integer of at least 1"),
+        (
+            "supervisor",
+            COORDINATOR,
+            {"runner_secrets": {"mender": None, "critic": {}}},
+            "runner_secrets takes only these roles: supervisor, mender",
+        ),
+        (
+            "midden_flake_spans",
+            MENDING,
+            {"agent_credential": False, "runner_secrets": {"mender": {"not-env": "name"}}},
+            "runner_secrets maps environment variable names to provisioned secret names",
+        ),
+    ],
+)
+def test_source_session_errors_keep_their_order(kind: str, base: dict, change: dict, error: str) -> None:
+    with pytest.raises(ValueError) as exc:
+        validate_source("mixed", kind, {**base, **change})
+    assert str(exc.value) == f"source mixed: {error}"
+
+
+def test_source_session_policy_supplies_declared_roster_and_direct_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    roles = ("review-primary", "z-extra", "a-extra")
+    monkeypatch.setattr(watch_config, "source_sessions", lambda kind: {"forgejo_pull_requests": roles}[kind])
+    secrets = {"a-extra": {"RUNNER_KEY": "extra-key"}}
+    config = validate_source("src", "forgejo_pull_requests", {**OPTIONS, "role": roles[0], "runner_secrets": secrets})
+    assert config.role == roles[0]
+    assert config.other_roles == ("z-extra", "a-extra")
+    assert config.roles == roles
+    assert config.runner_secrets == secrets
+
+    args = ("src", OPTIONS["forge"], OPTIONS["repo"], OPTIONS["clone"], OPTIONS["credential"])
+    assert watch_config.WatchConfig(*args).roles == (roles[0],)
+    assert watch_config.WatchConfig(*args, role="critic").role == "critic"
+    assert watch_config.WatchConfig(*args, role=None).role is None
 
 
 def test_a_source_that_opens_branches_names_their_prefix() -> None:
@@ -273,9 +360,8 @@ def test_saved_source_slot_defaults_and_explicit_null() -> None:
         is None
     )
 
-    coordinator = {**OPTIONS, "role": "supervisor", "goal": "Go", "repair": MENDING["repair"]}
-    default = validate_source("head", "supervisor", coordinator)
-    scaled = validate_source("head", "supervisor", {**coordinator, "slots": 3})
+    default = validate_source("head", "supervisor", COORDINATOR)
+    scaled = validate_source("head", "supervisor", {**COORDINATOR, "slots": 3})
     assert (default.slots, default.allocation.tokens) == (1, 1)
     assert (scaled.slots, scaled.allocation.tokens) == (3, 3)
 
