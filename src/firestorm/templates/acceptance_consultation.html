@@ -4,11 +4,13 @@
 {% block main %}
 <section aria-labelledby="acceptance-title">
   <h2 id="acceptance-title">{{ consultation.title }}</h2>
+  {% set attribution = decision and delegated_answer_attribution(decision.answered_by) %}
+  {% if attribution %}<p>Answered by {{ attribution }}</p>{% endif %}
   <p>{{ consultation.question }}</p>
   <p><strong>{{ consultation.decision_needed }}</strong></p>
   <p>{{ consultation.unresolved_reason }}</p>
   {% if clarification %}
-  <p>Owner answer: {{ clarification.answer }}</p>
+  <p>Clarification: {{ clarification.answer }}</p>
   <p>Retry the review explicitly to have the acceptance reviewer use this clarification.</p>
   {% elif consultation.state in ('awaiting_owner', 'discussing') %}
   <form id="acceptance-decision">

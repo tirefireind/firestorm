@@ -70,6 +70,7 @@ from firestorm.plugins.agent import (
     conversation_display,
     conversation_modes,
     conversation_policy,
+    delegated_answer_attribution,
     session_allows,
     session_display,
 )
@@ -440,10 +441,14 @@ class Runtime:
                 decision = json.loads(c["decision"] or "{}")
                 selected = decision.get("selected_option") if state in {"resolved", "applied"} else None
                 message = item["message"]
+                attribution = delegated_answer_attribution(decision.get("answered_by", "director"))
                 if selected:
-                    message = f"Owner answered your question: {selected['label']}.\n{selected['consequence']}" + (
-                        f"\nOwner note: {message}" if message.strip() else ""
+                    speaker = attribution or "Owner"
+                    message = f"{speaker} answered your question: {selected['label']}.\n{selected['consequence']}" + (
+                        f"\n{speaker} note: {message}" if message.strip() else ""
                     )
+                elif decision.get("kind") == "reply" and attribution:
+                    message = f"{attribution} replied to your question:\n{message}"
                 if self.store.acceptance_question(c):
                     message = f"Acceptance question: {c['decision_needed']}\n\n{message}"
                 try:
@@ -821,6 +826,9 @@ class Runtime:
                 self.store.envelopes.link(f"consultation:{cid}", root)
             self.store.q.notify_owner_of_question(id=str(uuid.uuid4()), consultation_id=cid, revision=revision)
             self.store.q.job_needs_owner(job_id=job_id)
+            self.store.wake_parent_consultation(
+                self.store.q, job_id, cid, revision, title.strip(), normalized["decision_needed"], normalized_options,
+            )
         await self.emit(
             session["id"],
             "consultation",
@@ -858,6 +866,7 @@ class Runtime:
             consultation_id=consultation_id,
             expected_revision=expected_revision,
             key=f"ignore:{consultation_id}",
+            answered_by="director",
             ignore=True,
             message=note,
         )
@@ -971,6 +980,7 @@ class Runtime:
             consultation_id=c["id"],
             expected_revision=c["revision"],
             key=key,
+            answered_by="director",
             option_id=option_id,
             message=message,
             attachments=attachments,
@@ -1297,6 +1307,7 @@ _TEMPLATES.globals["app_asset_version"] = hashlib.sha256(
 # What this console is made from: an open page compares it with the version its feed reports, and reloads when the
 # console has changed under it (static/version.js).
 _TEMPLATES.globals["server_version"] = SERVER_VERSION
+_TEMPLATES.globals["delegated_answer_attribution"] = delegated_answer_attribution
 # The livery's stylesheet is served unversioned at /static/tfi.css; without this a browser keeps
 # yesterday's kit (and, say, an unstyled menu button) until its cache gives up.
 _TEMPLATES.globals["livery_css_version"] = hashlib.sha256(
@@ -2950,6 +2961,7 @@ async def consultation_view(request: Request) -> HTMLResponse:
         return render(
             "acceptance_consultation.html",
             consultation=consultation,
+            decision=runtime.store.consultation_decision(consultation["decision"]),
             clarification=runtime.store.acceptance_clarification(consultation["id"], consultation["job_id"]),
             nav=navigation(runtime.store, job_id=consultation["job_id"]),
         )
@@ -2957,6 +2969,7 @@ async def consultation_view(request: Request) -> HTMLResponse:
         return render(
             "mailbox_consultation.html",
             consultation=consultation,
+            decision=runtime.store.consultation_decision(consultation["decision"]),
             nav=navigation(runtime.store, job_id=consultation["job_id"]),
         )
     return RedirectResponse(

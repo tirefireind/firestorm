@@ -45,6 +45,51 @@ ALTER TABLE agent_notification ADD COLUMN dedupe_key TEXT;
 CREATE UNIQUE INDEX unread_agent_notification_dedupe
 ON agent_notification (dedupe_key) WHERE dedupe_key IS NOT NULL AND read_at IS NULL;
 
+-- name: migration_0031_parent_notices#
+-- A running parent may not have a head session yet. Stage by job until there is a
+-- head to use the ordinary agent-wake outbox; that outbox keeps the stable receipt.
+CREATE TABLE parent_notice (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES job (id),
+    message TEXT NOT NULL
+);
+CREATE INDEX parent_notice_job ON parent_notice (job_id);
+
+-- name: insert-parent-notice!
+INSERT OR IGNORE INTO parent_notice (id, job_id, message)
+SELECT :id, id, :message FROM job WHERE id = :parent_job_id AND state = 'running'
+    AND NOT EXISTS (SELECT 1 FROM agent_wake WHERE id = :id);
+
+-- name: pending-parent-notice?
+SELECT 1 AS found FROM parent_notice WHERE job_id = :job_id LIMIT 1;
+
+-- name: materialize-parent-notices!
+INSERT OR IGNORE INTO agent_wake (id, job_id, conversation_id, session_id, wake_key, wake_at, reason, state)
+SELECT n.id, n.job_id, c.id, s.id, n.id, :wake_at, n.message, 'pending'
+FROM parent_notice AS n
+JOIN agent_session AS s ON s.id = (
+    SELECT a.id FROM agent_session AS a
+    WHERE a.job_id = n.job_id AND a.task_ref = 'goal:' || n.job_id
+    ORDER BY (a.status = 'running') DESC, a.rowid DESC LIMIT 1
+)
+LEFT JOIN conversation AS c ON c.job_id = n.job_id
+WHERE n.job_id = :job_id;
+
+-- name: clear-materialized-parent-notices!
+DELETE FROM parent_notice WHERE job_id = :job_id AND id IN (SELECT id FROM agent_wake);
+
+-- name: discard-parent-notices!
+DELETE FROM parent_notice WHERE job_id = :job_id;
+
+-- name: cancel-parent-wakes!
+UPDATE agent_wake SET state = 'cancelled'
+WHERE job_id = :job_id AND state = 'pending' AND id GLOB 'parent-notice:*';
+
+-- name: reject-parent-wake-messages!
+UPDATE session_message SET status = CASE WHEN status = 'queued' THEN 'rejected' ELSE 'cancelling' END
+WHERE status IN ('queued', 'sending', 'uncertain') AND idempotency_key GLOB 'agent-wake:parent-notice:*'
+    AND session_id IN (SELECT id FROM agent_session WHERE job_id = :job_id);
+
 -- name: insert-pr-status-wake!
 INSERT INTO agent_wake (id, job_id, conversation_id, session_id, wake_key, wake_at, reason, state, pr_status)
 SELECT :id, c.job_id, c.id, s.id, :id, :wake_at, :reason, 'pending', :pr_status
@@ -99,12 +144,12 @@ VALUES (:id, :job_id, :conversation_id, :session_id, :wake_key, :wake_at, :reaso
 
 -- name: replace-pending-agent-wake!
 UPDATE agent_wake SET state = 'cancelled'
-WHERE job_id = :job_id AND wake_key = :wake_key AND state = 'pending' AND pr_status IS NULL;
+WHERE job_id = :job_id AND wake_key = :wake_key AND state = 'pending' AND pr_status IS NULL AND id NOT GLOB 'parent-notice:*';
 
 -- name: cancel-agent-wake!
 -- Prefer an exact ID (including a retired ID) over an identically named key.
 UPDATE agent_wake SET state = 'cancelled'
-WHERE job_id = :job_id AND state = 'pending' AND pr_status IS NULL AND id = COALESCE(
+WHERE job_id = :job_id AND state = 'pending' AND pr_status IS NULL AND id NOT GLOB 'parent-notice:*' AND id = COALESCE(
     (SELECT id FROM agent_wake WHERE job_id = :job_id AND id = :key),
     (SELECT id FROM agent_wake WHERE job_id = :job_id AND wake_key = :key AND state = 'pending')
 );

@@ -443,7 +443,7 @@ VALUES (:id, :consultation_id, :revision, 'owner', 'in_app', 'ready');
 -- name: job-needs-owner!
 -- A question never wakes a storm that is paused, stopped, done or archived.
 UPDATE job SET state = 'needs_owner', updated_at = CURRENT_TIMESTAMP
-WHERE id = :job_id AND state NOT IN ('paused', 'stopped', 'done', 'archived');
+WHERE id = :job_id AND state NOT IN ('paused', 'stopped', 'done', 'archived', 'cancelled', 'failed');
 
 -- name: overdue-owner-questions
 -- Acceptance and review-repair decisions block a PR until the owner responds, not until a timer fires.
@@ -600,9 +600,28 @@ WHERE
 INSERT OR IGNORE INTO artifact (id, session_id, name, mime_type, size, sha256, path)
 VALUES (:id, :session_id, :name, :mime_type, :size, :sha256, :path);
 
+-- name: unsettled-job-discussions
+-- An unclaimed acceptance note can wait for the next goal session after reopen.
+SELECT * FROM consultation
+WHERE job_id = :job_id AND (
+    state IN ('delivering', 'discussing')
+    OR (state = 'response_queued' AND json_extract(evidence_refs, '$[2]') IS NOT 'firestorm/acceptance')
+);
+
 -- name: list-consultations
-SELECT *
-FROM consultation
-WHERE (:job_id IS NULL OR job_id = :job_id) AND (:state IS NULL OR state = :state)
+-- UNION (not ALL) bounds traversal even if legacy parent data contains a cycle.
+WITH RECURSIVE delegates (id) AS (
+    SELECT id FROM job WHERE parent_job_id = :parent_job_id AND id <> :parent_job_id
+    UNION
+    SELECT j.id FROM job AS j JOIN delegates AS d ON j.parent_job_id = d.id
+    WHERE :subtree AND j.id <> :parent_job_id
+)
+SELECT * FROM consultation
+WHERE (:job_id IS NULL OR job_id = :job_id)
+    AND (:parent_job_id IS NULL OR job_id IN (SELECT id FROM delegates))
+    AND (:allowed_jobs IS NULL OR job_id IN (SELECT value FROM json_each(:allowed_jobs)))
+    AND (:state IS NULL OR state = :state OR (
+        :include_discussing AND :state = 'awaiting_owner' AND state = 'discussing'
+    ))
 ORDER BY rowid DESC
 LIMIT :limit;

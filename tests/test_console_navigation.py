@@ -1152,7 +1152,7 @@ def test_working_refs_and_navigation_activity_summary() -> None:
             {"phase": "idle", "label": "Idle"} if session == "a" else {"phase": "tool", "label": "Running bash"}
         ),
         needs_attention=lambda: [{"job_id": "sv-asks"}],
-        apex_jobs=set,
+        cross_job_authorities=set,
         projects=list,
         conversations=list,
     )
@@ -2226,7 +2226,7 @@ def test_sidebar_breaks_cycles_and_recency_sorts_each_level() -> None:
         jobs=list,
         console_sessions=lambda _owner: [],
         needs_attention=list,
-        apex_jobs=set,
+        cross_job_authorities=set,
         projects=list,
         conversations=lambda: [
             chat("cycle-a", "01", parent="cycle-b"),
@@ -2611,7 +2611,7 @@ def test_sidebar_crowns_apex_sessions_and_flags_primes_left_of_their_names(conso
         store.register_activation(
             activation_id=session, job_id="sv-flagged", role=role, task_ref=f"goal:{session}", tasking=session
         )
-    directors = store.apex_jobs()
+    directors = store.cross_job_authorities()
     assert apex["job_id"] in directors
     assert looking["job_id"] not in directors
     assert spawned["job_id"] not in directors

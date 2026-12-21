@@ -3207,12 +3207,22 @@ def test_approval_is_a_non_author_approval_at_head_and_no_change_request_there(r
     assert approved_at_head(pull(5), forgejo.reviews(5)) is approved
 
 
-def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard(tmp_path: Path):
-    rig = Rig(tmp_path, apex=True)
+@pytest.mark.parametrize("apex", [True, False], ids=["apex", "legacy"])
+def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard(tmp_path: Path, monkeypatch, apex):
+    rig = Rig(tmp_path, apex=apex)
     head = rig.start()
-    rig.ask(head, "spawn_supervisor", name="ledgers", title="Build the ledgers", goal="Build every missing ledger.")
-    rig.tick(60)
-    assert rig.runners.launched[0]["unsandboxed"] is True
+    parent = rig.service.job_id
+    if apex:
+        rig.ask(head, "spawn_supervisor", name="ledgers", title="Build the ledgers", goal="Build every missing ledger.")
+        rig.tick(60)
+        assert rig.runners.launched[0]["unsandboxed"] is True
+    else:
+        # An existing supervised child can predate the cross-job grant on the parent.
+        commands.create_supervisor(
+            rig.web, name="ledgers", title="Build the ledgers", goal="Build every missing ledger.",
+            parent=parent, project=DEFAULT_PROJECT, readable=["/docs/book"],
+        )
+        rig.service.work.records.put_child(parent, "sv-ledgers", "running", NOW)
     child = rig.web.storm_configuration("sv-ledgers")
     assert child["revision"] == 1 and child["options"]["parent"] == "sv-netauth"
     assert "/docs/book" in child["options"]["readable"]  # it reads what its parent reads
@@ -3222,7 +3232,8 @@ def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard
     assert not child_launch.get("unsandboxed")
     child_head = child_launch["activation_id"]
     assert "You answer to the prime sv-netauth" in rig.runners.prompts[child_head]
-    rig.ask(child_head, "finish", summary="All four ledgers exist.")
+    summary = "All four ledgers exist."
+    rig.ask(child_head, "finish", summary=summary)
     rig.tick(80, service=under)
     assert child_head not in rig.runners.summaries  # its runner was stopped
     rig.tick(90, service=under)
@@ -3230,9 +3241,26 @@ def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard
         launch["task_ref"] == "goal:sv-ledgers" and launch["activation_id"] != child_head
         for launch in rig.runners.launched
     )  # a finished head is not restarted
-    rig.settle(head)
-    rig.tick(100)
-    assert "Prime sv-ledgers finished: All four ledgers exist." in rig.told(head)
+    assert rig.web.job("sv-ledgers")["state"] == "done"
+    [child_record] = rig.service.work.records.children(parent)
+    assert (child_record.child, child_record.state) == ("sv-ledgers", "finished")
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = Runtime()
+    with closing(runtime.store.db):
+        for t in (100, 110):
+            rig.settle(head)
+            rig.tick(t)
+            asyncio.run(runtime._deliver_pending_session_messages(head, rig.runners.messenger(head)))
+    notices = [(key, text) for key, text in rig.runners.messages.get(head, []) if summary in text]
+    assert len(notices) == 1, notices
+    [(key, text)] = notices
+    if apex:
+        assert key.startswith("agent-wake:parent-notice:")
+        assert f"Build the ledgers (sv-ledgers) is done. {summary}" in text
+    else:
+        assert key.startswith(f"wake:{parent}:")
+        assert f"Prime sv-ledgers finished: {summary}" in text
 
 
 def _save_session(tmp_path: Path, activation_id: str) -> None:

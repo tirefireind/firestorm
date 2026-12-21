@@ -4,6 +4,8 @@
 {% block main %}
 <section aria-labelledby="incident-title">
   <h2 id="incident-title">{{ consultation.title }}</h2>
+  {% set attribution = decision and delegated_answer_attribution(decision.answered_by) %}
+  {% if attribution %}<p>Answered by {{ attribution }}</p>{% endif %}
   <blockquote class="consultation-body markdown" data-markdown>{{ consultation.question }}</blockquote>
   <p>{{ consultation.understanding }}</p>
   <p>State: <strong>{{ consultation.state }}</strong></p>

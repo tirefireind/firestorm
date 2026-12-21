@@ -603,9 +603,9 @@ class ReviewRepairs:
     ) -> str | None:
         config, web = self.watch.config, self.service.web_store
         if now is not None and (pr.merged or pr.state != "open") and pr.base_repo == config.repo:
+            if web.observe_owned_pr(config.repo_key, pr, watch_id=None if config.dry_run else config.id, now=now):
+                commands.wake_dispatcher(self.service.instance_root)
             if owner := web.q.pr_owner(repo=config.repo_key, pr_number=pr.number):
-                if web.observe_owned_pr(config.repo_key, pr, watch_id=None if config.dry_run else config.id, now=now):
-                    commands.wake_dispatcher(self.service.instance_root)
                 return owner.owner_job_id
         return self.watch.cases.observe_pr_owner(web, config.repo_key, config.repo, pr, discover=discover)
 

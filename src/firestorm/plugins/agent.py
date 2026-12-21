@@ -40,6 +40,7 @@ def _load_host_policy() -> dict[str, Any]:
 
 
 _HOST = _load_host_policy()
+DELEGATED_ANSWER_NAMESPACE = _HOST["consultation_author"]["namespace"]
 
 PROFILES = MappingProxyType(
     {
@@ -56,6 +57,20 @@ PROFILES = MappingProxyType(
         for key, value in _HOST["profiles"].items()
     }
 )
+
+
+def delegated_answer_principal(job_id: str) -> str:
+    return f"{DELEGATED_ANSWER_NAMESPACE}:{job_id}"
+
+
+def delegated_answer_job(principal: str) -> str | None:
+    namespace, _, job_id = principal.partition(":")
+    return job_id if namespace == DELEGATED_ANSWER_NAMESPACE and job_id else None
+
+
+def delegated_answer_attribution(principal: str) -> str | None:
+    job_id = delegated_answer_job(principal)
+    return f"{_HOST['consultation_author']['label']} ({job_id})" if job_id else None
 
 
 def admitted_session_classes(surface: str) -> tuple[str, ...]:

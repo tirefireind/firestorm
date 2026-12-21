@@ -254,6 +254,9 @@ INSERT INTO pr_repair_dispatch (repo, pr_number, publication, attempt_key)
 VALUES (:repo, :pr_number, :publication, COALESCE(:retry_of, ''))
 ON CONFLICT DO NOTHING;
 
+-- name: open-pr-repair-circuit-numbers
+SELECT pr_number FROM pr_repair_circuit WHERE repo = :repo AND consultation_id IS NOT NULL;
+
 -- name: pr-repair-circuit?
 SELECT * FROM pr_repair_circuit WHERE repo = :repo AND pr_number = :pr_number;
 
@@ -265,6 +268,11 @@ INSERT INTO pr_repair_circuit (repo, pr_number, consultation_id, repair)
 VALUES (:repo, :pr_number, :consultation_id, :repair)
 ON CONFLICT (repo, pr_number) DO UPDATE SET consultation_id = excluded.consultation_id, repair = excluded.repair
 WHERE pr_repair_circuit.consultation_id IS NULL;
+
+-- name: clear-pr-repair-circuit!
+-- Reopening can trip a fresh circuit; retain the already granted round budget.
+UPDATE pr_repair_circuit SET consultation_id = NULL, repair = NULL
+WHERE repo = :repo AND pr_number = :pr_number;
 
 -- name: extend-pr-repair-circuit!
 UPDATE pr_repair_circuit SET extra_rounds = extra_rounds + :extra_rounds, consultation_id = NULL

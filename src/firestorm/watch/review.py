@@ -1969,7 +1969,10 @@ class Reviewing(ReplayObservations):
         pending = topics.pending_pr_merges(config.forgejo_url, config.repo)
         closed = {}
         owned = {row.pr_number for row in self.service.web_store.q.open_owned_prs(repo=config.repo_key)}
-        for number in sorted((previous | pending | owned | hinted_pulls) - opened.keys()):
+        circuits = {
+            row.pr_number for row in self.service.web_store.q.open_pr_repair_circuit_numbers(repo=config.repo_key)
+        }
+        for number in sorted((previous | pending | owned | circuits | hinted_pulls) - opened.keys()):
             try:
                 pr = self.forgejo.pull(number)
             except ForgejoError as exc:

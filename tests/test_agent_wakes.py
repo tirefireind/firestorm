@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from starlette.testclient import TestClient
@@ -20,6 +22,7 @@ from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.journal import EventJournal
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
+from firestorm.watch.supervise import Supervising
 
 JOB = "conv-test"
 ORIGIN = "activation-head"
@@ -27,7 +30,7 @@ NOW = datetime(2030, 1, 2, 12, tzinfo=UTC)
 EMPTY = {"running_children": [], "pending_timers": [], "pending_consultations": [], "auto_wakes": []}
 
 
-def open_conversation(store, job, *, mode="summit", started_by=None, parent_job_id=None):
+def open_conversation(store, job, *, mode="summit", started_by=None, parent_job_id=None, apex=False):
     title = f"Conversation {job}"
     options = commands._supervisor_options(
         job_id=job,
@@ -35,6 +38,7 @@ def open_conversation(store, job, *, mode="summit", started_by=None, parent_job_
         goal="Do work",
         project={"name": "owner/repo", "forge": "https://forge.test"},
     )
+    options["apex"] = apex
     store.register_conversation_config(
         job, title, mode, options=options, defaults={}, started_by=started_by, parent_job_id=parent_job_id,
     )
@@ -933,3 +937,234 @@ def test_review_repair_watches_in_conversation_waits(rig):
             )
     [item] = client.get(f"/api/conversations/{job}/wakes").json()["auto_wakes"]
     assert item["kind"] == "review_repair" and item["url"].endswith("/pulls/12")
+
+
+QUESTION = {
+    "decision_needed": "Choose a validation scope.",
+    "options": [
+        {"id": "all", "label": "Validate all", "consequence": "Check both patches.", "recommended": True},
+        {"id": "one", "label": "Validate one", "consequence": "Leave the second unchecked."},
+    ],
+}
+
+
+def ask_scope(runtime, job=JOB, sid=ORIGIN, **kwargs):
+    return asyncio.run(runtime.question(
+        job, "Validation scope", "Is the second check needed?", session_id=sid, details=QUESTION, **kwargs,
+    ))
+
+
+@pytest.mark.parametrize("author", ["director", "apex:conv-parent", "legacy"])
+def test_consultation_author_is_not_interchangeable_at_director_gate(rig, author):
+    runtime, client, _ = rig
+    store = runtime.store
+    cid = ask_scope(runtime)
+    answers = {"expected_revision": 1, "option_id": "all", "message": "Check everything", "idempotency_key": "answer"}
+    if author == "director":
+        response = client.post(f"/api/consultations/{cid}/reply", json=answers)
+        assert response.status_code == 200, response.text
+    else:
+        store.answer_consultation_durable(
+            job_id=JOB, consultation_id=cid, expected_revision=1, key="answer", option_id="all",
+            answered_by=author if author != "legacy" else "director",
+        )
+    question = store.consultation_detail(cid)
+    if author == "legacy":
+        decision = question["decision"]
+        del decision["answered_by"]
+        store.q.decide_consultation(id=cid, state="applied", decision=json.dumps(decision), decision_revision=1)
+        store.db.commit()
+        assert store.consultation_detail(cid)["decision"]["answered_by"] == "director"
+    else:
+        assert question["decision"]["answered_by"] == author
+        assert json.loads(question["messages"][-1]["body"])["answered_by"] == author
+        assert question["messages"][-1]["role"] == ("owner" if author == "director" else "apex")
+        [event] = [e for e in store.events(ORIGIN) if e.get("answered_by") == author]
+        assert event["consultation_id"] == cid
+        [display] = [e for e in store.console_events_after(ORIGIN, event["seq"] - 1) if e["seq"] == event["seq"]]
+        assert display["answer_attribution"] == ("Apex (conv-parent)" if author.startswith("apex:") else None)
+
+    gate = SimpleNamespace(service=SimpleNamespace(web_store=store), config=SimpleNamespace(id=JOB))
+    assert bool(Supervising._owner_answered_consultation(gate, cid)) == (not author.startswith("apex:"))
+
+
+def discuss_scope(runtime):
+    cid = ask_scope(runtime)
+    store = runtime.store
+    store.answer_consultation_durable(
+        job_id=JOB, consultation_id=cid, expected_revision=1, key="discussion", message="What evidence do you have?",
+    )
+    assert store.claim_consultation_reply(ORIGIN, "discussion")
+    assert store.finish_consultation_reply(ORIGIN, "discussion", "accepted")
+    assert store.consultation_by_id(cid)["state"] == "discussing"
+    return cid
+
+
+@pytest.mark.parametrize("ignore", [False, True])
+def test_apex_cannot_override_director_discussion(rig, ignore):
+    runtime, _, _ = rig
+    store = runtime.store
+    cid = discuss_scope(runtime)
+    args = dict(job_id=JOB, consultation_id=cid, expected_revision=1, key="apex-answer", answered_by="apex:parent")
+    before = store.consultation_detail(cid)
+    with pytest.raises(ValueError, match="active discussion with the director"):
+        store.answer_consultation_durable(**args, ignore=ignore, option_id=None if ignore else "all")
+    assert store.consultation_detail(cid) == before
+    # An already terminated legacy job can still carry an unretired discussion.
+    store.q.set_job_state(job_id=JOB, state="stopped")
+    store.db.commit()
+    assert store.answer_consultation_durable(**args, ignore=True)["state"] == "ignored"
+    assert store.q.reply(idempotency_key=f"ignore:{cid}") is None
+
+
+@pytest.mark.parametrize("state", ["done", "stopped", "cancelled"])
+def test_job_termination_retires_discussion(rig, state):
+    runtime, _, _ = rig
+    store = runtime.store
+    cid = discuss_scope(runtime)
+    store.set_job_state(JOB, state)
+    question = store.consultation_detail(cid)
+    assert question["state"] == "superseded"
+    assert question["messages"][-1]["role"] == "owner"
+    assert not store.has_open_consultation_for_session(ORIGIN)
+    assert not store.unread_question_notification(cid, 1)
+    assert store.q.reply(idempotency_key="discussion").status == "accepted"
+
+
+@pytest.mark.parametrize("state", ["done", "stopped", "cancelled"])
+@pytest.mark.parametrize("claimed", [False, True], ids=["queued", "in-flight"])
+def test_job_termination_fences_pending_discussion_reply(rig, state, claimed):
+    runtime, _, _ = rig
+    store = runtime.store
+    cid = ask_scope(runtime)
+    store.answer_consultation_durable(
+        job_id=JOB, consultation_id=cid, expected_revision=1, key="discussion", message="What evidence do you have?",
+    )
+    if claimed:
+        assert store.claim_consultation_reply(ORIGIN, "discussion")["state"] == "delivering"
+    before = store.consultation_detail(cid)
+
+    store.set_job_state(JOB, state)
+    if claimed:
+        assert not store.finish_consultation_reply(ORIGIN, "discussion", "accepted")
+    else:
+        assert store.claim_consultation_reply(ORIGIN, "discussion") is None
+
+    question = store.consultation_detail(cid)
+    assert question["state"] == "superseded"
+    assert question["decision"] == before["decision"]
+    assert question["messages"] == before["messages"]
+    assert store.q.reply(idempotency_key="discussion").status == "cancelled"
+    assert not store.list_consultations(job_id=JOB, include_discussing=True)
+
+
+def test_parent_apex_gets_parallel_notices_once_even_before_head_exists(rig):
+    runtime, _, path = rig
+    store = runtime.store
+    parent, child, sid = "parent", "delegate", "delegate-head"
+    open_conversation(store, parent, apex=True)
+    open_conversation(store, child, mode="implementer", parent_job_id=parent)
+    register_head(store, sid, child)
+    cid = ask_scope(runtime, child, sid, idempotency_key="ask")
+    assert store.unread_question_notification(cid, 1)
+    assert store.consultation_by_id(cid)["state"] == "awaiting_owner"
+    assert ask_scope(runtime, child, sid, idempotency_key="ask") == cid
+    assert store.fire_due_agent_wakes(parent, NOW) == (0, False)  # Head not admitted yet.
+
+    assert ask_scope(runtime, child, sid, idempotency_key="revise", consultation_id=cid, expected_revision=1) == cid
+    assert store.unread_question_notification(cid, 2)
+    assert not store.unread_question_notification(cid, 1)
+    alert = store.post_agent_notification(sid, "alert", "CI down", "Runner offline", action_needed="Restart runner.", dedupe_key="ci")
+    assert store.post_agent_notification(sid, "alert", "CI down", "Runner offline", dedupe_key="ci") == alert
+    assert store.post_agent_notification(sid, "another", "CI down", "Runner offline", dedupe_key="ci")["deduped"]
+    system_id = "system-circuit"
+    with store.q.transaction(mode="IMMEDIATE") as tx:
+        details = {key: store.consultation_by_id(cid)[key] for key in (
+            "title", "question", "decision_needed", "understanding", "options", "unresolved_reason", "evidence_refs",
+            "blocked_scope", "independent_work", "affected_assignments",
+        )}
+        store._open_system_consultation(tx, system_id, child, sid, details)
+    assert store.unread_question_notification(system_id, 1)
+    store.set_job_state(child, "failed", summary="Admission could not start.")
+    store.set_job_state(child, "failed")  # Reobserving the same state isn't another transition.
+
+    dispatch = Store(path)
+    with closing(dispatch.db):
+        register_head(dispatch, "parent-head", parent)
+        assert dispatch.fire_due_agent_wakes(parent, NOW) == (5, False)
+        assert dispatch.fire_due_agent_wakes(parent, NOW) == (0, False)
+        assert not dispatch.pending_session_messages(sid)
+    send = AsyncMock(return_value={"status": "accepted"})
+    runner = SimpleNamespace(send_notice=send, initial_status=AsyncMock(return_value={"status": "accepted"}))
+    for _ in range(2):
+        asyncio.run(runtime._deliver_pending_session_messages("parent-head", runner))
+    calls = [call.args for call in send.await_args_list]
+    assert len({key for key, _ in calls}) == len(calls) == 5
+    assert all(key.startswith("agent-wake:parent-notice:") and child in text for key, text in calls)
+    messages = [text for _, text in calls]
+    assert sum(cid in text and "Validate all" in text for text in messages) == 2
+    assert any(system_id in text and "Choose a validation scope" in text for text in messages)
+    assert any(alert["notification_id"] in text and "Restart runner." in text for text in messages)
+    assert any("failed. Admission could not start." in text for text in messages)
+
+
+def test_parent_wake_is_fail_open_and_requires_running_apex(rig, monkeypatch):
+    runtime, _, _ = rig
+    store = runtime.store
+    open_conversation(store, "parent", apex=True)
+    open_conversation(store, "delegate", mode="implementer", parent_job_id="parent")
+    register_head(store, "delegate-head", "delegate")
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store.q), "insert_parent_notice", Mock(side_effect=sqlite3.OperationalError("outbox unavailable")))
+        cid = ask_scope(runtime, "delegate", "delegate-head")
+    assert store.unread_question_notification(cid, 1)
+    assert store.consultation_by_id(cid)["state"] == "awaiting_owner"
+    store.set_job_state("parent", "paused")
+    store.post_agent_notification("delegate-head", "notify", "Test notice", "No parent wake while paused.")
+    store.set_job_state("parent", "running")
+    # A malformed self edge and a non-Apex parent cannot receive child wakes either.
+    store.q.set_job_parent(job_id="parent", parent_job_id="parent")
+    store.db.commit()
+    register_head(store, "parent-head", "parent")
+    ask_scope(runtime, "parent", "parent-head")
+    open_conversation(store, "grandchild", mode="implementer", parent_job_id="delegate")
+    register_head(store, "grandchild-head", "grandchild")
+    ask_scope(runtime, "grandchild", "grandchild-head")
+    assert not store.q.pending_parent_notice(job_id="delegate")
+    assert not store.q.pending_parent_notice(job_id="parent")
+
+
+def test_agent_look_lists_delegate_consultations_by_depth_and_state(rig):
+    runtime, client, _ = rig
+    store = runtime.store
+    root = "apex-root"
+    open_conversation(store, root, apex=True)
+    register_head(store, "apex-head", root)
+    token = runtime.runner_root / "apex-head" / "activation.token"
+    token.parent.mkdir()
+    token.write_text("activation-secret")
+    for job, parent in (("direct", root), ("nested", "direct"), ("other", None)):
+        open_conversation(store, job, mode="implementer", parent_job_id=parent)
+        register_head(store, f"{job}-head", job)
+    direct = ask_scope(runtime, "direct", "direct-head")
+    nested = ask_scope(runtime, "nested", "nested-head")
+    ask_scope(runtime, "other", "other-head")
+    store.answer_consultation_durable(
+        job_id="nested", consultation_id=nested, expected_revision=1, key="nested-reply", message="Explain the risk.",
+    )
+    assert store.claim_consultation_reply("nested-head", "nested-reply")
+    assert store.finish_consultation_reply("nested-head", "nested-reply", "accepted")
+
+    def look(**args):
+        response = client.post("/api/agent/look", json={
+            "activation_id": "apex-head", "what": "consultations", "arguments": {"parent_job_id": root, **args},
+        })
+        assert response.status_code == 200, response.text
+        return {c["id"] for c in response.json()["result"]}
+
+    assert look() == {direct}
+    assert look(subtree=True) == {direct}
+    assert look(include_discussing=True) == {direct}
+    assert look(subtree=True, include_discussing=True) == {direct, nested}
+    assert look(subtree=True, state="discussing") == {nested}
+    assert look(subtree=True, limit=1) == {direct}  # State and scope are evaluated before LIMIT.

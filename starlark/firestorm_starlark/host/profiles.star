@@ -381,6 +381,8 @@ _fallback_actors = {
 def host_policy():
     return {
         "model_tiers": ["classical", "fast", "workhorse", "apex"],
+        # The namespace is a persisted principal, not a grant or a display label.
+        "consultation_author": {"namespace": "apex", "label": "Apex"},
         # Display metadata for persisted sessions and conversations. These entries
         # do not define capabilities; even historical classes with no profile can appear here.
         "console": {
