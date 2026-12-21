@@ -40,6 +40,7 @@ from firestorm.envelopes import command_cause
 from firestorm.pi_jsonl import fork_cutoff_digest, fork_message_fingerprint
 from firestorm.pi_session_import import parse_pi_session
 from firestorm.plugins.agent import (
+    ASSIGNMENT_POLICY,
     CONTROL_ACTIONS,
     CONVERSATION_COMMON_ACTIONS,
     DEFAULT_CONVERSATION_MODE,
@@ -193,16 +194,6 @@ def conversation_can_finish(store: Any, conversation: dict[str, Any]) -> bool:
     return conversation_policy(conversation["mode"]).standalone_finish or bool(
         (store.conversation_configuration(conversation["job_id"]) or {}).get("bounded")
     )
-
-
-def assignment_bucket(action: str, payload: dict[str, Any]) -> str | None:
-    if action == "spawn_task":
-        if "incident_key" in payload:
-            return None  # The dispatcher first checks whether this assignment already exists.
-        return "finisher" if "pr" in payload else "implementer"
-    if action == "spawn_supervisor":
-        return "supervisor"
-    return None
 
 
 def job_template(store: Any, job_id: str) -> str | None:
@@ -408,7 +399,7 @@ def _reserve_assignment(store: Any, dispatch_path: Path | None, job_id: str, buc
     pending = store.wq.job_assignment_reservations(job_id=job_id).fetchall()
     usage = read_supervisor_usage(dispatch_path, job_id)
     for row in pending:
-        if reserved := assignment_bucket(row.action, json.loads(row.payload)):
+        if reserved := ASSIGNMENT_POLICY.reservation_bucket(row.action, json.loads(row.payload)):
             usage[reserved] += 1
     reason = config.allocation.hold_reason(bucket, usage)
     if reason:
@@ -518,7 +509,7 @@ def _queue(
             return {"command_id": command_id, "duplicate": True}
         if store.conversation_closed(job_id):
             raise ValueError("this conversation is closed")
-        bucket = assignment_bucket(action, payload)
+        bucket = ASSIGNMENT_POLICY.reservation_bucket(action, payload)
         if bucket is not None:
             _reserve_assignment(store, dispatch_path, job_id, bucket)
         root = store.envelopes.active_root(activation_id)

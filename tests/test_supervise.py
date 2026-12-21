@@ -26,7 +26,7 @@ from firestorm import app as app_module
 from firestorm import storms
 from firestorm.app import Runtime
 from firestorm.bundles.follow import AMBIENT, FOLLOW, SupervisorFollow
-from firestorm.bundles.manifest import build_stormfile, digest, install, read
+from firestorm.bundles.manifest import Bundle, build_stormfile, digest, install, read
 from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.runtime import RuleRuntime
 from firestorm.driver.main import _config
@@ -39,7 +39,7 @@ from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
-from firestorm.watch import commands
+from firestorm.watch import commands, supervise
 from firestorm.watch.config import TEXT_ONLY_MODE
 from firestorm.watch.lifecycle import collect_worktrees
 from firestorm.watch.scheduler import Scheduler
@@ -3488,6 +3488,98 @@ def test_assignment_tokens_reserve_room_for_finishing_and_bound_child_supervisor
     rig.tick(30)
     assert "4/4 assignment tokens in use" in rig.told(head)
     assert "Finish existing work first" in rig.told(head)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("beneficiary, recipient", [("pull_takeover", "a finisher"), ("child_coordinator", "a prime")])
+def test_allocation_wake_names_the_installed_last_token_recipient(tmp_path, monkeypatch, pinned, beneficiary, recipient):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(5)
+    work = rig.service.work
+    policy = agent.AssignmentPolicy.load(agent._load_host_policy()["assignment"] | {"last_token": beneficiary})
+    monkeypatch.setattr(agent, "ASSIGNMENT_POLICY", policy)
+    monkeypatch.setattr(supervise, "ASSIGNMENT_POLICY", policy)
+    limits = policy.default_limits(2)
+    config = replace(work.config, allocation=agent.AssignmentAllocation(2, limits))
+    bundle = None
+    if pinned:
+        old = (
+            '{% if kind == "allocation" %}Pinned allocation.'
+            "{% if reserved %} The pool reserves one token for a finisher.{% endif %}\n"
+            "Pinned advice.{% endif %}"
+        )
+        key = digest(old)
+        bundle = Bundle(manifest={"prompt_fragments": {"prime_wake": key}}, layers={key: old})
+    rig.service.bound = replace(rig.service.bound, config=config, bundle=bundle)
+    work.records.add_task(config.id, title="First", brief="b", base=WORKING, now=NOW)
+    framing = "Pinned allocation." if pinned else "1/2 assignment tokens in use"
+    advice = "Pinned advice." if pinned else "Finish existing work first."
+    notice = f"The pool reserves one token for {recipient}."
+    guidance = work._allocation_guidance()
+    assert framing in guidance and advice in guidance
+    assert notice in guidance
+    assert guidance.count("The pool reserves one token") == 1
+    work._require_token(policy.last_token.key)
+    other = policy.task_bucket(has_pr=True) if beneficiary == "child_coordinator" else policy.child_bucket
+    with pytest.raises(ValueError, match=f"the last free token is reserved for {recipient}"):
+        work._require_token(other)
+
+    # Deliver the changed allocation first; the next receipt wakes the head with
+    # unchanged usage, so the reminder must come from the current-state summary.
+    rig.settle(head)
+    rig.ask(head, "create_branch", branch="trunk")
+    rig.tick(10)
+    assert advice in rig.runners.messages[head][-1][1]
+    count = len(rig.runners.messages[head])
+    rig.settle(head)
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(20)
+    assert len(rig.runners.messages[head]) == count + 1
+    changes, present = rig.runners.messages[head][-1][1].split("What stands now:\n", 1)
+    assert "already exists" in changes and framing not in changes
+    summary = present.splitlines()[0]
+    assert framing in summary and notice in summary
+    assert advice not in present
+
+
+def test_incident_takeover_bypasses_enqueue_but_honors_claimed_assignments(tmp_path: Path):
+    rig = Rig(tmp_path, apex=True)
+    head = rig.start()
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(10)
+    work, job = rig.service.work, rig.service.job_id
+    repo = rig.service.config.repo
+    rig.forgejo.pulls[1620] = pull(
+        1620, head_ref="arrdem/existing", base_ref=WORKING, head_repo=repo, base_repo=repo, author="claude",
+    )
+    task = {"title": "Repair", "brief": "Fix the failing check.", "base": WORKING}
+    for _ in range(3):
+        rig.ask(head, "spawn_task", **task)
+    rig.ask(head, "spawn_task", **task, pr=1620)
+
+    # The broker sees full capacity both before the dispatcher takes the commands
+    # and while their effects are in flight.
+    for claim in (False, True):
+        if claim:
+            claimed = commands.take(rig.web, job)
+            assert len(claimed) == 4
+        with pytest.raises(ValueError, match="refused before queueing: no finisher token"):
+            rig.ask(head, "spawn_task", **task, pr=1620)
+    incident = task | {"pr": 1620, "incident_key": "check", "repair_path": "check.sh"}
+    rig.ask(head, "spawn_task", **incident)
+    with pytest.raises(ValueError, match="no finisher token"):
+        asyncio.run(work._carry_out("spawn_task", incident, NOW))
+
+    # Once the original takeover claim is released, the incident takes the last
+    # token. Subsequent requests deduplicate even though all capacity is spoken for.
+    [takeover] = [command for command in claimed if command["payload"].get("pr") == 1620]
+    commands.settle(rig.web, takeover["id"])
+    asyncio.run(work._carry_out("spawn_task", incident, NOW))
+    duplicate = asyncio.run(work._carry_out("spawn_task", incident, NOW))
+    assert "task 1 already owns this incident" in duplicate
+    assert len(work.records.tasks(job)) == 1
 
 
 def test_workflow_provisions_only_the_secrets_declared_for_a_role(tmp_path: Path):

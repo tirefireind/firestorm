@@ -14,6 +14,7 @@ from typing import Any
 
 from firestorm import storms
 from firestorm.bundles.personas import SEARCH
+from firestorm.plugins.agent import ASSIGNMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError
 from firestorm.runtime.suspension import suspension_clock
@@ -135,7 +136,7 @@ class SpareSearches:
 
     def _can_borrow(self) -> bool:
         try:
-            self.work._require_token("implementer", after_reservations=True)
+            self.work._require_token(ASSIGNMENT_POLICY.task_bucket(), after_reservations=True)
             return True
         except ValueError:
             return False

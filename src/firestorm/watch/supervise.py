@@ -52,7 +52,7 @@ from firestorm.burndown_list import sync as sync_burndown_list
 from firestorm.envelopes import activation_dispatch, command_cause, input_cause, job_cause, pull_cause
 from firestorm.flows.ledgers import LedgerError
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
-from firestorm.plugins.agent import conversation_policy
+from firestorm.plugins.agent import ASSIGNMENT_POLICY, AssignmentAllocation, conversation_policy
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
 from firestorm.plugins.midden import Span
@@ -61,7 +61,7 @@ from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.topics import TopicStore
 from firestorm.trackers.tattle import TattleError
 from firestorm.watch import commands, cross_storm
-from firestorm.watch.config import SUPERVISOR_BUCKETS, SupervisorAllocation, WatchConfig, bucket_name
+from firestorm.watch.config import WatchConfig
 from firestorm.watch.duty_records import observe_decision
 from firestorm.watch.incidents import ExternalIncidents
 from firestorm.watch.investigator import Investigators
@@ -810,7 +810,7 @@ class Supervising:
 
     def _has_free_implementer_capacity(self) -> bool:
         try:
-            self._require_token("implementer", after_reservations=True)
+            self._require_token(ASSIGNMENT_POLICY.task_bucket(), after_reservations=True)
             return len(self.tasks.running()) < self.config.slots
         except ValueError:
             return False
@@ -980,7 +980,7 @@ class Supervising:
         turn for it, the head's grade and focus, and the plan's frontier."""
         return "\n".join(
             [
-                self._allocation_guidance().splitlines()[0],
+                self._allocation_guidance(compact=True),
                 f"Minions attached: {', '.join(self.config.minions) or 'none'}; the review watch serves every prime.",
                 *self._goal_loop_lines(),
                 *self._task_lines(titles=False),
@@ -2325,7 +2325,7 @@ class Supervising:
         return f"exempted {len(rows)} row(s) on {name} ({ref}) under consultation {consultation_id}"
 
     @property
-    def allocation(self) -> SupervisorAllocation:
+    def allocation(self) -> AssignmentAllocation:
         allocation = self.config.allocation
         assert allocation is not None
         return allocation
@@ -2337,25 +2337,34 @@ class Supervising:
         )
         usage = self.service.store.supervisor_usage(job)
         for row in reservations:
-            if reserved := commands.assignment_bucket(row.action, json.loads(row.payload)):
+            if reserved := ASSIGNMENT_POLICY.reservation_bucket(row.action, json.loads(row.payload)):
                 usage[reserved] += 1
         reason = self.allocation.hold_reason(bucket, usage)
         if reason:
             raise ValueError(reason)
 
-    def _allocation_guidance(self) -> str:
+    def _allocation_guidance(self, *, compact: bool = False) -> str:
         allocation = self.allocation
         usage = self.service.store.supervisor_usage(self.config.id)
         buckets = ", ".join(
-            f"{bucket_name(role)} {usage[role]}/{allocation.limits[role]}" for role in SUPERVISOR_BUCKETS
+            f"{ASSIGNMENT_POLICY.label(bucket)} {usage[bucket]}/{allocation.limits[bucket]}"
+            for bucket in ASSIGNMENT_POLICY.keys
         )
-        return self._wake_text(
+        summary, separator, advice = self._wake_text(
             "allocation",
             used=sum(usage.values()),
             capacity=allocation.tokens,
             buckets=buckets,
-            reserved=allocation.reserves_finisher(usage),
-        )
+            # Older pinned fragments use this boolean to assert a fixed beneficiary.
+            # Keep their framing, but let installed policy speak for the reservation.
+            reserved=False,
+        ).partition("\n")
+        # The first line of the shipped or pinned fragment is its compact framing.
+        # Include the policy-owned reminder in that summary, not just the full advice.
+        if allocation.reserves_last_token(usage):
+            notice = f"The pool reserves one token for {ASSIGNMENT_POLICY.last_token_recipient}."
+            summary = f"{summary} {notice}" if summary else notice
+        return summary if compact else summary + separator + advice
 
     # -- what the head asked for -------------------------------------------------
 
@@ -2519,7 +2528,9 @@ class Supervising:
             if identity and (task := self.incidents.active_assignment(identity)):
                 return f"task {task.task} already owns this incident for #{handed}"
             existing = None
-            self._require_token("finisher" if handed is not None else "implementer", after_reservations=bool(identity))
+            self._require_token(
+                ASSIGNMENT_POLICY.task_bucket(has_pr=handed is not None), after_reservations=bool(identity)
+            )
             if handed is not None:
                 pr = self.forgejo.pull(handed)
                 if legacy_refresh_branch(pr.head_ref):
@@ -2712,7 +2723,7 @@ class Supervising:
                 + "; its branch and commits stay on the forge"
             )
         if action == "spawn_supervisor":
-            self._require_token("supervisor")
+            self._require_token(ASSIGNMENT_POLICY.child_bucket)
             # A child works on part of its parent's plan: it reads that plan and the parent's checkout too.
             readable = payload.get("readable") or [str(path) for path in config.readable_paths]
             readable = list(

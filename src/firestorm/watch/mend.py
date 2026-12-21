@@ -471,7 +471,7 @@ class Mending:
             )
             if decision.dispatch:
                 ready.append((span, decision, observations[-1]))
-        # Autonomous repair sources cap open pull requests. SupervisorAllocation
+        # Autonomous repair sources cap open pull requests. AssignmentAllocation
         # admits supervisor tasks before this sweep, using its own assignment tokens.
         limit = policy.max_open_pull_requests
         if config.kind != SUPERVISE and limit is not None and len(opened) >= limit:

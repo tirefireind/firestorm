@@ -6,6 +6,7 @@ import json
 from datetime import datetime
 from typing import Any
 
+from firestorm.plugins.agent import ASSIGNMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError
 
 
@@ -113,7 +114,7 @@ class ExternalIncidents:
             if row.task is not None or row.repair_repo != config.repo or row.repair_base not in own:
                 continue
             try:
-                work._require_token("implementer", after_reservations=True)
+                work._require_token(ASSIGNMENT_POLICY.task_bucket(), after_reservations=True)
                 if not work.forgejo.branch_head(row.repair_base):
                     continue
             except (ForgejoError, ValueError):

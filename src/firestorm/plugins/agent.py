@@ -1,6 +1,9 @@
 """Host-owned agent capabilities. A bundle's role, name and label are not grants."""
 
+from __future__ import annotations
+
 import json
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib.resources import files
@@ -13,6 +16,7 @@ import starlark as sl
 from firestorm.bundles import params
 from firestorm.chat_models import PARAMETER_BOUNDS
 from firestorm.plugins.protocol import Effect, EffectSignature, NativePlugin
+from firestorm.plugins.saved import ASSIGNMENT_ACTION_IDS, ASSIGNMENT_BUCKET_KEYS
 from firestorm.plugins.values import require, valid_key
 
 
@@ -58,6 +62,107 @@ PROFILES = MappingProxyType(
         for key, value in _HOST["profiles"].items()
     }
 )
+
+
+@dataclass(frozen=True)
+class AssignmentBucket:
+    key: str
+    label: str
+    default_cap: int | None = None
+    reservation_purpose: str = ""
+
+
+@dataclass(frozen=True)
+class AssignmentPolicy:
+    buckets: Mapping[str, AssignmentBucket]
+    task_action: str
+    child_action: str
+    last_token: AssignmentBucket
+
+    @classmethod
+    def load(cls, policy: Mapping[str, Any]) -> AssignmentPolicy:
+        buckets = {intent: AssignmentBucket(**fields) for intent, fields in policy["buckets"].items()}
+        if tuple(buckets) != ("new_task", "pull_takeover", "child_coordinator"):
+            raise ValueError("installed assignment buckets must list new tasks, PR takeovers and child jobs in order")
+        for bucket in buckets.values():
+            cap = bucket.default_cap
+            if (
+                not isinstance(bucket.label, str)
+                or not bucket.label.strip()
+                or not isinstance(bucket.reservation_purpose, str)
+            ):
+                raise ValueError("invalid installed assignment bucket display metadata")
+            if cap is not None and (type(cap) is not int or cap < 0):
+                raise ValueError("invalid installed assignment bucket default cap")
+        if tuple(bucket.key for bucket in buckets.values()) != ASSIGNMENT_BUCKET_KEYS:
+            raise ValueError("installed assignment bucket keys must match the saved allocation protocol in order")
+        task_action, child_action = policy["task_action"], policy["child_action"]
+        if (task_action, child_action) != ASSIGNMENT_ACTION_IDS:
+            raise ValueError("installed assignment actions must match the command queue protocol")
+        beneficiary = policy["last_token"]
+        if not isinstance(beneficiary, str) or beneficiary not in buckets:
+            raise ValueError("invalid installed last-token reservation")
+        return cls(MappingProxyType(buckets), task_action, child_action, buckets[beneficiary])
+
+    @property
+    def last_token_recipient(self) -> str:
+        label = self.last_token.label
+        article = "an" if label[0].lower() in "aeiou" else "a"
+        return f"{article} {label}"
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return tuple(bucket.key for bucket in self.buckets.values())
+
+    def label(self, key: str) -> str:
+        return next(bucket.label for bucket in self.buckets.values() if bucket.key == key)
+
+    def default_limits(self, tokens: int) -> dict[str, int]:
+        return {
+            bucket.key: tokens if bucket.default_cap is None else min(bucket.default_cap, tokens)
+            for bucket in self.buckets.values()
+        }
+
+    def task_bucket(self, *, has_pr: bool = False) -> str:
+        return self.buckets["pull_takeover" if has_pr else "new_task"].key
+
+    @property
+    def child_bucket(self) -> str:
+        return self.buckets["child_coordinator"].key
+
+    def reservation_bucket(self, action: str, payload: Mapping[str, Any]) -> str | None:
+        if action == self.task_action:
+            # Incident takeover deduplicates before checking capacity at dispatch.
+            return None if "incident_key" in payload else self.task_bucket(has_pr="pr" in payload)
+        return self.child_bucket if action == self.child_action else None
+
+
+ASSIGNMENT_POLICY = AssignmentPolicy.load(_HOST["assignment"])
+
+
+@dataclass(frozen=True)
+class AssignmentAllocation:
+    tokens: int
+    limits: dict[str, int]
+
+    def reserves_last_token(self, usage: Mapping[str, int]) -> bool:
+        beneficiary = ASSIGNMENT_POLICY.last_token.key
+        return self.tokens > 1 and self.limits[beneficiary] > 0 and usage[beneficiary] == 0
+
+    def hold_reason(self, bucket: str, usage: Mapping[str, int]) -> str | None:
+        used = sum(usage.values())
+        if usage[bucket] >= self.limits[bucket] or used >= self.tokens:
+            label = ASSIGNMENT_POLICY.label(bucket)
+            return (
+                f"no {label} token available ({usage[bucket]}/{self.limits[bucket]} in that bucket, "
+                f"{used}/{self.tokens} total). Finish or stop an existing assignment, or wait for a pending request."
+            )
+        if bucket != ASSIGNMENT_POLICY.last_token.key and used == self.tokens - 1 and self.reserves_last_token(usage):
+            beneficiary = ASSIGNMENT_POLICY.last_token_recipient
+            if purpose := ASSIGNMENT_POLICY.last_token.reservation_purpose:
+                beneficiary += f" {purpose}"
+            return f"the last free token is reserved for {beneficiary}"
+        return None
 
 
 def delegated_answer_principal(job_id: str) -> str:

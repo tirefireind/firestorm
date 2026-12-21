@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from firestorm.bundles.mirror import mirror, mirror_text
+from firestorm.plugins.agent import ASSIGNMENT_POLICY
 from firestorm.plugins.forgejo import GREEN
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch.efficacy import Activity, Held, PlanEvent, Scorecard, Thresholds, scorecard
@@ -278,7 +279,7 @@ class Watchdog:
             zero_delta_merges=len(work.zero_delta_run()),
             slots=work.config.slots,
             used_tokens=sum(usage.values()),
-            child_tokens=usage["supervisor"],
+            child_tokens=usage[ASSIGNMENT_POLICY.child_bucket],
             unaccounted_rows=sum(unaccounted_ledgers.values()),
             unaccounted_ledgers=unaccounted_ledgers,
             last_grade=goal_row.grade if goal_row else "",
