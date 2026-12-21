@@ -386,6 +386,10 @@ JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publicatio
 WHERE r.repo = :repo AND r.state IN ('queued', 'active')
 ORDER BY r.created_at, r.pr_number, r.head_sha;
 
+-- name: outstanding-repair-on-head?
+SELECT 1 FROM pr_repair WHERE repo = :repo AND pr_number = :pr AND head_sha = :head_sha
+    AND state IN ('queued', 'active') LIMIT 1;
+
 -- name: active-repair-on-branch?
 -- A delivered or deliverable repair owns its branch even if the target has moved.
 SELECT 1 FROM pr_repair WHERE repo = :repo AND branch = :branch AND state = 'active' LIMIT 1;

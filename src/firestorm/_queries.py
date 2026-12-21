@@ -1819,6 +1819,11 @@ class OutstandingPrRepairsRow:
 
 
 @dataclass(slots=True)
+class OutstandingRepairOnHeadRow:
+    f_1: Any
+
+
+@dataclass(slots=True)
 class ActiveRepairOnBranchRow:
     f_1: Any
 
@@ -2108,6 +2113,11 @@ class SupersededPrWakesRow:
 
 
 @dataclass(slots=True)
+class StaleFinishingPrWakesRow:
+    id: Any
+
+
+@dataclass(slots=True)
 class AgentWakeCancellationRow:
     wake_key: str
     cancelled: int
@@ -2148,6 +2158,7 @@ class RetiredAgentWakeClaimsRow:
     job_id: Any
     conversation_id: str | None
     reason: str
+    pr_status: str | None
 
 
 @dataclass(slots=True)
@@ -2656,7 +2667,7 @@ A saved acceptance answer belongs to the review workflow. Notifying its runner i
         return _cur.rowcount
 
     def finish_session_message_delivery(self, *, status: str, idempotency_key: str, session_id: str) -> int:
-        _cur = self.__named_query(self._conn, "finish_session_message_delivery", "execute", "UPDATE session_message SET status = :status WHERE idempotency_key = :idempotency_key AND (:session_id IS NULL OR session_id = :session_id) AND status = 'sending';", {"status": status, "idempotency_key": idempotency_key, "session_id": session_id})
+        _cur = self.__named_query(self._conn, "finish_session_message_delivery", "execute", "UPDATE session_message SET status = :status WHERE idempotency_key = :idempotency_key AND (:session_id IS NULL OR session_id = :session_id) AND (status = 'sending' OR (status = 'cancelling' AND :status IN ('accepted', 'rejected')));", {"status": status, "idempotency_key": idempotency_key, "session_id": session_id})
         return _cur.rowcount
 
     def set_session_message_status(self, *, status: str, idempotency_key: str) -> int:
@@ -2773,12 +2784,13 @@ A saved acceptance answer belongs to the review workflow. Notifying its runner i
         return LegacyRetirementHeadRow(id=_row["id"], status=_row["status"], runner_cursor=_row["runner_cursor"], other_active=_row["other_active"], parked_and_replayed=_row["parked_and_replayed"]) if _row is not None else None
 
     def conversation_finish_request(self, *, session_id: Any, parked: Any) -> DirectionFts | None:
-        """Only the latest request on this activation counts. New input, a new run or an aborted run
-supersedes it even if its runner journal reached SQLite after the request did.
+        """Only the latest request on this activation counts. New work or an aborted run supersedes it
+even if the journal arrived late. Dispatcher receipts and PR notices (including their
+causal starts) are not new assignments. An explicitly scheduled timer still is input.
 Only the first start before agent_settled opens a Pi run.
 Later starts in that run include provider and overflow recovery.
 Parking has finished AND the journal, including any raced input, has been replayed."""
-        _cur = self.__named_query(self._conn, "conversation_finish_request", "execute", "WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'firestorm_notice', 'activation_prompt') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted')) OR (e.kind = 'agent_start' AND (json_extract(e.body, '$.causal_command_id') IS NOT NULL OR (SELECT boundary.kind FROM event AS boundary WHERE boundary.session_id = e.session_id AND boundary.seq < e.seq AND boundary.kind IN ('agent_start', 'agent_settled') ORDER BY boundary.seq DESC LIMIT 1) IS NOT 'agent_start'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
+        _cur = self.__named_query(self._conn, "conversation_finish_request", "execute", "WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'activation_prompt') OR (e.kind = 'firestorm_notice' AND json_extract(e.body, '$.command_id') GLOB 'agent-wake:*' AND json_extract(e.body, '$.command_id') NOT GLOB 'agent-wake:pr-status:*') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted')) OR (e.kind = 'agent_start' AND COALESCE(json_extract(e.body, '$.causal_command_id'), '') NOT GLOB 'wake:*' AND COALESCE(json_extract(e.body, '$.causal_command_id'), '') NOT GLOB 'agent-wake:pr-status:*' AND (json_extract(e.body, '$.causal_command_id') IS NOT NULL OR (SELECT boundary.kind FROM event AS boundary WHERE boundary.session_id = e.session_id AND boundary.seq < e.seq AND boundary.kind IN ('agent_start', 'agent_settled') ORDER BY boundary.seq DESC LIMIT 1) IS NOT 'agent_start'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
         _row = _cur.fetchone()
         return DirectionFts(body=_row["body"]) if _row is not None else None
 
@@ -3519,6 +3531,11 @@ with a rebase prompt, but never while the owner is acting on it."""
     def outstanding_pr_repairs(self, *, repo: str) -> Result[OutstandingPrRepairsRow]:
         return Result(self._conn, "SELECT r.*, d.watch_id, d.requires_standing_target FROM pr_repair AS r JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publication WHERE r.repo = :repo AND r.state IN ('queued', 'active') ORDER BY r.created_at, r.pr_number, r.head_sha;", {"repo": repo}, lambda _r: OutstandingPrRepairsRow(owner_job_id=_r["owner_job_id"], repo=_r["repo"], pr_number=_r["pr_number"], head_sha=_r["head_sha"], branch=_r["branch"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], patch_base_sha=_r["patch_base_sha"], validated_base_sha=_r["validated_base_sha"], publication=_r["publication"], prompt=_r["prompt"], state=_r["state"], message_key=_r["message_key"], created_at=_r["created_at"], started_at=_r["started_at"], updated_at=_r["updated_at"], policy_pin=_r["policy_pin"], retry_of=_r["retry_of"], watch_id=_r["watch_id"], requires_standing_target=_r["requires_standing_target"]), ("owner_job_id", "repo", "pr_number", "head_sha", "branch", "base_ref", "base_sha", "patch_base_sha", "validated_base_sha", "publication", "prompt", "state", "message_key", "created_at", "started_at", "updated_at", "policy_pin", "retry_of", "watch_id", "requires_standing_target", ), name="outstanding_pr_repairs")
 
+    def outstanding_repair_on_head(self, *, repo: str, pr: int | None, head_sha: str) -> OutstandingRepairOnHeadRow | None:
+        _cur = self.__named_query(self._conn, "outstanding_repair_on_head", "execute", "SELECT 1 FROM pr_repair WHERE repo = :repo AND pr_number = :pr AND head_sha = :head_sha AND state IN ('queued', 'active') LIMIT 1;", {"repo": repo, "pr": pr, "head_sha": head_sha})
+        _row = _cur.fetchone()
+        return OutstandingRepairOnHeadRow(f_1=_row["1"]) if _row is not None else None
+
     def active_repair_on_branch(self, *, repo: str, branch: str) -> ActiveRepairOnBranchRow | None:
         """A delivered or deliverable repair owns its branch even if the target has moved."""
         _cur = self.__named_query(self._conn, "active_repair_on_branch", "execute", "SELECT 1 FROM pr_repair WHERE repo = :repo AND branch = :branch AND state = 'active' LIMIT 1;", {"repo": repo, "branch": branch})
@@ -3922,10 +3939,16 @@ we cannot tell whether it resumed this file or started a separate one."""
         return _cur.rowcount
 
     def superseded_pr_wakes(self, *, job_id: Any, auto_close: Any, repo: str, pr: int | None, state: str, head_sha: str) -> Result[SupersededPrWakesRow]:
-        return Result(self._conn, "SELECT id FROM agent_wake WHERE job_id = :job_id AND state IN ('pending', 'fired') AND pr_status IS NOT NULL AND (:auto_close OR (json_extract(pr_status, '$.event_kind') = 'ci_failure' AND json_extract(pr_status, '$.forge') || '/' || json_extract(pr_status, '$.repo') = :repo AND json_extract(pr_status, '$.pr') = :pr AND (:state != 'open' OR json_extract(pr_status, '$.head_sha') != :head_sha))) AND (state = 'pending' OR EXISTS (SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || agent_wake.id AND status = 'queued'));", {"job_id": job_id, "auto_close": auto_close, "repo": repo, "pr": pr, "state": state, "head_sha": head_sha}, lambda _r: SupersededPrWakesRow(id=_r["id"]), ("id", ), name="superseded_pr_wakes")
+        return Result(self._conn, "SELECT id FROM agent_wake WHERE job_id = :job_id AND state IN ('pending', 'fired') AND pr_status IS NOT NULL AND (:auto_close OR (json_extract(pr_status, '$.event_kind') IN ('ci_failure', 'merge_conflict') AND json_extract(pr_status, '$.forge') || '/' || json_extract(pr_status, '$.repo') = :repo AND json_extract(pr_status, '$.pr') = :pr AND (:state != 'open' OR json_extract(pr_status, '$.head_sha') != :head_sha))) AND (state = 'pending' OR EXISTS (SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || agent_wake.id AND status IN ('queued', 'sending', 'uncertain')));", {"job_id": job_id, "auto_close": auto_close, "repo": repo, "pr": pr, "state": state, "head_sha": head_sha}, lambda _r: SupersededPrWakesRow(id=_r["id"]), ("id", ), name="superseded_pr_wakes")
 
-    def reject_unclaimed_pr_wake(self, *, idempotency_key: str) -> int:
-        _cur = self.__named_query(self._conn, "reject_unclaimed_pr_wake", "execute", "UPDATE session_message SET status = 'rejected' WHERE idempotency_key = :idempotency_key AND status = 'queued';", {"idempotency_key": idempotency_key})
+    def stale_finishing_pr_wakes(self, *, job_id: Any) -> Result[StaleFinishingPrWakesRow]:
+        """A terminal echo is not work. Keep actionable notices for an exact, still-open owned head.
+A claim may be retried even if the previous RPC outcome is unknown."""
+        return Result(self._conn, "SELECT w.id FROM agent_wake AS w WHERE w.job_id = :job_id AND w.pr_status IS NOT NULL AND (w.state = 'pending' OR (w.state = 'fired' AND EXISTS (SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || w.id AND status IN ('queued', 'sending', 'uncertain')))) AND (json_extract(w.pr_status, '$.event_kind') IN ('merged', 'closed') OR NOT EXISTS (SELECT 1 FROM pr_ownership AS p WHERE p.owner_job_id = w.job_id AND p.state = 'open' AND p.repo = json_extract(w.pr_status, '$.forge') || '/' || json_extract(w.pr_status, '$.repo') AND p.pr_number = json_extract(w.pr_status, '$.pr') AND p.head_sha = json_extract(w.pr_status, '$.head_sha')));", {"job_id": job_id}, lambda _r: StaleFinishingPrWakesRow(id=_r["id"]), ("id", ), name="stale_finishing_pr_wakes")
+
+    def retire_pr_wake_delivery(self, *, idempotency_key: str) -> int:
+        """A retired notice is no longer input but a previously sent RPC can still settle."""
+        _cur = self.__named_query(self._conn, "retire_pr_wake_delivery", "execute", "UPDATE session_message SET status = CASE WHEN status = 'queued' THEN 'rejected' ELSE 'cancelling' END WHERE idempotency_key = :idempotency_key AND status IN ('queued', 'sending', 'uncertain');", {"idempotency_key": idempotency_key})
         return _cur.rowcount
 
     def agent_wake(self, *, id: Any) -> AgentWake | None:
@@ -3988,10 +4011,10 @@ we cannot tell whether it resumed this file or started a separate one."""
         return _cur.rowcount
 
     def retired_agent_wake_claims(self, *, session_id: Any) -> Result[RetiredAgentWakeClaimsRow]:
-        return Result(self._conn, "SELECT m.idempotency_key, m.status, w.id AS wake_id, w.job_id, w.conversation_id, w.reason FROM session_message AS m JOIN agent_session AS s ON s.id = m.session_id JOIN agent_wake AS w ON w.id = substr(m.idempotency_key, length('agent-wake:') + 1) WHERE m.session_id = :session_id AND s.status = 'archived' AND m.status IN ('sending', 'uncertain', 'cancelling') AND m.idempotency_key GLOB 'agent-wake:*' AND w.state = 'fired';", {"session_id": session_id}, lambda _r: RetiredAgentWakeClaimsRow(idempotency_key=_r["idempotency_key"], status=_r["status"], wake_id=_r["wake_id"], job_id=_r["job_id"], conversation_id=_r["conversation_id"], reason=_r["reason"]), ("idempotency_key", "status", "wake_id", "job_id", "conversation_id", "reason", ), name="retired_agent_wake_claims")
+        return Result(self._conn, "SELECT m.idempotency_key, m.status, w.id AS wake_id, w.job_id, w.conversation_id, w.reason, w.pr_status FROM session_message AS m JOIN agent_session AS s ON s.id = m.session_id JOIN agent_wake AS w ON w.id = substr(m.idempotency_key, length('agent-wake:') + 1) WHERE m.session_id = :session_id AND (s.status = 'archived' OR (s.status = 'hibernating' AND m.status = 'cancelling')) AND m.status IN ('sending', 'uncertain', 'cancelling') AND m.idempotency_key GLOB 'agent-wake:*' AND w.state = 'fired';", {"session_id": session_id}, lambda _r: RetiredAgentWakeClaimsRow(idempotency_key=_r["idempotency_key"], status=_r["status"], wake_id=_r["wake_id"], job_id=_r["job_id"], conversation_id=_r["conversation_id"], reason=_r["reason"], pr_status=_r["pr_status"]), ("idempotency_key", "status", "wake_id", "job_id", "conversation_id", "reason", "pr_status", ), name="retired_agent_wake_claims")
 
     def reconcile_retired_agent_wake_claim(self, *, outcome: str, idempotency_key: str, session_id: str) -> int:
-        _cur = self.__named_query(self._conn, "reconcile_retired_agent_wake_claim", "execute", "UPDATE session_message SET status = CASE WHEN status = 'cancelling' AND :outcome = 'queued' THEN 'rejected' ELSE :outcome END WHERE idempotency_key = :idempotency_key AND session_id = :session_id AND status IN ('sending', 'uncertain', 'cancelling') AND EXISTS (SELECT 1 FROM agent_session WHERE id = :session_id AND status = 'archived');", {"outcome": outcome, "idempotency_key": idempotency_key, "session_id": session_id})
+        _cur = self.__named_query(self._conn, "reconcile_retired_agent_wake_claim", "execute", "UPDATE session_message SET status = CASE WHEN status = 'cancelling' AND :outcome = 'queued' THEN 'rejected' ELSE :outcome END WHERE idempotency_key = :idempotency_key AND session_id = :session_id AND status IN ('sending', 'uncertain', 'cancelling') AND EXISTS (SELECT 1 FROM agent_session AS s WHERE s.id = :session_id AND (s.status = 'archived' OR (s.status = 'hibernating' AND session_message.status = 'cancelling')));", {"outcome": outcome, "idempotency_key": idempotency_key, "session_id": session_id})
         return _cur.rowcount
 
     def reject_job_agent_wake_messages(self, *, job_id: Any) -> int:
@@ -4468,7 +4491,7 @@ A saved acceptance answer belongs to the review workflow. Notifying its runner i
         return _cur.rowcount
 
     async def finish_session_message_delivery(self, *, status: str, idempotency_key: str, session_id: str) -> int:
-        _cur = await self._conn.execute("UPDATE session_message SET status = :status WHERE idempotency_key = :idempotency_key AND (:session_id IS NULL OR session_id = :session_id) AND status = 'sending';", {"status": status, "idempotency_key": idempotency_key, "session_id": session_id})
+        _cur = await self._conn.execute("UPDATE session_message SET status = :status WHERE idempotency_key = :idempotency_key AND (:session_id IS NULL OR session_id = :session_id) AND (status = 'sending' OR (status = 'cancelling' AND :status IN ('accepted', 'rejected')));", {"status": status, "idempotency_key": idempotency_key, "session_id": session_id})
         return _cur.rowcount
 
     async def set_session_message_status(self, *, status: str, idempotency_key: str) -> int:
@@ -4585,12 +4608,13 @@ A saved acceptance answer belongs to the review workflow. Notifying its runner i
         return LegacyRetirementHeadRow(id=_row["id"], status=_row["status"], runner_cursor=_row["runner_cursor"], other_active=_row["other_active"], parked_and_replayed=_row["parked_and_replayed"]) if _row is not None else None
 
     async def conversation_finish_request(self, *, session_id: Any, parked: Any) -> DirectionFts | None:
-        """Only the latest request on this activation counts. New input, a new run or an aborted run
-supersedes it even if its runner journal reached SQLite after the request did.
+        """Only the latest request on this activation counts. New work or an aborted run supersedes it
+even if the journal arrived late. Dispatcher receipts and PR notices (including their
+causal starts) are not new assignments. An explicitly scheduled timer still is input.
 Only the first start before agent_settled opens a Pi run.
 Later starts in that run include provider and overflow recovery.
 Parking has finished AND the journal, including any raced input, has been replayed."""
-        _cur = await self._conn.execute("WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'firestorm_notice', 'activation_prompt') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted')) OR (e.kind = 'agent_start' AND (json_extract(e.body, '$.causal_command_id') IS NOT NULL OR (SELECT boundary.kind FROM event AS boundary WHERE boundary.session_id = e.session_id AND boundary.seq < e.seq AND boundary.kind IN ('agent_start', 'agent_settled') ORDER BY boundary.seq DESC LIMIT 1) IS NOT 'agent_start'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
+        _cur = await self._conn.execute("WITH latest AS (SELECT seq, body FROM event WHERE session_id = :session_id AND kind = 'conversation_finish_requested' ORDER BY seq DESC LIMIT 1) SELECT body FROM latest WHERE NOT EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND ((e.kind = 'conversation_auto_closed' AND e.seq > latest.seq) OR ((e.kind IN ('owner_message', 'activation_prompt') OR (e.kind = 'firestorm_notice' AND json_extract(e.body, '$.command_id') GLOB 'agent-wake:*' AND json_extract(e.body, '$.command_id') NOT GLOB 'agent-wake:pr-status:*') OR (e.kind = 'agent_settled' AND json_extract(e.body, '$.aborted')) OR (e.kind = 'agent_start' AND COALESCE(json_extract(e.body, '$.causal_command_id'), '') NOT GLOB 'wake:*' AND COALESCE(json_extract(e.body, '$.causal_command_id'), '') NOT GLOB 'agent-wake:pr-status:*' AND (json_extract(e.body, '$.causal_command_id') IS NOT NULL OR (SELECT boundary.kind FROM event AS boundary WHERE boundary.session_id = e.session_id AND boundary.seq < e.seq AND boundary.kind IN ('agent_start', 'agent_settled') ORDER BY boundary.seq DESC LIMIT 1) IS NOT 'agent_start'))) AND COALESCE(julianday(json_extract(e.body, '$.recorded_at')) >= julianday(json_extract(latest.body, '$.recorded_at')), e.seq > latest.seq)))) AND (NOT :parked OR EXISTS (SELECT 1 FROM event AS e WHERE e.session_id = :session_id AND e.kind = 'runner_stopped' AND json_extract(e.body, '$.stop_command_id') IN ('hibernate:' || :session_id, 'stop:' || :session_id)));", {"session_id": session_id, "parked": parked})
         _row = await _cur.fetchone()
         return DirectionFts(body=_row["body"]) if _row is not None else None
 
@@ -5331,6 +5355,11 @@ with a rebase prompt, but never while the owner is acting on it."""
     def outstanding_pr_repairs(self, *, repo: str) -> AsyncResult[OutstandingPrRepairsRow]:
         return AsyncResult(self._conn, "SELECT r.*, d.watch_id, d.requires_standing_target FROM pr_repair AS r JOIN pr_repair_decision AS d ON r.repo = d.repo AND r.publication = d.publication WHERE r.repo = :repo AND r.state IN ('queued', 'active') ORDER BY r.created_at, r.pr_number, r.head_sha;", {"repo": repo}, lambda _r: OutstandingPrRepairsRow(owner_job_id=_r["owner_job_id"], repo=_r["repo"], pr_number=_r["pr_number"], head_sha=_r["head_sha"], branch=_r["branch"], base_ref=_r["base_ref"], base_sha=_r["base_sha"], patch_base_sha=_r["patch_base_sha"], validated_base_sha=_r["validated_base_sha"], publication=_r["publication"], prompt=_r["prompt"], state=_r["state"], message_key=_r["message_key"], created_at=_r["created_at"], started_at=_r["started_at"], updated_at=_r["updated_at"], policy_pin=_r["policy_pin"], retry_of=_r["retry_of"], watch_id=_r["watch_id"], requires_standing_target=_r["requires_standing_target"]), ("owner_job_id", "repo", "pr_number", "head_sha", "branch", "base_ref", "base_sha", "patch_base_sha", "validated_base_sha", "publication", "prompt", "state", "message_key", "created_at", "started_at", "updated_at", "policy_pin", "retry_of", "watch_id", "requires_standing_target", ))
 
+    async def outstanding_repair_on_head(self, *, repo: str, pr: int | None, head_sha: str) -> OutstandingRepairOnHeadRow | None:
+        _cur = await self._conn.execute("SELECT 1 FROM pr_repair WHERE repo = :repo AND pr_number = :pr AND head_sha = :head_sha AND state IN ('queued', 'active') LIMIT 1;", {"repo": repo, "pr": pr, "head_sha": head_sha})
+        _row = await _cur.fetchone()
+        return OutstandingRepairOnHeadRow(f_1=_row["1"]) if _row is not None else None
+
     async def active_repair_on_branch(self, *, repo: str, branch: str) -> ActiveRepairOnBranchRow | None:
         """A delivered or deliverable repair owns its branch even if the target has moved."""
         _cur = await self._conn.execute("SELECT 1 FROM pr_repair WHERE repo = :repo AND branch = :branch AND state = 'active' LIMIT 1;", {"repo": repo, "branch": branch})
@@ -5734,10 +5763,16 @@ we cannot tell whether it resumed this file or started a separate one."""
         return _cur.rowcount
 
     def superseded_pr_wakes(self, *, job_id: Any, auto_close: Any, repo: str, pr: int | None, state: str, head_sha: str) -> AsyncResult[SupersededPrWakesRow]:
-        return AsyncResult(self._conn, "SELECT id FROM agent_wake WHERE job_id = :job_id AND state IN ('pending', 'fired') AND pr_status IS NOT NULL AND (:auto_close OR (json_extract(pr_status, '$.event_kind') = 'ci_failure' AND json_extract(pr_status, '$.forge') || '/' || json_extract(pr_status, '$.repo') = :repo AND json_extract(pr_status, '$.pr') = :pr AND (:state != 'open' OR json_extract(pr_status, '$.head_sha') != :head_sha))) AND (state = 'pending' OR EXISTS (SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || agent_wake.id AND status = 'queued'));", {"job_id": job_id, "auto_close": auto_close, "repo": repo, "pr": pr, "state": state, "head_sha": head_sha}, lambda _r: SupersededPrWakesRow(id=_r["id"]), ("id", ))
+        return AsyncResult(self._conn, "SELECT id FROM agent_wake WHERE job_id = :job_id AND state IN ('pending', 'fired') AND pr_status IS NOT NULL AND (:auto_close OR (json_extract(pr_status, '$.event_kind') IN ('ci_failure', 'merge_conflict') AND json_extract(pr_status, '$.forge') || '/' || json_extract(pr_status, '$.repo') = :repo AND json_extract(pr_status, '$.pr') = :pr AND (:state != 'open' OR json_extract(pr_status, '$.head_sha') != :head_sha))) AND (state = 'pending' OR EXISTS (SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || agent_wake.id AND status IN ('queued', 'sending', 'uncertain')));", {"job_id": job_id, "auto_close": auto_close, "repo": repo, "pr": pr, "state": state, "head_sha": head_sha}, lambda _r: SupersededPrWakesRow(id=_r["id"]), ("id", ))
 
-    async def reject_unclaimed_pr_wake(self, *, idempotency_key: str) -> int:
-        _cur = await self._conn.execute("UPDATE session_message SET status = 'rejected' WHERE idempotency_key = :idempotency_key AND status = 'queued';", {"idempotency_key": idempotency_key})
+    def stale_finishing_pr_wakes(self, *, job_id: Any) -> AsyncResult[StaleFinishingPrWakesRow]:
+        """A terminal echo is not work. Keep actionable notices for an exact, still-open owned head.
+A claim may be retried even if the previous RPC outcome is unknown."""
+        return AsyncResult(self._conn, "SELECT w.id FROM agent_wake AS w WHERE w.job_id = :job_id AND w.pr_status IS NOT NULL AND (w.state = 'pending' OR (w.state = 'fired' AND EXISTS (SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || w.id AND status IN ('queued', 'sending', 'uncertain')))) AND (json_extract(w.pr_status, '$.event_kind') IN ('merged', 'closed') OR NOT EXISTS (SELECT 1 FROM pr_ownership AS p WHERE p.owner_job_id = w.job_id AND p.state = 'open' AND p.repo = json_extract(w.pr_status, '$.forge') || '/' || json_extract(w.pr_status, '$.repo') AND p.pr_number = json_extract(w.pr_status, '$.pr') AND p.head_sha = json_extract(w.pr_status, '$.head_sha')));", {"job_id": job_id}, lambda _r: StaleFinishingPrWakesRow(id=_r["id"]), ("id", ))
+
+    async def retire_pr_wake_delivery(self, *, idempotency_key: str) -> int:
+        """A retired notice is no longer input but a previously sent RPC can still settle."""
+        _cur = await self._conn.execute("UPDATE session_message SET status = CASE WHEN status = 'queued' THEN 'rejected' ELSE 'cancelling' END WHERE idempotency_key = :idempotency_key AND status IN ('queued', 'sending', 'uncertain');", {"idempotency_key": idempotency_key})
         return _cur.rowcount
 
     async def agent_wake(self, *, id: Any) -> AgentWake | None:
@@ -5800,10 +5835,10 @@ we cannot tell whether it resumed this file or started a separate one."""
         return _cur.rowcount
 
     def retired_agent_wake_claims(self, *, session_id: Any) -> AsyncResult[RetiredAgentWakeClaimsRow]:
-        return AsyncResult(self._conn, "SELECT m.idempotency_key, m.status, w.id AS wake_id, w.job_id, w.conversation_id, w.reason FROM session_message AS m JOIN agent_session AS s ON s.id = m.session_id JOIN agent_wake AS w ON w.id = substr(m.idempotency_key, length('agent-wake:') + 1) WHERE m.session_id = :session_id AND s.status = 'archived' AND m.status IN ('sending', 'uncertain', 'cancelling') AND m.idempotency_key GLOB 'agent-wake:*' AND w.state = 'fired';", {"session_id": session_id}, lambda _r: RetiredAgentWakeClaimsRow(idempotency_key=_r["idempotency_key"], status=_r["status"], wake_id=_r["wake_id"], job_id=_r["job_id"], conversation_id=_r["conversation_id"], reason=_r["reason"]), ("idempotency_key", "status", "wake_id", "job_id", "conversation_id", "reason", ))
+        return AsyncResult(self._conn, "SELECT m.idempotency_key, m.status, w.id AS wake_id, w.job_id, w.conversation_id, w.reason, w.pr_status FROM session_message AS m JOIN agent_session AS s ON s.id = m.session_id JOIN agent_wake AS w ON w.id = substr(m.idempotency_key, length('agent-wake:') + 1) WHERE m.session_id = :session_id AND (s.status = 'archived' OR (s.status = 'hibernating' AND m.status = 'cancelling')) AND m.status IN ('sending', 'uncertain', 'cancelling') AND m.idempotency_key GLOB 'agent-wake:*' AND w.state = 'fired';", {"session_id": session_id}, lambda _r: RetiredAgentWakeClaimsRow(idempotency_key=_r["idempotency_key"], status=_r["status"], wake_id=_r["wake_id"], job_id=_r["job_id"], conversation_id=_r["conversation_id"], reason=_r["reason"], pr_status=_r["pr_status"]), ("idempotency_key", "status", "wake_id", "job_id", "conversation_id", "reason", "pr_status", ))
 
     async def reconcile_retired_agent_wake_claim(self, *, outcome: str, idempotency_key: str, session_id: str) -> int:
-        _cur = await self._conn.execute("UPDATE session_message SET status = CASE WHEN status = 'cancelling' AND :outcome = 'queued' THEN 'rejected' ELSE :outcome END WHERE idempotency_key = :idempotency_key AND session_id = :session_id AND status IN ('sending', 'uncertain', 'cancelling') AND EXISTS (SELECT 1 FROM agent_session WHERE id = :session_id AND status = 'archived');", {"outcome": outcome, "idempotency_key": idempotency_key, "session_id": session_id})
+        _cur = await self._conn.execute("UPDATE session_message SET status = CASE WHEN status = 'cancelling' AND :outcome = 'queued' THEN 'rejected' ELSE :outcome END WHERE idempotency_key = :idempotency_key AND session_id = :session_id AND status IN ('sending', 'uncertain', 'cancelling') AND EXISTS (SELECT 1 FROM agent_session AS s WHERE s.id = :session_id AND (s.status = 'archived' OR (s.status = 'hibernating' AND session_message.status = 'cancelling')));", {"outcome": outcome, "idempotency_key": idempotency_key, "session_id": session_id})
         return _cur.rowcount
 
     async def reject_job_agent_wake_messages(self, *, job_id: Any) -> int:

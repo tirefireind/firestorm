@@ -98,6 +98,8 @@ Set `auto_rebase_bases = ["integration"]` (a subset of `auto_merge_bases`) to le
 - **Approval handoff:** Skips redundant technical review only when the host's own push preserves identical nonempty net and ordered commit deltas (paths, modes, full pre/post blob IDs) and the native review has `stale=false` and is undismissed. Re-verifies approval and target ref immediately before merge. Neither CI nor acceptance carries.
 - **Conflict prompts & repair arbitration:** On conflict, routes one verified rebase prompt to the owning conversation. `review_minion.repair_step` handles validation, queued offers, pickup (`wait` / `defer`), circuit-open behavior (`review_circuit` → `pause` or `review`), and budget checks; `review_minion.repair_arbitrator` selects among authorized cohort offers (default: earliest offered row).
 
+When review observes a merge conflict it does not handle through replay (including PRs into `trunk`), Firestorm wakes the registered conversation owner at most once per conflicted head. Drafts, holds, and heads with queued or active review repairs do not get this fallback wake. Moving the base alone does not repeat it. Technical-review scope controls reviews and replay, not status notification for already registered owners of observed pulls.
+
 ## Supervised catch-up (`catch_up_v2`)
 
 Opt specific prime jobs into `catch_up_jobs = ["job-id"]` alongside `rebase_ref` (and provision the reserved `firestorm:catch-up` label in Forgejo + reviewer `hold_labels`) to replay approved PRs with failing CI on an older base:

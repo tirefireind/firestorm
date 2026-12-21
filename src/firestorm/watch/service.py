@@ -888,6 +888,12 @@ class WatchService:
                 log.warning("deferring finish of %s: cannot verify pull request state: %s", job, exc)
                 return
 
+        # A command receipt can land after the last runner delivery pass. Consume
+        # dispatcher notices without waking a parked head; directed mail remains a close guard.
+        records = self.work.records
+        events = records.q.undelivered_dispatch_events(watch_id=job).fetchall()
+        if events:
+            records.delivered(job, events[-1].seq, now)
         if web.close_conversation(
             self.conversation["id"],
             idle_sessions=(),
@@ -1874,6 +1880,9 @@ class WatchService:
                     checkout = None
                 if checkout and checkout.checkpoint() == parked.checkout:
                     self.refresh_conversation_branch(checkout.branch)
+        # The exit receipt fences delivery. A cancelled notice can now reconcile
+        # against the stopped runner's journal without racing another attempt.
+        self.web_store.recover_retired_agent_wakes(sid, runner_journal_path(root / sid))
         self.web_store.set_session_status(sid, "hibernated", ended_at=now.isoformat())
         (root / sid / "forge.json").unlink(missing_ok=True)
         self.audit.release_all(sid, now, detail="hibernated after idle timeout")
