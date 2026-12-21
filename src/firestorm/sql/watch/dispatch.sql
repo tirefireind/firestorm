@@ -523,8 +523,8 @@ DELETE FROM dispatch_head
 WHERE activation_id = :activation_id AND watch_id = :watch_id AND state = 'hibernated';
 
 -- name: dispatch-allocation-usage
--- An open task drafting a new pull request holds an implementer token. One handed a pull request, or
--- whose own pull request needs a follow-up, holds a finisher token. A pull request simply waiting on
+-- An open task drafting a new pull request holds a new-task token. One handed a pull request, or
+-- whose own pull request needs a follow-up, holds a takeover token. A pull request simply waiting on
 -- CI or a review holds none, and neither does an assignment parked with the director.
 SELECT
     CASE WHEN
@@ -532,8 +532,8 @@ SELECT
             SELECT 1 FROM mend_case AS c
             WHERE c.watch_id = t.watch_id AND c.span = t.task AND c.pr IS NOT NULL
         )
-        THEN 'implementer'
-    ELSE 'finisher' END AS bucket,
+        THEN :new_task_bucket
+    ELSE :pull_takeover_bucket END AS bucket,
     COUNT(*) AS used
 FROM dispatch_task AS t
 LEFT JOIN mend_observation AS o ON t.watch_id = o.watch_id AND t.task = o.span
@@ -547,7 +547,7 @@ WHERE
 GROUP BY bucket
 UNION ALL
 SELECT
-    'supervisor' AS bucket,
+    :child_bucket AS bucket,
     COUNT(*) AS used
 FROM dispatch_child
 WHERE watch_id = :watch_id AND state = 'running';

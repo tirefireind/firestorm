@@ -17,12 +17,11 @@ from firestorm._watch_queries import MendCase, PrStatusProjection, Queries, Watc
 from firestorm.connections import read_only
 from firestorm.flows.ledgers import delta
 from firestorm.mailbox import Mailbox
-from firestorm.plugins.agent import worktree_conversation_modes
+from firestorm.plugins.agent import ASSIGNMENT_POLICY, worktree_conversation_modes
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import exact_sha, location, revision
 from firestorm.statechart import DecisionTrace
 from firestorm.watch.audit import ResourceAudit, pull_resource
-from firestorm.watch.config import SUPERVISOR_BUCKETS
 from firestorm.watch.decision_history import (
     OBSERVATION_RETENTION,
     intern_trace_payload,
@@ -807,8 +806,14 @@ class WatchStore:
                 )
 
     def supervisor_usage(self, watch_id: str) -> dict[str, int]:
-        usage = dict.fromkeys(SUPERVISOR_BUCKETS, 0)
-        usage.update((row.bucket, row.used) for row in self.q.dispatch_allocation_usage(watch_id=watch_id).fetchall())
+        usage = dict.fromkeys(ASSIGNMENT_POLICY.keys, 0)
+        rows = self.q.dispatch_allocation_usage(
+            watch_id=watch_id,
+            new_task_bucket=ASSIGNMENT_POLICY.task_bucket(),
+            pull_takeover_bucket=ASSIGNMENT_POLICY.task_bucket(has_pr=True),
+            child_bucket=ASSIGNMENT_POLICY.child_bucket,
+        )
+        usage.update((row.bucket, row.used) for row in rows.fetchall())
         return usage
 
     def status(self, watch_id: str, *, limit: int = 50) -> dict[str, Any]:

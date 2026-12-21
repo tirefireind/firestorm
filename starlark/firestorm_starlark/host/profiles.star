@@ -412,6 +412,20 @@ _coordinator_creation = {
     },
 }
 
+# Assignment accounting is independent of session classes and grants. Keep the
+# bucket keys and order stable for saved limits, usage reports and wake guidance.
+_assignment = {
+    "buckets": {
+        "new_task": {"key": "implementer", "label": "implementer"},
+        "pull_takeover": {"key": "finisher", "label": "finisher", "reservation_purpose": "taking over an existing pull request"},
+        "child_coordinator": {"key": "supervisor", "label": "prime", "default_cap": 1},
+    },
+    "task_action": "spawn_task",
+    "child_action": "spawn_supervisor",
+    "last_token": "pull_takeover",
+}
+
+
 def host_policy():
     return {
         "model_tiers": ["classical", "fast", "workhorse", "apex"],
@@ -459,4 +473,5 @@ def host_policy():
         "profiles": _classes,
         "fallback_actors": _fallback_actors,
         "coordinator_creation": _coordinator_creation,
+        "assignment": _assignment,
     }

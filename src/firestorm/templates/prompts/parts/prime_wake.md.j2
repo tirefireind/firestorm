@@ -7,7 +7,7 @@ CONVERGENCE WARNING: Your last {{ merge_count }} merges ({{ commits }}{% if merg
 {% elif kind == "burned_down" -%}
 The tracked burndown rows and plan are clear. Verify that the assigned objective and its completion criteria are met, then call finish {summary}.
 {% elif kind == "allocation" -%}
-You have {{ used }}/{{ capacity }} assignment tokens in use ({{ buckets }}).{% if reserved %} The pool reserves one token for a finisher.{% endif %}
+You have {{ used }}/{{ capacity }} assignment tokens in use ({{ buckets }}).
 Finish existing work first. Pending requests hold tokens. After stopping a task, wait for Firestorm to confirm the stop before requesting a replacement. Review, CI and conflict follow-ups reuse the task's token. Use spawn_task with pr to spend a finisher token on an unassigned pull request. Close abandoned or completed report-only tasks with stop_task to free their tokens. Spend an implementer token on a new pull request or a prime token on a child goal only when doing so advances the goal without delaying a finish.
 {% elif kind == "standing" -%}
 {% if compacted | default(false) -%}
