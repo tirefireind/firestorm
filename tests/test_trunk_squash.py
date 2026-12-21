@@ -17,13 +17,20 @@ from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.manifest import install
 from firestorm.bundles.replay import replay_bundle, replay_stormfile
 from firestorm.bundles.stormfile import DEFS
-from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
+from firestorm.plugins.forgejo import (
+    Forgejo,
+    ForgejoError,
+    ForgejoMergeNeedsUpdate,
+    ForgejoMergeRebaseConflict,
+    parse_pull,
+    parse_review,
+)
 from firestorm.plugins.git import ReviewCheckout
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
 from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
-from firestorm.watch.landing import GRANT_ENV, LandingGrant, ProtectedLanding, _stack_parents
-from firestorm.watch.review_continuation import CONTINUATION, VERDICTS
+from firestorm.watch.landing import GRANT_ENV, LandingGrant, ProtectedLanding, _retire_targets, _stack_parents
+from firestorm.watch.review_continuation import CONTINUATION, VERDICTS, MergeOutcome
 from firestorm.watch.supervise import Records
 
 RULE = {
@@ -1200,6 +1207,177 @@ def test_forge_rejection_never_enables_rebase(tmp_path, monkeypatch):
         if row["phase"] == "receipt"
     ]
     assert receipt["facts"]["outcome"] == "needs_update" and receipt["replayed_intent"] == "wait"
+
+
+def test_retire_targets_accepts_same_repo_declarations_only():
+    repo = RULE["repo"]
+    body = f"""
+Supersedes: #37, #41
+- Supersedes #42, [#43]({repo}/pulls/43)
+ * Closes: {repo}/pulls/44, {PROJECT}#45, other/repo#46
++ closes #47, #41, [#48](https://other.example/{PROJECT}/pulls/48)
+Closes: [#49]({repo}/pulls/50), {repo}-other/pulls/51, [#52]({repo}/issues/52), #53
+Supersedes: {repo}/pulls/54/more, {repo}@evil.example/pulls/55, #0, #{'9' * 100}
+A sentence that says Closes #60 is not a declaration.
+> Supersedes: #61
+    Closes: #62
+<!--
+Supersedes: #63
+-->
+```markdown
+Closes: #64
+````
+~~~
+Closes: #65
+~~~
+Closes: #66
+"""
+    assert list(_retire_targets(body, repo, 37).items()) == [
+        (41, "supersedes"), (42, "supersedes"), (43, "supersedes"), (44, "closes"),
+        (45, "closes"), (47, "closes"), (53, "closes"), (66, "closes"),
+    ]
+
+
+def test_retire_targets_caps_unique_nonself_references_in_body_order():
+    body = "Closes: #37, #45, #45\nSupersedes " + ", ".join(f"#{n}" for n in range(1, 12))
+    assert list(_retire_targets(body, RULE["repo"], 37).items()) == [
+        (45, "closes"), *((n, "supersedes") for n in range(1, 10)),
+    ]
+
+
+def retirement_setup(tmp_path, monkeypatch, *, directives, targets, dry_run=False):
+    rig, watch, pr, merger = setup(tmp_path, dry_run=dry_run)
+    pr = replace(pr, body=f"{pr.body}\n{directives}")
+    rig.forgejo.pulls.update({row.number: row for row in (pr, *targets)})
+    monkeypatch.setattr(rig.checkout, "merge_bases", lambda *_: (pr.base_sha,))
+    for target in targets:
+        rig.forgejo.branches[target.head_ref] = target.head_sha
+    return rig, watch, pr, merger
+
+
+def landing_outcome(tmp_path, watch, pr):
+    return [
+        row["facts"]["outcome"]
+        for row in replay_review_continuation(tmp_path, watch.job_id, f"pr:{pr.number}")
+        if row["phase"] == "receipt"
+    ]
+
+
+def test_successful_landing_retires_open_prs_only(tmp_path, monkeypatch, caplog):
+    old = _merge_pull(38, author="human", base_ref="arrdem/older-stack", head_repo="human/fork")
+    closed = _merge_pull(39, state="closed")
+    merged = _merge_pull(40, merged=True)
+    foreign = _merge_pull(41, base_repo="other/repo")
+    obsolete = _merge_pull(42, base_ref="trunk")
+    rig, watch, pr, merger = retirement_setup(
+        tmp_path, monkeypatch, directives="Supersedes: #100, #38, #39, #40, #41\nCloses: #38, #42",
+        targets=(old, closed, merged, foreign, obsolete),
+    )
+    approve(rig.forgejo, pr)
+    rig.web.register_pr_ownership(RULE["repo"], obsolete, RULE["owner"])
+    probes = []
+    pull = merger.pull
+
+    def probe(number):
+        assert merger.merged == [(pr.number, pr.head_sha)]
+        probes.append(number)
+        return pull(number)
+
+    monkeypatch.setattr(merger, "pull", probe)
+    sweep(rig, watch)
+
+    assert landing_outcome(tmp_path, watch, pr) == [MergeOutcome.MERGED]
+    assert probes == [100, 38, 39, 40, 41, 42]
+    assert merger.comments == [
+        (n, f"{reason} #{pr.number} (merged into trunk at {pr.head_sha[:10]}). "
+            "Closing; branch and commits remain on the forge.")
+        for n, reason in [(38, "Superseded by"), (42, "Closed on merge of")]
+    ]
+    assert not rig.forgejo.comments
+    for target in (old, obsolete):
+        assert merger.pulls[target.number] == replace(target, state="closed", closed_at=NOW)
+        assert rig.forgejo.branches[target.head_ref] == target.head_sha
+    for target in (closed, merged, foreign):
+        assert merger.pulls[target.number] == target
+    assert not [row for row in caplog.records if row.name == "firestorm.watch.landing"]
+
+    sweep(rig, watch, after=1)
+    assert rig.web.q.pr_owner(repo=RULE["repo"], pr_number=obsolete.number).state == "closed"
+    assert [number for number, _ in merger.comments] == [38, 42]
+
+
+@pytest.mark.parametrize(
+    ("operation", "error"),
+    [
+        ("pull", ForgejoError("forge unavailable", status=503)),
+        ("pull", ValueError("invalid forge response")),
+        ("pull", KeyError("number")),
+        ("comment", ForgejoError("comment failed", status=502)),
+        # A 404 on a write is not a missing-PR probe and is still logged.
+        ("close_pull", ForgejoError("close failed", status=404)),
+    ],
+)
+def test_retire_failure_is_logged_and_does_not_stop_landing_or_other_targets(
+    tmp_path, monkeypatch, caplog, operation, error,
+):
+    first, last = _merge_pull(38), _merge_pull(39)
+    rig, watch, pr, merger = retirement_setup(
+        tmp_path, monkeypatch, directives="Closes #38, #39", targets=(first, last),
+    )
+    approve(rig.forgejo, pr)
+    perform = getattr(merger, operation)
+
+    def fail_first(number, *args):
+        if number == first.number:
+            raise error
+        return perform(number, *args)
+
+    monkeypatch.setattr(merger, operation, fail_first)
+    sweep(rig, watch)
+    assert landing_outcome(tmp_path, watch, pr) == [MergeOutcome.MERGED]
+    assert merger.pulls[first.number] == first
+    assert merger.pulls[last.number].state == "closed"
+    assert [number for number, _ in merger.comments] == ([38, 39] if operation == "close_pull" else [39])
+    [record] = [row for row in caplog.records if row.name == "firestorm.watch.landing"]
+    assert f"After merging #{pr.number}, could not retire PR #{first.number}:" in record.message
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("dry_run", MergeOutcome.WAIT), ("wait", MergeOutcome.WAIT), ("refused", MergeOutcome.REFUSED),
+        ("needs_update", MergeOutcome.NEEDS_UPDATE), ("rebase_conflict", MergeOutcome.REBASE_CONFLICT),
+        ("unconfirmed", MergeOutcome.UNCONFIRMED),
+    ],
+)
+def test_landing_without_acknowledged_merge_never_retires_prs(tmp_path, monkeypatch, case, expected):
+    target = _merge_pull(38)
+    rig, watch, pr, merger = retirement_setup(
+        tmp_path, monkeypatch, directives="Supersedes: #38", targets=(target,), dry_run=case == "dry_run",
+    )
+    if case != "wait":
+        approve(rig.forgejo, pr)
+    if case == "refused":
+        merger.login = "not-the-landing-principal"
+
+    def reject_merge(*args, **kwargs):
+        if case == "needs_update":
+            raise ForgejoMergeNeedsUpdate("Branch behind", status=405)
+        if case == "rebase_conflict":
+            raise ForgejoMergeRebaseConflict("Conflict", commit_sha=pr.head_sha)
+        if case == "unconfirmed":
+            raise ForgejoError("forge unavailable", status=503)
+        pytest.fail(f"Unexpected merge attempt in {case}")
+
+    def reject_probe(number):
+        pytest.fail(f"Unexpected retirement probe for #{number} in {case}")
+
+    monkeypatch.setattr(merger, "merge", reject_merge)
+    monkeypatch.setattr(merger, "pull", reject_probe)
+    sweep(rig, watch)
+    assert landing_outcome(tmp_path, watch, pr) == [expected]
+    assert merger.pulls[target.number] == target
+    assert not merger.comments
 
 
 def test_squash_wire_request_pins_head_and_leaves_branch(monkeypatch):
