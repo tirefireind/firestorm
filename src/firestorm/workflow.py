@@ -13,7 +13,7 @@ import starlark
 from jinja2 import meta
 
 from firestorm.bundles.personas import default_persona, validate_persona
-from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS
+from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, new_starlark_module
 from firestorm.watch.config import validate_source
 
 WORKSPACE_KINDS_BY_ROLE = {
@@ -43,7 +43,7 @@ def _hooks(module: starlark.FrozenModule) -> set[str]:
         source = f'load("orchestration.star", hook = "{name}")\ntype(hook)'
         ast = starlark.parse("requires.star", source, dialect=STARLARK_DIALECT)
         try:
-            kind = starlark.eval(starlark.Module(), ast, STARLARK_GLOBALS, loader)
+            kind = starlark.eval(new_starlark_module(), ast, STARLARK_GLOBALS, loader)
         except starlark.StarlarkError:
             continue
         if kind != "function":
@@ -141,7 +141,7 @@ class SavedGraph:
                 raise ValueError("invalid workflow edge")
             self.edges.append({"source": source, "target": target, "label": label, "kind": kind})
 
-        module = starlark.Module()
+        module = new_starlark_module()
         module.add_callable("workflow", workflow)
         module.add_callable("node", node)
         module.add_callable("edge", edge)

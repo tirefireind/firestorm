@@ -26,6 +26,7 @@ from firestorm.bundles.stormfile import (
     STARLARK_GLOBALS,
     Evaluation,
     StormfileError,
+    new_starlark_module,
     resolve_label,
 )
 
@@ -117,7 +118,7 @@ class _StormImports(MetaPathFinder, Loader):
 
             def evaluate(expression: str) -> Any:
                 ast = sl.parse("pytest_import.star", load + expression, dialect=STARLARK_DIALECT)
-                return sl.eval(sl.Module(), ast, STARLARK_GLOBALS, self._loader)
+                return sl.eval(new_starlark_module(), ast, STARLARK_GLOBALS, self._loader)
 
             kind = evaluate("type(_export)")
             if kind == "function":

@@ -28,6 +28,7 @@ from typing import Any
 import starlark as sl
 
 from firestorm.bundles import params
+from firestorm.plugins import vectors
 from firestorm.plugins.agent import MODEL_TIERS as MODEL_TIERS
 from firestorm.plugins.agent import actor_bundle as actor_bundle
 from firestorm.plugins.agent import model_ref as model_ref
@@ -44,6 +45,29 @@ STARLARK_DIALECT = sl.Dialect.extended()
 STARLARK_GLOBALS = sl.Globals.extended_by([sl.LibraryExtension.StructType, sl.LibraryExtension.Json])
 _SYMBOL = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 WEBHOOK_SOURCE_KIND = "ingress_webhook"
+
+
+_VECTOR_OPERATIONS = {
+    "norm": vectors.norm,
+    "dot": vectors.dot,
+    "cosine": vectors.cosine,
+    "cosine_distance": vectors.cosine_distance,
+    "pairwise_cosine": vectors.pairwise_cosine,
+}
+_VECTOR_NAMESPACE = "vector = struct(" + ", ".join(f"{name} = _vector_{name}" for name in _VECTOR_OPERATIONS) + ")"
+
+
+def new_starlark_module() -> sl.Module:
+    """Install Firestorm's stdlib alongside STARLARK_GLOBALS in every evaluation context.
+
+    starlark-pyo3 exposes only built-in extensions on Globals; native callables
+    must be installed on a Module before the resolver sees the user's source.
+    """
+    module = sl.Module()
+    for name, operation in _VECTOR_OPERATIONS.items():
+        module.add_callable(f"_vector_{name}", operation)
+    sl.eval(module, sl.parse("vector.star", _VECTOR_NAMESPACE, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
+    return module
 
 
 class StormfileError(ValueError):
@@ -290,7 +314,7 @@ def new_module(
     declare_param: Any = param,
 ) -> Any:
     """A module a Stormfile or one of its libraries is evaluated in: constructors, prelude, and namespaces."""
-    made = sl.Module()
+    made = new_starlark_module()
     for name, constructor in BUILTINS.items():
         made.add_callable(name, constructor)
 
@@ -361,7 +385,7 @@ def reference_kind(label: str, name: str, loader: Any) -> str:
         '("machine_ref" if hasattr(_referenced, "entry") and hasattr(_referenced, "args") else "struct"))'
     )
     ast = sl.parse("reference_check.star", source, dialect=STARLARK_DIALECT)
-    return sl.eval(sl.Module(), ast, STARLARK_GLOBALS, loader)
+    return sl.eval(new_starlark_module(), ast, STARLARK_GLOBALS, loader)
 
 
 def _validate_references(flowset: dict[str, Any], loader: Any) -> None:

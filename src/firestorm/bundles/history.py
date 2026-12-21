@@ -14,7 +14,7 @@ import starlark as sl
 
 from firestorm.bundles.manifest import Bundle, bundle_loader, digest
 from firestorm.bundles.runtime import RuleError, actor_requests, pack_records
-from firestorm.bundles.stormfile import PRELUDE, STARLARK_DIALECT, STARLARK_GLOBALS, function_parts
+from firestorm.bundles.stormfile import PRELUDE, STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, new_starlark_module
 from firestorm.plugins.registry import PLUGINS
 
 if TYPE_CHECKING:
@@ -131,7 +131,7 @@ class HistoricalRules:
             raise RuleError(f"flow function must come from a bundled module: {label}")
         key = (*parts, coroutine)
         if key not in self._cache:
-            module = sl.Module()
+            module = new_starlark_module()
             source = f"load({json.dumps(label)}, _entry = {json.dumps(function)})\n" + _RESTORE
             if coroutine:
                 module.add_callable("_suspend", self._suspend)
