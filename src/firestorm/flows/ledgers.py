@@ -21,7 +21,7 @@ from typing import Any
 
 import starlark as sl
 
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, STARLARK_DIALECT, STARLARK_GLOBALS
+from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, STARLARK_DIALECT, STARLARK_GLOBALS, new_starlark_module
 
 #: The packaged readers: part of Firestorm's rule library, named as a Stormfile loads it.
 LIBRARY_LABEL = f"{DEFS_LABEL}:ledgers.star"
@@ -133,7 +133,7 @@ def read(repository: Path, commit: str, path: str, fmt: str) -> Any | None:
 
 def rows(ledger: Ledger, content: Any) -> list[str]:
     """The ledger's rows from its content, by its reader, each as its canonical key."""
-    module = sl.Module()
+    module = new_starlark_module()
     if ledger.reader == "custom":
         ast = sl.parse(f"ledger-{ledger.name}.star", ledger.source, dialect=STARLARK_DIALECT)
         sl.eval(module, ast, STARLARK_GLOBALS)

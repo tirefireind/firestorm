@@ -13,6 +13,7 @@ from test_watch_service import Rig, apply_standing_review, register_chat
 from watch_rig import NOW, pull, sha
 
 from firestorm.bundles.replay import replay_bundle
+from firestorm.plugins import embeddings
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.watch import finding_similarity as similarity
 from firestorm.watch.review_publication import PUBLICATION, compatibility_policy
@@ -99,7 +100,7 @@ def configure(rig, monkeypatch, *, score=0.84, fail=False):
             ).encode()
         )
 
-    monkeypatch.setattr(similarity, "urlopen", fake)
+    monkeypatch.setattr(embeddings, "urlopen", fake)
     return inputs
 
 

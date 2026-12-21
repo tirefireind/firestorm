@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
-import math
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from http.client import HTTPException
-from urllib.request import Request, urlopen
+
+from firestorm.plugins import embeddings
 
 log = logging.getLogger(__name__)
+
+cosine = embeddings.cosine
 
 _BOILERPLATE = re.compile(
     r"^\s*(?:#{1,6}\s+)?[*_]*(?:Checks|Reviewer coverage)(?:[*_:\s]*$|[*_]*:)|"
@@ -100,24 +99,6 @@ class FindingMatch:
     shared_files: tuple[str, ...]
 
 
-def _vector(value: object) -> tuple[float, ...]:
-    if not isinstance(value, list) or not value or any(type(item) not in (int, float) for item in value):
-        raise ValueError("expected a nonempty numeric embedding")
-    vector = tuple(float(item) for item in value)
-    if not 0 < math.hypot(*vector) < math.inf:
-        raise ValueError("expected a finite nonzero embedding")
-    return vector
-
-
-def cosine(left: Sequence[float], right: Sequence[float]) -> float | None:
-    if len(left) != len(right):
-        return None
-    lhs, rhs = math.hypot(*left), math.hypot(*right)
-    if not (0 < lhs < math.inf and 0 < rhs < math.inf):
-        return None
-    return max(-1.0, min(1.0, math.fsum((a / lhs) * (b / rhs) for a, b in zip(left, right, strict=True))))
-
-
 def _threshold(env: Mapping[str, str], key: str, default: float) -> float:
     try:
         value = float(env.get(key, str(default)))
@@ -139,45 +120,27 @@ class FindingEmbeddings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> FindingEmbeddings | None:
-        url = env.get("FIRESTORM_EMBEDDING_URL", "").strip().rstrip("/")
-        if not url:
+        client = embeddings.EmbeddingClient.from_env(env)
+        if client is None:
             return None
         return cls(
-            url if url.endswith("/embeddings") else f"{url}/embeddings",
-            env.get("FIRESTORM_EMBEDDING_MODEL") or "qwen3-embedding:latest",
-            env.get("FIRESTORM_EMBEDDING_API_KEY", ""),
+            client.url,
+            client.model,
+            client.api_key,
             _threshold(env, "FIRESTORM_EMBEDDING_THRESHOLD", 0.80),
             _threshold(env, "FIRESTORM_EMBEDDING_SHARED_FILE_THRESHOLD", 0.75),
         )
 
     @property
+    def _client(self) -> embeddings.EmbeddingClient:
+        return embeddings.EmbeddingClient(self.url, self.model, self.api_key)
+
+    @property
     def space(self) -> str:
-        # Never compare embeddings from different deployments/models, even at the same dimension.
-        return hashlib.sha256(f"{self.url}\n{self.model}".encode()).hexdigest()
+        return self._client.space
 
     def embed(self, findings: Sequence[Finding]) -> list[tuple[float, ...]] | None:
-        payload = json.dumps({"model": self.model, "input": [f.embedding_text for f in findings]}).encode()
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        try:
-            if not self.url.startswith(("http://", "https://")):
-                raise ValueError("expected an HTTP(S) embedding URL")
-            with urlopen(Request(self.url, data=payload, headers=headers), timeout=2) as response:
-                data = json.loads(response.read(8 * 1024 * 1024))["data"]
-            if not isinstance(data, list) or len(data) != len(findings):
-                raise ValueError("expected one embedding per input")
-            ordered = sorted(data, key=lambda item: item["index"])
-            if [item["index"] for item in ordered] != list(range(len(findings))):
-                raise ValueError("embedding response indices did not match inputs")
-            vectors = [_vector(item["embedding"]) for item in ordered]
-            if len({len(vector) for vector in vectors}) > 1:
-                raise ValueError("inconsistent embedding dimensions")
-        except (OSError, HTTPException, TypeError, ValueError, KeyError, OverflowError) as exc:
-            # No URLs, credentials, response bodies, or unpublished findings in operator logs.
-            log.warning("Review finding embeddings unavailable (%s); skipping similarity check", type(exc).__name__)
-            return None
-        return vectors
+        return self._client.embed([finding.embedding_text for finding in findings])
 
     def compare(
         self, findings: Sequence[Finding], vectors: Sequence[tuple[float, ...]], history: Sequence[PriorFinding]
