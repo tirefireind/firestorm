@@ -584,7 +584,7 @@ def publication(phase, facts):
 @pytest.mark.parametrize("receipt_exists", [False, True])
 def test_live_identity_fences_workflow_publication(tmp_path, monkeypatch, identity_field, receipt_exists):
     bundle = _panel(tmp_path, tech=True)
-    [target] = bundle.manifest["flowsets"][0]["flows"]
+    [target] = next(bundle.iter_deployments()).targets
     module = '''
 def tier(pr):
     return "strict" if "strict-review" in pr.labels else "normal"

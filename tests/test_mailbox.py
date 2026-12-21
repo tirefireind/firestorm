@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 from job_fixtures import add_job
 
-from firestorm.bundles.manifest import BundleError, _topology_problems, build_stormfile
+from firestorm.bundles.manifest import Bundle, BundleError, _topology_problems, build_stormfile
 from firestorm.bundles.stormfile import actor_bundle, model_ref, prompt_ref
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox import Mailbox, OutboundFull, failure_id
@@ -162,7 +162,8 @@ def test_bad_actor_declaration(field, value):
 
 def test_compile_directed_topology():
     def topology(*actors):
-        return [{"flows": [{"attr": {"actors": list(actors)}}]}]
+        bundle = Bundle({"flowsets": [{"flows": [{"attr": {"actors": list(actors)}}]}]})
+        return bundle.iter_deployments()
 
     def actor(name, **kwargs):
         return actor_bundle(name, "supervisor", model_ref("p/m"), prompt_ref("p.md"), **kwargs)

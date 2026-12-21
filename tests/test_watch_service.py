@@ -1394,17 +1394,18 @@ storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [
         repair_policy, repair_step, repair_arbitrator, reactor_policy, publication_policy, owner_ci_wake, auto_rebase,
     ))
     compiled = (build_saved_fixture if historical else build_stormfile)(stormfile)
+    review_target = next(compiled.iter_deployments()).targets[0]
     if auto_rebase is not None:
         [label] = [label for label in compiled.manifest["modules"] if label.endswith(":replay.star")]
-        compiled.manifest["flowsets"][0]["flows"][0]["decisions"]["auto_rebase"] = {
+        review_target["decisions"]["auto_rebase"] = {
             "kind": "machine_ref", "label": label, "name": "select",
         }
     if legacy_reactor:
         # Model an already-applied manifest from before the reactor attr existed.
-        compiled.manifest["flowsets"][0]["flows"][0]["attr"].pop("reactor")
+        review_target["attr"].pop("reactor")
     if legacy_binding:
         # Simulate a manifest compiled before the review rule had repair_step.
-        attrs = compiled.manifest["flowsets"][0]["flows"][0]["attr"]
+        attrs = review_target["attr"]
         attrs.pop("repair_step")
         attrs.pop("repair_arbitrator", None)
     install(compiled, instance, environ={"REVIEWER": "secret"})
@@ -4393,7 +4394,7 @@ apply([flowset(name = "reviews", flows = [review], triggers = [
     historical = flow in {"legacy", "legacy_stock", "custom"} or sweep_ref != "graph_ref"
     compiled = (build_saved_fixture if historical else build_stormfile)(stormfile)
     if flow in {"legacy", "legacy_stock"}:
-        target = compiled.manifest["flowsets"][0]["flows"][0]
+        target = next(compiled.iter_deployments()).targets[0]
         for slot in ("turn_baseline", "turn_compat", "review_sweep"):
             target["decisions"].pop(slot)
         target["attr"].pop(PUBLICATION)

@@ -68,9 +68,10 @@ def render(notes, metadata):
     )
     bundle = build_saved_fixture(stormfile)
     if legacy_ref:
-        manifest = deepcopy(bundle.manifest)
-        [flowset] = manifest["flowsets"]
-        [target] = flowset["flows"]
+        bundle = Bundle(manifest=deepcopy(bundle.manifest), layers=bundle.layers.copy())
+        manifest = bundle.manifest
+        [deployment] = bundle.iter_deployments()
+        [target] = deployment.targets
         target["actions"]["record_disposition"]["implementation"] = ":implementation.star.record_disposition"
         manifest.pop("prelude")
         # Before preludes were stored, libraries used function-valued constructors.
@@ -87,10 +88,9 @@ old_rule = flow_rule(dispose_impl, attrs = {}, actions = [old_action])
 old_target = old_rule(name = "legacy")
 """
         source = f'load("{legacy_library}", "old_target")\n' + source
-        layers = {**bundle.layers, digest(source): source, digest(legacy_source): legacy_source}
+        bundle.layers.update({digest(source): source, digest(legacy_source): legacy_source})
         manifest["modules"].update({label: digest(source), legacy_library: digest(legacy_source)})
-        manifest["layers"] = sorted(layers)
-        bundle = Bundle(manifest=manifest, layers=layers)
+        manifest["layers"] = sorted(bundle.layers)
     # Load the persisted implementation and its dependency after the checkout has changed.
     (tmp_path / "implementation.star").unlink()
     render.write_text('def render(notes, metadata):\n    return "checkout copy"\n')

@@ -55,8 +55,8 @@ SECRETS = {
 
 
 def _flows(bundle) -> dict[str, dict]:
-    [flowset] = bundle.manifest["flowsets"]
-    return {flow["name"]: flow for flow in flowset["flows"]}
+    [deployment] = bundle.iter_deployments()
+    return deployment.target_index()
 
 
 def _project(tmp_path: Path, stormfile: str) -> Path:
@@ -1037,7 +1037,7 @@ nodes.update(run = storm.node(body, D, handoffs = {"send": "effect"}), effect = 
 policy.nodes.update(nodes)
 ''')
     bundle = build_stormfile(_project(tmp_path, _WEBHOOK_TARGETS + "\nstorm.apply([first])\n"))
-    [target] = bundle.deployments[0]["flows"]
+    [target] = next(bundle.iter_deployments()).targets
     graph = RuleRuntime(bundle).graph(target["implementation"])
     assert graph.analysis.states == {"run"}
     assert not graph.analysis.handoffs
@@ -1378,7 +1378,8 @@ policy = struct(kind = "rule_graph", graph_abi = "isolated-declaration", snapsho
     with pytest.raises(BundleError, match=expected):
         validate_current(reopened)
     # Decoding an already-pinned raw graph does not opt into fresh admission.
-    assert RuleRuntime(reopened).graph(reopened.deployments[0]["flows"][0]["implementation"]).name == "bad name"
+    target = next(reopened.iter_deployments()).targets[0]
+    assert RuleRuntime(reopened).graph(target["implementation"]).name == "bad name"
 
 
 @pytest.mark.parametrize("attach", [False, True])
@@ -1511,7 +1512,7 @@ override = storm.rule(name = "override", arguments = [storm.provider("dict")],
     path.write_text(source.replace("storm.apply([deployment])", "storm.apply([])"))
     expected = rf"decisions\.{slot}: .*no current host contract"
     assert re.search(expected, "\n".join(check(path)))
-    [target] = bundle.deployments[0]["flows"]
+    [target] = next(bundle.iter_deployments()).targets
     target["decisions"][slot] = {"kind": "graph_ref", "label": ":override.star", "name": "override"}
     layer = digest(source)
     bundle.layers[layer] = source

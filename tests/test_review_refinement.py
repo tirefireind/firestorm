@@ -67,7 +67,7 @@ broken = storm.rule(name = "broken", arguments = _args, graph = {"run": storm.no
     bundle = read(write(build_stormfile(stormfile), root / "bundle"))
     # The loaded interaction must not consult the live Stormfile or its module.
     (root / "threshold.star").unlink()
-    targets = {target["name"]: target for target in bundle.manifest["flowsets"][0]["flows"]}
+    targets = next(bundle.iter_deployments()).target_index()
     return bundle, targets
 
 
