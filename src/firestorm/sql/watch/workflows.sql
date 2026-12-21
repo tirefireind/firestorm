@@ -312,3 +312,107 @@ ORDER BY rowid DESC;
 
 -- name: retire-review-run!
 UPDATE review_run SET state = 'stale' WHERE id = :id;
+
+-- name: migration_0064_host_effect_receipts#
+-- Keep the old table and pin view for already-open dispatchers and rollback.
+-- Commit the backfill, bridges, and migration receipt in one transaction.
+BEGIN IMMEDIATE;
+
+CREATE TABLE host_effect_receipt (
+    run_id TEXT NOT NULL REFERENCES review_run (id) ON DELETE CASCADE,
+    future_key TEXT NOT NULL,
+    effect_name TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'settled')),
+    receipt_json TEXT CHECK (json_valid(receipt_json)),
+    settled_at TEXT,
+    CHECK ((status = 'pending' AND effect_name = 'embed' AND receipt_json IS NULL AND settled_at IS NULL)
+        OR (status = 'settled' AND receipt_json IS NOT NULL AND settled_at IS NOT NULL)),
+    PRIMARY KEY (run_id, future_key)
+);
+
+CREATE VIEW host_effect_embedding_ref AS
+SELECT json_extract(effect.receipt_json, '$.embedding_space') AS embedding_space, hashes.value AS text_sha256
+FROM host_effect_receipt AS effect, json_each(effect.receipt_json, '$.text_hashes') AS hashes
+WHERE effect.effect_name = 'embed' AND effect.status = 'settled';
+
+INSERT INTO host_effect_receipt (run_id, future_key, effect_name, request_hash, status, receipt_json, settled_at)
+SELECT run_id, future_key, effect_name, request_hash, status, receipt_json, settled_at FROM workflow_host_effect;
+
+-- A receipt's key and fingerprint are immutable. Inserts mirror once, and only
+-- the pending-to-settled transition can update the other side. The guards stop
+-- echoes even with recursive triggers enabled, without weakening direct inserts.
+CREATE TRIGGER host_effect_receipt_from_previous_insert AFTER INSERT ON workflow_host_effect
+WHEN NOT EXISTS (SELECT 1 FROM host_effect_receipt WHERE (run_id, future_key) = (NEW.run_id, NEW.future_key))
+BEGIN
+    INSERT INTO host_effect_receipt (run_id, future_key, effect_name, request_hash, status, receipt_json, settled_at)
+    VALUES (NEW.run_id, NEW.future_key, NEW.effect_name, NEW.request_hash, NEW.status, NEW.receipt_json, NEW.settled_at);
+END;
+
+CREATE TRIGGER host_effect_receipt_from_previous_settle AFTER UPDATE OF status ON workflow_host_effect
+WHEN OLD.status = 'pending' AND NEW.status = 'settled'
+BEGIN
+    UPDATE host_effect_receipt SET status = NEW.status, receipt_json = NEW.receipt_json, settled_at = NEW.settled_at
+    WHERE (run_id, future_key) = (NEW.run_id, NEW.future_key) AND status = 'pending';
+END;
+
+CREATE TRIGGER host_effect_receipt_from_previous_delete AFTER DELETE ON workflow_host_effect
+BEGIN
+    DELETE FROM host_effect_receipt WHERE (run_id, future_key) = (OLD.run_id, OLD.future_key);
+END;
+
+CREATE TRIGGER host_effect_receipt_to_previous_insert AFTER INSERT ON host_effect_receipt
+WHEN NOT EXISTS (SELECT 1 FROM workflow_host_effect WHERE (run_id, future_key) = (NEW.run_id, NEW.future_key))
+BEGIN
+    INSERT INTO workflow_host_effect (run_id, future_key, effect_name, request_hash, status, receipt_json, settled_at)
+    VALUES (NEW.run_id, NEW.future_key, NEW.effect_name, NEW.request_hash, NEW.status, NEW.receipt_json, NEW.settled_at);
+END;
+
+CREATE TRIGGER host_effect_receipt_to_previous_settle AFTER UPDATE OF status ON host_effect_receipt
+WHEN OLD.status = 'pending' AND NEW.status = 'settled'
+BEGIN
+    UPDATE workflow_host_effect SET status = NEW.status, receipt_json = NEW.receipt_json, settled_at = NEW.settled_at
+    WHERE (run_id, future_key) = (NEW.run_id, NEW.future_key) AND status = 'pending';
+END;
+
+CREATE TRIGGER host_effect_receipt_to_previous_delete AFTER DELETE ON host_effect_receipt
+BEGIN
+    DELETE FROM workflow_host_effect WHERE (run_id, future_key) = (OLD.run_id, OLD.future_key);
+END;
+
+-- name: host-effect-fingerprints
+-- Plans verify fingerprints without re-reading potentially large read receipts.
+SELECT future_key, effect_name, request_hash
+FROM host_effect_receipt WHERE run_id = :run_id ORDER BY future_key;
+
+-- name: host-effect-receipt?
+SELECT effect_name, request_hash, status, receipt_json FROM host_effect_receipt
+WHERE run_id = :run_id AND future_key = :future_key;
+
+-- name: insert-host-effect-receipt!
+INSERT INTO host_effect_receipt (run_id, future_key, effect_name, request_hash, status, receipt_json, settled_at)
+VALUES (:run_id, :future_key, :effect_name, :request_hash,
+        CASE WHEN :receipt_json IS NULL THEN 'pending' ELSE 'settled' END, :receipt_json, :settled_at);
+
+-- name: settle-host-effect-receipt!
+UPDATE host_effect_receipt SET status = 'settled', receipt_json = :receipt_json, settled_at = :now
+WHERE run_id = :run_id AND future_key = :future_key AND status = 'pending';
+
+-- name: prune-embeddings!
+DELETE FROM embedding_cache WHERE (embedding_space, text_sha256) IN (
+    SELECT embedding_space, text_sha256 FROM embedding_cache
+    WHERE (embedding_space, text_sha256) NOT IN (
+        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(:protected_json)
+    )
+    AND (embedding_space, text_sha256) NOT IN (SELECT embedding_space, text_sha256 FROM host_effect_embedding_ref)
+    ORDER BY last_used_at, embedding_space, text_sha256
+    LIMIT max(0, (SELECT count(*) FROM embedding_cache) - :max_entries)
+);
+
+-- name: count-prunable-embeddings?
+SELECT min(
+    max(0, (SELECT count(*) FROM embedding_cache) - :max_entries),
+    (SELECT count(*) FROM embedding_cache WHERE (embedding_space, text_sha256) NOT IN (
+        SELECT embedding_space, text_sha256 FROM host_effect_embedding_ref
+    ))
+) AS total;

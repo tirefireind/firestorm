@@ -144,7 +144,7 @@ def test_invalid_predicates_do_not_leave_a_receipt(where):
         host.start("scope", "query")
         with pytest.raises((ValueError, TypeError), match="where|predicate|exists"):
             host.replay("scope", "query", NOW, _plan(_READ, {"query": {"where": where}}))
-        assert list(host.q.workflow_host_effects(run_id="query")) == []
+        assert list(host.q.host_effect_fingerprints(run_id="query")) == []
 
 
 def test_batch_rollback_and_request_hash_verification():
@@ -161,7 +161,7 @@ def run(ctx):
         with pytest.raises(ValueError, match="envelope"):
             host.replay("scope", "run", NOW, bad_batch)
         assert host.q.storm_document(storm_id="scope", collection="records", doc_id="first") is None
-        assert list(host.q.workflow_host_effects(run_id="run")) == []
+        assert list(host.q.host_effect_fingerprints(run_id="run")) == []
         host.replay("scope", "run", NOW, _plan(_WRITE, {"name": "original"}))
         with pytest.raises(ValueError, match="different inputs"):
             host.replay("scope", "run", NOW, _plan(_WRITE, {"name": "changed"}))
@@ -169,7 +169,7 @@ def run(ctx):
             host.replay("scope", "run", NOW, _plan("def run(ctx):\n    ctx.actions.done(None)\n"))
         with pytest.raises(ValueError, match="omitted"):
             host.replay("scope", "run", NOW, _plan(_READ))
-        assert len(list(host.q.workflow_host_effects(run_id="run"))) == 5
+        assert len(list(host.q.host_effect_fingerprints(run_id="run"))) == 5
 
 
 def test_starlark_cannot_supply_scope_and_nonworkflow_hosts_do_not_expose_actions():
@@ -226,4 +226,4 @@ def run(ctx):
     with MemoryHostEffects() as host:
         host.start("scope", "run")
         assert host.replay("scope", "run", NOW, plan)["completions"] == ["ok"]
-        assert len(list(host.q.workflow_host_effects(run_id="run"))) == 63
+        assert len(list(host.q.host_effect_fingerprints(run_id="run"))) == 63
