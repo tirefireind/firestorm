@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from firestorm.chat_models import validate_chat_model
+from firestorm.plugins.agent import ASSIGNMENT_POLICY, AssignmentAllocation
 from firestorm.plugins.saved import source_kinds, source_sessions
 from firestorm.runtime.attachments import attachment_refs
 from firestorm.titles import MAX_JOB_TITLE
@@ -97,16 +98,8 @@ _GROUPS = {
 }
 _GROUPS[LEDGER] = {**_GROUPS[MEND], "scope": {"labels", "exclude_labels", "only_spans"}}
 _GROUPS[CHIT] = {"scope": {"milestones"}}
-SUPERVISOR_BUCKETS = ("implementer", "finisher", "supervisor")
-
-
-def bucket_name(bucket: str) -> str:
-    """An allocation bucket as a head reads it: the `supervisor` bucket holds primes under it."""
-    return "prime" if bucket == "supervisor" else bucket
-
-
 _GROUPS[SUPERVISE] = {key: value for key, value in _GROUPS[MEND].items() if key != "scope"}
-_GROUPS[SUPERVISE]["allocation"] = {"tokens", *SUPERVISOR_BUCKETS}
+_GROUPS[SUPERVISE]["allocation"] = {"tokens", *ASSIGNMENT_POLICY.keys}
 #: A prime whose source names a watchdog has a model auditor woken on each new efficacy alarm.
 _GROUPS[SUPERVISE]["watchdog"] = {"authority"}
 WATCHDOG_AUTHORITIES = ("advise", "steer", "redrive")
@@ -158,26 +151,6 @@ class FrontierPolicy:
     """Which of chit's tickets a frontier source reads. No milestones: chit's own focus."""
 
     milestones: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class SupervisorAllocation:
-    tokens: int
-    limits: dict[str, int]
-
-    def reserves_finisher(self, usage: dict[str, int]) -> bool:
-        return self.tokens > 1 and self.limits["finisher"] > 0 and usage["finisher"] == 0
-
-    def hold_reason(self, bucket: str, usage: dict[str, int]) -> str | None:
-        used = sum(usage.values())
-        if usage[bucket] >= self.limits[bucket] or used >= self.tokens:
-            return (
-                f"no {bucket_name(bucket)} token available ({usage[bucket]}/{self.limits[bucket]} in that bucket, "
-                f"{used}/{self.tokens} total). Finish or stop an existing assignment, or wait for a pending request."
-            )
-        if bucket != "finisher" and used == self.tokens - 1 and self.reserves_finisher(usage):
-            return "the last free token is reserved for a finisher taking over an existing pull request"
-        return None
 
 
 @dataclass(frozen=True)
@@ -233,7 +206,7 @@ class WatchConfig:
     attachments: tuple[dict[str, Any], ...] = ()
     title: str = ""
     other_roles: tuple[str, ...] = ()
-    allocation: SupervisorAllocation | None = None
+    allocation: AssignmentAllocation | None = None
     rebase: RebasePolicy | None = None
     #: The minions a prime has attached; a prime revision that names none has the ones it configures.
     minions: tuple[str, ...] = ()
@@ -613,14 +586,14 @@ def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, 
     )
 
 
-def supervisor_allocation(values: Mapping[str, Any], slots: int, *, where: str = "allocation.") -> SupervisorAllocation:
+def supervisor_allocation(values: Mapping[str, Any], slots: int, *, where: str = "allocation.") -> AssignmentAllocation:
     tokens = _whole(values, "tokens", slots, where=where)
-    defaults = {"implementer": tokens, "finisher": tokens, "supervisor": min(1, tokens)}
+    defaults = ASSIGNMENT_POLICY.default_limits(tokens)
     limits = {bucket: _whole(values, bucket, default, where=where) for bucket, default in defaults.items()}
     for bucket, limit in limits.items():
         if limit > tokens:
             raise ValueError(f"{where}{bucket} cannot exceed tokens")
-    return SupervisorAllocation(tokens, limits)
+    return AssignmentAllocation(tokens, limits)
 
 
 def _frontier(name: str, where: str, options: Mapping[str, Any], scope: Mapping[str, Any]) -> WatchConfig:

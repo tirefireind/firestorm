@@ -31,6 +31,49 @@ def test_checkout_refuses_before_touching_git(grants, leased, filesystem, refusa
     checkout.prepare_slot.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "tokens, finisher_limit, usage, reserved",
+    [(1, 1, 0, False), (2, 0, 1, False), (2, 2, 1, True)],
+)
+def test_installed_assignment_bucket_defaults_and_last_token(tokens, finisher_limit, usage, reserved):
+    policy = agent.ASSIGNMENT_POLICY
+    limits = policy.default_limits(tokens)
+    assert list(limits.items()) == [("implementer", tokens), ("finisher", tokens), ("supervisor", 1)]
+    limits["finisher"] = finisher_limit
+    allocation = agent.AssignmentAllocation(tokens, limits)
+    counted = dict.fromkeys(limits, 0) | {"implementer": usage}
+    assert allocation.reserves_last_token(counted) is reserved
+    assert bool(allocation.hold_reason(policy.task_bucket(), counted)) is reserved
+    if finisher_limit:
+        assert allocation.hold_reason(policy.task_bucket(has_pr=True), counted) is None
+
+
+def test_installed_assignment_policy_refuses_an_unknown_last_token_beneficiary():
+    installed = agent._load_host_policy()["assignment"]
+    with pytest.raises(ValueError, match="invalid installed last-token reservation"):
+        agent.AssignmentPolicy.load(installed | {"last_token": "not_an_assignment"})
+
+
+@pytest.mark.parametrize("field, name", [("task_action", "spawn_tasks"), ("child_action", "spawn_child")])
+def test_install_refuses_assignment_action_ids_not_recognized_by_the_queue(field, name):
+    installed = agent._load_host_policy()["assignment"]
+    with pytest.raises(ValueError, match="must match the command queue protocol"):
+        agent.AssignmentPolicy.load(installed | {field: name})
+
+
+@pytest.mark.parametrize("mode", ["rename", "swap"])
+def test_install_refuses_bucket_keys_that_would_drop_or_misapply_saved_caps(mode):
+    installed = agent._load_host_policy()["assignment"]
+    buckets = installed["buckets"]
+    if mode == "rename":
+        buckets["pull_takeover"]["key"] = "finishers"
+    else:
+        fresh, takeover = buckets["new_task"], buckets["pull_takeover"]
+        fresh["key"], takeover["key"] = takeover["key"], fresh["key"]
+    with pytest.raises(ValueError, match="must match the saved allocation protocol in order"):
+        agent.AssignmentPolicy.load(installed)
+
+
 def test_checkout_dispatch_and_signature_share_the_same_registration():
     checkout = Mock()
     effect = PLUGINS.effects["checkout_slot"]

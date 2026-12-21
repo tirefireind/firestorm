@@ -19,6 +19,9 @@ class SavedTarget:
 
 
 _DATA = json.loads(files("firestorm_starlark").joinpath("host/saved_bindings.json").read_text())
+# Immutable IDs used by the command queue and saved allocation limits, not session classes.
+ASSIGNMENT_ACTION_IDS = tuple(_DATA["assignment_wire"]["actions"])
+ASSIGNMENT_BUCKET_KEYS = tuple(_DATA["assignment_wire"]["buckets"])
 _TARGETS = {
     key: SavedTarget(
         overlay=value.get("overlay", ""),
