@@ -178,46 +178,45 @@ BEGIN
 END;
 
 -- name: review-run-by-id?
--- Keep the existing query field name at the caller boundary.
 SELECT
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, state, result_json,
-    rule_key AS flow_key, supersession_group, next_replay_at
+    rule_key, supersession_group, next_replay_at
 FROM review_run
 WHERE id = :id;
 
--- name: workflow-matching-runs
+-- name: matching-review-runs
 SELECT
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, state, result_json,
-    rule_key AS flow_key, supersession_group, next_replay_at
+    rule_key, supersession_group, next_replay_at
 FROM review_run
 WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND base_ref = :base_ref AND state <> 'stale'
 ORDER BY rowid DESC;
 
--- name: live-workflow-runs
+-- name: live-review-runs
 SELECT
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, state, result_json,
-    rule_key AS flow_key, supersession_group, next_replay_at
+    rule_key, supersession_group, next_replay_at
 FROM review_run
 WHERE watch_id = :watch_id AND state IN ('running', 'held');
 
--- name: workflow-replay-clock?
+-- name: review-run-replay-clock?
 SELECT MIN(COALESCE(next_replay_at, '')) AS next_at FROM review_run
 WHERE watch_id = :watch_id AND state IN ('running', 'held');
 
--- name: defer-due-workflows!
+-- name: defer-due-review-runs!
 UPDATE review_run SET next_replay_at = :next_replay_at
 WHERE
     watch_id = :watch_id AND state IN ('running', 'held')
     AND (next_replay_at IS NULL OR next_replay_at <= :now);
 
--- name: schedule-workflow-replay!
+-- name: schedule-review-run-replay!
 UPDATE review_run SET next_replay_at = :next_replay_at
 WHERE id = :id AND state IN ('running', 'held');
 
--- name: last-reviewed-workflow?
+-- name: last-posted-review-run?
 SELECT
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, state, result_json,
-    rule_key AS flow_key, supersession_group, next_replay_at
+    rule_key, supersession_group, next_replay_at
 FROM review_run
 WHERE watch_id = :watch_id AND pr = :pr AND state = 'posted'
 ORDER BY rowid DESC
@@ -228,10 +227,10 @@ INSERT OR IGNORE INTO review_run (
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, rule_key, supersession_group
 )
 VALUES (
-    :id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :manifest_id, :event_json, :flow_key, :supersession_group
+    :id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :manifest_id, :event_json, :rule_key, :supersession_group
 );
 
--- name: supersede-workflow-group!
+-- name: supersede-review-run-group!
 UPDATE review_run SET state = 'superseded'
 WHERE
     watch_id = :watch_id AND supersession_group = :supersession_group AND id <> :id
@@ -285,7 +284,7 @@ WHERE
     )
 ORDER BY c.attempt;
 
--- name: stale-failed-workflow-revision!
+-- name: stale-failed-review-runs!
 UPDATE review_run SET state = 'stale'
 WHERE watch_id = :watch_id AND pr = :pr AND state = 'failed' AND manifest_id <> :manifest_id;
 
@@ -296,7 +295,7 @@ WHERE watch_id = :watch_id AND pr = :pr AND state IN ('no_verdict', 'failed', 'w
 -- name: live-acceptance-decisions
 SELECT
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, state, result_json,
-    rule_key AS flow_key, supersession_group, next_replay_at
+    rule_key, supersession_group, next_replay_at
 FROM review_run
 WHERE watch_id = :watch_id AND state = 'needs_decision'
     AND json_extract(result_json, '$.consultation_id') IS NOT NULL;
@@ -304,12 +303,12 @@ WHERE watch_id = :watch_id AND state = 'needs_decision'
 -- name: acceptance-decision-runs
 SELECT
     id, watch_id, pr, head_sha, base_ref, base_sha, manifest_id, event_json, state, result_json,
-    rule_key AS flow_key, supersession_group, next_replay_at
+    rule_key, supersession_group, next_replay_at
 FROM review_run
 WHERE
     watch_id = :watch_id AND pr = :pr AND state IN ('needs_decision', 'stale')
     AND json_extract(result_json, '$.consultation_id') IS NOT NULL
 ORDER BY rowid DESC;
 
--- name: retire-workflow!
+-- name: retire-review-run!
 UPDATE review_run SET state = 'stale' WHERE id = :id;

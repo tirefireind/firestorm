@@ -479,48 +479,49 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                 assert dispatches_after == dispatches
             else:
                 assert feed == initial_feed
-            assert q.last_reviewed_workflow(watch_id="watch-a", pr=42).id == "a-posted"
+            assert q.last_posted_review_run(watch_id="watch-a", pr=42).id == "a-posted"
             assert {r.review_id: (r.id, r.published_at) for r in q.scoreboard_reviews(watch_id="watch-a")} == {
                 71: ("z-older", None), 72: ("a-posted", _STAMP),
             }
             held = q.review_run_by_id(id="held")
-            assert (held.manifest_id, held.event_json, held.flow_key, held.result_json) == ("review-v1", _PIN, "review", None)
-            assert q.workflow_replay_clock(watch_id="watch-a").next_at == _STAMP
+            assert (held.manifest_id, held.event_json, held.rule_key, held.result_json) == ("review-v1", _PIN, "review", None)
+            assert q.review_run_replay_clock(watch_id="watch-a").next_at == _STAMP
             assert q.workflow_futures(run_id="held").fetchone().activation_id == "linked"
             assert [r.activation_id for r in q.ordinary_review_cases(watch_id="watch-a", pr=42, head_sha="head-a")] == [
                 "ordinary", "old-actor",
             ]
 
-            run = dict(**_JOURNAL_SCOPE, id="later", base_sha="base-a", manifest_id="review-v2", event_json="{}",
-                       flow_key="review", supersession_group="review-group")
+            run = dict(**_JOURNAL_SCOPE, base_sha="base-a", manifest_id="review-v2", event_json="{}",
+                       supersession_group="review-group")
+            old_run = dict(run, id="later", flow_key="review")
             reservation = dict(run_id="held", future_key="actor", request_hash="actor-hash", expires_at=_STAMP)
             legacy_effect = reservation | {"run_id": "later"}
             with old:
-                assert old.execute(_INSERT_OLD_RUN, run).rowcount == 0  # The held run still owns the snapshot.
+                assert old.execute(_INSERT_OLD_RUN, old_run).rowcount == 0  # The held run still owns the snapshot.
                 assert old.execute("UPDATE workflow_run SET state = 'stale' WHERE id = 'held'").rowcount == 1
-                assert old.execute(_INSERT_OLD_RUN, run).rowcount == 1
+                assert old.execute(_INSERT_OLD_RUN, old_run).rowcount == 1
                 assert old.execute(_INSERT_OLD_EFFECT, reservation).rowcount == 0
                 assert old.execute(_INSERT_OLD_EFFECT, legacy_effect).rowcount == 1
                 old.execute("INSERT INTO workflow_future VALUES ('later', 'actor', 'actor-hash', 'old-actor')")
                 assert q.review_run_by_id(id="later") is None
-            assert q.workflow_matching_runs(**_JOURNAL_SCOPE).fetchone().id == "later"
-            assert q.workflow_replay_clock(watch_id="watch-a").next_at == ""
+            later = q.matching_review_runs(**_JOURNAL_SCOPE).fetchone()
+            assert (later.id, later.rule_key) == ("later", "review")
+            assert q.review_run_replay_clock(watch_id="watch-a").next_at == ""
             assert q.review_run_future(activation_id="old-actor").run_id == "later"
             assert q.review_run_effect(run_id="later", future_key="actor").request_hash == "actor-hash"
-            assert q.insert_review_run(**(run | {"id": "duplicate"})) == 0
+            assert q.insert_review_run(**run, id="duplicate", rule_key="review") == 0
             assert q.insert_review_run_effect(**(legacy_effect | {"request_hash": "wrong"})) == 0
 
-            new_run = run | {"id": "current", "flow_key": "other"}
             new_effect = reservation | {"run_id": "current", "future_key": "report"}
             with db:
-                assert q.insert_review_run(**new_run) == 1
+                assert q.insert_review_run(**run, id="current", rule_key="other") == 1
                 assert q.insert_review_run_effect(**new_effect) == 1
                 q.insert_review_run_future(run_id="current", future_key="report", request_hash="actor-hash",
                                            activation_id="ordinary")
-                assert q.schedule_workflow_replay(id="current", next_replay_at=_STAMP) == 1
+                assert q.schedule_review_run_replay(id="current", next_replay_at=_STAMP) == 1
                 assert q.finish_review_run(id="later", state="posted", result_json=_PUBLICATION) == 1
                 assert old.execute("SELECT state FROM workflow_run WHERE id = 'later'").fetchone()[0] == "running"
-            assert old.execute(_INSERT_OLD_RUN, new_run).rowcount == 0
+            assert old.execute(_INSERT_OLD_RUN, dict(run, id="current", flow_key="other")).rowcount == 0
             assert old.execute(_INSERT_OLD_EFFECT, new_effect).rowcount == 0
             old.rollback()
             with pytest.raises(sqlite3.IntegrityError), db:
@@ -536,7 +537,7 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     migrate_databases(tmp_path, web_path)
     with closing(DispatchStore(dispatch_path, migrate=False).db) as db:
         q = _watch_queries.Queries(db)
-        assert q.last_reviewed_workflow(watch_id="watch-a", pr=42).id == "later"
+        assert q.last_posted_review_run(watch_id="watch-a", pr=42).id == "later"
         assert q.review_run_future(activation_id="ordinary").run_id == "current"
         assert q.review_run_effect(run_id="current", future_key="report").expires_at == _STAMP
         assert _journal_rows(db, "review") == _journal_rows(db, "workflow")
