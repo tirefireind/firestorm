@@ -438,9 +438,9 @@ FROM sqlite_master
 WHERE type = 'table' AND name = 'decision_chart_trace';
 
 -- name: review-continuation-receipts
-SELECT t.phase, t.chart, t.observed_at, COALESCE(t.observation_json, p.observation_json) AS observation_json, d.definition_json
+SELECT t.phase, t.chart, t.digest, t.observed_at, COALESCE(t.observation_json, p.observation_json) AS observation_json, d.definition_json
 FROM decision_chart_trace AS t
-JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest
+LEFT JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest
 LEFT JOIN decision_trace_payload AS p ON p.id = t.payload_id
 WHERE t.watch_id = :watch_id AND t.entity_key = :entity_key
   AND (t.observation_json IS NOT NULL OR t.payload_id IS NOT NULL)
@@ -450,9 +450,9 @@ WHERE t.watch_id = :watch_id AND t.entity_key = :entity_key
 ORDER BY t.id;
 
 -- name: review-continuation-legacy-receipts
-SELECT t.phase, t.chart, t.observed_at, t.observation_json, d.definition_json
+SELECT t.phase, t.chart, t.digest, t.observed_at, t.observation_json, d.definition_json
 FROM decision_chart_trace AS t
-JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest
+LEFT JOIN decision_chart_definition AS d ON d.chart = t.chart AND d.digest = t.digest
 WHERE t.watch_id = :watch_id AND t.entity_key = :entity_key
   AND t.observation_json IS NOT NULL
   AND (t.chart = 'review_continuation'

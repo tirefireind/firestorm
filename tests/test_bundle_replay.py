@@ -15,11 +15,17 @@ import pytest
 
 from firestorm.bundles import manifest
 from firestorm.bundles.cli import main
-from firestorm.bundles.replay import CATEGORIES, SAMPLE_LIMIT, parse_since, replay_stormfile
-from firestorm.bundles.stormfile import DEFS
+from firestorm.bundles.continuation_replay import replay_review_continuation
+from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.replay import CATEGORIES, SAMPLE_LIMIT, parse_since, replay_bundle, replay_stormfile
+from firestorm.bundles.runtime import RuleError
+from firestorm.bundles.stormfile import DEFS, PRELUDE
 from firestorm.connections import read_only
 from firestorm.driver.scheduler import DispatchStore
-from firestorm.statechart import StateChart
+from firestorm.statechart import DecisionTrace, StateChart
+from firestorm.watch.review_continuation import CONTINUATION
+from firestorm.watch.review_publication import PUBLICATION
+from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
 
 NOW = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
 SINCE = "2026-12-14T12:00:00+00:00"
@@ -39,6 +45,216 @@ CANDIDATE = SOURCE.replace(
     'return step.wait(turn = "waiting", reason = prior.reason)',
     'return step.wait(turn = "waiting", reason = "candidate reason" if facts.item == "reason" else prior.reason)',
 )
+
+
+@pytest.fixture
+def frozen_graph(tmp_path):
+    # Serialize the old pin directly: this target need not be admitted by today's Stormfile builder.
+    label = ":policy.star"
+    modules = {
+        label: """
+load(":helper.star", "reason")
+def inspect(facts):
+    effects = facts["effects"]
+    if not effects:
+        return step.classical(turn = "reviewer", action = "observe_restack", reason = reason())
+    if "observe_git" not in effects:
+        return step.classical(turn = "reviewer", action = "observe_git", reason = reason())
+    if facts.get("fail") or effects.keys() != ["observe_restack", "observe_git"]:
+        fail("saved evaluation failed")
+    return step.done(turn = "reviewer", action = "continue", reason = reason())
+def finish(facts):
+    return step.done(turn = "reviewer", reason = reason() + ": alternate")
+observe = storm.node(inspect, storm.provider("dict"))
+settle = storm.node(finish, storm.provider("dict"))
+exported = storm.rule(name = "old-display", arguments = [storm.provider("dict")],
+    entry = "inspect", entries = ["inspect", "finish"],
+    graph = {"inspect": observe, "finish": settle}, decision = True)
+sibling = storm.rule(name = "other-display", arguments = [storm.provider("dict")],
+    entry = "finish", graph = {"finish": settle}, decision = True)
+# Valid Starlark outside the legacy machine analyzer's AST subset. Neither graph
+# export should depend on whether the analyzer can decode this sibling declaration.
+entrypoints = {"finish": finish}
+storm.machine(name = "not_decision", entry = entrypoints["finish"], args = [dict], decision = True)
+not_decision = storm.rule(name = "not-decision", arguments = [storm.provider("dict")],
+    entry = "finish", graph = {"finish": settle})
+""",
+        ":helper.star": "def reason():\n    return saved_marker\n",
+    }
+    prelude = PRELUDE + '\nsaved_marker = "snapshot"\n'
+    layers = {manifest.digest(source): source for source in [*modules.values(), prelude]}
+    ref = {"kind": "graph_ref", "label": label, "name": "exported"}
+    bundle = manifest.Bundle(
+        {
+            "version": 1,
+            "flowsets": [{"name": "frozen", "flows": [{"name": "watch", "decisions": {"audit": ref}}]}],
+            "modules": {name: manifest.digest(source) for name, source in modules.items()},
+            "prelude": manifest.digest(prelude),
+            "layers": sorted(layers),
+        },
+        layers,
+    )
+    directory = tmp_path / "bundles" / bundle.manifest_id.removeprefix("sha256:")
+    manifest.write(bundle, directory)
+    return bundle, directory, ref
+
+
+def test_saved_graph_replays_exact_export_entry_and_receipts(tmp_path, monkeypatch, frozen_graph):
+    bundle, directory, ref = frozen_graph
+    revision = bundle.manifest_id
+    pin = manifest.read_pin(tmp_path, revision)
+    assert pin.manifest == bundle.manifest and pin.layers == bundle.layers
+    original = {file: file.read_bytes() for file in directory.rglob("*") if file.is_file()}
+    rules = PinnedRules(pin, revision)
+    chart = rules.decision(ref)
+    facts = {"phase": "before_review", "publication": False, "prior_attempt": None, "effects": {}}
+    alternate = chart.decide(facts, start="finish")
+    trace = chart.trace(alternate)
+    assert trace.chart == "exported" and trace.path == ("finish",)
+    assert chart.rule_graph.name == "old-display"
+    assert (chart.initial, chart.entries) == ("inspect", ("inspect", "finish"))
+    assert rules.decision({**ref, "name": "sibling"}).initial == "finish"
+    assert alternate["reason"] == "snapshot: alternate"
+    definition = json.loads(trace.definition)
+    assert definition["source"] == pin.layers[pin.manifest["modules"][ref["label"]]]
+    assert definition["prelude"] == pin.layers[pin.manifest["prelude"]]
+    assert trace.digest == manifest.digest(trace.definition).removeprefix("sha256:")
+
+    # The first read has an empty checkout; poison the same labels for the restart.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "policy.star").write_text('fail("not the saved export")\n')
+    (tmp_path / "helper.star").write_text('fail("not the saved helper")\n')
+    (tmp_path / "Stormfile").write_text('fail("not an authoring run")\n')
+    charts = (
+        PinnedRules(manifest.read_pin(tmp_path, revision), revision).decision(ref),
+        StateChart.from_definition(trace.definition, trace.chart),
+    )
+    path = {
+        "initial": facts,
+        "steps": [
+            {"request": {"action": "observe_restack"}, "receipt": {"awaiting": False}},
+            {"request": {"action": "observe_git"}, "receipt": {"clean": True}},
+        ],
+        "outcome": {"action": "continue"},
+    }
+    for replayed in charts:
+        assert replayed.trace(replayed.decide(facts, start="finish")) == trace
+        assert shadow_replay(replayed, path) == path["outcome"]
+        failure = path | {"initial": facts | {"fail": True}}
+        assert shadow_replay(replayed, failure) == {"action": "stop", "cause": "policy_refused"}
+        with pytest.raises(MissingReplayEvidence, match="no next recorded observe_restack receipt"):
+            shadow_replay(replayed, path | {"steps": path["steps"][::-1]})
+        with pytest.raises(ValueError, match="entry"):
+            replayed.decide(facts, start="observe_git")
+    with pytest.raises(ValueError, match="must be a decision graph"):
+        rules.decision({**ref, "name": "not_decision"})
+    with pytest.raises(ValueError, match="must be a decision graph"):
+        StateChart.from_definition(trace.definition, "not_decision")
+
+    store = DispatchStore(tmp_path / "dispatch.sqlite3")
+    with closing(store.db):
+        store.watches.record_decision("watch", "item:1", "sha", trace, NOW, decision_slot="audit")
+    report = replay_bundle(pin, tmp_path, since=SINCE)
+    assert report["manifest_id"] == revision
+    assert report["total"] == report["counts"]["unchanged"] == 1
+    assert {file: file.read_bytes() for file in original} == original
+
+
+@pytest.mark.parametrize("legacy_schema", [False, True])
+def test_landing_replay_verifies_saved_graph_definition(tmp_path, frozen_graph, legacy_schema):
+    bundle, _, ref = frozen_graph
+    chart = PinnedRules(bundle).decision({**ref, "name": "sibling"})
+    trace = chart.trace(chart.decide({}))
+    path = tmp_path / "dispatch.sqlite3"
+    store = DispatchStore(path)
+    with closing(store.db):
+        store.watches.record_decision("watch", "pr:1", "sha", trace, NOW, decision_slot="landing")
+
+    def replay():
+        [receipt] = replay_review_continuation(tmp_path, "watch", "pr:1")
+        return receipt["matches"]
+
+    with closing(sqlite3.connect(path)) as db:
+        if legacy_schema:
+            with db:
+                db.execute("DROP INDEX decision_trace_last_seen")
+                db.execute("ALTER TABLE decision_chart_trace DROP COLUMN last_seen_at")
+        assert replay()
+        with db:
+            db.execute(
+                "UPDATE decision_chart_definition SET definition_json = ? WHERE chart = ? AND digest = ?",
+                (trace.definition + "\n", trace.chart, trace.digest),
+            )
+        with pytest.raises(ValueError, match="chart definition digest does not match trace"):
+            replay()
+        with db:
+            db.execute("DELETE FROM decision_chart_definition WHERE chart = ? AND digest = ?", (trace.chart, trace.digest))
+        with pytest.raises(ValueError, match="missing recorded definition"):
+            replay()
+
+
+@pytest.mark.parametrize("chart,phase", [(CONTINUATION, "route"), (PUBLICATION, "plan")])
+def test_recorded_delivery_refuses_observation_only_policy_substitution(tmp_path, chart, phase):
+    label = ":policy.star"
+    source = """
+def original(phase, facts):
+    return "wait" if phase == "route" else {"action": "skip"}
+
+def sibling(phase, facts):
+    return original(phase, facts)
+"""
+    layer = manifest.digest(source)
+    bundle = manifest.Bundle({"modules": {label: layer}, "layers": [layer]}, {layer: source})
+    manifest.write(bundle, tmp_path / "bundles" / bundle.manifest_id.removeprefix("sha256:"))
+    ref = {"kind": "function", "label": label, "name": "original"}
+    sibling = {**ref, "name": "sibling"}
+    facts = {"origin": "verdict"}
+    rules = PinnedRules(bundle)
+    outcome = rules.policy(ref)(phase, facts)
+    assert rules.policy(sibling)(phase, facts) == outcome
+    pin = {"manifest_id": bundle.manifest_id, "ref": ref, "layer": layer}
+    definition = json.dumps(pin, sort_keys=True)
+    observation = {"version": 2, "facts": facts, "outcome": outcome, "policy": pin}
+    trace = DecisionTrace(
+        chart, manifest.digest(definition), definition, (phase,), "function", phase, json.dumps(observation)
+    )
+    substituted = replace(trace, observation_json=json.dumps({**observation, "policy": {**pin, "ref": sibling}}))
+
+    store = DispatchStore(tmp_path / "dispatch.sqlite3")
+    with closing(store.db):
+        store.watches.record_decision("watch", "warm", "sha", trace, NOW, phase=phase, decision_slot=chart)
+        [receipt] = replay_review_continuation(tmp_path, "watch", "warm")
+        assert receipt["matches"]
+        # Cold binding and cache reuse must both refuse the substitution. Only
+        # the observation's ref changes; the definition, digest and facts stay pinned.
+        for entity in ("cold", "warm"):
+            store.watches.record_decision(
+                "watch", entity, "sha", substituted, NOW + timedelta(seconds=1), phase=phase, decision_slot=chart
+            )
+            with pytest.raises(ValueError, match="observation policy does not match recorded definition"):
+                replay_review_continuation(tmp_path, "watch", entity)
+
+
+@pytest.mark.parametrize("layer_key", ["module", "prelude"])
+def test_saved_graph_refuses_missing_or_corrupt_layers(tmp_path, frozen_graph, layer_key):
+    bundle, directory, ref = frozen_graph
+    revision = bundle.manifest_id
+    key = bundle.manifest["prelude"] if layer_key == "prelude" else bundle.manifest["modules"][ref["label"]]
+    layer = directory / "layers" / key.removeprefix("sha256:")
+    layer.unlink()
+    with pytest.raises(FileNotFoundError):
+        manifest.read_pin(tmp_path, revision)
+    incomplete = manifest.read_pin(tmp_path, revision, inspection=True)
+    with pytest.raises(RuleError, match="does not match its digest"):
+        PinnedRules(incomplete, revision).decision(ref)
+    layer.write_text("# not the pinned layer\n")
+    with pytest.raises(manifest.BundleError, match="does not match its digest"):
+        manifest.read_pin(tmp_path, revision)
+    with pytest.raises(RuleError, match="does not match its digest"):
+        PinnedRules(manifest.Bundle(bundle.manifest, bundle.layers | {key: layer.read_text()}), revision).decision(ref)
+    manifest.write(manifest.Bundle(bundle.manifest | {"version": 2}, bundle.layers), directory)
+    with pytest.raises(manifest.BundleError, match="does not match its recorded revision"):
+        manifest.read_pin(tmp_path, revision)
 
 
 def _candidate(root: Path, source: str = CANDIDATE) -> Path:

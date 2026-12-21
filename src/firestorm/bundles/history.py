@@ -14,7 +14,7 @@ import starlark as sl
 
 from firestorm.bundles.manifest import Bundle, bundle_loader, digest
 from firestorm.bundles.runtime import RuleError, actor_requests, pack_records
-from firestorm.bundles.stormfile import PRELUDE, STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, new_starlark_module
+from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, new_starlark_module
 from firestorm.plugins.registry import PLUGINS
 
 if TYPE_CHECKING:
@@ -98,18 +98,23 @@ def opaque_payload(value: Any) -> Any:
     return value
 
 
+def verify_rule_layers(bundle: Bundle) -> None:
+    """Verify executable layers before selecting an ABI, even for an in-memory bundle."""
+    manifest = bundle.manifest
+    layers = {
+        *manifest["modules"].values(),
+        *(manifest[key] for key in ("prelude", "machine_prelude") if key in manifest),
+    }
+    for layer in sorted(layers):
+        if layer not in bundle.layers or digest(bundle.layers[layer]) != layer:
+            raise RuleError(f"pinned layer {layer} does not match its digest")
+
+
 class HistoricalRules:
     def __init__(self, bundle: Bundle, manifest_id: str) -> None:
         if bundle.manifest_id != manifest_id:
             raise RuleError("historical bundle does not match its recorded revision")
-        manifest = bundle.manifest
-        layers = [
-            *manifest["modules"].values(),
-            *(manifest[key] for key in ("prelude", "machine_prelude") if key in manifest),
-        ]
-        for layer in layers:
-            if layer not in bundle.layers or digest(bundle.layers[layer]) != layer:
-                raise RuleError(f"historical layer {layer} does not match its digest")
+        verify_rule_layers(bundle)
         self._bundle = bundle
         self._loader = bundle_loader(bundle)
         self._cache: dict[tuple[str, str, bool], sl.FrozenModule] = {}
@@ -159,12 +164,15 @@ class HistoricalRules:
         bundle = self._bundle
         manifest = bundle.manifest
         sources = {key: bundle.layers[layer] for key, layer in manifest["modules"].items()}
+        if label not in sources:
+            raise RuleError(f"chart must come from a bundled module: {label}")
         return StateChart.from_source(
             sources[label],
             name,
             filename=label,
             modules=sources,
-            prelude=bundle.layers[manifest["prelude"]] if "prelude" in manifest else PRELUDE,
+            # None selects the pre-layer ABI, just as it does for bundle_loader.
+            prelude=bundle.layers[manifest["prelude"]] if "prelude" in manifest else None,
             chart_prelude=bundle.layers[manifest["machine_prelude"]] if "machine_prelude" in manifest else None,
             historical=True,
         )
