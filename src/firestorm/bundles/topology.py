@@ -1,4 +1,4 @@
-"""Read-only may-analysis of applied declarations, never of policy bodies or host activity."""
+"""Read-only may-analysis of graphs and applied declarations, never of host activity."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 from starlark import StarlarkError
 
 from firestorm.bundles.execution import PinnedRules
-from firestorm.bundles.manifest import Bundle, bundle_loader
+from firestorm.bundles.manifest import Bundle, authoring_loader, bundle_loader
 from firestorm.bundles.rule_graph import Invocation, RuleGraph, check_invocations
 from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, function_parts, reference_slots
 from firestorm.plugins.forgejo import ForgejoPulls
@@ -301,12 +301,29 @@ def _policy_slots(target: dict[str, Any]) -> Iterator[tuple[SlotPath, str, str, 
     yield from reference_slots(target, strict=True)
 
 
+def analyze_graph_export(bundle: Bundle, label: str, symbol: str) -> RuleGraph:
+    """Analyze an authored export without requiring a runtime pin or a target slot.
+
+    The graph exposes declared reachability, counterfactuals and effect requirements.
+    None implies that a host invocation exists or that a host would authorize an effect.
+    """
+    graph = RuleGraph({"kind": "graph_ref", "label": label, "name": symbol}, authoring_loader(bundle))
+    graph.verify_current()
+    return graph
+
+
 def graph_problems(bundle: Bundle, *, unattached: Iterable[dict[str, Any]] = ()) -> Iterator[str]:
-    """Check every current slot, without changing saved decoding or inspection."""
+    """Add host checks for slots; authoring checks graph declarations even without slots."""
     from firestorm.watch.timer import TimerSource  # noqa: PLC0415 -- supported direct implementation host
 
     rules = PinnedRules(bundle)
-    checked: set[RuleGraph] = set()
+
+    @cache
+    def analyze(label: str, symbol: str) -> RuleGraph:
+        # Slot admission checks the concrete runtime pin, not a substitute from authoring.
+        graph = rules.native.graph({"kind": "graph_ref", "label": label, "name": symbol})
+        graph.verify_current()
+        return graph
 
     def problems(target: dict[str, Any], sources: set[str] | None) -> Iterator[str]:
         name = target["name"]
@@ -324,11 +341,7 @@ def graph_problems(bundle: Bundle, *, unattached: Iterable[dict[str, Any]] = ())
                 yield f"{where}: opaque policy is replay-only; use a storm.graph_ref"
                 continue
             try:
-                graph = rules.native.graph({"kind": kind, "label": label, "name": symbol})
-                if graph not in checked:
-                    graph.verify_current()
-                    checked.add(graph)
-                graphs.append((path, graph, where))
+                graphs.append((path, analyze(label, symbol), where))
             except (KeyError, TypeError, ValueError, PermissionError, SyntaxError, StarlarkError) as exc:
                 yield f"{where}: {exc}"
 

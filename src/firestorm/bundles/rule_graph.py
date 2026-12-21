@@ -191,8 +191,15 @@ class GraphDeclaration:
         if dead := self._nodes.keys() - self.analysis.states:
             raise ValueError(f"{self.name}: unreachable graph nodes: {', '.join(sorted(dead))}")
 
-    def verify(self) -> None:
-        """Reject dead selector branches by propagating equalities along each path."""
+    def verify(self) -> Reachability:
+        """Analyze a current declaration, regardless of whether it is bound to any host.
+
+        The authoring constructor calls this for every graph in live and frozen sources.
+        Propagate selector equalities to reject impossible branches without invoking policy
+        bodies. Effect signatures are requirements, not a grant of access.
+        """
+        if not valid_key(self.name):
+            raise ValueError("rule name must use 1 to 80 letters, digits, dots, underscores or hyphens")
         chosen: set[tuple[str, str]] = set()
         seen: set[tuple[str, tuple[tuple[int, str], ...]]] = set()
 
@@ -220,6 +227,7 @@ class GraphDeclaration:
         if dead := declared - chosen:
             name, case = min(dead)
             raise ValueError(f"{self.name}: unreachable selector branch {name}[{case!r}]")
+        return self.analysis
 
     def reachable(self, entry: str | None = None, *, cases: Mapping[int, Any] | None = None) -> Reachability:
         """Restrict a phase (or other selector) for a counterfactual without running any effects."""
@@ -305,11 +313,10 @@ class RuleGraph(GraphDeclaration):
         self._helpers: dict[str, Any] = {}
         super().__init__(self._module.call("describe"), registry)
 
-    def verify_current(self) -> None:
+    def verify_current(self) -> Reachability:
+        """Verify the exported snapshot before using the intrinsic authoring analysis."""
         self._module.call("check_current")
-        if not valid_key(self.name):
-            raise ValueError("rule name must use 1 to 80 letters, digits, dots, underscores or hyphens")
-        self.verify()
+        return self.verify()
 
     @staticmethod
     def _provider_kinds(provider: dict[str, Any]) -> list[str]:
