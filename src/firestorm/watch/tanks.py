@@ -16,10 +16,10 @@ from typing import Any
 
 from libtmux.exc import LibTmuxException
 
+from firestorm.plugins.agent import room_session_class
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.journal import runner_journal_path
-from firestorm.runtime.paths import driver_directory
-from firestorm.runtime.roles import TANK_CONTEXT_FILE, TANK_READER, TANK_WRITER
+from firestorm.runtime.paths import ROOM_CONTEXT_FILE, driver_directory
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.store import Store
 from firestorm.transcript import TranscriptStore
@@ -79,7 +79,7 @@ class TurnJournal:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.context_path = (path.parent / "pi-session" / TANK_CONTEXT_FILE).resolve()
+        self.context_path = (path.parent / "pi-session" / ROOM_CONTEXT_FILE).resolve()
         self.offset = 0
         self.assistant: dict[str, Any] = {}
         self.native: TranscriptStore | None = None
@@ -244,17 +244,13 @@ class TankService:
             # A restarted dispatcher adopts the durable claim/sockets, never relaunches it.
             await self._collect(room, fish)
 
-    @staticmethod
-    def _role(room: Any) -> str:
-        return TANK_READER if room.read_only else TANK_WRITER
-
     def _launch(self, room: Any, fish: Any, worktree: Path) -> None:
         self.manager.launch(
             activation_id=fish.session_id,
             campaign_id=room.id,
             cwd=worktree,
             pi=self.pi,
-            role=self._role(room),
+            role=room_session_class(read_only=bool(room.read_only)),
             agent_id=fish.name,
             bazel_cache_dir=self.root / "watch" / room.id / "bazel-cache" / fish.session_id,
             model_config={
@@ -295,7 +291,7 @@ class TankService:
             {"kind": "director_prompt", "message": context["director_prompt"]},
             *({"kind": "unread", "message": row} for row in context["unread"]),
         ]
-        path = runner / "pi-session" / TANK_CONTEXT_FILE
+        path = runner / "pi-session" / ROOM_CONTEXT_FILE
         if not path.exists():
             staging = path.with_suffix(".part")
             with staging.open("wb") as stream:
@@ -337,11 +333,17 @@ class TankService:
                         prompt_sent = True
                     elif self.store.tank_work(room.id)[0].state == "running":
                         # The runner deduplicates initial:<session> across connection loss.
+                        try:
+                            session_class = room_session_class(read_only=bool(room.read_only))
+                        except ValueError as exc:
+                            _LOG.warning("tank %s reattach failed: %s", room.id, exc)
+                            await self._finish(room.id, session, error="Could not select an installed room session.")
+                            return
                         message = self._prompt(room, fish, runner)
                         await asyncio.wait_for(
                             client.start_activation(
                                 activation_id=session,
-                                role=self._role(room),
+                                role=session_class,
                                 task_ref=None,
                                 message=message,
                             ),

@@ -13,8 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from firestorm.runtime.paths import control_cwd, session_files
-from firestorm.runtime.roles import TANK_CONTEXT_FILE
+from firestorm.runtime.paths import ROOM_CONTEXT_FILE, control_cwd, session_files
 
 if TYPE_CHECKING:
     from firestorm.plugins.agent import CapabilityProfile
@@ -384,7 +383,7 @@ def prepare_control_sandbox(
     if runtime_dir:
         env["XDG_RUNTIME_DIR"] = runtime_dir
     if isolated_worktree:
-        env.update(PI_CODING_AGENT_DIR=str(tank_config), FIRESTORM_TANK_CONTEXT=str(session_dir / TANK_CONTEXT_FILE))
+        env.update(PI_CODING_AGENT_DIR=str(tank_config), FIRESTORM_TANK_CONTEXT=str(session_dir / ROOM_CONTEXT_FILE))
     if local_only:
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
     if artifact_dir is not None:

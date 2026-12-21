@@ -249,7 +249,8 @@ _room_writer = {
 # surfaces retain the legacy class sets for console, saved personas and owner questions.
 _job = ["runner", "console", "persona", "owner_question"]
 _source = _job + ["source"]
-_room = ["runner"]
+# Room turns select a class by filesystem among the profiles admitted here.
+_room = ["runner", "room"]
 
 # Keep the persisted class strings and the runner CLI's choice order. Neutral
 # preset names are not additional session classes.
