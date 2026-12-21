@@ -1043,12 +1043,12 @@ def run(ctx):
     [launch] = rig.runners.launched
     run_id = run.id
     q = rig.dispatch.watches.q
-    receipts = {row.future_key: row for row in q.workflow_host_effects(run_id=run_id)}
+    receipts = {row.future_key: row for row in q.host_effect_fingerprints(run_id=run_id)}
     assert receipts.keys() == {"put", "before", "patch", "embed"}
-    before = q.workflow_host_effect(run_id=run_id, future_key="before")
+    before = q.host_effect_receipt(run_id=run_id, future_key="before")
     assert json.loads(before.receipt_json)["document"]["doc"] == {"payload": {"phases": ["started"]}}
     row = q.storm_document(storm_id=watch.config.id, collection="records", doc_id="item")
-    compact = json.loads(q.workflow_host_effect(run_id=run_id, future_key="embed").receipt_json)
+    compact = json.loads(q.host_effect_receipt(run_id=run_id, future_key="embed").receipt_json)
     if have_backend:
         assert compact["text_hashes"] == [embeddings.text_sha256("text")] * 2
         assert "vectors" not in compact

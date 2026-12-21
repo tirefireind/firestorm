@@ -181,7 +181,7 @@ def run(args: argparse.Namespace, *, now: datetime | None = None) -> Plan:
             (q.trace_maintenance_begin_write if args.apply else q.begin_replay_snapshot)()
             expiry = utc_timestamp(now)
             plan.expired_documents_to_delete = q.count_expired_storm_documents(now=expiry).total
-            plan.embedding_vectors_to_prune = q.count_prunable_workflow_embeddings(
+            plan.embedding_vectors_to_prune = q.count_prunable_embeddings(
                 max_entries=DEFAULT_CACHE_ENTRIES
             ).total
             if args.apply:
