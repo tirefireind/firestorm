@@ -892,6 +892,7 @@ def test_answer_reaches_current_owner_and_only_explicit_retry_rechecks_same_head
     assert response.status_code == 200, response.text
     assert not rig.web.q.deliverable_replies(session_id="a-retired").fetchall()
     rig.web.close_conversation(owner)
+    assert rig.web.q.reply(idempotency_key="owner-note").status == "queued"
     rig.web.set_session_status("b-current", "archived")
     assert not rig.web.q.deliverable_replies(session_id="b-current").fetchall()
     rig.web.reopen_conversation(owner)
@@ -967,7 +968,7 @@ def test_late_acceptance_reply_without_an_owner_session_can_retry_same_snapshot(
         },
     )
     assert response.status_code == 200, response.text
-    assert "Owner answer: No." in client.get(notice["url"]).text
+    assert "Clarification: No." in client.get(notice["url"]).text
     assert rig.web.q.reply(idempotency_key=key).status == "queued"
     assert not rig.web.q.deliverable_replies(session_id="").fetchall()
     assert not rig.web.unread_question_notification(cid, question["revision"])

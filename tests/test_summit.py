@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
@@ -22,6 +23,7 @@ from firestorm import app as app_module
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox_host import MailboxHost
+from firestorm.mcp import build_control_server
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.store import Store
@@ -181,7 +183,10 @@ def test_apex_drives_conversations_and_answers_worker_consultations(tmp_path: Pa
     rig.runners.summaries["impl-1"] = {"agent_phase": "settled", "is_streaming": False}
     rig.ask(head, "close_conversation", job=conversation["id"])
     rig.tick(40, service=service)
-    assert rig.web.consultation_detail(cid)["state"] == "applied"
+    decision = rig.web.consultation_detail(cid)
+    assert decision["state"] == "applied"
+    assert decision["decision"]["answered_by"] == ("apex:" + apex["job_id"])
+    assert decision["messages"][-1]["role"] == "apex"
     assert rig.web.job(conv_job)["state"] == "running"
     [reply] = rig.web.q.deliverable_replies(session_id="impl-1").fetchall()
     assert reply.consultation_id == cid and reply.status == "queued"
@@ -189,7 +194,7 @@ def test_apex_drives_conversations_and_answers_worker_consultations(tmp_path: Pa
     class ReplyRunner:
         async def send_message(self, key, message, attachments):
             assert key == reply.idempotency_key
-            assert "Owner answered your question: Include flags." in message
+            assert f"Apex ({apex['job_id']}) answered your question: Include flags." in message
             return {"status": "accepted"}
 
     asyncio.run(runtime._deliver_pending_replies("impl-1", ReplyRunner()))
@@ -633,7 +638,7 @@ def test_bounded_implementer_can_publish_but_has_no_apex_authority(tmp_path: Pat
     [job] = [c["id"] for c in rig.web.conversations() if c["id"] != apex]
     assert json.loads(rig.web.q.conversation_launch(job_id=job).launch)["options"]["apex"] is False
     assert not commands.job_settings(rig.web, job).apex
-    assert job not in rig.web.apex_jobs()
+    assert job not in rig.web.cross_job_authorities()
 
     service = rig.make(job)
     rig.tick(2, service)
@@ -660,7 +665,10 @@ def test_bounded_implementer_can_publish_but_has_no_apex_authority(tmp_path: Pat
     response = client.post("/api/agent/look", json={"activation_id": sid, "what": "self"})
     assert response.status_code == 200, response.text
     assert response.json()["result"]["job_id"] == job
-    for what, args in (("overview", {}), ("storm", {"job_id": "sv-netauth"}), ("sessions", {"job_id": apex})):
+    for what, args in (
+        ("overview", {}), ("storm", {"job_id": "sv-netauth"}), ("sessions", {"job_id": apex}),
+        ("consultations", {"parent_job_id": apex, "subtree": True}),
+    ):
         response = client.post("/api/agent/look", json={"activation_id": sid, "what": what, "arguments": args})
         assert response.status_code == 403, response.text
     response = client.post("/api/agent/bundles", json={"activation_id": sid, "action": "revise_capacity"})
@@ -706,7 +714,7 @@ def test_director_conversations_keep_apex(tmp_path: Path, mode: str) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(rig.web, task="Oversee the project.", mode=mode)["job_id"]
     assert commands.job_settings(rig.web, job).apex
-    assert job in rig.web.apex_jobs()
+    assert job in rig.web.cross_job_authorities()
     service = rig.make(job)
     rig.tick(0, service)
     assert rig.runners.launched[-1]["unsandboxed"]
@@ -752,7 +760,7 @@ def test_reopening_a_legacy_delegated_conversation_does_not_restore_apex(tmp_pat
         tx.set_job_state(job_id=job, state="done")
     assert rig.web.reopen_conversation(job)["state"] == "running"
     assert not commands.job_settings(rig.web, job).apex
-    assert job not in rig.web.apex_jobs()
+    assert job not in rig.web.cross_job_authorities()
     if provenance == {"bounded": True}:
         with pytest.raises(ValueError, match="without a recorded delegator"):
             rig.web.promote_conversation(job)
@@ -842,13 +850,57 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
     [receipt] = [e for e in rig.web.events(sid) if e["type"] == "conversation_auto_closed"]
     assert receipt["reason"] == "helper_finished" and receipt["summary"] == "Audit complete; no PR needed."
     assert transcript.is_file()
+    assert not any(e.text.startswith(f"Helper {job} finished:") for e in parent.work.records.events(apex))
     rig.settle(head)
     rig.tick(9, parent)
-    assert f"Helper {job} finished: Audit complete; no PR needed." in rig.told(head)
+    [notice] = rig.web.pending_session_messages(head)
+    assert notice.idempotency_key.startswith("agent-wake:parent-notice:")
+    assert f"({job}) is done. Audit complete; no PR needed." in notice.message
 
     rig.web.reopen_conversation(job, prompt="Audit one more thing.")
     rig.tick(10, service)
     assert rig.web.job(job)["state"] == "running"
+
+
+def test_mcp_bounded_helper_reports_completion_to_running_storm(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    head = rig.start()
+    parent = rig.service.job_id
+    assert not commands.job_settings(rig.web, parent).apex
+    repo = commands.job_settings(rig.web, parent).repo_key
+    runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
+    tools = build_control_server(runtime, repository=repo)._tool_manager
+    child = asyncio.run(
+        tools.call_tool(
+            "conversation_start",
+            {"mode": "investigate", "task": "Audit one adapter.", "bounded": True, "parent_job_id": parent},
+        )
+    )["job_id"]
+    assert rig.web.job(child)["parent_job_id"] == parent
+    service = rig.make(child)
+    rig.tick(1, service)
+    [sid] = rig.web.active_conversation_sessions(child)
+    _saved_chat(tmp_path, sid)
+    summary = "Audit complete; no PR needed."
+    rig.ask(sid, "finish", summary=summary)
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    record_helper_exit(rig, sid)
+    rig.tick(3, service, sweep=False)
+    rig.tick(4, service, sweep=False)  # Observing the finished helper again must not report twice.
+    assert rig.web.job(child)["state"] == "done"
+    assert rig.web.job(parent)["state"] == "running"
+
+    message = f"Helper {child} finished: {summary}"
+    assert [e.text for e in rig.service.work.records.wake_events(parent) if e.text == message] == [message]
+    [trigger] = [t for t in rig.web.watch_triggers(parent) if t["source"] == "helper-completion"]
+    assert trigger["reason"] == f"helper {child} finished"
+    assert not rig.web.q.pending_parent_notice(job_id=parent)
+    rig.settle(head)
+    rig.tick(5, sweep=False)
+    assert rig.told(head).count(message) == 1
 
 
 @pytest.mark.parametrize("delivery", ["due", "queued", "uncertain", "in_flight", "lost_reply"])

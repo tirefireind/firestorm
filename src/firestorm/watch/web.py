@@ -430,18 +430,18 @@ def watch_routes(
             return JSONResponse({"ok": True, "result": {"projects": runtime().store.projects()}})
         if what == "models":
             return JSONResponse({"ok": True, "result": {"models": await runtime().pi_models.available()}})
+        delegate_lookup = what == "consultations" and (
+            arguments.get("parent_job_id") is not None or arguments.get("subtree", False)
+        )
         if what in {"storm", "consultations", "efficacy"}:
-            own = _session["job_id"]
             target = str(arguments.get("job_id") or own)
-            if (
-                target != own
-                and profile.scope == "coordination"
-                and not commands.job_settings(runtime().store, own).apex
-            ):
+            cross_job_read = delegate_lookup or (target != own and profile.scope == "coordination")
+            if cross_job_read and not commands.job_settings(store, own).apex:
                 return JSONResponse(
                     {"error": "only the director's apex session reads into another storm"}, status_code=403
                 )
-            arguments["job_id"] = target
+            if not delegate_lookup:
+                arguments["job_id"] = target
         elif what == "consultation" and profile.scope == "coordination":
             own = _session["job_id"]
             found_c = runtime().store.consultation_by_id(str(arguments.get("consultation_id") or ""))

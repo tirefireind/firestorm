@@ -162,7 +162,7 @@ def navigation(
     projects: dict[str, dict[str, Any]] = {}
     # An apex session can delegate with the same options. Only the director's
     # own sessions (with no parent) get a crown.
-    apex = store.apex_jobs()
+    apex = store.cross_job_authorities()
     current_project = project
 
     def group(name: str) -> dict[str, Any]:

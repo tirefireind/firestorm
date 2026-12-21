@@ -6298,3 +6298,29 @@ def test_ambiguous_branch_ownership_does_not_share_director_chat(tmp_path: Path)
         Records(rig.dispatch.watches).add_branch(made, branch, "trunk", TRUNK, NOW)
     [activation] = rig.tick()["sweep"]["dispatched"]
     assert "Private goal" not in rig.runners.prompts[activation]
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_terminal_pr_observation_retires_review_repair_question(tmp_path: Path, merged: bool) -> None:
+    repo, job, cid = "https://forge/o/r", "change-team", "repair-circuit"
+    pr = pull(90)
+    rig = Rig(tmp_path, [pr])
+    session = register_chat(rig, job)
+    rig.web.register_pr_ownership(repo, pr, job)
+    with rig.web.q.transaction(mode="IMMEDIATE") as tx:
+        tx.trip_pr_repair_circuit(repo=repo, pr_number=pr.number, consultation_id=cid, repair="{}")
+        rig.web._open_system_consultation(tx, cid, job, session, dict(
+            title="Repair budget exhausted", question="May automation continue?", decision_needed="Extend?",
+            understanding="Budget reached", options='[{"id":"extend","label":"Extend","consequence":"Try again"}]',
+            unresolved_reason="Budget exceeded", evidence_refs="[]", blocked_scope=f"pr:{pr.number}",
+            independent_work="[]", affected_assignments="[]",
+        ))
+    assert rig.web.unread_question_notification(cid, 1)
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=merged)
+    rig.web.submit_watch_trigger("cl-review", source="webhook:pull_request")
+    rig.tick(0)
+    assert rig.web.consultation_by_id(cid)["state"] == "superseded"
+    assert not rig.web.unread_question_notification(cid, 1)
+    assert not rig.web.review_repair_circuit_open(repo, pr.number)
+    with pytest.raises(ValueError, match="superseded"):
+        rig.web.answer_consultation_durable(job_id=job, consultation_id=cid, expected_revision=1, key="stale", option_id="extend")

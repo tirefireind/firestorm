@@ -404,13 +404,21 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
         return {"repository": repo_key, "pr": number, "observations": seen}
 
     @server.tool()
-    def consultations_list(job_id: str | None = None, state: str | None = None, limit: int = 20) -> dict[str, Any]:
+    def consultations_list(
+        job_id: str | None = None, state: str | None = None, limit: int = 20, *,
+        parent_job_id: str | None = None, subtree: bool = False, include_discussing: bool = False,
+    ) -> dict[str, Any]:
         """List structured consultations (questions, options, revisions, decisions) in this repository."""
         allowed = {job["id"] for job, _ in jobs()}
         allowed.update(conversation["job_id"] for conversation in store.conversations() if in_project(conversation))
         if job_id is not None and job_id not in allowed:
             raise ValueError("no such job in this repository")
-        items = [c for c in store.list_consultations(job_id=job_id, state=state, limit=limit) if c["job_id"] in allowed]
+        if parent_job_id is not None and parent_job_id not in allowed:
+            raise ValueError("no such parent job in this repository")
+        items = store.list_consultations(
+            job_id=job_id, state=state, limit=limit, parent_job_id=parent_job_id,
+            subtree=subtree, include_discussing=include_discussing, allowed_jobs=allowed,
+        )
         return {"repository": repo_key, "consultations": items}
 
     @server.tool()

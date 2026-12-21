@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -40,7 +41,13 @@ from firestorm.labels import BINARY_FINDING_LABELS, encode_metadata, label_field
 from firestorm.landing_groups import LandingGroups
 from firestorm.names import daemon_for
 from firestorm.pi_session_import import PiSessionImport
-from firestorm.plugins.agent import admitted_session_classes, conversation_policy
+from firestorm.plugins.agent import (
+    DELEGATED_ANSWER_NAMESPACE,
+    admitted_session_classes,
+    conversation_policy,
+    delegated_answer_attribution,
+    delegated_answer_job,
+)
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
@@ -77,6 +84,10 @@ def conversation_url(job_id: str, session_id: str, question_id: str | None = Non
 CONVERSATION_TRACKER = "conversation"
 PR_REPAIR_MESSAGE_PREFIX = "review-repair:"
 AGENT_WAKE_MESSAGE_PREFIX = "agent-wake:"
+PARENT_NOTICE_WAKE_PREFIX = "parent-notice:"
+TERMINATED_JOBS = {DONE, STOPPED, "cancelled"}
+CONSULTATION_WAITING_STATES = {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}
+log = logging.getLogger(__name__)
 CONFLICT_REBASE_PREFIX = "conflict-rebase:"
 MAILBOX_SCOPE_PREFIX = "mailbox:"
 MAILBOX_CONSULTATION_PREFIX = "mailbox-incident-"
@@ -442,22 +453,42 @@ class Store:
             tx.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=1)
             tx.set_job_project(job_id=job_id, project=project, forge=forge.rstrip("/"))
 
-    def set_job_state(self, job_id: str, state: str) -> None:
+    def set_job_state(self, job_id: str, state: str, *, summary: str = "") -> str | None:
+        """Set the state and return the parent job ID if a terminal notice was queued."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             if state == DONE:
-                self.finish_job(tx, job_id)
-            else:
-                tx.set_job_state(job_id=job_id, state=state)
-            if state in {ARCHIVED, STOPPED}:
+                return self.finish_job(tx, job_id, summary=summary)
+            notified_parent = self._transition_job(tx, job_id, state, summary=summary)
+            if state in {ARCHIVED, STOPPED, "cancelled", "failed"}:
                 tx.cancel_job_agent_wakes(job_id=job_id)
                 tx.reject_job_agent_wake_messages(job_id=job_id)
+            return notified_parent
 
-    @staticmethod
-    def finish_job(tx: Queries, job_id: str) -> None:
-        """Mark the job done and clear its unread signals in the caller's transaction."""
-        tx.set_job_state(job_id=job_id, state=DONE)
+    def _transition_job(self, tx: Queries, job_id: str, state: str, *, summary: str) -> str | None:
+        previous = tx.job(id=job_id)
+        tx.set_job_state(job_id=job_id, state=state)
+        if state in TERMINATED_JOBS:
+            # Fence pending or in-flight replies before a late receipt can open a discussion.
+            for row in tx.unsettled_job_discussions(job_id=job_id).fetchall():
+                self._retire_consultation_delivery(asdict(row), "The asking job ended.")
+        if state in TERMINATED_JOBS | {"failed", ARCHIVED}:
+            tx.discard_parent_notices(job_id=job_id)
+            tx.cancel_parent_wakes(job_id=job_id)
+            tx.reject_parent_wake_messages(job_id=job_id)
+        if state in TERMINATED_JOBS | {"failed"} and previous and previous.state not in TERMINATED_JOBS | {"failed", ARCHIVED}:
+            outcome = "cancelled" if state == STOPPED else state
+            return self._notify_parent(
+                tx, job_id, f"terminal:{uuid.uuid4()}",
+                f"{previous.title} ({job_id}) is {outcome}." + (f" {summary}" if summary else ""),
+            )
+        return None
+
+    def finish_job(self, tx: Queries, job_id: str, *, summary: str = "") -> str | None:
+        """Mark the job done and clear unread signals; return the terminal notice recipient, if any."""
+        notified_parent = self._transition_job(tx, job_id, DONE, summary=summary)
         tx.retire_job_agent_notifications(job_id=job_id)
         tx.retire_job_owner_incidents(job_id=job_id)
+        return notified_parent
 
     def activation_result(self, activation_id: str, role: str) -> dict[str, Any] | None:
         if role == "critic":
@@ -1623,6 +1654,12 @@ class Store:
             current = self.consultation_by_id(event["consultation_id"])
             if current:
                 event["current_state"] = current["state"]
+                if (decision := self.consultation_decision(current["decision"])) and (
+                    decision.get("question_revision") == event.get("revision")
+                ):
+                    event["answered_by"] = decision["answered_by"]
+        if event.get("type") == "consultation" and event.get("answered_by"):
+            event["answer_attribution"] = delegated_answer_attribution(event["answered_by"])
         activity = activity_for_event(event)
         if activity is not None:
             event["activity"] = activity
@@ -2027,6 +2064,7 @@ class Store:
         idle_sessions: tuple[str, ...] | None = None,
         auto_close_at: datetime | None = None,
         finished_head: str | None = None,
+        summary: str = "",
         has_pending_mail: Callable[[str], bool] | None = None,
     ) -> bool:
         """Close once, rechecking durable blockers after the caller probes the runner(s)."""
@@ -2121,7 +2159,7 @@ class Store:
                 )
             tx.cancel_job_agent_wakes(job_id=job_id)
             tx.reject_job_agent_wake_messages(job_id=job_id)
-            self.finish_job(tx, job_id)
+            self.finish_job(tx, job_id, summary=summary)
             tx.clear_conversation_wake(job_id=job_id)
             tx.set_conversation_reopen_prompt(job_id=job_id, prompt=None)
             tx.requeue_undelivered_conversation_repairs(job_id=job_id)
@@ -2594,6 +2632,9 @@ class Store:
             )
             self.q.notify_owner_of_question(id=cid, consultation_id=cid, revision=1)
             self.q.job_needs_owner(job_id=job_id)
+            self.wake_parent_consultation(
+                self.q, job_id, cid, 1, title, content["decision_needed"], json.loads(content["options"]),
+            )
         return cid
 
     @staticmethod
@@ -2603,16 +2644,19 @@ class Store:
         )
 
     def _answer_mailbox(
-        self, c: dict[str, Any], *, key: str, message: str, option_id: str | None, ignore: bool
+        self, c: dict[str, Any], *, key: str, message: str, option_id: str | None, ignore: bool, answered_by: str
     ) -> dict[str, Any]:
         """Host-owned acknowledgement: record a decision, never queue a runner reply."""
-        body = json.dumps({"message": message, "option_id": option_id, "ignore": ignore}, sort_keys=True)
+        body = {"message": message, "option_id": option_id, "ignore": ignore, "answered_by": answered_by}
+        role = "owner" if answered_by == "director" else DELEGATED_ANSWER_NAMESPACE
         prior = next((r for r in self.consultation_messages(c["id"]) if r["idempotency_key"] == key), None)
         if prior:
-            if prior["role"] != "owner" or prior["body"] != body:
+            saved = json.loads(prior["body"])
+            saved.setdefault("answered_by", "director")
+            if prior["role"] != role or saved != body:
                 raise ValueError("idempotency key reused with a different mailbox answer")
             return {"consultation_id": c["id"], "state": c["state"], "duplicate": True}
-        if c["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
+        if c["state"] not in CONSULTATION_WAITING_STATES:
             raise ValueError(f"consultation is {c['state']}, not awaiting a response")
         if option_id and option_id not in {o["id"] for o in json.loads(c["options"])}:
             raise ValueError("option is not part of the current consultation revision")
@@ -2627,9 +2671,9 @@ class Store:
             id=str(uuid.uuid4()),
             consultation_id=c["id"],
             revision=c["revision"],
-            role="owner",
+            role=role,
             kind="ignored" if ignore else "option" if option_id else "reply",
-            body=body,
+            body=json.dumps(body, sort_keys=True),
             idempotency_key=key,
         )
         self.q.decide_consultation(
@@ -2639,6 +2683,7 @@ class Store:
             decision=json.dumps(
                 {
                     "kind": "mailbox_acknowledgement",
+                    "answered_by": answered_by,
                     "message": message,
                     "option_id": option_id,
                     "ignored": ignore,
@@ -2658,6 +2703,7 @@ class Store:
                 }
             ),
         )
+        self._record_consultation_answer(c, state, option_id, answered_by)
         self.retire_question_notification(c["id"], c["revision"])
         self.q.resume_job_from_owner(job_id=c["job_id"])
         return {"consultation_id": c["id"], "state": state, "duplicate": False}
@@ -2666,10 +2712,27 @@ class Store:
         row = self.q.consultation(id=consultation_id)
         return asdict(row) if row else None
 
+    @staticmethod
+    def consultation_decision(raw: str | None) -> dict[str, Any] | None:
+        decision = json.loads(raw or "{}")
+        return {"answered_by": "director", **decision} if decision else None
+
     def list_consultations(
-        self, *, job_id: str | None = None, state: str | None = None, limit: int = 20
+        self, *, job_id: str | None = None, state: str | None = None, limit: int = 20,
+        parent_job_id: str | None = None, subtree: bool = False, include_discussing: bool = False,
+        allowed_jobs: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        rows = self.q.list_consultations(job_id=job_id, state=state, limit=max(1, min(limit, 100))).fetchall()
+        if subtree and parent_job_id is None:
+            raise ValueError("subtree requires parent_job_id")
+        if parent_job_id is not None and self.job(parent_job_id) is None:
+            raise ValueError(f"no such parent job: {parent_job_id}")
+        if (include_discussing or parent_job_id is not None) and state is None:
+            state = "awaiting_owner"
+        rows = self.q.list_consultations(
+            job_id=job_id, state=state, limit=max(1, min(limit, 100)), parent_job_id=parent_job_id,
+            subtree=subtree, include_discussing=include_discussing,
+            allowed_jobs=json.dumps(sorted(allowed_jobs)) if allowed_jobs is not None else None,
+        ).fetchall()
         return [
             {
                 "id": r.id,
@@ -2683,7 +2746,7 @@ class Store:
                 "blocked_scope": r.blocked_scope,
                 "evidence_refs": json.loads(r.evidence_refs),
                 "options": json.loads(r.options),
-                "decision": json.loads(r.decision) if r.decision else None,
+                "decision": self.consultation_decision(r.decision),
                 "decision_revision": r.decision_revision,
             }
             for r in rows
@@ -2699,7 +2762,7 @@ class Store:
             "evidence_refs": json.loads(row["evidence_refs"]),
             "independent_work": json.loads(row["independent_work"]),
             "affected_assignments": json.loads(row["affected_assignments"]),
-            "decision": json.loads(row["decision"]) if row["decision"] else None,
+            "decision": self.consultation_decision(row["decision"]),
             "messages": self.consultation_messages(consultation_id),
         }
 
@@ -2714,8 +2777,13 @@ class Store:
         message: str = "",
         ignore: bool = False,
         attachments: list[dict[str, Any]] | None = None,
+        answered_by: str = "director",
     ) -> dict[str, Any]:
         """Record an Apex/owner consultation option, free-text reply, or dismissal for outbox delivery."""
+        delegated = delegated_answer_job(answered_by) is not None
+        if answered_by != "director" and not delegated:
+            raise ValueError("invalid consultation answer provenance")
+        role = DELEGATED_ANSWER_NAMESPACE if delegated else "owner"
         msg = message.strip()
         attachments = attachments or []
         with self.q.transaction(mode="IMMEDIATE"):
@@ -2724,16 +2792,22 @@ class Store:
                 raise ValueError("consultation does not exist for this job")
             if expected_revision != c["revision"]:
                 raise ValueError(f"stale consultation revision; current revision is {c['revision']}")
+            terminal_dismissal = ignore and self.job(job_id)["state"] in TERMINATED_JOBS
+            if delegated and c["state"] == "discussing" and not terminal_dismissal and any(
+                m["role"] == "owner" and m["kind"] in {"reply", "option"} and m["revision"] == c["revision"]
+                for m in self.consultation_messages(consultation_id)
+            ):
+                raise ValueError("this revision is in active discussion with the director")
             if self.mailbox_question(c):
                 if attachments:
                     raise ValueError("mailbox incidents take owner decisions without attachments")
-                return self._answer_mailbox(c, key=key, message=msg, option_id=option_id, ignore=ignore)
+                return self._answer_mailbox(
+                    c, key=key, message=msg, option_id=option_id, ignore=ignore, answered_by=answered_by,
+                )
             circuit = self.q.pr_repair_circuit_for_consultation(consultation_id=consultation_id)
             acceptance = self.acceptance_question(c)
             if attachments and (circuit or acceptance):
                 raise ValueError("system consultations do not take attachments")
-            if not (circuit or acceptance) and self.conversation_closed(job_id):
-                raise ValueError("this conversation is closed")
             if ignore and c["state"] == "ignored":
                 return {"consultation_id": consultation_id, "state": "ignored", "duplicate": True}
             if not ignore and (prior := self.q.reply(idempotency_key=key)):
@@ -2751,18 +2825,28 @@ class Store:
                 }
             if c["state"] == "expired":
                 raise ValueError("this question expired while awaiting an owner response")
-            if c["state"] not in {"awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "discussing"}:
+            if c["state"] not in CONSULTATION_WAITING_STATES:
                 raise ValueError(f"consultation is {c['state']}, not awaiting a response")
+            if not (circuit or acceptance or terminal_dismissal) and self.conversation_closed(job_id):
+                raise ValueError("this conversation is closed")
+            dec_rev = c["decision_revision"]
+            decision = {"answered_by": answered_by, "question_revision": c["revision"]}
             if ignore:
+                decision.update(kind="ignored", owner_message=msg)
                 state = advance_consultation(c["state"], "owner_ignore")
-                self.q.move_consultation(state=state, id=consultation_id)
-                if not circuit:
+                self.q.insert_consultation_message(
+                    id=str(uuid.uuid4()), consultation_id=c["id"], revision=c["revision"], role=role,
+                    kind="ignored", body=json.dumps({"message": msg, "answered_by": answered_by}),
+                    idempotency_key=key,
+                )
+                speaker = delegated_answer_attribution(answered_by) or "Owner"
+                if not circuit and not terminal_dismissal:
                     self.q.queue_reply_once(
                         idempotency_key=f"ignore:{consultation_id}",
                         consultation_id=consultation_id,
-                        message=f"Owner replied without choosing an option:\n{msg}"
+                        message=f"{speaker} replied without choosing an option:\n{msg}"
                         if msg
-                        else "Owner dismissed this question without selecting an answer.",
+                        else f"{speaker} dismissed this question without selecting an answer.",
                     )
             elif option_id:
                 options = json.loads(c["options"])
@@ -2775,7 +2859,7 @@ class Store:
                     advance_consultation(c["state"], "structured_option"), "assignments_acknowledged"
                 )
                 dec_rev = c["decision_revision"] + 1
-                decision = {
+                decision.update({
                     "revision": dec_rev,
                     "kind": "option",
                     "option_id": option_id,
@@ -2786,7 +2870,7 @@ class Store:
                     "superseded_assumption": c["understanding"],
                     "remaining_constraints": c["blocked_scope"],
                     "affected_assignments": json.loads(c["affected_assignments"]),
-                }
+                })
                 self.q.queue_reply(
                     idempotency_key=key,
                     consultation_id=c["id"],
@@ -2797,17 +2881,11 @@ class Store:
                     id=str(uuid.uuid4()),
                     consultation_id=c["id"],
                     revision=c["revision"],
-                    role="owner",
+                    role=role,
                     kind="option",
-                    body=json.dumps({"message": msg, "option": option}),
+                    body=json.dumps({"message": msg, "option": option, "answered_by": answered_by}),
                     idempotency_key=key,
                 )
-                self.q.decide_consultation(
-                    state=state, decision=json.dumps(decision), decision_revision=dec_rev, id=c["id"]
-                )
-                if circuit:
-                    self._apply_review_repair_option(circuit, option_id)
-                    self.q.set_reply_status(status="accepted", idempotency_key=key)
             else:
                 if circuit:
                     raise ValueError("choose a structured option for a review-repair circuit")
@@ -2824,37 +2902,42 @@ class Store:
                     id=str(uuid.uuid4()),
                     consultation_id=c["id"],
                     revision=c["revision"],
-                    role="owner",
+                    role=role,
                     kind="reply",
-                    body=json.dumps({"message": message, "attachments": attachments}),
+                    body=json.dumps({"message": message, "attachments": attachments, "answered_by": answered_by}),
                     idempotency_key=key,
                 )
-                self.q.move_consultation(state=state, id=c["id"])
-            updated = self.consultation_by_id(consultation_id)
-            self.q.record_consultation_event(
-                job_id=job_id,
-                session_id=c["session_id"],
-                body=json.dumps(
-                    {
-                        "type": "consultation",
-                        "consultation_id": c["id"],
-                        "revision": c["revision"],
-                        "state": state,
-                        "option_id": option_id,
-                        "decision": json.loads(updated["decision"]),
-                        "decision_revision": updated["decision_revision"],
-                    }
-                ),
+                decision.update(kind="reply", owner_message=msg)
+            self.q.decide_consultation(
+                state=state, decision=json.dumps(decision), decision_revision=dec_rev, id=c["id"]
             )
+            if circuit and option_id and not ignore:
+                self._apply_review_repair_option(circuit, option_id)
+                self.q.set_reply_status(status="accepted", idempotency_key=key)
+            self._record_consultation_answer(c, state, option_id, answered_by)
             self.retire_question_notification(c["id"], c["revision"])
             self.q.resume_job_from_owner(job_id=job_id)
         return {
             "consultation_id": consultation_id,
             "state": state,
-            "decision_revision": updated["decision_revision"],
+            "decision_revision": dec_rev,
             "duplicate": False,
             "host_owned": bool(circuit),  # Applying a circuit decision can clear its association.
         }
+
+    def _record_consultation_answer(
+        self, c: dict[str, Any], state: str, option_id: str | None, answered_by: str,
+    ) -> None:
+        updated = self.consultation_by_id(c["id"])
+        self.q.record_consultation_event(
+            job_id=c["job_id"], session_id=c["session_id"],
+            body=json.dumps({
+                "type": "consultation", "consultation_id": c["id"], "revision": c["revision"],
+                "state": state, "option_id": option_id, "answered_by": answered_by,
+                "decision": self.consultation_decision(updated["decision"]),
+                "decision_revision": updated["decision_revision"],
+            }),
+        )
 
     def claim_consultation_reply(self, session_id: str, key: str) -> dict[str, Any] | None:
         """Serialize the send claim against parking, withdrawal and outbox handoff."""
@@ -2866,6 +2949,8 @@ class Store:
             if not reply:
                 return None
             c = self.consultation_by_id(reply.consultation_id)
+            if c["state"] in {"response_queued", "delivering"} and tx.job(id=c["job_id"]).state in TERMINATED_JOBS:
+                return None
             if c["state"] == "response_queued":
                 c["state"] = advance_consultation(c["state"], "delivery_started")
                 tx.move_consultation(id=c["id"], state=c["state"])
@@ -3081,6 +3166,7 @@ class Store:
             or (pr.head_repo, pr.base_repo) != (project[1], project[1])
         ):
             raise ValueError("PR ownership needs a job and a head in the same registered repository")
+        state = self._pr_state(pr)
         with self.q.transaction(mode="IMMEDIATE") as tx:
             tx.record_pr_owner(
                 repo=repo,
@@ -3088,7 +3174,7 @@ class Store:
                 owner_job_id=owner_job_id,
                 head_ref=pr.head_ref,
                 base_ref=pr.base_ref,
-                state=self._pr_state(pr),
+                state=state,
                 origin_task=0 if origin_task is None else origin_task,
             )
             owner = tx.pr_owner(repo=repo, pr_number=pr.number)
@@ -3100,8 +3186,10 @@ class Store:
                 head_ref=pr.head_ref,
                 base_ref=pr.base_ref,
                 head_sha=pr.head_sha,
-                state=self._pr_state(pr),
+                state=state,
             )
+            if state != "open":
+                self._clear_closed_pr_circuit(tx, repo, pr.number, state)
         return owner_job_id
 
     @staticmethod
@@ -3119,6 +3207,8 @@ class Store:
         """Persist ownership state and a terminal notice together, before auto-close can run."""
         state = self._pr_state(pr)
         with self.q.transaction(mode="IMMEDIATE") as tx:
+            if state != "open":
+                self._clear_closed_pr_circuit(tx, repo, pr.number, state)
             owner = tx.pr_owner(repo=repo, pr_number=pr.number)
             if not owner:
                 return False
@@ -3171,6 +3261,16 @@ class Store:
                     now,
                 )
         return False
+
+    def _clear_closed_pr_circuit(self, tx: Queries, repo: str, pr: int, state: str) -> None:
+        circuit = tx.pr_repair_circuit(repo=repo, pr_number=pr)
+        if circuit is None:
+            return
+        if circuit.consultation_id and (question := self.consultation_by_id(circuit.consultation_id)):
+            if question["state"] in CONSULTATION_WAITING_STATES | {"response_queued", "delivering"}:
+                self._retire_consultation_delivery(question, f"PR #{pr} was {state}.")
+                tx.resume_job_from_owner(job_id=question["job_id"])
+        tx.clear_pr_repair_circuit(repo=repo, pr_number=pr)
 
     @staticmethod
     def _pr_status_wake_id(repo: str, pr: PullRequest, event_kind: str) -> str:
@@ -3702,10 +3802,10 @@ class Store:
             return None
         decision = json.loads(c["decision"] or "{}")
         answer = None
-        if decision:
-            if decision.get("option_id") == "clarify":
+        if decision and decision.get("question_revision", c["revision"]) == c["revision"]:
+            if decision.get("option_id") == "clarify" or decision.get("kind") == "reply":
                 answer = decision.get("owner_message")
-        else:
+        elif not decision:
             # The review consumes the saved answer, not its delivery receipt. Even a superseded
             # consultation may have a current answer if only its runner delivery was retired.
             for item in reversed(self.consultation_messages(consultation_id)):
@@ -3714,14 +3814,44 @@ class Store:
                     break
         return {"id": consultation_id, "question": c["decision_needed"], "answer": answer} if answer else None
 
-    @staticmethod
-    def _open_system_consultation(tx: Queries, cid: str, job_id: str, session_id: str, details: dict[str, str]) -> None:
+    def _open_system_consultation(self, tx: Queries, cid: str, job_id: str, session_id: str, details: dict[str, str]) -> None:
         tx.open_consultation(id=cid, job_id=job_id, session_id=session_id, state="awaiting_owner", revision=1, **details)
         tx.notify_owner_of_question(id=cid, consultation_id=cid, revision=1)
         event = {**details, "type": "consultation", "consultation_id": cid, "state": "awaiting_owner", "revision": 1}
         for key in ("options", "evidence_refs", "independent_work", "affected_assignments"):
             event[key] = json.loads(details[key])
         tx.record_consultation_event(job_id=job_id, session_id=session_id, body=json.dumps(event))
+        self.wake_parent_consultation(tx, job_id, cid, 1, details["title"], details["decision_needed"], event["options"])
+
+    def _notify_parent(self, tx: Queries, job_id: str, key: str, message: str) -> str | None:
+        """Best-effort parallel signal; return the recipient only if a notice was queued."""
+        try:
+            child = tx.job(id=job_id)
+            parent = child.parent_job_id if child else None
+            if not parent or parent == job_id or parent not in self.cross_job_authorities():
+                return None
+            identity = json.dumps([parent, job_id, key])
+            if tx.insert_parent_notice(
+                id=PARENT_NOTICE_WAKE_PREFIX + str(uuid.uuid5(uuid.NAMESPACE_URL, identity)),
+                parent_job_id=parent, message=message,
+            ):
+                return parent
+        except sqlite3.Error:
+            log.warning("could not queue parent notice for %s (%s)", job_id, key, exc_info=True)
+        return None
+
+    def wake_parent_consultation(
+        self, tx: Queries, job_id: str, cid: str, revision: int, title: str, decision_needed: str,
+        options: list[dict[str, Any]],
+    ) -> None:
+        choices = "\n".join(
+            f"- {o['id']}: {o['label']} — {o['consequence']}" for o in options
+        )
+        self._notify_parent(
+            tx, job_id, f"consultation:{cid}:{revision}",
+            f"Child {job_id} opened consultation {cid} (revision {revision}): {title}\n"
+            f"{decision_needed}\n{choices}",
+        )
 
     @staticmethod
     def _repair_key(row: Any) -> dict[str, Any]:
@@ -4037,9 +4167,10 @@ class Store:
         pending until a receiver exists; no dispatcher restart can publish it twice.
         """
         stamp = now.astimezone(UTC).isoformat()
-        if (
-            not self.q.due_agent_wakes(job_id=job_id, now=stamp).fetchone()
-            and not (
+        if not (
+            self.q.pending_parent_notice(job_id=job_id)
+            or self.q.due_agent_wakes(job_id=job_id, now=stamp).fetchone()
+            or (
                 self._finishing_conversation(self.q, job_id)
                 and self.q.stale_finishing_pr_wakes(job_id=job_id).fetchone()
             )
@@ -4049,11 +4180,20 @@ class Store:
         needs_head = False
         with self.q.transaction(mode="IMMEDIATE") as tx:
             state = self.job(job_id)["state"]
-            if state in {ARCHIVED, STOPPED, "paused"}:
+            if state in {ARCHIVED, STOPPED, PAUSED, "failed", "cancelled"}:
                 return 0, False
             self._discard_stale_finish_wakes(tx, job_id)
+            if state == "running" and tx.pending_parent_notice(job_id=job_id):
+                if job_id in self.cross_job_authorities():
+                    tx.materialize_parent_notices(job_id=job_id, wake_at=stamp)
+                    tx.clear_materialized_parent_notices(job_id=job_id)
+                else:
+                    tx.discard_parent_notices(job_id=job_id)
             for wake in tx.due_agent_wakes(job_id=job_id, now=stamp).fetchall():
                 message_key = AGENT_WAKE_MESSAGE_PREFIX + wake.id
+                parent_notice = wake.id.startswith(PARENT_NOTICE_WAKE_PREFIX)
+                if parent_notice and state != "running":
+                    continue
                 if not wake.receiver or state == DONE:
                     needs_head |= bool(wake.is_head)
                     if not wake.is_head and wake.origin_status == "archived":
@@ -4067,7 +4207,7 @@ class Store:
                 if wake.state == "fired":
                     tx.move_queued_agent_wake_message(idempotency_key=message_key, session_id=wake.receiver)
                     continue
-                label = "Forgejo PR update" if wake.pr_status else "Scheduled wake"
+                label = "Child update" if parent_notice else "Forgejo PR update" if wake.pr_status else "Scheduled wake"
                 tx.insert_session_message(
                     idempotency_key=message_key, session_id=wake.receiver,
                     message=f"[{label}] {wake.reason}",
@@ -4131,7 +4271,7 @@ class Store:
         tx: Queries, nid: str, job_id: str, session_id: str, conversation_id: str | None,
         title: str, body: str, severity: str, *, action_needed: str = "", dedupe_key: str | None = None,
         **detail: Any,
-    ) -> None:
+    ) -> bool:
         fields = {
             "conversation_id": conversation_id,
             "title": title,
@@ -4145,6 +4285,8 @@ class Store:
             tx.insert_event(job_id=job_id, session_id=session_id, kind="agent_notification", body=json.dumps({
                 "type": "agent_notification", "notification_id": nid, **event_detail, **detail,
             }))
+            return True
+        return False
 
     def post_agent_notification(
         self, session_id: str, request_id: str, title: str, body: str, severity: str = "info",
@@ -4170,10 +4312,15 @@ class Store:
                     return {"notification_id": existing.id, "deduped": True}
             job_id = session.job_id
             conversation = self.conversation_for_job(job_id)
-            self._write_agent_notification(
+            if self._write_agent_notification(
                 tx, nid, job_id, session_id, conversation["id"] if conversation else None,
                 title, body, severity, action_needed=action_needed, dedupe_key=dedupe_key,
-            )
+            ):
+                self._notify_parent(
+                    tx, job_id, f"notification:{nid}",
+                    f"Child {job_id} posted alert {nid} ({severity}): {title}\n{body}"
+                    + (f"\nAction needed: {action_needed}" if action_needed else ""),
+                )
         return {"notification_id": nid}
 
     def conversation_wakes(self, conversation: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -4939,8 +5086,8 @@ class Store:
             self.wq.insert_instance_bundle(revision=expected_revision + 1, source=source, note=note.strip())
         return {"revision": expected_revision + 1}
 
-    def apex_jobs(self) -> set[str]:
-        """The jobs with cross-storm authority, for the sidebar's crown."""
+    def cross_job_authorities(self) -> set[str]:
+        """Return the jobs designated by the instance for cross-job coordination."""
         storms = self.wq.apex_storms().fetchall()
         chats = self.q.apex_conversations(mcp_owner=DIRECTOR_MCP_OWNER).fetchall()
         return {row.job_id for row in storms} | {row.job_id for row in chats}

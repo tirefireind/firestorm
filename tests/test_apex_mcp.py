@@ -481,7 +481,7 @@ def test_direct_mcp_chat_keeps_apex_and_its_sandbox(tmp_path: Path, mode: str, l
             tx.set_job_state(job_id=job, state="done")
         assert rig.web.reopen_conversation(job)["state"] == "running"
     assert commands.job_settings(rig.web, job).apex
-    assert job in rig.web.apex_jobs()
+    assert job in rig.web.cross_job_authorities()
     service = rig.make(job)
     rig.tick(0, service)
     assert rig.web.active_conversation_sessions(job)
