@@ -1514,8 +1514,12 @@ def test_old_recovery_pin_can_land_a_clean_green_replacement(recovery_topic, mon
     assert [(row["head_sha"], row["state"]) for row in rows] == ([(pr.head_sha, "stale")] if pending else [])
 
 
-def _detached_owner(rig: Rig, *, mode: str = "implementer") -> tuple[str, str]:
-    owner = commands.create_agent(rig.web, mode=mode, project=PROJECT, task="Implement a fix.")["conversation_id"]
+def _detached_owner(rig: Rig, *, mode: str = "implementer", apex: bool = False) -> tuple[str, str]:
+    # Director-started implementers are Apex by default; PR owners in these tests are usually delegates.
+    owner = commands.create_agent(
+        rig.web, mode=mode, project=PROJECT, task="Implement a fix.",
+        started_by=commands.CONTROL_MCP_OWNER if mode == "implementer" and not apex else None,
+    )["conversation_id"]
     _tick_detached_owner(rig, rig.make(owner), 0)
     [sid] = rig.web.active_conversation_sessions(owner)
     rig.settle(sid)
@@ -2476,6 +2480,62 @@ def test_reconciliation_retries_merged_owner_only_once_it_is_idle(tmp_path: Path
     rig.tick(2, service=watch)
     assert rig.web.conversation(owner)["state"] == "done"
     assert len(_auto_close_events(rig, owner)) == 1
+
+
+@pytest.mark.parametrize("apex_in_options", [True, False], ids=["options", "top-level"])
+@pytest.mark.parametrize("merged", [True, False], ids=["merged", "closed"])
+def test_idle_implementer_apex_survives_its_last_owned_pr(tmp_path: Path, apex_in_options: bool, merged: bool) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig, apex=True)
+    assert commands.job_settings(rig.web, owner).apex
+    if not apex_in_options:
+        launch = rig.web.conversation_configuration(owner)
+        launch["apex"] = launch["options"].pop("apex")
+        with rig.web.q.transaction() as tx:
+            tx.update_conversation_launch(id=owner, launch=json.dumps(launch))
+    assert not rig.web.q.conversation_has_open_children(job_id=owner)
+
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    repo = f"https://git.tirefireind.us/{PROJECT}"
+    rig.web.register_pr_ownership(repo, pr, owner)
+    terminal = rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=merged)
+    rig.tick(1, service=watch)
+    state = "merged" if merged else "closed"
+    assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number).state == state
+    assert rig.web.has_pr_status_wake(repo, terminal, state)
+    assert rig.web.conversation(owner)["state"] == "running"
+    assert not rig.web.close_conversation(owner, idle_sessions=(sid,), auto_close_at=NOW)
+    assert not _auto_close_events(rig, owner)
+    assert rig.web.close_conversation(owner, idle_sessions=(sid,))  # Director close is unaffected.
+
+
+def test_merged_implementer_waits_for_its_child_storm_before_auto_close(tmp_path: Path) -> None:
+    rig, watch = _merge_watch(tmp_path)
+    owner, sid = _detached_owner(rig)
+    assert not commands.job_settings(rig.web, owner).apex
+    child = commands.create_supervisor(
+        rig.web, name="child", title="Child", goal="Finish follow-up work.",
+        project=rig.web.project(PROJECT), parent_job_id=owner,
+    )["job_id"]
+    assert rig.web.job(child)["state"] == "running"
+    pr = _merge_pull(31, head_ref=f"arrdem/{owner}-work")
+    repo = f"https://git.tirefireind.us/{PROJECT}"
+    rig.web.register_pr_ownership(repo, pr, owner)
+    rig.forgejo.pulls[pr.number] = replace(pr, state="closed", merged=True)
+    rig.tick(1, service=watch)
+    assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number).state == "merged"
+    assert rig.web.conversation(owner)["state"] == "running"
+    assert rig.web.job(child)["state"] == "running"
+    assert not rig.web.close_conversation(owner, idle_sessions=(sid,), auto_close_at=NOW)
+    assert not _auto_close_events(rig, owner)
+
+    rig.web.set_job_state(child, "done")
+    rig.tick(2, service=watch)
+    assert rig.web.conversation(owner)["state"] == "done"
+    [event] = _auto_close_events(rig, owner)
+    assert event["session_id"] == sid
+    assert event["detail"]["reason"] == "owned_prs_merged"
+    assert event["detail"]["merged_prs"] == [pr.number]
 
 
 def test_idle_apex_and_unowned_implementer_stay_open(tmp_path: Path) -> None:
