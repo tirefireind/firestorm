@@ -13,6 +13,7 @@ from firestorm.plugins import agent
 from firestorm.plugins.protocol import HostAccess, NativePlugin, PluginRegistry
 from firestorm.plugins.registry import PLUGINS
 from firestorm.plugins.saved import actor_paths, adapter, target_binding
+from firestorm.watch.config import AssignmentAllocation, AssignmentOccupancy
 
 
 @pytest.mark.parametrize(
@@ -41,8 +42,8 @@ def test_installed_assignment_bucket_defaults_and_last_token(tokens, finisher_li
     limits = policy.default_limits(tokens)
     assert list(limits.items()) == [("implementer", tokens), ("finisher", tokens), ("supervisor", 1)]
     limits["finisher"] = finisher_limit
-    allocation = agent.AssignmentAllocation(tokens, limits)
-    counted = dict.fromkeys(limits, 0) | {"implementer": usage}
+    allocation = AssignmentAllocation(tokens, limits)
+    counted = AssignmentOccupancy(dict.fromkeys(limits, 0) | {"implementer": usage})
     assert allocation.reserves_last_token(counted) is reserved
     assert bool(allocation.hold_reason(policy.task_bucket(), counted)) is reserved
     if finisher_limit:

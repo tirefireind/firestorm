@@ -21,7 +21,6 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from firestorm.bundles.mirror import mirror, mirror_text
-from firestorm.plugins.agent import ASSIGNMENT_POLICY
 from firestorm.plugins.forgejo import GREEN
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch.efficacy import Activity, Held, PlanEvent, Scorecard, Thresholds, scorecard
@@ -257,7 +256,7 @@ class Watchdog:
         retirements = self._ledger_retirements(
             refs, {match[1]: _when(row.at) for row in merge_events if (match := LANDED.search(row.text))}
         )
-        usage = work.service.store.supervisor_usage(job)
+        occupancy = work.service.store.assignment_occupancy(job)
         unaccounted = work.unaccounted_debt()
         unaccounted_ledgers = {name: len(rows) for name, rows in unaccounted.items()}
         goal_row = work.records.goal_loop(job)
@@ -278,8 +277,8 @@ class Watchdog:
             thresholds=self.thresholds,
             zero_delta_merges=len(work.zero_delta_run()),
             slots=work.config.slots,
-            used_tokens=sum(usage.values()),
-            child_tokens=usage[ASSIGNMENT_POLICY.child_bucket],
+            used_tokens=occupancy.total,
+            child_tokens=occupancy.child,
             unaccounted_rows=sum(unaccounted_ledgers.values()),
             unaccounted_ledgers=unaccounted_ledgers,
             last_grade=goal_row.grade if goal_row else "",

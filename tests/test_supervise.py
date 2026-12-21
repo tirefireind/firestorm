@@ -39,8 +39,8 @@ from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
-from firestorm.watch import commands, supervise
-from firestorm.watch.config import TEXT_ONLY_MODE
+from firestorm.watch import commands, config as watch_config, supervise
+from firestorm.watch.config import TEXT_ONLY_MODE, AssignmentAllocation
 from firestorm.watch.lifecycle import collect_worktrees
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
@@ -2707,7 +2707,7 @@ def test_a_pull_request_waiting_on_review_holds_no_token_and_is_not_orphaned_for
     rig = Rig(tmp_path)
     head = rig.start()
     _opened(rig, head)
-    usage = rig.service.store.supervisor_usage("sv-netauth")
+    usage = rig.service.store.assignment_occupancy("sv-netauth").by_bucket
     assert (usage["implementer"], usage["finisher"]) == (0, 0)
     reason = "free a finisher token for #1594"
     rig.ask(head, "stop_task", task="1", reason=reason)
@@ -2731,7 +2731,7 @@ def test_the_directors_parked_task_frees_its_token_and_can_be_handed_off(tmp_pat
     rig.dispatch.watches.mends.replace_observations(
         job, [{"span": 1, "label": "Task", "open_sha": sha(1401), "turn": "director", "reason": "ceiling hit"}], NOW
     )
-    parked_usage = rig.dispatch.watches.supervisor_usage(job)["finisher"]
+    parked_usage = rig.dispatch.watches.assignment_occupancy(job).by_bucket["finisher"]
     if action == "spawn_task":
         pr = rig.forgejo.pulls[1401]
         work.tasks.rebases.remember(1, pr, pr.base_sha, NOW)
@@ -2741,7 +2741,7 @@ def test_the_directors_parked_task_frees_its_token_and_can_be_handed_off(tmp_pat
         assert (previous.state, previous.detail) == ("superseded", "superseded by task 2 on #1401")
         assert (adopted.task, adopted.state, adopted.pr) == (2, "open", 1401)
         assert not work.tasks.cases.for_span(job, adopted.task)
-        assert rig.dispatch.watches.supervisor_usage(job)["finisher"] == 1
+        assert rig.dispatch.watches.assignment_occupancy(job).by_bucket["finisher"] == 1
         [rebase] = rig.dispatch.watches.q.pending_rebases(watch_id=job).fetchall()
         assert rebase.span == adopted.task
     else:
@@ -3253,7 +3253,7 @@ def test_a_task_that_ends_without_a_pull_request_is_closed_and_a_run_of_them_is_
         )
         rig.tick(60 * number + 30, sweep=False)
         assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=number).state == "no_fix"
-    assert rig.service.store.supervisor_usage("sv-netauth")["implementer"] == 0
+    assert rig.service.store.assignment_occupancy("sv-netauth").by_bucket["implementer"] == 0
     rig.settle(head)
     rig.tick(300)
     heard = rig.told(head)
@@ -3565,10 +3565,10 @@ def test_allocation_wake_names_the_installed_last_token_recipient(tmp_path, monk
     rig.tick(5)
     work = rig.service.work
     policy = agent.AssignmentPolicy.load(agent._load_host_policy()["assignment"] | {"last_token": beneficiary})
-    monkeypatch.setattr(agent, "ASSIGNMENT_POLICY", policy)
+    monkeypatch.setattr(watch_config, "ASSIGNMENT_POLICY", policy)
     monkeypatch.setattr(supervise, "ASSIGNMENT_POLICY", policy)
     limits = policy.default_limits(2)
-    config = replace(work.config, allocation=agent.AssignmentAllocation(2, limits))
+    config = replace(work.config, allocation=AssignmentAllocation(2, limits))
     bundle = None
     if pinned:
         old = (
@@ -3814,7 +3814,7 @@ def test_scout_answers_on_wake_from_a_pinned_read_only_checkout(tmp_path: Path):
     assert scout["forge_file"] is None and scout["readable_paths"] == ()
     assert not any(key in scout for key in ("ledger_home", "actions_manifest"))
     assert scout["model_config"]["budget"]["max_elapsed_seconds"] <= 240
-    assert not rig.dispatch.watches.supervisor_usage(work.config.id)["implementer"]
+    assert not rig.dispatch.watches.assignment_occupancy(work.config.id).by_bucket["implementer"]
     assert question in rig.runners.prompts[sid] and "src/parser.py" in rig.runners.prompts[sid]
     assert not rig.web.continuation_commands(sid)
 
@@ -4311,7 +4311,7 @@ def test_draft_follow_up_parks_without_admission_and_resumes_when_ready(tmp_path
     assert rig.forgejo.labelled == []
     [obs] = rig.service.store.q.mend_observations(watch_id=work.config.id).fetchall()
     assert obs.turn == "director"
-    assert rig.service.store.supervisor_usage(work.config.id)["finisher"] == 0
+    assert rig.service.store.assignment_occupancy(work.config.id).by_bucket["finisher"] == 0
     [event] = [row for row in work.records.events(work.config.id) if "draft/WIP" in row.text]
     assert "Task 1" in event.text and "#1401" in event.text and not event.ambient
 
@@ -4352,7 +4352,7 @@ def test_follow_up_parks_on_live_draft_refusal(tmp_path: Path, monkeypatch, pinn
         assert result["sweep"]["dispatched"] == []
     assert work.tasks.cases.for_span(work.config.id, 1) == cases
     assert rig.forgejo.labelled == []
-    assert rig.service.store.supervisor_usage(work.config.id)["finisher"] == 0
+    assert rig.service.store.assignment_occupancy(work.config.id).by_bucket["finisher"] == 0
     [wake] = [row for row in work.records.events(work.config.id) if "draft/WIP" in row.text]
     assert not wake.ambient and "mark it ready" in wake.text
 

@@ -144,30 +144,6 @@ class AssignmentPolicy:
 ASSIGNMENT_POLICY = AssignmentPolicy.load(_HOST["assignment"])
 
 
-@dataclass(frozen=True)
-class AssignmentAllocation:
-    tokens: int
-    limits: dict[str, int]
-
-    def reserves_last_token(self, usage: Mapping[str, int]) -> bool:
-        beneficiary = ASSIGNMENT_POLICY.last_token.key
-        return self.tokens > 1 and self.limits[beneficiary] > 0 and usage[beneficiary] == 0
-
-    def hold_reason(self, bucket: str, usage: Mapping[str, int]) -> str | None:
-        used = sum(usage.values())
-        if usage[bucket] >= self.limits[bucket] or used >= self.tokens:
-            label = ASSIGNMENT_POLICY.label(bucket)
-            return (
-                f"no {label} token available ({usage[bucket]}/{self.limits[bucket]} in that bucket, "
-                f"{used}/{self.tokens} total). Finish or stop an existing assignment, or wait for a pending request."
-            )
-        if bucket != ASSIGNMENT_POLICY.last_token.key and used == self.tokens - 1 and self.reserves_last_token(usage):
-            beneficiary = ASSIGNMENT_POLICY.last_token_recipient
-            if purpose := ASSIGNMENT_POLICY.last_token.reservation_purpose:
-                beneficiary += f" {purpose}"
-            return f"the last free token is reserved for {beneficiary}"
-        return None
-
 
 def delegated_answer_principal(job_id: str) -> str:
     return f"{DELEGATED_ANSWER_NAMESPACE}:{job_id}"
