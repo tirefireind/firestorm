@@ -28,6 +28,7 @@ from firestorm.bundles.manifest import (
     write,
 )
 from firestorm.bundles.stormfile import MODEL_TIERS, model_ref
+from firestorm.plugins.saved import attachment_ref
 from firestorm.watch.config import supervisor_allocation
 
 
@@ -190,7 +191,7 @@ def revise_capacity(
     ):
         templates = [target_data] if target_data else [item for item in targets.values() if is_template(item)]
         for template in templates:
-            task = (template["attr"].get("minion_ref") or {}).get("ref")
+            task = attachment_ref(template, "mend")
             if _param_fields(targets.get(task, {})) & capacity.keys() or (
                 allocation is not None and "allocation" in _param_fields(template)
             ):

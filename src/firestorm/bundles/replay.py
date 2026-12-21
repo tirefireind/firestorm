@@ -45,6 +45,7 @@ from firestorm.bundles.manifest import Bundle, build_stormfile
 from firestorm.bundles.repair import RepairPolicy, choose_offer, pinned_bundle
 from firestorm.connections import read_only
 from firestorm.plugins.forgejo import ForgejoPulls
+from firestorm.plugins.saved import attachment_ref
 from firestorm.projects import describe
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 from firestorm.watch.commands import _project_repo_spec
@@ -146,7 +147,7 @@ def _decisions(
             )
         if capability == "prime":
             by_target[scope, name, AMBIENT] = by_target[scope, name, "follow"]
-            tasks = targets.get((target["attr"].get("minion_ref") or {}).get("ref"), {})
+            tasks = targets.get(attachment_ref(target, "mend"), {})
             decisions.pop("turn", None)
             if turn := tasks.get("decisions", {}).get("turn"):
                 decisions["turn"] = turn

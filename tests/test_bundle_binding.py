@@ -201,6 +201,11 @@ def test_a_prime_storm_is_the_template_invoked_as_itself(tmp_path: Path) -> None
     assert other["ascii"].startswith("prime sv-procgen (from cl-prime): Procgen content")
     assert [line.split(" ")[0] for line in other["contracts"]] == ["cl-tasks", "cl-review"]
     assert "arrdem/sv-procgen-<item>-<slug>" in other["contracts"][0]
+    # An omitted selection retains template references; an empty one keeps only the review watch.
+    omitted = mirror(instance, "sv-default", repository=repo, invoke=True)
+    bare = mirror(instance, "sv-bare", minions=(), repository=repo, invoke=True)
+    assert [line.split(" ")[0] for line in omitted["contracts"]] == ["cl-tasks", "cl-review", "cl-rebase"]
+    assert [line.split(" ")[0] for line in bare["contracts"]] == ["cl-review"]
     # A standing minion is its own target; a job no bundle declares has none.
     assert self_graph(instance, "cl-review")["rule"] == "review_minion"
     assert mirror(instance, "cl-review") is None and self_graph(instance, "cl-elsewhere") is None
@@ -1141,6 +1146,50 @@ def test_pinned_managed_intake_controls_actual_restack_dispatch(recovery_topic, 
         assert prepared == [(pr.head_sha, pr.base_sha)]
         assert status["rebases"][0]["state"] == "running"
         assert case["kind"] == "rebase"
+
+
+@pytest.mark.parametrize("lane", ["managed", "orphan"])
+@pytest.mark.parametrize("pin_shape", ["legacy_exact", "declared_template"])
+def test_applied_pin_cannot_restore_rebase_after_detachment(recovery_topic, tmp_path, lane, pin_shape):
+    legacy = pin_shape == "legacy_exact"
+    rig, job, pr = recovery_topic(None if legacy else STOCK_FOLLOW, assigned=lane == "managed")
+    watch = rig.service
+    bundle = read(tmp_path / "bundles" / watch.bound.manifest_id.removeprefix("sha256:"))
+    target = next(
+        target for deployment in bundle.iter_deployments() for target in deployment.targets
+        if target["name"] == "cl-prime"
+    )
+    if legacy:
+        # The exact-name legacy shape resolves without an invocation record.
+        target["name"] = job
+        for field in ("adapter", "roles", "template", "attachments"):
+            target.pop(field, None)
+    else:
+        # The pin supplies implementations but cannot reclassify the host's slots.
+        target["attachments"] = {"rebase_ref": "mend", "minion_ref": "rebase"}
+    install(bundle, tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    at = NOW + timedelta(seconds=1)
+    assert watch.refresh(at) is None
+    assert watch.bound.manifest_id == bundle.manifest_id
+    previous_base = sha(40)
+    watch.work.tasks.rebases.observe(pr.base_ref, previous_base, at)
+    rig.checkout.descends.add((previous_base, pr.head_sha))
+    intake = {"lane": lane, "span": 1, "approved": True}
+    assert watch.work.tasks.rebases.intake(pr, at, **intake)
+
+    saved = rig.web.storm_configuration(job)
+    rig.web.revise_storm_configuration(
+        job, expected_revision=saved["revision"], options={**saved["options"], "minions": ["mend"]},
+        note="Detach rebase without changing the applied pin or task attachment",
+    )
+    later = at + timedelta(seconds=1)
+    assert watch.refresh(later) is None
+    assert watch.bound.manifest_id == bundle.manifest_id
+    assert not watch.work.tasks.rebases.intake(pr, later, **intake)
+    assert watch.config.rebase is None
+    assert not watch.bound.target["attr"]["rebase_ref"]
+    assert watch.bound.target["attr"]["minion_ref"] == {"ref": "cl-tasks"}
+    assert target["attr"]["rebase_ref"] == {"ref": "cl-rebase"}
 
 
 @pytest.mark.parametrize("rewritten", [False, True])

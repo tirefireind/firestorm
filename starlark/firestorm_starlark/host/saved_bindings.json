@@ -3,6 +3,7 @@
     "actions": ["spawn_task", "spawn_supervisor"],
     "buckets": ["implementer", "finisher", "supervisor"]
   },
+  "attachment_wire": {"mend": "spawn_task", "rebase": "rebase_pull", "review": "request_review"},
   "efficacy_audit_rule": "watchdog_minion",
   "inspection_contract_refs": ["minion_ref", "review_ref", "rebase_ref"],
   "session_results": {"critic": "review", "mender": "repair"},
