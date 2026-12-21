@@ -10,9 +10,10 @@ from pathlib import Path
 
 import pytest
 from firestorm.testing.scenario_log import assert_effects, replay
+from saved_fixture import build_saved_fixture
 
 from firestorm.bundles.history import HistoricalRules
-from firestorm.bundles.manifest import build_stormfile, read, write
+from firestorm.bundles.manifest import read, write
 from firestorm.bundles.runtime import RuleError
 
 _LOG = [
@@ -31,7 +32,7 @@ _LOG = [
 @pytest.fixture
 def pinned(tmp_path: Path) -> Path:
     sources = shutil.copytree(Path(__file__).with_name("fixtures"), tmp_path / "src", copy_function=shutil.copyfile)
-    bundle = build_stormfile(sources / "Stormfile")
+    bundle = build_saved_fixture(sources / "Stormfile")
     store = write(bundle, tmp_path / bundle.manifest_id.removeprefix("sha256:"))
     (sources / "scenario.star").write_text('fail("the checkout changed after pinning")\n')
     return store

@@ -7,13 +7,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from saved_fixture import build_saved_fixture, replay_saved_fixture
 from test_bundle_binding import PROJECT, SECRETS, _merge_pull, _merge_watch
 from watch_rig import NOW, FakeForgejo, sha
 
 from firestorm.bundles import stormfile
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
-from firestorm.bundles.manifest import build_stormfile, install
+from firestorm.bundles.manifest import install
 from firestorm.bundles.replay import replay_bundle, replay_stormfile
 from firestorm.bundles.stormfile import DEFS
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate, parse_pull, parse_review
@@ -367,7 +368,7 @@ def select_verdict(reviews, head, equivalents):
         '                 "verdicts_at_head": storm.function(":_continuation.star", "select_verdict"),\n'
         '                 "landing":',
     ))
-    bundle = build_stormfile(path)
+    bundle = build_saved_fixture(path)
     install(bundle, tmp_path, environ=SECRETS, read_1password=lambda _: True)
     rig.forgejo.pulls[pr.number] = pr
     rig.forgejo.ci_states[pr.head_sha] = "success"
@@ -400,7 +401,7 @@ def select_verdict(reviews, head, equivalents):
     assert selection["matches"] and selection["recorded_intent"] == (None if withhold else 0)
     if not withhold:
         override.write_text(withheld)
-        shadow = replay_review_continuation(tmp_path, watch.job_id, entity, candidate=build_stormfile(path))
+        shadow = replay_review_continuation(tmp_path, watch.job_id, entity, candidate=build_saved_fixture(path))
         [ready] = [row for row in shadow if row["phase"] == "ready"]
         assert ready["unavailable"] and ready["replayed_intent"] is None
 
@@ -449,7 +450,7 @@ def test_unchanged_review_sweeps_share_payloads_and_replay_both_clocks_and_recei
         assert len(delta) < len(template) / 10
 
     path = tmp_path / "stormfile/Stormfile"
-    candidate = build_stormfile(path)
+    candidate = build_saved_fixture(path)
     for bundle in (None, candidate):
         replay = [row for row in replay_review_continuation(tmp_path, watch.job_id, entity, candidate=bundle)
                   if row["chart"] == CONTINUATION]
@@ -474,7 +475,7 @@ def test_unchanged_review_sweeps_share_payloads_and_replay_both_clocks_and_recei
         'decisions = {"landing":',
         f'decisions = {{"turn": {clock_pin}, "turn_baseline": {clock_pin}, "landing":',
     ))
-    report = replay_stormfile(path, tmp_path, since=first)
+    report = replay_saved_fixture(path, tmp_path, since=first)
     unchanged = {sample["id"] for sample in report["samples"]["unchanged"]}
     suppressed = {sample["id"]: sample for sample in report["samples"]["newly_suppressed"]}
     assert turn_rows[0].id in unchanged, [
@@ -498,10 +499,10 @@ def test_pinned_landing_replays_on_identical_recorded_facts(tmp_path):
     assert recorded["outcome"]["action"] == "squash"
 
     stormfile = tmp_path / "stormfile/Stormfile"
-    before = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    before = replay_saved_fixture(stormfile, tmp_path, since=NOW.isoformat())
     assert before["counts"]["outcome_changed"] == 0
     (stormfile.parent / "_landing.star").write_text(EXAMPLE.read_text().replace(CHECK, "another-required-check"))
-    stricter = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    stricter = replay_saved_fixture(stormfile, tmp_path, since=NOW.isoformat())
     [changed] = stricter["samples"]["outcome_changed"]
     assert changed["after"]["action"] == "wait"
     assert changed["after_reason"] == "Waiting for green repository CI and all campaign checks"
@@ -609,7 +610,7 @@ def test_named_ci_pin_on_identical_evidence_cannot_enlarge_grant(tmp_path, capsy
             'decisions = {"review_continuation": storm.function(":_continuation.star", "named"), "landing":',
         )
     )
-    candidate = build_stormfile(stormfile)
+    candidate = build_saved_fixture(stormfile)
     entity = f"pr:{pr.number}"
     [checks] = [
         r

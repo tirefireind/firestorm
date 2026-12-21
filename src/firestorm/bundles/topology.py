@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import json
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from functools import cache
+from importlib.resources import files
 from typing import Any
 
 from starlark import StarlarkError
 
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, bundle_loader
-from firestorm.bundles.rule_graph import RuleGraph
+from firestorm.bundles.rule_graph import Invocation, RuleGraph, check_invocations
 from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, function_parts, reference_slots
 from firestorm.plugins.forgejo import ForgejoPulls
 
@@ -198,43 +200,170 @@ def analyze_bundle(bundle: Bundle, *, manifest_id: str | None = None) -> Applied
     return AppliedTopology(manifest_id or bundle.manifest_id, targets)
 
 
-def graph_problems(bundle: Bundle, *, invalid_triggers: set[str]) -> Iterator[str]:
-    """Validate declarations against the same may-reach result the inspector shows."""
-    from firestorm.bundles.webhooks import check_webhook_graph  # noqa: PLC0415 -- same ceiling as delivery
-    from firestorm.watch.review_contracts import check_review_slot  # noqa: PLC0415 -- authoring gate for watch consumers
-    from firestorm.watch.timer import TimerSource, check_timer_graph  # noqa: PLC0415 -- same contract as delivery
+# These are current host call signatures, not saved policy or capability grants.
+_INVOCATIONS = json.loads(files("firestorm_starlark").joinpath("host/graph_invocations.json").read_text())
+
+
+def _check_slot(
+    target: dict[str, Any],
+    path: SlotPath,
+    graph: RuleGraph,
+    rules: PinnedRules,
+    sources: set[str],
+) -> None:
+    from firestorm.bundles.webhooks import WEBHOOK_HANDOFFS, check_webhook_graph  # noqa: PLC0415 -- ingress ABI
+    from firestorm.watch.review_contracts import check_review_slot  # noqa: PLC0415 -- review ABI
+    from firestorm.watch.timer import TimerSource, check_timer_graph  # noqa: PLC0415 -- timer ABI
+
+    adapter = target.get("adapter")
+    calls = []
+    if path == ("implementation",):
+        if adapter is not None:
+            raise ValueError("a target cannot have both an implementation and an adapter")
+        if graph.decision:
+            raise ValueError("a standing implementation must not be a decision graph")
+        if sources == {TimerSource.kind}:
+            check_timer_graph(graph)
+            graph.check_inputs("dict", "dict")
+            calls = [Invocation(graph.entry, None)]
+        elif sources == {WEBHOOK_SOURCE_KIND}:
+            check_webhook_graph(graph)
+            graph.check_inputs("dict", "dict")
+            calls = [Invocation(graph.entry, "dict", handoffs=WEBHOOK_HANDOFFS)]
+        elif sources == {ForgejoPulls.kind}:
+            if target["attr"].get("workflow"):
+                raise ValueError("a pull graph implementation cannot also bind attr.workflow")
+            check_review_slot(target, path, graph, rules)
+            return
+        else:
+            raise ValueError("a graph implementation requires source.forgejo_pulls, source.webhook or source.timer")
+    elif (adapter == "review" or (adapter is None and sources == {ForgejoPulls.kind})) and check_review_slot(
+        target, path, graph, rules
+    ):
+        return
+    else:
+        signature = _INVOCATIONS.get(adapter, {}).get(path_name(path)) if len(path) == 2 else None
+        if isinstance(signature, str):
+            owner, slot = signature.split(":", 1)
+            signature = _INVOCATIONS[owner][slot]
+        # A missing contract is not evidence of dormancy. Saved dispatch can
+        # still consume old slots (for example follow's value-only overrides).
+        if signature is None:
+            raise ValueError("no current host contract; this slot cannot bind a fresh graph")
+        if signature.get("decision") and not graph.decision:
+            raise ValueError("the host requires a decision graph")
+        graph.check_inputs(*signature["inputs"])
+        result_policy = signature.get("result_by_attr")
+        result_override = None
+        if result_policy:
+            field = result_policy["field"]
+            if any(binding["path"] == [field] for binding in target.get("param_bindings", ())):
+                raise ValueError(f"{field} cannot be a tunable policy ABI")
+            result_override = result_policy["overrides"].get(target["attr"].get(field))
+        calls = [
+            Invocation(
+                call.get("entry", graph.entry),
+                result_override or call["result"],
+                call.get("phase"),
+                call.get("handoffs", {}),
+                tuple(call["required"]) if "required" in call else None,
+            )
+            for call in signature["calls"]
+        ]
+    check_invocations(graph, calls)
+
+
+_POLICY_ATTRS = {
+    "workflow",
+    "on_verdict",
+    "reactor",
+    "review_publication",
+    "review_retention",
+    "repair_step",
+    "repair_arbitrator",
+    "investigator",
+}
+
+
+def _policy_slots(target: dict[str, Any]) -> Iterator[tuple[SlotPath, str, str, str]]:
+    """Require references even in prebuilt declarations that did not run today's constructors."""
+    fields = [((field,), target.get(field)) for field in ("implementation", "key", "supersedes")]
+    fields.extend(
+        ((group, key), value) for group in ("resources", "decisions") for key, value in target.get(group, {}).items()
+    )
+    fields.extend((("attr", key), value) for key, value in target["attr"].items() if key in _POLICY_ATTRS)
+    for path, value in fields:
+        if value is None and path[0] not in {"resources", "decisions"}:
+            continue
+        if not isinstance(value, dict) or value.get("kind") != "graph_ref" or value.keys() != {"kind", "label", "name"}:
+            raise ValueError(f"{path_name(path)} must be a storm.graph_ref; opaque policy is replay-only")
+    yield from reference_slots(target, strict=True)
+
+
+def graph_problems(bundle: Bundle, *, unattached: Iterable[dict[str, Any]] = ()) -> Iterator[str]:
+    """Check every current slot, without changing saved decoding or inspection."""
+    from firestorm.watch.timer import TimerSource  # noqa: PLC0415 -- supported direct implementation host
 
     rules = PinnedRules(bundle)
-    for target in analyze_bundle(bundle).targets.values():
-        adapter = target.declaration.get("adapter")
-        trigger_valid = target.deployment not in invalid_triggers
-        sources = {trigger["source"]["kind"] for trigger in target.triggers} if trigger_valid else set()
-        pull_implementation = (
-            adapter is None and target.declaration.get("implementation") is not None and ForgejoPulls.kind in sources
-        )
-        review = adapter == "review" or pull_implementation
-        for slot in target.slots:
-            if slot.kind != "graph_ref":
+    checked: set[RuleGraph] = set()
+
+    def problems(target: dict[str, Any], sources: set[str] | None) -> Iterator[str]:
+        name = target["name"]
+        if target.get("actions"):
+            yield f"{name}: coroutine actions are only supported in saved bundles"
+        try:
+            slots = list(_policy_slots(target))
+        except (TypeError, ValueError) as exc:
+            yield f"{name}: {exc}"
+            return
+        graphs = []
+        for path, label, symbol, kind in slots:
+            where = f"{name}: {path_name(path)}: {label} {symbol}"
+            if kind != "graph_ref":
+                yield f"{where}: opaque policy is replay-only; use a storm.graph_ref"
                 continue
-            context = f"{target.name}: {path_name(slot.path)}: {slot.label} {slot.symbol}"
-            if slot.graph is None:
-                yield f"{context}: {slot.unknown}"
-            elif slot.path == ("implementation",) and trigger_valid:
+            try:
+                graph = rules.native.graph({"kind": kind, "label": label, "name": symbol})
+                if graph not in checked:
+                    graph.verify_current()
+                    checked.add(graph)
+                graphs.append((path, graph, where))
+            except (KeyError, TypeError, ValueError, PermissionError, SyntaxError, StarlarkError) as exc:
+                yield f"{where}: {exc}"
+
+        def host_problems(source_kinds: set[str]) -> list[str]:
+            refused = []
+            for path, graph, where in graphs:
                 try:
-                    if TimerSource.kind in sources:
-                        check_timer_graph(slot.graph)
-                    elif WEBHOOK_SOURCE_KIND in sources:
-                        check_webhook_graph(slot.graph)
-                    elif pull_implementation:
-                        if target.declaration["attr"].get("workflow"):
-                            raise ValueError("a pull graph implementation cannot also bind attr.workflow")
-                        check_review_slot(target.declaration, slot.path, slot.graph, rules)
-                    else:
-                        raise ValueError("a graph implementation requires source.forgejo_pulls, source.webhook or source.timer")
-                except (ValueError, PermissionError, StarlarkError) as exc:
-                    yield f"{context}: {exc}"
-            elif review and slot.path != ("implementation",):
-                try:
-                    check_review_slot(target.declaration, slot.path, slot.graph, rules)
-                except (KeyError, ValueError, SyntaxError, StarlarkError) as exc:
-                    yield f"{context}: {exc}"
+                    _check_slot(target, path, graph, rules, source_kinds)
+                except (KeyError, TypeError, ValueError, PermissionError, SyntaxError, StarlarkError) as exc:
+                    refused.append(f"{where}: {exc}")
+            return refused
+
+        if sources is None and target.get("implementation") is not None:
+            # All slots must fit the *same* hypothetical host, not independent hosts per slot.
+            alternatives = []
+            for kind in (TimerSource.kind, WEBHOOK_SOURCE_KIND, ForgejoPulls.kind):
+                refused = host_problems({kind})
+                if not refused:
+                    return
+                alternatives.append(f"{kind}: " + "; ".join(refused))
+            yield f"{name}: implementation has no supported host contract (" + "; ".join(alternatives) + ")"
+        else:
+            yield from host_problems(sources or set())
+
+    for deployment in bundle.iter_deployments():
+        sources: dict[str, set[str]] = {}
+        for trigger in deployment.triggers():
+            if isinstance(source := trigger.get("source"), dict) and isinstance(kind := source.get("kind"), str):
+                sources.setdefault(trigger["target"], set()).add(kind)
+        targets = deployment.target_index()
+        if len(targets) != len(deployment.targets):
+            yield f"{deployment.name}: target names must be unique"
+        for target in deployment.targets:
+            for path, peer in _links(target["attr"], ("attr",)):
+                if peer not in targets:
+                    yield f"{target['name']}: {path_name(path)} refers to {peer}, not a target in {deployment.name}"
+            yield from problems(target, sources.get(target["name"], set()))
+    for target in unattached:
+        yield from problems(target, None)

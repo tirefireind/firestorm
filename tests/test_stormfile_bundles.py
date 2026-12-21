@@ -31,6 +31,7 @@ from firestorm.bundles.manifest import (
     digest,
     install,
     read,
+    validate_current,
     write,
 )
 from firestorm.bundles.personas import PARAMETER_BOUNDS
@@ -121,11 +122,12 @@ nodes["{phase}"] = storm.node(run, storm.provider(KINDS), handoffs = leaf.handof
 custom = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes)
 """
     path = _project(tmp_path, REVIEW_ONLY.format(extra=', reactor = storm.graph_ref(":custom.star", "custom")'))
-    custom.write_text(source.replace("KINDS", '"int"'))
-    with pytest.raises(BundleError, match=rf"attr\.reactor.*{phase}: {phase}: return provider .*host needs {kind}"):
-        build_stormfile(path)
+    for kinds in ('"int"', f'["{kind}", "int"]'):
+        custom.write_text(source.replace("KINDS", kinds))
+        with pytest.raises(BundleError, match=rf"attr\.reactor.*{phase}: {phase}: return provider .*host needs {kind}"):
+            build_stormfile(path)
 
-    custom.write_text(source.replace("KINDS", f'["{kind}", "int"]'))
+    custom.write_text(source.replace("KINDS", f'"{kind}"'))
     bundle = build_stormfile(path)
     reactor = ReviewReactor.bind(bundle, _flows(bundle)["review"])
     match phase:
@@ -150,8 +152,14 @@ custom = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes
         case "runner":
             facts = {"present": False, "past_startup_grace": False}
             assert reactor.choose(phase, facts, ["wait"]) == "wait"
+    # The runtime's result guard still handles out-of-contract historical pins.
+    saved_source = source.replace("KINDS", f'["{kind}", "int"]')
+    bundle.layers[digest(saved_source)] = saved_source
+    bundle.manifest["modules"][":custom.star"] = digest(saved_source)
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    saved_reactor = ReviewReactor.bind(bundle, _flows(bundle)["review"])
     with pytest.raises(ReactorError, match="invalid review reactor schedule|review reactor refused"):
-        reactor.evaluate(phase, facts | {"invalid": True}, ["wait"])
+        saved_reactor.evaluate(phase, facts | {"invalid": True}, ["wait"])
 
 
 @pytest.mark.parametrize("handoffs", ["{}", '{"collect": "review_fire_wakes"}', '{"collect": "review_collect"}'])
@@ -312,7 +320,7 @@ def abstain(facts):
     return None
 
 custom = storm.rule(name = "arbitration", arguments = [storm.provider("struct")],
-                    graph = {"run": storm.node(abstain, storm.provider("string", nullable = True))})
+                    graph = {"run": storm.node(abstain, storm.provider("int", nullable = True))})
 """)
     path = _project(
         tmp_path, REVIEW_ONLY.format(extra=', repair_arbitrator = storm.graph_ref(":custom.star", "custom")')
@@ -340,11 +348,12 @@ custom = storm.rule(name = "sweep", arguments = stock.arguments, graph = nodes,
     path = _project(
         tmp_path, REVIEW_ONLY.format(extra=', decisions = {"review_sweep": storm.graph_ref(":custom.star", "custom")}')
     )
-    custom.write_text(source.replace("KINDS", '"int"'))
-    with pytest.raises(BundleError, match=rf"decisions\.review_sweep.*{entry}: .*return provider .*host needs dict"):
-        build_stormfile(path)
+    for kinds in ('"int"', '["dict", "int"]'):
+        custom.write_text(source.replace("KINDS", kinds))
+        with pytest.raises(BundleError, match=rf"decisions\.review_sweep.*{entry}: .*return provider .*host needs dict"):
+            build_stormfile(path)
 
-    custom.write_text(source.replace("KINDS", '["dict", "int"]'))
+    custom.write_text(source.replace("KINDS", '"dict"'))
     bundle = build_stormfile(path)
     sweep = ReviewSweep(bundle, _flows(bundle)["review"]["decisions"]["review_sweep"])
     if entry == "select_review":
@@ -640,10 +649,12 @@ def test_a_stormfile_can_pin_its_own_review_repair_policy(tmp_path: Path) -> Non
     assert default.manifest["modules"][default_hook["label"]] in default.layers
 
     path = _project(tmp_path, REVIEW_ONLY.replace(
-        "{extra}", ', max_repairs = 1, on_verdict = storm.function(":repair.star", "route")',
+        "{extra}", ', max_repairs = 1, on_verdict = storm.graph_ref(":repair.star", "hook")',
     ))
     (tmp_path / "repair.star").write_text(
-        'def route(facts):\n    if facts.pr != 27:\n        fail("expected PR 27")\n    return {"action": "ignore"}\n',
+        'def route(facts):\n    if facts.pr != 27:\n        fail("expected PR 27")\n    return {"action": "ignore"}\n'
+        'hook = storm.rule(name = "route", arguments = [storm.provider("struct")], '
+        'graph = {"run": storm.node(route, storm.provider("dict"))})\n',
     )
     bundle = build_stormfile(path)
     attributes = _flows(bundle)["review"]["attr"]
@@ -677,21 +688,30 @@ def test_prime_wake_fragments_keep_the_old_render_contract() -> None:
     )
 
 
-def test_a_project_can_apply_a_custom_rule_and_pin_its_functions(tmp_path: Path) -> None:
+def test_a_project_can_apply_a_custom_rule_and_pin_its_graphs(tmp_path: Path) -> None:
     (tmp_path / "flow.star").write_text(
-        "def run(ctx):\n"
-        "    return ctx.attr.options.greeting\n\n"
+        "def offer(phase, patch, roster, results):\n    return []\n"
+        "def finish(phase, patch, roster, results):\n    return {}\n"
+        "_dict = storm.provider('dict')\n"
+        "run = storm.rule(name='run', arguments=[storm.provider('string'), _dict, storm.provider('struct'), _dict], graph={\n"
+        "    'run': storm.select(0, {'offer': 'offer', 'aggregate': 'finish'}),\n"
+        "    'offer': storm.node(offer, storm.provider('list')),\n"
+        "    'finish': storm.node(finish, _dict, handoffs={'post': 'post'}), 'post': storm.effect('post')})\n"
         "def identity(pr):\n"
         "    return str(pr.number)\n\n"
         "def resource(ctx):\n"
         "    return ctx.item.head\n"
+        "identity_graph = storm.rule(name='identity', arguments=[storm.provider('struct')], "
+        "graph={'run': storm.node(identity, storm.provider('string'))})\n"
+        "resource_graph = storm.rule(name='resource', arguments=[storm.provider('struct')], "
+        "graph={'run': storm.node(resource, storm.provider('string'))})\n"
     )
     (tmp_path / "rules.star").write_text(
         """
 custom = storm.rule(
-    name = "custom", implementation = storm.function(":flow.star", "run"),
-    key = storm.function(":flow.star", "identity"),
-    resources = {"starting_head": storm.function(":flow.star", "resource")},
+    name = "custom", implementation = storm.graph_ref(":flow.star", "run"),
+    key = storm.graph_ref(":flow.star", "identity_graph"),
+    resources = {"starting_head": storm.graph_ref(":flow.star", "resource_graph")},
     attrs = {
         "repo": attr.repo(mandatory = True),
         "identity": attr.identity(mandatory = True),
@@ -718,9 +738,9 @@ apply([flowset(name = "custom", flows = [custom_pull], triggers = [
     bundle = build_stormfile(stormfile)
     target = _flows(bundle)["custom-pull"]
     assert target["rule"] == "custom" and target["adapter"] is None
-    assert target["implementation"] == {"kind": "function", "label": ":flow.star", "name": "run"}
-    assert target["key"]["name"] == "identity"
-    assert target["resources"]["starting_head"] == {"kind": "function", "label": ":flow.star", "name": "resource"}
+    assert target["implementation"] == {"kind": "graph_ref", "label": ":flow.star", "name": "run"}
+    assert target["key"]["name"] == "identity_graph"
+    assert target["resources"]["starting_head"] == {"kind": "graph_ref", "label": ":flow.star", "name": "resource_graph"}
     assert target["attr"]["options"] == {
         "kind": "starlark_struct",
         "fields": {
@@ -728,12 +748,12 @@ apply([flowset(name = "custom", flows = [custom_pull], triggers = [
             "literal": {"kind": "starlark_dict", "fields": {"kind": "starlark_struct", "fields": {"a": 1}}},
         },
     }
-    assert bundle.layers[bundle.manifest["modules"][":flow.star"]].startswith("def run(ctx):")
+    assert bundle.layers[bundle.manifest["modules"][":flow.star"]].startswith("def offer(")
     flow_source = tmp_path / "flow.star"
     flow_source.write_text(
-        flow_source.read_text().replace("def run(ctx):\n    return ctx.attr.options.greeting", 'run = "not callable"')
+        flow_source.read_text() + '\nrun = "not a graph"\n'
     )
-    assert check(stormfile) == [":flow.star run must be a function"]
+    assert check(stormfile) == [":flow.star run must be a graph_ref"]
 
 
 def test_flowset_pipeline_hooks_configure_the_applied_watch(tmp_path: Path) -> None:
@@ -773,7 +793,7 @@ apply([flowset(
 
 def test_nested_reviewer_prompt_is_checked_and_critic_is_optional(tmp_path: Path) -> None:
     options = """
-    workflow = storm.function("//projects/firestorm/defs:review.star", "review_workflow"),
+    workflow = storm.graph_ref("@firestorm//defs:review_panel.star", "panel_workflow"),
     workflow_options = struct(reviewers = [struct(name = "schema", actor = critic)]),
 """
     source = REVIEW_ONLY.format(extra="," + options).replace(", critic = critic", "")
@@ -998,3 +1018,519 @@ def test_apply_counts_a_secret_the_instance_is_provisioned_with(tmp_path: Path) 
     )
     installed = install(bundle, instance, environ={}, read_1password=None)
     assert read(installed).manifest_id == bundle.manifest_id
+
+
+_GRAPH_BODY = """
+def body(*args):
+    fail("authoring must not execute compute nodes")
+
+D = storm.provider("dict")
+policy = storm.rule(name = "policy", arguments = [D, D], graph = {"run": storm.node(body, D)})
+"""
+
+
+def test_graph_composition_cannot_mutate_the_checked_declaration(tmp_path):
+    (tmp_path / "policy.star").write_text(_GRAPH_BODY.replace('graph = {"run": storm.node(body, D)}', 'graph = nodes')
+        .replace('policy = storm.rule', 'nodes = {"run": storm.node(body, D)}\npolicy = storm.rule') + '''
+nodes.update(run = storm.node(body, D, handoffs = {"send": "effect"}), effect = storm.effect("unknown"))
+policy.nodes.update(nodes)
+''')
+    bundle = build_stormfile(_project(tmp_path, _WEBHOOK_TARGETS + "\nstorm.apply([first])\n"))
+    [target] = bundle.deployments[0]["flows"]
+    graph = RuleRuntime(bundle).graph(target["implementation"])
+    assert graph.analysis.states == {"run"}
+    assert not graph.analysis.handoffs
+
+
+@pytest.mark.parametrize("shape", ["conflicting_selectors", "ambiguous_successors"])
+def test_unused_graph_rejects_dead_branches(tmp_path, shape):
+    if shape == "conflicting_selectors":
+        graph = '''{
+    "run": storm.select(0, {"on": "inner"}),
+    "inner": storm.select(0, {"on": "leaf", "off": "leaf"}),
+    "leaf": storm.node(body, D),
+}'''
+        expected = "unreachable selector branch inner['off']"
+    else:
+        graph = '''{
+    "run": storm.node(body, D, next = ["a", "b"]),
+    "a": storm.node(body, D),
+    "b": storm.node(body, D),
+}'''
+        expected = "a and b share a successor callable"
+    path = _project(tmp_path, _GRAPH_BODY.replace('graph = {"run": storm.node(body, D)}', 'graph = ' + graph).replace(
+        'arguments = [D, D]', 'arguments = [storm.provider("string")]'
+    ) + "\nstorm.apply([])\n")
+    assert expected in "\n".join(check(path))
+
+
+@pytest.mark.parametrize("stage", ["default", "unattached", "staged", "applied"])
+def test_review_slot_is_checked_before_and_after_attachment(tmp_path, stage):
+    (tmp_path / "policy.star").write_text(_GRAPH_BODY.replace('arguments = [D, D]', 'arguments = [D], decision = True'))
+    ref = 'storm.graph_ref(":policy.star", "policy")'
+    stock = 'storm.graph_ref("@firestorm//defs:review_sweep.star", "review_admission")'
+    default = ref if stage == "default" else stock
+    declaration = f'''
+review = storm.rule(name = "review", adapter = "review", attrs = {{}},
+                    decisions = {{"turn_compat": {default}}})
+'''
+    if stage != "default":
+        assert check(_project(tmp_path, declaration + "storm.apply([])\n")) == []
+        declaration += f'target = review(name = "target", decisions = {{"turn_compat": {ref}}})\n'
+    if stage in {"applied", "staged"}:
+        declaration += 'deployment = storm.flowset(name = "reviews", flows = [target])\n'
+    path = _project(tmp_path, declaration + ('storm.apply([deployment])' if stage == "applied" else 'storm.apply([])'))
+    assert "the host supplies 3; graph declares 1" in "\n".join(check(path))
+
+
+@pytest.mark.parametrize(("adapter", "slot", "args", "expected"), [
+    ("mend", "turn", '[S, D]', "host supplies dict at argument 0"),
+    ("mend", "turn", '[D, S]', "host supplies dict at argument 1"),
+    ("watchdog", "wake", '[D]', "the host supplies 2; graph declares 1"),
+    ("prime", "follow", '[S, D]', "missing route"),
+    ("prime", "catch_up", '[D]', "the host requires a decision graph"),
+])
+def test_uninstantiated_non_review_slot_uses_host_arguments_and_routes(tmp_path, adapter, slot, args, expected):
+    (tmp_path / "policy.star").write_text('''
+def body(*args): fail("do not execute")
+S = storm.provider("string")
+D = storm.provider("dict")
+''' + ('''nodes = {"run": storm.select(0, {"observe": "leaf"}), "leaf": storm.node(body, D)}
+''' if slot == "follow" else 'nodes = {"run": storm.node(body, D)}\n') + f'''
+policy = storm.rule(name = "policy", arguments = {args}, graph = nodes, decision = {slot != "catch_up"})
+''')
+    path = _project(tmp_path, f'''
+unused = storm.rule(name = "unused", adapter = "{adapter}", attrs = {{}},
+                    decisions = {{"{slot}": storm.graph_ref(":policy.star", "policy")}})
+storm.apply([])
+''')
+    assert expected in "\n".join(check(path))
+
+
+def test_unbound_implementation_must_fit_a_supported_host(tmp_path):
+    (tmp_path / "policy.star").write_text(_GRAPH_BODY.replace(
+        '{"run": storm.node(body, D)}',
+        '{"run": storm.node(body, D, handoffs = {"collect": "effect"}), "effect": storm.effect("review_collect")}',
+    ))
+    path = _project(tmp_path, '''
+unused = storm.rule(name = "unused", implementation = storm.graph_ref(":policy.star", "policy"), attrs = {})
+storm.apply([])
+''')
+    assert "implementation has no supported host contract" in "\n".join(check(path))
+
+
+_WEBHOOK_TARGETS = '''
+repo = storm.repo(name = "r", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
+rule = storm.rule(name = "receiver", implementation = storm.graph_ref(":policy.star", "policy"), attrs = {"repo": attr.repo()})
+a = rule(name = "a", repo = repo)
+b = rule(name = "b", repo = repo)
+hook = source.webhook(name = "notice", path = "/api/webhooks/o/r/notice", secret_ref = storm.env_secret("HOOK"), verify = "bearer")
+first = storm.flowset(name = "first", flows = [a], triggers = [storm.trigger(a, hook)])
+'''
+
+
+@pytest.mark.parametrize("applied", ["[]", "[first]", "[first, duplicate]"])
+def test_webhook_paths_are_unique_across_current_declarations(tmp_path, applied):
+    (tmp_path / "policy.star").write_text(_GRAPH_BODY)
+    path = _project(tmp_path, _WEBHOOK_TARGETS + f'''
+duplicate = storm.flowset(name = "duplicate", flows = [b], triggers = [storm.trigger(b, hook)])
+storm.apply({applied})
+''')
+    assert check(path) == ["webhook source paths must be unique across a bundle"]
+
+
+def test_staged_only_reference_is_an_admission_input_not_a_runtime_pin(tmp_path):
+    policy = tmp_path / "policy.star"
+    policy.write_text(_GRAPH_BODY)
+    path = _project(tmp_path, _WEBHOOK_TARGETS + "\nstorm.apply([])\n")
+    before = build_stormfile(path)
+    assert not before.deployments and not before.manifest["secrets"] and ":policy.star" not in before.manifest["modules"]
+    assert ":policy.star" in before.manifest["authoring"]["modules"]
+    policy.write_text(_GRAPH_BODY + "\n# This is not part of the applied module closure.\n")
+    after = build_stormfile(path)
+    nonruntime = {"authoring", "layers"}
+    assert {k: v for k, v in before.manifest.items() if k not in nonruntime} == {
+        k: v for k, v in after.manifest.items() if k not in nonruntime
+    }
+    assert after.manifest_id != before.manifest_id
+    path.unlink()
+    policy.unlink()
+    validate_current(read(write(after, tmp_path / "prebuilt")))
+
+
+@pytest.mark.parametrize(("invalid", "expected"), [
+    ("duplicate", "webhook source paths must be unique"),
+    ("opaque", "implementation must be a storm.graph_ref"),
+    ("wrong_pair", "trigger_watch -> ingress_wake_pr_owner exceeds"),
+    ("wrong_result", "host needs dict"),
+    ("schedule", "omit on"),
+    ("unused_graph", "unknown graph node absent"),
+    ("unused_target", "unused: decisions.turn_compat: :policy.star policy: the host requires a decision graph"),
+    ("identical_staged", "webhook source paths must be unique"),
+    ("no_authoring", "fresh apply requires current authoring inputs"),
+])
+def test_prebuilt_apply_rechecks_policy_and_transport_before_writes(tmp_path, capsys, invalid, expected):
+    (tmp_path / "policy.star").write_text(_GRAPH_BODY)
+    path = _project(tmp_path, _WEBHOOK_TARGETS + "\nstorm.apply([first])\n")
+    bundle = build_stormfile(path)
+    instance = tmp_path / "instance"
+    deployment = bundle.deployments[0]
+    [target] = deployment["flows"]
+    [trigger] = deployment["triggers"]
+    if invalid == "duplicate":
+        deployment["flows"].append(dict(target, name="b"))
+        deployment["triggers"].append(dict(trigger, target="b"))
+    elif invalid == "opaque":
+        target["implementation"]["kind"] = "function"
+    elif invalid == "no_authoring":
+        del bundle.manifest["authoring"]
+    elif invalid == "identical_staged":
+        source = path.read_text().replace("storm.apply([first])", _IDENTICAL_STAGED + "\nstorm.apply([first])")
+        bundle.manifest["modules"][path.name] = digest(source)
+        bundle.layers[digest(source)] = source
+    elif invalid == "schedule":
+        trigger["on"] = [{"kind": "timer", "every": {"kind": "duration", "seconds": 60}}]
+    else:
+        source = _GRAPH_BODY.replace('storm.node(body, D)', 'storm.node(body, storm.provider("string"))')
+        if invalid == "wrong_pair":
+            source = _GRAPH_BODY.replace('{"run": storm.node(body, D)}', '''{
+                "run": storm.node(body, D, handoffs = {"trigger_watch": "hint"}),
+                "hint": storm.effect("ingress_wake_pr_owner"),
+            }''')
+        elif invalid == "unused_graph":
+            source = _GRAPH_BODY + """
+unused = storm.rule(name = "unused", graph = {"run": storm.node(body, D, next = ["absent"])})
+"""
+        elif invalid == "unused_target":
+            source = _GRAPH_BODY + """
+unused = storm.rule(name = "unused", attrs = {}, adapter = "review",
+                    decisions = {"turn_compat": storm.graph_ref(":policy.star", "policy")})
+"""
+        layer = digest(source)
+        bundle.layers[layer] = source
+        bundle.manifest["modules"][":policy.star"] = layer
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    prebuilt = write(bundle, tmp_path / "prebuilt")
+    assert read(prebuilt).manifest_id == bundle.manifest_id  # Integrity alone is not admission.
+    assert main(["apply", str(prebuilt), "--instance", str(instance)]) == 1
+    assert expected in capsys.readouterr().err
+    assert not instance.exists()
+
+
+@pytest.mark.parametrize(("invalid", "expected"), [
+    ("schedule", "source.timer supplies its own schedule"),
+    ("string_input", "host supplies dict at argument 0"),
+    ("unusable_selector", "no fixed host selector value at argument 0"),
+    ("alternate_entry", "other: no host invocation as an entry"),
+    ("handoff", "timer graph must be completion-only"),
+])
+def test_staged_timer_checks_bound_call_and_schedule(tmp_path, invalid, expected):
+    source = _GRAPH_BODY
+    schedules = ''
+    if invalid == "schedule":
+        schedules = ', on = [storm.timer(duration.minutes(1))]'
+    elif invalid == "string_input":
+        source = source.replace('arguments = [D, D]', 'arguments = [storm.provider("string"), D]')
+    elif invalid == "unusable_selector":
+        source = source.replace('arguments = [D, D]', 'arguments = [storm.provider(["dict", "string"]), D]').replace(
+            '{"run": storm.node(body, D)}', '{"run": storm.select(0, {"tick": "leaf"}), "leaf": storm.node(body, D)}',
+        )
+    elif invalid == "alternate_entry":
+        source = source.replace('graph = {"run": storm.node(body, D)}',
+                                'entries = ["run", "other"], graph = {"run": storm.node(body, D), "other": storm.node(body, D)}')
+    else:
+        source = source.replace('{"run": storm.node(body, D)}',
+                                '{"run": storm.node(body, D, handoffs = {"hint": "send"}), "send": storm.effect("ingress_trigger_watch")}')
+    (tmp_path / "policy.star").write_text(source)
+    common = _WEBHOOK_TARGETS.split("hook =", 1)[0]
+    path = _project(tmp_path, common + f'''
+beat = source.timer("beat", duration.minutes(1), {{}})
+staged = storm.flowset(name = "timers", flows = [a], triggers = [storm.trigger(a, beat{schedules})])
+storm.apply([])
+''')
+    assert expected in "\n".join(check(path))
+
+
+_IDENTICAL_STAGED = 'second = storm.flowset(name = "first", flows = [a], triggers = [storm.trigger(a, hook)])'
+
+
+def test_identical_staged_webhook_is_a_distinct_declaration(tmp_path):
+    (tmp_path / "policy.star").write_text(_GRAPH_BODY)
+    path = _project(tmp_path, _WEBHOOK_TARGETS + _IDENTICAL_STAGED + "\nstorm.apply([first])\n")
+    assert check(path) == ["webhook source paths must be unique across a bundle"]
+    path.write_text(_WEBHOOK_TARGETS + "second = first\nstorm.apply([second])\n")
+    assert check(path) == []  # An alias does not introduce another declaration.
+
+
+@pytest.mark.parametrize("claimed_snapshot", [False, True])
+def test_raw_graph_exports_cannot_bypass_current_constructor_invariants(tmp_path, claimed_snapshot):
+    module = tmp_path / "policy.star"
+    module.write_text(_GRAPH_BODY)
+    path = _project(tmp_path, _WEBHOOK_TARGETS + "\nstorm.apply([first])\n")
+    bundle = build_stormfile(path)
+    source = _GRAPH_BODY.split("policy = ", 1)[0] + """
+raw = struct(kind = "rule_graph", name = "bad name", entry = "run", entries = ["run"],
+             arguments = [D, D], decision = None, nodes = {"run": storm.node(body, D)})
+policy = raw
+"""
+    if claimed_snapshot:
+        source += """
+def snapshot(): return raw
+policy = struct(kind = "rule_graph", graph_abi = "isolated-declaration", snapshot = snapshot)
+"""
+    module.write_text(source)
+    expected = "boolean decision flag" if claimed_snapshot else "expected a canonical storm.rule graph"
+    assert expected in "\n".join(check(path))
+    bundle.manifest["modules"][":policy.star"] = digest(source)
+    bundle.layers[digest(source)] = source
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    reopened = read(write(bundle, tmp_path / "prebuilt"))
+    with pytest.raises(BundleError, match=expected):
+        validate_current(reopened)
+    # Decoding an already-pinned raw graph does not opt into fresh admission.
+    assert RuleRuntime(reopened).graph(reopened.deployments[0]["flows"][0]["implementation"]).name == "bad name"
+
+
+@pytest.mark.parametrize("attach", [False, True])
+def test_pull_implementation_and_key_must_fit_the_same_host(tmp_path, attach):
+    (tmp_path / "policy.star").write_text("""
+def body(*args): fail("do not execute")
+D = storm.provider("dict")
+S = storm.provider("string")
+R = storm.provider("struct")
+run = storm.rule(name = "run", arguments = [S, D, R, D], graph = {
+    "run": storm.select(0, {"offer": "offer", "aggregate": "aggregate"}),
+    "offer": storm.node(body, storm.provider("list")),
+    "aggregate": storm.node(body, D, handoffs = {"post": "post"}),
+    "post": storm.effect("post"),
+})
+key = storm.rule(name = "key", arguments = [R], graph = {"run": storm.node(body, storm.provider("int"))})
+""")
+    declarations = """
+repo = storm.repo(name = "r", forge = "https://forge", repo = "o/r", clone = "ssh://forge/o/r.git")
+identity = storm.identity(login = "reviewer", token = storm.env_secret("REVIEWER_TOKEN"))
+rule = storm.rule(name = "pull", implementation = storm.graph_ref(":policy.star", "run"),
+                  key = storm.graph_ref(":policy.star", "key"), attrs = {"repo": attr.repo(), "identity": attr.identity()})
+a = rule(name = "a", repo = repo, identity = identity)
+"""
+    if attach:
+        declarations += """
+route = storm.trigger(a, source.forgejo_pulls(repo, identity), on = [storm.timer(duration.minutes(1))])
+staged = storm.flowset(name = "pulls", flows = [a], triggers = [route])
+"""
+    path = _project(tmp_path, declarations + "storm.apply([])\n")
+    assert re.search(r"a: key: .*return provider .*host needs string", "\n".join(check(path)))
+    policy = tmp_path / "policy.star"
+    policy.write_text(policy.read_text().replace('storm.provider("int")', 'S'))
+    assert check(path) == []
+
+
+def test_review_reactor_rejects_alias_of_live_phase(tmp_path):
+    (tmp_path / "custom.star").write_text("""
+load("@firestorm//defs:review_rules.star", stock = "review_reactor")
+nodes = dict(stock.nodes)
+nodes["run"] = storm.select(0, dict(nodes["run"].cases, never_called = nodes["run"].cases["before_collect"]))
+custom = storm.rule(name = "reactor", arguments = stock.arguments, graph = nodes)
+""")
+    path = _project(tmp_path, REVIEW_ONLY.format(extra=', reactor = storm.graph_ref(":custom.star", "custom")'))
+    assert "run: no review host invocation for 'never_called'" in "\n".join(check(path))
+
+
+@pytest.mark.parametrize(
+    ("adapter", "phase", "provider", "required"),
+    [
+        ("prime", "snapshot", '"string"', "dict"),
+        ("prime", "snapshot", '["dict", "string"]', "dict"),
+        ("mend", "snapshot", '"string"', "dict"),
+        ("prime", "parent", '"int"', "bool"),
+        ("prime", "scope", '"int"', "bool"),
+        ("mend", "managed", '"dict"', "string or NoneType"),
+    ],
+)
+def test_follow_value_phases_require_the_host_result(tmp_path, capsys, adapter, phase, provider, required):
+    path = _project(
+        tmp_path,
+        f'''
+rule = storm.rule(name = "work", adapter = "{adapter}", attrs = {{}},
+                  decisions = {{"follow": storm.graph_ref(":follow.star", "custom")}})
+deployment = storm.flowset(name = "work", flows = [rule(name = "work")])
+storm.apply([deployment])
+''',
+    )
+    module = tmp_path / "follow.star"
+    module.write_text('load("@firestorm//defs:supervision.star", custom = "follow")\n')
+    bundle = build_stormfile(path)
+    source = f'''
+load("@firestorm//defs:supervision.star", stock = "follow")
+
+def result_to_skip(phase, facts):
+    fail("the analyzer must not execute compute nodes")
+
+def later_settlement(phase, facts):
+    return "wrong settlement"
+
+nodes = dict(stock.nodes)
+leaf = nodes["{phase}"]
+nodes["{phase}"] = storm.node(result_to_skip, leaf.returns, next = ["later"])
+nodes["later"] = storm.node(later_settlement, storm.provider({provider}))
+custom = storm.rule(name = "follow", arguments = stock.arguments, graph = nodes)
+'''
+    module.write_text(source)
+    path.write_text(path.read_text().replace("storm.apply([deployment])", "storm.apply([])"))
+    expected = rf"decisions\.follow: .*{phase}: later: return provider .*host needs {required}"
+    assert re.search(expected, "\n".join(check(path)))
+    layer = digest(source)
+    bundle.layers[layer] = source
+    bundle.manifest["modules"][":follow.star"] = layer
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    instance = tmp_path / "instance"
+    assert main(["apply", str(write(bundle, tmp_path / "prebuilt")), "--instance", str(instance)]) == 1
+    assert re.search(expected, capsys.readouterr().err)
+    assert not instance.exists()
+
+
+@pytest.mark.parametrize(
+    ("adapter", "slot", "provider", "value"),
+    [
+        ("prime", "release_orphan_hold", "bool", "True"),
+        ("mend", "release_orphan_hold", "bool", "True"),
+        ("prime", "merge_phase", "string", '"merge_wait"'),
+        ("rebase", "conflict_phase", "string", '"publish"'),
+        ("review", "unregistered", "dict", "{}"),
+    ],
+)
+def test_fresh_apply_requires_a_registered_host_slot(tmp_path, capsys, adapter, slot, provider, value):
+    path = _project(
+        tmp_path,
+        f'''
+load(":override.star", "override")
+rule = storm.rule(name = "work", adapter = "{adapter}", attrs = {{}})
+deployment = storm.flowset(name = "work", flows = [rule(name = "work")])
+storm.apply([deployment])
+''',
+    )
+    (tmp_path / "override.star").write_text(f'''
+def choose(facts): return {value}
+override = storm.rule(name = "override", arguments = [storm.provider("dict")],
+                      graph = {{"run": storm.node(choose, storm.provider("{provider}"))}})
+''')
+    bundle = build_stormfile(path)
+    source = path.read_text().replace(
+        "attrs = {})", f'attrs = {{}}, decisions = {{"{slot}": storm.graph_ref(":override.star", "override")}})'
+    )
+    path.write_text(source.replace("storm.apply([deployment])", "storm.apply([])"))
+    expected = rf"decisions\.{slot}: .*no current host contract"
+    assert re.search(expected, "\n".join(check(path)))
+    [target] = bundle.deployments[0]["flows"]
+    target["decisions"][slot] = {"kind": "graph_ref", "label": ":override.star", "name": "override"}
+    layer = digest(source)
+    bundle.layers[layer] = source
+    bundle.manifest["modules"][path.name] = layer
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    instance = tmp_path / "instance"
+    assert main(["apply", str(write(bundle, tmp_path / "prebuilt")), "--instance", str(instance)]) == 1
+    assert re.search(expected, capsys.readouterr().err)
+    assert not instance.exists()
+
+
+@pytest.mark.parametrize(
+    ("optional", "expected"),
+    [
+        ('"admit_offer"', None),
+        ('"unregistered"', "unregistered: no review host invocation"),
+    ],
+)
+def test_offer_only_turn_allows_a_known_optional_baseline_entry(tmp_path, optional, expected):
+    (tmp_path / "split.star").write_text(f"""
+load("@firestorm//defs:review_turn.star", stock = "review_turn")
+
+turn = storm.rule(name = "turn", arguments = stock.arguments, decision = True, entry = "admit_offer",
+                  graph = {{"admit_offer": stock.nodes["admit_offer"]}})
+nodes = {{name: node for name, node in stock.nodes.items() if name != "admit_offer"}}
+nodes[{optional}] = stock.nodes["admit_offer"]
+baseline = storm.rule(name = "baseline", arguments = stock.arguments, decision = True, entry = "scope",
+                      entries = ["scope", "observe_review", {optional}], graph = nodes)
+""")
+    path = _project(
+        tmp_path,
+        REVIEW_ONLY.format(
+            extra=""", decisions = {
+        "turn": storm.graph_ref(":split.star", "turn"), "turn_baseline": storm.graph_ref(":split.star", "baseline"),
+    }"""
+        ),
+    )
+    if expected:
+        assert expected in "\n".join(check(path))
+    else:
+        validate_current(build_stormfile(path))
+
+
+@pytest.mark.parametrize(
+    ("slot", "arguments", "kind", "other", "expected"),
+    [
+        ("webhook", '[storm.provider("dict")] * 2', "dict", "string", "host needs dict"),
+        ("cooldown_seconds", "[]", "int", "string", "host needs int"),
+        ("score", '[storm.provider("struct")]', "dict", "string", "host needs dict"),
+        ("wake", '[storm.provider("dict"), storm.provider("list")]', "dict", "string", "host needs dict"),
+        ("initial_severity", '[storm.provider("list"), storm.provider("bool")]', "string", "int", "host needs string"),
+        ("priority_stall", '[storm.provider("dict")]', "dict", "int", "host needs dict or NoneType"),
+        ("catch_up", '[storm.provider("dict")]', "dict", None, "retired: no host invocation as an entry"),
+    ],
+)
+def test_current_invocation_covers_settlement_domain_and_roots(
+    tmp_path, capsys, slot, arguments, kind, other, expected
+):
+    if slot == "webhook":
+        declarations = _WEBHOOK_TARGETS
+        deployment = "first"
+    else:
+        adapter = "prime" if slot == "catch_up" else "watchdog"
+        declarations = f'''
+rule = storm.rule(name = "bound", adapter = "{adapter}", attrs = {{}},
+                  decisions = {{"{slot}": storm.graph_ref(":policy.star", "policy")}})
+selected = storm.flowset(name = "bound", flows = [rule(name = "bound")])
+'''
+        deployment = "selected"
+    handoffs = '{"audit": "audit"}' if slot == "wake" else "{}"
+    literals = {"dict": "{}", "int": "30", "string": '"witness"'}
+    source = f'''
+def choose(*args): return retired
+
+def retired(*args): return {literals[kind]}
+
+handoffs = {handoffs}
+nodes = {{
+    "run": storm.node(choose, storm.provider("{kind}"), next = ["retired"], handoffs = handoffs),
+    "retired": storm.node(retired, storm.provider("{kind}"), handoffs = handoffs),
+}}
+if handoffs:
+    nodes["audit"] = storm.effect("spawn_actor")
+policy = storm.rule(name = "policy", arguments = {arguments}, graph = nodes, decision = {slot == "catch_up"})
+'''
+    module = tmp_path / "policy.star"
+    module.write_text(source)
+    path = _project(tmp_path, declarations + f"\nstorm.apply([{deployment}])\n")
+    bundle = build_stormfile(path)
+    if other is None:
+        source = source.replace("graph = nodes,", 'graph = nodes, entries = ["run", "retired"],')
+    else:
+        # A possible settlement at a successor is subject to the same ABI as run.
+        source = source.replace(
+            f'storm.node(retired, storm.provider("{kind}")',
+            f'storm.node(retired, storm.provider(["{kind}", "{other}"])',
+        )
+        source = source.replace(
+            f"def retired(*args): return {literals[kind]}", f"def retired(*args): return {literals[other]}"
+        )
+    module.write_text(source)
+    path.write_text(declarations + "\nstorm.apply([])\n")
+    assert expected in "\n".join(check(path))
+
+    layer = digest(source)
+    bundle.layers[layer] = source
+    bundle.manifest["modules"][":policy.star"] = layer
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    instance = tmp_path / "instance"
+    assert main(["apply", str(write(bundle, tmp_path / "prebuilt")), "--instance", str(instance)]) == 1
+    assert expected in capsys.readouterr().err
+    assert not instance.exists()

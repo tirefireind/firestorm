@@ -17,4 +17,9 @@ def readiness(pr):
         return step.wait(turn = "landing", action = "wait", reason = reason)
     return step.classical(turn = "landing", action = "squash", landing = squash_request(pr), reason = "KTF delivery is ready")
 
-ktf_landing = storm.machine(name = "ktf_landing", entry = campaign, args = [Landing], decision = True)
+_Result = storm.provider("dict")
+ktf_landing = storm.rule(name = "ktf_landing", entry = "campaign", arguments = [storm.provider(record = Landing)],
+    decision = True, graph = {
+        "campaign": storm.node(campaign, _Result, next = ["readiness"]),
+        "readiness": storm.node(readiness, _Result),
+    })

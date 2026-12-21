@@ -40,6 +40,7 @@ from firestorm.bundles.stormfile import (
     Evaluation,
     StormfileError,
     evaluate,
+    evaluate_frozen,
     library_loader,
     model_ref,
 )
@@ -216,9 +217,19 @@ def _compile_params(
     return compiled
 
 
-def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> Bundle:
-    from firestorm.bundles.topology import graph_problems  # noqa: PLC0415 -- analyzes built layers
+def _prompt_source(directory: Path, name: str) -> str | None:
+    local, packaged = directory / name, TEMPLATES.joinpath(*Path(name).parts)
+    path = local if local.is_file() else packaged
+    return path.read_text() if path.is_file() else None
 
+
+def _compile(
+    evaluation: Evaluation,
+    *,
+    pins: Mapping[str, str] | None,
+    prelude: str,
+    read_prompt: Callable[[str], str | None] | None = None,
+) -> tuple[Bundle, list[str]]:
     layers: dict[str, str] = {}
     problems: list[str] = []
     pinned = _pins(pins or {})
@@ -242,12 +253,12 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
             where = node["name"]
         resolved = {key: resolve(value, where) for key, value in node.items()}
         if kind == "prompt":
-            local, packaged = evaluation.directory / node["path"], TEMPLATES.joinpath(*Path(node["path"]).parts)
-            path = local if local.is_file() else packaged
-            if not path.is_file():
+            name = node["path"]
+            text = read_prompt(name) if read_prompt is not None else _prompt_source(evaluation.directory, name)
+            if text is None:
                 problems.append(f"{where}: PromptRef {node['path']} is neither beside the Stormfile nor packaged")
             else:
-                resolved["digest"] = layer(path.read_text())
+                resolved["digest"] = layer(text)
         elif kind == "skill":
             # Read from the project's repository at its trusted branch when the bundle is applied.
             resolved["digest"] = None
@@ -255,47 +266,22 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
             resolved["model"] = pinned[node["name"]]
         return resolved
 
-    schemas: dict[str, Any] = {}
-    flowsets = [
-        resolve(
+    def compile_deployment(data: dict[str, Any], schemas: dict[str, Any]) -> dict[str, Any]:
+        return resolve(
             {
-                **flowset,
-                "flows": [_compile_params(target, evaluation.params, schemas, pinned) for target in flowset["flows"]],
+                **data,
+                "flows": [_compile_params(target, evaluation.params, schemas, pinned) for target in data["flows"]],
             },
-            flowset["name"],
+            data["name"],
         )
-        for flowset in evaluation.flowsets
-    ]
-    names = [flow["name"] for flowset in flowsets for flow in flowset["flows"]]
-    if len(names) != len(set(names)):
-        problems.append("flow target names must be unique across a bundle")
-    problems.extend(_topology_problems(flowsets))
-    webhook_paths = [
-        source["path"]
-        for flowset in flowsets
-        for trigger in flowset["triggers"]
-        if isinstance(source := trigger.get("source"), dict)
-        and source.get("kind") == WEBHOOK_SOURCE_KIND
-        and isinstance(source.get("path"), str)
-    ]
-    if len(webhook_paths) != len(set(webhook_paths)):
-        problems.append("webhook source paths must be unique across a bundle")
-    invalid_triggers = set()
-    for deployment in flowsets:
-        trigger_errors = _trigger_problems(deployment)
-        if trigger_errors:
-            invalid_triggers.add(deployment["name"])
-            problems.extend(trigger_errors)
-        for target in deployment["flows"]:
-            problems.extend(_auto_merge_problems(target))
-            problems.extend(_contract_problems(target, layers))
-            problems.extend(_action_problems(target))
-            problems.extend(_decision_problems(target, evaluation.modules))
+
+    schemas: dict[str, Any] = {}
+    deployments = [compile_deployment(data, schemas) for data in evaluation.flowsets]
     from firestorm.bundles.prompt_fragments import (  # noqa: PLC0415 -- composition reads bundle layers
         packaged_fragments,
     )
 
-    secrets = sorted({text for text in _strings(flowsets) if text.startswith("<SECRET:")})
+    secrets = sorted({text for text in _strings(deployments) if text.startswith("<SECRET:")})
     # Effective schemas can get a bound from the field's type. Preserve which parameters
     # were explicitly bounded on both sides by the Stormfile author for the advisor.
     bounded_params = sorted(
@@ -304,19 +290,154 @@ def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> B
     manifest = {
         "version": 1,
         "modules": {label: layer(text) for label, text in sorted(evaluation.modules.items())},
-        "prelude": layer(PRELUDE),
+        "prelude": layer(prelude),
         "prompt_fragments": {name: layer(text) for name, text in packaged_fragments().items()},
-        _DEPLOYMENTS_KEY: flowsets,
+        _DEPLOYMENTS_KEY: deployments,
         "secrets": secrets,
         **({"params": schemas} if schemas else {}),
         **({"bounded_params": bounded_params} if bounded_params else {}),
     }
     manifest["layers"] = sorted(layers)
     bundle = Bundle(manifest=manifest, layers=layers)
-    problems.extend(graph_problems(bundle, invalid_triggers=invalid_triggers))
+    return bundle, problems
+
+
+def build(evaluation: Evaluation, *, pins: Mapping[str, str] | None = None) -> Bundle:
+    prompts: dict[str, str | None] = {}
+
+    def read_prompt(name: str) -> str | None:
+        if name not in prompts:
+            prompts[name] = _prompt_source(evaluation.directory, name)
+        return prompts[name]
+
+    bundle = _build_current(evaluation, pins=pins, read_prompt=read_prompt)
+    if evaluation.entries:
+
+        def pin(text: str) -> str:
+            key = digest(text)
+            bundle.layers[key] = text
+            return key
+
+        # Admission inputs are not execution inputs: staged modules and assets are
+        # never in the runtime module table, deployment records or secret inventory.
+        bundle.manifest["authoring"] = {
+            "entries": list(evaluation.entries),
+            "repo": evaluation.current_repo,
+            "modules": {
+                label: pin(text)
+                for label, text in evaluation.validation_modules.items()
+                if label not in evaluation.modules
+            },
+            "prompts": {name: pin(text) for name, text in prompts.items() if text is not None},
+            "pins": dict(pins or {}),
+        }
+        bundle.manifest["layers"] = sorted(bundle.layers)
+    return bundle
+
+
+def _build_current(
+    evaluation: Evaluation,
+    *,
+    pins: Mapping[str, str] | None,
+    read_prompt: Callable[[str], str | None],
+) -> Bundle:
+    bundle, problems = _compile(evaluation, pins=pins, prelude=PRELUDE, read_prompt=read_prompt)
+    problems.extend(_current_problems(bundle))
+    if evaluation.staged or evaluation.targets:
+        from firestorm.bundles.topology import graph_problems  # noqa: PLC0415 -- analyzes staged layers
+
+        staged = evaluation.staged
+        staged_bundle, staged_problems = _compile(
+            Evaluation(staged, evaluation.validation_modules, evaluation.directory, evaluation.params),
+            pins=None,
+            prelude=PRELUDE,
+            read_prompt=read_prompt,
+        )
+        problems.extend(staged_problems)
+        for problem in _webhook_path_problems([*bundle.deployments, *staged_bundle.deployments]):
+            if problem not in problems:
+                problems.append(problem)
+        for deployment in staged_bundle.deployments:
+            problems.extend(_trigger_problems(deployment))
+            problems.extend(_topology_problems([deployment]))
+            for target in deployment["flows"]:
+                problems.extend(_auto_merge_problems(target))
+                problems.extend(_contract_problems(target, staged_bundle.layers))
+        problems.extend(graph_problems(staged_bundle, unattached=evaluation.targets))
     if problems:
         raise BundleError(problems)
     return bundle
+
+
+def _webhook_path_problems(deployments: list[dict[str, Any]]) -> list[str]:
+    paths = [
+        source["path"]
+        for deployment in deployments
+        for trigger in deployment["triggers"]
+        if isinstance(source := trigger.get("source"), dict)
+        and source.get("kind") == WEBHOOK_SOURCE_KIND
+        and isinstance(source.get("path"), str)
+    ]
+    return ["webhook source paths must be unique across a bundle"] if len(paths) != len(set(paths)) else []
+
+
+def _current_problems(bundle: Bundle) -> list[str]:
+    from firestorm.bundles.topology import graph_problems  # noqa: PLC0415 -- analyzes frozen declarations
+
+    deployments = bundle.deployments
+    problems = _webhook_path_problems(deployments)
+    names = [deployment["name"] for deployment in deployments]
+    if len(names) != len(set(names)):
+        problems.append("deployment names must be unique across a bundle")
+    names = [target["name"] for deployment in deployments for target in deployment["flows"]]
+    if len(names) != len(set(names)):
+        problems.append("flow target names must be unique across a bundle")
+    problems.extend(_topology_problems(deployments))
+    for deployment in deployments:
+        problems.extend(_trigger_problems(deployment))
+        for target in deployment["flows"]:
+            problems.extend(_auto_merge_problems(target))
+            problems.extend(_contract_problems(target, bundle.layers))
+    problems.extend(graph_problems(bundle))
+    return problems
+
+
+def validate_current(bundle: Bundle) -> None:
+    """Admit a prebuilt bundle for a fresh apply, not for read, inspection or replay."""
+    try:
+        manifest = bundle.manifest
+        authoring = manifest.get("authoring")
+        if not authoring or manifest.get("prelude") != digest(PRELUDE) or "machine_prelude" in manifest:
+            raise BundleError(["fresh apply requires current authoring inputs; rebuild from the Stormfile"])
+
+        def frozen(key: str) -> str:
+            text = bundle.layers[key]
+            if digest(text) != key:
+                raise ValueError(f"layer {key} does not match its digest")
+            return text
+
+        if frozen(manifest["prelude"]) != PRELUDE:
+            raise ValueError("invalid current prelude")
+        # Start by checking the actual runtime target slots, even if they differ from the source.
+        if problems := _current_problems(bundle):
+            raise BundleError(problems)
+        runtime = manifest["modules"]
+        staged = authoring["modules"]
+        if runtime.keys() & staged.keys():
+            raise ValueError("authoring modules cannot replace runtime modules")
+        sources = {label: frozen(key) for label, key in (runtime | staged).items()}
+        prompts = {name: frozen(key) for name, key in authoring["prompts"].items()}
+        evaluation = evaluate_frozen(tuple(authoring["entries"]), sources, authoring["repo"])
+        if evaluation.validation_modules != sources:
+            raise ValueError("frozen modules must match the evaluated authoring closure")
+        rebuilt = _build_current(evaluation, pins=authoring["pins"], read_prompt=prompts.get)
+        for field in ("modules", _DEPLOYMENTS_KEY, "params", "bounded_params", "secrets"):
+            if canonical(rebuilt.manifest.get(field)) != canonical(manifest.get(field)):
+                raise ValueError(f"{field} does not match the frozen Stormfile; rebuild from source")
+    except BundleError:
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError, StarlarkError) as exc:
+        raise BundleError([f"invalid bundle declaration: {exc}"]) from exc
 
 
 def _auto_merge_problems(flow: Mapping[str, Any]) -> list[str]:
@@ -428,23 +549,6 @@ def _supported_schedule(source: dict[str, Any], event: Any, pull_source: bool) -
     )
 
 
-def _decision_problems(flow: Mapping[str, Any], modules: dict[str, str]) -> list[str]:
-    problems = []
-    for ref in flow.get("decisions", {}).values():
-        if ref["kind"] != "machine_ref":
-            continue
-        from firestorm.statechart import StateChart  # noqa: PLC0415 -- statechart also uses the shared module loader
-
-        label, name = ref["label"], ref["name"]
-        try:
-            chart = StateChart.from_source(modules[label], name, filename=label, modules=modules)
-            errors = chart.verify_completeness()
-        except (KeyError, ValueError, SyntaxError, StarlarkError) as exc:
-            errors = [str(exc)]
-        problems.extend(f"{flow['name']}: {label} {name}: {error}" for error in errors)
-    return problems
-
-
 def _load_library(sources: tuple[tuple[str, str], ...], prelude: str | None, chart_prelude: str | None) -> Any:
     return library_loader(dict(sources), prelude=prelude, chart_prelude=chart_prelude)
 
@@ -471,18 +575,6 @@ def bundle_loader(bundle: Bundle, *, allow_missing_modules: bool = False) -> Any
         bundle.layers[manifest["prelude"]] if "prelude" in manifest else None,
         bundle.layers[manifest["machine_prelude"]] if "machine_prelude" in manifest else None,
     )
-
-
-def _action_problems(flow: Mapping[str, Any]) -> list[str]:
-    """A target's own actions are beside every prime's, never in place of one."""
-    from firestorm.bundles.actions import prime_actions  # noqa: PLC0415 -- the actions read limits from the bridge
-
-    every = {*prime_actions().manifest, *prime_actions().aliases}
-    return [
-        f"{flow['name']}: its action {name} is one every prime already has; name it something else"
-        for name in sorted(flow.get("actions") or {})
-        if name in every
-    ]
 
 
 def _contract_problems(flow: Mapping[str, Any], layers: Mapping[str, str]) -> list[str]:

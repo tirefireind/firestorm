@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from saved_fixture import build_saved_fixture
 
 from firestorm.bundles.manifest import BundleError, build_stormfile, install
 from firestorm.driver.scheduler import DispatchStore
@@ -57,11 +58,11 @@ tick = storm.rule(
 """
 
 
-def install_fixture(tmp_path: Path, *, rule: str = RULE, implementation: str = FLOW) -> str:
+def install_fixture(tmp_path: Path, *, rule: str = GRAPH_RULE, implementation: str = GRAPH, saved: bool = False) -> str:
     stormfile = tmp_path / "Stormfile"
     stormfile.write_text(rule)
     (tmp_path / "clock.star").write_text(implementation)
-    bundle = build_stormfile(stormfile)
+    bundle = (build_saved_fixture if saved else build_stormfile)(stormfile)
     install(bundle, tmp_path / "instance", environ={})
     return bundle.manifest_id
 
@@ -118,11 +119,11 @@ def test_invalid_starlark_timer_declarations_fail_at_build_time(
     tmp_path: Path, old: str, new: str, diagnostic: str
 ) -> None:
     with pytest.raises(BundleError, match=diagnostic):
-        install_fixture(tmp_path, rule=RULE.replace(old, new))
+        install_fixture(tmp_path, rule=GRAPH_RULE.replace(old, new))
 
 
 def test_timer_cannot_be_given_a_second_schedule(tmp_path: Path) -> None:
-    rule = RULE.replace("source = source_timer)", "source = source_timer, on = storm.timer(duration.minutes(3)))")
+    rule = GRAPH_RULE.replace("source = source_timer)", "source = source_timer, on = storm.timer(duration.minutes(3)))")
     with pytest.raises(BundleError, match="supplies its own schedule"):
         install_fixture(tmp_path, rule=rule)
 
@@ -131,7 +132,7 @@ def test_timer_cannot_be_given_a_second_schedule(tmp_path: Path) -> None:
 def test_applied_timer_runs_pinned_starlark_and_deduplicates_across_restart(
     tmp_path: Path, rule: str, implementation: str
 ) -> None:
-    manifest_id = install_fixture(tmp_path, rule=rule, implementation=implementation)
+    manifest_id = install_fixture(tmp_path, rule=rule, implementation=implementation, saved=rule == RULE)
     # Poll only the installed bundle, not the working copy.
     (tmp_path / "clock.star").write_text('fail("untrusted checkout")\n')
     instance, db = tmp_path / "instance", tmp_path / "dispatch.sqlite3"
@@ -172,7 +173,7 @@ def test_timer_follows_its_own_pointer_when_a_sibling_still_pins_the_old_bundle(
     instance, db = tmp_path / "instance", tmp_path / "dispatch.sqlite3"
     # The sibling sorts first and keeps the original bundle installed after replacement.
     combined = RULE.replace("storm.apply([", 'storm.apply([storm.flowset(name = "a-sibling", flows = []), ')
-    old = install_fixture(tmp_path, rule=combined)
+    old = install_fixture(tmp_path, rule=combined, implementation=FLOW, saved=True)
     with closing(DispatchStore(db).db) as conn:
         service = TimerService(conn, instance)
         service.refresh()
@@ -184,10 +185,7 @@ def test_timer_follows_its_own_pointer_when_a_sibling_still_pins_the_old_bundle(
         service.refresh()
         assert service.run_once(seconds(120))[0]["ticks"] == ["120"]
 
-        disabled = (
-            RULE.split("storm.apply(")[0] + 'storm.apply([storm.flowset(name = "fixture-timers", flows = [target])])'
-        )
-        install_fixture(tmp_path, rule=disabled)
+        install_fixture(tmp_path, rule='storm.apply([storm.flowset(name = "fixture-timers", flows = [])])')
         service.refresh()
         assert service.run_once(seconds(180)) == []
         assert service.q.timer_checkpoint(scope=SCOPE, source_name="beat").through_tick == 120
@@ -216,7 +214,7 @@ def test_timer_completions_and_cursor_are_atomic_and_capabilities_are_denied(tmp
         "    ctx.actions.done({",
         '    if event["key"] == "120":\n        ctx.item.post({})\n        return\n    ctx.actions.done({',
     )
-    install_fixture(tmp_path, implementation=flow)
+    install_fixture(tmp_path, rule=RULE, implementation=flow, saved=True)
     with closing(DispatchStore(db).db) as conn:
         service = TimerService(conn, instance)
         service.refresh()

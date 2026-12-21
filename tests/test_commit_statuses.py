@@ -5,13 +5,14 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+from saved_fixture import build_saved_fixture, replay_saved_fixture
 from test_bundle_binding import SECRETS, _merge_pull, _merge_watch, apply
 from watch_rig import NOW
 
 from firestorm.bundles import stormfile
 from firestorm.bundles.continuation_replay import replay_review_continuation, replay_review_intent
 from firestorm.bundles.manifest import build_stormfile, install
-from firestorm.bundles.replay import replay_bundle, replay_stormfile
+from firestorm.bundles.replay import replay_bundle
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, ci_verdict
 from firestorm.watch import policy
 from firestorm.watch.review_continuation import CONTINUATION, STATUS, ContinuationPolicy, compatibility_policy
@@ -224,7 +225,7 @@ def test_replay_cannot_read_findings_after_candidate_stops_publication(tmp_path,
             '    name = "cl-review",\n    review_publication = storm.function(":_publication.star", "stop_before_findings"),',
         )
     )
-    candidate = build_stormfile(stormfile)
+    candidate = build_saved_fixture(stormfile)
     shadow = replay_review_continuation(tmp_path, watch.job_id, entity, candidate=candidate)
     first_plan = next(i for i, row in enumerate(shadow) if row["phase"] == "plan")
     assert shadow[first_plan]["replayed_intent"] == {"action": "wait"}
@@ -232,7 +233,7 @@ def test_replay_cannot_read_findings_after_candidate_stops_publication(tmp_path,
     assert {"plan", "settle", "entry", STATUS, "route"} <= {row["phase"] for row in tail}
     assert all(row.get("unavailable") and row["matches"] is None for row in tail)
 
-    report = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    report = replay_saved_fixture(stormfile, tmp_path, since=NOW.isoformat())
     [changed] = [row for row in report["samples"]["outcome_changed"] if row["entity_key"] == entity]
     assert changed["chart"] == PUBLICATION and changed["phase"] == "plan"
     assert changed["after"]["intent"] == {"action": "wait"}
@@ -258,12 +259,12 @@ def test_pinned_review_status_can_withhold_delivery_on_identical_facts(tmp_path)
         review_settings=settings + '\n    decisions = {"review_status": storm.function(":_status.star", "pause")},',
     )
     stormfile = tmp_path / "stormfile/Stormfile"
-    gate = build_stormfile(stormfile)
+    gate = build_saved_fixture(stormfile)
     # Older targets can pin a status override without pinning a continuation.
-    old_gate = build_stormfile(stormfile)
+    old_gate = build_saved_fixture(stormfile)
     status_source = stormfile.with_name("_status.star")
     status_source.write_text(status_source.read_text().replace('ready = "pending"', 'ready = "pending", index = 99'))
-    invalid = build_stormfile(stormfile)
+    invalid = build_saved_fixture(stormfile)
     target = next(flow for fs in old_gate.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch.job_id)
     del target["decisions"][CONTINUATION]
     install(old_gate, tmp_path, environ=SECRETS, read_1password=lambda _: True)
@@ -364,7 +365,7 @@ def test_integration_obeys_applied_check_selection(tmp_path, monkeypatch, requir
             '    decisions = {"review_continuation": storm.function(":_checks.star", "decide")},'
         ),
     )
-    required = build_stormfile(tmp_path / "stormfile/Stormfile")
+    required = build_saved_fixture(tmp_path / "stormfile/Stormfile")
     assert watch.bound.manifest_id == strict_pin
     shadow = replay_review_continuation(tmp_path, watch.job_id, f"pr:{pr.number}", candidate=required)
     [ready] = [row for row in shadow if row["phase"] == "ready"]
@@ -455,7 +456,7 @@ def test_shipped_readiness_does_not_read_the_running_turn_definition(tmp_path, m
             '    name = "cl-review",\n    decisions = {"verdicts_at_head": storm.function(":_selector.star", "select")},',
         )
     )
-    candidate = build_stormfile(path)
+    candidate = build_saved_fixture(path)
     writes = forge.status_posts[:], forge.merge_styles[:]
     shadow = replay_review_continuation(tmp_path, watch.job_id, entity, candidate=candidate)
     assert next(row for row in shadow if row["phase"] == phase)["replayed_intent"] is None

@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from saved_fixture import build_saved_fixture
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -40,29 +41,29 @@ FORGEJO_GRAPH = 'storm.graph_ref("//projects/firestorm/defs:forgejo_webhook.star
 LOCAL_GRAPH = 'storm.graph_ref(":receive.star", "receive")'
 COROUTINE = 'storm.function(":receive.star", "receive")'
 FLOW = """
-def receive(ctx):
-    event = ctx.event
+def plan(event, attrs):
     payload = event["payload"]
     if event["payload_encoding"] == "json":
         payload = payload["fields"]["value"]
-    ctx.actions.done({
-        "repo": ctx.attr.repo["repo"], "key": event["key"], "kind": event["kind"],
+    return {"hints": [], "completion": {
+        "repo": attrs["repo"]["repo"], "key": event["key"], "kind": event["kind"],
         "source": event["source"], "payload": payload, "manifest_id": event["manifest_id"],
-    })
+    }}
+_Dict = storm.provider("dict")
+receive = storm.rule(name = "receive", arguments = [_Dict, _Dict], graph = {"run": storm.node(plan, _Dict)})
 """
-
 
 TARGET = """
 repo = storm.current_repo()
-rule = storm.rule(name = "receiver", implementation = storm.function(":receive.star", "receive"),
+rule = storm.rule(name = "receiver", implementation = storm.graph_ref(":receive.star", "receive"),
                   attrs = {"repo": attr.repo()})
 flow = rule(name = "event-receiver", repo = repo)
 """
 
 
-def _stormfile(project: str, verify: str, env: str, *, on: str = "", ref: str = COROUTINE) -> str:
+def _stormfile(project: str, verify: str, env: str, *, on: str = "", ref: str = LOCAL_GRAPH) -> str:
     return (
-        TARGET.replace(COROUTINE, ref)
+        TARGET.replace(LOCAL_GRAPH, ref)
         + f"""
 hook = source.webhook(name = "notice", path = "/api/webhooks/{project}/notice",
                       secret_ref = storm.env_secret("{env}"), verify = "{verify}")
@@ -100,11 +101,15 @@ def _install(
     secret: str,
     *,
     implementation: str = FLOW,
-    ref: str = COROUTINE,
+    ref: str = LOCAL_GRAPH,
 ) -> str:
     _commit_project(root, f"{FORGE}/{project}.git", _stormfile(project, mode, env, ref=ref), implementation)
     registered = store.add_project(path=str(root), stormfile_path="Stormfile")
-    outcome = reconcile_project_stormfile(registered, instance, web_store=store, environ={env: secret})
+    with pytest.MonkeyPatch.context() as patch:
+        if ref == COROUTINE:
+            # Seed a pre-gate pin, then exercise the same reconcile and delivery transport.
+            patch.setattr("firestorm.bundles.reconcile.build_stormfile", build_saved_fixture)
+        outcome = reconcile_project_stormfile(registered, instance, web_store=store, environ={env: secret})
     assert outcome["status"] == "installed", outcome
     assert outcome["published_flowsets"] == outcome["standing_targets"] == []
     return outcome["manifest_id"]
@@ -734,7 +739,9 @@ storm.apply([storm.flowset(name = "default", flows = [flow],
 """
     )
     _commit_project(
-        clock, f"{FORGE}/{timer_project}.git", timer_stormfile, "def receive(ctx):\n    ctx.actions.done(1)\n"
+        clock, f"{FORGE}/{timer_project}.git", timer_stormfile,
+        "def tick(event, attrs): return 1\n_D = storm.provider(\"dict\")\n"
+        "receive = storm.rule(name=\"receive\", arguments=[_D, _D], graph={\"run\": storm.node(tick, storm.provider(\"int\"))})\n"
     )
     checkout = tmp_path / "webhook"
     monkeypatch.setenv("HOOK", "secret")
@@ -745,7 +752,7 @@ storm.apply([storm.flowset(name = "default", flows = [flow],
     ):
         project = store.add_project(path=str(clock), stormfile_path="Stormfile")
         timer = reconcile_project_stormfile(project, instance)
-        assert timer["status"] == "installed"
+        assert timer["status"] == "installed", timer
         assert timer["published_flowsets"] == ["default"] and timer["standing_targets"] == []
         pointer = instance / "bundles" / "active" / "default.json"
         original = pointer.read_bytes()
@@ -790,6 +797,7 @@ def test_rejected_starlark_effect_is_recorded_without_publication(
             "HOOK",
             "secret",
             implementation='def receive(ctx):\n    ctx.item.post("not allowed")\n',
+            ref=COROUTINE,
         )
         accepted = _console(instance, store).post(
             "/api/webhooks/acme/repo/notice", headers={"Authorization": "Bearer secret"}

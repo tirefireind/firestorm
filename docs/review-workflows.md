@@ -4,9 +4,11 @@ Advanced review-watch capabilities configured on `review_minion`, `review_panel`
 
 ## Starlark review workflows
 
-Pass `workflow = storm.function("@firestorm//defs:review.star", "review_workflow")` instead of a single `critic` on `review_minion` to select multiple specialized reviewers, combine their reports, and decide what to publish:
+Use `review_panel` to select multiple specialized reviewers, combine their reports, and decide what to publish. It binds the stock `panel_workflow` graph with `storm.graph_ref` instead of a coroutine function:
 
 ```python
+load("@firestorm//defs:review_panel.star", "review_lens", "review_panel")
+
 integration = storm.actor(
     name = "integration-reviewer",
     role = "critic",
@@ -20,36 +22,28 @@ schema = storm.actor(
     template = storm.prompt("reviewers/schema.md.j2"),
 )
 
-review = review_minion(
+review = review_panel(
     name = "widget-review",
     repo = REPO,
     identity = REVIEWER,
-    workflow = storm.function("@firestorm//defs:review.star", "review_workflow"),
-    workflow_options = struct(
-        reviewers = [
-            struct(name = "integration", actor = integration, instructions = "Trace changed entry points."),
-            struct(
-                name = "schema",
-                actor = schema,
-                globs = ["**/*.sql"],
-                deadline = duration.hours(1),
-                retry = struct(attempts = 2, initial = duration.minutes(1), cap = duration.minutes(5)),
-            ),
-        ],
-    ),
+    lenses = [
+        review_lens("integration", "Trace changed entry points.", integration, always = True),
+        review_lens(
+            "schema", "Check schema changes.", schema, paths = ["**/*.sql"],
+            deadline = duration.hours(1),
+            retry = struct(attempts = 2, initial = duration.minutes(1), cap = duration.minutes(5)),
+        ),
+    ],
 )
 ```
 
-- **Inputs & incremental novelty:** `ctx.attr.workflow_options.reviewers` holds the roster; `ctx.event["change"]` carries the pinned Git patch and prior-review evidence. The bundled workflow uses incremental novelty when the prior reviewed head is an ancestor, the merge base is unchanged, and the bundle matches; otherwise it uses the full patch.
-- **Deterministic replay primitives:**
-  - `ctx.actions.spawn_actor(key, actor, inputs = {}, deadline = ..., retry = ...)` schedules an actor future (`retry.attempts` counts the initial attempt; `deadline` covers queueing and all retries).
-  - `ctx.actions.await_all(keys)` suspends until all futures settle and returns `{state, report}` in order on replay. Stable keys preserve settled results across restarts.
-  - `ctx.item.post(result, publish, max_body_chars)` records `{verdict, summary, body}` and posts at most one review per run against the verified PR snapshot. Fast-forwarding the base keeps in-flight reviewers when merge base is unchanged; a rewritten base fences them.
-- **Report schema:** Critics submit version-1 JSON via `firestorm_submit_review(report = ...)` with `findings` (`severity`, `path`, `start`, `end`, `title`, `evidence`, optional `suggestion`), optional `checks`, and optional `limitations`.
+The `offer` phase declares a `spawn_actor` handoff; the `aggregate` phase declares a `post` handoff. The watch, not the graph, settles the actor futures and checks the PR snapshot before publication. Critics submit version-1 JSON via `firestorm_submit_review(report = ...)` with `findings` (`severity`, `path`, `start`, `end`, `title`, `evidence`, optional `suggestion`), optional `checks`, and optional `limitations`.
+
+The old `ctx.actions.spawn_actor`, `ctx.actions.await_all` and `ctx.item.post` interface remains available to already-pinned coroutine workflows, not to current Stormfiles.
 
 ### Durable documents and embeddings
 
-Pull workflows declared as `storm.function(...)` can call `ctx.actions.docs` and `ctx.actions.embed`. These are synchronous in Starlark: a call suspends the function until the host journals its receipt, then returns the receipt on replay. Use stable future keys, distinct from actor keys. Arguments are captured at the call, so later mutations do not change earlier requests. Calling with different arguments under an already journaled key fails the run. Graph callbacks, timers, and webhooks do not have these actions.
+Saved coroutine pull workflows can still call `ctx.actions.docs` and `ctx.actions.embed`. These are synchronous in Starlark: a call suspends the function until the host journals its receipt, then returns the receipt on replay. Use stable future keys, distinct from actor keys. Arguments are captured at the call, so later mutations do not change earlier requests. Calling with different arguments under an already journaled key fails the run. Graph callbacks, timers, and webhooks do not have these actions.
 
 - `docs.put(key, collection, doc_id, doc, partition_key = "", sort_key = "", schema_ver = 1, expires_at = None)` and `docs.put_many(key, collection, documents)` return `{"status": "ok", "documents": [{"doc_id": ..., "rev": ..., "changed": ...}]}`. Batch entries are maps with `doc_id`, `doc`, and the same optional metadata. Batches commit together (up to 128 documents, each a JSON object of at most 64 KiB). Writing identical content and metadata does not bump the revision. `expires_at` is an optional timezone-aware ISO 8601 timestamp.
 - `docs.get(key, collection, doc_id)` returns `status = "ok"` and `document`, or `status = "not_found"` and `document = None`. `docs.query(key, collection, partition_key = None, sort_prefix = None, sort_gt = None, sort_gte = None, sort_lt = None, sort_lte = None, where = {}, limit = 256)` returns `status = "ok"` and `documents` ordered by descending sort key then ascending ID. A document includes `doc`, `doc_id`, `partition_key`, `sort_key`, `schema_ver`, `rev`, `run_id` (the last writer), and timestamps. Expired documents are absent from new reads.
@@ -59,7 +53,7 @@ Pull workflows declared as `storm.function(...)` can call `ctx.actions.docs` and
 
 ## Retention of deferred reviews
 
-`review_minion` and `review_panel` accept `review_retention = storm.function(label, symbol)`. The callback comes from the bundle that admitted the critic or panel, not the latest applied bundle. On a draft, human label hold, or repair-circuit pause it receives `kind` (`critic`, `panel`, or `lens`) and the booleans `wip`, `human_hold`, and `circuit_paused`. It returns `{"action": "retain", "reason": "..."}` or `{"action": "retire", "reason": code}` for the observed deferral: `review_no_longer_eligible`, `publication_held`, or `review_repair_circuit_open`, respectively.
+`review_minion` and `review_panel` accept `review_retention = storm.graph_ref(label, symbol)`. The graph takes one dictionary provider and returns a dictionary. The policy comes from the bundle that admitted the critic or panel, not the latest applied bundle. On a draft, human label hold, or repair-circuit pause it receives `kind` (`critic`, `panel`, or `lens`) and the booleans `wip`, `human_hold`, and `circuit_paused`. It returns `{"action": "retain", "reason": "..."}` or `{"action": "retire", "reason": code}` for the observed deferral: `review_no_longer_eligible`, `publication_held`, or `review_repair_circuit_open`, respectively.
 
 The default retires running critics and lenses on those deferrals, but keeps the panel itself live on drafts and human holds so it can replay settled lenses. Retention never grants publication or opts out of snapshot invalidation. `firestorm-bundle replay` compares decisions on the recorded facts without retiring or resuming any review.
 
