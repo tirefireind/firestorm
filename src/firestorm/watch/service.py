@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,12 @@ from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH, SavedGra
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import RuleError
-from firestorm.plugins.agent import conversation_policy, profile_for, worktree_conversation_modes
+from firestorm.plugins.agent import (
+    EFFICACY_AUDIT,
+    conversation_policy,
+    profile_for,
+    worktree_conversation_modes,
+)
 from firestorm.plugins.chit import ChitCli, ChitError
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
@@ -164,6 +170,22 @@ class Bound:
     advisory_slots: tuple[str, int, int] | None = None
     #: The actions the job's head may take, written for its tool, where its Stormfile adds its own.
     actions_manifest: Path | None = None
+
+    def resolve_audit_activation(self, *, job: str, authority: str, dossier: str) -> tuple[dict[str, Any], str]:
+        """Use the current binding for both model and prompt, with independent installed fallbacks."""
+        activation = EFFICACY_AUDIT
+        actor = self.actors.get(activation.session_class)
+        if not actor:
+            fallback = self.actors[activation.fallback_class]
+            actor = {
+                **fallback,
+                "budget": {**fallback["budget"], "max_elapsed_seconds": activation.elapsed_seconds},
+            }
+        template = self.templates.get(activation.session_class)
+        if template is None:
+            source = files("firestorm").joinpath("templates", "prompts", activation.fallback_prompt).read_text()
+            template = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(source)
+        return actor, template.render(job=job, authority=authority, dossier=dossier)
 
     def attr_graph(self, name: str) -> RuleGraph | None:
         """Resolve an optional policy on this binding, never on a reused worker's old pin."""
@@ -417,7 +439,7 @@ class WatchService:
             job_binding(
                 self.instance_root,
                 self.job_id,
-                (*config.roles, "resolver", "watchdog"),
+                (*config.roles, "resolver", EFFICACY_AUDIT.session_class),
                 title=job.get("title"),
                 minions=config.minions if config.kind == SUPERVISE and not config.interactive else None,
                 interactive=config.interactive,

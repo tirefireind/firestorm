@@ -23,6 +23,8 @@ _DATA = json.loads(files("firestorm_starlark").joinpath("host/saved_bindings.jso
 # Immutable IDs used by the command queue and saved allocation limits, not session classes.
 ASSIGNMENT_ACTION_IDS = tuple(_DATA["assignment_wire"]["actions"])
 ASSIGNMENT_BUCKET_KEYS = tuple(_DATA["assignment_wire"]["buckets"])
+# The one actor class addressed by the historical audit rule's binding.
+(EFFICACY_AUDIT_BINDING_CLASS,) = _DATA["rules"][_DATA["efficacy_audit_rule"]]["roles"]
 # Ordered display links, not the invocation's optional attachment selectors or the full graph edges.
 INSPECTION_CONTRACT_REFS = tuple(_DATA["inspection_contract_refs"])
 _SESSION_RESULTS = MappingProxyType(_DATA["session_results"])
