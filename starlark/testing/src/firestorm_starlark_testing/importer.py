@@ -90,7 +90,7 @@ class _StormImports(MetaPathFinder, Loader):
         self._labels = dict(modules)
         entry = workspace / package / "Stormfile"
         sources = _sources(entry, workspace, modules.values())
-        self._bundle = build(Evaluation(flowsets=[], modules=sources, directory=entry.parent))
+        self._bundle = build(Evaluation(deployments=[], modules=sources, directory=entry.parent))
         self._history = HistoricalRules(self._bundle, self._bundle.manifest_id)
         self._loader = bundle_loader(self._bundle)
 

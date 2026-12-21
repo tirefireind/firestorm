@@ -266,17 +266,12 @@ def _compile(
             resolved["model"] = pinned[node["name"]]
         return resolved
 
-    def compile_deployment(data: dict[str, Any], schemas: dict[str, Any]) -> dict[str, Any]:
-        return resolve(
-            {
-                **data,
-                "flows": [_compile_params(target, evaluation.params, schemas, pinned) for target in data["flows"]],
-            },
-            data["name"],
-        )
+    def compile_deployment(deployment: dict[str, Any], schemas: dict[str, Any]) -> dict[str, Any]:
+        targets = [_compile_params(target, evaluation.params, schemas, pinned) for target in deployment["flows"]]
+        return resolve({**deployment, "flows": targets}, deployment["name"])
 
     schemas: dict[str, Any] = {}
-    deployments = [compile_deployment(data, schemas) for data in evaluation.flowsets]
+    deployments = [compile_deployment(deployment, schemas) for deployment in evaluation.deployments]
     from firestorm.bundles.prompt_fragments import (  # noqa: PLC0415 -- composition reads bundle layers
         packaged_fragments,
     )
@@ -343,12 +338,16 @@ def _build_current(
 ) -> Bundle:
     bundle, problems = _compile(evaluation, pins=pins, prelude=PRELUDE, read_prompt=read_prompt)
     problems.extend(_current_problems(bundle))
-    if evaluation.staged or evaluation.targets:
+    if evaluation.staged_deployments or evaluation.unattached_targets:
         from firestorm.bundles.topology import graph_problems  # noqa: PLC0415 -- analyzes staged layers
 
-        staged = evaluation.staged
         staged_bundle, staged_problems = _compile(
-            Evaluation(staged, evaluation.validation_modules, evaluation.directory, evaluation.params),
+            Evaluation(
+                deployments=evaluation.staged_deployments,
+                modules=evaluation.validation_modules,
+                directory=evaluation.directory,
+                params=evaluation.params,
+            ),
             pins=None,
             prelude=PRELUDE,
             read_prompt=read_prompt,
@@ -363,7 +362,7 @@ def _build_current(
             for target in deployment["flows"]:
                 problems.extend(_auto_merge_problems(target))
                 problems.extend(_contract_problems(target, staged_bundle.layers))
-        problems.extend(graph_problems(staged_bundle, unattached=evaluation.targets))
+        problems.extend(graph_problems(staged_bundle, unattached=evaluation.unattached_targets))
     if problems:
         raise BundleError(problems)
     return bundle
@@ -440,32 +439,32 @@ def validate_current(bundle: Bundle) -> None:
         raise BundleError([f"invalid bundle declaration: {exc}"]) from exc
 
 
-def _auto_merge_problems(flow: Mapping[str, Any]) -> list[str]:
+def _auto_merge_problems(target: Mapping[str, Any]) -> list[str]:
     from firestorm.watch.config import (  # noqa: PLC0415 -- also used at binding time
         validate_auto_merge_bases,
         validate_auto_rebase_bases,
     )
 
-    attrs = flow["attr"]
-    if flow.get("adapter") == "review":
+    attrs = target["attr"]
+    if target.get("adapter") == "review":
         try:
             bases = attrs.get("auto_merge_bases", [])
             validate_auto_merge_bases(bases, (attrs.get("repo") or {}).get("trusted_ref", "trunk"))
             validate_auto_rebase_bases(attrs.get("auto_rebase_bases", []), bases)
         except ValueError as exc:
-            return [f"{flow['name']}: {exc}"]
+            return [f"{target['name']}: {exc}"]
     return []
 
 
-def _trigger_problems(flowset: Mapping[str, Any]) -> list[str]:
+def _trigger_problems(deployment: Mapping[str, Any]) -> list[str]:
     from firestorm.bundles.binding import trigger_config  # noqa: PLC0415 -- reuse the dispatcher transport validation
     from firestorm.watch.timer import TimerSource, bind_timer  # noqa: PLC0415 -- same validation as the dispatcher
 
-    flows = {flow["name"]: flow for flow in flowset["flows"]}
+    targets = {target["name"]: target for target in deployment["flows"]}
     problems, seen = [], set()
-    for trigger in flowset["triggers"]:
+    for trigger in deployment["triggers"]:
         name = trigger["target"]
-        target, source = flows.get(name), trigger.get("source")
+        target, source = targets.get(name), trigger.get("source")
         if name in seen:
             problems.append(f"{name}: declare one trigger with all its schedules")
             continue
@@ -577,21 +576,21 @@ def bundle_loader(bundle: Bundle, *, allow_missing_modules: bool = False) -> Any
     )
 
 
-def _contract_problems(flow: Mapping[str, Any], layers: Mapping[str, str]) -> list[str]:
+def _contract_problems(target: Mapping[str, Any], layers: Mapping[str, str]) -> list[str]:
     """Every variable an actor's prompt uses is one its rule passes it."""
     problems = []
-    inputs = flow["inputs"]
+    inputs = target["inputs"]
     contracts = []
     host_secrets = {f"<SECRET:env:{key}>" for key in HOST_ONLY_ENV}
-    for name, value in actor_contracts(flow["attr"]):
+    for name, value in actor_contracts(target["attr"]):
         contracts.append((name, value["name"], value["template"]))
         for key, secret in value["env"].items():
             if key in HOST_ONLY_ENV or (isinstance(secret, str) and secret in host_secrets):
-                problems.append(f"{flow['name']}: {value['name']}'s {key} would forward host-only credentials")
-    if protocol := flow["attr"].get("report_protocol"):
+                problems.append(f"{target['name']}: {value['name']}'s {key} would forward host-only credentials")
+    if protocol := target["attr"].get("report_protocol"):
         contracts.append((f"{REVIEW_ROSTER_ATTR}.reviewers.actor", "review report protocol", protocol))
     for name, actor, template in contracts:
-        if "adapter" not in flow and "." in name and name not in inputs:
+        if "adapter" not in target and "." in name and name not in inputs:
             # Legacy bundles stored reviewer dictionaries without their contract.
             continue
         text = layers.get(template.get("digest") or "")
@@ -600,14 +599,14 @@ def _contract_problems(flow: Mapping[str, Any], layers: Mapping[str, str]) -> li
         try:
             used = meta.find_undeclared_variables(_JINJA.parse(text))
         except jinja2.TemplateError as exc:
-            problems.append(f"{flow['name']}: {actor}'s template {template['path']}: {exc}")
+            problems.append(f"{target['name']}: {actor}'s template {template['path']}: {exc}")
             continue
         passed = set(inputs.get(name, []))
         missing = sorted(used - passed)
         if missing:
             problems.append(
-                f"{flow['name']}: {actor}'s template {template['path']} uses {', '.join(missing)}, "
-                f"which {flow['rule']} does not pass its {name}"
+                f"{target['name']}: {actor}'s template {template['path']} uses {', '.join(missing)}, "
+                f"which {target['rule']} does not pass its {name}"
             )
     return problems
 
@@ -627,15 +626,15 @@ def actor_contracts(node: Any, path: str = "") -> Iterator[tuple[str, dict[str, 
                 yield from actor_contracts(value, f"{path}.{field}" if path else field)
 
 
-def _topology_problems(flowsets: list[dict[str, Any]]) -> list[str]:
+def _topology_problems(deployments: list[dict[str, Any]]) -> list[str]:
     """Directed edges require a named peer and explicit consent at both endpoints."""
     actors: dict[str, dict[str, Any]] = {}
     problems = []
-    for flowset in flowsets:
-        for flow in flowset["flows"]:
-            for _, actor in actor_contracts(flow["attr"]):
+    for deployment in deployments:
+        for target in deployment["flows"]:
+            for _, actor in actor_contracts(target["attr"]):
                 name = actor["name"]
-                # Reuse of the same actor bundle in several flow contracts is normal.
+                # Reuse of the same actor bundle in several target contracts is normal.
                 policy = {
                     key: actor.get(key) for key in ("accepts", "send_to", "max_queue_depth", "max_outbound_parked")
                 }

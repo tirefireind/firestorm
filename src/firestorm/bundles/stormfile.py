@@ -1,4 +1,4 @@
-"""Evaluating a Stormfile: the project's flows, read top to bottom, down to plain data.
+"""Evaluating a Stormfile: the project's deployments and targets, down to plain data.
 
 A Stormfile and every rule library it loads are evaluated with the prelude first (`prelude.star`:
 `attr`, `storm.rule`, `apply`) and the constructors below. Every constructor is pure: it
@@ -7,7 +7,7 @@ a prompt a path to one. A Stormfile holds no goal: that is what a job invoking o
 brings. The Stormfile's single `apply([...])` returns the storm declarations.
 
 A directory of Stormfiles is evaluated in filename order with a shared loader. Each entrypoint
-calls apply() independently; the resulting flowsets are bundled together.
+calls apply() independently; the resulting deployments are bundled together.
 
 Load Firestorm's shipped library with `@firestorm//defs:<file>`. The reader also accepts
 its historical `//projects/firestorm/defs:<file>` spelling. Other `//package:file` labels and
@@ -216,16 +216,18 @@ BUILTINS: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class Evaluation:
-    #: The flowsets the Stormfile applied, as data.
-    flowsets: list[dict[str, Any]]
-    #: Every module evaluated, by label, with its source: the Stormfile under its file name.
+    #: Applied deployments, in declaration data as read from the Stormfile.
+    deployments: list[dict[str, Any]]
+    #: Runtime module sources by label, including each applied entrypoint.
     modules: dict[str, str]
     #: Where the Stormfile is: GoalRefs and Stormfile-local PromptRefs resolve beside it.
     directory: Path
     #: Declarations actually made via storm.param(), by name.
     params: dict[str, dict[str, Any]] = field(default_factory=dict)
-    staged: list[dict[str, Any]] = field(default_factory=list)
-    targets: list[dict[str, Any]] = field(default_factory=list)
+    #: Unapplied deployments and unattached targets are checked at admission, not published.
+    staged_deployments: list[dict[str, Any]] = field(default_factory=list)
+    unattached_targets: list[dict[str, Any]] = field(default_factory=list)
+    #: The full module closure for admission, including sources reached only by those declarations.
     validation_modules: dict[str, str] = field(default_factory=dict)
     entries: tuple[str, ...] = ()
     current_repo: dict[str, Any] | None = None
@@ -405,7 +407,7 @@ def library_loader(
         if label not in frozen:
             if label not in sources:
                 raise StormfileError(f"the bundle holds no module {label}")
-            loaded = new_module(lambda _flowsets: None, prelude, chart_prelude)
+            loaded = new_module(lambda _deployments: None, prelude, chart_prelude)
             # Do not have a native loader retain a callback that closes over the same loader.
             sl.eval(
                 loaded, sl.parse(label, sources[label], dialect=STARLARK_DIALECT), STARLARK_GLOBALS, sl.FileLoader(load)
@@ -451,9 +453,9 @@ def reference_kind(label: str, name: str, loader: Any) -> str:
     return sl.eval(new_starlark_module(), ast, STARLARK_GLOBALS, loader)
 
 
-def _validate_references(flowset: dict[str, Any], loader: Any, *, current: bool) -> None:
+def _validate_references(declaration: dict[str, Any], loader: Any, *, current: bool) -> None:
     for label, name, kind in sorted(
-        {(label, name, kind) for _, label, name, kind in reference_slots(flowset, strict=current)}
+        {(label, name, kind) for _, label, name, kind in reference_slots(declaration, strict=current)}
     ):
         if current and kind != "graph_ref":
             raise StormfileError(f"{label} {name} must be a storm.graph_ref; opaque policy is replay-only")
@@ -637,10 +639,18 @@ def _evaluate_sources(
                 deployment_index += 1
     except sl.StarlarkError as exc:
         raise StormfileError(str(exc)) from exc
-    staged = [deployment for index, deployment in enumerate(deployments) if index not in selected]
-    unattached = [target for target in targets if not any(target in deployment["flows"] for deployment in deployments)]
     return Evaluation(
-        applied_deployments, pinned_modules, directory, declarations, staged, unattached, modules, entries, current_repo
+        deployments=applied_deployments,
+        modules=pinned_modules,
+        directory=directory,
+        params=declarations,
+        staged_deployments=[deployment for index, deployment in enumerate(deployments) if index not in selected],
+        unattached_targets=[
+            target for target in targets if not any(target in deployment["flows"] for deployment in deployments)
+        ],
+        validation_modules=modules,
+        entries=entries,
+        current_repo=current_repo,
     )
 
 
