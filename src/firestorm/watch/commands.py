@@ -20,7 +20,7 @@ import stat
 import subprocess
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -60,6 +60,7 @@ from firestorm.watch.config import (
     DIRECTOR_MCP_OWNER,
     MAX_GOAL,
     MAX_SUPERVISOR_TITLE,
+    MINIONS,
     SUPERVISE,
     WatchConfig,
     validate_source,
@@ -239,88 +240,93 @@ def pr_repair_publisher_settings(
     return config
 
 
-#: Each minion a prime can name, what it does, the action invoking it is, and what that takes.
-MINION_KINDS: dict[str, dict[str, Any]] = {
-    "mend": {
-        "rule": "mend_minion",
-        "action": "spawn_task",
-        "takes": ("title", "brief", "base"),
-        "may": ("pr", "item", "rows", "allow_new_tests"),
-        "does": "an implementer does one task of your goal and opens one pull request, or finishes pr; "
+@dataclass(frozen=True)
+class AttachmentCapability:
+    rule: str
+    action: str
+    takes: tuple[str, ...]
+    may: tuple[str, ...]
+    does: str
+    attached_message: str
+
+
+#: Built-in names in catalog and lookup order. MINIONS defines which kinds are saved as attachments;
+#: the other capability (review) is always available.
+ATTACHMENT_CAPABILITIES: dict[str, AttachmentCapability] = {
+    "mend": AttachmentCapability(
+        rule="mend_minion",
+        action="spawn_task",
+        takes=("title", "brief", "base"),
+        may=("pr", "item", "rows", "allow_new_tests"),
+        does="an implementer does one task of your goal and opens one pull request, or finishes pr; "
         "Firestorm follows its pull request up through review, CI and conflicts",
-        "attached": "spawn_task and invoke_minion mend now start implementers",
-    },
-    "rebase": {
-        "rule": "rebase_minion",
-        "action": "rebase_pull",
-        "takes": ("pr",),
-        "may": (),
-        "does": "rebases an assigned pull request with Git and the ledger rules, then Terra",
-        "attached": "rebase_pull and invoke_minion rebase now rebase your pull requests, and a conflict "
+        attached_message="spawn_task and invoke_minion mend now start implementers",
+    ),
+    "rebase": AttachmentCapability(
+        rule="rebase_minion",
+        action="rebase_pull",
+        takes=("pr",),
+        may=(),
+        does="rebases an assigned pull request with Git and the ledger rules, then Terra",
+        attached_message="rebase_pull and invoke_minion rebase now rebase your pull requests, and a conflict "
         "starts a rebase on its own",
-    },
-    "review": {
-        "rule": "review_minion",
-        "action": "request_review",
-        "takes": ("pr",),
-        "may": ("note",),
-        "does": "the review watch for your repository reviews a pull request now, first among reviews",
-        "attached": "it serves every prime: invoke_minion review asks it to review a pull request now",
-    },
+    ),
+    "review": AttachmentCapability(
+        rule="review_minion",
+        action="request_review",
+        takes=("pr",),
+        may=("note",),
+        does="the review watch for your repository reviews a pull request now, first among reviews",
+        attached_message="it serves every prime: invoke_minion review asks it to review a pull request now",
+    ),
 }
 
 
-def _bundle_minions(instance_root: Path | None) -> list[dict[str, Any]]:
-    """Every minion target the instance's applied bundles declare, by name, with its kind."""
-    if instance_root is None:
-        return []
-    from firestorm.bundles.editing import _active, bundle  # noqa: PLC0415 -- bundles are optional here
+@dataclass(frozen=True)
+class _AttachmentTarget:
+    name: str
+    kind: str
+    deployment: str | None = None
 
-    found = []
-    for name, manifest_id in _active(instance_root).items():
-        for deployment in bundle(instance_root, manifest_id).iter_deployments(name):
-            found.extend(
-                {"name": target["name"], "kind": kind, "deployment": name}
-                for target in deployment.targets
-                if (kind := adapter(target)) in MINION_KINDS
-            )
+
+def _attachment_targets(instance_root: Path | None) -> list[_AttachmentTarget]:
+    """Built-in names win; applied targets follow in pointer and declaration order."""
+    found = [_AttachmentTarget(kind, kind) for kind in ATTACHMENT_CAPABILITIES]
+    if instance_root is not None:
+        from firestorm.bundles.editing import _active, bundle  # noqa: PLC0415 -- bundles are optional here
+
+        for name, manifest_id in _active(instance_root).items():
+            for deployment in bundle(instance_root, manifest_id).iter_deployments(name):
+                found.extend(
+                    _AttachmentTarget(target["name"], kind, name)
+                    for target in deployment.targets
+                    if (kind := adapter(target)) is not None and kind in ATTACHMENT_CAPABILITIES
+                )
     return found
 
 
 def minion_catalog(store: Any, job_id: str, instance_root: Path | None = None) -> list[dict[str, Any]]:
-    """What a prime can bring online, each with whether it is attached and how it is invoked: the
-    minions every prime can name, then the applied bundles' minion targets, by reference."""
-    attached = set(job_settings(store, job_id).minions) | {"review"}
-    entries = [
-        {
-            "name": kind,
-            "rule": spec["rule"],
-            "attached": kind in attached,
-            "does": spec["does"],
-            "invoke": {"action": spec["action"], "takes": list(spec["takes"]), "may": list(spec["may"])},
-        }
-        for kind, spec in MINION_KINDS.items()
-    ]
-    entries += [
-        {
-            "name": target["name"],
-            "rule": MINION_KINDS[target["kind"]]["rule"],
-            "kind": target["kind"],
-            "flowset": target["deployment"],
-            "attached": target["kind"] in attached,
-            "does": MINION_KINDS[target["kind"]]["does"],
-        }
-        for target in _bundle_minions(instance_root)
-    ]
+    """Project the catalog for the console and bridge without using it to resolve commands."""
+    attached = job_settings(store, job_id).minions
+    entries = []
+    for target in _attachment_targets(instance_root):
+        spec = ATTACHMENT_CAPABILITIES[target.kind]
+        entry: dict[str, Any] = {"name": target.name, "rule": spec.rule}
+        if target.deployment is not None:
+            entry.update(kind=target.kind, flowset=target.deployment)
+        entry.update(attached=target.kind not in MINIONS or target.kind in attached, does=spec.does)
+        if target.deployment is None:
+            entry["invoke"] = {"action": spec.action, "takes": list(spec.takes), "may": list(spec.may)}
+        entries.append(entry)
     return entries
 
 
-def minion_kind(store: Any, job_id: str, name: str, instance_root: Path | None = None) -> str:
-    """The kind of minion a name in the catalog refers to."""
-    for entry in minion_catalog(store, job_id, instance_root):
-        if entry["name"] == name:
-            return entry.get("kind", name)
-    names = ", ".join(entry["name"] for entry in minion_catalog(store, job_id, instance_root))
+def _attachment_kind(name: str, instance_root: Path | None = None) -> str:
+    targets = _attachment_targets(instance_root)
+    for target in targets:
+        if target.name == name:
+            return target.kind
+    names = ", ".join(target.name for target in targets)
     raise ValueError(f"there is no minion called {name}; the catalog has {names}")
 
 
@@ -329,12 +335,10 @@ def attach_minion(
 ) -> tuple[str, list[str]]:
     """Bring a minion online for a prime: a new workflow revision naming it. The goal is unchanged, so
     the head keeps its session and its conversation. Returns the kind and every attached minion."""
-    from firestorm.watch.config import MINIONS  # noqa: PLC0415 -- config is a leaf; keep the bridge lean
-
     if store.conversation_for_job(job_id):
         raise ValueError("attaching a minion needs a storm")
-    kind = minion_kind(store, job_id, name, instance_root)
     config = job_settings(store, job_id)
+    kind = _attachment_kind(name, instance_root)
     if config.interactive:
         raise ValueError("an interactive implementer has no minions")
     attached = list(config.minions)
@@ -370,24 +374,26 @@ def attach_minion(
     return kind, attached
 
 
-def _invocation(store: Any, job_id: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """invoke_minion, as the action that invokes that minion on its item."""
-    kind = minion_kind(store, job_id, payload["minion"])
-    spec = MINION_KINDS[kind]
-    item = {key: value for key, value in payload.items() if key != "minion"}
-    if set(spec["takes"]) - set(item) or set(item) - set(spec["takes"]) - set(spec["may"]):
-        raise ValueError(
-            f"invoke_minion {kind} takes {', '.join(spec['takes'])}"
-            + (f", and optionally {', '.join(spec['may'])}" if spec["may"] else "")
-        )
-    return spec["action"], _checked(spec["action"], item)
-
-
-def _require_minion(store: Any, job_id: str, action: str) -> None:
-    """A minion's action is refused before it is queued while the minion is not attached."""
-    needs = {"spawn_task": "mend", "rebase_pull": "rebase"}.get(action)
+def _attachment_command(store: Any, job_id: str, action: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Resolve and check an already scope- and schema-checked command before queueing."""
+    # Queued commands name built-ins only. Direct and execution-time attachment
+    # resolve applied target names separately, using their instance root.
+    if action == "attach_minion":
+        _attachment_kind(payload["minion"])
+    elif action == "invoke_minion":
+        kind = _attachment_kind(payload["minion"])
+        spec = ATTACHMENT_CAPABILITIES[kind]
+        item = {key: value for key, value in payload.items() if key != "minion"}
+        if set(spec.takes) - set(item) or set(item) - set(spec.takes) - set(spec.may):
+            raise ValueError(
+                f"invoke_minion {kind} takes {', '.join(spec.takes)}"
+                + (f", and optionally {', '.join(spec.may)}" if spec.may else "")
+            )
+        action, payload = spec.action, _checked(spec.action, item)
+    needs = next((kind for kind in MINIONS if ATTACHMENT_CAPABILITIES[kind].action == action), None)
     if needs and needs not in job_settings(store, job_id).minions:
         raise ValueError(f"no {needs} minion is attached to {job_id}; attach_minion {needs} first")
+    return action, payload
 
 
 def _reserve_assignment(store: Any, dispatch_path: Path | None, job_id: str, bucket: str) -> None:
@@ -452,11 +458,7 @@ def submit(
     require_control_authority(action, settings)
     if action == "start_conversation":
         _check_delegated_mode(payload["mode"])
-    if action == "invoke_minion":
-        action, payload = _invocation(store, job_id, payload)
-    if action == "attach_minion":
-        minion_kind(store, job_id, payload["minion"])
-    _require_minion(store, job_id, action)
+    action, payload = _attachment_command(store, job_id, action, payload)
     result = _queue(store, dispatch_path, command_id, job_id, activation_id, action, payload, JOB_COMMAND_TRIGGER)
     wake_dispatcher(instance_root or (dispatch_path.parent if dispatch_path is not None else None))
     return result
@@ -484,8 +486,7 @@ def submit_scoped_task_command(
     config = job_settings(store, job_id, instance_root=dispatch_path.parent)
     if config.kind != SUPERVISE or config.interactive or store.conversation_for_job(job_id):
         raise ValueError("a task command needs a prime storm")
-    payload = _checked(action, payload)
-    _require_minion(store, job_id, action)
+    action, payload = _attachment_command(store, job_id, action, _checked(action, payload))
     return _queue(store, dispatch_path, command_id, job_id, CONTROL_MCP_OWNER, action, payload, "apex-mcp")
 
 
