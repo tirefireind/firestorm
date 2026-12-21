@@ -545,7 +545,8 @@ class ActivationManager:
                     staging.unlink(missing_ok=True)
             command.extend(["--system-prompt-file", str(prompt_file.absolute())])
         # The tmux server outlives broker and runner releases. Pass the current
-        # service paths; the py_venv_binary runner resolves its own imports.
+        # service paths and compaction overrides (including "0"); the runner
+        # owns the defaults and decides whether its lifecycle is eligible.
         runner_environment = {
             key: os.environ[key]
             for key in (
