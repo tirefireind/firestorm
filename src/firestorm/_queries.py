@@ -2870,8 +2870,8 @@ only be reconciled by the runner that originally received them."""
         _row = _cur.fetchone()
         return ConversationHasPendingReplyRow(found=_row["found"]) if _row is not None else None
 
-    def conversation_has_pending_consultation(self, *, job_id: Any) -> ConversationHasPendingConsultationRow | None:
-        _cur = self.__named_query(self._conn, "conversation_has_pending_consultation", "execute", "SELECT 1 AS found FROM consultation WHERE job_id = :job_id AND state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering', 'discussing') LIMIT 1;", {"job_id": job_id})
+    def conversation_has_pending_consultation(self, *, job_id: Any, include_discussing: Any) -> ConversationHasPendingConsultationRow | None:
+        _cur = self.__named_query(self._conn, "conversation_has_pending_consultation", "execute", "SELECT 1 AS found FROM consultation WHERE job_id = :job_id AND (state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering') OR (:include_discussing AND state = 'discussing')) LIMIT 1;", {"job_id": job_id, "include_discussing": include_discussing})
         _row = _cur.fetchone()
         return ConversationHasPendingConsultationRow(found=_row["found"]) if _row is not None else None
 
@@ -4762,8 +4762,8 @@ only be reconciled by the runner that originally received them."""
         _row = await _cur.fetchone()
         return ConversationHasPendingReplyRow(found=_row["found"]) if _row is not None else None
 
-    async def conversation_has_pending_consultation(self, *, job_id: Any) -> ConversationHasPendingConsultationRow | None:
-        _cur = await self._conn.execute("SELECT 1 AS found FROM consultation WHERE job_id = :job_id AND state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering', 'discussing') LIMIT 1;", {"job_id": job_id})
+    async def conversation_has_pending_consultation(self, *, job_id: Any, include_discussing: Any) -> ConversationHasPendingConsultationRow | None:
+        _cur = await self._conn.execute("SELECT 1 AS found FROM consultation WHERE job_id = :job_id AND (state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering') OR (:include_discussing AND state = 'discussing')) LIMIT 1;", {"job_id": job_id, "include_discussing": include_discussing})
         _row = await _cur.fetchone()
         return ConversationHasPendingConsultationRow(found=_row["found"]) if _row is not None else None
 
