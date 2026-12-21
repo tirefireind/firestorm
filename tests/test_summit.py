@@ -716,6 +716,33 @@ def test_bounded_implementer_can_publish_but_has_no_apex_authority(tmp_path: Pat
     assert any(event["type"] == "conversation_finish_requested" for event in rig.web.events(sid))
 
 
+def test_apex_directly_closes_same_login_pulls_but_not_other_authors_or_forks(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(rig.web, mode="summit", task="Retire obsolete PRs.")["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    head = rig.runners.launched[-1]["activation_id"]
+    config = service.config
+    legacy = pull(17, head_repo=config.repo, base_repo=config.repo)
+    tracked = pull(18, head_repo=config.repo, base_repo=config.repo)
+    human = pull(19, head_repo=config.repo, base_repo=config.repo, author="arrdem")
+    fork = pull(20, head_repo="other/fork", base_repo=config.repo)
+    rig.web.register_pr_ownership(config.repo_key, tracked, "sv-netauth")
+    for pr in (legacy, tracked, human, fork):
+        rig.forgejo.pulls[pr.number] = pr
+        rig.forgejo.branches[pr.head_ref] = pr.head_sha
+        rig.ask(head, "close_pull", pr=pr.number, reason="Superseded.")
+    rig.tick(1, service, sweep=False)
+
+    assert [number for number, _ in rig.forgejo.comments] == [17, 18]
+    assert all(rig.forgejo.pulls[n].state == "closed" for n in (17, 18))
+    assert rig.forgejo.pulls[19] == human
+    assert rig.forgejo.pulls[20] == fork
+    owner = rig.web.q.pr_owner(repo=config.repo_key, pr_number=tracked.number)
+    assert (owner.owner_job_id, owner.state) == ("sv-netauth", "closed")
+    assert all(rig.forgejo.branch_head(p.head_ref) == p.head_sha for p in (legacy, tracked))
+
+
 @pytest.mark.parametrize("mode", ["implementer", "summit"])
 def test_director_conversations_keep_apex(tmp_path: Path, mode: str) -> None:
     rig = Rig(tmp_path)

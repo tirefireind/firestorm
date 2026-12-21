@@ -177,17 +177,28 @@ def test_event_9923330_premature_victory_and_scoped_consultation_gate(tmp_path: 
     )
     rig.tick(50)
     assert any("requires an owner-answered consultation" in e.text for e in work.records.events(job))
+    rig.web.answer_consultation_durable(
+        job_id=job, consultation_id="c-prose", expected_revision=1, key="apex-exemption",
+        message="Exempt the rows.", answered_by="apex:conv-approver",
+    )
+    rig.ask(
+        head, "exempt_ledger_rows", ref=WORKING, name="godot-state", rows=["godot-state"],
+        consultation_id="c-prose", reason="Apex approved",
+    )
+    rig.tick(51)
+    assert not rig.service.store.q.ledger_row_exemptions(watch_id=job).fetchall()
     with rig.web.db:
-        rig.web.db.execute("UPDATE consultation SET state = 'applied' WHERE id = 'c-prose'")
-        rig.web.q.insert_consultation_message(
-            id="m-ans",
-            consultation_id="c-prose",
-            revision=1,
-            role="owner",
-            kind="reply",
-            body=json.dumps({"message": "Approved exemptions."}),
-            idempotency_key="ans-1",
+        rig.web.db.execute(
+            "INSERT INTO consultation(id, job_id, session_id, title, question, state) "
+            "VALUES ('c-exempt', ?, ?, 'Residual rows', 'May I exempt the remaining ledger rows?', 'awaiting_owner')",
+            (job, head),
         )
+    rig.web.answer_consultation_durable(
+        job_id=job, consultation_id="c-exempt", expected_revision=1, key="director-exemption",
+        message="Approved exemptions.",
+    )
+    with rig.web.db:
+        rig.web.db.execute("UPDATE consultation SET state = 'applied' WHERE id IN ('c-prose', 'c-exempt')")
     for name in ("godot-state", "godot-dependencies", "godot-time", "godot-stepping"):
         rig.ask(
             head,
@@ -195,7 +206,7 @@ def test_event_9923330_premature_victory_and_scoped_consultation_gate(tmp_path: 
             ref=WORKING,
             name=name,
             rows=[name],
-            consultation_id="c-prose",
+            consultation_id="c-exempt",
             reason="approved",
         )
     rig.ask(head, "finish", summary="All remaining rows owner-exempted.")

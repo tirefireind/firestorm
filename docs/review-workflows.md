@@ -140,9 +140,23 @@ When review observes a merge conflict it does not handle through replay (includi
 
 ## Closing obsolete PRs
 
-A prime or PR-owning conversation can use `close_pull` on its own open PRs, including PRs into the trusted ref. This grants no merge authority. The PR must have been opened by the job's forge login and both branches must be in the job's repository. A recorded PR owner takes precedence over any branch or task evidence. If ownership has not been recorded yet, a prime needs an owned non-trusted target branch, a job task branch, or a matching open task. A conversation needs the head branch assigned to it. A shared login alone is not enough.
+`close_pull` works on open PRs, including PRs into the trusted ref, and requires both branches to be in the job's repository. It grants no merge authority. Without a consultation, the PR must have been opened by the job's forge login and owned by the job (Apex does not need to own it). A recorded PR owner takes precedence over branch or task evidence. If ownership has not been recorded yet, a prime needs an owned non-trusted target branch, a job task branch, or a matching open task. A conversation needs the head branch assigned to it.
 
-On closure, Firestorm records the terminal PR state for its owner and stops the associated open task and its rebase. The branch and its commits stay on the forge.
+For other PRs, ask for authorization in a consultation belonging to your job. Name the PR explicitly in the title, question, decision needed, or evidence refs using `#123`, `/pulls/123`, or the PR's Forgejo URL. Offer this exact immediate-close option (substitute the PR number and set `recommended` as appropriate) alongside a meaningful alternative such as keeping the PR open:
+
+```json
+{
+  "id": "close-pr-123",
+  "label": "Close PR #123",
+  "consequence": "Authorize immediate closure. The branch and commits stay on Forgejo.",
+  "who_acts": "agent",
+  "recommended": true
+}
+```
+
+The director (or Apex for same-login PRs) must select that option without a note on the current revision. The whole displayed choice must match, including the consequence; a conditional choice, free-text reply, or selection with a note does not grant closure. Keep conditional decisions conversational and request fresh approval once the condition has been met. Pass the approval's `consultation_id` to `close_pull`; selection does not queue closure on its own. P0 review dismissal and ledger exemptions still require the director.
+
+On closure, Firestorm cites any consultation and its answerer in the forge comment, records the terminal PR state if ownership is tracked, and stops a matching open task and its rebase in the calling job. The branch and its commits stay on the forge.
 
 ## Supervised catch-up (`catch_up_v2`)
 

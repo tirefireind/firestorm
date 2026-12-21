@@ -174,8 +174,12 @@ def submit_audit_command(store: Any, *, command_id: str, activation_id: str, act
     return {"command_id": command_id, "duplicate": False}
 
 
+def has_cross_job_control(settings: WatchConfig) -> bool:
+    return settings.apex
+
+
 def require_control_authority(action: str, settings: WatchConfig) -> None:
-    if action in CONTROL_ACTIONS and not settings.apex:
+    if action in CONTROL_ACTIONS and not has_cross_job_control(settings):
         raise ValueError(
             f"{action} is the director's apex session's: a prime keeps to its own storm, and reaches "
             "another only through structured requests such as request_review"
@@ -187,8 +191,12 @@ def _check_delegated_mode(mode: str) -> None:
         raise ValueError(f"{mode} mode is only for director-started sessions; use investigate for read-only research")
 
 
-def conversation_allows_action(mode: str, action: str) -> bool:
-    return action in CONVERSATION_COMMON_ACTIONS or action in conversation_policy(mode).actions
+def conversation_allows_action(mode: str, action: str, *, cross_job_control: bool = False) -> bool:
+    return (
+        action in CONVERSATION_COMMON_ACTIONS
+        or action in conversation_policy(mode).actions
+        or (cross_job_control and action == "close_pull")
+    )
 
 
 def conversation_can_finish(store: Any, conversation: dict[str, Any]) -> bool:
@@ -403,7 +411,7 @@ def submit(
     )
     action = actions.aliases.get(action, action)
     if conversation and not (
-        conversation_allows_action(conversation["mode"], action)
+        conversation_allows_action(conversation["mode"], action, cross_job_control=has_cross_job_control(settings))
         or action == "finish" and conversation_can_finish(store, conversation)
     ):
         raise ValueError(f"{action} is unavailable in this conversation")

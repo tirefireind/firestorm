@@ -18,7 +18,8 @@ test("the supervise tool is built from the actions declared in Starlark, never w
 	assert.deepEqual([...tool.parameters.properties.action.enum].sort(), names.sort());
 	// What it says of a field is what the action declares: the 400-character brief, not an older rule.
 	assert.match(tool.parameters.properties.brief.description, /spawn_task[^;]*at most 400 characters/);
-	assert.match(tool.description, /`close_pull` \{pr, reason\}: /);
+	assert.match(tool.description, /`close_pull` \{consultation_id\?, pr, reason\}: /);
+	assert.equal(tool.parameters.properties.consultation_id.type, "string");
 	assert.equal(tool.parameters.properties.pr.type, "integer");
 	assert.deepEqual(tool.parameters.properties.grade.enum, manifest.actions.grade_turn.args.grade.values);
 });
