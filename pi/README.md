@@ -1,7 +1,7 @@
 # Firestorm Pi battery
 
 Firestorm and the director dashboard use the same shared TypeScript plugins.
-There are two entry paths:
+There are three entry paths:
 
 - **Sandboxed workers:** Firestorm pins `src/index.ts` from
   `//projects/firestorm/pi:worker` in its release runfiles. It loads the shared
@@ -10,6 +10,12 @@ There are two entry paths:
   determine capabilities; read-only roles don't get structural edit or LSP rename.
 - **Director dashboard:** Pi's package manifest loads `firestorm-watch` and the
   five shared plugins. It never starts the authenticated worker bridge.
+- **Quota sampler:** the dispatcher runs a headless Pi with only
+  `quota/src/usage-sampler.ts`, which reads every provider's subscription quota and
+  balance through the pinned [pi-usage](https://github.com/patrick-lindemann/pi-extensions/tree/main/packages/usage)
+  readers. Bazel copies the entry point and readers into the same `quota/` tree
+  in the dispatcher's runfiles; worker and director launches do not use it.
+  See the operator guide's "Quota sampling".
 
 ## Build, install, and release
 
