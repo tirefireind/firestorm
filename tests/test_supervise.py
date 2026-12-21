@@ -2816,6 +2816,179 @@ def test_a_prime_refuses_pulls_without_authority(tmp_path: Path):
     assert not rig.forgejo.comments
 
 
+def _immediate_close_option(number: int) -> dict:
+    return {
+        "id": f"close-pr-{number}",
+        "label": f"Close PR #{number}",
+        "consequence": "Authorize immediate closure. The branch and commits stay on Forgejo.",
+        "who_acts": "agent",
+        "recommended": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "author,principal,scope,state",
+    [
+        ("claude", "apex:conv-approver", "question", "response_queued"),
+        ("claude", "director", "evidence_refs", "delivering"),
+        ("arrdem", "director", "title", "discussing"),
+        ("claude", "apex:conv-approver", "decision_needed", "resolved"),
+        ("arrdem", "director", "evidence_refs", "applied"),
+    ],
+)
+def test_a_prime_closes_another_jobs_pull_with_a_scoped_answer(tmp_path: Path, author, principal, scope, state):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    config = rig.service.config
+    other = commands.create_agent(rig.web, mode="implementer", task="Own separate PRs.")["job_id"]
+    pr = pull(1500, head_repo=config.repo, base_repo=config.repo, author=author)
+    rig.forgejo.pulls[pr.number] = pr
+    rig.forgejo.branches[pr.head_ref] = pr.head_sha
+    rig.web.register_pr_ownership(config.repo_key, pr, other)
+    records = rig.service.work.records
+    task = records.add_task(config.id, title="Retire stale PR", brief="Work", base=pr.base_ref, now=NOW, pr=pr.number)
+
+    fields = {
+        "title": "Close obsolete PR",
+        "question": "May I close the obsolete PR?",
+        "decision_needed": "",
+        "evidence_refs": "[]",
+    }
+    if scope == "evidence_refs":
+        fields[scope] = json.dumps([pr.html_url if state == "applied" else f"/pulls/{pr.number}"])
+    else:
+        fields[scope] = f"Close #{pr.number}?"
+    cid = "consultation-to-close"
+    option = _immediate_close_option(pr.number)
+    options = [option, {"id": "keep", "label": "Keep open", "consequence": "Continue review.", "who_acts": "agent"}]
+    with rig.web.db:
+        rig.web.db.execute(
+            "INSERT INTO consultation(id, job_id, session_id, title, question, decision_needed, evidence_refs, state, options) "
+            "VALUES (:id, :job, :head, :title, :question, :decision_needed, :evidence_refs, 'awaiting_owner', :options)",
+            dict(id=cid, job=config.id, head=head, options=json.dumps(options), **fields),
+        )
+    rig.web.answer_consultation_durable(
+        job_id=config.id, consultation_id=cid, expected_revision=1, key="approval",
+        option_id=option["id"], answered_by=principal,
+    )
+    with rig.web.db:
+        rig.web.db.execute("UPDATE consultation SET state = ? WHERE id = ?", (state, cid))
+
+    rig.ask(head, "close_pull", pr=pr.number, reason="Superseded.", consultation_id=cid)
+    rig.tick(60, sweep=False)
+
+    closed = rig.forgejo.pulls[pr.number]
+    assert (closed.state, closed.merged) == ("closed", False)
+    owner = rig.web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
+    assert (owner.owner_job_id, owner.state) == (other, "closed")
+    assert rig.forgejo.branch_head(pr.head_ref) == closed.head_sha == pr.head_sha
+    assert records.task(config.id, task).state == "stopped"
+    assert rig.forgejo.comments == [
+        (pr.number, f"Closed by supervisor {config.id} (consultation {cid[:8]}, answered by {principal}): Superseded.")
+    ]
+
+
+@pytest.mark.parametrize(
+    "option_id,option_overrides,message",
+    [
+        pytest.param(None, {}, "No, keep it open.", id="free-text-denial"),
+        pytest.param("repair", {}, "", id="keep-repairing"),
+        pytest.param("close-pr-1501", {"id": "close-pr-1501", "label": "Close PR #1501"}, "", id="wrong-pr"),
+        pytest.param("close-pr-1500", {"who_acts": "director"}, "", id="director-acts"),
+        pytest.param("close-pr-1500", {}, "Only after the replacement lands.", id="conditional-note"),
+        pytest.param(
+            "close-pr-1500", {"consequence": "Close only after the replacement lands."}, "", id="conditional-option",
+        ),
+    ],
+)
+def test_a_director_answer_that_does_not_unconditionally_authorize_closure(tmp_path: Path, option_id, option_overrides, message):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    config = rig.service.config
+    pr = pull(1500, head_repo=config.repo, base_repo=config.repo, author="arrdem")
+    rig.forgejo.pulls[pr.number] = pr
+    cid = "consultation-to-close"
+    options = [
+        _immediate_close_option(pr.number) | option_overrides,
+        {"id": "repair", "label": "Keep repairing", "consequence": "Leave the PR open.", "who_acts": "agent"},
+    ]
+    with rig.web.db:
+        rig.web.db.execute(
+            "INSERT INTO consultation(id, job_id, session_id, title, question, state, options) "
+            "VALUES (?, ?, ?, 'Close or repair', 'What should we do with #1500?', 'awaiting_owner', ?)",
+            (cid, config.id, head, json.dumps(options)),
+        )
+    rig.web.answer_consultation_durable(
+        job_id=config.id, consultation_id=cid, expected_revision=1, key="director-answer", option_id=option_id,
+        message=message, answered_by="director",
+    )
+
+    rig.ask(head, "close_pull", pr=pr.number, reason="Obsolete.", consultation_id=cid)
+    rig.tick(60, sweep=False)
+
+    assert rig.forgejo.pulls[pr.number] == pr
+    assert not rig.forgejo.comments
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "human", "unrelated", "number-prefix", "other-url", "other-job", "awaiting_owner", "ignored", "expired",
+        "old-revision", "wrong-role", "reply-message", "no-answer", "missing-principal", "fork", "closed",
+    ],
+)
+def test_a_prime_refuses_unscoped_or_unauthorized_close_consultations(tmp_path: Path, case: str):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    config = rig.service.config
+    pr = pull(
+        1500, head_repo="other/fork" if case == "fork" else config.repo, base_repo=config.repo,
+        author="arrdem" if case == "human" else config.login, state="closed" if case == "closed" else "open",
+    )
+    rig.forgejo.pulls[pr.number] = pr
+    cid = "consultation-to-close"
+    state = case if case in {"awaiting_owner", "ignored", "expired"} else "resolved"
+    evidence = {
+        "unrelated": "plan:retire-obsolete-work",
+        "number-prefix": "#15000 and /pulls/15000",
+        "other-url": "https://elsewhere/other/repo/pulls/1500",
+    }.get(case, "/pulls/1500")
+    principal = "apex:conv-approver" if case in {"human", "wrong-role"} else "director"
+    decision = {
+        "kind": "option",
+        "question_revision": 1,
+        "selected_option": _immediate_close_option(pr.number),
+    }
+    if case != "missing-principal":
+        decision["answered_by"] = principal
+    with rig.web.db:
+        rig.web.db.execute(
+            "INSERT INTO consultation(id, job_id, session_id, title, question, state, evidence_refs, decision) "
+            "VALUES (?, ?, ?, 'Close obsolete PR', 'Can I close this?', ?, ?, ?)",
+            (
+                cid, "sv-other" if case == "other-job" else config.id, head, state, json.dumps([evidence]),
+                json.dumps(decision),
+            ),
+        )
+        if case != "no-answer":
+            rig.web.q.insert_consultation_message(
+                id="answer", consultation_id=cid, revision=0 if case == "old-revision" else 1,
+                role="apex" if case == "human" else "owner", kind="reply" if case == "reply-message" else "option",
+                body="{}", idempotency_key="answer",
+            )
+    refusal = {
+        "fork": "must be in this job's repository",
+        "closed": "is not open",
+        "human": "selected without a note by the director$",
+    }.get(case, "selected without a note by the director or a delegate")
+    with pytest.raises(ValueError, match=refusal):
+        asyncio.run(rig.service.work._carry_out(
+            "close_pull", {"pr": pr.number, "reason": "Obsolete.", "consultation_id": cid}, NOW,
+        ))
+    assert rig.forgejo.pulls[pr.number] == pr
+    assert not rig.forgejo.comments
+
+
 @pytest.mark.parametrize("source", ["working branch", "task branch", "dispatch task", "stopped task"])
 def test_a_prime_closes_legacy_pulls_only_with_job_local_evidence(tmp_path: Path, source: str):
     rig = Rig(tmp_path)
@@ -3185,7 +3358,16 @@ def test_only_director_answered_consultations_can_unlock_p0_review_dismissal(tmp
                 "VALUES (?, ?, 1, ?, 'option', 'Approved')",
                 (identifier, identifier, role),
             )
-    for index, identifier in enumerate(("wrong-storm", "expired", "ignored", "agent")):
+        rig.web.db.execute(
+            "INSERT INTO consultation(id, job_id, session_id, title, question, state) "
+            "VALUES ('apex-answer', 'sv-netauth', ?, 'Review', 'May I dismiss P0 on #1401?', 'awaiting_owner')",
+            (head,),
+        )
+    rig.web.answer_consultation_durable(
+        job_id="sv-netauth", consultation_id="apex-answer", expected_revision=1, key="apex-p0",
+        message="Dismiss it.", answered_by="apex:conv-approver",
+    )
+    for index, identifier in enumerate(("wrong-storm", "expired", "ignored", "agent", "apex-answer")):
         rig.ask(head, "dismiss_review", pr=1401, reason="Superseded", review_id=1000, consultation_id=identifier)
         rig.tick(130 + index)
         assert not rig.forgejo.reviews(1401)[0].dismissed
