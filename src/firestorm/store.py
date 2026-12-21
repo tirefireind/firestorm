@@ -682,6 +682,7 @@ class Store:
         expected_passes: int | None = None,
         refinement: Refinement | None = None,
         expected_report_version: int | None = None,
+        expected_recheck: bool = False,
     ) -> dict[str, Any]:
         """Keep one result for its assigned head. Only the host can select a versioned report contract."""
         if not isinstance(command_id, str) or not 1 <= len(command_id) <= 128:
@@ -723,8 +724,7 @@ class Store:
                 raise ValueError("acceptance reports must use the panel's neutral transport verdict (no_verdict)")
             payload["report"] = report
 
-        # No current launcher passes an explicit version. The future v2 consumer
-        # must select it from the pinned assignment, never from the request body.
+        # The dispatcher selects the contract from the pinned future, not the request body.
         fragments = report is not None and report.get("schema_version") == FRAGMENT_REPORT_VERSION
         if expected_report_version is None:
             if fragments:
@@ -733,6 +733,8 @@ class Store:
             raise ValueError("unknown assigned review report version")
         elif not fragments or verdict != "no_verdict":
             raise ValueError("this assignment requires a v2 observation report with no verdict")
+        elif ("rechecks" in report) != expected_recheck:
+            raise ValueError("v2 recheck reports belong only to the assigned recheck actor")
 
         def payload_hash(fields: dict[str, Any]) -> str:
             return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

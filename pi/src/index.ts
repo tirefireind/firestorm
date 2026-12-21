@@ -125,6 +125,30 @@ const fragmentReport = {
 	},
 };
 
+const recheckReport = {
+	...fragmentReport,
+	description: "V2 targeted P0 recheck. Return one result per supplied key and no new findings.",
+	required: [...fragmentReport.required, "rechecks"],
+	properties: {
+		...fragmentReport.properties,
+		findings: { ...fragmentReport.properties.findings, maxItems: 0 },
+		rechecks: {
+			type: "array",
+			maxItems: 256,
+			items: {
+				type: "object",
+				additionalProperties: false,
+				required: ["finding_key", "disposition", "evidence"],
+				properties: {
+					finding_key: { type: "string", description: "Exact candidate key supplied in the task" },
+					disposition: { type: "string", enum: ["confirmed", "resolved", "inconclusive"] },
+					evidence: fragmentText("Observed check result or current-head code trace"),
+				},
+			},
+		},
+	},
+};
+
 // firestorm_supervise is built from the actions Firestorm declares in Starlark (bundles/prime_actions.star),
 // compiled to pi/actions.json. Where a job's Stormfile adds actions of its own, its runner hands the tool the
 // job's whole manifest in FIRESTORM_ACTIONS_MANIFEST: the text, never a path the sandbox might not show it.
@@ -394,24 +418,24 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
-	// Only a host-selected v2 assignment advertises observations. Pinned and
-	// standalone reviewers without that opt-in keep their original tool contract.
-	const fragmentReview = process.env.FIRESTORM_REVIEW_REPORT_VERSION === "2";
+	// The runner carries the pinned assignment; the tool caller does not choose the schema.
+	const contract = process.env.FIRESTORM_REVIEW_REPORT_CONTRACT;
+	const structuredReport = contract === "fragments" ? fragmentReport : contract === "recheck" ? recheckReport : null;
 	pi.registerTool({
 		name: "firestorm_submit_review",
 		label: "Submit pull request review",
-		description: fragmentReview
-			? "Submit a v2 observation report for the assigned pull request head."
+		description: structuredReport
+			? structuredReport.description
 			: "Submit the result for the assigned pull request head. For a panel assignment supply report (never approve or request_changes as the outer verdict). For a standalone assignment supply verdict, body, summary and checks, without report.",
-		promptSnippet: fragmentReview
-			? "Submit a v2 observation report for the assigned head; stop when recorded"
+		promptSnippet: structuredReport
+			? "Submit the structured report for the assigned head; stop when recorded"
 			: "Submit a report or verdict for the assigned head; stop when recorded, or follow any requested refinement and resubmit",
 		parameters: {
 			type: "object",
 			properties: {
 				pr: { type: "integer", minimum: 1, description: "Pull request number in the review packet" },
 				head_sha: stringField("Exact full head commit ID in the review packet"),
-				...(fragmentReview ? {} : {
+				...(structuredReport ? {} : {
 					verdict: { type: "string", enum: ["approve", "request_changes", "no_verdict"] },
 					body: stringField("Review body in Markdown exactly as it should appear on the pull request; for no_verdict, what prevented a verdict"),
 					summary: stringField("One sentence for the operator's status table"),
@@ -419,7 +443,7 @@ export default function (pi: ExtensionAPI) {
 					ci_unrelated: stringList("Test labels failing in CI at this head that you found nothing tying to this change. Informational: it excuses nothing and is shown to the director as a possible gap in automated forgiveness"),
 					max_severity: { type: "string", enum: ["none", "P2", "P1", "P0"], description: "Highest defect severity established at this head (only P0 and P1 justify request_changes)" },
 				}),
-				report: fragmentReview ? fragmentReport : { anyOf: [{
+				report: structuredReport ?? { anyOf: [{
 					type: "object",
 					additionalProperties: false,
 					required: ["schema_version", "findings"],
@@ -476,7 +500,7 @@ export default function (pi: ExtensionAPI) {
 					},
 				}, ...acceptanceReports] },
 			},
-			required: fragmentReview ? ["pr", "head_sha", "report"] : ["pr", "head_sha"],
+			required: structuredReport ? ["pr", "head_sha", "report"] : ["pr", "head_sha"],
 			additionalProperties: false,
 		},
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },

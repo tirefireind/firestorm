@@ -892,6 +892,7 @@ class Reviewing(ReplayObservations):
         future: tuple[str, str, str] | None = None,
         template: str | None = None,
         report_protocol: str = "",
+        review_report_contract: str | None = None,
         pinned_directions: str = "",
         pinned_context: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -986,6 +987,7 @@ class Reviewing(ReplayObservations):
                     future=future,
                     template=template,
                     report_protocol=report_protocol,
+                    review_report_contract=review_report_contract,
                     pinned_directions=pinned_directions,
                     pinned_context=pinned_context,
                     inputs=inputs,
@@ -1245,6 +1247,7 @@ class Reviewing(ReplayObservations):
         future: tuple[str, str, str] | None = None,
         template: str | None = None,
         report_protocol: str = "",
+        review_report_contract: str | None = None,
         pinned_directions: str = "",
         pinned_context: dict[str, Any] | None = None,
         inputs: dict[str, Any] | None = None,
@@ -1315,6 +1318,7 @@ class Reviewing(ReplayObservations):
             prompt_override=prompt,
             system_prompt=system_prompt,
             actor_override=actor,
+            review_report_contract=review_report_contract,
             record=lambda actor, **packet: self.cases.start_case(
                 activation_id=activation_id,
                 watch_id=config.id,
@@ -2179,6 +2183,7 @@ class Reviewing(ReplayObservations):
         pins: dict[str, Any] | None = None,
         consult: Callable[[PullRequest], str | None] | None = None,
         identity_matches: Callable[[PullRequest], bool] | None = None,
+        structured_findings: bool = False,
     ) -> tuple[PullRequest, dict[str, Any], bool]:
         """Deliver one pinned report; a transport failure leaves it available for replay."""
         config = self.config
@@ -2226,8 +2231,10 @@ class Reviewing(ReplayObservations):
         refusal = None
         if prior_write and refused and prior_write.observation_json:
             refusal = json.loads(prior_write.observation_json).get("write_refusal")
-        client = self.finding_embeddings
-        rejected = self.cases.review_finding_rejection(case.activation_id)
+        # V2 workflows reconcile their own structured findings. Do not parse or
+        # re-embed their Markdown for the standalone review repeat guard.
+        client = None if structured_findings else self.finding_embeddings
+        rejected = None if structured_findings else self.cases.review_finding_rejection(case.activation_id)
         findings, vectors = [], None
         findings_observed = False
         matches = []
@@ -2451,6 +2458,8 @@ class Reviewing(ReplayObservations):
         readiness = Readiness()
         for effect in effects:
             if effect == "findings":
+                if structured_findings:
+                    continue  # The workflow already persisted the structured snapshot.
                 if action == "post" and findings_observed:
                     self.cases.record_review_findings(
                         config.repo_key,
@@ -2478,6 +2487,10 @@ class Reviewing(ReplayObservations):
                 )
         if "status" in effects:
             self._continue_landing(continuation, readiness, legacy_case=case if posted and not manifest_id else None)
+        if structured_findings:
+            # Only a current, authorized post or recovery can promote the staged
+            # finding history. A held verdict is not a publication receipt.
+            outcome["findings_live"] = writable and receipt_live
         if manifest_id and acceptance:
             outcome["acceptance_live"] = writable and (
                 receipt_live or outcome["state"] in ("no_verdict", "needs_decision")

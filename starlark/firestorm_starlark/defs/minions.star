@@ -41,6 +41,15 @@ rebase_minion = storm.rule(
     },
 )
 
+_LENS_INPUTS = [
+    "repo", "pr", "title", "author", "head_ref", "head_sha", "base_ref", "base_sha",
+    "merge_base", "trusted_ref", "trusted_sha", "labels", "ci_state", "ci_contexts",
+    "last_reviewed_sha", "skill", "instruction_files", "forge_access", "body", "reviews", "requested_by",
+    "request_note", "diff_stat", "diff_patch", "diff_patch_omitted", "diff_check", "trusted_docs", "trusted_docs_in_system", "ci_failure_tails",
+    "authoritative_assignment", "incremental_diff",
+    "patch", "novelty", "instructions", "lens", "original_assignment", "owner_clarification", "review_report_version",
+]
+
 review_minion = storm.rule(
     name = "review_minion",
     adapter = "review",
@@ -49,6 +58,7 @@ review_minion = storm.rule(
         "critic": attr.actor_bundle(),
         "workflow": attr.workflow(),
         "workflow_options": attr.review_panel(),
+        "panel": attr.review_panel(),
         "report_protocol": attr.prompt(default = storm.prompt("prompts/review_protocol.md.j2")),
         "identity": attr.identity(mandatory = True),
         "mounts": attr.mount_list(default = []),
@@ -109,14 +119,9 @@ review_minion = storm.rule(
             "requested_by",
             "request_note",
         ],
-        "workflow_options.reviewers.actor": [
-            "repo", "pr", "title", "author", "head_ref", "head_sha", "base_ref", "base_sha",
-            "merge_base", "trusted_ref", "trusted_sha", "labels", "ci_state", "ci_contexts",
-            "last_reviewed_sha", "skill", "instruction_files", "forge_access", "body", "reviews", "requested_by",
-            "request_note", "diff_stat", "diff_patch", "diff_patch_omitted", "diff_check", "trusted_docs", "trusted_docs_in_system", "ci_failure_tails",
-            "authoritative_assignment", "incremental_diff",
-            "patch", "novelty", "instructions", "lens", "original_assignment", "owner_clarification",
-        ],
+        "workflow_options.reviewers.actor": _LENS_INPUTS,
+        "panel.reviewers.actor": _LENS_INPUTS,
+        "panel.recheck_actor": ["pr", "repo", "head_sha", "patch", "candidates"],
     },
     require_one_of = [["critic", "workflow"]],
     roles = {"critic": ["critic"]},

@@ -54,6 +54,8 @@ class Request:
     slots_only_wait: bool = False
     defer_for: timedelta = timedelta(0)
     retry_at: datetime | None = None
+    #: Within the same class and request tier, finish admitted workflows before opening more.
+    continuing: bool = False
 
     def waiting_reason(self) -> str:
         """What the turn table says while it waits: a job's own slots, or the instance's say."""
@@ -180,7 +182,7 @@ class Scheduler:
         for request in starting:
             charge_start(request)
 
-        def order(request: Request) -> tuple[bool, bool, int, bool, int, datetime, str, str]:
+        def order(request: Request) -> tuple[bool, bool, int, bool, bool, int, datetime, str, str]:
             service = services.get(request.job_id)
             chat = not request.worker and service is not None and service.conversation is not None
             return (
@@ -188,6 +190,7 @@ class Scheduler:
                 request.background,
                 policy.rank(request.request_class),
                 not request.requested,
+                not request.continuing,
                 request.priority,
                 request.first_offered or now,
                 request.job_id,

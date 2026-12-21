@@ -8,6 +8,8 @@ from firestorm.bundles.runtime import record
 
 OFFER_PHASE = "offer"
 AGGREGATE_PHASE = "aggregate"
+PANEL_PLAN_HOST_EFFECTS = ("docs_get", "docs_query", "docs_put", "embed")
+PANEL_PLAN_HANDOFFS = {name: name for name in ("spawn_actor", "post", *PANEL_PLAN_HOST_EFFECTS)}
 
 
 def review_roster(attrs: Mapping[str, Any]) -> Any:

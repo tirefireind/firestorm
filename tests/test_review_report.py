@@ -60,7 +60,7 @@ def _pi_parameters(params, **launch):
 def pi_schema():
     assignment = {"pr": 31, "head_sha": "a" * 40}
     params = {**assignment, "report": _report()}
-    tool = _pi_parameters(params, reportVersion=2)
+    tool = _pi_parameters(params, reportContract="fragments")
     tool.validate(params)
     assert not tool.is_valid(assignment)
     assert not tool.is_valid({**params, "verdict": "request_changes"})

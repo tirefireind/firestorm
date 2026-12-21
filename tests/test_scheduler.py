@@ -225,6 +225,18 @@ def admit(request, usage):
     assert (state["slots_used"], state["compute_used"], state["activity"]["active"], waiting) == (1, 2, 1, [])
 
 
+def test_in_flight_panel_finishes_first_without_jumping_requested_reviews():
+    queue = Queue(ready=Job("ready", "critic"))
+    new = queue.request("ready", "new", "review")
+    panel = queue.request("ready", "panel", "review")
+    panel.continuing = True
+    explicit = queue.request("ready", "explicit", "review")
+    explicit.requested = True
+    queue.scheduler.offer("ready", [new], NOW)
+    queue.scheduler.offer("ready", [new, panel, explicit], NOW + timedelta(seconds=1))
+    assert [row["key"] for row in queue.grant(after=2)] == ["explicit", "panel", "new"]
+
+
 # --- the policy ---------------------------------------------------------------------------
 
 

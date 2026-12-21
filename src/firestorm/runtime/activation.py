@@ -279,6 +279,7 @@ class ActivationManager:
         system_prompt: str | None = None,
         text_only: bool = False,
         compact_at_tokens: int | None = None,
+        review_report_contract: str | None = None,
     ) -> ManagedActivation:
         self.tmux.session_name(activation_id)  # validate before deriving any filesystem path
         profile = profile_for(role)
@@ -289,6 +290,8 @@ class ActivationManager:
             or any((readable_paths, forge_file, ledger_home, ci_diagnostics, actions_manifest, skill_paths))
         ):
             raise ValueError("a text-only activation cannot take tools, credentials, or extra paths")
+        if review_report_contract is not None and (text_only or "firestorm_submit_review" not in profile.tools):
+            raise ValueError("a review report contract requires a review tool")
         if profile.scope == "room" and readable_paths:
             raise ValueError("a tank cannot mount extra readable paths")
         if bazel_cache_dir is None or (forge_file and not profile.allows("source_credentials")):
@@ -532,6 +535,8 @@ class ActivationManager:
             command.extend(["--compact-at-tokens", str(compact_at_tokens)])
         if worker_pi_session_id is not None:
             command.extend(["--resume-pi-session-id", worker_pi_session_id])
+        if review_report_contract is not None:
+            command.extend(["--review-report-contract", review_report_contract])
         if system_prompt is not None:
             # Repository instructions can exceed tmux's packed command size limit.
             prompt_file = runner_root / "system-prompt.txt"
