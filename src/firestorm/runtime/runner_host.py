@@ -47,7 +47,7 @@ from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
 from firestorm.runtime.paths import session_files, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.suspension import suspension_clock
-from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
+from firestorm.runtime.worker_checks import resolve_worker_checks, validate_test_policy
 from firestorm.transcript import TranscriptStore
 
 MAX_COMMAND_BYTES = 24 << 20
@@ -441,25 +441,23 @@ class RunnerHost:
                 "exclude_build_tags": ["standalone-concept-bake"],
             }
         )
-        if ship_when_green and checks_json is None:
-            if not profile.allows("worker_checks"):
-                raise ValueError("only an implementer is governed to ship when green")
-            checks_json = default_ship_when_green_packet()
-        if checks_json is not None:
-            if not profile.allows("worker_checks"):
-                raise ValueError("worker checks require a mender")
-            check_packet(json.loads(checks_json))
-        self.checks_json = checks_json
-        if test_policy is not None or test_base is not None or test_target is not None:
-            sha = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
-            if (
-                not profile.allows("worker_checks")
-                or test_policy not in {"existing_first", "open"}
-                or not sha.fullmatch(test_base or "")
-                or test_target is not None
-                and not sha.fullmatch(test_target)
-            ):
-                raise ValueError("a mender test policy requires pinned Git objects")
+        worker_checks_allowed = profile.allows("worker_checks")
+        self.checks_json = resolve_worker_checks(
+            checks_json,
+            allowed=worker_checks_allowed,
+            # The direct CLI flag only supplies a default when no packet was passed.
+            ship_when_green=ship_when_green and checks_json is None,
+            ship_grant_error="only an implementer is governed to ship when green",
+            packet_grant_error="worker checks require a mender",
+        )
+        validate_test_policy(
+            test_policy,
+            test_base,
+            test_target,
+            allowed=worker_checks_allowed,
+            strict=True,
+            invalid_policy_error="a mender test policy requires pinned Git objects",
+        )
         self.test_policy, self.test_base, self.test_target = test_policy, test_base, test_target
         if actions_manifest is not None and not profile.allows("consume_action_manifest"):
             raise ValueError("an actions manifest is for a supervisor's head")

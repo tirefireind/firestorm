@@ -478,9 +478,80 @@ def test_worker_checks_and_command_guard_reach_pi_and_translate_ship_when_green(
         "--flaky_test_attempts" in r["match"] for r in rules
     )
     assert json.loads(env["FIRESTORM_COMMAND_GUARD"]) == {"linear_git": True, "exclude_build_tags": ["gpu"]}
-    env_policy = _host(tmp_path, "mn-1", "mender", test_policy="existing_first", test_base=base).pi_environment()
+    target = "b" * 64
+    env_policy = _host(
+        tmp_path, "mn-1", "mender", test_policy="existing_first", test_base=base, test_target=target
+    ).pi_environment()
     assert (env_policy["FIRESTORM_TEST_POLICY"], env_policy["FIRESTORM_TEST_BASE"]) == ("existing_first", base)
+    assert env_policy["FIRESTORM_TEST_TARGET"] == target
     assert "FIRESTORM_WORKER_CHECKS" not in _host(tmp_path, "mn-1", "mender").pi_environment()
+
+
+@pytest.mark.parametrize(
+    ("role", "options", "activation_error", "runner_error"),
+    [
+        ("critic", {"checks_json": "{}"}, "worker checks require a mender", "worker checks require a mender"),
+        ("mender", {"checks_json": "{}"}, "missing worker rules", "missing worker rules"),
+        (
+            "critic",
+            {"test_policy": "open", "test_base": "a" * 40},
+            "a test policy requires a mender and its pinned Git base",
+            "a mender test policy requires pinned Git objects",
+        ),
+        (
+            "mender",
+            {"test_policy": "open"},
+            "a test policy requires a mender and its pinned Git base",
+            "a mender test policy requires pinned Git objects",
+        ),
+    ],
+    ids=["ungranted-packet", "malformed-packet", "ungranted-test-policy", "missing-base"],
+)
+def test_activation_and_direct_runner_independently_refuse_worker_policy(
+    tmp_path, monkeypatch, role, options, activation_error, runner_error
+):
+    monkeypatch.chdir(tmp_path)
+    manager, launched = _manager(Path("."))
+    with pytest.raises(ValueError, match=activation_error):
+        manager.launch(activation_id="act", cwd=tmp_path, role=role, bazel_cache_dir=tmp_path / "cache", **options)
+    assert not launched
+    with pytest.raises(ValueError, match=runner_error):
+        _host(tmp_path, "act", role, **options)
+
+
+@pytest.mark.parametrize(("base", "target"), [("main", None), ("a" * 40, "main")], ids=["base", "target"])
+def test_runner_refuses_unpinned_test_objects_in_activation_argv(tmp_path, monkeypatch, base, target):
+    async def unexpected_start(_host):
+        pytest.fail("runner accepted a ref name instead of a pinned object")
+
+    monkeypatch.setattr(runner_main, "run_host", unexpected_start)
+    monkeypatch.chdir(tmp_path)
+    manager, launched = _manager(Path("."))
+    manager.launch(
+        activation_id="act",
+        cwd=tmp_path,
+        role="mender",
+        bazel_cache_dir=tmp_path / "cache",
+        test_policy="open",
+        test_base=base,
+        test_target=target,
+    )
+    args = _parser().parse_args(launched["command"][1:])
+    assert (args.test_base, args.test_target) == (base, target)
+    with pytest.raises(ValueError, match="a mender test policy requires pinned Git objects"):
+        asyncio.run(runner_main._run(args))
+
+
+def test_activation_omits_and_runner_refuses_a_pin_without_test_policy(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    manager, launched = _manager(Path("."))
+    target = "b" * 64
+    manager.launch(
+        activation_id="act", cwd=tmp_path, role="mender", bazel_cache_dir=tmp_path / "cache", test_target=target
+    )
+    assert "--test-target" not in launched["command"]
+    with pytest.raises(ValueError, match="a mender test policy requires pinned Git objects"):
+        _host(tmp_path, "act", "mender", test_target=target)
 
 
 def test_a_heads_own_actions_reach_its_tool_whole_from_the_runner(tmp_path) -> None:
