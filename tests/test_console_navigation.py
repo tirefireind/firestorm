@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import quote, urlencode
 
 import pytest
@@ -40,6 +41,7 @@ from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import HISTORY_SCAN_CAP, Store
 from firestorm.watch import commands, cross_storm
+from firestorm.watch.audit import WORKSPACE, ResourceAudit
 from firestorm.watch.commands import create_agent, create_supervisor, job_settings
 from firestorm.watch.config import TEXT_ONLY_MODE
 from firestorm.workflow import SavedGraph
@@ -595,6 +597,229 @@ def test_bad_text_uploads_are_rejected_without_saving_an_artifact(console, conte
     )
     assert response.status_code == 409 and error in json.loads(response.body)["error"]
     assert not any(runtime.store.artifact_root.iterdir())
+
+
+
+def _viewer_session(console, tmp_path: Path) -> tuple[Any, Any, Path]:
+    """A session whose runner started in a working directory with a few files, and a secret just outside it."""
+    app, runtime, _question = console
+    work = tmp_path / "work"
+    (work / "src").mkdir(parents=True)
+    (work / "notes.md").write_text("# Plan\n\n- split the shard\n")
+    (work / "src" / "app.py").write_text("def route():\n    return 1\n")
+    (work / "big.log").write_bytes(b"E   assert response.status == 200\n" * 40000)
+    (work / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\nimage")
+    (work / "blob.bin").write_bytes(b"\x00\x01\x02binary")
+    (tmp_path / "secret.txt").write_text("not the session's")
+    (work / "escape").symlink_to(tmp_path / "secret.txt")
+    runtime.store.register_activation(
+        activation_id="viewer-001", job_id="demo-job", role="implementer", task_ref="goal:demo-job", tasking="Read"
+    )
+    runtime.store.append("viewer-001", "demo-job", "runner_started", {"cwd": str(work)})
+    return app, runtime, work
+
+
+def test_the_file_viewer_reads_what_the_agent_named_from_its_working_directory(console, tmp_path: Path) -> None:
+    app, _runtime, work = _viewer_session(console, tmp_path)
+
+    def view(path: str):
+        return _get(app.session_file, "/api/sessions/viewer-001/files", {"path": path}, session_id="viewer-001")
+
+    def shown(path: str) -> dict:
+        return json.loads(view(path).body)
+
+    assert shown("notes.md") | {"url": None} == {
+        "path": "notes.md",
+        "name": "notes.md",
+        "size": 26,
+        "kind": "markdown",
+        "language": None,
+        "text": "# Plan\n\n- split the shard\n",
+        "truncated": False,
+        "url": None,
+    }
+    assert shown("notes.md")["url"] == "/api/sessions/viewer-001/files/raw?path=notes.md"
+    assert (shown("src/app.py")["kind"], shown("src/app.py")["language"]) == ("code", "python")
+    absolute = shown(str(work / "src" / "app.py"))
+    assert absolute["text"] == "def route():\n    return 1\n", "an absolute path inside it too"
+    big = shown("big.log")
+    assert big["truncated"] is True and len(big["text"].encode()) <= 1 << 20 and big["size"] == 34 * 40000
+    assert shown("shot.png")["kind"] == "image"
+    assert shown("blob.bin")["kind"] == "binary"
+    assert shown("src")["kind"] == "directory" and shown("src")["entries"] == ["app.py"]
+    assert shown(".")["entries"][:1] == ["src/"], "directories first"
+    # Nothing past the session's own files: not by "../", not by an absolute path, not through a link.
+    for outside in ("../secret.txt", str(tmp_path / "secret.txt"), "escape", "missing.md", ""):
+        response = view(outside)
+        assert response.status_code == 404, outside
+        assert "secret" not in response.body.decode().replace("secret.txt", "")
+
+
+def test_the_file_viewer_serves_files_so_they_cannot_run_as_pages(console, tmp_path: Path) -> None:
+    app, _runtime, _work = _viewer_session(console, tmp_path)
+
+    def raw(path: str):
+        return _get(app.session_file_raw, "/api/sessions/viewer-001/files/raw", {"path": path}, session_id="viewer-001")
+
+    image = raw("shot.png")
+    assert image.headers["content-type"] == "image/png" and image.headers["content-disposition"] == "inline"
+    text = raw("notes.md")
+    assert text.headers["content-type"] == "application/octet-stream"
+    assert text.headers["content-disposition"] == "attachment"
+    for response in (image, text):
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"].startswith("sandbox")
+    assert raw("../secret.txt").status_code == 404
+
+
+def test_the_file_viewer_opens_an_attachment_only_in_its_own_session(console, tmp_path: Path) -> None:
+    app, runtime, _work = _viewer_session(console, tmp_path)
+    notes = b"Scratch notes for the shard\n"
+    upload = {"name": "notes.md", "mime_type": "", "data": base64.b64encode(notes).decode()}
+    (saved,) = runtime._save_uploads("viewer-001", [upload])
+
+    def view(session: str, artifact: str):
+        query = {"artifact": artifact}
+        return _get(app.session_file, f"/api/sessions/{session}/files", query, session_id=session)
+
+    opened = json.loads(view("viewer-001", saved["id"]).body)
+    assert (opened["kind"], opened["path"], opened["text"]) == ("markdown", "notes.md", notes.decode())
+    assert view("buer-001", saved["id"]).status_code == 404, "another session's attachment"
+    assert view("viewer-001", "0" * 64 + ".md").status_code == 404
+
+def test_the_file_viewer_reads_a_review_slot_only_while_the_ledger_shows_it_held(console, tmp_path: Path) -> None:
+    """A review slot is checked out afresh for the next review before that review's runner is seen: the last review's
+    transcript must not show the new copy, at any point after it let the slot go."""
+    app, runtime, _question = console
+    slot = tmp_path / "checkout" / "slots" / "0"
+    slot.mkdir(parents=True)
+    (slot / "notes.md").write_text("# Review A's notes\n")
+    runtime.driver_path = tmp_path / "dispatch.sqlite3"
+    ledger = ResourceAudit(DispatchStore(runtime.driver_path).watches, "demo-job")
+    now = datetime.now(UTC)
+    for activation_id in ("review-a", "review-b"):
+        runtime.store.register_activation(
+            activation_id=activation_id, job_id="demo-job", role="implementer", task_ref="pr:7@abc", tasking="Review"
+        )
+    ledger.record("review-a", WORKSPACE, str(slot), "acquire", now)
+    runtime.store.append("review-a", "demo-job", "runner_started", {"cwd": str(slot)})
+
+    def view(session: str, path: str, route: Any = None):
+        route = route or app.session_file
+        url = f"/api/sessions/{session}/files" + ("/raw" if route is app.session_file_raw else "")
+        return _get(route, url, {"path": path}, session_id=session)
+
+    assert json.loads(view("review-a", "notes.md").body)["text"] == "# Review A's notes\n", "while it holds the slot"
+    # Production order: A stops and lets the slot go, B's head is checked out, and only then is B's runner seen.
+    ledger.record("review-a", WORKSPACE, str(slot), "release", now)
+    (slot / "notes.md").write_text("# Review B's notes\n")
+    for route in (app.session_file, app.session_file_raw):
+        for path in ("notes.md", str(slot / "notes.md")):
+            refused = view("review-a", path, route)
+            assert refused.status_code == 404, (route.__name__, path)
+            assert b"Review B" not in refused.body
+    ledger.record("review-b", WORKSPACE, str(slot), "acquire", now)
+    runtime.store.append("review-b", "demo-job", "runner_started", {"cwd": str(slot)})
+    assert json.loads(view("review-b", "notes.md").body)["text"] == "# Review B's notes\n"
+    assert view("review-a", "notes.md").status_code == 404
+
+
+def test_the_file_viewer_keeps_a_chats_worktree_until_another_storm_starts_there(console, tmp_path: Path) -> None:
+    """A chat that wakes starts a new session in its own worktree: its earlier messages' files still open."""
+    app, runtime, work = _viewer_session(console, tmp_path)
+
+    def view(session: str, path: str):
+        return _get(app.session_file, f"/api/sessions/{session}/files", {"path": path}, session_id=session)
+
+    runtime.store.register_activation(
+        activation_id="viewer-002", job_id="demo-job", role="implementer", task_ref="goal:demo-job", tasking="Woken"
+    )
+    runtime.store.append("viewer-002", "demo-job", "runner_started", {"cwd": str(work)})
+    assert view("viewer-001", "notes.md").status_code == 200, "the same chat, woken"
+    runtime.store.register_activation(
+        activation_id="stranger-001", job_id="other-job", role="implementer", task_ref="goal:other-job", tasking="X"
+    )
+    runtime.store.append("stranger-001", "other-job", "runner_started", {"cwd": str(work)})
+    (work / "notes.md").write_text("# Another storm's notes\n")
+    for path in ("notes.md", str(work / "notes.md")):
+        refused = view("viewer-001", path)
+        assert refused.status_code == 404 and b"Another storm" not in refused.body, path
+
+
+def test_the_file_viewer_reads_relative_paths_from_pis_own_directory(console, tmp_path: Path) -> None:
+    """A read-only sandbox runs Pi in a private directory, with the checkout mounted beside it."""
+    app, runtime, _question = console
+    checkout, private = tmp_path / "checkout", tmp_path / "control-cwd"
+    for directory, text in ((checkout, "the checkout's"), (private, "Pi's own")):
+        directory.mkdir()
+        (directory / "notes.md").write_text(text)
+    runtime.store.register_activation(
+        activation_id="viewer-003", job_id="demo-job", role="supervisor", task_ref="goal:demo-job", tasking="Read"
+    )
+    runtime.store.append("viewer-003", "demo-job", "runner_started", {"cwd": str(checkout), "pi_cwd": str(private)})
+
+    def shown(path: str) -> dict:
+        query = {"path": path}
+        return json.loads(_get(app.session_file, "/api/sessions/viewer-003/files", query, session_id="viewer-003").body)
+
+    assert shown("notes.md")["text"] == "Pi's own"
+    assert shown(str(checkout / "notes.md"))["text"] == "the checkout's", "the checkout it reads is a root too"
+
+
+def test_the_file_viewer_opens_attachments_a_session_received(
+    console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows are keyed by content and name their first uploader: delivery, not that row, says who may open one."""
+    app, runtime, _work = _viewer_session(console, tmp_path)
+    for activation_id, job_id in (("second-001", "demo-job"), ("third-001", "other-job"), ("fourth-001", "other-job")):
+        runtime.store.register_activation(
+            activation_id=activation_id, job_id=job_id, role="implementer", task_ref=f"goal:{job_id}", tasking="Chat"
+        )
+
+    def view(session: str, artifact: str):
+        query = {"artifact": artifact}
+        return _get(app.session_file, f"/api/sessions/{session}/files", query, session_id=session)
+
+    # A landing page records its opening attachments under the chat. Two chats opened with the same brief: one artifact
+    # row (the first chat's), two deliveries. Neither delivery is a session message or a journaled event.
+    runtime.store.add_project(path=str(_checkout(tmp_path / "brief_repo", default="trunk")))
+    monkeypatch.setattr(runtime.pi_models, "available", _async_value([{"provider": "openai", "model": "gpt-6.2-sol"}]))
+    routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
+    brief = {"name": "brief.md", "mime_type": "", "data": base64.b64encode(b"brief").decode()}
+    chats = []
+    for task in ("Read the brief", "Read it too"):
+        made = _post(
+            routes["/api/agents"], "/api/agents", {"task": task, "project": "arrdem/source", "attachments": [brief]}
+        )
+        assert made.status_code == 200, made.body
+        chats.append(json.loads(made.body)["job_id"])
+    (opening,) = job_settings(runtime.store, chats[1]).attachments
+    assert runtime.store.artifact(opening["id"])["session_id"] == chats[0], "one row, the first chat's"
+    for index, job_id in enumerate(chats):
+        runtime.store.register_activation(
+            activation_id=f"opened-{index}",
+            job_id=job_id,
+            role="implementer",
+            task_ref=f"goal:{job_id}",
+            tasking="Chat",
+        )
+    assert view("opened-0", opening["id"]).status_code == 200
+    assert view("opened-1", opening["id"]).status_code == 200, "the second chat opened with it too"
+    assert view("third-001", opening["id"]).status_code == 404, "a chat that never received it"
+
+    # The same file attached again elsewhere: one row, its first uploader's.
+    notes = {"name": "notes.md", "mime_type": "", "data": base64.b64encode(b"shared notes").decode()}
+    (first,) = runtime._save_uploads("viewer-001", [notes])
+    (again,) = runtime._save_uploads("third-001", [notes])
+    assert first["id"] == again["id"] and runtime.store.artifact(first["id"])["session_id"] == "viewer-001"
+    sent = {"message": "look", "status": "queued", "attachments": json.dumps([again])}
+    runtime.store.q.insert_session_message(idempotency_key="k-third", session_id="third-001", **sent)
+    turn = {"message": {"role": "user", "content": "look"}, "attachments": [again]}
+    runtime.store.append("second-001", "demo-job", "message_end", turn)
+    assert view("viewer-001", first["id"]).status_code == 200, "its uploader"
+    assert view("third-001", first["id"]).status_code == 200, "sent it in a message"
+    assert view("second-001", first["id"]).status_code == 200, "received it in a turn"
+    assert view("fourth-001", first["id"]).status_code == 404, "never received it"
 
 
 def test_event_and_question_links_point_read_old_entries_and_ignore_foreign_events(console) -> None:
@@ -2406,6 +2631,11 @@ def test_loose_conversation_keeps_its_bookmarks_after_its_runner_changes(console
 def test_tool_calls_show_as_people_read_them() -> None:
     """Scripts, Pi's JS API, edits as diffs, writes and briefs, from calls shaped as agents make them (tool_view.mjs)."""
     subprocess.run([os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("tool_view.mjs"))], check=True)
+
+
+def test_file_mentions_are_known_by_their_paths() -> None:
+    """Which code spans and links in a reply name files, and how they are marked to open (file_view.mjs)."""
+    subprocess.run([os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("file_view.mjs"))], check=True)
 
 def test_session_counts_and_folds_pending_tools_during_replay_and_live_feed(console, monkeypatch) -> None:
     app, runtime, _question = console

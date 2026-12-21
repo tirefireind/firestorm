@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import difflib
+import functools
 import hashlib
 import hmac
 import inspect
@@ -38,7 +39,7 @@ from starlette.routing import WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from firestorm import project_home, session_transcript
+from firestorm import project_home, session_files, session_transcript
 from firestorm.activity import activity_for_event, display_activity, sidebar_activity
 from firestorm.archive import archived_work
 from firestorm.bundles import editing, params
@@ -102,6 +103,7 @@ from firestorm.trackers.tattle import TattleError, packaged_tracker
 from firestorm.version import SERVER_VERSION
 from firestorm.watch.briefings import BriefingQuery, read_briefing
 from firestorm.watch.cases import (
+    holds_workspace,
     read_burndown,
     read_efficacy,
     read_goal_loop,
@@ -1209,6 +1211,7 @@ class Runtime:
                     sha256=digest,
                     path=str(path),
                 )
+                self.store.q.record_artifact_delivery(artifact_id=artifact_id, recipient=session_id)
             result.append(
                 {
                     "id": artifact_id,
@@ -2844,6 +2847,55 @@ async def session_event_detail(request: Request) -> JSONResponse:
     return JSONResponse(item) if item else JSONResponse({"error": "event not found"}, status_code=404)
 
 
+def _session_file(request: Request) -> tuple[Path, str]:
+    """The file a viewer request names for its session: a path the agent named, or an attachment sent to it."""
+    session_id = request.path_params["session_id"]
+    if not runtime.store.session(session_id):
+        raise session_files.FileRefused("no such session")
+    artifact_id = request.query_params.get("artifact")
+    if artifact_id is not None:
+        row = runtime.store.artifact(artifact_id)
+        job_id = runtime.store.session(session_id)["job_id"]
+        if not row or not runtime.store.q.session_received_attachment(
+            artifact_id=artifact_id, session_id=session_id, job_id=job_id
+        ):
+            raise session_files.FileRefused("no such attachment in this session")
+        return Path(row["path"]), row["name"]
+    path = request.query_params.get("path", "")
+    holds = functools.partial(holds_workspace, runtime.driver_path)
+    return session_files.resolve(runtime.store, session_id, path, holds), path
+
+
+async def session_file(request: Request) -> JSONResponse:
+    """A file the agent named, or an attachment, as the console's viewer draws it: kind, size, and text's start."""
+    try:
+        path, shown = _session_file(request)
+        view = session_files.describe(path, shown)
+    except (session_files.FileRefused, OSError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    query = urlencode({key: value for key, value in request.query_params.items() if key in {"path", "artifact"}})
+    view["url"] = f"/api/sessions/{quote(request.path_params['session_id'], safe='')}/files/raw?{query}"
+    return JSONResponse(view)
+
+
+async def session_file_raw(request: Request):
+    """The file itself: images drawn inline, anything else downloaded. Never run as a page of the console."""
+    try:
+        path, _shown = _session_file(request)
+        if not path.is_file():
+            raise session_files.FileRefused("not a file")
+    except (session_files.FileRefused, OSError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    image = session_files.IMAGE_TYPES.get(path.suffix.lower())
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": "inline" if image else "attachment",
+    }
+    return FileResponse(path, media_type=image or "application/octet-stream", headers=headers, filename=None)
+
+
 async def consultation_view(request: Request) -> HTMLResponse:
     consultation = runtime.store.consultation_by_id(request.path_params["consultation_id"])
     if not consultation:
@@ -3683,6 +3735,8 @@ app = Starlette(
         Route("/api/sessions/{session_id}/context-usage", session_context_usage),
         Route("/api/sessions/{session_id}/events", session_events),
         Route("/api/sessions/{session_id}/events/{seq}", session_event_detail),
+        Route("/api/sessions/{session_id}/files", session_file),
+        Route("/api/sessions/{session_id}/files/raw", session_file_raw),
         Route("/api/labels", session_labels, methods=["GET", "POST"]),
         Route("/api/labels/{label_id:int}", delete_session_label, methods=["DELETE"]),
         # ASGI decodes escaped slashes before routing; old mailbox incidents

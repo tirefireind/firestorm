@@ -1142,6 +1142,13 @@ def read_ledger_rows(path: Path, watch_id: str, ref: str, name: str) -> dict[str
     }
 
 
+def holds_workspace(path: Path | None, activation_id: str, workspace: str) -> bool:
+    """Whether the driver's resource ledger shows this activation holding the workspace now: it acquired it last
+    and has not released it. A reused review slot is released before the next review checks it out."""
+    row = _read_db(path, lambda store: store.q.workspace_holder(resource=workspace))
+    return bool(row) and row.activation_id == activation_id and row.action != "release"
+
+
 def read_agent_audit(path: Path, watch_id: str, agent: str) -> dict[str, Any] | None:
     return _read_db(
         path, lambda store: ResourceAudit(store, watch_id).agent_audit(agent, path.parent / "ledgers" / watch_id)
