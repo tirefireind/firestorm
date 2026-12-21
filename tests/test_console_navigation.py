@@ -181,7 +181,7 @@ def test_home_lists_pending_questions_across_projects_under_the_prompt(console, 
     assert "2 agents are waiting on you" in questions
     assert questions.count('class="waiting-card"') == 2
     assert "Try the adapter · implementer" in questions
-    assert "Demo Job · supervisor" in questions
+    assert "Demo Job · prime" in questions
     pending_rows = store.pending_questions()
     assert [(row["consultation_id"], row["persona"]) for row in pending_rows] == [
         (question, "implementer"),
@@ -1385,6 +1385,12 @@ def test_the_model_chip_lists_recent_models_first_then_a_divider_then_the_rest()
     subprocess.run([os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("chat_settings.mjs"))], check=True)
 
 
+def test_composer_submits_templates_by_installed_mode_kind() -> None:
+    script = Path(__file__).with_name("composer.mjs")
+    composer = script.parent.parent / "src" / "firestorm" / "static" / "composer.js"
+    subprocess.run([os.environ["FIRESTORM_TEST_NODE"], str(script), str(composer)], check=True)
+
+
 def test_a_new_session_box_is_a_chat_box_and_takes_files_and_a_compaction_threshold(
     console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1405,6 +1411,8 @@ def test_a_new_session_box_is_a_chat_box_and_takes_files_and_a_compaction_thresh
     options = page[page.index('<section class="new-session-options" data-page-control') :]
     assert "project-pick-open" in options and "role-pick-open" in options
     assert '<textarea name="readable" form="composer"' in options
+    assert 'data-mode="prime" data-mode-kind="storm"' in page
+    assert 'data-mode="implementer" data-mode-kind="conversation"' in page
 
     monkeypatch.setattr(
         runtime.pi_models,

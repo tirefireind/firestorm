@@ -822,22 +822,16 @@ def test_pages_and_the_notifications_feed_report_the_console_version(runtime):
     asyncio.run(exercise())
 
 
-def test_a_page_reloads_when_the_console_changes_under_it_but_keeps_unsent_work(tmp_path):
-    """The shipped version.js, notifications.js delivering the feed's frames to it, and home's role picker beside it
-    (version_reload.mjs)."""
+def test_a_page_reloads_when_the_console_changes_under_it_but_keeps_unsent_work():
+    """The shipped version, notifications and composer scripts preserve unsent work (version_reload.mjs)."""
     static = Path(app_module.__file__).with_name("static")
-    # Home's script as it ships: the template's own, which has no template expressions in it.
-    template = (Path(app_module.__file__).with_name("templates") / "home.html").read_text()
-    start = template.index("<script>\n(() => {\n  const coldForm")
-    home = tmp_path / "home.js"
-    home.write_text(template[start + len("<script>") : template.index("</script>", start)])
     result = subprocess.run(
         [
             os.environ["FIRESTORM_TEST_NODE"],
             str(Path(__file__).with_name("version_reload.mjs")),
             str(static / "version.js"),
             str(static / "notifications.js"),
-            str(home),
+            str(static / "composer.js"),
         ],
         capture_output=True,
         timeout=10,

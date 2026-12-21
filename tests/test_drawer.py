@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -69,7 +71,10 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 route
                 for route in app_module.app.routes
                 if isinstance(route, Route)
-                and (route.path.startswith("/api/jobs/{job_id}/") or route.endpoint == app_module.activation_view)
+                and (
+                    route.path.startswith("/api/jobs/{job_id}/")
+                    or route.endpoint in (app_module.activation_view, app_module.console_job_drawer)
+                )
             ]
         )
     )
@@ -80,16 +85,90 @@ def console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_the_drawer_shows_the_jobs_resources_goal_and_live_ledgers(console) -> None:
     _app, _runtime, client = console
     drawer = client.get("/api/jobs/sv-drawer/drawer").json()
+    assert set(drawer) == {
+        "job",
+        "assignment",
+        "resources",
+        "goal",
+        "subgoals",
+        "ledgers",
+        "goal_loop",
+        "focus_ledgers",
+    }
     assert drawer["assignment"] is None
     assert drawer["goal"] == "Retire the walker owners." and drawer["subgoals"] == ["Merge partial migrations."]
     resources = drawer["resources"]
+    assert set(resources) == {"repo", "trusted_ref", "minions", "readable", "slots", "tokens", "limits", "usage"}
     assert resources["repo"] == "o/r" and resources["minions"] == [] and resources["tokens"] == 4
     [plan] = drawer["ledgers"]
     assert plan["name"] == "plan"
     items = {item["id"]: item for item in plan["items"]}
     assert (items["walker-owner"]["status"], items["walker-owner"]["holder"]) == ("claimed", "mender-7")
     assert (items["walker-reader"]["status"], items["walker-reader"]["unmet"]) == ("waiting", ["walker-owner"])
-    assert client.get("/api/jobs/sv-nobody/drawer").status_code == 404
+    for prefix in ("", "/api"):
+        assert client.get(f"{prefix}/jobs/sv-nobody/drawer").status_code == 404
+
+
+def test_console_drawer_projects_capacity_from_the_usage_snapshot(console, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, runtime, client = console
+    url = "/jobs/sv-drawer/drawer"
+    unavailable = client.get(url).json()
+    resources = unavailable["resources"]
+    assert resources["usage"] is None
+    buckets = [("implementer", "implementer"), ("finisher", "finisher"), ("supervisor", "prime")]
+    assert unavailable["display"]["allocation"] == {
+        "limit": 4,
+        "used": None,
+        "buckets": [{"label": label, "limit": resources["limits"][key], "used": None} for key, label in buckets],
+    }
+
+    dispatch = DispatchStore(runtime.driver_path)
+    dispatch.db.close()
+    idle = client.get(url).json()
+    assert idle["resources"]["usage"] == dict.fromkeys((key for key, _ in buckets), 0)
+    assert idle["display"]["allocation"] == {
+        "limit": 4,
+        "used": 0,
+        "buckets": [{**row, "used": 0} for row in unavailable["display"]["allocation"]["buckets"]],
+    }
+
+    usage = {"implementer": 2, "finisher": 1, "supervisor": 0}
+    monkeypatch.setattr(app, "read_supervisor_usage", lambda _path, _job: usage)
+    busy = client.get(url).json()["display"]["allocation"]
+    assert busy == {
+        "limit": 4,
+        "used": 3,
+        "buckets": [{"label": label, "limit": resources["limits"][key], "used": usage[key]} for key, label in buckets],
+    }
+
+
+def test_drawer_renderer_formats_the_server_total_and_rows() -> None:
+    script = Path(__file__).with_name("job_drawer.mjs")
+    template = script.parent.parent / "src" / "firestorm" / "templates" / "job.html"
+    subprocess.run([os.environ["TATTLE_NODE"], str(script), str(template)], check=True)
+
+
+@pytest.mark.parametrize(("session_class", "label"), [("supervisor", "prime"), ("legacy-API", "legacy-API")])
+def test_activation_and_drawer_project_actor_label(console, session_class: str, label: str) -> None:
+    _app, runtime, client = console
+    with runtime.store.q.transaction(mode="IMMEDIATE") as tx:
+        tx.register_session(
+            id="old-session",
+            job_id="sv-drawer",
+            session_class=session_class,
+            status="archived",
+            daemon="Old session",
+            task_ref="",
+            tasking="",
+        )
+    direct = client.get("/jobs/sv-drawer/activations/old-session")
+    assert direct.status_code == 200 and f"<h1>{label} · old-session</h1>" in direct.text
+    url, query = "/jobs/sv-drawer/drawer", {"session": "old-session"}
+    drawer = client.get(url, params=query).json()
+    assert drawer.pop("display")["actor_label"] == label
+    assert drawer == client.get(f"/api{url}", params=query).json()
+    assert set(drawer["assignment"]) == {"session_id", "task_ref", "actor_config", "prompt", "result", "usage"}
+    assert runtime.store.session("old-session")["persona"] == session_class
 
 
 def test_the_drawer_serves_the_selected_activations_launch_packet(console) -> None:
@@ -155,6 +234,9 @@ def test_the_drawer_serves_the_selected_activations_launch_packet(console) -> No
     assert assignment["result"]["state"] == "approve" and assignment["result"]["summary"] == "Checks passed."
     assert (assignment["usage"]["total_tokens"], assignment["usage"]["cost_usd"]) == (345, 0.0123)
     assert drawer.json()["ledgers"][0]["name"] == "plan"
+    projected = client.get(f"/jobs/{job}/drawer", params={"session": session}).json()
+    assert projected.pop("display")["actor_label"] == "critic"
+    assert projected == drawer.json()
 
     direct = client.get(f"/jobs/{job}/activations/{session}?show_prompt=1")
     assert direct.status_code == 200 and 'id="assignment"' in direct.text
@@ -169,8 +251,10 @@ def test_the_drawer_never_serves_another_jobs_launch_packet(console) -> None:
         runtime.store.register_activation(
             activation_id=session, job_id=job, role="implementer", task_ref=f"goal:{job}", tasking="Implement"
         )
-    for session in ("other-runner", "missing-runner"):
-        assert client.get("/api/jobs/sv-drawer/drawer", params={"session": session}).status_code == 404
+    for prefix in ("", "/api"):
+        for session in ("other-runner", "missing-runner"):
+            response = client.get(f"{prefix}/jobs/sv-drawer/drawer", params={"session": session})
+            assert response.status_code == 404 and response.json() == {"error": "Activation not found"}
     local = client.get("/api/jobs/sv-drawer/drawer", params={"session": "local-runner"}).json()["assignment"]
     assert local["task_ref"] == "goal:sv-drawer"
     assert local["prompt"] is None and local["actor_config"] is None and local["result"] is None
