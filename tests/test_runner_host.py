@@ -15,6 +15,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from job_fixtures import add_job
@@ -858,11 +859,11 @@ def test_driver_stop_survives_client_restart_and_records_pi_exit(tmp_path: Path,
                 with pytest.raises(RuntimeError, match="did not stay idle"):
                     await client.stop_after_settled("mender-stop", hibernate_at=settled - 1)
             pi = host.rpc.process
-            result = (
-                await _stop_waiting_for_compaction(
-                    client, "mender-stop", hibernate_at=settled if hibernate else None
-                )
-            )
+            if hibernate:
+                result = await _stop_waiting_for_compaction(client, "mender-stop", hibernate_at=settled)
+            else:
+                # Even a resumable role stops immediately on an ordinary stop.
+                result = await client.stop_after_settled("mender-stop")
             command_id = "hibernate:mender-stop" if hibernate else "stop:mender-stop"
             assert result == {"command_id": command_id, "status": "accepted"}
             assert not _compactions(host)  # A tiny conversation needs no summarization call.
@@ -1087,7 +1088,7 @@ def _compactions(host: RunnerHost, kind: str = "finished") -> list[dict]:
     return [event for event in host.journal.iter_after(0) if event["type"] == f"auto_compaction_{kind}"]
 
 
-def _compaction_settings(tmp_path: Path, *, delay: float, hang: bool = False, tokens: int = 150_000) -> dict:
+def _compaction_settings(tmp_path: Path, *, delay: float, hang: bool = False, tokens: int = 200_000) -> dict:
     root = tmp_path / "runner"
     return dict(
         activation_id="chat",
@@ -1145,10 +1146,10 @@ def test_conversation_runner_starts_ready_without_an_initial_command(
 @pytest.mark.parametrize(
     ("tokens", "status", "error"),
     [
-        (65_535, "skipped", None),
-        (65_536, "failed", "Summarizer failed"),
-        (150_000, "failed", "Nothing to compact"),
-        (150_000, "timed_out", None),
+        (196_608, "skipped", None),
+        (196_609, "failed", "Summarizer failed"),
+        (200_000, "failed", "Nothing to compact"),
+        (200_000, "timed_out", None),
     ],
 )
 def test_idle_compaction_checks_each_context_once(
@@ -1237,7 +1238,7 @@ def test_idle_compaction_is_once_per_context_even_across_host_restart(tmp_path: 
             await _wait_for_runner(lambda: _compactions(host))
             assert time.monotonic() - settled_at >= settings["idle_compaction_seconds"]
             [first] = _compactions(host)
-            assert (first["reason"], first["status"], first["estimatedTokensAfter"]) == ("idle", "succeeded", 75_000)
+            assert (first["reason"], first["status"], first["estimatedTokensAfter"]) == ("idle", "succeeded", 100_000)
             [compacted] = [event for event in host.journal.iter_after(0) if event["type"] == "compaction_end"]
             assert (await client.summary())["last_compaction_sequence"] == compacted["sequence"] > 0
             await asyncio.sleep(0.16)
@@ -1304,8 +1305,155 @@ def test_live_detach_waits_for_settlement_then_compacts_without_stopping(tmp_pat
     asyncio.run(exercise())
 
 
+async def _settled_compaction_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    role: str = "supervisor",
+    tokens: int = 200_000,
+    **options,
+) -> tuple[RunnerHost, AsyncMock, Mock]:
+    host = RunnerHost(
+        activation_id="chat",
+        cwd=tmp_path,
+        session_dir=tmp_path / "pi-session",
+        journal_path=tmp_path / "events.jsonl",
+        control_socket=tmp_path / "control.sock",
+        events_socket=tmp_path / "events.sock",
+        bazel_cache_dir=tmp_path / "cache",
+        role=role,
+        **options,
+    )
+    # Exercise the real runner fences without launching Pi, preparing a Git
+    # sandbox, or waiting on a socket, model turn, or idle deadline.
+    replies = {
+        "prompt": {},
+        "get_session_stats": {"contextUsage": {"tokens": tokens}},
+        "get_state": {"isStreaming": False},
+        "compact": {"tokensBefore": tokens},
+    }
+
+    async def reply(kind, **_kwargs):
+        return {"success": True, "data": replies[kind]}
+
+    command = AsyncMock(side_effect=reply)
+    call_later = Mock(return_value=Mock(spec=asyncio.TimerHandle))
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_later", call_later)
+    host.rpc = SimpleNamespace(command=command, process=SimpleNamespace(returncode=None))
+    host._phase = "running"
+    result = await host.send_message({"command_id": "initial:chat", "message": "Check it"}, source="driver")
+    assert result["status"] == "accepted"
+    await host._on_pi_event({"type": "agent_start"})
+    await host._on_pi_event({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}})
+    await host._on_pi_event({"type": "agent_settled"})
+    command.reset_mock()
+    return host, command, call_later
+
+
+@pytest.mark.parametrize(
+    ("role", "hibernate"),
+    [
+        ("critic", False),
+        ("mender", False),
+        ("search", False),
+        ("watchdog", False),
+        ("supervisor", False),
+        ("mender", True),
+    ],
+)
+def test_stop_skips_compaction_unless_it_hibernates_a_resumable_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str, hibernate: bool,
+) -> None:
+    async def exercise() -> None:
+        # A mender can be bound to an earlier Pi transcript and still be one-shot.
+        host, command, call_later = await _settled_compaction_host(
+            tmp_path, monkeypatch, role=role, resume_pi_session_id="saved-session" if hibernate else None,
+        )
+        if role == "supervisor":
+            assert call_later.call_args.args[0] == 900
+        else:
+            call_later.assert_not_called()
+            reader = asyncio.StreamReader()
+            reader.feed_data(b'{"operation":"compact_detached","activation_id":"chat"}\n')
+            writer = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), wait_closed=AsyncMock())
+            await host._driver_client(reader, writer)
+            assert json.loads(writer.write.call_args.args[0]) == {"ok": True}
+            call_later.assert_not_called()
+
+        settled = host.driver_summary()["settled_sequence"]
+        stop = (
+            host.request_stop_after_settled("hibernate:chat", hibernate_at=settled)
+            if hibernate else host.request_stop_after_settled("stop:chat")
+        )
+        assert stop["status"] == "accepted"
+        assert host._compaction_task is None
+        command.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+def test_resumable_idle_timer_compacts_at_the_scheduled_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        host, _, call_later = await _settled_compaction_host(tmp_path, monkeypatch)
+        call_later.assert_called_once()
+        delay, fire, *args = call_later.call_args.args
+        assert delay == 900 and host._compaction_task is None
+        fire(*args)
+        assert host._compaction_task is not None
+        assert (await host._compaction_task)["status"] == "succeeded"
+        [done] = _compactions(host)
+        assert done["reason"] == "idle"
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("tokens", "delay"), [(199_999, 900), (200_000, 900), (200_001, 900), (200_001, 0)])
+def test_hibernation_compacts_only_above_threshold_and_when_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokens: int, delay: float,
+) -> None:
+    async def exercise() -> None:
+        host, command, call_later = await _settled_compaction_host(
+            tmp_path, monkeypatch, idle_compaction_seconds=delay, tokens=tokens, min_compaction_tokens=200_000,
+        )
+        settled = host.driver_summary()["settled_sequence"]
+        stop = host.request_stop_after_settled("hibernate:chat", hibernate_at=settled)
+        if delay:
+            assert stop["status"] == "compacting"
+            assert host._compaction_task is not None
+            result = await host._compaction_task
+            assert result["status"] == ("succeeded" if tokens > 200_000 else "skipped")
+            stop = host.request_stop_after_settled("hibernate:chat", hibernate_at=settled)
+        else:
+            call_later.assert_not_called()
+            command.assert_not_called()
+        assert stop["status"] == "accepted"
+        assert [event["reason"] for event in _compactions(host, "started")] == (
+            ["detach"] if delay and tokens > 200_000 else []
+        )
+
+    asyncio.run(exercise())
+
+
+def test_manual_compact_ignores_automatic_compaction_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def exercise() -> None:
+        host, command, call_later = await _settled_compaction_host(
+            tmp_path, monkeypatch, idle_compaction_seconds=0, tokens=1000,
+        )
+        assert await host.run_slash({"command_id": "slash:compact", "message": "/compact"}) == {
+            "feedback": "Pi compacted the session context."
+        }
+        assert [call.args[0] for call in command.await_args_list] == ["get_state", "compact"]
+        call_later.assert_not_called()
+        [done] = _compactions(host)
+        assert (done["reason"], done["status"]) == ("owner", "succeeded")
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("hang", [False, True])
-def test_stop_compacts_before_acknowledging_and_does_not_hang(
+def test_hibernation_compacts_before_acknowledging_and_does_not_hang(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hang: bool
 ) -> None:
     async def exercise() -> None:
@@ -1314,9 +1462,9 @@ def test_stop_compacts_before_acknowledging_and_does_not_hang(
         serving = asyncio.create_task(host.serve())
         try:
             client = await _start_chat(host)
-            await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "settled")
-            assert (await client.stop_after_settled("chat"))["status"] == "compacting"
-            assert (await _stop_waiting_for_compaction(client, "chat"))["status"] == "accepted"
+            settled = await _wait_for_runner(lambda: host.driver_summary()["settled_sequence"])
+            assert (await client.stop_after_settled("chat", hibernate_at=settled))["status"] == "compacting"
+            assert (await _stop_waiting_for_compaction(client, "chat", hibernate_at=settled))["status"] == "accepted"
             await asyncio.wait_for(serving, timeout=1)
             [done] = _compactions(host)
             assert done["reason"] == "detach"
@@ -1357,13 +1505,13 @@ def test_unconfirmed_compaction_keeps_stop_pending_until_pi_exits(
 
             monkeypatch.setattr(rpc, "close", hold_pi_open)
             client = await _start_chat(host)
-            await _wait_for_runner(lambda: host.driver_summary()["agent_phase"] == "settled")
-            assert (await client.stop_after_settled("chat"))["status"] == "compacting"
+            settled = await _wait_for_runner(lambda: host.driver_summary()["settled_sequence"])
+            assert (await client.stop_after_settled("chat", hibernate_at=settled))["status"] == "compacting"
             await asyncio.wait_for(closing.wait(), timeout=5)
             [result] = _compactions(host)
             assert (result["status"], result["recovery"]) == ("timed_out", "stopping_runner")
             assert rpc.process.returncode is None
-            assert (await client.stop_after_settled("chat"))["status"] == "compacting"
+            assert (await client.stop_after_settled("chat", hibernate_at=settled))["status"] == "compacting"
             assert not task.done()
 
             allow_exit.set()

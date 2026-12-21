@@ -36,13 +36,13 @@ def _parser() -> argparse.ArgumentParser:
         "--idle-compaction-seconds",
         type=float,
         default=os.environ.get("FIRESTORM_IDLE_COMPACTION_SECONDS", IDLE_COMPACTION_SECONDS),
-        help="seconds of idle before compaction; zero disables Firestorm compaction",
+        help="seconds before a resumable session compacts while idle; zero disables idle and detach compaction",
     )
     parser.add_argument(
         "--min-compaction-tokens",
         type=int,
         default=os.environ.get("FIRESTORM_MIN_COMPACTION_TOKENS", MIN_COMPACTION_TOKENS),
-        help="minimum current Pi context tokens for Firestorm compaction",
+        help="Firestorm idle and detach compaction require current Pi context above this many tokens",
     )
     parser.add_argument(
         "--compact-at-tokens", type=int, help="Firestorm's Pi extension compacts once context passes this many tokens"
