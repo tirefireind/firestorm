@@ -362,7 +362,7 @@ def watch_routes(
                 if not found_c or found_c["job_id"] != own:
                     return JSONResponse(scope_error, status_code=403)
             elif what in {"session", "transcript"}:
-                found = store.session(str(arguments.get("session_id") or _session["id"]))
+                found = store.console_session(str(arguments.get("session_id") or _session["id"]))
                 if not found or found["job_id"] != own:
                     return JSONResponse(scope_error, status_code=403)
                 arguments["session_id"] = found["id"]
@@ -718,7 +718,7 @@ def watch_routes(
         job_id, session_id = request.path_params["job_id"], request.path_params["session_id"]
         try:
             if conversation := store.conversation_for_job(job_id):
-                session = store.session(session_id)
+                session = store.console_session(session_id)
                 if not session or session["job_id"] != job_id:
                     raise ValueError("this conversation has no such session")
                 commands.close_conversation(store, conversation["id"])

@@ -300,14 +300,14 @@ WITH feed AS (
     SELECT
         'review-submission:' || command_id, created_at, job_id, 'verdict', 'review_submission',
         'Review submitted · ' || replace(verdict, '_', ' ') || ' · ' || summary,
-        activation_id, pr, json_array('critic', 'actor:review', 'pr:' || pr),
+        activation_id, pr, json_array(:review_alias, 'actor:review', 'pr:' || pr),
         json_object('verdict', verdict, 'revision', head_sha, 'checks', json(checks))
     FROM pr_review_submission
     UNION ALL
     SELECT
         'repair-submission:' || command_id, created_at, job_id, 'verdict', 'repair_submission',
         'Repair reported · ' || replace(outcome, '_', ' ') || ' · ' || summary,
-        activation_id, pr, json_array('mender', 'actor:mend', 'span:' || span, 'pr:' || pr),
+        activation_id, pr, json_array(:repair_alias, 'actor:mend', 'span:' || span, 'pr:' || pr),
         json_object('outcome', outcome, 'span', span, 'root_cause', substr(root_cause, 1, 600))
     FROM repair_submission
 )
