@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from firestorm.runtime.paths import control_cwd
+from firestorm.runtime.paths import control_cwd, session_files
 from firestorm.runtime.roles import TANK_CONTEXT_FILE
 
 if TYPE_CHECKING:
@@ -148,6 +148,12 @@ def prepare_control_sandbox(
             if entry.name not in allowed_config:
                 config_masks.append((entry, entry.is_dir()))
     mounts: list[tuple[Path, Path, str]] = [(session_dir, session_dir, "--bind")]
+    # The transcript's kept files (attachments it names by path), read-only to every policy: the runner writes them.
+    kept = session_files(session_dir)
+    if kept.is_symlink():
+        raise RuntimeError("session files must not be a symlink")
+    kept.mkdir(mode=0o700, exist_ok=True)
+    mounts.append((kept, kept, "--ro-bind"))
     tank_config = Path("/tmp/firestorm-fish-config")
     settings = config / "settings.json"
     if settings.is_symlink():

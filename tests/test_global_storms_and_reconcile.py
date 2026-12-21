@@ -925,6 +925,30 @@ def test_nested_fork_is_rejected_before_host_git_or_staging(fork_parent, monkeyp
     assert _parent_state(p) == before
 
 
+def test_fork_brings_the_files_its_history_names_by_path(fork_parent) -> None:
+    """A large attachment is kept beside the transcript and named in it by path: the fork gets its own copy of each one
+    its history names, and none from after the point it forks at."""
+    p = fork_parent
+    kept = (p.instance / "activations" / p.activation / "files").resolve()
+    (kept / "attachments").mkdir(parents=True)
+    named = {}
+    for entry, name in (("1", "0123abcd-early.log"), ("3", "4567cdef-later.log")):
+        (kept / "attachments" / name).write_text(f"the whole {name}\n")
+        named[entry] = f'<attached_file name="{name}" path="{kept}/attachments/{name}" bytes="20">'
+        text = p.transcript.read_text().replace(f'message {entry}"', named[entry].replace('"', '\\"') + '"')
+        p.transcript.write_text(text)
+
+    made = commands.fork_conversation(p.store, p.cid, at_seq=p.seqs["message-e2"], instance_root=p.instance)
+    copied_file, transcript = _fork_files(p, made)
+    fork_kept = (copied_file.parent.parent / "files").resolve()
+    assert (fork_kept / "attachments" / "0123abcd-early.log").read_text() == "the whole 0123abcd-early.log\n"
+    assert not (fork_kept / "attachments" / "4567cdef-later.log").exists(), "attached after the fork point"
+    [text] = [entry["message"]["content"][0]["text"] for entry in transcript[1:] if entry["id"] == "e1"]
+    assert text == named["1"].replace(str(kept), str(fork_kept)), "its history names the fork's copy"
+    assert {entry["id"] for entry in transcript[1:]} == {"e0", "e1", "e2"}
+    assert (kept / "attachments" / "4567cdef-later.log").is_file(), "the parent keeps its own"
+
+
 @pytest.mark.parametrize("marker", ["e2", "message-e2"])
 def test_fork_inclusive_seq_is_event_mapping_not_line_number(fork_parent, marker) -> None:
     p = fork_parent

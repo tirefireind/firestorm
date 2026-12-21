@@ -1331,10 +1331,10 @@ def test_parked_chat_send_losing_promotion_returns_conflict(tmp_path, monkeypatc
         else:
             save_uploads = runtime._save_uploads
 
-            def promote_while_preparing_message(*args):
+            def promote_while_preparing_message(*args, **kwargs):
                 # Another connection commits promotion before this request can enqueue.
                 rig.web.promote_conversation(job)
-                return save_uploads(*args)
+                return save_uploads(*args, **kwargs)
 
             monkeypatch.setattr(runtime, "_save_uploads", promote_while_preparing_message)
         with TestClient(Starlette(routes=[route])) as client:

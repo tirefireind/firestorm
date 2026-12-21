@@ -562,6 +562,16 @@ assert.equal(textChip.children[0].textContent, notes.name);
 textChip.children[1].onclick();
 assert.ok(tray.hidden);
 
+// A message's files together come to at most 16 MiB, as the server takes them (attachments.py MAX_BATCH_BYTES):
+// base64 in one request, they fit its size cap and the ingress's.
+const MiB = 1024 * 1024;
+input.files = [{name: 'a.log', size: 8 * MiB, type: ''}, {name: 'b.log', size: 8 * MiB, type: ''}, {name: 'c.log', size: 1, type: ''}];
+input.listeners.change();
+assert.deepEqual(tray.children.map(chip => chip.children[0].textContent), ['a.log', 'b.log'], '16 MiB, not a byte more');
+tray.children[1].children[1].onclick();
+tray.children[0].children[1].onclick();
+assert.ok(tray.hidden);
+
 let pasteHandled = false;
 composer.listeners.paste({clipboardData: {files: [notes]}, preventDefault() { pasteHandled = true; }});
 assert.ok(pasteHandled);

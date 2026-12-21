@@ -29,6 +29,7 @@ from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
 from firestorm.plugins.agent import DEFAULT_CONVERSATION_MODE, conversation_policy, profile_for
 from firestorm.plugins.forgejo import ForgejoError
+from firestorm.runtime.attachments import MAX_REQUEST_BYTES
 from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
 from firestorm.watch.cases import read_agent_audit, read_watch_status
@@ -619,7 +620,7 @@ def watch_routes(
         """Start the mode the director selected in the landing page."""
         try:
             raw = await request.body()
-            if len(raw) > 24 * 1024 * 1024:
+            if len(raw) > MAX_REQUEST_BYTES:
                 return JSONResponse({"error": "the opening message is too large"}, status_code=413)
             body = json.loads(raw)
             app = runtime()
@@ -633,9 +634,11 @@ def watch_routes(
                 if selected not in await app.pi_models.available():
                     raise ValueError("The selected model is unavailable in Pi")
             uploads = body.get("attachments") or []
+            # A text-only chat has no tool to read a file: refuse text too large for its prompt before it exists.
+            text_only = conversation_policy(body.get("mode") or DEFAULT_CONVERSATION_MODE).text_only
             attachments = [
                 {key: value for key, value in ref.items() if key != "url"}
-                for ref in (app._save_uploads(None, uploads) if uploads else [])
+                for ref in (app._save_uploads(None, uploads, reads_files=not text_only) if uploads else [])
             ]
             made = commands.create_agent(
                 app.store,

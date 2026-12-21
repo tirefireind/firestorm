@@ -11,6 +11,7 @@ import math
 import os
 import re
 import signal
+import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -26,12 +27,14 @@ from firestorm.runtime.attachments import (
     IMAGE_ONLY_PROMPT,
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
+    INLINE_TEXT_BYTES,
     MAX_ATTACHMENTS,
     MAX_IMAGE_BYTES,
     MAX_IMAGE_TOTAL_BYTES,
     MAX_TEXT_BYTES,
     TEXT_SIZE_ERROR,
     TEXT_SUFFIXES,
+    UNREADABLE_TEXT_ERROR,
     attached_prompt,
     decode_text,
     prompt_with_attachment_refs,
@@ -41,7 +44,7 @@ from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.control_sandbox import forge_environment, prepare_session_sandbox
 from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, durable_runner_event, is_assistant_delta
 from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
-from firestorm.runtime.paths import valid_pi_session_id, worker_pi_transcript
+from firestorm.runtime.paths import session_files, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
@@ -490,6 +493,8 @@ class RunnerHost:
         self.events_socket = events_socket
         self.driver_socket = driver_socket or control_socket.with_name("driver.sock")
         self.artifact_root = artifact_root or session_dir.parent / "artifacts"
+        # This activation's own directory among the artifacts: its agent's sandbox can read and write it.
+        self.agent_artifacts = self.artifact_root / hashlib.sha256(self.activation_id.encode()).hexdigest()[:16]
         self.activation_token_file = activation_token_file or session_dir.parent / "activation.token"
         self.activation_token = (
             self.activation_token_file.read_text().strip() if self.activation_token_file.exists() else ""
@@ -861,7 +866,7 @@ class RunnerHost:
                 self.executable,
                 worktree=self.cwd,
                 bazel_cache_dir=self.bazel_cache_dir,
-                artifact_dir=self.artifact_root / hashlib.sha256(self.activation_id.encode()).hexdigest()[:16],
+                artifact_dir=self.agent_artifacts,
                 readable_paths=self.readable_paths,
                 extension_path=extension_path,
                 ledger_home=self.ledger_home,
@@ -1305,6 +1310,37 @@ class RunnerHost:
             {"type": "agent_named", "name": self.assigned_name, "source": "firestorm", "agent_id": self.assigned_name},
             durable=True,
         )
+
+    def _attached_file_by_path(self, name: str, digest: str, data: bytes) -> str:
+        """A text attachment too large for the prompt: put where the agent can read it, and say where in the prompt.
+
+        Beside the transcript, not in this activation's artifacts: the prompt naming it outlives the activation (a
+        chat that wakes resumes it under a new one), and every sandbox policy mounts it (control_sandbox.py)."""
+        if not self._reads_files():
+            raise ValueError(UNREADABLE_TEXT_ERROR)
+        folder = session_files(self.session_dir.resolve()) / "attachments"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = folder / f"{digest[:12]}-{re.sub(r'[^A-Za-z0-9._-]', '_', name)[:120]}"
+        if not path.exists():
+            staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            staging.write_bytes(data)
+            os.chmod(staging, 0o600)
+            os.replace(staging, path)
+        size = f"{len(data) / (1 << 20):.1f} MiB"
+        return (
+            f'<attached_file name="{escape(name)}" path="{escape(str(path))}" bytes="{len(data)}">\n'
+            f"Too large to include here ({size}): read it from its path with your tools.{ATTACHED_FILE_END}"
+        )
+
+    def _reads_files(self) -> bool:
+        """Whether this session's agent has a tool that reads a file: not text-only, nor a tool list without one."""
+        args = list(self.extra_args)
+        if "--no-tools" in args:
+            return False
+        if "--tools" in args:
+            listed = args[args.index("--tools") + 1] if args.index("--tools") + 1 < len(args) else ""
+            return bool({"read", "bash"} & set(listed.split(",")))
+        return True
 
     def _public_user_message(self, message: dict[str, Any]) -> list[dict[str, Any]]:
         content = message.get("content")
@@ -1894,8 +1930,11 @@ class RunnerHost:
             if is_image:
                 image_total += len(data)
                 images.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime_type})
-            else:
+            elif len(data) <= INLINE_TEXT_BYTES:
                 text_blocks.append(f'<attached_file name="{escape(name)}">\n{decode_text(data)}{ATTACHED_FILE_END}')
+            else:
+                decode_text(data)  # still text, and only text
+                text_blocks.append(self._attached_file_by_path(name, digest, data))
             reference = {
                 "id": artifact_id,
                 "name": name,

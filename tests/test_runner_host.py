@@ -31,6 +31,7 @@ from firestorm.driver import main as dispatch
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime import control_sandbox, runner_main
 from firestorm.runtime.activation import ActivationManager
+from firestorm.runtime.attachments import decode_text
 from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal, runner_journal_path
@@ -2938,3 +2939,49 @@ def test_an_aborted_settlement_leaves_held_sends_held(tmp_path: Path) -> None:
     asyncio.run(exercise())
     held = [e["command_ids"] for e in host.journal.read_after(0) if e["type"] == "pi_queue"]
     assert held == [["send-a", "send-b"], ["send-b"], []], "the settlement journals nothing; Pi's own update does"
+
+
+def test_a_text_attachment_too_large_for_the_prompt_is_read_from_its_path(tmp_path: Path) -> None:
+    """Text past INLINE_TEXT_BYTES would swamp the model's context: the agent gets its path, beside the transcript."""
+
+    def host(activation_id: str, *extra_args: str) -> RunnerHost:
+        return RunnerHost(
+            activation_id=activation_id,
+            cwd=tmp_path,
+            session_dir=tmp_path / "activations" / "root-1" / "pi-session",
+            journal_path=tmp_path / activation_id / "events.jsonl",
+            control_socket=tmp_path / activation_id / "control.sock",
+            events_socket=tmp_path / activation_id / "events.sock",
+            executable=str(FAKE_PI),
+            extra_args=extra_args,
+        )
+
+    data = b"line of a long log\n" * ((2 << 20) // 19)
+    digest = hashlib.sha256(data).hexdigest()
+    block = host("activation-large-text")._attached_file_by_path('ci "full".log', digest, data)
+    path = tmp_path.resolve() / "activations" / "root-1" / "files" / "attachments" / f"{digest[:12]}-ci__full_.log"
+    assert path.read_bytes() == data, "the file, whole, where every sandbox policy mounts it"
+    assert block == (
+        f'<attached_file name="ci &quot;full&quot;.log" path="{path}" bytes="{len(data)}">\n'
+        "Too large to include here (2.0 MiB): read it from its path with your tools.\n</attached_file>"
+    )
+    # A chat that wakes resumes the transcript under a new activation: the path its prompt names is the same.
+    assert host("activation-woken")._attached_file_by_path('ci "full".log', digest, data) == block
+    assert host("narrowed", "--tools", "read,edit")._attached_file_by_path('ci "full".log', digest, data) == block
+    for unread in (("--no-tools", "--no-context-files"), ("--tools", "firestorm_notify")):
+        with pytest.raises(ValueError, match="no tools to read one"):
+            host("text-only", *unread)._attached_file_by_path('ci "full".log', digest, data)
+
+
+def test_text_attachments_up_to_16_mib_are_checked_quickly() -> None:
+    """A 16 MiB text file is legitimate; its check for binary bytes is one scan, not a loop over its characters."""
+    text = ("x" * 1023 + "\n") * (16 << 10)
+    started = time.monotonic()
+    assert decode_text(text.encode()) == text
+    assert time.monotonic() - started < 2
+    for bad in (b"tab\tand form\x0cfeed are text\x00", b"bell\x07", "c1 \u0085".encode()):
+        with pytest.raises(ValueError, match="not binary data"):
+            decode_text(bad)
+    assert decode_text(b"tab\tnewline\ncarriage\rform\x0c") == "tab\tnewline\ncarriage\rform\x0c"
+    with pytest.raises(ValueError, match="16 MiB"):
+        decode_text(b"x" * ((16 << 20) + 1))

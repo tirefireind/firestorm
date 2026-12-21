@@ -74,14 +74,19 @@ from firestorm.plugins.agent import (
     session_display,
 )
 from firestorm.runtime.attachments import (
+    BATCH_SIZE_ERROR,
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
+    INLINE_TEXT_BYTES,
     MAX_ATTACHMENTS,
+    MAX_BATCH_BYTES,
     MAX_IMAGE_BYTES,
     MAX_IMAGE_TOTAL_BYTES,
+    MAX_REQUEST_BYTES,
     MAX_TEXT_BYTES,
     TEXT_SIZE_ERROR,
     TEXT_SUFFIXES,
+    UNREADABLE_TEXT_ERROR,
     decode_text,
 )
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, runner_pid_absent
@@ -1076,7 +1081,9 @@ class Runtime:
             raise ValueError("this parked session no longer belongs to a conversation; send to a live session")
         if not message.strip() and not uploads:
             raise ValueError("message or attachment is required")
-        attachments = self._save_uploads(session_id, uploads)
+        # A text-only chat has no tool to read a file: text too large for the prompt is refused here, not queued.
+        text_only = bool(conversation) and job_settings(self.store, session["job_id"]).text_only
+        attachments = self._save_uploads(session_id, uploads, reads_files=not text_only)
         if conversation:
             result = self.store.queue_session_message(session["job_id"], session_id, key, message, attachments)
             if result["status"] == "queued":
@@ -1152,12 +1159,28 @@ class Runtime:
         await self.emit(session_id, "delivery", status="observed", detail="runner journal observed the owner message")
         return {"status": "observed", "duplicate": False}
 
-    def _save_uploads(self, session_id: str | None, uploads: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Check and keep uploads as content-addressed artifacts; with no session yet, keep only the files."""
+    def _save_uploads(
+        self, session_id: str | None, uploads: list[dict[str, Any]], *, reads_files: bool = True
+    ) -> list[dict[str, Any]]:
+        """Check and keep uploads as content-addressed artifacts; with no session yet, keep only the files.
+
+        What the batch as a whole may hold is checked before any file is kept: its total, and, for a session with no
+        tool to read a file (`reads_files` false: text-only), text too large to go in the prompt."""
         if not isinstance(uploads, list) or len(uploads) > MAX_ATTACHMENTS:
             raise ValueError("attach up to four files per message")
+        sizes = []
+        for upload in uploads:
+            encoded = upload.get("data", "") if isinstance(upload, dict) else ""
+            encoded = encoded if isinstance(encoded, str) else ""
+            sizes.append(len(encoded) * 3 // 4 - (len(encoded) - len(encoded.rstrip("="))))  # base64's decoded size
+            name = str(upload.get("name", "")) if isinstance(upload, dict) else ""
+            is_text = Path(name).suffix.lower() in TEXT_SUFFIXES
+            if not reads_files and is_text and sizes[-1] > INLINE_TEXT_BYTES:
+                raise ValueError(UNREADABLE_TEXT_ERROR)
+        if sum(sizes) > MAX_BATCH_BYTES:
+            raise ValueError(BATCH_SIZE_ERROR)
         result = []
-        image_total = 0
+        image_total = batch_total = 0
         for upload in uploads:
             if not isinstance(upload, dict):
                 raise ValueError("invalid attachment")
@@ -1178,6 +1201,9 @@ class Runtime:
                 data = base64.b64decode(encoded, validate=True)
             except (binascii.Error, ValueError, TypeError) as exc:
                 raise ValueError("invalid attachment data") from exc
+            batch_total += len(data)
+            if batch_total > MAX_BATCH_BYTES:
+                raise ValueError(BATCH_SIZE_ERROR)
             if text_mime:
                 decode_text(data)
             else:
@@ -3174,7 +3200,7 @@ async def notification_read(request: Request) -> JSONResponse:
 
 async def send_message(request: Request) -> JSONResponse:
     raw = await request.body()
-    if len(raw) > 24 * 1024 * 1024:
+    if len(raw) > MAX_REQUEST_BYTES:
         return JSONResponse({"error": "message payload is too large"}, status_code=413)
     try:
         body = json.loads(raw)

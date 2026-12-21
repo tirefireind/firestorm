@@ -12,12 +12,29 @@ TEXT_SUFFIXES = dict.fromkeys(
     "text/plain",
 ) | dict.fromkeys((".md", ".markdown"), "text/markdown")
 MAX_ATTACHMENTS = 4
-MAX_IMAGE_BYTES = 8 << 20
-MAX_IMAGE_TOTAL_BYTES = 16 << 20
-MAX_TEXT_BYTES = 512 << 10
+# A file of up to 16 MiB is a legitimate attachment, an image or a text file alike.
+MAX_ATTACHMENT_BYTES = 16 << 20
+MAX_IMAGE_BYTES = MAX_ATTACHMENT_BYTES
+MAX_TEXT_BYTES = MAX_ATTACHMENT_BYTES
+# One message's files together. They travel base64-encoded in one JSON request, a third larger: 16 MiB of files is
+# about 21.3 MiB on the wire, under MAX_REQUEST_BYTES with room for the message, and that under the ingress's
+# proxy-body-size (Tillerfile). The composer holds a batch to the same total (composer_files.js).
+MAX_BATCH_BYTES = 16 << 20
+MAX_REQUEST_BYTES = 24 << 20
+MAX_IMAGE_TOTAL_BYTES = MAX_BATCH_BYTES  # sent to Pi inline, base64: its RPC line is sized for them (pi_rpc.py)
+# Text up to this size goes into the prompt itself. A larger file would swamp the model's context: it is put where the
+# agent can read it with its tools, and the prompt says where.
+INLINE_TEXT_BYTES = 512 << 10
 IMAGE_ONLY_PROMPT = "See attached images."
-IMAGE_SIZE_ERROR = "images must be non-empty and at most 8 MiB each and 16 MiB total"
-TEXT_SIZE_ERROR = "text attachments must be at most 512 KiB each"
+IMAGE_SIZE_ERROR = "images must be non-empty and at most 16 MiB each and together"
+TEXT_SIZE_ERROR = "text attachments must be at most 16 MiB each"
+BATCH_SIZE_ERROR = "one message's attachments must be at most 16 MiB together"
+UNREADABLE_TEXT_ERROR = (
+    "text over 512 KiB is given to the agent as a file to read, and this session has no tools to read one:"
+    " attach at most 512 KiB of text here"
+)
+# Control characters other than ordinary text whitespace (tab, newline, carriage return, form feed), and C1 controls.
+_BINARY = re.compile("[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")
 ATTACHMENT_DELIVERY = re.compile(r"\n<!-- firestorm-delivery: [0-9a-f]{32}(?::([A-Za-z0-9_-]{1,8192}))? -->", re.ASCII)
 ATTACHED_FILE_END = "\n</attached_file>"
 
@@ -29,8 +46,9 @@ def decode_text(data: bytes) -> str:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("text attachments must contain valid UTF-8 text") from exc
-    # NUL and other binary control bytes can be valid UTF-8 too. Allow ordinary text whitespace.
-    if any((ord(char) < 32 and char not in "\t\n\r\f") or 127 <= ord(char) <= 159 for char in text):
+    # NUL and other binary control bytes can be valid UTF-8 too. Allow ordinary text whitespace. One regex scan, not a
+    # Python loop: a 16 MiB file is sixteen million characters.
+    if _BINARY.search(text):
         raise ValueError("text attachments must contain valid UTF-8 text, not binary data")
     return text
 
@@ -60,7 +78,7 @@ def attachment_refs(refs: object) -> list[dict[str, object]]:
             or not isinstance(name, str)
             or not 0 < len(name) <= 180
             or type(size) is not int
-            or not 0 <= size <= MAX_IMAGE_BYTES
+            or not 0 <= size <= MAX_ATTACHMENT_BYTES
         ):
             raise ValueError("an attachment names a saved artifact by its content hash")
         checked.append(dict(ref))

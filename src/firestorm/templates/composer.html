@@ -8,7 +8,7 @@
 <div class="attachment-tray" aria-live="polite" hidden></div>
 <textarea name="task" required rows="{{ 2 if project_bound else 3 }}" placeholder="What should the agent do?" aria-label="Task"></textarea>
 <div class="composer-toolbar">
-  <button class="composer-attach" type="button" aria-label="Attach files" title="Attach images, Markdown, or other UTF-8 text · up to 4 files · 512 KiB per text file (or paste or drop files on the box)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></button>
+  <button class="composer-attach" type="button" aria-label="Attach files" title="Attach images, Markdown, or other UTF-8 text · up to 4 files · 16 MiB together (or paste or drop files on the box)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></button>
   <input type="file" accept="{{ (upload_images + upload_text_suffixes)|join(',') }}" multiple hidden>
   {% with cs_model=default_chat_model, cs_compact=none, cs_live=none %}{% include "chat_settings.html" %}{% endwith %}
   <button type="submit" class="composer-send" aria-label="{{ 'Start chat' if project_bound else 'Start' }}" title="{{ 'Start chat' if project_bound else 'Start' }} (⌘↩)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M4.5 9.5 10 4l5.5 5.5"/></svg></button>
