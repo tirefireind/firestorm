@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import starlark as sl
@@ -12,13 +12,14 @@ import starlark as sl
 from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, new_starlark_module
 from firestorm.plugins.protocol import Effect, EffectSignature, HostAccess, PluginRegistry
 from firestorm.plugins.registry import PLUGINS
+from firestorm.plugins.values import valid_key
 
-_BRIDGE = """
-def describe():
-    if _rule.kind != "rule_graph":
+DECLARATION_BRIDGE = """
+def _describe_graph(rule):
+    if rule.kind != "rule_graph":
         fail("expected a storm.rule graph")
     nodes = {}
-    for name, node in _rule.nodes.items():
+    for name, node in rule.nodes.items():
         if node.kind == "compute":
             nodes[name] = {"kind": node.kind, "next": node.next, "handoffs": node.handoffs}
         elif node.kind == "select":
@@ -27,8 +28,76 @@ def describe():
             nodes[name] = {"kind": node.kind, "effect": node.effect}
         else:
             fail("unknown graph node kind: " + node.kind)
-    return dict(name = _rule.name, entry = _rule.entry, entries = _rule.entries,
-                decision = _rule.decision, nodes = nodes, arity = len(_rule.arguments))
+    return dict(name = rule.name, entry = rule.entry, entries = rule.entries,
+                decision = rule.decision, nodes = nodes, arity = len(rule.arguments))
+
+def _check_provider(provider):
+    if getattr(provider, "kind", None) == None:
+        fail("expected a storm.provider")
+    kinds = provider.kind if type(provider.kind) == "list" else [provider.kind]
+    if not kinds or [kind for kind in kinds if kind not in ["dict", "struct", "list", "string", "int", "float", "bool"]]:
+        fail("invalid provider kinds: %r" % kinds)
+    if type(provider.nullable) != "bool" or (provider.record != None and
+            (type(provider.record) != "function" or kinds != ["dict"])):
+        fail("invalid record or nullable provider")
+    return kinds
+
+def _check_graph_shape(rule):
+    if type(rule.name) != "string" or type(rule.entry) != "string" or type(rule.entries) != "list" or type(rule.decision) != "bool" or type(rule.nodes) != "dict":
+        fail("expected a rule name, entry, entry list, boolean decision flag, and node dictionary")
+    if [entry for entry in rule.entries if type(entry) != "string"] or [name for name in rule.nodes if type(name) != "string"]:
+        fail("graph entries and node names must be strings")
+    for name, node in rule.nodes.items():
+        if node.kind == "compute" and (type(node.next) != "list" or type(node.handoffs) != "dict" or
+                [child for child in node.next + node.handoffs.values() if type(child) != "string"] or
+                [action for action in node.handoffs if type(action) != "string"]):
+            fail("%s: invalid compute successors or handoffs" % name)
+        if node.kind == "select" and (type(node.cases) != "dict" or
+                [child for child in node.cases.values() if type(child) != "string"]):
+            fail("%s: invalid selector cases" % name)
+        if node.kind == "effect" and type(node.effect) != "string":
+            fail("%s: an effect name must be a string" % name)
+
+def _check_graph_providers(rule):
+    if type(rule.arguments) != "list":
+        fail("rule arguments must be a list of providers")
+    inputs = [_check_provider(provider) for provider in rule.arguments]
+    for name, node in rule.nodes.items():
+        if node.kind == "compute":
+            if type(node.run) != "function":
+                fail("%s: a compute node requires a function" % name)
+            _check_provider(node.returns)
+            successors = {}
+            for child in node.next:
+                candidate = rule.nodes.get(child)
+                if candidate == None or candidate.kind != "compute":
+                    continue  # Invalid edges are reported by the topology walk.
+                for other, run in successors.items():
+                    if candidate.run == run:
+                        fail("%s: %s and %s share a successor callable" % (name, other, child))
+                successors[child] = candidate.run
+        elif node.kind == "select":
+            index = node.argument
+            if type(index) == "int" and 0 <= index and index < len(inputs) and (
+                    "string" not in inputs[index] or rule.arguments[index].record != None):
+                fail("%s: a selector needs a string provider" % name)
+"""
+
+_BRIDGE = (
+    DECLARATION_BRIDGE
+    + """
+# New constructors provide an isolated declaration. Old pins already own frozen data.
+_isolated = getattr(_export, "graph_abi", None) == "isolated-declaration"
+_rule = _export.snapshot() if _isolated else _export
+
+def describe():
+    return _describe_graph(_rule)
+
+def check_current():
+    if not _isolated:
+        fail("expected a canonical storm.rule graph; raw graph exports are replay-only")
+    _check_graph_shape(_rule)
+    _check_graph_providers(_rule)
 
 def argument_types():
     return [dict(kind = p.kind, nullable = p.nullable) for p in _rule.arguments]
@@ -68,6 +137,7 @@ def compute(name, raw, record_paths):
         fail("undeclared graph transition from " + name)
     return {"value": _validate(node.returns, result)}
 """
+)
 
 
 @dataclass(frozen=True)
@@ -105,16 +175,10 @@ class InvalidRuleSelector(ValueError):
     """A supplied argument did not match any case of a rule selector."""
 
 
-class RuleGraph:
-    def __init__(self, ref: dict[str, str], loader: Any, registry: PluginRegistry = PLUGINS) -> None:
-        label, name = function_parts(ref)
-        module = new_starlark_module()
-        source = f"load({json.dumps(label)}, _rule = {json.dumps(name)})\n" + _BRIDGE
-        sl.eval(module, sl.parse("rule_graph.star", source, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
-        self._module = module.freeze()
-        self._loader, self._label = loader, label
-        self._helpers: dict[str, Any] = {}
-        spec = self._module.call("describe")
+class GraphDeclaration:
+    """Topology and may-reach analysis without access to compute callables."""
+
+    def __init__(self, spec: dict[str, Any], registry: PluginRegistry = PLUGINS) -> None:
         self.name, self.entry, self.entries = spec["name"], spec["entry"], tuple(spec["entries"])
         self.arity, self.decision = spec["arity"], spec["decision"]
         self._nodes = spec["nodes"]
@@ -126,6 +190,36 @@ class RuleGraph:
         self.analysis = self.reachable()
         if dead := self._nodes.keys() - self.analysis.states:
             raise ValueError(f"{self.name}: unreachable graph nodes: {', '.join(sorted(dead))}")
+
+    def verify(self) -> None:
+        """Reject dead selector branches by propagating equalities along each path."""
+        chosen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, tuple[tuple[int, str], ...]]] = set()
+
+        def visit(name: str, facts: dict[int, str]) -> None:
+            state = name, tuple(sorted(facts.items()))
+            if state in seen:
+                return
+            if len(seen) >= 4096:
+                raise ValueError(f"{self.name}: selector reachability exceeds 4096 abstract states")
+            seen.add(state)
+            node = self._nodes[name]
+            if node["kind"] == "select":
+                index = node["argument"]
+                for case, child in node["cases"].items():
+                    if index not in facts or facts[index] == case:
+                        chosen.add((name, case))
+                        visit(child, {**facts, index: case})
+            elif node["kind"] == "compute":
+                for child in node["next"] + list(node["handoffs"].values()):
+                    visit(child, facts)
+
+        for entry in self.entries:
+            visit(entry, {})
+        declared = {(name, case) for name in self._nodes for case in self.selector_cases(name)}
+        if dead := declared - chosen:
+            name, case = min(dead)
+            raise ValueError(f"{self.name}: unreachable selector branch {name}[{case!r}]")
 
     def reachable(self, entry: str | None = None, *, cases: Mapping[int, Any] | None = None) -> Reachability:
         """Restrict a phase (or other selector) for a counterfactual without running any effects."""
@@ -199,6 +293,24 @@ class RuleGraph:
         """Return the declared input domain at a node (empty for non-selectors)."""
         return frozenset(self._nodes[name].get("cases", {}))
 
+
+class RuleGraph(GraphDeclaration):
+    def __init__(self, ref: dict[str, str], loader: Any, registry: PluginRegistry = PLUGINS) -> None:
+        label, name = function_parts(ref)
+        module = new_starlark_module()
+        source = f"load({json.dumps(label)}, _export = {json.dumps(name)})\n" + _BRIDGE
+        sl.eval(module, sl.parse("rule_graph.star", source, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
+        self._module = module.freeze()
+        self._loader, self._label = loader, label
+        self._helpers: dict[str, Any] = {}
+        super().__init__(self._module.call("describe"), registry)
+
+    def verify_current(self) -> None:
+        self._module.call("check_current")
+        if not valid_key(self.name):
+            raise ValueError("rule name must use 1 to 80 letters, digits, dots, underscores or hyphens")
+        self.verify()
+
     @staticmethod
     def _provider_kinds(provider: dict[str, Any]) -> list[str]:
         kinds = provider["kind"]
@@ -238,8 +350,10 @@ class RuleGraph:
                     self.resolve_handoff(name, *required)
                 if result_kinds is not None:
                     allowed = self._provider_kinds(self._module.call("return_type", name))
-                    if not any(kind in allowed for kind in result_kinds):
-                        raise ValueError(f"{name}: return provider accepts {allowed}; host needs {' or '.join(result_kinds)}")
+                    if not set(allowed).issubset(result_kinds):
+                        raise ValueError(
+                            f"{name}: return provider accepts {allowed}; host needs {' or '.join(result_kinds)}"
+                        )
         return reach
 
     def evaluate(
@@ -287,3 +401,51 @@ class RuleGraph:
         if self._nodes.get(target, {}).get("effect") != expected:
             raise ValueError(f"{self.name}: {node}.{action} does not bind the host's {expected} effect")
         return self._registry.effects[expected]
+
+
+@dataclass(frozen=True)
+class Invocation:
+    entry: str
+    # Alternatives are legitimate host results (not fallback values after refusal).
+    # None means the host passes the value through without interpreting its kind.
+    result_kind: str | tuple[str, ...] | None
+    phase: str | None = None
+    handoffs: Mapping[str, str] = field(default_factory=dict)
+    required: tuple[str, str] | None = None
+
+    def check(self, graph: RuleGraph) -> Reachability:
+        try:
+            reach = graph.invocation(
+                self.entry,
+                cases=None if self.phase is None else {0: self.phase},
+                required=self.required,
+                result_kinds=(self.result_kind,) if isinstance(self.result_kind, str) else self.result_kind,
+            )
+            for handoff in sorted(reach.handoffs):
+                if self.handoffs.get(handoff.action) != handoff.effect:
+                    raise ValueError(
+                        f"{handoff.source}.{handoff.action} -> {handoff.effect} exceeds the host handoff ceiling"
+                    )
+        except ValueError as exc:
+            raise ValueError(f"{self.phase or self.entry}: {exc}") from exc
+        return reach
+
+
+def check_invocations(graph: RuleGraph, calls: list[Invocation], *, host: str = "host") -> None:
+    """One coverage rule for all hosts: caller entries, nodes, cases and named effects."""
+    reaches = [(call, call.check(graph)) for call in calls]
+    invoked = set().union(*(reach.handoffs for _, reach in reaches))
+    if unused := graph.analysis.handoffs - invoked:
+        handoff = min(unused)
+        raise ValueError(f"{handoff.source}.{handoff.action} has no {host} invocation within the handoff ceiling")
+    if not calls:
+        return  # A dormant slot has no execution contract, but must be effect-free.
+    if unused_entries := set(graph.entries) - {call.entry for call in calls}:
+        raise ValueError(f"{min(unused_entries)}: no {host} invocation as an entry")
+    states = set().union(*(reach.states for _, reach in reaches))
+    if dead := graph.analysis.states - states:
+        raise ValueError(f"{min(dead)}: no {host} invocation")
+    for node in sorted(states):
+        phases = {call.phase for call, reach in reaches if node in reach.states}
+        if unused_cases := graph.selector_cases(node) - phases:
+            raise ValueError(f"{node}: no {host} invocation for {min(unused_cases)!r}")

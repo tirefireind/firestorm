@@ -25,6 +25,7 @@ import starlark
 
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import (
+    _PRELAYER_PRELUDE,
     DEFS,
     PRELUDE,
     STARLARK_DIALECT,
@@ -779,6 +780,12 @@ def _decode_charts(
 ) -> dict[str, StateChart]:
     """Decode using only supplied sources and the selected DSL, not Stormfile admission."""
     tree = ast.parse(source, filename=filename)
+    # Direct legacy chart tooling (including the archived mend execution chart)
+    # uses the archived DSL. Receipt replay never substitutes its embedded bytes.
+    if saved_definition is None and prelude == PRELUDE and any(
+        isinstance(stmt, (ast.Assign, ast.Expr)) and _is_machine_call(stmt.value) for stmt in tree.body
+    ):
+        prelude = _PRELAYER_PRELUDE
     imports: dict[str, str] = {}
     _dependencies(tree, modules or {}, imports)
     definition = saved_definition

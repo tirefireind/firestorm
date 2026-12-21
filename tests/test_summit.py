@@ -20,7 +20,7 @@ from starlette.testclient import TestClient
 from test_supervise import NOW, Rig, _park_chat, _saved_chat, pull, seed_review_job
 
 from firestorm import app as app_module
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, coordinator_actor_defaults
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox_host import MailboxHost
 from firestorm.mcp import build_control_server
@@ -1611,7 +1611,7 @@ def test_apex_send_during_fork_publication(tmp_path: Path, monkeypatch, timeout:
                     "fork-race",
                     "Concurrent fork",
                     options=options,
-                    defaults=commands._default_supervisor_defaults(),
+                    defaults=coordinator_actor_defaults(),
                     provenance={
                         "parent_job_id": child,
                         "forked_from_seq": 0,
@@ -1686,7 +1686,7 @@ def test_loose_apex_discovers_and_acts_on_storm_ids_across_projects(tmp_path: Pa
         options=commands._supervisor_options(
             job_id=target, title="Infra rollout", goal="Prepare the rollout.", project=other
         ),
-        defaults=commands._default_supervisor_defaults(),
+        defaults=coordinator_actor_defaults(),
     )
     review = seed_review_job(rig.web)
     rig.web.register_activation(

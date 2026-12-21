@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from job_fixtures import EMPTY_GRAPH, add_job, review_graph, seed_graph_job
+from saved_fixture import build_saved_fixture, replay_saved_fixture
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull, sha
 
 from firestorm import app as console_app
@@ -245,7 +246,7 @@ def test_the_critic_is_launched_sandboxed_with_a_packet_naming_the_pinned_commit
     assert read_packet(tmp_path / "dispatch.sqlite3", activation_id) == {
         "activation_id": activation_id,
         "graph_revision": 2,
-        "persona_revision": 1,
+        "actor_profile_revision": 1,
         "actor": {**actor, "publication_pins": {"head_ref": pull(10).head_ref, "head_repo": "o/r", "base_repo": "o/r"}},
         "prompt": prompt,
     }
@@ -354,7 +355,7 @@ def test_critic_waits_when_a_task_pull_opens_before_outcome_collection(tmp_path:
     rig.dispatch.watches.mends.start_case(
         activation_id="implementer", watch_id=owner, span=task, label="Read both formats",
         branch=pr.head_ref, trunk_sha=TRUNK, attempt=1, slot=0, now=NOW,
-        graph_revision=1, persona_revision=1, actor={}, prompt="Implement both formats.",
+        graph_revision=1, actor_profile_revision=1, actor={}, prompt="Implement both formats.",
     )
 
     # The ready PR is visible from Forgejo, but the worker has not reported its result.
@@ -1387,7 +1388,10 @@ storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [
         .replace("REVIEW_SCOPE", active_within)
         .replace("REVIEW_SCHEDULE", schedule)
     )
-    compiled = build_stormfile(stormfile)
+    historical = any(value is not None for value in (
+        repair_policy, repair_step, repair_arbitrator, reactor_policy, publication_policy, owner_ci_wake, auto_rebase,
+    ))
+    compiled = (build_saved_fixture if historical else build_stormfile)(stormfile)
     if auto_rebase is not None:
         [label] = [label for label in compiled.manifest["modules"] if label.endswith(":replay.star")]
         compiled.manifest["flowsets"][0]["flows"][0]["decisions"]["auto_rebase"] = {
@@ -2431,7 +2435,7 @@ reactor = storm.rule(name = "reactor", arguments = stock.arguments, graph = node
         with pytest.raises(BundleError, match=r"before_collect: alternate\.fire_wakes.*exceeds"):
             apply_standing_review(tmp_path, reactor_graph=reactor)
         with monkeypatch.context() as historical:
-            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            historical.setattr(f"{__name__}.build_stormfile", build_saved_fixture)
             apply_standing_review(tmp_path, reactor_graph=reactor)
     else:
         apply_standing_review(tmp_path, reactor_graph=reactor)
@@ -4056,7 +4060,7 @@ def test_a_review_started_before_launch_records_were_kept_is_still_posted(tmp_pa
     activation_id = rig.tick()["sweep"]["dispatched"][0]
     # As an upgrade finds them: running, or holding an approval for CI, with no record of the launch.
     with rig.dispatch.db:
-        rig.dispatch.db.execute("DELETE FROM watch_packet")
+        rig.dispatch.db.execute("DELETE FROM activation_packet")
     rig.submit(activation_id)
     assert rig.tick(10)["collected"][0]["state"] == "posted"
     assert rig.forgejo.posted[0]["body"].endswith(f"<sub>firestorm cl-review · {activation_id}</sub>")
@@ -4312,7 +4316,7 @@ def _apply_review_admission(
     if not project.exists():
         shutil.copytree(fixtures / "review_admission", project)
     (project / "prompt.md").write_text("Review the pull request.")
-    turn_ref = ', "turn": storm.machine_ref(":_turn.star", "ktf_turn")' if gate else ""
+    turn_ref = ', "turn": storm.graph_ref(":_turn.star", "ktf_turn")' if gate else ""
     other_refs = ""
     if managed == "observe":
         source = DEFS.joinpath("review_turn.star").read_text()
@@ -4334,7 +4338,7 @@ def _apply_review_admission(
         other_refs += f', "review_sweep": storm.{sweep_ref}(":sweep.star", "review_sweep")'
     if replay_source is not None:
         (project / "integration.star").write_text(replay_source)
-        other_refs += ', "auto_rebase": storm.machine_ref(":integration.star", "integrate")'
+        other_refs += ', "auto_rebase": storm.graph_ref(":integration.star", "integrate")'
     rule = 'load("@firestorm//defs:minions.star", review_rule = "review_minion")'
     if flow == "custom":
         (project / "flow.star").write_text(
@@ -4365,7 +4369,7 @@ review_rule = storm.rule(name = "custom_review", implementation = storm.function
                          decisions = {
                             "turn": storm.graph_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
                             "turn_baseline": storm.graph_ref("//projects/firestorm/defs:review_turn.star", "review_turn"),
-                            "landing": storm.machine_ref(":_landing.star", "ktf_landing"),
+                            "landing": storm.graph_ref(":_landing.star", "ktf_landing"),
                          })
 """
     stormfile = project / "Stormfile"
@@ -4377,14 +4381,15 @@ identity = storm.identity(login = "claude-reviewer", token = storm.env_secret("R
 critic = storm.actor(name = "critic", role = "critic", model = storm.model("openai/gpt-6.1-sol"),
                      template = storm.prompt("prompt.md"))
 review = review_rule(name = "cl-review", repo = repo, identity = identity, critic = critic, slots = 1,
-                      decisions = {"landing": storm.machine_ref(":_landing.star", "ktf_landing")EXTRA})
+                      decisions = {"landing": storm.graph_ref(":_landing.star", "ktf_landing")EXTRA})
 apply([flowset(name = "reviews", flows = [review], triggers = [
     storm.trigger(target = review, source = source.forgejo_pulls(repo, identity = identity),
                   on = storm.timer(every = duration.minutes(5))),
 ])])
 """.replace("EXTRA", turn_ref + other_refs)
     )
-    compiled = build_stormfile(stormfile)
+    historical = flow in {"legacy", "legacy_stock", "custom"} or sweep_ref != "graph_ref"
+    compiled = (build_saved_fixture if historical else build_stormfile)(stormfile)
     if flow in {"legacy", "legacy_stock"}:
         target = compiled.manifest["flowsets"][0]["flows"][0]
         for slot in ("turn_baseline", "turn_compat", "review_sweep"):
@@ -4690,7 +4695,7 @@ review_sweep = storm.machine(
 """
     with monkeypatch.context() as historical:
         if boundary == "value_only_grant":
-            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            historical.setattr(f"{__name__}.build_stormfile", build_saved_fixture)
         _apply_review_admission(
             tmp_path,
             flow="legacy" if legacy else "standard",
@@ -4785,7 +4790,7 @@ def test_review_sweep_effect_is_refused_live_and_in_shadow(
         with pytest.raises(BundleError, match=r"observe_turn -> review_probe_git exceeds"):
             replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
         with monkeypatch.context() as historical:
-            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            historical.setattr(f"{__name__}.build_stormfile", build_saved_fixture)
             bundle = build_stormfile(stormfile)
         replay = replay_bundle(bundle, tmp_path, since=NOW.isoformat())
     else:
@@ -5002,7 +5007,9 @@ def assess(pull):
             if action not in pull["effects"]:
                 return step.classical(action = action)
     return step.done(action = "continue")
-integrate = storm.machine(name = "integrate", entry = assess, args = [dict], decision = True)
+_Dict = storm.provider("dict")
+integrate = storm.rule(name = "integrate", arguments = [_Dict], decision = True,
+                       graph = {"run": storm.node(assess, _Dict)})
 """.replace("ACTIONS", json.dumps(actions))
 
 
@@ -5199,7 +5206,7 @@ def test_refused_selector_withdraws_same_head_offers_before_scheduler_grant(
         )
     with monkeypatch.context() as historical:
         if fault == "unbound_leaf":
-            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            historical.setattr(f"{__name__}.build_stormfile", build_saved_fixture)
         _apply_review_admission(tmp_path, flow="standard", gate=False, managed="no", sweep_source=source)
     rig.service.refresh(NOW)
     scheduler = rig.service.scheduler
@@ -5401,7 +5408,7 @@ def publication(phase, facts):
             '"slots": attr.int(default = 1), "review_publication": '
             'attr.function(default = storm.function(":publication.star", "publication"))',
         ))
-        shadow = replay_stormfile(stormfile, tmp_path, since=since)
+        shadow = replay_saved_fixture(stormfile, tmp_path, since=since)
         assert not shadow["unmatched"], shadow["unmatched_samples"]
         changed = {
             row["phase"]: row for row in shadow["samples"]["outcome_changed"] if row["decision_slot"] == PUBLICATION
@@ -5886,7 +5893,7 @@ def test_a_saved_revision_takes_effect_on_the_next_tick_and_a_review_keeps_what_
     assert "Answer in under 300 words." not in rig.runners.prompts[ten]
     assert rig.runners.prompts[eleven].endswith("Answer in under 300 words.")
     packets = [rig.dispatch.watches.packet(activation_id) for activation_id in (ten, eleven)]
-    assert [(row["graph_revision"], row["persona_revision"], row["actor"]["model"]) for row in packets] == [
+    assert [(row["graph_revision"], row["actor_profile_revision"], row["actor"]["model"]) for row in packets] == [
         (2, 1, "gpt-6.2-sol"),
         (4, 2, "gpt-6-sol"),
     ]

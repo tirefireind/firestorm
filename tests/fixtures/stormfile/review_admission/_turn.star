@@ -16,9 +16,10 @@ def admit_offer(pr, policy, intake):
             return step.wait(turn = "settling", reason = "Waiting for terminal CI: " + context)
     return step.dispatch(turn = prior.turn, reason = prior.reason, sha = prior.sha)
 
-ktf_turn = storm.machine(
+ktf_turn = storm.rule(
     name = "ktf_turn",
-    entry = admit_offer,
-    args = [PullObservation, ReviewPolicy, ReviewIntake],
+    entry = "admit_offer",
+    arguments = [storm.provider(record = schema) for schema in [PullObservation, ReviewPolicy, ReviewIntake]],
+    graph = {"admit_offer": storm.node(admit_offer, storm.provider("dict"))},
     decision = True,
 )

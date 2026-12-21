@@ -7,47 +7,17 @@ host still validates values and resolves effects at the actual settlement node.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from typing import Any
 
 from firestorm.bundles.binding import review_turn_slot
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR
 from firestorm.bundles.repair import _HANDOFFS as REPAIR_HANDOFFS  # same phase ceilings as RepairPolicy
-from firestorm.bundles.rule_graph import Reachability, RuleGraph
+from firestorm.bundles.rule_graph import Invocation, RuleGraph, check_invocations
 from firestorm.bundles.runtime import pack_records
 from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, review_roster
 from firestorm.watch.review_reactor import REACTOR_ACTIONS, reactor_effect
 from firestorm.watch.review_sweep import ORDER, SELECT, SWEEP_HANDOFFS
-
-
-@dataclass(frozen=True)
-class Invocation:
-    entry: str
-    # Alternatives are legitimate host results (not fallback values after refusal).
-    # None means the host passes the value through without interpreting its kind.
-    result_kind: str | tuple[str, ...] | None
-    phase: str | None = None
-    handoffs: Mapping[str, str] = field(default_factory=dict)
-    required: tuple[str, str] | None = None
-
-    def check(self, graph: RuleGraph) -> Reachability:
-        try:
-            reach = graph.invocation(
-                self.entry,
-                cases=None if self.phase is None else {0: self.phase},
-                required=self.required,
-                result_kinds=(self.result_kind,) if isinstance(self.result_kind, str) else self.result_kind,
-            )
-            for handoff in sorted(reach.handoffs):
-                if self.handoffs.get(handoff.action) != handoff.effect:
-                    raise ValueError(
-                        f"{handoff.source}.{handoff.action} -> {handoff.effect} exceeds the host handoff ceiling"
-                    )
-        except ValueError as exc:
-            raise ValueError(f"{self.phase or self.entry}: {exc}") from exc
-        return reach
-
 
 # Plain calls through PinnedRules.policy (except refinement, which calls the graph directly).
 _VALUE_DECISIONS = {
@@ -86,7 +56,15 @@ def _turn_calls(
         if baseline.arity != 3 or "observe_review" not in baseline.entries:
             raise ValueError("the pinned review turn_baseline must support v2 observations")
         if turn is not baseline:
-            return _TURN_V2, [admission] if slot == "turn" else [primary, observation]
+            if slot == "turn":
+                return _TURN_V2, [admission]
+            # A separate baseline can be observation-only or reuse a complete
+            # turn. Check its optional offer entry against the same ABI, even
+            # though this wiring calls the separate turn for live offers.
+            calls = [primary, observation]
+            if admission.entry in graph.entries:
+                calls.append(admission)
+            return _TURN_V2, calls
     elif slot == "turn_baseline":
         # Binding still compiles a dormant baseline, but no live call supplies its arguments.
         return None, []
@@ -107,7 +85,7 @@ def _decision_calls(graph: RuleGraph, slot: str) -> tuple[tuple[str, ...], list[
                 "entry": "string",
                 "acceptance_turn": "string",
                 "checks": "list",
-                "acceptance": "list",  # None is valid only when acceptance is not required.
+                "acceptance": ("list", "NoneType"),  # None is valid only when acceptance is not required.
                 "ready": "list",
                 "route": "string",
                 "integration": "string",
@@ -168,18 +146,11 @@ def _check_workflow(target: Mapping[str, Any], graph: RuleGraph) -> None:
         raise ValueError(f"{REVIEW_ROSTER_ATTR} must resolve to a struct for the review workflow roster")
     graph.check_inputs("string", "dict", "struct", "dict")
 
-    calls = {
-        OFFER_PHASE: Invocation(graph.entry, "list", OFFER_PHASE, {"spawn_actor": "spawn_actor"}),
-        AGGREGATE_PHASE: Invocation(graph.entry, "dict", AGGREGATE_PHASE, {"post": "post"}, required=("post", "post")),
-    }
-    reaches = {phase: call.check(graph) for phase, call in calls.items()}
-    for node in sorted(graph.analysis.states):
-        phases = {phase for phase, reach in reaches.items() if node in reach.states}
-        if not phases:
-            raise ValueError(f"{node}: no review workflow host invocation")
-        # Check labels as well as nodes: an extra phase may alias an invoked node.
-        if unused := graph.selector_cases(node) - phases:
-            raise ValueError(f"{node}: no review workflow host invocation for {min(unused)!r}")
+    calls = [
+        Invocation(graph.entry, "list", OFFER_PHASE, {"spawn_actor": "spawn_actor"}),
+        Invocation(graph.entry, "dict", AGGREGATE_PHASE, {"post": "post"}, required=("post", "post")),
+    ]
+    check_invocations(graph, calls, host="review workflow host")
 
 
 def check_review_slot(
@@ -187,7 +158,7 @@ def check_review_slot(
     path: tuple[str | int, ...],
     graph: RuleGraph,
     rules: PinnedRules,
-) -> None:
+) -> bool:
     """Check a known review slot on a current target, without reading or rewriting saved pins."""
     if path == ("key",):
         inputs, calls = ("struct",), [Invocation(graph.entry, "string")]
@@ -205,7 +176,7 @@ def check_review_slot(
         else:
             contract = _decision_calls(graph, slot)
             if contract is None:
-                return
+                return False
             inputs, calls = contract
         if slot == "review_status":
             graph.check_inputs(*inputs[:6], "NoneType", "bool")
@@ -225,7 +196,7 @@ def check_review_slot(
         ]
     elif path in {("attr", "workflow"), ("implementation",)}:
         _check_workflow(target, graph)
-        return
+        return True
     elif path == ("attr", "review_publication"):
         inputs = ("string", "dict")
         calls = [
@@ -235,10 +206,8 @@ def check_review_slot(
     elif path == ("attr", "review_retention"):
         inputs, calls = ("dict",), [Invocation(graph.entry, "dict")]
     else:
-        return
+        return False
     if inputs is not None:
         graph.check_inputs(*inputs)
-    invoked = set().union(*(call.check(graph).handoffs for call in calls))
-    if unused := graph.analysis.handoffs - invoked:
-        handoff = min(unused)
-        raise ValueError(f"{handoff.source}.{handoff.action} has no review host invocation")
+    check_invocations(graph, calls, host="review host")
+    return True

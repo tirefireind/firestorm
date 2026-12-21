@@ -14,6 +14,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 from firestorm import app as app_module
+from firestorm.bundles.personas import coordinator_actor_defaults
 from firestorm.runtime.runner_client import RunnerClient
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import Store
@@ -111,7 +112,7 @@ def test_composer_messages_dispatch_slash_commands_without_user_turns(tmp_path, 
                 chat_model=OLD,
             )
             runtime.store.register_conversation_config(
-                job, "Slash", "implementer", options=options, defaults=commands._default_supervisor_defaults()
+                job, "Slash", "implementer", options=options, defaults=coordinator_actor_defaults()
             )
         sid = "slash-head"
         runtime.store.register_activation(

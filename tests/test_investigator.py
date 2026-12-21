@@ -10,10 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
+from saved_fixture import build_saved_fixture
 
 from firestorm.bundles.actions import target_actions
 from firestorm.bundles.execution import PinnedRules
-from firestorm.bundles.manifest import build_stormfile, read, write
+from firestorm.bundles.manifest import read, write
 from firestorm.bundles.runtime import record
 from firestorm.plugins.forgejo import Forgejo, ForgejoError
 from firestorm.plugins.git import ReviewCheckout
@@ -95,7 +96,7 @@ def start(ctx, pr, label):
 """
             + policy
         )
-        bundle = build_stormfile(storm)
+        bundle = build_saved_fixture(storm)
         target = next(t for t in bundle.manifest["flowsets"][0]["flows"] if t["name"] == "cl-prime")
         if legacy:
             # Model a manifest built before the ABI selector existed.

@@ -219,7 +219,7 @@ def _bridge(store, driver_path, dispatch, bundle, targets, checkout, base, head)
             slot=0,
             now=NOW,
             graph_revision=0,
-            persona_revision=0,
+            actor_profile_revision=0,
             actor={"manifest_id": bundle.manifest_id, **refinement_pin(settings, checkout, checkout)},
             prompt="Review",
             future=future,

@@ -7,4 +7,6 @@ def no_repair(pull):
         return step.done(action = "continue", reason = "Leave conflict resolution to the reviewer")
     return assess(pull)
 
-replay_without_repair = storm.machine(name = "replay_without_repair", entry = no_repair, args = [Replay], decision = True)
+replay_without_repair = storm.rule(name = "replay_without_repair", entry = "no_repair",
+    arguments = [storm.provider(record = Replay)], decision = True,
+    graph = {"no_repair": storm.node(no_repair, storm.provider("dict"))})

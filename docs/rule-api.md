@@ -1,6 +1,6 @@
 # Starlark Rule & Statechart API
 
-Reference for Firestorm's Starlark constructors, built-in minion rules, custom pull flows, and trampolined state machines. See [Stormfile Guide](stormfile-guide.md) for layout and bundle compilation.
+Reference for Firestorm's Starlark constructors, built-in rules, and declarative policies. See [Stormfile Guide](stormfile-guide.md) for layout and bundle compilation.
 
 ## `storm.*` constructors
 
@@ -19,10 +19,9 @@ Reference for Firestorm's Starlark constructors, built-in minion rules, custom p
 | `storm.allocation` | `(tokens, **buckets)` | Shared assignment-token pool for a `prime` and optional per-bucket caps (`implementer`, `finisher`, `prime`). |
 | `storm.actor` | `(name, role, model, template, skill = None, skills = None, env = None, budget = None, timeouts = None)` | Package a versioned persona, model, narrow secret `env`, budget, and per-tool timeouts. |
 | `storm.param` | `(name, kind, default, min = None, max = None, allowed = None, doc = "")` | Declare a runtime-tunable parameter bounded by `trunk`. |
-| `storm.function` | `(label, name)` | Pin a public Starlark function by label and exported name. |
-| `storm.machine_ref` | `(label, name)` | Pin an exported `storm.machine` for a rule's decision slot. |
-| `storm.rule` | `(name, attrs, implementation = ..., resources = {}, inputs = {}, key = None, supersedes = None, ...)` | Define a reusable target constructor. Pull flows replay `implementation(ctx)` deterministically. |
-| `storm.action` | `(implementation, args = {}, doc = "", aliases = [], name = None)` | Expose a `storm.function` on `firestorm_supervise` for targets of a rule or flow. |
+| `storm.graph_ref` | `(label, name)` | Pin a public RuleGraph by module label and exported name. |
+| `storm.rule` | `(name, attrs, implementation = ..., resources = {}, inputs = {}, key = None, supersedes = None, ...)` or `(name, graph, arguments = [], entry = "run", entries = [], decision = False)` | Define a target schema or a typed executable graph. |
+| `storm.provider` | `(kind = None, record = None, nullable = False)` | Declare the type of a graph input or settlement. |
 | `storm.trigger` | `(target, source, on)` | Wire a standing target to a `source.*` and one or more `storm.timer` / `storm.webhook` schedules. |
 | `storm.timer` | `(every)` | Poll trigger firing at `duration.*` intervals. |
 | `storm.webhook` | `(repo, events)` | Forgejo webhook trigger matching `events`. |
@@ -39,9 +38,9 @@ Reference for Firestorm's Starlark constructors, built-in minion rules, custom p
   - `source.sinbin_entries(repo, path)`
   - `source.chit_frontier(mount)`
   - `source.tattle_plan(path, mount = None)`
-- **`attr.*` (schemas on `storm.rule` and `storm.action`):**
-  `attr.repo`, `attr.actor_bundle`, `attr.prompt`, `attr.identity`, `attr.mount_list`, `attr.int(min, max, tunable)`, `attr.float(...)`, `attr.bool(tunable)`, `attr.string(values, min_len, max_len, pattern, strip, tunable)`, `attr.string_list(min_len, max_len, pattern)`, `attr.object(check)`, `attr.duration`, `attr.ref(rule)`, `attr.ref_list(rule)`, `attr.allocation`, `attr.workflow`, `attr.review_panel`.
-- **Flow resources:** A rule's `resources` map names pure functions invoked with target attributes and pull snapshot; the flow reads returned values from `ctx.resources`.
+- **`attr.*` (schemas on target rules):**
+  `attr.repo`, `attr.actor_bundle`, `attr.prompt`, `attr.identity`, `attr.mount_list`, `attr.int(min, max, tunable)`, `attr.float(...)`, `attr.bool(tunable)`, `attr.string(values, min_len, max_len, pattern, strip, tunable)`, `attr.string_list(min_len, max_len, pattern)`, `attr.object(check)`, `attr.duration`, `attr.ref(rule)`, `attr.ref_list(rule)`, `attr.allocation`, `attr.policy`, `attr.workflow`, `attr.review_panel`.
+- **Pull resources:** A target's `resources` map binds graphs receiving a struct with the target attributes and pull snapshot. Resource graphs cannot request handoffs.
 
 ## Built-in rules (`@firestorm//defs:minions.star`)
 
@@ -72,26 +71,21 @@ are not revalidated against the current authoring contract.
 
 ## Project-defined pull flows (`storm.rule`)
 
-Define custom rules in a project library (e.g. `.firestorm/defs/pull_snapshot.star`) when built-in attributes no longer fit:
+In a project library, define a target schema and bind its `implementation` to a graph export:
 
 ```python
-def remember(ctx):
-    ctx.actions.done({"pr": ctx.item.number, "head": ctx.item.head})
-
-def identity(pr):
-    return "%d@%s" % (pr.number, pr.head)
-
 pull_snapshot = storm.rule(
     name = "pull_snapshot",
-    implementation = storm.function(":defs/pull_snapshot.star", "remember"),
+    implementation = storm.graph_ref(":defs/pull_snapshot.star", "snapshot_graph"),
     attrs = {"repo": attr.repo(mandatory = True), "identity": attr.identity(mandatory = True)},
-    key = storm.function(":defs/pull_snapshot.star", "identity"),
 )
 ```
 
-Load and instantiate `pull_snapshot` in your `Stormfile`, then attach a `storm.trigger` with `source.forgejo_pulls(...)`. A project-defined pull target can also bind `implementation = storm.graph_ref(...)` instead of an opaque function. That graph uses the same `(phase, patch, roster, results)` call as `attr.workflow`, with both `offer` and `aggregate` reachable from its default entry. Declare only one workflow binding on the target. This does not add a completion-only pull ABI.
-
-Custom flows can spawn actors and publish through the same replay effects as [Starlark review workflows](review-workflows.md#starlark-review-workflows):
+Load and instantiate `pull_snapshot` in your Stormfile, then attach a `storm.trigger` with
+`source.forgejo_pulls(...)`. Define `snapshot_graph` with the same `(phase, patch, roster, results)`
+providers and `offer` and `aggregate` routes as `attr.workflow`. Declare only one workflow binding
+on the target. This is not a completion-only pull ABI. The runner can request actors and publication
+through the graph's declared handoffs.
 
 - Run identity is scoped to `(work_item, head, base_ref)`, optionally refined by `key`.
 - Moving `base_ref` does not supersede an in-flight review or invalidate its posted verdict; the run retains its pinned patch and original base SHA for identity checks.
@@ -101,23 +95,25 @@ Custom flows can spawn actors and publish through the same replay effects as [St
 
 A rule with `graph = {name: node, ...}` defines a program rather than a target constructor. Bind an exported program into a target's decision or supported implementation slot with `storm.graph_ref(label, name)`. The bundle pins both the program and its libraries. Review admission, publication, readiness and protected landing use these graphs.
 
-- `arguments` is a list of providers, one per input. `storm.provider("dict")` describes a value type; `storm.provider(record = PullObservation)` validates and normalizes a fact record using its `storm.record` constructor. Providers may allow multiple kinds or `nullable = True` where a host contract permits it.
+- `arguments` is a list of providers, one per input. `storm.provider("dict")` describes a value type; `storm.provider(record = PullObservation)` validates and normalizes a fact record using its `storm.record` constructor. Every declared result kind at every reachable compute node must fit the host contract. A union or `nullable = True` is valid only if the host accepts each alternative. A node can be reachable without being a host entrypoint; each declared entry also needs an explicit host invocation.
 - `storm.node(run, returns, next = [], handoffs = {})` computes a typed result. A node may return one of its declared successor functions instead. `storm.select(argument, cases)` chooses a node by a string input, such as the review phase. `entry` defaults to `"run"`; `entries` may expose additional starts for the host, such as observing Git state separately from offering work.
 - `storm.effect(name)` names a registered plugin operation. A compute node's `handoffs` map describes which outcomes can request it. Evaluating a decision never invokes an effect: the host must accept the request, supply the effect inputs, and hold the operation's grant, lease and filesystem permissions. The protected landing graph emits only a request, not a credential or an executable merge.
 - The stock follow rule in `defs/supervision.star` selects a graph node by phase. Effectful phases return a result and an ordered set of requested actions, resolved against that node's handoffs before the bound watch acts. The journal records the selected bindings and pinned graph path; shadow replay compares the requests without running them. The working-branch merge handoff does not grant protected landing authority.
-- The bundle builder follows declared edges from the applied target and rejects undeclared nodes, cycles, dead nodes and unregistered effects. Reachability is conservative where a Starlark function decides the branch; known selector inputs can narrow the analysis. It neither fetches facts nor grants permissions.
+- The authoring gate checks graph declarations, uninstantiated policy defaults, unattached target instances, and staged and applied deployments. It rejects invalid providers, cycles, unreachable nodes and selector branches, ambiguous successors, unsupported host calls and handoffs, and duplicate webhook paths. It never runs compute nodes or grants access. Conservative reachability treats every compute node as a potential settlement.
+- Staged declarations are checked but not installed. A fresh build pins its authoring inputs separately from its runtime modules, deployments and secret inventory. `firestorm-bundle apply` re-evaluates those frozen inputs with the current DSL and verifies the resulting deployment before checking credentials or writing active pointers. A digest verifies identity, not admission; rebuild a prebuilt artifact that lacks current authoring inputs.
+- `storm.function`, `storm.machine`, `storm.machine_ref`, and `storm.action` are not current authoring APIs. Saved bundles and chart definitions still decode and replay from their own recorded layers. The gate does not rewrite old pins or revalidate historical receipts.
 - Set `decision = True` for a `step.*` decision with the same traced results and observation records as saved charts.
-- The stock mend turn (`defs/mend_turn.star`) exposes `scope`, `after_ci_rerun`, `execute_follow_up`, and `follow_up_result`. Its handoffs describe the work the watch may request; live dispatch still checks the observed pull and head, holds, and CI reservations. Shadow replay validates those same declarations against recorded observations and never executes them. Typed mend pins must expose all three execution entries. Saved machine pins keep their own decisions and use the historical execution policy only for missing continuation entries.
+- The stock mend turn (`defs/mend_turn.star`) exposes `scope`, `after_ci_rerun`, `execute_follow_up`, and `follow_up_result`. Its handoffs describe the work the watch may request; live dispatch still checks the observed pull and head, holds, and CI reservations. Shadow replay validates those same declarations against recorded observations and never executes them. Fresh graph references must target a slot with a current host contract. Old value-only supervision overrides (`release_orphan_hold`, `merge_phase`, and `conflict_phase`) are replay-only; compose those changes through `follow` and its declared handoffs. Typed mend pins must expose all three execution entries. Saved machine pins keep their own decisions and use the historical execution policy only for missing continuation entries.
 - `watchdog_minion` pins score, priority-stall, cooldown, wake and severity separately. A typed wake that returns fresh causes for a configured auditor must declare an `audit` handoff to `spawn_actor` on its final node. This is only a request: sample and finding receipts, durable handoff queuing, and auditor admission remain host-owned. Saved function slots keep their positional arguments, and each omitted slot uses its installed graph.
 
 ### Durable timer graphs
 
-For a standing target triggered by `source.timer(name, every, payload, policy = "coalesce", max_catch_up = 10)`, omit `on` and bind the target's `implementation` to a `storm.graph_ref`. A timer graph takes two arguments: the timer event dictionary (`kind`, `source`, `key`, `observed_at`, `payload`, `manifest_id`) and the bound attribute dictionary. Return the JSON-compatible completion value directly through the final node's `returns` provider. The bundle rejects declared effects from any graph entry, and the timer runner gives the graph no actor, publication, or other host capabilities.
+For a standing target triggered by `source.timer(name, every, payload, policy = "coalesce", max_catch_up = 10)`, omit `on` and bind the target's `implementation` to a `storm.graph_ref`. A timer graph takes two arguments: the timer event dictionary (`kind`, `source`, `key`, `observed_at`, `payload`, `manifest_id`) and the bound attribute dictionary. Return the JSON-compatible completion value directly through the final node's `returns` provider. The timer runner invokes only the default entry and gives the graph no effect authority; current authoring rejects alternate entries and handoffs.
 
 Timer receipts and the schedule checkpoint commit together. If evaluation or result serialization fails, the batch does not advance the checkpoint. Existing `storm.function` timer implementations still replay from their pinned bundles.
 The installed consultation rule (`defs/consultation.star`) selects by stored state and event. An outcome is the next state for a **later** call, so each evaluation is acyclic even when the lifecycle can revisit a state. Inter-call reachability follows those same declared outcomes without running policy functions. The rule declares no effects; the host still authorizes events and owns database transactions and delivery.
 
-## Trampolined state machines (`storm.machine`, `storm.record`, `step.*`)
+## Saved machine pins (`storm.machine`)
 
 Historical machine pins can use ordinary Starlark state functions without explicit edge tables:
 
@@ -131,6 +127,8 @@ Historical machine pins can use ordinary Starlark state functions without explic
   - `step.done(turn = "director", reason = "", **extra)` / `step.terminal()` — terminal completion.
   - `step.escalate(reason, turn = "director", **extra)` — escalate to the director.
   - `step.out_of_scope(reason)` / `step.reject(event)` — exclude out-of-scope items or reject invalid events.
+
+A historical definition might contain the following (new policies use the graph API above):
 
 ```python
 PullObservation = storm.record(head_age_seconds = 0)
@@ -147,7 +145,7 @@ def ready(pr, policy):
 quiet_turn = storm.machine(name = "quiet_turn", entry = quiet, args = [PullObservation, ReviewPolicy], decision = True)
 ```
 
-- Override a rule's decision slot via `decisions = {"slot": ref}`. Preserve the slot's input and output contract; an existing machine or function override can still supply that contract.
+- Override a current rule's decision slot via `decisions = {"slot": storm.graph_ref(...)}`. Preserve the slot's input and settlement contract.
 - `firestorm.statechart` abstractly interprets `storm.machine` ASTs to derive transition graphs, verify every path can settle, and render heat-shaded hotspot diagrams.
 - Turn decisions start from their entry state each sweep and record every visited state in `decision_chart_trace` alongside the pinned definition; persistent event-driven machines (such as `consultation`) advance from their stored state.
 - For protected landing charts (`defs/landing.star`), returning `step.classical(..., action = "squash", landing = squash_request(pr))` emits a request pinned to repo, PR, head, and base; the host independently validates grants and live state before executing. See [Watches: Protected landing](watches.md#protected-landing).

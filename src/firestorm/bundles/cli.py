@@ -22,7 +22,17 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.continuation_replay import replay_review_continuation
-from firestorm.bundles.manifest import BundleError, build_stormfile, check, install, op_read, read, read_env_file, write
+from firestorm.bundles.manifest import (
+    BundleError,
+    build_stormfile,
+    check,
+    install,
+    op_read,
+    read,
+    read_env_file,
+    validate_current,
+    write,
+)
 from firestorm.bundles.repair_replay import replay_repair_delivery
 from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, replay_stormfile
 from firestorm.projects import describe
@@ -106,8 +116,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "replay-repair-delivery":
             report = replay_repair_delivery(
-                args.instance, args.message_key, web_state=args.web_state,
-                revision=args.revision, reference=args.function,
+                args.instance,
+                args.message_key,
+                web_state=args.web_state,
+                revision=args.revision,
+                reference=args.function,
             )
             print(json.dumps(report, sort_keys=True))
             return 0
@@ -120,7 +133,9 @@ def main(argv: list[str] | None = None) -> int:
                 report = replay_bundle(read(args.stormfile), args.instance, since=args.since)
             else:
                 report = replay_stormfile(
-                    args.stormfile, args.instance, since=args.since,
+                    args.stormfile,
+                    args.instance,
+                    since=args.since,
                     **({"project": args.project, "web_state": args.web_state} if args.project is not None else {}),
                 )
             print(json.dumps(report, sort_keys=True))
@@ -136,11 +151,11 @@ def main(argv: list[str] | None = None) -> int:
                 write(bundle, args.out)
             print(bundle.manifest_id)
             return 0
-        bundle = (
-            read(args.source)
-            if (args.source / "manifest.json").is_file()
-            else build_stormfile(args.source, current_repo=_directory_repo(args.source))
-        )
+        if (args.source / "manifest.json").is_file():
+            bundle = read(args.source)
+            validate_current(bundle)
+        else:
+            bundle = build_stormfile(args.source, current_repo=_directory_repo(args.source))
         environ = {**os.environ, **(read_env_file(args.env_file) if args.env_file else {})}
         installed = install(
             bundle, args.instance, environ=environ, read_1password=None if args.skip_1password else op_read

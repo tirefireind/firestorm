@@ -7,12 +7,13 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from saved_fixture import build_saved_fixture
 from test_supervise import Rig
 from watch_rig import NOW, TRUNK, pull
 
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.execution import PinnedRules
-from firestorm.bundles.manifest import BundleError, build_stormfile, install
+from firestorm.bundles.manifest import BundleError, build_stormfile, digest, install
 from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.review_report import validate_report
 from firestorm.bundles.runtime import RuleError
@@ -58,7 +59,7 @@ def _bundle(
         options = ", ".join(filter(None, [options, 'reactor = storm.function(":reactor.star", "reactor")']))
     stormfile = tmp_path / "Stormfile"
     stormfile.write_text(_STORMFILE.format(target=target, options=options, model=model))
-    return build_stormfile(stormfile)
+    return (build_saved_fixture if reactor is not None or "storm.function(" in options else build_stormfile)(stormfile)
 
 
 def _setup_flow(tmp_path, **kwargs):
@@ -697,7 +698,8 @@ def test_review_runs_pin_the_model_used_to_launch_each_lens(tmp_path: Path) -> N
         ("aggregate", '"list"', '"dict"', "aggregate: run: missing route for 'aggregate'"),
         (None, '"dict"', '"dict"', r"offer: .*offer.*return provider.*list"),
         (None, '"list"', '"int"', r"aggregate: .*finish.*return provider.*dict"),
-        (None, '"list"', '["dict", "int"]', None),
+        (None, '"list"', '["dict", "int"]', r"aggregate: .*finish.*return provider.*dict"),
+        (None, '"list"', '"dict"', None),
     ],
 )
 def test_panel_workflow_routes_even_empty_offers_to_record_only_settlement(
@@ -707,7 +709,7 @@ def test_panel_workflow_routes_even_empty_offers_to_record_only_settlement(
     aggregate_kind: str,
     error: str | None,
 ) -> None:
-    (tmp_path / "panel.star").write_text(f"""
+    source = f"""
 def offer(phase, patch, roster, settled):
     return []
 
@@ -732,7 +734,8 @@ panel = storm.rule(name = "test_panel", arguments = [storm.provider(kind) for ki
         "record": storm.effect("post"),
     }},
 )
-""")
+"""
+    (tmp_path / "panel.star").write_text(source)
     options = 'workflow = storm.graph_ref(":panel.star", "panel"), '
     if error:
         with pytest.raises(BundleError, match=error):
@@ -744,8 +747,16 @@ panel = storm.rule(name = "test_panel", arguments = [storm.provider(kind) for ki
     plan = rule.plan({"change": {"patch": {}}}, {})
     assert plan["actors"] == {} and not plan["suspended"]
     assert plan["publications"] == [{"result": {}, "publish": False, "max_body_chars": 59000}]
+    # Earlier graph pins can still decode the broad provider; the runtime refuses its bad value.
+    saved = source.replace(
+        'storm.node(finish, storm.provider("dict")', 'storm.node(finish, storm.provider(["dict", "int"])'
+    )
+    bundle.layers[digest(saved)] = saved
+    bundle.manifest["modules"][":panel.star"] = digest(saved)
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    saved_rule = ReviewRule(bundle, target, PinnedRules(bundle), target["attr"]["workflow"])
     with pytest.raises(RuleError, match="aggregate must return a publication plan"):
-        rule.plan({"change": {"patch": {"wrong_payload": True}}}, {})
+        saved_rule.plan({"change": {"patch": {"wrong_payload": True}}}, {})
 
 
 @pytest.mark.parametrize(
@@ -835,7 +846,7 @@ storm.apply([storm.flowset(name = "reviews", flows = [target], triggers = [trigg
         # Simulate bundles saved before these authoring checks. The live runner
         # must still ignore dead branches and report malformed roster providers.
         with monkeypatch.context() as historical:
-            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            historical.setattr(f"{__name__}.build_stormfile", build_saved_fixture)
             bundle = build()
     else:
         bundle = build()
@@ -895,7 +906,7 @@ panel = storm.rule(name = "test_panel", arguments = panel_workflow.arguments, gr
             _bundle(tmp_path, target="review_minion", options=options)
         # Exercise a pin emitted before the authoring gate, not a current build.
         with monkeypatch.context() as historical:
-            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            historical.setattr(f"{__name__}.build_stormfile", build_saved_fixture)
             bundle = _bundle(tmp_path, target="review_minion", options=options)
     else:
         # An empty offer does not require spawn_actor; a nonempty offer still does.

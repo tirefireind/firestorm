@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from saved_fixture import build_saved_fixture, replay_saved_fixture
 from test_supervise import WORKING, Rig, _chat_journal, _opened, _saved_chat
 from watch_rig import NOW, TRUNK, pull, sha
 
@@ -174,8 +175,9 @@ def apply(
         assert text.count(PRIME_MOUNTS) == 1
         text = text.replace(PRIME_MOUNTS, "    mounts = [BOOK, CHIT],\n    actions = OWN,\n    allocation")
         (project / "Stormfile").write_text('load(":actions.star", "OWN")\n' + text)
+    historical = actions is not None or landing_source is not None or "storm.function(" in review_settings
     install(
-        build_stormfile(project / "Stormfile"),
+        (build_saved_fixture if historical else build_stormfile)(project / "Stormfile"),
         instance,
         environ=SECRETS,
         read_1password=lambda _: True,
@@ -346,7 +348,7 @@ catch_up = storm.machine(name = "catch_up", entry = assess, args = [Topic], deci
         source = source.replace('action = "rebase"', 'action = "follow"')
     if not phased:
         pin.write_text(source)
-    install(build_stormfile(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    install((build_stormfile if phased else build_saved_fixture)(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
     if not phased:
         pin.unlink()
     _register_applied_jobs(rig.web, tmp_path)
@@ -708,7 +710,7 @@ def assess(topic):
 
 catch_up_v2 = storm.machine(name = "catch_up_v2", entry = assess, decision = True)
 """)
-    install(build_stormfile(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    install(build_saved_fixture(path), tmp_path, environ=SECRETS, read_1password=lambda _: True)
     _register_applied_jobs(rig.web, tmp_path)
     job = rig.service.job_id
     commands.attach_minion(rig.web, job, "rebase", note="Allow safe topic rewrites", instance_root=tmp_path)
@@ -808,7 +810,7 @@ mend_turn = storm.machine(
         '    name = "cl-mend",',
         '    name = "cl-mend",\n    decisions = {"turn": storm.machine_ref(":legacy-mend.star", "mend_turn")},',
     ))
-    original = build_stormfile(path)
+    original = build_saved_fixture(path)
     install(original, tmp_path, environ=SECRETS, read_1password=lambda _: True)
     job = applied_job(rig.web, tmp_path, "cl-mend")
     watch = rig.make(job)
@@ -959,7 +961,10 @@ def test_post_rerun_dispatch_uses_the_observed_pull_and_head(tmp_path, scenario)
         '    name = "cl-mend",',
         '    name = "cl-mend",\n    decisions = {"turn": storm.graph_ref(":post-rerun.star", "mend_turn")},',
     ))
-    candidate = build_stormfile(path)
+    if scenario == "incomplete":
+        with pytest.raises(BundleError, match="not a graph entry: execute_follow_up"):
+            build_stormfile(path)
+    candidate = (build_saved_fixture if scenario == "incomplete" else build_stormfile)(path)
     if scenario != "wait":
         install(candidate, tmp_path, environ=SECRETS, read_1password=lambda _: True)
     if scenario == "incomplete":
@@ -1893,6 +1898,7 @@ def test_supervisor_and_review_watch_agree_on_carried_approvals(
     with monkeypatch.context() as build:
         if applied_before_upgrade:
             build.setattr(stormfile, "resolve_label", previous_label)
+            build.setattr(f"{__name__}.build_stormfile", build_saved_fixture)
         rig, watch = _merge_watch(tmp_path, panel=panel)
     rig.forgejo.login = "claude"
     prime = rig.start()
@@ -2491,7 +2497,7 @@ cl_review = review_minion(
     template = project / "reviewers" / "schema.md.j2"
     template.parent.mkdir()
     template.write_text("Review PR {{ pr }} at {{ head_sha }} for schema compatibility.")
-    install(build_stormfile(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    install(build_saved_fixture(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
     template.write_text("This resource changed after the bundle was built.")
     job = applied_job(rig.web, tmp_path, "cl-review")
     candidate = pull(31, head_repo="contact-light/source", base_repo="contact-light/source")
@@ -2697,7 +2703,7 @@ cl_review = review_minion(
     stormfile.write_text(
         text.replace('//projects/firestorm/defs:review.star", "review_workflow', ':invalid.star", "invalid')
     )
-    install(build_stormfile(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    install(build_saved_fixture(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
     candidate = replace(candidate, head_sha=invalid_head)
     rig.forgejo.pulls[candidate.number] = candidate
     tick(watch, 192)
@@ -2710,7 +2716,7 @@ cl_review = review_minion(
 
 
     (project / "invalid.star").write_text("def invalid(ctx): ctx.actions.done(ctx.item.number)\n")
-    corrected = build_stormfile(stormfile)
+    corrected = build_saved_fixture(stormfile)
     install(corrected, tmp_path, environ=SECRETS, read_1password=lambda _: True)
     update = asyncio.run(watch.run_once(now=NOW + timedelta(seconds=199)))
     assert update["sweep"]["reason"] == "bundle_changed"
@@ -2847,7 +2853,6 @@ def test_a_live_storm_binds_its_agents_from_the_applied_bundle_and_its_revisions
 
 @pytest.mark.parametrize("initially_open", [True, False])
 def test_live_review_scope_gate_is_recorded_and_replayed(tmp_path, initially_open):
-    from firestorm.bundles.replay import replay_stormfile
     from firestorm.statechart import StateChart
 
     source = """
@@ -2891,7 +2896,7 @@ rule = storm.rule(name = "gate-rule", attrs = {}, implementation = storm.functio
 """)
     stormfile = candidate / "Stormfile"
     stormfile.write_text('load(":rules.star", "rule")\napply([flowset(name = "shadow", flows = [rule(name = "watch")])])\n')
-    report = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    report = replay_saved_fixture(stormfile, tmp_path, since=NOW.isoformat())
     if initially_open:
         assert report["counts"]["newly_suppressed"] == 2 and report["unavailable"] == 0
         assert [row["phase"] for row in report["samples"]["newly_suppressed"]] == ["scope", "review_grant"]
@@ -2899,7 +2904,7 @@ rule = storm.rule(name = "gate-rule", attrs = {}, implementation = storm.functio
         assert report["counts"]["newly_dispatched"] == 0 and report["unavailable"] == 1
         assert "downstream" in report["unavailable_samples"][0]["reason"]
     (candidate / "policy.star").write_text(source.replace("GATE", opened if initially_open else closed))
-    report = replay_stormfile(stormfile, tmp_path, since=NOW.isoformat())
+    report = replay_saved_fixture(stormfile, tmp_path, since=NOW.isoformat())
     # A v1 candidate has only the original turn slot. Its strict input is
     # replayed; the host's supplemental v2 admissions are separate witnesses.
     slots = [json.loads(row.observation_json)["decision_slot"] for row in rows]
@@ -3112,13 +3117,12 @@ def test_a_storm_template_declares_its_own_actions_over_the_same_bindings(tmp_pa
     ]
 
 
-def test_an_action_no_dispatcher_could_load_is_refused_when_the_stormfile_is_built(tmp_path: Path) -> None:
-    with pytest.raises(BundleError, match="expected a module label and public Starlark symbol"):
-        apply(tmp_path / "instance", tmp_path, actions=OWN_ACTIONS.replace("retire_pull_impl", "_retire_pull_impl"))
-    with pytest.raises(BundleError, match="cl-prime: its action close_pull is one every prime already has"):
-        apply(
-            tmp_path / "instance", tmp_path, actions=OWN_ACTIONS.replace('name = "retire_pull"', 'name = "close_pull"')
-        )
+def test_current_stormfile_cannot_declare_coroutine_actions(tmp_path: Path) -> None:
+    # The saved harness can decode an action; current authoring has no constructor.
+    path = tmp_path / "Stormfile"
+    path.write_text("storm.action(None)\nstorm.apply([])\n")
+    with pytest.raises(BundleError, match="has no attribute `action`"):
+        build_stormfile(path)
 
 
 def test_a_live_storm_carries_out_its_own_actions_and_its_head_is_given_them(tmp_path: Path) -> None:
@@ -3247,7 +3251,7 @@ storm.apply([storm.flowset(name = "receipt-flows", flows = [target], triggers = 
 ])])
 """.replace("MODE", mode)
     )
-    bundle = build_stormfile(stormfile)
+    bundle = build_saved_fixture(stormfile)
     install(bundle, rig.runners.root, environ=SECRETS)
     _register_applied_jobs(rig.web, rig.runners.root)
     job = "pull-receipts"

@@ -350,7 +350,7 @@ def populated(instance):
         slot=0,
         now=now + timedelta(seconds=3),
         graph_revision=1,
-        persona_revision=1,
+        actor_profile_revision=1,
         actor={"model": "test"},
         prompt="secret prompt not in events",
     )
@@ -627,7 +627,7 @@ def test_follow_up_repair_freezes_the_dispatch_sweep(instance):
     dispatched_from = observe(dispatch_at, "Dispatch observation")
     watch.mends.start_case(activation_id="follow-up", watch_id=JOB, span=3, label="Flake", branch="repair",
                            trunk_sha="trunk", attempt=1, slot=0, now=dispatch_at, kind="follow_up", pr=12,
-                           head_sha="head", graph_revision=1, persona_revision=1, actor={}, prompt="")
+                           head_sha="head", graph_revision=1, actor_profile_revision=1, actor={}, prompt="")
     observe(now + timedelta(seconds=2), "Observation after dispatch")
     [repair] = [row for row in events(job_id=JOB) if row["source"] == "repair_dispatch"]
     assert [t["id"] for t in repair["triggers"]] == [f"trigger:{dispatched_from}"]

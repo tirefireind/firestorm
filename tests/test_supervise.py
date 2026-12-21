@@ -31,6 +31,7 @@ from firestorm.bundles.replay import replay_bundle
 from firestorm.bundles.runtime import RuleRuntime
 from firestorm.driver.main import _config
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins import agent
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, parse_pull
 from firestorm.plugins.git import CheckoutError, GitRebase, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
@@ -246,6 +247,28 @@ def test_new_prime_defaults_to_plan_without_overwriting_tattle_config(tmp_path: 
     config.write_text('{"default": "custom", "staleHours": 12}')
     assert rig.service.ledger_home() == config.parent
     assert json.loads(config.read_text()) == {"default": "custom", "staleHours": 12}
+
+
+def test_coordinator_creation_snapshots_installed_policy(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    original = rig.web.storm_configuration("sv-netauth")
+    creation = agent._HOST["coordinator_creation"]
+    monkeypatch.setitem(creation["options"], "slots", 5)
+    monkeypatch.setitem(creation["actors"]["supervisor"], "tool_timeouts", {"default": 90})
+
+    job = commands.create_agent(rig.web, mode="investigate", task="Inspect the checkout.")["job_id"]
+    new = rig.web.conversation_configuration(job)
+    assert new["options"]["slots"] == 5
+    assert new["defaults"]["actors"]["supervisor"]["tool_timeouts"] == {"default": 90}
+
+    # A dispatcher starting after the policy change still binds the saved options and actor snapshot.
+    restarted = rig.make("sv-netauth")
+    restarted.web_store = Store(rig.web.path, migrate=False)
+    with closing(restarted.web_store.db):
+        assert restarted.refresh(NOW) is None
+    assert restarted.bound.config.slots == original["options"]["slots"] == 4
+    assert restarted.bound.actors == original["defaults"]["actors"]
+    assert restarted.bound.template_sources == original["defaults"]["templates"]
 
 
 def test_the_head_starts_on_its_goal_and_is_woken_never_nudged(tmp_path: Path):

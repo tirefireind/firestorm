@@ -721,7 +721,7 @@ def test_clean_head_survives_sibling_merge_with_review_and_ci(tmp_path: Path, mo
     store.start_case(
         activation_id="original-review", watch_id=config.id, pr=rig.pr.number, head_sha=rig.head,
         base_ref=BASE, base_sha=rig.fork, attempt=1, slot=1, now=NOW, graph_revision=1,
-        persona_revision=1, actor={}, prompt="Review the original head.",
+        actor_profile_revision=1, actor={}, prompt="Review the original head.",
     )
 
     def approve() -> None:

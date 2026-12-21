@@ -447,7 +447,7 @@ class WatchStore:
         slot: int,
         now: datetime,
         graph_revision: int,
-        persona_revision: int,
+        actor_profile_revision: int,
         actor: dict[str, Any],
         prompt: str,
         future: tuple[str, str, str] | None = None,
@@ -479,7 +479,7 @@ class WatchStore:
             self.q.insert_packet(
                 activation_id=activation_id,
                 graph_revision=graph_revision,
-                persona_revision=persona_revision,
+                actor_profile_revision=actor_profile_revision,
                 actor=json.dumps(actor, sort_keys=True),
                 prompt=prompt,
             )
@@ -890,7 +890,7 @@ class MendCases:
         slot: int,
         now: datetime,
         graph_revision: int,
-        persona_revision: int,
+        actor_profile_revision: int,
         actor: dict[str, Any],
         prompt: str,
         kind: str = "repair",
@@ -926,7 +926,7 @@ class MendCases:
             self.q.insert_packet(
                 activation_id=activation_id,
                 graph_revision=graph_revision,
-                persona_revision=persona_revision,
+                actor_profile_revision=actor_profile_revision,
                 actor=json.dumps(actor, sort_keys=True),
                 prompt=prompt,
             )
