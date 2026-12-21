@@ -29,7 +29,7 @@ from firestorm.bundles.personas import (
 )
 from firestorm.bundles.repair import RepairPolicy, delivery_intent, pickup_intent
 from firestorm.bundles.repair import step as repair_step
-from firestorm.bundles.review_report import validate_report
+from firestorm.bundles.review_report import FRAGMENT_REPORT_VERSION, validate_report
 from firestorm.chat_models import validate_chat_model
 from firestorm.connections import read_only, writable
 from firestorm.consultation import advance_consultation
@@ -612,8 +612,9 @@ class Store:
         report: dict[str, Any] | None = None,
         expected_passes: int | None = None,
         refinement: Refinement | None = None,
+        expected_report_version: int | None = None,
     ) -> dict[str, Any]:
-        """Keep a critic's one publishable verdict for its assigned head; drafts stay private."""
+        """Keep one result for its assigned head. Only the host can select a versioned report contract."""
         if not isinstance(command_id, str) or not 1 <= len(command_id) <= 128:
             raise ValueError("review needs a bounded command ID")
         if verdict not in {"approve", "request_changes", "no_verdict"}:
@@ -652,6 +653,17 @@ class Store:
             if "acceptance_verdict" in report and verdict != "no_verdict":
                 raise ValueError("acceptance reports must use the panel's neutral transport verdict (no_verdict)")
             payload["report"] = report
+
+        # No current launcher passes an explicit version. The future v2 consumer
+        # must select it from the pinned assignment, never from the request body.
+        fragments = report is not None and report.get("schema_version") == FRAGMENT_REPORT_VERSION
+        if expected_report_version is None:
+            if fragments:
+                raise ValueError("v2 review reports are not enabled for this assignment")
+        elif expected_report_version != FRAGMENT_REPORT_VERSION:
+            raise ValueError("unknown assigned review report version")
+        elif not fragments or verdict != "no_verdict":
+            raise ValueError("this assignment requires a v2 observation report with no verdict")
 
         def payload_hash(fields: dict[str, Any]) -> str:
             return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

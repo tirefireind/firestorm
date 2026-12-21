@@ -53,6 +53,78 @@ const acceptanceReports = Object.entries({
 	},
 }));
 
+// The bridge validates the v2 observation contract in bundles/review_report.py.
+const fragmentText = (description: string, maxLength = 1200) => ({
+	...stringField(description), minLength: 1, maxLength, pattern: "\\S",
+});
+const fragmentPath = fragmentText("Canonical repository-relative file path", 1024);
+const fragmentLine = { type: "integer", minimum: 1, maximum: 2 ** 31 - 1 };
+const fragmentReport = {
+	type: "object",
+	description: "V2 observations only. The workflow supplies actor identity and decides policy.",
+	additionalProperties: false,
+	required: ["schema_version", "findings"],
+	properties: {
+		schema_version: { type: "integer", enum: [2] },
+		summary: fragmentText("One sentence describing the observation pass", 600),
+		checks: { type: "array", maxItems: 24, items: fragmentText("Check performed and its result") },
+		limitations: { type: "array", maxItems: 24, items: fragmentText("Evidence missing or scope not reviewed") },
+		findings: {
+			type: "array",
+			maxItems: 24,
+			items: {
+				type: "object",
+				additionalProperties: false,
+				required: ["location", "classification", "title", "claim", "evidence"],
+				properties: {
+					location: {
+						type: "object",
+						additionalProperties: false,
+						required: ["path", "start_line", "end_line"],
+						properties: {
+							path: fragmentPath,
+							start_line: fragmentLine,
+							end_line: { ...fragmentLine, description: "Inclusive end line, at or after start_line" },
+							symbol: fragmentText("Optional relevant code symbol", 200),
+							related_paths: { type: "array", maxItems: 24, items: fragmentPath },
+						},
+					},
+					classification: {
+						type: "object",
+						additionalProperties: false,
+						required: ["category", "fault_steps", "evidence_kind", "raw_severity"],
+						properties: {
+							category: { type: "string", enum: [
+								"bug_or_contract", "security_or_trust", "convergence_or_lifecycle",
+								"race_or_failure_edge", "build_ci_or_config", "test_integrity",
+								"test_coverage_gap", "requirement_drift", "style_or_maintainability",
+							] },
+							fault_steps: { type: "integer", enum: [1, 2, 3], description: "Number of fault steps in the failure chain" },
+							evidence_kind: { type: "string", enum: ["executed_check", "code_trace", "speculative"] },
+							raw_severity: { type: "string", enum: ["P0", "P1", "P2", "P3"], description: "Observed impact, not a policy or blocking decision" },
+						},
+					},
+					title: fragmentText("One-line description of the defect", 200),
+					claim: fragmentText("What fails and why"),
+					evidence: fragmentText("Concrete check result or code reasoning that supports the claim"),
+					suggestion: fragmentText("Optional correction or a passing behavior to demonstrate"),
+					acceptance: {
+						type: "object",
+						description: "Optional requirement_drift detail; omit for other categories",
+						additionalProperties: false,
+						required: ["required", "actual", "acceptance_condition"],
+						properties: {
+							required: fragmentText("What the original assignment required"),
+							actual: fragmentText("What the delivery actually does"),
+							acceptance_condition: fragmentText("What a passing delivery must demonstrate"),
+						},
+					},
+				},
+			},
+		},
+	},
+};
+
 // firestorm_supervise is built from the actions Firestorm declares in Starlark (bundles/prime_actions.star),
 // compiled to pi/actions.json. Where a job's Stormfile adds actions of its own, its runner hands the tool the
 // job's whole manifest in FIRESTORM_ACTIONS_MANIFEST: the text, never a path the sandbox might not show it.
@@ -322,23 +394,32 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
+	// Only a host-selected v2 assignment advertises observations. Pinned and
+	// standalone reviewers without that opt-in keep their original tool contract.
+	const fragmentReview = process.env.FIRESTORM_REVIEW_REPORT_VERSION === "2";
 	pi.registerTool({
 		name: "firestorm_submit_review",
 		label: "Submit pull request review",
-		description: "Submit the result for the assigned pull request head. Supply report for a structured reviewer assignment, or verdict, body, summary and checks for a standalone verdict.",
-		promptSnippet: "Submit a report or verdict for the assigned head; stop when recorded, or follow any requested refinement and resubmit",
+		description: fragmentReview
+			? "Submit a v2 observation report for the assigned pull request head."
+			: "Submit the result for the assigned pull request head. Supply report for a structured reviewer assignment, or verdict, body, summary and checks for a standalone verdict.",
+		promptSnippet: fragmentReview
+			? "Submit a v2 observation report for the assigned head; stop when recorded"
+			: "Submit a report or verdict for the assigned head; stop when recorded, or follow any requested refinement and resubmit",
 		parameters: {
 			type: "object",
 			properties: {
 				pr: { type: "integer", minimum: 1, description: "Pull request number in the review packet" },
 				head_sha: stringField("Exact full head commit ID in the review packet"),
-				verdict: { type: "string", enum: ["approve", "request_changes", "no_verdict"] },
-				body: stringField("Review body in Markdown exactly as it should appear on the pull request; for no_verdict, what prevented a verdict"),
-				summary: stringField("One sentence for the operator's status table"),
-				checks: stringList("Commands you ran yourself and their results, at most 24"),
-				ci_unrelated: stringList("Test labels failing in CI at this head that you found nothing tying to this change. Informational: it excuses nothing and is shown to the director as a possible gap in automated forgiveness"),
-				max_severity: { type: "string", enum: ["none", "P2", "P1", "P0"], description: "Highest defect severity established at this head (only P0 and P1 justify request_changes)" },
-				report: { anyOf: [{
+				...(fragmentReview ? {} : {
+					verdict: { type: "string", enum: ["approve", "request_changes", "no_verdict"] },
+					body: stringField("Review body in Markdown exactly as it should appear on the pull request; for no_verdict, what prevented a verdict"),
+					summary: stringField("One sentence for the operator's status table"),
+					checks: stringList("Commands you ran yourself and their results, at most 24"),
+					ci_unrelated: stringList("Test labels failing in CI at this head that you found nothing tying to this change. Informational: it excuses nothing and is shown to the director as a possible gap in automated forgiveness"),
+					max_severity: { type: "string", enum: ["none", "P2", "P1", "P0"], description: "Highest defect severity established at this head (only P0 and P1 justify request_changes)" },
+				}),
+				report: fragmentReview ? fragmentReport : { anyOf: [{
 					type: "object",
 					additionalProperties: false,
 					required: ["schema_version", "findings"],
@@ -395,7 +476,7 @@ export default function (pi: ExtensionAPI) {
 					},
 				}, ...acceptanceReports] },
 			},
-			required: ["pr", "head_sha"],
+			required: fragmentReview ? ["pr", "head_sha", "report"] : ["pr", "head_sha"],
 			additionalProperties: false,
 		},
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },

@@ -43,6 +43,85 @@ _SCHEMA = Draft202012Validator(
 )
 
 
+# V2 describes the actor's observations, not the persisted fragment document.
+# The workflow supplies identity, canonical text, and scoring policy separately.
+FRAGMENT_REPORT_VERSION = 2
+_FRAGMENT_TEXT = {**_TEXT, "pattern": r"\S"}
+_FRAGMENT_PATH = {**_FRAGMENT_TEXT, "maxLength": 1024}
+_FRAGMENT_LINE = {**_LINE, "maximum": 2**31 - 1}
+_FRAGMENT_SCHEMA = Draft202012Validator(
+    {
+        "type": "object",
+        "required": ["schema_version", "findings"],
+        "additionalProperties": False,
+        "properties": {
+            "schema_version": {"const": FRAGMENT_REPORT_VERSION},
+            "summary": {**_FRAGMENT_TEXT, "maxLength": 600},
+            "checks": {**_NOTES, "items": _FRAGMENT_TEXT},
+            "limitations": {**_NOTES, "items": _FRAGMENT_TEXT},
+            "findings": {
+                "type": "array",
+                "maxItems": 24,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["location", "classification", "title", "claim", "evidence"],
+                    "properties": {
+                        "location": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["path", "start_line", "end_line"],
+                            "properties": {
+                                "path": _FRAGMENT_PATH,
+                                "start_line": _FRAGMENT_LINE,
+                                "end_line": _FRAGMENT_LINE,
+                                "symbol": {**_FRAGMENT_TEXT, "maxLength": 200},
+                                "related_paths": {"type": "array", "maxItems": 24, "items": _FRAGMENT_PATH},
+                            },
+                        },
+                        "classification": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["category", "fault_steps", "evidence_kind", "raw_severity"],
+                            "properties": {
+                                "category": {
+                                    "enum": [
+                                        "bug_or_contract",
+                                        "security_or_trust",
+                                        "convergence_or_lifecycle",
+                                        "race_or_failure_edge",
+                                        "build_ci_or_config",
+                                        "test_integrity",
+                                        "test_coverage_gap",
+                                        "requirement_drift",
+                                        "style_or_maintainability",
+                                    ],
+                                },
+                                "fault_steps": {"enum": [1, 2, 3]},
+                                "evidence_kind": {"enum": ["executed_check", "code_trace", "speculative"]},
+                                "raw_severity": {"enum": ["P0", "P1", "P2", "P3"]},
+                            },
+                        },
+                        "title": {**_FRAGMENT_TEXT, "maxLength": 200},
+                        "claim": _FRAGMENT_TEXT,
+                        "evidence": _FRAGMENT_TEXT,
+                        "suggestion": _FRAGMENT_TEXT,
+                        "acceptance": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["required", "actual", "acceptance_condition"],
+                            "properties": {
+                                field: _FRAGMENT_TEXT for field in ("required", "actual", "acceptance_condition")
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+)
+
+
 _LENS_SCHEMA = Draft202012Validator(
     {
         "type": "object",
@@ -142,7 +221,32 @@ def _check_path(file: str) -> None:
         raise ValueError("review findings must name repository-relative paths")
 
 
+def _validate_fragment_report(report: dict[str, Any]) -> dict[str, Any]:
+    _validate(_FRAGMENT_SCHEMA, report)
+    if type(report["schema_version"]) is not int:
+        raise ValueError("review report schema_version must be an integer")
+    for finding in report["findings"]:
+        location = finding["location"]
+        for path in (location["path"], *location.get("related_paths", [])):
+            _check_path(path)
+            if PurePosixPath(path).as_posix() != path or "\\" in path or "\x7f" in path:
+                raise ValueError("review finding locations must use canonical repository-relative paths")
+        start, end = location["start_line"], location["end_line"]
+        if type(start) is not int or type(end) is not int:
+            raise ValueError("review finding location lines must be integers")
+        if end < start:
+            raise ValueError("review finding ends before its start line")
+        classification = finding["classification"]
+        if type(classification["fault_steps"]) is not int:
+            raise ValueError("review finding fault_steps must be an integer")
+        if "acceptance" in finding and classification["category"] != "requirement_drift":
+            raise ValueError("review finding acceptance detail requires category requirement_drift")
+    return report
+
+
 def validate_report(report: Any) -> dict[str, Any]:
+    if isinstance(report, dict) and report.get("schema_version") == FRAGMENT_REPORT_VERSION:
+        return _validate_fragment_report(report)
     if isinstance(report, dict) and "acceptance_verdict" in report:
         return validate_acceptance_report(report)
     if isinstance(report, dict) and "lens" in report:

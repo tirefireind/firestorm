@@ -2,7 +2,9 @@
 import { readFileSync } from "node:fs";
 import extension from "../src/index.ts";
 
-const { activationId, params } = JSON.parse(readFileSync(0, "utf8"));
+const { activationId, params, reportVersion } = JSON.parse(readFileSync(0, "utf8"));
+if (reportVersion === undefined) delete process.env.FIRESTORM_REVIEW_REPORT_VERSION;
+else process.env.FIRESTORM_REVIEW_REPORT_VERSION = String(reportVersion);
 process.env.FIRESTORM_ACTIVATION_ID = activationId;
 process.env.FIRESTORM_ACTIVATION_TOKEN = "test-token";
 process.env.FIRESTORM_BRIDGE_URL = "http://bridge.invalid";
