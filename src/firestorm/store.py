@@ -5699,17 +5699,7 @@ class Store:
         if len(workflow.sources) != 1:
             raise ValueError("a watched job declares exactly one source")
         [(name, source)] = workflow.sources.items()
-        defaults = {
-            "templates": {
-                session_class: profile.template_source for session_class, profile in workflow.actor_profiles.items()
-            },
-            "inputs": workflow.inputs,
-            "actors": {
-                session_class: {**profile.config, "tool_timeouts": workflow.tool_timeouts.get(session_class, {})}
-                for session_class, profile in workflow.actor_profiles.items()
-            },
-        }
-        return name, source, defaults
+        return name, source, dict(workflow.actor_defaults())
 
     def revise_storm_configuration(
         self, job_id: str, *, expected_revision: int, options: dict[str, Any], note: str
@@ -5827,7 +5817,7 @@ class Store:
     ) -> int:
         probe = SavedGraph()
         probe.load(source=source)
-        if not isinstance(actor_refs, dict) or set(actor_refs) != set(probe.actor_profiles):
+        if not isinstance(actor_refs, dict) or set(actor_refs) != set(probe.actors):
             raise ValueError("graph needs one versioned pointer per persona")
         actors = self._resolve_actor_refs(job_id, actor_refs)
         workflow = SavedGraph()

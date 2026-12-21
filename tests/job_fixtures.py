@@ -214,7 +214,8 @@ def seed_graph_job(
         if store.job(job_id):
             raise ValueError(f"there is already a job {job_id}")
         tx.upsert_job(id=job_id, title=title, tracker=tracker, dispatch_managed=int(dispatch_managed))
-        for session_class, profile in workflow.actor_profiles.items():
+        for session_class, actor in sorted(workflow.actors.items()):
+            profile = actor.profile
             tx.insert_actor_bundle(
                 job_id=job_id,
                 role=session_class,
@@ -227,7 +228,7 @@ def seed_graph_job(
             job_id=job_id,
             revision=1,
             source=source,
-            actor_refs=json.dumps(dict.fromkeys(workflow.actor_profiles, 1), sort_keys=True),
+            actor_refs=json.dumps(dict.fromkeys(workflow.actors, 1), sort_keys=True),
             note="Baseline",
         )
         if len(workflow.sources) == 1:
@@ -240,7 +241,7 @@ def seed_graph_job(
         job_id,
         expected_revision=1,
         source=configured_source,
-        actor_refs=dict.fromkeys(workflow.actor_profiles, 1),
+        actor_refs=dict.fromkeys(workflow.actors, 1),
         note=note or "configured",
     )["graph_revision"]
 
