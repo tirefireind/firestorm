@@ -17,13 +17,14 @@ import jinja2
 
 from firestorm.bundles.binding import actor_settings, apply_param_values
 from firestorm.bundles.execution import PinnedRules
-from firestorm.bundles.manifest import Bundle, BundleError, read_pin
+from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR, Bundle, BundleError, read_pin
 from firestorm.bundles.prompt_fragments import packaged_fragments
 from firestorm.bundles.review_report import ACCEPTANCE_ACTOR, validate_acceptance_report
 from firestorm.bundles.runtime import RuleError, actor_requests, is_graph, record
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
 from firestorm.pr_events import revision
+from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, review_roster
 from firestorm.watch.review_publication import PublicationPolicy, compatibility_policy
 from firestorm.watch.review_publication import bind as bind_publication
 from firestorm.watch.review_snapshot import base_advance_matches, reviewed_patch_changed, workflow_publication_id
@@ -120,7 +121,7 @@ class ReviewRule:
         return isinstance(self.implementation, str)
 
     def replay_attrs(self) -> dict[str, Any]:
-        return (self.attrs.get("workflow_options") or {}) if self.legacy_options else self.attrs
+        return (self.attrs.get(REVIEW_ROSTER_ATTR) or {}) if self.legacy_options else self.attrs
 
     def plan(self, event: dict[str, Any], settled: dict[str, Any]) -> dict[str, Any]:
         ref = self.implementation
@@ -129,9 +130,8 @@ class ReviewRule:
 
         # The roster and patch come from the admission pin. The host, not the graph,
         # owns the durable wait and only supplies results for the offered futures.
-        roster = self.attrs.get("workflow_options") or record(reviewers=[])
-        args = (event["change"]["patch"], roster)
-        offered, path = self.rules.native.evaluate(ref, "offer", *args, {})
+        args = (event["change"]["patch"], review_roster(self.attrs))
+        offered, path = self.rules.native.evaluate(ref, OFFER_PHASE, *args, {})
         if not isinstance(offered, list):
             raise RuleError("a pull workflow offer must return a list of actor requests")
         actors = {}
@@ -160,7 +160,9 @@ class ReviewRule:
             "suspended": bool(actors.keys() - settled.keys()),
         }
         if not plan["suspended"]:
-            publication, path = self.rules.native.evaluate(ref, "aggregate", *args, {key: settled[key] for key in actors})
+            publication, path = self.rules.native.evaluate(
+                ref, AGGREGATE_PHASE, *args, {key: settled[key] for key in actors}
+            )
             # This binds even record-only settlement to the publication runner; it grants no forge write.
             fields = effect_inputs(path[-1], "post")
             if (

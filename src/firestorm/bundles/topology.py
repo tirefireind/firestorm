@@ -208,12 +208,11 @@ def graph_problems(bundle: Bundle, *, invalid_triggers: set[str]) -> Iterator[st
     for target in analyze_bundle(bundle).targets.values():
         adapter = target.declaration.get("adapter")
         trigger_valid = target.deployment not in invalid_triggers
-        review = adapter == "review" or (
-            adapter is None
-            and trigger_valid
-            and target.declaration.get("implementation") is not None
-            and any(trigger["source"]["kind"] == ForgejoPulls.kind for trigger in target.triggers)
+        sources = {trigger["source"]["kind"] for trigger in target.triggers} if trigger_valid else set()
+        pull_implementation = (
+            adapter is None and target.declaration.get("implementation") is not None and ForgejoPulls.kind in sources
         )
+        review = adapter == "review" or pull_implementation
         for slot in target.slots:
             if slot.kind != "graph_ref":
                 continue
@@ -222,14 +221,17 @@ def graph_problems(bundle: Bundle, *, invalid_triggers: set[str]) -> Iterator[st
                 yield f"{context}: {slot.unknown}"
             elif slot.path == ("implementation",) and trigger_valid:
                 try:
-                    sources = {trigger["source"]["kind"] for trigger in target.triggers}
                     if TimerSource.kind in sources:
                         check_timer_graph(slot.graph)
                     elif WEBHOOK_SOURCE_KIND in sources:
                         check_webhook_graph(slot.graph)
+                    elif pull_implementation:
+                        if target.declaration["attr"].get("workflow"):
+                            raise ValueError("a pull graph implementation cannot also bind attr.workflow")
+                        check_review_slot(target.declaration, slot.path, slot.graph, rules)
                     else:
-                        raise ValueError("a graph implementation requires source.webhook or source.timer")
-                except (ValueError, PermissionError) as exc:
+                        raise ValueError("a graph implementation requires source.forgejo_pulls, source.webhook or source.timer")
+                except (ValueError, PermissionError, StarlarkError) as exc:
                     yield f"{context}: {exc}"
             elif review and slot.path != ("implementation",):
                 try:

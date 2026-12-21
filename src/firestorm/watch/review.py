@@ -54,6 +54,7 @@ from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
 from firestorm.watch.owner_ci_wake import compatibility_policy as compatibility_owner_ci_wake
 from firestorm.watch.policy import (
     Decision,
+    TurnObserver,
     admit_offer,
     decide,
     hold,
@@ -317,7 +318,9 @@ class Reviewing(ReplayObservations):
         )
 
     @staticmethod
-    def _capture_selection_turn(receipts: list[dict], phase: str, trace: DecisionTrace) -> None:
+    def _capture_selection_turn(
+        receipts: list[dict], phase: str, trace: DecisionTrace, _slot: str | None = None, /,
+    ) -> None:
         if trace.observation_json is not None:
             receipts.append({"phase": phase, "decision": json.loads(trace.observation_json)})
 
@@ -328,21 +331,16 @@ class Reviewing(ReplayObservations):
         phase: str,
         *,
         selection_turns: list[dict] | None = None,
-    ) -> Callable[[DecisionTrace], None]:
+    ) -> TurnObserver:
         target = self.service.bound.target or {}
-        chart = self.service.bound.turn_chart
         manifest_id = getattr(self.service.bound, "manifest_id", None)
 
-        def record(trace: DecisionTrace) -> None:
+        def record(trace: DecisionTrace, slot: str | None = None, /) -> None:
             if selection_turns is not None:
                 self._capture_selection_turn(selection_turns, phase, trace)
-            slot = (
-                SWEEP
-                if phase in {"review_sweep", "review_sweep_grant", "review_select"}
-                else self._turn_slot(phase)
+            slot = slot or (
+                SWEEP if phase in {"review_sweep", "review_sweep_grant", "review_select"} else self._turn_slot(phase)
             )
-            if slot != SWEEP and chart and chart.arity != 3 and trace.digest != chart.digest:
-                slot = "turn_compat"
             self.cases.record_decision(
                 self.config.id,
                 f"pr:{pr.number}" if pr else "review:queue",
@@ -681,7 +679,7 @@ class Reviewing(ReplayObservations):
                     "turn": decision.turn,
                     "reason": decision.reason,
                     "trace": None if gate is not None else decision.trace,
-                    "decision_slot": self._turn_slot("turn"),
+                    "decision_slot": decision.slot or self._turn_slot("turn"),
                     "invoked_from": (getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
                     "target_scope": target_scope(getattr(self.service.bound, "target", None)),
                 }
@@ -922,7 +920,7 @@ class Reviewing(ReplayObservations):
                 if status is None or status in (408, 429) or 500 <= status < 600:
                     bound = self.service.bound
                     self._turn_trace(current or pr, now, "review_offer_grant")(
-                        unavailable_offer_trace(
+                        *unavailable_offer_trace(
                             getattr(bound, "turn_offer_chart", None) or bound.turn_chart,
                             missing, getattr(bound, "turn_compat_chart", None),
                         )

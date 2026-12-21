@@ -745,6 +745,124 @@ panel = storm.rule(name = "test_panel", arguments = [storm.provider(kind) for ki
         rule.plan({"change": {"patch": {"wrong_payload": True}}}, {})
 
 
+@pytest.mark.parametrize(
+    ("binding", "variant", "error"),
+    [
+        ("implementation", "default", None),
+        ("implementation", "compat", None),
+        ("implementation", "offer", "offer: run: missing route for 'offer'"),
+        ("implementation", "aggregate", "aggregate: run: missing route for 'aggregate'"),
+        ("implementation", "dead", "finalize: no review workflow host invocation"),
+        ("implementation", "alias", "run: no review workflow host invocation for 'finalize'"),
+        ("implementation", "string", r"workflow_options must resolve to a struct"),
+        ("implementation", "empty", None),
+        ("implementation", "tunable", "workflow_options cannot be a scalar tunable"),
+        ("attr.workflow", "struct", None),
+        ("attr.workflow", "dead", "finalize: no review workflow host invocation"),
+        ("attr.workflow", "alias", "run: no review workflow host invocation for 'finalize'"),
+    ],
+)
+def test_native_pull_workflow_uses_only_host_phases_and_a_struct_roster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str, variant: str, error: str | None
+) -> None:
+    (tmp_path / "workflow.star").write_text(f"""
+def offer(phase, patch, roster, results):
+    return []
+
+def aggregate(phase, patch, roster, results):
+    summary = roster.reviewers[0].name if roster.reviewers else "standalone settled"
+    return {{"result": {{"verdict": "no_verdict", "body": "Checked the pinned patch.", "summary": summary}},
+             "publish": False, "max_body_chars": 1000}}
+
+routes = {{"offer": "offer", "aggregate": "aggregate"}}
+nodes = {{
+    "offer": storm.node(offer, storm.provider("list")),
+    "aggregate": storm.node(aggregate, storm.provider("dict"), handoffs = {{"post": "record"}}),
+    "record": storm.effect("post"),
+}}
+variant = {variant!r}
+if variant in routes:
+    routes["not_a_host_phase"] = routes.pop(variant)
+elif variant == "dead":
+    routes["finalize"] = "finalize"
+    nodes["finalize"] = nodes["offer"]
+elif variant == "alias":
+    routes["finalize"] = "offer"
+nodes["run"] = storm.select(0, routes)
+workflow = storm.rule(name = "workflow", arguments = [storm.provider(kind) for kind in ["string", "dict", "struct", "dict"]],
+    graph = nodes)
+""")
+
+    def build():
+        if binding == "attr.workflow":
+            return _bundle(
+                tmp_path, target="review_minion",
+                options='workflow = storm.graph_ref(":workflow.star", "workflow"), '
+                'workflow_options = struct(reviewers = [review_lens("logic", "Check logic", critic)])',
+            )
+        roster = {
+            "string": '"workflow_options": attr.string(default = "nightly"),',
+            "empty": '"workflow_options": attr.string(default = ""),',
+            "tunable": '"workflow_options": attr.string(tunable = True),',
+        }.get(variant, "")
+        choice = ', workflow_options = storm.param("roster", "string", "")' if variant == "tunable" else ""
+        compat = (
+            ', decisions = {"turn_compat": storm.graph_ref("@firestorm//defs:review_sweep.star", "review_admission")}'
+            if variant == "compat" else ""
+        )
+        stormfile = tmp_path / "Stormfile"
+        stormfile.write_text(f"""
+standalone = storm.rule(name = "standalone", implementation = storm.graph_ref(":workflow.star", "workflow"),
+    attrs = {{"repo": attr.repo(), "identity": attr.identity(), {roster}}}{compat})
+repo = storm.repo(name = "cl", forge = "https://git.tirefireind.us", repo = "contact-light/source",
+                  clone = "ssh://forgejo@git.tirefireind.us/contact-light/source.git")
+identity = storm.identity(login = "claude", token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"))
+target = standalone(name = "matrix", repo = repo, identity = identity{choice})
+trigger = storm.trigger(target = target, source = source.forgejo_pulls(repo, identity),
+                        on = [storm.timer(every = duration.minutes(5))])
+storm.apply([storm.flowset(name = "reviews", flows = [target], triggers = [trigger])])
+""")
+        return build_stormfile(stormfile)
+
+    if error:
+        with pytest.raises(BundleError, match=error):
+            build()
+        if variant not in {"dead", "string"}:
+            return
+        # Simulate bundles saved before these authoring checks. The live runner
+        # must still ignore dead branches and report malformed roster providers.
+        with monkeypatch.context() as historical:
+            historical.setattr("firestorm.watch.review_contracts.check_review_slot", lambda *_: None)
+            bundle = build()
+    else:
+        bundle = build()
+
+    rig = Rig(tmp_path)
+    watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
+    assert rig.tick(400, watch)["sweep"]["error"] is None
+    run = watch.work.workflows.run(candidate)
+    result = json.loads(run.result_json)
+    if variant == "string":
+        assert run.state == "failed"
+        assert 'expected ["struct"] provider, got string' in result["error"]
+    else:
+        assert result["summary"] == ("logic" if binding == "attr.workflow" else "standalone settled")
+    assert not rig.runners.launched
+    assert not rig.forgejo.posted
+    if variant == "compat":
+        assert watch.bound.turn_chart is None
+        rows = watch.store.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+        receipts = {
+            row.id: json.loads(row.observation_json)
+            for row in rows if row.chart == "review_admission"
+        }
+        assert {receipt["start"] for receipt in receipts.values()} == {"observe_review", "admit_offer"}
+        assert {receipt["decision_slot"] for receipt in receipts.values()} == {"turn_compat"}
+        replay = replay_bundle(watch.bound.bundle, tmp_path, since=NOW.isoformat())
+        unchanged = {row["id"] for row in replay["samples"]["unchanged"]}
+        assert receipts.keys() <= unchanged
+
+
 @pytest.mark.parametrize(("phase", "effect"), [("offer", "spawn_actor"), ("aggregate", "post")])
 def test_panel_executes_only_handoffs_from_the_evaluated_node(
     tmp_path: Path,

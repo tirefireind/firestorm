@@ -61,9 +61,12 @@ On a new bundle build (including Stormfile shadow replay), Firestorm checks nati
 review slots against the watch's argument types, invocation routes, and allowed action/effect pairs.
 It does not run compute functions. Every reachable compute node may settle, even if it declares a
 successor. Selection must therefore bind `select_review → review_select_offers` at each settlement;
-the reactor's `before_collect` phase likewise requires `collect → review_collect`. Workflow
-aggregation always needs `post → post`, even after an empty offer or when `publish = False`. The
-`spawn_actor` handoff is required at runtime only when the offer is nonempty. The host still checks
+the reactor's `before_collect` phase likewise requires `collect → review_collect`. A native workflow
+must be fully reachable through the host's `offer` and `aggregate` calls: a selector cannot declare
+extra branches, even aliases for live nodes. Its `workflow_options` must resolve to a struct; an
+omitted or falsey fixed value uses the empty roster. The roster itself cannot be a scalar tunable.
+Workflow aggregation always needs `post → post`, even after an empty offer or when `publish = False`.
+The `spawn_actor` handoff is required at runtime only when the offer is nonempty. The host still checks
 returned values and resolves requested handoffs at the node that actually settled. Saved revisions
 are not revalidated against the current authoring contract.
 
@@ -86,7 +89,9 @@ pull_snapshot = storm.rule(
 )
 ```
 
-Load and instantiate `pull_snapshot` in your `Stormfile`, then attach a `storm.trigger` with `source.forgejo_pulls(...)`. Custom flows can spawn actors and publish through the same replay effects as [Starlark review workflows](review-workflows.md#starlark-review-workflows):
+Load and instantiate `pull_snapshot` in your `Stormfile`, then attach a `storm.trigger` with `source.forgejo_pulls(...)`. A project-defined pull target can also bind `implementation = storm.graph_ref(...)` instead of an opaque function. That graph uses the same `(phase, patch, roster, results)` call as `attr.workflow`, with both `offer` and `aggregate` reachable from its default entry. Declare only one workflow binding on the target. This does not add a completion-only pull ABI.
+
+Custom flows can spawn actors and publish through the same replay effects as [Starlark review workflows](review-workflows.md#starlark-review-workflows):
 
 - Run identity is scoped to `(work_item, head, base_ref)`, optionally refined by `key`.
 - Moving `base_ref` does not supersede an in-flight review or invalidate its posted verdict; the run retains its pinned patch and original base SHA for identity checks.
