@@ -187,6 +187,10 @@ class Mending:
             return self._read_assignment(span)
         return RepairAssignment(root_id=None, origin_task=None, base_ref=None)
 
+    def _is_managed(self, span: int) -> bool:
+        # Origin survives a missing task row; its root and base need not be available.
+        return self._assignment_of(span).origin_task is not None
+
     def base(self, span: Span) -> str:
         """The branch this item's repair is cut from and opened against."""
         return span.base or self.config.trusted_ref
@@ -256,7 +260,7 @@ class Mending:
                     active_hold=self.service.store.pull_held(self.config.repo_key, pr.number),
                     head_seen_at=self.service.store.observe_head(self.config.id, pr.number, pr.head_sha, now),
                 )
-                if self.config.kind == SUPERVISE and self.config.rebase and self._is_repair(pr, {self.base(span)}):
+                if self.config.rebase and self._is_repair(pr, {self.base(span)}) and self._is_managed(span.id):
                     admitted = self.rebases.intake(pr, now, lane="managed", span=span.id, clean=seen["mergeable"])
                     tracked = self.rebases.tracked_state(pr)
                     restack = self.rebases.follow("managed", now, pr, tracked=tracked, admitted=admitted).value
@@ -742,7 +746,7 @@ class Mending:
         if effect.action == "start_restack":
             if not admitted:
                 return {"activation_id": None, "reason": "rebase request is stale, deferred, or already handled"}
-            if config.kind == SUPERVISE:
+            if self._is_managed(span.id):
                 fetched = self.rebases.with_fork(pr, fetched, now)
             result = await self.rebases.start(span, pr, fetched, slot, now, explicit=decision.requested_rebase)
             if result is not None:
