@@ -1,4 +1,4 @@
-"""Incremental projection of a prime's journal and scoped disposition observations."""
+"""Incremental projection of coordination journals and scoped disposition observations."""
 
 from __future__ import annotations
 
@@ -37,9 +37,9 @@ def project(
     cutoff = now - HISTORY
     since = cutoff.isoformat()
     cutoff_s = cutoff.timestamp()
-    for head in records.q.prime_duty_heads(watch_id=watch_id, since=since).fetchall():
+    for head in records.q.coordination_duty_heads(watch_id=watch_id, since=since).fetchall():
         activation = head.activation_id
-        prior = records.q.prime_duty_cursor(activation_id=activation)
+        prior = records.q.coordination_duty_cursor(activation_id=activation)
         after = prior.event_seq if prior else 0
         events = web.q.prime_duty_events(session_id=activation, after=after, limit=PAGE_SIZE).fetchall()
         observed = settled.get(activation)
@@ -78,7 +78,7 @@ def project(
             for span in spans:
                 if span.end < cutoff_s:
                     continue
-                records.q.insert_prime_duty_span(
+                records.q.insert_coordination_duty_span(
                     watch_id=watch_id,
                     activation_id=activation,
                     kind=span.kind,
@@ -87,7 +87,7 @@ def project(
                     label=span.label,
                     reported_s=span.reported_s,
                 )
-            records.q.save_prime_duty_cursor(
+            records.q.save_coordination_duty_cursor(
                 activation_id=activation,
                 watch_id=watch_id,
                 event_seq=after,
@@ -111,7 +111,7 @@ def observe_decision(
     at = now.timestamp()
     try:
         with store.db:
-            prior = store.q.latest_prime_decision(watch_id=watch_id, source=source)
+            prior = store.q.latest_coordination_decision(watch_id=watch_id, source=source)
             if prior and at <= prior.observed:
                 return
             if kind == "unknown" and (prior is None or prior.kind == "unknown"):
@@ -121,10 +121,12 @@ def observe_decision(
             since = prior.since if same_scope and prior.kind in {"outstanding", "unknown"} else at
             contiguous = prior is not None and at - prior.observed <= max_gap_s
             if contiguous and (same_scope or source == "storm_pause"):
-                store.q.extend_prime_decision(watch_id=watch_id, source=source, started=prior.started, observed=at)
+                store.q.extend_coordination_decision(
+                    watch_id=watch_id, source=source, started=prior.started, observed=at
+                )
                 if same_state:
                     return
-            store.q.insert_prime_decision(
+            store.q.insert_coordination_decision(
                 watch_id=watch_id,
                 source=source,
                 scope=scope,
@@ -135,7 +137,7 @@ def observe_decision(
                 observed=at,
             )
     except sqlite3.Error:
-        log.exception("could not record prime duty decision for %s", watch_id)
+        log.exception("could not record coordination decision for %s", watch_id)
 
 
 def read(path: Path | None, web: Any, watch_id: str, start: datetime, end: datetime) -> dict[str, Any]:
@@ -148,11 +150,18 @@ def read(path: Path | None, web: Any, watch_id: str, start: datetime, end: datet
         try:
             with closing(read_only(path, database="dispatch")) as db:
                 q = Queries(db)
+                if q.coordination_telemetry_ready():
+                    duty_spans, cursors = q.coordination_duty_spans, q.coordination_duty_cursors
+                    decision_spans, decision_at = q.coordination_decision_spans, q.coordination_decision_at
+                else:
+                    duty_spans, cursors = q.previous_coordination_duty_spans, q.previous_coordination_duty_cursors
+                    decision_spans = q.previous_coordination_decision_spans
+                    decision_at = q.previous_coordination_decision_at
                 spans = [
                     Span(r.kind, r.started, r.ended, r.activation_id, r.label, r.reported_s)
-                    for r in q.prime_duty_spans(watch_id=watch_id, since=a, until=b).fetchall()
+                    for r in duty_spans(watch_id=watch_id, since=a, until=b).fetchall()
                 ]
-                for row in q.prime_duty_cursors(watch_id=watch_id).fetchall():
+                for row in cursors(watch_id=watch_id).fetchall():
                     state = Projection(**json.loads(row.projection))
                     through = None
                     if state.phase == "settled_idle" and row.idle_through is not None:
@@ -160,11 +169,11 @@ def read(path: Path | None, web: Any, watch_id: str, start: datetime, end: datet
                     spans.extend(state.open_spans(through))
                 decisions = [
                     Span(r.kind, r.started, r.observed, label=r.label, decision_since=r.since)
-                    for r in q.prime_decision_spans(watch_id=watch_id, since=a, until=b).fetchall()
+                    for r in decision_spans(watch_id=watch_id, since=a, until=b).fetchall()
                 ]
-                latest = q.prime_decision_at(watch_id=watch_id, source="leading_handoff", at=b)
+                latest = decision_at(watch_id=watch_id, source="leading_handoff", at=b)
         except sqlite3.OperationalError:
-            # An independently updated web process can precede the dispatch migration.
+            # A dispatch database may predate telemetry altogether.
             pass
     command_start = min((span.start for span in spans if span.kind == "wake"), default=a)
     since = _sql_time(min(a, command_start))

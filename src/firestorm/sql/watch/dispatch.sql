@@ -1618,33 +1618,33 @@ CREATE TABLE prime_decision_span (
 );
 CREATE INDEX prime_decision_span_by_watch_end ON prime_decision_span (watch_id, observed);
 
--- name: prime-duty-heads
+-- name: coordination-duty-heads
 SELECT activation_id
 FROM dispatch_head
 WHERE watch_id = :watch_id AND (finished_at IS NULL OR finished_at >= :since)
 ORDER BY started_at DESC;
 
--- name: prime-duty-cursor?
-SELECT * FROM prime_duty_cursor
+-- name: coordination-duty-cursor?
+SELECT * FROM coordination_duty_cursor
 WHERE activation_id = :activation_id;
 
--- name: prime-duty-cursors
-SELECT * FROM prime_duty_cursor
+-- name: coordination-duty-cursors
+SELECT * FROM coordination_duty_cursor
 WHERE watch_id = :watch_id;
 
--- name: save-prime-duty-cursor!
-INSERT INTO prime_duty_cursor (activation_id, watch_id, event_seq, projection, idle_through)
+-- name: save-coordination-duty-cursor!
+INSERT INTO coordination_duty_cursor (activation_id, watch_id, event_seq, projection, idle_through)
 VALUES (:activation_id, :watch_id, :event_seq, :projection, :idle_through)
 ON CONFLICT (activation_id) DO UPDATE SET
     event_seq = excluded.event_seq,
     projection = excluded.projection,
     idle_through = excluded.idle_through;
 
--- name: insert-prime-duty-span!
-INSERT INTO prime_duty_span (watch_id, activation_id, kind, started, ended, label, reported_s)
+-- name: insert-coordination-duty-span!
+INSERT INTO coordination_duty_span (watch_id, activation_id, kind, started, ended, label, reported_s)
 VALUES (:watch_id, :activation_id, :kind, :started, :ended, :label, :reported_s);
 
--- name: prime-duty-spans
+-- name: coordination-duty-spans
 SELECT
     activation_id,
     kind,
@@ -1652,24 +1652,24 @@ SELECT
     ended,
     label,
     reported_s
-FROM prime_duty_span
+FROM coordination_duty_span
 WHERE watch_id = :watch_id AND ended >= :since AND started < :until;
 
--- name: latest-prime-decision?
-SELECT * FROM prime_decision_span
+-- name: latest-coordination-decision?
+SELECT * FROM coordination_decision_span
 WHERE watch_id = :watch_id AND source = :source
 ORDER BY started DESC LIMIT 1;
 
--- name: extend-prime-decision!
-UPDATE prime_decision_span
+-- name: extend-coordination-decision!
+UPDATE coordination_decision_span
 SET observed = :observed
 WHERE watch_id = :watch_id AND source = :source AND started = :started;
 
--- name: insert-prime-decision!
-INSERT INTO prime_decision_span (watch_id, source, scope, kind, label, since, started, observed)
+-- name: insert-coordination-decision!
+INSERT INTO coordination_decision_span (watch_id, source, scope, kind, label, since, started, observed)
 VALUES (:watch_id, :source, :scope, :kind, :label, :since, :started, :observed);
 
--- name: prime-decision-spans
+-- name: coordination-decision-spans
 SELECT
     scope,
     kind,
@@ -1677,10 +1677,33 @@ SELECT
     since,
     started,
     observed
+FROM coordination_decision_span
+WHERE watch_id = :watch_id AND observed >= :since AND started < :until;
+
+-- name: coordination-decision-at?
+SELECT * FROM coordination_decision_span
+WHERE watch_id = :watch_id AND source = :source AND started < :at
+ORDER BY started DESC LIMIT 1;
+
+-- A read-only web process may start before the authorized dispatch migration.
+-- Writes always use the current schema; only reports may read the rollback tables.
+-- name: coordination-telemetry-ready?
+SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name = 'coordination_span_to_previous';
+
+-- name: previous-coordination-duty-spans
+SELECT activation_id, kind, started, ended, label, reported_s
+FROM prime_duty_span
+WHERE watch_id = :watch_id AND ended >= :since AND started < :until;
+
+-- name: previous-coordination-duty-cursors
+SELECT * FROM prime_duty_cursor WHERE watch_id = :watch_id;
+
+-- name: previous-coordination-decision-spans
+SELECT scope, kind, label, since, started, observed
 FROM prime_decision_span
 WHERE watch_id = :watch_id AND observed >= :since AND started < :until;
 
--- name: prime-decision-at?
+-- name: previous-coordination-decision-at?
 SELECT * FROM prime_decision_span
 WHERE watch_id = :watch_id AND source = :source AND started < :at
 ORDER BY started DESC LIMIT 1;
@@ -3098,4 +3121,125 @@ END;
 CREATE TRIGGER activation_packet_remove_from_previous AFTER DELETE ON activation_packet
 BEGIN
     DELETE FROM watch_packet WHERE activation_id = OLD.activation_id;
+END;
+
+
+-- name: migration_0063_coordination_telemetry#
+-- Keep the old physical tables for managed startup and the old cursor UPSERT.
+-- The current tables and rollback mirrors are updated in the writer's transaction.
+-- Commit the backfill and bridges with the generated migration receipt.
+BEGIN IMMEDIATE;
+
+CREATE TABLE coordination_duty_cursor (
+    activation_id TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    event_seq INTEGER NOT NULL,
+    projection TEXT NOT NULL,
+    idle_through REAL
+);
+CREATE INDEX coordination_duty_cursor_by_watch ON coordination_duty_cursor (watch_id);
+
+CREATE TABLE coordination_duty_span (
+    watch_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    started REAL NOT NULL,
+    ended REAL NOT NULL,
+    label TEXT NOT NULL,
+    reported_s REAL
+);
+CREATE INDEX coordination_duty_span_by_watch_end ON coordination_duty_span (watch_id, ended);
+
+CREATE TABLE coordination_decision_span (
+    watch_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    since REAL NOT NULL,
+    started REAL NOT NULL,
+    observed REAL NOT NULL,
+    PRIMARY KEY (watch_id, source, started)
+);
+CREATE INDEX coordination_decision_span_by_watch_observed ON coordination_decision_span (watch_id, observed);
+
+INSERT INTO coordination_duty_cursor SELECT * FROM prime_duty_cursor;
+INSERT INTO coordination_duty_span (rowid, watch_id, activation_id, kind, started, ended, label, reported_s)
+SELECT rowid, * FROM prime_duty_span;
+INSERT INTO coordination_decision_span SELECT * FROM prime_decision_span;
+
+-- The cursor's watch is fixed for an activation; either release may advance its
+-- checkpoint or update its idle watermark. Null-safe comparisons stop echoes.
+CREATE TRIGGER coordination_cursor_from_previous_insert AFTER INSERT ON prime_duty_cursor
+WHEN NOT EXISTS (SELECT 1 FROM coordination_duty_cursor WHERE activation_id = NEW.activation_id)
+BEGIN
+    INSERT INTO coordination_duty_cursor
+    VALUES (NEW.activation_id, NEW.watch_id, NEW.event_seq, NEW.projection, NEW.idle_through);
+END;
+
+CREATE TRIGGER coordination_cursor_to_previous_insert AFTER INSERT ON coordination_duty_cursor
+WHEN NOT EXISTS (SELECT 1 FROM prime_duty_cursor WHERE activation_id = NEW.activation_id)
+BEGIN
+    INSERT INTO prime_duty_cursor
+    VALUES (NEW.activation_id, NEW.watch_id, NEW.event_seq, NEW.projection, NEW.idle_through);
+END;
+
+CREATE TRIGGER coordination_cursor_from_previous_update AFTER UPDATE ON prime_duty_cursor
+BEGIN
+    UPDATE coordination_duty_cursor
+    SET event_seq = NEW.event_seq, projection = NEW.projection, idle_through = NEW.idle_through
+    WHERE activation_id = NEW.activation_id
+      AND (event_seq, projection, idle_through) IS NOT (NEW.event_seq, NEW.projection, NEW.idle_through);
+END;
+
+CREATE TRIGGER coordination_cursor_to_previous_update AFTER UPDATE ON coordination_duty_cursor
+BEGIN
+    UPDATE prime_duty_cursor
+    SET event_seq = NEW.event_seq, projection = NEW.projection, idle_through = NEW.idle_through
+    WHERE activation_id = NEW.activation_id
+      AND (event_seq, projection, idle_through) IS NOT (NEW.event_seq, NEW.projection, NEW.idle_through);
+END;
+
+-- Duty spans are append-only and can have identical payloads. Mirror the rowid
+-- so each append echoes once without inventing a uniqueness key for the payload.
+CREATE TRIGGER coordination_span_from_previous AFTER INSERT ON prime_duty_span
+WHEN NOT EXISTS (SELECT 1 FROM coordination_duty_span WHERE rowid = NEW.rowid)
+BEGIN
+    INSERT INTO coordination_duty_span (rowid, watch_id, activation_id, kind, started, ended, label, reported_s)
+    VALUES (NEW.rowid, NEW.watch_id, NEW.activation_id, NEW.kind, NEW.started, NEW.ended, NEW.label, NEW.reported_s);
+END;
+
+CREATE TRIGGER coordination_span_to_previous AFTER INSERT ON coordination_duty_span
+WHEN NOT EXISTS (SELECT 1 FROM prime_duty_span WHERE rowid = NEW.rowid)
+BEGIN
+    INSERT INTO prime_duty_span (rowid, watch_id, activation_id, kind, started, ended, label, reported_s)
+    VALUES (NEW.rowid, NEW.watch_id, NEW.activation_id, NEW.kind, NEW.started, NEW.ended, NEW.label, NEW.reported_s);
+END;
+
+CREATE TRIGGER coordination_decision_from_previous_insert AFTER INSERT ON prime_decision_span
+WHEN NOT EXISTS (SELECT 1 FROM coordination_decision_span
+                 WHERE (watch_id, source, started) = (NEW.watch_id, NEW.source, NEW.started))
+BEGIN
+    INSERT INTO coordination_decision_span
+    VALUES (NEW.watch_id, NEW.source, NEW.scope, NEW.kind, NEW.label, NEW.since, NEW.started, NEW.observed);
+END;
+
+CREATE TRIGGER coordination_decision_to_previous_insert AFTER INSERT ON coordination_decision_span
+WHEN NOT EXISTS (SELECT 1 FROM prime_decision_span
+                 WHERE (watch_id, source, started) = (NEW.watch_id, NEW.source, NEW.started))
+BEGIN
+    INSERT INTO prime_decision_span
+    VALUES (NEW.watch_id, NEW.source, NEW.scope, NEW.kind, NEW.label, NEW.since, NEW.started, NEW.observed);
+END;
+
+CREATE TRIGGER coordination_decision_from_previous_extend AFTER UPDATE OF observed ON prime_decision_span
+BEGIN
+    UPDATE coordination_decision_span SET observed = NEW.observed
+    WHERE (watch_id, source, started) = (NEW.watch_id, NEW.source, NEW.started) AND observed <> NEW.observed;
+END;
+
+CREATE TRIGGER coordination_decision_to_previous_extend AFTER UPDATE OF observed ON coordination_decision_span
+BEGIN
+    UPDATE prime_decision_span SET observed = NEW.observed
+    WHERE (watch_id, source, started) = (NEW.watch_id, NEW.source, NEW.started) AND observed <> NEW.observed;
 END;

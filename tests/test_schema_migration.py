@@ -5,8 +5,9 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 
 import pytest
 from job_fixtures import add_job, review_graph, review_source
@@ -21,6 +22,7 @@ from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.workflow_effects import WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.schema import prepare
 from firestorm.store import Store
+from firestorm.watch import duty_records
 from firestorm.watch.cases import read_packet
 
 
@@ -366,6 +368,159 @@ def test_activation_packet_cutover_survives_interruption_and_rollback(
         "prompt": _PACKET_PROMPT,
     }
     assert read_packet(path, "from-new")["prompt"] == _PACKET_PROMPT
+
+
+_TELEMETRY_CUTOVER = "migration_0063_coordination_telemetry"
+_PREVIOUS_CURSOR = """
+    INSERT INTO prime_duty_cursor (activation_id, watch_id, event_seq, projection, idle_through)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (activation_id) DO UPDATE SET
+        event_seq = excluded.event_seq, projection = excluded.projection, idle_through = excluded.idle_through
+"""
+_PREVIOUS_SPAN = "INSERT INTO prime_duty_span VALUES (?, ?, ?, ?, ?, ?, ?)"
+_PREVIOUS_DECISION = "INSERT INTO prime_decision_span VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+
+
+@pytest.mark.parametrize("upgraded", [False, True], ids=["fresh", "upgraded"])
+def test_coordination_telemetry_cutover(tmp_path, monkeypatch, upgraded):
+    path = tmp_path / "dispatch.sqlite3"
+    web_path = tmp_path / "state.sqlite3"
+    previous = tuple(entry for entry in _watch_queries._MIGRATIONS if entry[0] < _TELEMETRY_CUTOVER)
+    cursor = ("a", "job", 7, '{"activation":"a","sequence":5,"phase":"settled_idle","phase_at":20}', 40)
+    span = ("job", "a", "streaming", 10, 20, "", 3.5)
+    decision = ("job", "leading_handoff", "repair", "outstanding", "Finish the repair", 20, 20, 35)
+
+    def time(at):
+        return datetime.fromtimestamp(at, UTC)
+
+    with monkeypatch.context() as m:
+        if upgraded:
+            m.setattr(_watch_queries, "_MIGRATIONS", previous)
+        migrate_databases(tmp_path, web_path)
+
+    web = Store(web_path, migrate=False)
+    with closing(sqlite3.connect(path)) as old, closing(web.db):
+        # The old connection stays open across migration, and both generations can write afterwards.
+        old.execute("PRAGMA recursive_triggers = ON")
+        with old:
+            old.execute(_PREVIOUS_CURSOR, cursor)
+            old.execute(_PREVIOUS_SPAN, span)
+            old.execute(_PREVIOUS_DECISION, decision)
+        report = duty_records.read(path, web, "job", time(0), time(40))
+        assert report["rollup"]["settled_idle_s"] == 20
+        assert report["last_evidenced_decision"]["age_s"] == 15
+        if upgraded:
+            _interrupt_dispatch_migration(tmp_path, web_path, monkeypatch)
+            assert not old.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'coordination_*'").fetchone()
+            assert not old.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_TELEMETRY_CUTOVER,)).fetchone()
+            assert old.execute("SELECT * FROM prime_duty_cursor").fetchone() == cursor
+            with pytest.raises(
+                RuntimeError, match="dispatch schema is not prepared: it lacks coordination_duty_cursor"
+            ):
+                DispatchStore(path, migrate=False)
+            migrate_databases(tmp_path, web_path)
+            assert duty_records.read(path, web, "job", time(0), time(40)) == report
+
+        current = DispatchStore(path, migrate=False).watches
+        q = current.q
+        with closing(current.db):
+            assert tuple(current.db.execute("SELECT * FROM coordination_duty_cursor").fetchone()) == cursor
+            # New observation coalesces into the old span across the cutover, retaining its age.
+            duty_records.observe_decision(
+                current,
+                "job",
+                source=decision[1],
+                scope=decision[2],
+                kind=decision[3],
+                label=decision[4],
+                now=time(45),
+                max_gap_s=30,
+            )
+            assert old.execute("SELECT * FROM prime_decision_span").fetchall() == [(*decision[:-1], 45)]
+
+            waiting = Event()
+
+            def write_current():
+                writer = DispatchStore(path, migrate=False).watches
+                with closing(writer.db):
+                    writer.db.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" else None)
+                    with writer.q.transaction(mode="IMMEDIATE") as tx:
+                        tx.insert_coordination_duty_span(
+                            watch_id="job",
+                            activation_id="b",
+                            kind="streaming",
+                            started=30,
+                            ended=34,
+                            label="",
+                            reported_s=None,
+                        )
+                        tx.save_coordination_duty_cursor(
+                            activation_id="b",
+                            watch_id="job",
+                            event_seq=13,
+                            projection="{}",
+                            idle_through=None,
+                        )
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with old:
+                    old.execute(_PREVIOUS_CURSOR, (*cursor[:-1], 50))
+                    old.execute(_PREVIOUS_SPAN, span)  # Equal payloads are legitimate separate appends.
+                    writer = pool.submit(write_current)
+                    assert waiting.wait(timeout=5)
+                    assert q.coordination_duty_cursor(activation_id="a").idle_through == 40
+                writer.result(timeout=10)
+
+            assert q.coordination_duty_cursor(activation_id="a").idle_through == 50
+            assert old.execute("SELECT event_seq FROM prime_duty_cursor WHERE activation_id = 'b'").fetchone() == (13,)
+            with pytest.raises(RuntimeError, match="abort projection"), current.db:
+                q.save_coordination_duty_cursor(
+                    activation_id="a",
+                    watch_id="job",
+                    event_seq=9,
+                    projection="{}",
+                    idle_through=None,
+                )
+                q.insert_coordination_duty_span(
+                    watch_id="job",
+                    activation_id="a",
+                    kind="streaming",
+                    started=50,
+                    ended=51,
+                    label="",
+                    reported_s=None,
+                )
+                raise RuntimeError("abort projection")
+            assert old.execute("SELECT count(*) FROM prime_duty_span").fetchone() == (3,)
+            assert q.coordination_duty_cursor(activation_id="a").event_seq == 7
+            with current.db:
+                q.save_coordination_duty_cursor(
+                    activation_id="a", watch_id="job", event_seq=9, projection=cursor[3], idle_through=None,
+                )
+            assert old.execute("SELECT * FROM prime_duty_cursor WHERE activation_id = 'a'").fetchone() == (
+                "a", "job", 9, cursor[3], None,
+            )
+
+    # Roll the daemon back on disk, keeping both the old schema gate and its migrator usable.
+    with closing(sqlite3.connect(path)) as rollback, rollback:
+        prepare(rollback, dict(previous)["migration_0030_prime_duty"], migrate=False, store="dispatch")
+        with monkeypatch.context() as m:
+            m.setattr(_watch_queries, "_MIGRATIONS", previous)
+            assert _watch_queries.Queries(rollback).migrate() == []
+        rollback.execute(_PREVIOUS_CURSOR, ("b", "job", 14, "{}", 60))
+        rollback.execute("UPDATE prime_decision_span SET observed = 55")
+
+    migrate_databases(tmp_path, web_path)
+    reopened = DispatchStore(path, migrate=False).watches
+    with closing(reopened.db):
+        assert reopened.q.coordination_duty_cursor(activation_id="b").event_seq == 14
+        assert reopened.q.latest_coordination_decision(watch_id="job", source=decision[1]).observed == 55
+        for table in ("prime_duty_span", "coordination_duty_span"):
+            assert [tuple(row) for row in reopened.db.execute(f"SELECT * FROM {table} ORDER BY rowid")] == [
+                span,
+                span,
+                ("job", "b", "streaming", 30, 34, "", None),
+            ]
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgraded"])
