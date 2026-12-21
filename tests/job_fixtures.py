@@ -14,9 +14,8 @@ from __future__ import annotations
 
 import json
 
-from firestorm.bundles.personas import default_persona
+from firestorm.bundles.personas import coordinator_actor_defaults, default_persona
 from firestorm.store import Store
-from firestorm.watch.commands import _default_supervisor_defaults
 from firestorm.workflow import SavedGraph
 
 #: The inputs each packaged persona template reads, by the kind of work it is given.
@@ -160,7 +159,7 @@ def frontier_graph(source: str, name: str = "cl-deliver") -> str:
 def supervisor_graph(name: str, options: dict) -> str:
     """A supervisor saved as a graph workflow, its source declaring `options`; its inputs are those
     a supervisor storm's actor defaults give."""
-    inputs = _default_supervisor_defaults()["inputs"]
+    inputs = coordinator_actor_defaults()["inputs"]
     return graph(
         name,
         "Work toward one goal the director gave, through other agents",

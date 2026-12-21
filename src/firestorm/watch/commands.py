@@ -33,9 +33,8 @@ from firestorm.bundles.binding import (
     resolve,
     standing_job_settings,
     standing_target_for_job,
-    standing_targets,
 )
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
+from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, coordinator_actor_defaults
 from firestorm.chat_models import validate_chat_model
 from firestorm.envelopes import command_cause
 from firestorm.pi_jsonl import fork_cutoff_digest, fork_message_fingerprint
@@ -47,6 +46,7 @@ from firestorm.plugins.agent import (
     DEFAULT_STORM_MODE,
     conversation_modes,
     conversation_policy,
+    coordinator_launch_defaults,
     session_allows,
 )
 from firestorm.runtime.attachments import attachment_refs
@@ -697,33 +697,6 @@ def _project_repo_spec(project: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _default_supervisor_defaults() -> dict[str, Any]:
-    """Structured actor/prompt/input defaults for detached conversations and Starlark storms."""
-    from firestorm.bundles.personas import default_persona  # noqa: PLC0415
-
-    sup_cfg, sup_tpl = default_persona("supervisor")
-    mend_cfg, mend_tpl = default_persona("mender", "prompts/implementer.md.j2")
-    return {
-        "templates": {"supervisor": sup_tpl, "mender": mend_tpl, INTERACTIVE_IMPLEMENTER: mend_tpl},
-        "inputs": {
-            "supervisor": [
-                "job", "title", "goal", "parent", "repo", "forge_url", "trusted_ref", "trusted_sha",
-                "checkout", "readable", "branch_prefix", "login", "slots", "resumed", "state",
-            ],
-            "mender": [
-                "repo", "goal", "span", "label", "brief", "branch", "trusted_ref", "trusted_sha",
-                "attempts", "login", "author_name", "author_email", "push_url", "hold_label",
-                "branch_sha", "follow_up", "resumed", "wip",
-            ],
-        },
-        "actors": {
-            "supervisor": {**sup_cfg, "tool_timeouts": {"default": 120}},
-            "mender": {**mend_cfg, "tool_timeouts": {"default": 1800, "bash": 3600}},
-            INTERACTIVE_IMPLEMENTER: {**mend_cfg, "tool_timeouts": {"default": 1800, "bash": 3600}},
-        },
-    }
-
-
 def _supervisor_options(
     *,
     job_id: str,
@@ -748,32 +721,26 @@ def _supervisor_options(
     author_name = os.environ.get("FIRESTORM_AUTHOR_NAME", author_login)
     author_email = os.environ.get("FIRESTORM_AUTHOR_EMAIL", f"{author_login}@claude.ai")
     branch_ns = os.environ.get("FIRESTORM_BRANCH_PREFIX", "arrdem").strip("/")
-    options: dict[str, Any] = {
-        "title": title,
-        "goal": goal,
-        "parent": parent,
-        "forge": repo_spec["forge"],
-        "repo": repo_spec["repo"],
-        "clone": repo_spec["clone"],
-        "login": author_login,
-        "credential": "env:FIRESTORM_AUTHOR_TOKEN",
-        "role": "supervisor",
-        "trusted_ref": repo_spec["trusted_ref"],
-        "every_seconds": 60,
-        "slots": 4,
-        "allocation": {"tokens": int(tokens) if tokens is not None else 4},
-        "readable": [str(Path(path).expanduser()) for path in readable or []],
-        "repair": {
-            "branch_prefix": f"{branch_ns}/{job_id}-" if branch_ns else f"{job_id}-",
-            "author_name": author_name,
-            "author_email": author_email,
-            "max_pull_requests": 3,
-            "burnin_days": 1,
-            "max_open": 12,
-        },
-        "follow_up": {"max_rounds": 5, "hold_label": "wip", "hold_hours": 12, "verdict_wait_hours": 4},
-        "retry": {"after_seconds": 1800, "cap_seconds": 21600, "attempts": 3, "nudges": 2},
-    }
+    options = coordinator_launch_defaults()
+    options.update(
+        title=title,
+        goal=goal,
+        parent=parent,
+        forge=repo_spec["forge"],
+        repo=repo_spec["repo"],
+        clone=repo_spec["clone"],
+        login=author_login,
+        credential="env:FIRESTORM_AUTHOR_TOKEN",
+        trusted_ref=repo_spec["trusted_ref"],
+        readable=[str(Path(path).expanduser()) for path in readable or []],
+    )
+    options["repair"].update(
+        branch_prefix=f"{branch_ns}/{job_id}-" if branch_ns else f"{job_id}-",
+        author_name=author_name,
+        author_email=author_email,
+    )
+    if tokens is not None:
+        options["allocation"]["tokens"] = int(tokens)
     if apex:
         options["apex"] = True
     if interactive:
@@ -876,7 +843,7 @@ def create_supervisor(
         title,
         tracker,
         options=options,
-        defaults=_default_supervisor_defaults(),
+        defaults=coordinator_actor_defaults(),
         parent_job_id=parent_job_id,
         root_id=root_id,
     )
@@ -986,7 +953,7 @@ def create_agent(
         title,
         mode,
         options=options,
-        defaults=_default_supervisor_defaults(),
+        defaults=coordinator_actor_defaults(),
         created_by=created_by,
         started_by=started_by,
         bounded=bounded,
@@ -1068,7 +1035,7 @@ def import_pi_conversation(
                 )
             recorded = True
             store.register_conversation_config(
-                owner_id, title, mode, options=options, defaults=_default_supervisor_defaults(),
+                owner_id, title, mode, options=options, defaults=coordinator_actor_defaults(),
                 imported_session=(activation_id, session_file.resolve(), imported),
             )
         except Exception:
@@ -1081,13 +1048,6 @@ def import_pi_conversation(
         dispatch.db.close()
     return {"kind": "conversation", "conversation_id": owner_id, "job_id": owner_id,
             "session_id": activation_id, "url": f"/conversations/{owner_id}"}
-
-
-def _with_chat_model(source: str, chat_model: dict[str, str] | None) -> str:
-    if chat_model is None:
-        return source
-    choice = json.dumps(validate_chat_model(chat_model), sort_keys=True)
-    return source.replace('role = "supervisor",', f'role = "supervisor",\n    chat_model = {choice},', 1)
 
 
 def close_conversation(store: Any, conversation_id: str) -> None:
@@ -1684,7 +1644,7 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
                 fork_id,
                 options["title"],
                 options=options,
-                defaults=_default_supervisor_defaults(),
+                defaults=coordinator_actor_defaults(),
                 provenance=provenance,
                 activation_id=bootstrap,
                 transcript_path=transcript_path,

@@ -23,6 +23,7 @@ from firestorm.bundles.binding import available_templates, resolve
 from firestorm.bundles.cli import main as bundle_cli
 from firestorm.bundles.editing import revise_capacity
 from firestorm.bundles.manifest import BundleError, build_stormfile, install, read
+from firestorm.bundles.personas import coordinator_actor_defaults
 from firestorm.bundles.reconcile import read_reconcile_state, reconcile_project_stormfile
 from firestorm.driver.main import _register_applied_jobs
 from firestorm.driver.scheduler import DispatchStore
@@ -710,7 +711,7 @@ def fork_parent(tmp_path: Path, request):
         assert store.storm_configuration(cid) is None
     else:
         store.register_conversation_config(
-            cid, "Parent", "implementer", options=options, defaults=commands._default_supervisor_defaults()
+            cid, "Parent", "implementer", options=options, defaults=coordinator_actor_defaults()
         )
     parent_root = instance / "watch" / cid
     git = ReviewCheckout(parent_root, str(checkout))
@@ -1709,7 +1710,7 @@ def test_fork_next_normal_implementer_activation_resumes_independent_snapshot(fo
     service._credential_file = forbidden_credentials
     service._launch_readable_paths = lambda *args: pytest.fail("forks must not inspect inherited project mounts")
     service.bound = SimpleNamespace(
-        actors=commands._default_supervisor_defaults()["actors"],
+        actors=coordinator_actor_defaults()["actors"],
         manifest_id="",
         graph_revision=1,
         actor_profile_revisions={},
