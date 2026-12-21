@@ -22,6 +22,7 @@ from starlette.testclient import TestClient
 from firestorm import app as app_module
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.watch import commands
+from firestorm.watch.config import AssignmentOccupancy
 
 
 @pytest.fixture
@@ -133,7 +134,7 @@ def test_console_drawer_projects_capacity_from_the_usage_snapshot(console, monke
     }
 
     usage = {"implementer": 2, "finisher": 1, "supervisor": 0}
-    monkeypatch.setattr(app, "read_supervisor_usage", lambda _path, _job: usage)
+    monkeypatch.setattr(app, "read_assignment_occupancy", lambda _path, _job: AssignmentOccupancy(usage))
     busy = client.get(url).json()["display"]["allocation"]
     assert busy == {
         "limit": 4,

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from firestorm.chat_models import validate_chat_model
-from firestorm.plugins.agent import ASSIGNMENT_POLICY, AssignmentAllocation
+from firestorm.plugins.agent import ASSIGNMENT_POLICY
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.saved import source_kinds, source_sessions
 from firestorm.runtime.attachments import attachment_refs
@@ -149,6 +149,51 @@ class FrontierPolicy:
     """Which of chit's tickets a frontier source reads. No milestones: chit's own focus."""
 
     milestones: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AssignmentOccupancy:
+    """Assignment tokens in use, independent of runner slots and compute charges."""
+
+    by_bucket: Mapping[str, int]
+
+    @property
+    def total(self) -> int:
+        return sum(self.by_bucket.values())
+
+    @property
+    def child(self) -> int:
+        return self.by_bucket[ASSIGNMENT_POLICY.child_bucket]
+
+
+@dataclass(frozen=True)
+class AssignmentAllocation:
+    tokens: int
+    limits: dict[str, int]
+
+    def reserves_last_token(self, occupancy: AssignmentOccupancy) -> bool:
+        beneficiary = ASSIGNMENT_POLICY.last_token.key
+        return self.tokens > 1 and self.limits[beneficiary] > 0 and occupancy.by_bucket[beneficiary] == 0
+
+    def hold_reason(self, bucket: str, occupancy: AssignmentOccupancy) -> str | None:
+        used = occupancy.total
+        bucket_used = occupancy.by_bucket[bucket]
+        if bucket_used >= self.limits[bucket] or used >= self.tokens:
+            label = ASSIGNMENT_POLICY.label(bucket)
+            return (
+                f"no {label} token available ({bucket_used}/{self.limits[bucket]} in that bucket, "
+                f"{used}/{self.tokens} total). Finish or stop an existing assignment, or wait for a pending request."
+            )
+        if (
+            bucket != ASSIGNMENT_POLICY.last_token.key
+            and used == self.tokens - 1
+            and self.reserves_last_token(occupancy)
+        ):
+            beneficiary = ASSIGNMENT_POLICY.last_token_recipient
+            if purpose := ASSIGNMENT_POLICY.last_token.reservation_purpose:
+                beneficiary += f" {purpose}"
+            return f"the last free token is reserved for {beneficiary}"
+        return None
 
 
 @dataclass(frozen=True)

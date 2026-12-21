@@ -1114,7 +1114,7 @@ class WatchService:
             "allocation": {
                 "tokens": allocation.tokens,
                 "limits": dict(allocation.limits),
-                "used": self.store.supervisor_usage(self.job_id),
+                "used": dict(self.store.assignment_occupancy(self.job_id).by_bucket),
             }
             if allocation
             else None,

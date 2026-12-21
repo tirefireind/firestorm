@@ -57,7 +57,7 @@ from firestorm.runtime.attachments import attachment_refs
 from firestorm.runtime.paths import control_cwd, driver_directory, session_files
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.titles import normalize_job_title
-from firestorm.watch.cases import read_supervisor_usage
+from firestorm.watch.cases import read_assignment_occupancy, with_assignment_reservations
 from firestorm.watch.config import (
     DIRECTOR_MCP_OWNER,
     MAX_GOAL,
@@ -367,11 +367,8 @@ def _reserve_assignment(store: Any, dispatch_path: Path | None, job_id: str, buc
     # Read reservations first. The dispatcher commits a new assignment before
     # releasing its reservation, so a concurrent handoff cannot disappear from both counts.
     pending = store.wq.job_assignment_reservations(job_id=job_id).fetchall()
-    usage = read_supervisor_usage(dispatch_path, job_id)
-    for row in pending:
-        if reserved := ASSIGNMENT_POLICY.reservation_bucket(row.action, json.loads(row.payload)):
-            usage[reserved] += 1
-    reason = config.allocation.hold_reason(bucket, usage)
+    occupancy = with_assignment_reservations(read_assignment_occupancy(dispatch_path, job_id), pending)
+    reason = config.allocation.hold_reason(bucket, occupancy)
     if reason:
         raise ValueError(f"assignment refused before queueing: {reason}")
 

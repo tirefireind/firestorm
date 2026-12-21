@@ -111,6 +111,7 @@ from firestorm.version import SERVER_VERSION
 from firestorm.watch.briefings import BriefingQuery, read_briefing
 from firestorm.watch.cases import (
     holds_workspace,
+    read_assignment_occupancy,
     read_burndown,
     read_efficacy,
     read_goal_loop,
@@ -119,7 +120,6 @@ from firestorm.watch.cases import (
     read_packet,
     read_project_watches,
     read_queue,
-    read_supervisor_usage,
     read_watch_status,
 )
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
@@ -135,6 +135,7 @@ from firestorm.watch.commands import (
     set_job_subgoals,
     wake_dispatcher,
 )
+from firestorm.watch.config import AssignmentOccupancy
 from firestorm.watch.duty_records import read as read_prime_duty
 from firestorm.watch.review_subjects import review_subjects
 from firestorm.watch.telemetry import read_telemetry
@@ -1836,18 +1837,18 @@ async def console_job_drawer(request: Request) -> JSONResponse:
     return _job_drawer(request, console=True)
 
 
-def _allocation_display(resources: dict[str, Any]) -> dict[str, Any] | None:
+def _allocation_display(resources: dict[str, Any], occupancy: AssignmentOccupancy | None) -> dict[str, Any] | None:
     if (tokens := resources.get("tokens")) is None:
         return None
-    usage, limits = resources["usage"], resources["limits"]
+    limits = resources["limits"]
     return {
         "limit": tokens,
-        "used": sum(usage.values()) if usage is not None else None,
+        "used": occupancy.total if occupancy is not None else None,
         "buckets": [
             {
                 "label": bucket.label,
                 "limit": limits[bucket.key],
-                "used": usage.get(bucket.key) if usage is not None else None,
+                "used": occupancy.by_bucket.get(bucket.key) if occupancy is not None else None,
             }
             for bucket in ASSIGNMENT_POLICY.buckets.values()
             if bucket.key in limits
@@ -1881,9 +1882,10 @@ def _job_drawer(request: Request, *, console: bool) -> JSONResponse:
     except ValueError:
         resources, goal, subgoals = {}, None, []
     try:
-        resources["usage"] = read_supervisor_usage(runtime.driver_path, job_id)
+        occupancy = read_assignment_occupancy(runtime.driver_path, job_id)
     except ValueError:
-        resources["usage"] = None
+        occupancy = None
+    resources["usage"] = dict(occupancy.by_bucket) if occupancy is not None else None
     home = _ledger_home(job_id)
     ledgers = [_ledger(path) for path in sorted(home.glob("*.jsonl"))] if home and home.is_dir() else []
     loop = read_goal_loop(runtime.driver_path, job_id)
@@ -1905,7 +1907,7 @@ def _job_drawer(request: Request, *, console: bool) -> JSONResponse:
         ],
     }
     if console:
-        snapshot["display"] = {"actor_label": actor_label, "allocation": _allocation_display(resources)}
+        snapshot["display"] = {"actor_label": actor_label, "allocation": _allocation_display(resources, occupancy)}
     return JSONResponse(snapshot)
 
 
