@@ -52,7 +52,13 @@ from firestorm.burndown_list import sync as sync_burndown_list
 from firestorm.envelopes import activation_dispatch, command_cause, input_cause, job_cause, pull_cause
 from firestorm.flows.ledgers import LedgerError
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
-from firestorm.plugins.agent import ASSIGNMENT_POLICY, EFFICACY_AUDIT, conversation_policy
+from firestorm.plugins.agent import (
+    ASSIGNMENT_POLICY,
+    DELEGATED_ANSWER_NAMESPACE,
+    EFFICACY_AUDIT,
+    conversation_policy,
+    delegated_answer_job,
+)
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
@@ -844,6 +850,58 @@ class Supervising:
             else None
         )
 
+    def _authorized_close_consultation(self, consultation_id: str, pr: PullRequest) -> str | None:
+        """Return the recorded principal only for an answer scoped to this job, PR and revision."""
+        web = self.service.web_store
+        director_answer = self._owner_answered_consultation(consultation_id)
+        c = director_answer or web.consultation_by_id(consultation_id)
+        if (
+            not c
+            or c["job_id"] != self.config.id
+            or c["state"] not in {"response_queued", "delivering", "discussing", "resolved", "applied"}
+        ):
+            return None
+
+        decision = json.loads(c["decision"] or "{}")
+        # The whole visible choice is the grant, not its label alone. The recommendation badge is advisory.
+        option = {key: value for key, value in (decision.get("selected_option") or {}).items() if key != "recommended"}
+        immediate_close = {
+            "id": f"close-pr-{pr.number}",
+            "label": f"Close PR #{pr.number}",
+            "consequence": "Authorize immediate closure. The branch and commits stay on Forgejo.",
+            "who_acts": "agent",
+        }
+        if (
+            decision.get("kind") != "option"
+            or decision.get("question_revision") != c["revision"]
+            or decision.get("owner_message")
+            or option != immediate_close
+        ):
+            return None
+
+        # Unlike the legacy director-only check, this new path requires explicit provenance.
+        principal = decision.get("answered_by")
+        if principal == "director" and director_answer:
+            role = "owner"
+        elif pr.author == self.config.login and isinstance(principal, str) and delegated_answer_job(principal):
+            role = DELEGATED_ANSWER_NAMESPACE
+        else:
+            return None
+        if not any(
+            m["role"] == role and m["kind"] == "option" and m["revision"] == c["revision"]
+            for m in web.consultation_messages(consultation_id)
+        ):
+            return None
+
+        refs = [f"#{pr.number}", f"/pulls/{pr.number}"]
+        if pr.html_url:
+            refs.append(pr.html_url)
+        # Match whole references: #123 must not match #1234 or other/repo#123,
+        # and /pulls/123 must not match the tail of another repository's URL.
+        pattern = re.compile(r"(?<![\w/#.-])(?:" + "|".join(map(re.escape, refs)) + r")(?![\w-])")
+        fields = (c["title"], c["question"], c["decision_needed"], *json.loads(c["evidence_refs"]))
+        return principal if any(pattern.search(text) for text in fields) else None
+
     def is_authenticated_hold(self, item_id: str) -> bool:
         """True only when backed by an open owner consultation or a resolved owner hold/deferral on plan:<item>."""
         store, job, ref = self.service.web_store, self.config.id, f"plan:{item_id}"
@@ -1306,7 +1364,9 @@ class Supervising:
             try:
                 if conversation := self.service.conversation:
                     action = command["action"]
-                    if not commands.conversation_allows_action(conversation["mode"], action):
+                    if not commands.conversation_allows_action(
+                        conversation["mode"], action, cross_job_control=commands.has_cross_job_control(config)
+                    ):
                         raise ValueError(f"{action} is unavailable in this conversation")
                     # Recheck commands that an older console may have admitted under wider permissions.
                     commands.require_control_authority(action, config)
@@ -1439,11 +1499,14 @@ class Supervising:
     def _own_branches(self) -> set[str]:
         return {row.branch for row in self.records.branches(self.config.id)}
 
+    def _require_same_pull_repo(self, pr: PullRequest) -> None:
+        if (pr.head_repo, pr.base_repo) != (self.config.repo, self.config.repo):
+            raise ValueError(f"#{pr.number} must be in this job's repository")
+
     def _require_pull_owner(self, pr: PullRequest, own: set[str]) -> None:
         """A recorded owner is authoritative; use job-local branch or task evidence only in its absence."""
+        self._require_same_pull_repo(pr)
         config, web = self.config, self.service.web_store
-        if (pr.head_repo, pr.base_repo) != (config.repo, config.repo):
-            raise ValueError(f"#{pr.number} must be in this job's repository")
         owner = web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
         if owner is not None:
             if owner.owner_job_id != config.id:
@@ -2700,12 +2763,29 @@ class Supervising:
             return self._dismiss_review(payload, own)
         if action == "close_pull":
             pr = self.forgejo.pull(payload["pr"])
-            if pr.author != config.login:
-                raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
-            self._require_pull_owner(pr, own)
-            if pr.state != "open":
+            self._require_same_pull_repo(pr)
+            if pr.state != "open" or pr.merged:
                 raise ValueError(f"#{pr.number} is not open")
-            self.forgejo.comment(pr.number, f"Closed by supervisor {config.id}: {payload['reason']}")
+            authorization = ""
+            if (consultation_id := payload.get("consultation_id")) is not None:
+                principal = self._authorized_close_consultation(consultation_id, pr)
+                if principal is None:
+                    approver = "the director or a delegate" if pr.author == config.login else "the director"
+                    raise ValueError(
+                        f"closing #{pr.number} requires a consultation for {config.id} referencing #{pr.number}, "
+                        f"with the fixed 'close-pr-{pr.number}' immediate-close option selected without a note by {approver}"
+                    )
+                authorization = f" (consultation {consultation_id[:8]}, answered by {principal})"
+            else:
+                if pr.author != config.login:
+                    raise ValueError(
+                        f"#{pr.number} was opened by {pr.author}, not {config.login}; ask the director and pass consultation_id"
+                    )
+                if not commands.has_cross_job_control(config):
+                    self._require_pull_owner(pr, own)
+            self.forgejo.comment(
+                pr.number, f"Closed by supervisor {config.id}{authorization}: {payload['reason']}"
+            )
             if (
                 not config.policy.visible_follow_up_hold
                 and not self.service.store.pull_held(config.repo_key, pr.number)

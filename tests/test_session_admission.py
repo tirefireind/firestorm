@@ -48,7 +48,11 @@ CONVERSATION_CONTROL = {
 )
 def test_conversation_action_ceiling_preserves_the_legacy_allowlist(mode, extra):
     actions = set(prime_actions().manifest) | {"unknown-action"}
-    assert {action for action in actions if commands.conversation_allows_action(mode, action)} == {"set_title"} | extra
+    allowed = {"set_title"} | extra
+    assert {action for action in actions if commands.conversation_allows_action(mode, action)} == allowed
+    assert {action for action in actions if commands.conversation_allows_action(mode, action, cross_job_control=True)} == (
+        allowed | {"close_pull"}
+    )
     # Finish is handled separately against the durable launch provenance, not
     # admitted by the ordinary command/dispatch allowlist.
     assert not commands.conversation_allows_action(mode, "finish")

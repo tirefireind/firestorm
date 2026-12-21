@@ -287,9 +287,10 @@ PRIME_ACTIONS = [
         "title": _line("one line", mandatory = False),
         "body": _text("the pull request description", mandatory = False),
     }),
-    _runtime_action("close_pull", _close_pull_impl, doc = "close a redundant, subsumed or abandoned open pull request owned by this job and authored by its forge login, including into trunk; the task stops, its slot is freed, and its branch stays", args = {
-        "pr": _number("your pull request to close"),
+    _runtime_action("close_pull", _close_pull_impl, doc = "close an obsolete open pull request in this repository, including into trunk; direct closure requires job ownership (or Apex) and the same forge login, otherwise pass an answered consultation that authorizes closure; the branch stays", args = {
+        "pr": _number("the pull request to close"),
         "reason": _line("why"),
+        "consultation_id": _line("a consultation for this job that names the PR and selects the exact option id 'close-pr-N', label 'Close PR #N', who_acts 'agent', consequence 'Authorize immediate closure. The branch and commits stay on Forgejo.' without a note; substitute the PR number for N. Director required for other authors, director or Apex for the same login", mandatory = False),
     }),
     _runtime_action("rebase_pull", _rebase_pull_impl, doc = "rebase an assigned pull request via the job's rebase workflow", args = {
         "pr": _number("an assigned pull request to rebase"),

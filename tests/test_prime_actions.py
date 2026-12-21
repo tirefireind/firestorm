@@ -45,9 +45,10 @@ def test_each_action_is_carried_out_through_the_harness_bindings() -> None:
         "finish",
     }
     assert actions.manifest["spawn_supervisor"]["aliases"] == ["spawn_prime"]
-    assert actions.effects("close_pull", {"pr": 3, "reason": "Subsumed."}) == [
-        ("pulls.close", {"pr": 3, "reason": "Subsumed."})
-    ]
+    direct = {"pr": 3, "reason": "Subsumed."}
+    consulted = {**direct, "consultation_id": "approved-close"}
+    for payload in (direct, consulted):
+        assert actions.effects("close_pull", actions.check("close_pull", payload)) == [("pulls.close", payload)]
     assert actions.effects("spawn_task", {"title": "t", "brief": "b", "base": "w"}) == [
         ("tasks.spawn", {"title": "t", "brief": "b", "base": "w"})
     ]

@@ -204,9 +204,21 @@
   "close_pull": {
    "aliases": [],
    "args": {
+    "consultation_id": {
+     "default": "",
+     "doc": "a consultation for this job that names the PR and selects the exact option id 'close-pr-N', label 'Close PR #N', who_acts 'agent', consequence 'Authorize immediate closure. The branch and commits stay on Forgejo.' without a note; substitute the PR number for N. Director required for other authors, director or Apex for the same login",
+     "kind": "line",
+     "mandatory": false,
+     "max_len": null,
+     "min_len": null,
+     "pattern": "[^\n]{1,200}",
+     "strip": false,
+     "type": "string",
+     "values": []
+    },
     "pr": {
      "default": 0,
-     "doc": "your pull request to close",
+     "doc": "the pull request to close",
      "kind": "number",
      "mandatory": true,
      "max": null,
@@ -226,7 +238,7 @@
      "values": []
     }
    },
-   "doc": "close a redundant, subsumed or abandoned open pull request owned by this job and authored by its forge login, including into trunk; the task stops, its slot is freed, and its branch stays"
+   "doc": "close an obsolete open pull request in this repository, including into trunk; direct closure requires job ownership (or Apex) and the same forge login, otherwise pass an answered consultation that authorizes closure; the branch stays"
   },
   "create_branch": {
    "aliases": [],
