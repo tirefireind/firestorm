@@ -24,6 +24,8 @@ _DATA = json.loads(files("firestorm_starlark").joinpath("host/saved_bindings.jso
 ASSIGNMENT_ACTION_IDS = tuple(_DATA["assignment_wire"]["actions"])
 ASSIGNMENT_BUCKET_KEYS = tuple(_DATA["assignment_wire"]["buckets"])
 ATTACHMENT_ACTION_IDS = MappingProxyType(_DATA["attachment_wire"])
+# The saved session and compute-cost key is also the dispatch case kind for both scout paths.
+SEARCH = "search"
 # The one actor class addressed by the historical audit rule's binding.
 (EFFICACY_AUDIT_BINDING_CLASS,) = _DATA["rules"][_DATA["efficacy_audit_rule"]]["roles"]
 # Ordered display links, not the invocation's optional attachment selectors or the full graph edges.
