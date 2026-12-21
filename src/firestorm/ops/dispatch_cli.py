@@ -1,4 +1,4 @@
-"""Plan or reclaim redundant dispatch decision trace storage offline."""
+"""Plan or reclaim redundant dispatch storage offline."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ from firestorm.ops.sqlite_maintenance import (
     require_space,
     space_for_vacuum,
 )
+from firestorm.plugins.documents import utc_timestamp
+from firestorm.plugins.embeddings import DEFAULT_CACHE_ENTRIES, EmbeddingCache
 from firestorm.runtime.maintenance import owner_lock
 from firestorm.schema import prepare
 from firestorm.watch.decision_history import (
@@ -44,6 +46,8 @@ class Plan:
     expired_inputs_to_clear: int = 0
     receipt_payloads_to_intern: int = 0
     clock_snapshots_to_pack: int = 0
+    expired_documents_to_delete: int = 0
+    embedding_vectors_to_prune: int = 0
     bytes_after: int | None = None
 
 
@@ -175,7 +179,16 @@ def run(args: argparse.Namespace, *, now: datetime | None = None) -> Plan:
                 require_space(state.parent, plan.bytes_before, "cleanup transaction")
         with db:
             (q.trace_maintenance_begin_write if args.apply else q.begin_replay_snapshot)()
+            expiry = utc_timestamp(now)
+            plan.expired_documents_to_delete = q.count_expired_storm_documents(now=expiry).total
+            plan.embedding_vectors_to_prune = q.count_prunable_workflow_embeddings(
+                max_entries=DEFAULT_CACHE_ENTRIES
+            ).total
             if args.apply:
+                # Receipts follow run retention, not document TTL. They
+                # contain read snapshots and keep referenced embedding BLOBs live.
+                q.delete_expired_storm_documents(now=expiry)
+                EmbeddingCache(db).prune(max_entries=DEFAULT_CACHE_ENTRIES)
                 with TemporaryFile(mode="w+t", encoding="utf-8", dir=state.parent) as staged:
                     _scan(q, plan, staged)
                     _apply(q, plan, staged)
@@ -194,7 +207,7 @@ def run(args: argparse.Namespace, *, now: datetime | None = None) -> Plan:
 
 def add_commands(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
-    prune = commands.add_parser("prune-traces", help="deduplicate and expire superseded decision traces")
+    prune = commands.add_parser("prune-traces", help="prune traces, expired documents and unreferenced LRU vectors offline")
     prune.add_argument("--instance-root", required=True, type=Path)
     prune.add_argument("--apply", action="store_true", help="write changes (default: read-only plan)")
     prune.add_argument("--backup", type=Path, help="fresh destination for a verified pre-change SQLite backup")

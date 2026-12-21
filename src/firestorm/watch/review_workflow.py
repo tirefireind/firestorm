@@ -21,8 +21,11 @@ from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR, Bundle, BundleError, 
 from firestorm.bundles.prompt_fragments import packaged_fragments
 from firestorm.bundles.review_report import ACCEPTANCE_ACTOR, validate_acceptance_report
 from firestorm.bundles.runtime import RuleError, actor_requests, is_graph, record
+from firestorm.plugins.embeddings import EmbeddingClient
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
+from firestorm.plugins.protocol import HostAccess
+from firestorm.plugins.workflow_effects import SYNC_REPLAY_LIMIT, WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.pr_events import revision
 from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, review_roster
 from firestorm.watch.review_publication import PublicationPolicy, compatibility_policy
@@ -126,7 +129,10 @@ class ReviewRule:
     def plan(self, event: dict[str, Any], settled: dict[str, Any]) -> dict[str, Any]:
         ref = self.implementation
         if not is_graph(ref):
-            return self.rules.history.replay(ref, event, self.replay_attrs(), settled, resources=event.get("resources"))
+            return self.rules.history.replay(
+                ref, event, self.replay_attrs(), settled, resources=event.get("resources"),
+                allow_host_effects=not self.legacy_options,
+            )
 
         # The roster and patch come from the admission pin. The host, not the graph,
         # owns the durable wait and only supplies results for the offered futures.
@@ -674,9 +680,17 @@ class ReviewWorkflow:
         latest = {row.future_key: row for row in rows}
         first = {row.future_key: row for row in reversed(rows)}
         effects = {effect.future_key: effect for effect in review.cases.q.workflow_effects(run_id=run.id)}
+        host_effects = WorkflowHostEffects(
+            review.cases.db,
+            HostAccess(WORKFLOW_HOST_GRANTS, holds=lambda _: False, storm_id=review.config.id),
+            run.id,
+            now,
+            lambda: EmbeddingClient.from_env(review.service.environ),
+        )
+        actor_keys = effects.keys() | latest.keys()
         settled: dict[str, Any] = {}
         declared_actors = {_digest(actor) for actor in _declared_actors(binding.attrs)}
-        for _ in range(33):  # Each synchronous replay must settle one of the 32 possible futures.
+        for _ in range(SYNC_REPLAY_LIMIT):  # A progressing pass settles at least one bounded future.
             plan = binding.plan(event, settled)
             offers, timestamp, fingerprints = [], len(settled), {}
             next_wakeups = [now + _REPLAY_BACKSTOP]
@@ -685,11 +699,15 @@ class ReviewWorkflow:
                     raise RuleError(f"actor future {key} must select an actor bundle declared on the target")
                 if request["actor"]["name"] == ACCEPTANCE_ACTOR and not event.get("acceptance_assignment"):
                     # Nothing from the PR can substitute for an immutable task. Do not spend a slot guessing.
-                    settled[key] = {"state": "reported", "report": {
-                        "lens": "acceptance", "acceptance_verdict": "inconclusive",
-                        "summary": "No immutable original assignment is available for this pull request.",
-                        "missing_verification": "A recorded original assignment from the registered PR owner.",
-                    }}
+                    settled[key] = {
+                        "state": "reported",
+                        "report": {
+                            "lens": "acceptance",
+                            "acceptance_verdict": "inconclusive",
+                            "summary": "No immutable original assignment is available for this pull request.",
+                            "missing_verification": "A recorded original assignment from the registered PR owner.",
+                        },
+                    }
                     continue
                 fingerprint = fingerprints[key] = _digest(request)
                 effect = effects.get(key)
@@ -745,8 +763,14 @@ class ReviewWorkflow:
                         continue
                 if admit_new:
                     offers.append((key, request, expires_at, False))
-            if len(settled) == timestamp:
-                break
+            actor_keys.update(plan["actors"])
+            try:
+                host_effects.advance(plan, settled, actor_keys=actor_keys)
+                if len(settled) == timestamp:
+                    host_effects.require_complete_prefix(plan)
+                    break
+            except (TypeError, ValueError, PermissionError) as exc:
+                raise RuleError(str(exc)) from exc
         else:
             raise RuleError("flow exceeded its synchronous replay limit")
         if set(effects) - plan["actors"].keys():

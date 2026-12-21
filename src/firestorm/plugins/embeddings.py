@@ -101,9 +101,9 @@ def _timestamp(now: datetime) -> str:
 class EmbeddingCache:
     """Caller owns the dispatch connection and transaction; this never commits or does HTTP.
 
-    Store cache misses, write journal receipts, and prune in the same transaction.
-    Protect every key needed to hydrate a retained receipt. A hit without ``now``
-    is read-only, for replay. Use the stored float32 values even on the first run.
+    Store cache misses and write journal receipts in the same transaction.
+    A hit without ``now`` is read-only, for replay. Use the stored float32 values
+    even on the first run. Offline pruning preserves journaled references.
     """
 
     def __init__(self, db: sqlite3.Connection) -> None:
@@ -138,8 +138,8 @@ class EmbeddingCache:
     def prune(self, *, max_entries: int = DEFAULT_CACHE_ENTRIES, protected: Iterable[tuple[str, str]] = ()) -> int:
         """Bound total entries by LRU, except when the protected keys alone exceed the cap.
 
-        ``protected`` contains (embedding_space, text_sha256) keys from the
-        caller's retained receipts, read within the same transaction.
+        The journal's receipts protect their keys in SQL. ``protected`` can additionally
+        pin (embedding_space, text_sha256) keys for the caller's own retention policy.
         """
         if type(max_entries) is not int or max_entries < 0:
             raise ValueError("max_entries must be a nonnegative integer")
