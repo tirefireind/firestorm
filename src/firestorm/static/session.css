@@ -285,17 +285,52 @@ body.standalone-session {
   font-size: .78rem;
 }
 .session-pane div.log-summary-row { white-space: pre-wrap; }
-/* What a command ran, ahead of its output's box: the command itself, in the log's monospace, unboxed. */
-.session-pane .log-summary-row pre.call-command, .session-pane .live-call pre.call-command {
-  margin: .35rem 0 0;
+/* A short result that went well: a muted line under the command, not a box. */
+.session-pane .log-summary-row pre.call-output-brief { margin: .3rem 0 0; padding: 0; max-height: none; border: 0; background: none; color: var(--tfi-dark-grey); }
+/* How a command came out, beside its name in the fold's header: a green tick, or a red cross. */
+.session-pane .call-status { margin-left: .4rem; font-weight: 700; }
+.session-pane .call-status[data-status="ok"] { color: var(--tfi-good); }
+.session-pane .call-status[data-status="failed"] { color: var(--tfi-red); }
+/* What a command ran, ahead of its output's box (tool_view.js): unboxed, in the log's monospace. A short command is
+   one bold line; a script is highlighted code with a rule to its left, each heredoc set in further under a label; an
+   edit is a diff; a brief is Markdown. Long code scrolls in place rather than burying the output below it. */
+.session-pane .call-command { margin: .35rem 0 0; font-size: .78rem; color: var(--tfi-black); white-space: normal; }
+.session-pane .call-command > * + * { margin-top: .35rem; }
+.session-pane .call-command pre {
+  margin: 0;
   padding: 0;
-  max-height: 12rem;
   border: 0;
   box-shadow: none;
   background: none;
-  color: var(--tfi-black);
-  font-weight: 600;
+  color: inherit;
+  font-size: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
+.session-pane .call-command :is(.cmd-line, .cmd-path) { font-weight: 600; white-space: pre-wrap; }
+.session-pane .cmd-note { margin-left: .6rem; font-weight: 400; color: var(--tfi-dark-grey); }
+.session-pane .cmd-label { font-size: .72rem; color: var(--tfi-dark-grey); margin-bottom: .15rem; }
+.session-pane .cmd-code > pre { max-height: 24rem; overflow: auto; padding-left: .6rem; border-left: 2px solid var(--tfi-light-grey); }
+.session-pane .cmd-code.cmd-nested { margin-left: 1rem; }
+.session-pane .cmd-code.cmd-prompt > pre::before { content: "$ "; color: var(--tfi-dark-grey); }
+.session-pane .tok-keyword { color: var(--tfi-orange-dark); font-weight: 600; }
+.session-pane .tok-string { color: var(--tfi-blue); }
+.session-pane .tok-comment { color: var(--tfi-dark-grey); font-style: italic; }
+.session-pane :is(.tok-number, .tok-var) { color: var(--tfi-red); }
+/* An edit's diff: a hunk per edit, removed lines red, added lines green, the lines both share plain. */
+/* The whole diff scrolls in one place, however many edits it has, so the output stays near. */
+.session-pane .cmd-diff { display: grid; gap: .35rem; max-height: 24rem; overflow: auto; }
+.session-pane .cmd-hunk-label { color: var(--tfi-dark-grey); font-size: .72rem; }
+.session-pane .cmd-hunk { border-left: 2px solid var(--tfi-light-grey); }
+.session-pane .cmd-hunk > span { display: block; padding: 0 .5rem 0 2.1ch; text-indent: -1.6ch; }  /* a wrapped line hangs past its +/- */
+.session-pane .cmd-hunk > .diff-add { background: color-mix(in srgb, var(--tfi-good) 28%, transparent); }
+.session-pane .cmd-hunk > .diff-del { background: color-mix(in srgb, var(--tfi-red) 28%, transparent); }
+.session-pane .cmd-hunk > .diff-ctx { color: var(--tfi-dark-grey); }
+.session-pane .cmd-prose .markdown { max-height: 24rem; overflow: auto; padding-left: .6rem; border-left: 2px solid var(--tfi-light-grey); font-size: .82rem; }
+.session-pane .cmd-prose .markdown > :first-child { margin-top: 0; }
+.session-pane .cmd-prose .markdown > :last-child { margin-bottom: 0; }
+.session-pane .cmd-list ul { margin: 0; padding-left: 1.2rem; }
+.session-pane .cmd-key { color: var(--tfi-dark-grey); }
 .session-pane .consultation-card {
   align-self: stretch;
   text-align: left;
@@ -434,7 +469,7 @@ body.standalone-session {
 .session-pane .live-call-fold > summary::-webkit-details-marker { display: none; }
 .session-pane .live-call-fold > summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
 .session-pane .live-call-fold[open] > summary::after { transform: rotate(90deg); }
-.session-pane .live-call pre { max-height: 8rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
+.session-pane .live-call pre.call-output { max-height: 8rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
 .session-pane .live-call button { font: inherit; padding: .1rem .5rem; border: 1px solid var(--tfi-light-grey); border-radius: 6px; background: transparent; color: var(--tfi-dark-grey); }
 
 @media (max-width: 760px) {

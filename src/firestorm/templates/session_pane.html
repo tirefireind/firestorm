@@ -481,29 +481,68 @@ const toolCalls=new WeakMap(),toolOutcomes=new Map(),callStarts=new Map();  // c
 // A call's outcome, from its end event or its result message, whichever carries more: its text and whether it failed.
 function noteOutcome(id,text,error){if(!id)return;const prior=toolOutcomes.get(id)||{};const outcome={text:text||prior.text||'',error:!!(error||prior.error)};toolOutcomes.set(id,outcome);refreshCallRows(id,outcome)}
 // A call's row: its tool's name (and whether it failed), opening to its arguments and output.
-const callLabel=(call,outcome)=>`${call.name||'tool'}${outcome?.error?' · failed':''}`;
-// What was run, as a person reads it: a shell command after its prompt, any other argument on a line of its own,
-// strings as written rather than JSON-escaped.
-function formatCommand(argsText){
- if(!argsText)return '';
- let args;try{args=JSON.parse(argsText)}catch{return argsText}
- if(!args||typeof args!=='object'||Array.isArray(args))return typeof args==='string'?args:JSON.stringify(args);
- const shown=value=>typeof value==='string'?value:JSON.stringify(value);
- const {command,...rest}=args;
- return [typeof command==='string'?`$ ${command}`:command!==undefined&&`command: ${shown(command)}`,
-   ...Object.entries(rest).map(([key,value])=>`${key}: ${shown(value)}`)].filter(Boolean).join('\n')}
-// The arguments the agent's message gave the call are what the tool received: they come first. A start's are the
-// fallback, as a native start may carry only a summary of them (firestorm_supervise reports just its action).
-const callCommand=call=>formatCommand(toolArgs.get(call.id)||call.args);
+const callLabel=call=>call.name||'tool';
+// How a call came out, beside its name in the fold's header: a green tick or a red cross, rather than words.
+function statusMark(summary,outcome){
+ const mark=document.createElement('span');mark.className='call-status';mark.dataset.status=outcome.error?'failed':'ok';
+ mark.textContent=outcome.error?'✗':'✓';mark.setAttribute('role','img');mark.setAttribute('aria-label',outcome.error?'failed':'succeeded');
+ summary.append(mark)}
+// What was run, as a person reads it (tool_view.js): a command line, a path, highlighted code with each heredoc set
+// apart, an edit's diff, a brief as Markdown. Returns whether there was anything to show.
+function renderCommand(el,name,argsText){
+ el.textContent='';el.replaceChildren();
+ let nodes=[];
+ // A call the view cannot read (a rejected call's malformed arguments) shows them as they were: one row's trouble must
+ // not leave its run's other rows, or its own error, unreadable.
+ if(argsText)try{nodes=(window.FirestormToolView?window.FirestormToolView.commandView(name,argsText):[{kind:'line',text:argsText}]).map(commandBlock)}
+ catch{nodes=[commandBlock({kind:'line',text:argsText})]}
+ for(const node of nodes)el.append(node);
+ el.hidden=!nodes.length;return nodes.length>0}
+function codeNode(text,lang){
+ const pre=document.createElement('pre');
+ for(const [cls,part] of window.FirestormToolView?.highlight(text,lang)??[[null,text]]){
+  if(!cls){pre.append(document.createTextNode(part));continue}
+  const span=document.createElement('span');span.className=cls;span.textContent=part;pre.append(span)}
+ return pre}
+function commandBlock(block){
+ const node=document.createElement('div');node.className=`cmd-${block.kind}`;
+ const label=text=>{const head=document.createElement('div');head.className='cmd-label';head.textContent=text;node.append(head)};
+ if(block.kind==='line')node.textContent=block.text;
+ else if(block.kind==='path'){
+  const path=document.createElement('span');path.className='cmd-path-name';path.textContent=block.text;node.append(path);
+  if(block.note){const note=document.createElement('span');note.className='cmd-note';note.textContent=block.note;node.append(note)}}
+ else if(block.kind==='code'){
+  if(block.label)label(block.label);
+  if(block.nested)node.classList.add('cmd-nested');if(block.prompt)node.classList.add('cmd-prompt');
+  node.dataset.lang=block.lang||'';node.append(codeNode(block.text,block.lang))}
+ else if(block.kind==='diff')for(const hunk of block.hunks){
+  // An edit by its lines' range has no old text: its label says which lines it replaced or deleted.
+  if(hunk.label){const head=document.createElement('div');head.className='cmd-hunk-label';head.textContent=hunk.label;node.append(head)}
+  if(!hunk.ops.length)continue;
+  const pre=document.createElement('pre');pre.className='cmd-hunk';
+  for(const {op,text} of hunk.ops){const line=document.createElement('span');line.className=op==='+'?'diff-add':op==='-'?'diff-del':'diff-ctx';line.textContent=`${op} ${text}\n`;pre.append(line)}
+  node.append(pre)}
+ else if(block.kind==='prose'){label(block.label);const body=document.createElement('div');body.className='markdown';body.textContent=block.text;node.append(body);markdown(body)}
+ else if(block.kind==='list'){label(block.label);const list=document.createElement('ul');for(const item of block.items){const li=document.createElement('li');li.textContent=item;list.append(li)}node.append(list)}
+ else{const key=document.createElement('span');key.className='cmd-key';key.textContent=`${block.label}: `;node.append(key,document.createTextNode(block.text))}
+ return node}
 // A command's row: its name, then what was run, formatted, then what came back, in its box. Both show whenever both
 // are known. The row's own elements are kept and refilled, so an open row stays open as its outcome arrives.
 function fillCallRow(row,call,outcome){
- const [summary]=row.children;summary.textContent=callLabel(call,outcome);
+ const [summary]=row.children;summary.replaceChildren();summary.textContent=callLabel(call);
  let command=row.querySelector('.call-command'),output=row.querySelector('.call-output');
- if(!command){command=document.createElement('pre');command.className='call-command';row.insertBefore(command,row.children[1]??null)}
+ if(!command){command=document.createElement('div');command.className='call-command';row.insertBefore(command,row.children[1]??null)}
  if(!output){output=document.createElement('pre');output.className='call-output';row.append(output)}
- const shown=callCommand(call);command.textContent=shown;command.hidden=!shown;
- output.textContent=outcome?.text||(shown?'No output recorded.':'No details recorded.');output.hidden=false;
+ // The arguments the agent's message gave the call are what the tool received: they come first. A start's are the
+ // fallback, as a native start may carry only a summary of them (firestorm_supervise reports just its action).
+ const shown=renderCommand(command,call.name,toolArgs.get(call.id)||call.args);
+ const text=outcome?.text||(shown?'No output recorded.':'No details recorded.');output.textContent=text;
+ // A short result that went well says so with its tick alone: the box is for output worth reading, and for failures.
+ // A short result that went well ("Successfully replaced 5 block(s) in …", a pwd) is a quiet line under the command
+ // when the row is opened, not a box: the box is for output worth reading, and for failures. The tick says how it went.
+ const brief=!!outcome&&!outcome.error&&!text.includes('\n')&&text.length<=160;output.hidden=false;
+ output.classList.toggle('call-output-brief',brief);
+ if(outcome)statusMark(summary,outcome);
 }
 // Rows drawn for each call, so an open row takes its call's outcome when it arrives without being redrawn (and closed).
 const callRows=new Map();
@@ -575,7 +614,8 @@ function pendingToolRow(id,item){
  const line=document.createElement('div');line.className='log-summary-row live-call';line.dataset.toolCallId=id;
  const fold=collapsedEvent(pendingToolLabel(item),'Loading arguments…');fold.className='live-call-fold';
  // What it runs, formatted, then its output so far in its box: the rows it becomes when it ends keep both.
- const [label,output]=fold.children;output.className='call-command';
+ const [label,placeholder]=fold.children;placeholder.remove();
+ const output=document.createElement('div');output.className='call-command';output.textContent='Loading arguments…';fold.append(output);
  const liveOutput=document.createElement('pre');liveOutput.className='call-output';
  liveOutput.textContent=liveTools.get(id)||'';liveOutput.hidden=!liveOutput.textContent;
  fold.append(liveOutput);
@@ -583,7 +623,7 @@ function pendingToolRow(id,item){
  // Point-read the start on demand: it can predate this transcript page or exceed the feed's size limit.
  fold.addEventListener('toggle',async()=>{
    if(!fold.open||loaded||loading||item.retired)return;
-   if(toolArgs.has(id)){output.textContent=formatCommand(toolArgs.get(id));loaded=true;return}
+   if(toolArgs.has(id)){renderCommand(output,item.name,toolArgs.get(id));loaded=true;return}
    if(nativeActive){output.textContent='Waiting for committed tool arguments…';return}
    loading=true;output.textContent='Loading arguments…';
    try{
@@ -591,7 +631,7 @@ function pendingToolRow(id,item){
      if(!response.ok)throw new Error('event unavailable');
      const event=await response.json();
      item.args=JSON.stringify(event.args??event.arguments??{},null,2);
-     if(!item.retired)output.textContent=formatCommand(item.args);
+     if(!item.retired)renderCommand(output,item.name,item.args);
      loaded=true;
    }catch{if(!item.retired)output.textContent='Could not load arguments. Close and reopen to retry.'}
    finally{loading=false}
@@ -858,7 +898,7 @@ function appendEvent(e,before=null){let node;const m=e.message&&typeof e.message
        if(toolArgs.size>=512)toolArgs.delete(toolArgs.keys().next().value);
        toolArgs.set(call.id,args);
        const pending=pendingToolCalls.get(call.id);
-       if(pending?.fold?.open)pending.output.textContent=formatCommand(args);
+       if(pending?.fold?.open)renderCommand(pending.output,pending.name,args);
        refreshCallRows(call.id,toolOutcomes.get(call.id));  // a row drawn before its arguments were known takes them
      }
      if(calls.length){const names=calls.map(part=>part.name||part.toolName||'tool');const detail=calls.map(part=>`${part.name||part.toolName||'tool'}\n${JSON.stringify(part.arguments||part.args||{},null,2)}`).join('\n\n');const tools=collapsedEvent(`Agent used ${names.join(', ')}`,detail);insertLogEntry(tools,before)}

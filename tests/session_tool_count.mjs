@@ -186,6 +186,7 @@ const sendThroughHost = {
       ...options, sleep: async () => { const edit = betweenSends; betweenSends = null; edit?.(); },
     }),
 };
+new Function('window', readFileSync(new URL('tool_view.js', staticDir), 'utf8'))(window);
 // Where the transcript ended as the page read Pi's queue: the harness moves it, as a page opened at an earlier entry
 // would have it, to replay messages logged before it.
 window.heldAfterForTest = {};
@@ -209,8 +210,12 @@ function expectCount(expected) {
 // The open line's list: the run's finished calls. Under the line, open or closed, its running ones, oldest first.
 const countList = () => count.children[1]?.children ?? [];
 // A command's row: what it ran, formatted, and what came back, in its box.
-const commandOf = row => row.querySelector('.call-command').textContent;
+// The text a node shows: the fake DOM keeps a text node's text, so a built node's is its children's.
+const shownText = node => node.children.length ? node.children.map(shownText).join('') : node.textContent ?? '';
+const commandOf = row => shownText(row.querySelector('.call-command'));
 const outputOf = row => row.querySelector('.call-output').textContent;
+// How it came out, beside its name: a tick or a cross, not words.
+const statusOf = row => row.children[0].querySelector('.call-status')?.dataset.status;
 const liveRows = () => live.children;
 function expectPending(...ids) {
   assert.deepEqual(liveRows().map(row => row.dataset.toolCallId), ids);
@@ -267,7 +272,8 @@ assert.equal(cancel.textContent, 'Cancel');
 assert.equal(requests.length, 0, 'arguments are not loaded until expansion');
 fold.open = true;
 await fold.listeners.toggle();
-assert.equal(commandOf(fold), `$ ${tool_start.args.command}`, 'the command as run, not its JSON');
+assert.equal(commandOf(fold), tool_start.args.command, 'a command too long for a line is a script, not its JSON');
+assert.ok(fold.querySelector('.cmd-prompt'), 'after its prompt');
 for (const tick of intervals) tick();
 assert.deepEqual(liveRows()[0].children, [fold, cancel]);
 assert.equal(fold.open, true);
@@ -280,7 +286,7 @@ assert.deepEqual(liveRows()[0].children, [fold, cancel]);
 const liveFold = liveRows()[1].children[0];
 liveFold.open = true;
 await liveFold.listeners.toggle();
-assert.equal(commandOf(liveFold), 'path: live.txt');
+assert.equal(commandOf(liveFold), 'live.txt', 'a read is its path');
 // Progress on a running call moves no row: a Cancel button focused in it keeps its focus.
 send({type: 'tool_execution_update', toolCallId: 'large'});
 assert.equal(largeRow.moves ?? 0, largeMoves, 'a progress event leaves the running rows where they are');
@@ -641,7 +647,9 @@ send({type: 'tool_execution_end', toolCallId: 'live-output', toolName: 'bash', i
 expectPending();
 assert.deepEqual(countList(), [liveRow], 'the same row stays, now among the finished');
 assert.equal(liveRow.open, true);
-assert.equal(liveRow.children[0].textContent, 'bash · failed');
+assert.equal(liveRow.children[0].textContent, 'bash', 'its name, not "· failed"');
+assert.equal(statusOf(liveRow), 'failed', 'a red cross beside it');
+assert.equal(liveRow.children[0].querySelector('.call-status').textContent, '✗');
 assert.equal(commandOf(liveRow), '$ ls', 'what it ran, formatted');
 assert.equal(outputOf(liveRow), 'ls: cannot open directory', 'then what came back, in its box');
 assert.ok(liveRow.children.indexOf(liveRow.querySelector('.call-command')) < liveRow.children.indexOf(liveRow.querySelector('.call-output')));
@@ -829,7 +837,28 @@ assert.deepEqual([rowOf('read').querySelector('.call-command').hidden, outputOf(
 send({type: 'message_end', message: {role: 'assistant', content: [
   {type: 'toolCall', id: 'early', name: 'read', arguments: {path: 'notes.md'}},
 ]}});
-assert.deepEqual([commandOf(rowOf('read')), outputOf(rowOf('read'))], ['path: notes.md', 'notes'], 'the drawn row takes them when they come');
+assert.deepEqual([commandOf(rowOf('read')), outputOf(rowOf('read'))], ['notes.md', 'notes'], 'the drawn row takes them when they come');
+
+// An edit's row is its file and a diff: the removed line red, the added green.
+send({type: 'message_end', message: {role: 'assistant', content: [{type: 'toolCall', id: 'edit-1', name: 'edit',
+  arguments: {path: 'store.py', edits: [{oldText: 'return 1', newText: 'return 2'}]}}]}});
+send({type: 'tool_execution_start', toolCallId: 'edit-1', toolName: 'edit'});
+send({type: 'tool_execution_end', toolCallId: 'edit-1', toolName: 'edit', result: {content: [{type: 'text', text: 'Edited store.py'}]}});
+const editRow = rowOf('edit');
+assert.equal(shownText(editRow.querySelector('.cmd-path')), 'store.py1 edit');
+assert.deepEqual(editRow.querySelector('.cmd-hunk').children.map(line => [line.className, line.textContent]),
+  [['diff-del', '- return 1\n'], ['diff-add', '+ return 2\n']]);
+assert.equal(outputOf(editRow), 'Edited store.py');
+assert.equal(statusOf(editRow), 'ok', 'a green tick beside its name');
+assert.deepEqual([editRow.querySelector('.call-output').hidden, editRow.querySelector('.call-output').classList.contains('call-output-brief')],
+  [false, true], 'a short success is a quiet line when the row is opened, not a box');
+// Output worth reading, and a failure, keep the box.
+send({type: 'tool_execution_start', toolCallId: 'listing', toolName: 'bash', args: {command: 'ls'}});
+send({type: 'tool_execution_end', toolCallId: 'listing', toolName: 'bash', result: {content: [{type: 'text', text: 'a.py\nb.py'}]}});
+assert.deepEqual([statusOf(rowOf('bash')), rowOf('bash').querySelector('.call-output').classList.contains('call-output-brief')], ['ok', false], 'many lines keep the box');
+send({type: 'tool_execution_start', toolCallId: 'refused', toolName: 'write', args: {path: 'x.py', content: 'x'}});
+send({type: 'tool_execution_end', toolCallId: 'refused', toolName: 'write', isError: true, result: {content: [{type: 'text', text: 'Permission denied'}]}});
+assert.deepEqual([statusOf(rowOf('write')), rowOf('write').querySelector('.call-output').classList.contains('call-output-brief')], ['failed', false], 'a failure keeps the box');
 
 // A native start can carry a summary of its arguments (Prime's grading call reports only its action): the agent's
 // message that made the call has them all, and they are what the row shows once it comes.
@@ -838,4 +867,23 @@ send({type: 'tool_execution_end', toolCallId: 'grade', toolName: 'firestorm_supe
 assert.equal(commandOf(rowOf('firestorm_supervise')), 'action: grade_turn', 'the summary, while it is all there is');
 send({type: 'message_end', message: {role: 'assistant', content: [{type: 'toolCall', id: 'grade', name: 'firestorm_supervise',
   arguments: {action: 'grade_turn', grade: 'B', summary: 'Split the shard; tests pass.'}}]}});
-assert.equal(commandOf(rowOf('firestorm_supervise')), 'action: grade_turn\ngrade: B\nsummary: Split the shard; tests pass.', 'then everything the call was given');
+assert.match(commandOf(rowOf('firestorm_supervise')), /grade: B.*summary: Split the shard; tests pass\./, 'then everything the call was given');
+
+// A rejected edit whose arguments no view can read, beside a valid call, in a run an entry has closed: opening the run
+// draws both rows, the rejected one's arguments as they were with its error, and the other as usual.
+send({type: 'message_end', message: {role: 'assistant', content: [
+  {type: 'toolCall', id: 'bad-edit', name: 'edit', arguments: {path: 'store.py', edits: [{oldText: 'return 1', newText: 2}]}},
+  {type: 'toolCall', id: 'good-ls', name: 'bash', arguments: {command: 'ls projects'}},
+]}});
+send({type: 'tool_execution_start', toolCallId: 'bad-edit', toolName: 'edit'});
+send({type: 'tool_execution_end', toolCallId: 'bad-edit', toolName: 'edit', isError: true, result: {content: [{type: 'text', text: 'Validation failed: newText must be a string'}]}});
+send({type: 'tool_execution_start', toolCallId: 'good-ls', toolName: 'bash'});
+send({type: 'tool_execution_end', toolCallId: 'good-ls', toolName: 'bash', result: {content: [{type: 'text', text: 'firestorm\ntattle'}]}});
+send({type: 'message_end', message: {role: 'assistant', content: 'One edit was refused.'}});
+const closedRun = runs().at(-1);
+closedRun.open = true;
+closedRun.listeners.toggle();
+const [badRow, goodRow] = closedRun.children[1].children.slice(-2);  // the run's last two calls
+assert.match(shownText(badRow.querySelector('.call-command')), /newText.*2/, 'the rejected call as it was given');
+assert.equal(outputOf(badRow), 'Validation failed: newText must be a string');
+assert.equal(shownText(goodRow.querySelector('.call-command')), '$ ls projects', 'its sibling as usual');
