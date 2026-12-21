@@ -84,13 +84,14 @@ def test_document_write_rolls_back_if_receipt_cannot_commit(tmp_path):
     plan = _effect("put", "docs_put", collection="records", documents=[{"doc_id": "a", "doc": {}}])
     with closing(store.db) as db:
         _workflow(store)
+        # A failure mirroring the receipt must abort the document write as well.
         db.execute("""CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON workflow_host_effect
                       BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END""")
         runner = _runner(db, NOW)
         with pytest.raises(sqlite3.IntegrityError, match="journal unavailable"):
             runner.advance(plan, {})
         assert store.watches.q.storm_document(storm_id="storm", collection="records", doc_id="a") is None
-        assert list(store.watches.q.workflow_host_effects(run_id="flow")) == []
+        assert list(store.watches.q.host_effect_fingerprints(run_id="flow")) == []
         db.execute("DROP TRIGGER reject_receipt")
         settled = {}
         runner.advance(plan, settled)
@@ -117,7 +118,7 @@ def test_interrupted_http_reservation_never_reissues_request(tmp_path):
         _workflow(store)
         with pytest.raises(ProcessLost):
             _runner(db, NOW, backend).advance(plan, {})
-        reservation = store.watches.q.workflow_host_effect(run_id="flow", future_key="embed")
+        reservation = store.watches.q.host_effect_receipt(run_id="flow", future_key="embed")
         assert (reservation.status, reservation.receipt_json) == ("pending", None)
     store = DispatchStore(path, migrate=False)
     with closing(store.db) as db:
@@ -125,7 +126,7 @@ def test_interrupted_http_reservation_never_reissues_request(tmp_path):
         _runner(db, NOW, backend).advance(plan, settled)
         assert settled["embed"]["status"] == "unavailable"
         assert backend.calls == 1
-        receipt = store.watches.q.workflow_host_effect(run_id="flow", future_key="embed")
+        receipt = store.watches.q.host_effect_receipt(run_id="flow", future_key="embed")
         assert (receipt.status, json.loads(receipt.receipt_json)) == ("settled", settled["embed"])
 
 

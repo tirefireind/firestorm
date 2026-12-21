@@ -56,29 +56,84 @@ def test_a_bare_prime_reads_its_catalog_and_attaches_a_minion_without_losing_its
     assert [launch["role"] for launch in rig.runners.launched].count("mender") == 1
 
 
-def test_catalog_enumerates_only_pointer_deployments_in_order(tmp_path: Path) -> None:
+def test_catalog_and_attachment_use_builtin_then_pointer_order(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
+    head = bare(rig)
 
-    def publish(deployments: dict[str, str], active: str) -> None:
+    def publish(deployments: dict[str, dict[str, str]], active: str) -> None:
         bundle = Bundle(
             {
                 "layers": [],
                 "flowsets": [
-                    {"name": name, "flows": [{"name": target, "adapter": "review"}]}
-                    for name, target in deployments.items()
+                    {"name": name, "flows": [{"name": target, "adapter": kind} for target, kind in targets.items()]}
+                    for name, targets in deployments.items()
                 ],
             }
         )
         write(bundle, tmp_path / "bundles" / bundle.manifest_id.removeprefix("sha256:"))
         activate(tmp_path, active, bundle.manifest_id, "2026-12-20T00:00:00+00:00")
 
-    publish({"b": "review-b", "a": "retired-a"}, active="b")
-    publish({"a": "review-a", "c": "unpublished-c"}, active="a")
-    entries = commands.minion_catalog(rig.web, "sv-netauth", tmp_path)
-    assert [(entry["name"], entry["flowset"]) for entry in entries if "kind" in entry] == [
-        ("review-a", "a"),
-        ("review-b", "b"),
+    publish({"b": {"shared": "rebase"}, "a": {"retired-a": "review"}}, active="b")
+    publish({"a": {"review": "rebase", "shared": "mend"}, "c": {"unpublished-c": "review"}}, active="a")
+    job_id = "sv-netauth"
+    mend, rebase, review, *targets = commands.minion_catalog(rig.web, job_id, tmp_path)
+    assert [entry["name"] for entry in (mend, rebase, review)] == ["mend", "rebase", "review"]
+    assert mend["invoke"] == {
+        "action": "spawn_task",
+        "takes": ["title", "brief", "base"],
+        "may": ["pr", "item", "rows", "allow_new_tests"],
+    }
+    assert [(entry["name"], entry["flowset"], entry["kind"]) for entry in targets] == [
+        ("review", "a", "rebase"),
+        ("shared", "a", "mend"),
+        ("shared", "b", "rebase"),
     ]
+    assert review["attached"] and all("invoke" not in entry for entry in targets)
+    assert commands.attach_minion(rig.web, job_id, "review", note="Built-in wins", instance_root=tmp_path) == (
+        "review",
+        [],
+    )
+    # Listing an applied target does not grant queued commands access to its name.
+    with pytest.raises(ValueError, match="there is no minion called shared; the catalog has mend, rebase, review"):
+        rig.ask(head, "attach_minion", minion="shared")
+    assert commands.attach_minion(rig.web, job_id, "shared", note="First pointer wins", instance_root=tmp_path) == (
+        "mend",
+        ["mend"],
+    )
+
+
+@pytest.mark.parametrize("explicit_empty", [False, True], ids=["omitted", "empty"])
+def test_live_and_scoped_commands_use_the_same_saved_attachment_gate(tmp_path: Path, explicit_empty: bool) -> None:
+    rig = Rig(tmp_path)
+    job_id = "sv-netauth"
+    head = bare(rig) if explicit_empty else rig.start()
+    payload = {"title": "Task", "brief": "Move state.", "base": WORKING}
+
+    def scoped() -> dict:
+        return commands.submit_scoped_task_command(
+            rig.web,
+            dispatch_path=rig.dispatch_path,
+            command_id="scoped",
+            job_id=job_id,
+            action="spawn_task",
+            payload=payload,
+        )
+
+    if explicit_empty:
+        for ask in (lambda: rig.ask(head, "invoke_minion", minion="mend", **payload), scoped):
+            with pytest.raises(ValueError, match="no mend minion is attached to sv-netauth"):
+                ask()
+        assert not rig.web.wq.pending_job_commands(job_id=job_id).fetchall()
+    else:
+        assert "minions" not in rig.web.storm_configuration(job_id)["options"]
+        rig.ask(head, "invoke_minion", minion="mend", **payload)
+        result = scoped()
+        queued = rig.web.wq.pending_job_commands(job_id=job_id).fetchall()
+        assert {(row.id, row.activation_id) for row in queued} == {
+            ("call-1", head),
+            (result["command_id"], commands.CONTROL_MCP_OWNER),
+        }
+        assert all((row.action, json.loads(row.payload)) == ("spawn_task", payload) for row in queued)
 
 
 def test_a_minion_is_invoked_only_once_attached_and_review_always_serves(tmp_path: Path) -> None:

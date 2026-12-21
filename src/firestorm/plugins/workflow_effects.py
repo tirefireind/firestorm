@@ -101,7 +101,7 @@ class WorkflowHostEffects:
     def advance(self, plan: Mapping, settled: dict, *, actor_keys: AbstractSet[str] = frozenset()) -> None:
         """Verify the requested prefix before doing any new work; fill synchronous results in place."""
         self._bind()
-        journal = {row.future_key: row for row in self.q.workflow_host_effects(run_id=self.run_id)}
+        journal = {row.future_key: row for row in self.q.host_effect_fingerprints(run_id=self.run_id)}
         requests = plan.get("host_effects", {})
         if (actor_keys | plan["actors"].keys()) & (journal.keys() | requests.keys()):
             raise ValueError("actor and host effects cannot share a future key")
@@ -126,12 +126,12 @@ class WorkflowHostEffects:
         self._bind()
         if any(
             row.future_key not in plan.get("host_effects", {})
-            for row in self.q.workflow_host_effects(run_id=self.run_id)
+            for row in self.q.host_effect_fingerprints(run_id=self.run_id)
         ):
             raise ValueError("flow replay omitted a previously declared host future")
 
     def _insert(self, key: str, name: str, digest: str, receipt_json: str | None) -> None:
-        self.q.journal_workflow_host_effect(
+        self.q.insert_host_effect_receipt(
             run_id=self.run_id,
             future_key=key,
             effect_name=name,
@@ -146,7 +146,7 @@ class WorkflowHostEffects:
         return self._decode_receipt(name, encoded)
 
     def _row(self, key: str) -> Any:
-        return self.q.workflow_host_effect(run_id=self.run_id, future_key=key)
+        return self.q.host_effect_receipt(run_id=self.run_id, future_key=key)
 
     def _decode_receipt(self, name: str, receipt_json: str) -> dict:
         # Starlark observes dict order, so even the first settlement must decode
@@ -180,7 +180,7 @@ class WorkflowHostEffects:
     def _finish_embed(self, key: str, receipt: dict) -> dict:
         encoded = canonical_json(receipt)
         if (
-            self.q.settle_workflow_host_effect(run_id=self.run_id, future_key=key, receipt_json=encoded, now=self.now)
+            self.q.settle_host_effect_receipt(run_id=self.run_id, future_key=key, receipt_json=encoded, now=self.now)
             != 1
         ):
             raise RuntimeError("embedding reservation was not pending")

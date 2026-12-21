@@ -847,7 +847,7 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                 assert q.replay_decision_observations(since=_STAMP).fetchall() == initial_traces
                 receipt = _replay_cutover_document(db)
                 assert receipt["status"] == "ok" and receipt["documents"][0]["changed"]
-                persisted = q.workflow_host_effect(run_id="held", future_key="put")
+                persisted = q.host_effect_receipt(run_id="held", future_key="put")
                 assert persisted.status == "settled" and json.loads(persisted.receipt_json) == receipt
 
             run = dict(**_JOURNAL_SCOPE, base_sha="base-a", manifest_id="review-v2", event_json="{}",
@@ -906,6 +906,141 @@ def test_review_journal_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             # allowed now; no host write can run again on this terminal run.
             assert q.review_run_by_id(id="held").state == "stale"
             assert _replay_cutover_document(db) == receipt
+
+
+_HOST_RECEIPT_CUTOVER = "migration_0064_host_effect_receipts"
+_INSERT_OLD_HOST_RECEIPT = "INSERT INTO workflow_host_effect VALUES (?, ?, ?, ?, ?, ?, ?)"
+_SELECT_OLD_HOST_RECEIPTS = "SELECT * FROM workflow_host_effect ORDER BY future_key"
+_SETTLE_OLD_HOST_RECEIPT = """UPDATE workflow_host_effect SET status = 'settled', receipt_json = ?, settled_at = ?
+WHERE run_id = 'host-run' AND future_key = 'new-embed' AND status = 'pending'"""
+_PRUNE_OLD_EMBEDDINGS = """DELETE FROM embedding_cache WHERE (embedding_space, text_sha256) IN (
+    SELECT embedding_space, text_sha256 FROM embedding_cache
+    WHERE (embedding_space, text_sha256) NOT IN (
+        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(:protected_json)
+    )
+    AND (embedding_space, text_sha256) NOT IN (SELECT embedding_space, text_sha256 FROM workflow_embedding_ref)
+    ORDER BY last_used_at, embedding_space, text_sha256
+    LIMIT max(0, (SELECT count(*) FROM embedding_cache) - :max_entries)
+)"""
+
+
+def test_host_effect_receipt_cutover_survives_interruption_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "dispatch.sqlite3"
+    web_path = tmp_path / "web.sqlite3"
+    previous = tuple(entry for entry in _watch_queries._MIGRATIONS if entry[0] < _HOST_RECEIPT_CUTOVER)
+    document = '{ "status":"ok", "document":{"name":"Résumé", "z":1, "a":2} }\n'
+    pinned, old_pin, new_pin, first_drop, second_drop = [digit * 64 for digit in "12345"]
+
+    def embed_receipt(key):
+        return json.dumps({"status": "ok", "embedding_space": "fixture", "text_hashes": [key]})
+
+    with monkeypatch.context() as m:
+        m.setattr(_watch_queries, "_MIGRATIONS", previous)
+        migrate_databases(tmp_path, web_path)
+        old = DispatchStore(path).db
+
+    with closing(old):
+        old.execute("PRAGMA recursive_triggers = ON")
+        q = _watch_queries.Queries(old)
+        with old:
+            assert (
+                q.insert_review_run(
+                    **_JOURNAL_SCOPE,
+                    id="host-run",
+                    base_sha="base-a",
+                    manifest_id="review-v1",
+                    event_json=_PIN,
+                    rule_key="rule",
+                    supersession_group=None,
+                )
+                == 1
+            )
+            old.executemany(
+                _INSERT_OLD_HOST_RECEIPT,
+                [
+                    ("host-run", "doc", "docs_get", "doc-hash", "settled", document, _STAMP),
+                    ("host-run", "embed", "embed", "embed-hash", "settled", embed_receipt(pinned), _STAMP),
+                ],
+            )
+            for key in (pinned, old_pin, new_pin, first_drop, second_drop):
+                q.insert_embedding(
+                    embedding_space="fixture", text_sha256=key, dim=1, vector_blob=b"\x00\x00\x80\x3f", now=_STAMP
+                )
+        original = old.execute(_SELECT_OLD_HOST_RECEIPTS).fetchall()
+        _interrupt_dispatch_migration(tmp_path, web_path, monkeypatch)
+        assert not old.execute("SELECT 1 FROM sqlite_schema WHERE name LIKE 'host_effect_%'").fetchone()
+        assert not old.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_HOST_RECEIPT_CUTOVER,)).fetchone()
+        assert old.execute(_SELECT_OLD_HOST_RECEIPTS).fetchall() == original
+        with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks host_effect_receipt"):
+            DispatchStore(path, migrate=False)
+
+        migrate_databases(tmp_path, web_path)
+        with closing(DispatchStore(path, migrate=False).db) as db:
+            db.execute("PRAGMA recursive_triggers = ON")
+            q = _watch_queries.Queries(db)
+            assert db.execute("SELECT * FROM host_effect_receipt ORDER BY future_key").fetchall() == original
+            assert q.review_run_by_id(id="host-run").event_json == _PIN
+            doc = q.host_effect_receipt(run_id="host-run", future_key="doc")
+            assert (doc.effect_name, doc.request_hash, doc.receipt_json) == ("docs_get", "doc-hash", document)
+            assert [(r.future_key, r.request_hash) for r in q.host_effect_fingerprints(run_id="host-run")] == [
+                ("doc", "doc-hash"),
+                ("embed", "embed-hash"),
+            ]
+
+            from_old = ("host-run", "old-embed", "embed", "old-hash", "pending", None, None)
+            with old:
+                old.execute(_INSERT_OLD_HOST_RECEIPT, from_old)
+            old_key = {"run_id": "host-run", "future_key": "old-embed"}
+            assert q.host_effect_receipt(**old_key).status == "pending"
+            with db:
+                assert q.settle_host_effect_receipt(**old_key, receipt_json=embed_receipt(old_pin), now=_STAMP) == 1
+                assert q.settle_host_effect_receipt(**old_key, receipt_json="{}", now=_STAMP) == 0
+                q.insert_host_effect_receipt(
+                    run_id="host-run",
+                    future_key="new-embed",
+                    effect_name="embed",
+                    request_hash="new-hash",
+                    receipt_json=None,
+                    settled_at=None,
+                )
+            with pytest.raises(sqlite3.IntegrityError), old:
+                old.execute(_INSERT_OLD_HOST_RECEIPT, from_old)  # Direct duplicates still fail.
+            assert [tuple(row)[4:] for row in old.execute(_SELECT_OLD_HOST_RECEIPTS).fetchall()[-2:]] == [
+                ("pending", None, None),
+                ("settled", embed_receipt(old_pin), _STAMP),
+            ]
+
+    # Run only the previous migration set on rollback, then use its SQL on a reopened connection.
+    with monkeypatch.context() as m:
+        m.setattr(_watch_queries, "_MIGRATIONS", previous)
+        with closing(DispatchStore(path).db) as old:
+            with old:
+                assert old.execute(_SETTLE_OLD_HOST_RECEIPT, (embed_receipt(new_pin), _STAMP)).rowcount == 1
+                assert old.execute(_PRUNE_OLD_EMBEDDINGS, {"max_entries": 4, "protected_json": "[]"}).rowcount == 1
+            assert [r[0] for r in old.execute("SELECT text_sha256 FROM embedding_cache ORDER BY text_sha256")] == [
+                pinned,
+                old_pin,
+                new_pin,
+                second_drop,
+            ]
+
+    migrate_databases(tmp_path, web_path)
+    with closing(DispatchStore(path, migrate=False).db) as db:
+        q = _watch_queries.Queries(db)
+        row = q.host_effect_receipt(run_id="host-run", future_key="new-embed")
+        assert (row.status, row.request_hash, row.receipt_json) == ("settled", "new-hash", embed_receipt(new_pin))
+        with db:
+            q.finish_review_run(id="host-run", state="stale", result_json=None)
+            assert q.count_prunable_embeddings(max_entries=0).total == 1
+            assert q.prune_embeddings(max_entries=0, protected_json="[]") == 1
+            assert {r[0] for r in db.execute("SELECT text_sha256 FROM embedding_cache")} == {pinned, old_pin, new_pin}
+            assert db.execute("DELETE FROM review_run WHERE id = 'host-run'").rowcount == 1
+            assert not q.host_effect_fingerprints(run_id="host-run").fetchall()
+            assert not db.execute(_SELECT_OLD_HOST_RECEIPTS).fetchall()
+            assert q.count_prunable_embeddings(max_entries=0).total == 3
+            assert q.prune_embeddings(max_entries=0, protected_json="[]") == 3
 
 
 def test_job_command_queue_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

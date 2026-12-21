@@ -2916,17 +2916,6 @@ ON CONFLICT (embedding_space, text_sha256) DO NOTHING;
 UPDATE embedding_cache SET last_used_at = max(last_used_at, :now)
 WHERE embedding_space = :embedding_space AND text_sha256 = :text_sha256;
 
--- name: prune-embeddings!
-DELETE FROM embedding_cache WHERE (embedding_space, text_sha256) IN (
-    SELECT embedding_space, text_sha256 FROM embedding_cache
-    WHERE (embedding_space, text_sha256) NOT IN (
-        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(:protected_json)
-    )
-    AND (embedding_space, text_sha256) NOT IN (SELECT embedding_space, text_sha256 FROM workflow_embedding_ref)
-    ORDER BY last_used_at, embedding_space, text_sha256
-    LIMIT max(0, (SELECT count(*) FROM embedding_cache) - :max_entries)
-);
-
 -- name: migration_0060_mend_observation_draft#
 -- A live pull refused a follow-up that would acquire a visible hold.
 ALTER TABLE mend_observation ADD COLUMN draft_pr INTEGER;
@@ -2989,24 +2978,6 @@ WHERE effect.effect_name = 'embed' AND effect.status = 'settled';
 
 -- name: bind-workflow-host-run?
 SELECT state FROM review_run WHERE id = :run_id AND watch_id = :storm_id;
-
--- name: workflow-host-effects
--- Plans verify fingerprints without re-reading potentially large read receipts.
-SELECT future_key, effect_name, request_hash
-FROM workflow_host_effect WHERE run_id = :run_id ORDER BY future_key;
-
--- name: workflow-host-effect?
-SELECT effect_name, request_hash, status, receipt_json FROM workflow_host_effect
-WHERE run_id = :run_id AND future_key = :future_key;
-
--- name: journal-workflow-host-effect!
-INSERT INTO workflow_host_effect (run_id, future_key, effect_name, request_hash, status, receipt_json, settled_at)
-VALUES (:run_id, :future_key, :effect_name, :request_hash,
-        CASE WHEN :receipt_json IS NULL THEN 'pending' ELSE 'settled' END, :receipt_json, :settled_at);
-
--- name: settle-workflow-host-effect!
-UPDATE workflow_host_effect SET status = 'settled', receipt_json = :receipt_json, settled_at = :now
-WHERE run_id = :run_id AND future_key = :future_key AND status = 'pending';
 
 -- name: begin-workflow-host-write!
 BEGIN IMMEDIATE;
@@ -3071,14 +3042,6 @@ SELECT count(*) AS total FROM storm_document WHERE expires_at <= :now;
 
 -- name: delete-expired-storm-documents!
 DELETE FROM storm_document WHERE expires_at <= :now;
-
--- name: count-prunable-workflow-embeddings?
-SELECT min(
-    max(0, (SELECT count(*) FROM embedding_cache) - :max_entries),
-    (SELECT count(*) FROM embedding_cache WHERE (embedding_space, text_sha256) NOT IN (
-        SELECT embedding_space, text_sha256 FROM workflow_embedding_ref
-    ))
-) AS total;
 
 -- name: migration_0062_activation_packet_profile#
 -- Old binaries' managed startup requires watch_packet to still be a table, not a view.
