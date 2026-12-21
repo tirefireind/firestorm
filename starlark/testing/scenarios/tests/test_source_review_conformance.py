@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from firestorm.testing.scenario_log import assert_effects
+from pin_conformance import assert_review_sweep
 from watch_rig import NOW, FakeCheckout, FakeForgejo, Runners, pull
 
 from firestorm.bundles.binding import applied_chart, trigger_config
@@ -162,7 +163,9 @@ def source_pin(tmp_path, request):
                 source += "\nsource_landing = landing_rule\n"
             (checkout / name).write_text(source)
         config = checkout
-    bundle = read(write(build_stormfile(config / "Stormfile"), tmp_path / "pin"))
+    built = build_stormfile(config / "Stormfile")
+    bundle = read(write(built, tmp_path / "pin"))
+    assert bundle.manifest_id == built.manifest_id
     [deployment] = bundle.manifest["flowsets"]
     [target] = [flow for flow in deployment["flows"] if flow["name"] == "source-review"]
     return bundle, deployment, target
@@ -171,6 +174,7 @@ def source_pin(tmp_path, request):
 def test_source_review_rule_reachability_and_lease_ceiling(source_pin):
     bundle, deployment, target = source_pin
     applied = analyze_bundle(bundle).targets[target["name"]]
+    assert_review_sweep(bundle, applied)
     bindings = {slot.symbol: slot for slot in applied.slots if slot.graph is not None}
     assert applied.deployment == deployment["name"]
     assert [(trigger["source"]["kind"], [on["kind"] for on in trigger["on"]]) for trigger in applied.triggers] == [
