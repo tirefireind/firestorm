@@ -4,6 +4,7 @@ it is a set of templates a job is invoked from, and the job brings its goal."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -613,6 +614,21 @@ def test_prime_instruction_templates_are_content_addressed(tmp_path: Path) -> No
         "prime_wake", bundle, kind="idle", unaccounted="foo: 2",
     )
     assert "Continue from the conversation above." in fragment("prime_conversation", bundle, kind="apex_resume")
+
+
+def test_prime_wake_fragments_keep_the_old_render_contract() -> None:
+    standing = {"kind": "standing", "restated": False, "goal": "Keep CI green.", "subgoals": ()}
+    # New fragments still work with older runtimes that do not pass the new keywords.
+    assert "<objective>\nKeep CI green.\n</objective>" in fragment("prime_wake", None, **standing)
+    # Compaction also restates the absence of constraints so stale ones are not revived.
+    assert "<subgoals>\nNone.\n</subgoals>" in fragment("prime_wake", None, **standing, compacted=True)
+    # A previously applied fragment can ignore the new keywords and keep its own full wake text.
+    layer = "{% if kind == 'standing' %}<objective>{{ goal }}</objective>{% endif %}"
+    digest = hashlib.sha256(layer.encode()).hexdigest()
+    old = Bundle(manifest={"prompt_fragments": {"prime_wake": digest}}, layers={digest: layer})
+    assert fragment("prime_wake", old, **standing, include_objective=False, compacted=False).strip() == (
+        "<objective>Keep CI green.</objective>"
+    )
 
 
 def test_a_project_can_apply_a_custom_rule_and_pin_its_functions(tmp_path: Path) -> None:

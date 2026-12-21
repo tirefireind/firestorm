@@ -46,6 +46,7 @@ class FakePi:
                 "data": {
                     "commands": [
                         {"name": "firestorm-notice", "source": "extension"},
+                        {"name": "firestorm-context-notice", "source": "extension"},
                         {"name": "model", "source": "extension"},
                         {"name": "bad name", "source": "extension"},
                         {"name": "not-loaded", "source": "other"},
@@ -166,7 +167,12 @@ def test_composer_messages_dispatch_slash_commands_without_user_turns(tmp_path, 
             assert (await send("/help"))["commands"] == catalog
             assert "slash-head" in (await send("/status"))["feedback"]
             assert "Start a separate conversation" in (await send("/clear", 409))["error"]
-            for name in ("/not-loaded", "/firestorm-notice something", "/skill:unknown"):
+            for name in (
+                "/not-loaded",
+                "/firestorm-notice something",
+                "/firestorm-context-notice {}",
+                "/skill:unknown",
+            ):
                 assert (await send(name, 409))["error"]
             assert "Remove attachments" in (await send("/model openai/new", 409, attachments=[{}]))["error"]
             assert "Usage:" in (await send("/model"))["feedback"]

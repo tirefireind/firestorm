@@ -19,7 +19,7 @@ from typing import Any
 
 from firestorm.activity import activity_for_event, is_test_command
 from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
-from firestorm.commands_catalog import RESERVED, runner_commands, slash_command
+from firestorm.commands_catalog import CONTEXT_NOTICE_COMMAND, NOTICE_COMMAND, RESERVED, runner_commands, slash_command
 from firestorm.plugins.agent import RUNNER_HOST_DEFAULT_SESSION_CLASS, profile_for
 from firestorm.runtime.attachments import (
     ATTACHED_FILE_END,
@@ -167,7 +167,7 @@ def _pi_lifecycle(event: dict[str, Any]) -> dict[str, Any] | None:
             result[key] = value[:500]
         elif key in event and (value is None or type(value) in (bool, int)):
             result[key] = value
-    if kind == "compaction_end" and event.get("result") and not event.get("aborted"):
+    if kind == "compaction_end" and event.get("result") and not (event.get("aborted") or event.get("errorMessage")):
         result["succeeded"] = True
     if kind == "chat_model_changed" and isinstance(choice := event.get("chat_model"), dict):
         result["chat_model"] = {
@@ -567,6 +567,7 @@ class RunnerHost:
         self.compact_at_tokens = _compact_at(compact_at_tokens)
         self._context_sequence = 0  # Last message that could have changed Pi's context.
         self._compaction_checked = 0
+        self._last_compaction_sequence = 0
         self._detach_compaction = False
         self._idle_timer: asyncio.TimerHandle | None = None
         self._compaction_task: asyncio.Task[dict[str, Any]] | None = None
@@ -1014,6 +1015,7 @@ class RunnerHost:
         result = dict(self._summary)
         result["usage"] = dict(self._summary["usage"])
         result["last_sequence"] = self.journal.sequence
+        result["last_compaction_sequence"] = self._last_compaction_sequence
         result["phase"] = self._phase
         result["is_streaming"] = bool(self._state.get("isStreaming", False))
         result["active_tools"] = len(self._active_tools)
@@ -1066,16 +1068,21 @@ class RunnerHost:
         kind = event["type"]
         if kind == "message_end":
             self._context_sequence = event["sequence"]
-        elif kind == "compaction_end" and (event.get("succeeded") or event.get("result")) and not event.get("aborted"):
+        elif (
+            kind == "compaction_end"
+            and (event.get("succeeded") or event.get("result"))
+            and not (event.get("aborted") or event.get("errorMessage"))
+        ):
             # Pi can also compact as part of a normal turn. It already covered these messages.
             self._compaction_checked = self._context_sequence
+            self._last_compaction_sequence = event["sequence"]
         elif kind in {"auto_compaction_started", "auto_compaction_finished"}:
             # On replay, do not repeat an uncertain RPC or a recorded preflight failure.
             self._compaction_checked = max(self._compaction_checked, event["context_sequence"])
 
     def _has_unsettled_input(self) -> bool:
         # Pi may acknowledge before agent_start. "handled" normally completes a slash command,
-        # but /firestorm-notice schedules a turn even when Pi reports that the command was handled.
+        # but notice commands schedule a turn even when Pi reports that the command was handled.
         return bool(self._state.get("pendingMessageCount")) or any(
             command["status"] == "uncertain"
             or (
@@ -1820,6 +1827,16 @@ class RunnerHost:
         message = request.get("message")
         attachments = request.get("attachments", [])
         expires_at = request.get("expires_at")
+        expected_compaction = request.get("expected_compaction_sequence")
+        if expected_compaction is not None and (
+            source != "notice" or type(expected_compaction) is not int or expected_compaction < 0
+        ):
+            raise ValueError("expected_compaction_sequence must be a non-negative notice cursor")
+        compaction_context = request.get("compaction_context")
+        if compaction_context is not None and (
+            expected_compaction is None or not isinstance(compaction_context, str) or not compaction_context.strip()
+        ):
+            raise ValueError("compaction_context must be nonempty text on a guarded notice")
         if expires_at is not None and (type(expires_at) not in (int, float) or not math.isfinite(expires_at)):
             raise ValueError("expires_at must be a finite epoch timestamp")
         if not isinstance(command_id, str) or not command_id or len(command_id) > 128:
@@ -1882,16 +1899,23 @@ class RunnerHost:
             public_attachments.append(reference)
             if is_image:
                 self._image_refs[digest] = reference
+        notice_command = NOTICE_COMMAND
         if source == "notice" and not self._prompt_shutdown:
             available = await self.rpc.command("get_commands")
-            if not available.get("success") or not any(
-                entry.get("name") == "firestorm-notice" and entry.get("source") == "extension"
+            commands = {
+                entry.get("name")
                 for entry in (available.get("data") or {}).get("commands", [])
-            ):
+                if entry.get("source") == "extension"
+            }
+            if not available.get("success") or notice_command not in commands:
                 raise RuntimeError("Pi does not have the Firestorm notice command")
+            if compaction_context is not None and CONTEXT_NOTICE_COMMAND in commands:
+                notice_command = CONTEXT_NOTICE_COMMAND
         payload = {"message": message, "attachments": public_attachments}
         if source == "notice":
             payload["source"] = source
+        if compaction_context is not None:
+            payload["compaction_context"] = compaction_context
         if expires_at is not None:
             payload["expires_at"] = expires_at
         payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -1906,6 +1930,11 @@ class RunnerHost:
 
         if prior := cached():
             return prior  # replay accepted/uncertain work even after its original deadline
+        if expected_compaction is not None and (
+            self._compaction_task is not None or expected_compaction != self._last_compaction_sequence
+        ):
+            # Do not journal a command intent: the same notice ID can be rendered again.
+            return {"command_id": command_id, "status": "compaction_changed"}
         while self._compaction_task:
             await asyncio.shield(self._compaction_task)
         if self._prompt_shutdown:
@@ -1946,6 +1975,9 @@ class RunnerHost:
             )
             self._commands[command_id].update(status="rejected", result=result)
             return {"command_id": command_id, "status": "rejected", "result": result}
+        if compaction_context is not None and notice_command == NOTICE_COMMAND:
+            # Old Pi extensions can start a notice turn but cannot add the snapshot after preflight.
+            message += "\n\n" + compaction_context
         event_type = {"driver": "activation_prompt", "notice": "firestorm_notice", "owner": "owner_message"}[source]
         prompt_event = self.journal.append(
             {
@@ -1978,7 +2010,12 @@ class RunnerHost:
                 fields["message"] = prompt_with_attachment_refs(expanded, visible, public_attachments)
             if source == "notice":
                 kind = "prompt"
-                fields["message"] = "/firestorm-notice " + json.dumps(message, ensure_ascii=False)
+                notice = (
+                    {"message": message, "compactionContext": compaction_context}
+                    if notice_command == CONTEXT_NOTICE_COMMAND
+                    else message
+                )
+                fields["message"] = f"/{notice_command} " + json.dumps(notice, ensure_ascii=False)
             if images:
                 fields["images"] = images
             if source == "driver":

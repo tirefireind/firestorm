@@ -248,18 +248,27 @@ class RunnerClient(DriverClient):
             raise RunnerRejected(error)
         return {key: value for key, value in result.items() if key != "ok"}
 
-    async def send_notice(self, command_id: str, message: str) -> dict[str, Any]:
-        result = await self._request(
-            self.control_socket,
-            {
-                "operation": "send_notice",
-                "command_id": command_id,
-                "message": message,
-            },
-        )
+    async def send_notice(
+        self,
+        command_id: str,
+        message: str,
+        *,
+        expected_compaction_sequence: int | None = None,
+        compaction_context: str | None = None,
+    ) -> dict[str, Any]:
+        request: dict[str, Any] = {"operation": "send_notice", "command_id": command_id, "message": message}
+        if expected_compaction_sequence is not None:
+            request["expected_compaction_sequence"] = expected_compaction_sequence
+        if compaction_context is not None:
+            request["compaction_context"] = compaction_context
+        result = await self._request(self.control_socket, request)
         if not result.get("ok"):
-            if result.get("error") == "unsupported operation":
-                # Existing runners stay up across a dispatcher release.
+            if (
+                result.get("error") == "unsupported operation"
+                and expected_compaction_sequence is None
+                and compaction_context is None
+            ):
+                # Existing runners stay up across a dispatcher release. Never drop a requested fence.
                 return await self.send_message(command_id, message)
             raise RuntimeError(result.get("error", "runner rejected Firestorm update"))
         return result

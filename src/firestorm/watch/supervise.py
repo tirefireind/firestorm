@@ -438,6 +438,8 @@ class Supervising:
         self._announced_limits: tuple[int, dict[str, int]] | None = None
         #: The subgoals the head was last told, so a restated list is told as superseding the old.
         self._told_subgoals: tuple[str, ...] | None = None
+        #: Compaction cursor carried by the last accepted wake of each head.
+        self._seen_compaction_seq: dict[str, int] = {}
         self._worklist = TattleWorklist(plan)
         #: Heads already stopped for a changed goal, so each is logged once.
         self._redriven: set[str] = set()
@@ -961,13 +963,15 @@ class Supervising:
             )
         ]
 
-    def _standing(self) -> str:
-        """What closes every wake: the current objective, subgoals, and grading instructions."""
+    def _standing(self, *, include_objective: bool = True, compacted: bool = False, restated: bool = False) -> str:
+        """Render the authoritative standing context or the short grading reminder."""
         return self._wake_text(
             "standing",
             goal=self.config.goal,
             subgoals=self.config.subgoals,
-            restated=self._told_subgoals is not None and self._told_subgoals != self.config.subgoals,
+            restated=restated,
+            compacted=compacted,
+            include_objective=include_objective,
         )
 
     def _present(self) -> str:
@@ -2956,6 +2960,7 @@ class Supervising:
             repository=(config.forgejo_url.rstrip("/"), config.repo),
             invoke=True,
         )
+        restated = self._told_subgoals is not None and self._told_subgoals != config.subgoals
         return "\n".join(
             [
                 *([mirror_text(seen)] if seen else []),
@@ -2971,7 +2976,7 @@ class Supervising:
                 *self._goal_loop_lines(),
                 *self._plan_frontier(),
                 "",
-                self._standing() + self.service.web_store.topics.context(config.id, now),
+                self._standing(restated=restated) + self.service.web_store.topics.context(config.id, now),
             ]
         )
 
@@ -3282,7 +3287,8 @@ class Supervising:
             # the limits is the head's to act on.
             self.records.event(self.config.id, guidance, now, ambient=self._announced_limits in (None, limits))
             self._announced_allocation, self._announced_limits = guidance, limits
-        if self._told_subgoals is not None and self._told_subgoals != self.config.subgoals:
+        subgoals = self.config.subgoals
+        if self._told_subgoals is not None and self._told_subgoals != subgoals:
             updated = "The director updated your subgoals."
             pending = self.records.q.undelivered_dispatch_events(watch_id=self.config.id).fetchall()
             if not any(row.text == updated for row in pending):
@@ -3298,17 +3304,40 @@ class Supervising:
                 text = self._wake_text("idle", unaccounted=detail)
                 self.records.event(self.config.id, text, now)
                 events = self.records.wake_events(self.config.id)
-        # Topic facts only ride along after normal policy has already chosen to wake this prime.
-        if events and await self._tell_head(
+        if not events:
+            return
+        # Read the admitting runner's cursor, not the asynchronously ingested web transcript.
+        # Old resident runners cannot fence admission, so give them full context on every wake.
+        compaction_seq = summary.get("last_compaction_sequence")
+        compacted = compaction_seq is not None and compaction_seq > self._seen_compaction_seq.get(activation, 0)
+        # After a dispatcher restart we do not know which subgoals the resident head last received.
+        restated = self._told_subgoals != subgoals
+        full_context = restated or compacted or compaction_seq is None
+        standing = self._standing(include_objective=full_context, compacted=compacted, restated=restated)
+        if await self._tell_head(
             activation,
             events,
             now,
-            f"\n\nWhat stands now:\n{self._present()}\n\n{self._standing()}"
+            f"\n\nWhat stands now:\n{self._present()}\n\n{standing}"
             + self.service.web_store.topics.context(self.config.id, now),
+            expected_compaction_sequence=compaction_seq,
+            # Pi may compact while preparing the notice-triggered turn, after runner admission.
+            compaction_context=None if full_context else self._standing(restated=True),
         ):
-            self._told_subgoals = self.config.subgoals
+            self._told_subgoals = subgoals
+            if compaction_seq is not None:
+                self._seen_compaction_seq[activation] = compaction_seq
 
-    async def _tell_head(self, activation: str, events: list[Any], now: datetime, context: str = "") -> bool:
+    async def _tell_head(
+        self,
+        activation: str,
+        events: list[Any],
+        now: datetime,
+        context: str = "",
+        *,
+        expected_compaction_sequence: int | None = None,
+        compaction_context: str | None = None,
+    ) -> bool:
         if not events:
             return False
         message = "Firestorm, since you last heard:\n" + "\n".join(f"- [{row.at[:16]}] {row.text}" for row in events)
@@ -3318,8 +3347,17 @@ class Supervising:
             web = self.service.web_store
             with web.q.transaction(mode="IMMEDIATE"):
                 web.envelopes.link(input_cause(activation, command), root)
+        messenger = self.service.messenger(activation)
         try:
-            result = await self.service.messenger(activation).send_notice(command, message + context)
+            if expected_compaction_sequence is None:
+                result = await messenger.send_notice(command, message + context)
+            else:
+                result = await messenger.send_notice(
+                    command,
+                    message + context,
+                    expected_compaction_sequence=expected_compaction_sequence,
+                    compaction_context=compaction_context,
+                )
         except (OSError, ConnectionError, RuntimeError):
             return False
         if result.get("status") != "accepted":

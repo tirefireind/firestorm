@@ -409,6 +409,7 @@ class Runners:
             "agent_phase": "running",
             "is_streaming": True,
             "last_sequence": 0,
+            "last_compaction_sequence": 0,
             "budget": {"state": "within"},
         }
         if kwargs.get("start_idle"):
@@ -463,7 +464,19 @@ class Runners:
             self.runners.messages.setdefault(self.activation_id, []).append((command_id, message))
             return {"status": "accepted"}
 
-        async def send_notice(self, command_id: str, message: str) -> dict:
+        async def send_notice(
+            self,
+            command_id: str,
+            message: str,
+            *,
+            expected_compaction_sequence: int | None = None,
+            compaction_context: str | None = None,
+        ) -> dict:
+            summary = self.runners.summaries.get(self.activation_id, {})
+            if expected_compaction_sequence is not None and expected_compaction_sequence != summary.get(
+                "last_compaction_sequence"
+            ):
+                return {"status": "compaction_changed"}
             return await self.send_message(command_id, message)
 
         async def interrupt_activation(self, *, activation_id, outcome, role, task_ref, task_revision) -> dict:

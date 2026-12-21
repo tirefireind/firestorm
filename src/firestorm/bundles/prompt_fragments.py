@@ -17,7 +17,7 @@ _CONTRACTS = {
     "implementer": ("parts/implementer.md.j2", {"test_policy"}),
     "prime_wake": ("parts/prime_wake.md.j2", {
         "kind", "unaccounted", "merge_count", "commits", "spots", "used", "capacity",
-        "buckets", "reserved", "restated", "goal", "subgoals",
+        "buckets", "reserved", "restated", "compacted", "include_objective", "goal", "subgoals",
     }),
     "prime_conversation": ("parts/prime_conversation.md.j2", {
         "kind", "repo", "checkout", "branch", "goal", "trusted_ref", "trusted_sha", "readable", "suggest_title",
