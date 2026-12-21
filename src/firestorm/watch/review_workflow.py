@@ -944,7 +944,8 @@ class ReviewWorkflow:
         review.cases.note(review.config.id, pr.number, f"flow {outcome['state']}: {summary}"[:300])
         if answer:
             review._answer(
-                case, result, outcome["state"], outcome.get("review_url"), now, pr=pr, include_body=True, policy=policy
+                case, result, outcome["state"], outcome.get("review_url"), now,
+                pr=pr, detail=outcome["detail"], include_body=True, policy=policy,
             )
 
 

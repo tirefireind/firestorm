@@ -26,6 +26,7 @@ from firestorm.watch.ci_triage import (
 )
 from firestorm.watch.config import MEND, SUPERVISE, WatchConfig, resolve_credential
 from firestorm.watch.mend_policy import (
+    DIRECTOR,
     FAILING,
     REBASE,
     MendDecision,
@@ -245,6 +246,7 @@ class Mending:
                     state=state,
                     head_ref=pr.head_ref,
                     changed_at=pr.closed_at or pr.updated_at,
+                    wip=pr.wip,
                     **seen,
                 )
             )
@@ -304,6 +306,22 @@ class Mending:
         decision = execution_decision(entry, facts, policy=self.config.policy, chart=self.service.bound.turn_chart)
         self._record_effect(span, decision.head_sha, entry, decision, now)
         return decision
+
+    @staticmethod
+    def _draft_reason(pr: int) -> str:
+        return f"#{pr} is draft/WIP; mark it ready before a follow-up can take a hold"
+
+    def _draft_blocked(self, pr: RepairPull, *, parked: bool) -> bool:
+        if pr.wip:
+            return parked or self.config.policy.visible_follow_up_hold
+        if parked:
+            # The list can lag a live refusal. Require the same live source to clear it.
+            try:
+                live = self.forgejo.pull(pr.number)
+            except ForgejoError:
+                return True
+            return live.state == "open" and live.wip
+        return False
 
     def _turn(
         self, span: Span, pulls: list[RepairPull], pending: PendingRebase | None, cases: list[MendView], now: datetime,
@@ -412,9 +430,11 @@ class Mending:
             for pr in self.forgejo.open_pulls()
             if self._is_repair(pr, bases) and pr.head_ref.startswith(policy.branch_prefix)
         ]
+        parked = {row.span: row.draft_pr for row in self.cases.q.mend_draft_parks(watch_id=config.id)}
         observations, ready = [], []
         for span in spans:
             pulls = []
+            draft_pr = None
             decision = scope(
                 span, policy=policy, chart=self.service.bound.turn_chart,
                 observe=lambda trace: self.service.store.record_decision(
@@ -428,6 +448,11 @@ class Mending:
                 pulls, pending = self._repair_pulls(span, opened, now)
                 cases = self.cases.views(config.id, span.id)
                 decision = self._turn(span, pulls, pending, cases, now)
+                if decision.dispatch and decision.pr is not None:
+                    pr = next((pr for pr in pulls if pr.number == decision.pr and pr.state == "open"), None)
+                    if pr and self._draft_blocked(pr, parked=parked.get(span.id) == pr.number):
+                        draft_pr = pr.number
+                        decision = MendDecision(DIRECTOR, self._draft_reason(pr.number), pr=pr.number, head_sha=pr.head_sha)
             observations.append(
                 {
                     "span": span.id,
@@ -435,6 +460,7 @@ class Mending:
                     "open_sha": span.open_sha,
                     "turn": decision.turn,
                     "reason": decision.reason,
+                    "draft_pr": draft_pr,
                     "trace": None if scope_gate else decision.trace,
                     "invoked_from": (getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
                     "target_scope": target_scope(getattr(self.service.bound, "target", None)),
@@ -456,7 +482,7 @@ class Mending:
                         f"open, and new repairs wait below {limit}"
                     )
             ready = [item for item in ready if item[1].pr is not None]
-        self.cases.replace_observations(config.id, observations, now)
+        self.cases.replace_observations(config.id, observations, now, wake_on_director_turn=config.kind == SUPERVISE)
         self.offer([self._request(span, decision, trunk_sha) for span, decision, _ in ready], now)
 
     def request_class(self, case: Any) -> str:
@@ -704,6 +730,11 @@ class Mending:
             effect = route(restack_unavailable=True)
         if effect.action != "start_follow_up":
             return {"activation_id": None, "reason": effect.reason}
+        if effect.visible_hold and pr.wip:
+            # The execution pin, not the config default, owns the actual hold intent.
+            reason = self._draft_reason(pr.number)
+            self.cases.park_draft(config.id, span.id, pr.number, reason, now, wake=config.kind == SUPERVISE)
+            return {"activation_id": None, "reason": reason}
         if self.service.store.pull_held(config.repo_key, pr.number):
             return {"activation_id": None, "reason": "pull request held by another activation"}
         self.service.workspace(slot, pr.head_sha, role=self.role, branch=pr.head_ref)

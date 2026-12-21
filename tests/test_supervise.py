@@ -36,6 +36,7 @@ from firestorm.plugins.git import CheckoutError, GitRebase, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
+from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
 from firestorm.watch.config import TEXT_ONLY_MODE
@@ -4078,11 +4079,77 @@ def test_rerun_ci_is_bound_to_failed_forge_runs_and_one_attempt_per_head(tmp_pat
     assert "CI was already rerun once at" in repeat.text and not repeat.ambient
 
 
-def _needs_follow_up(rig: Rig) -> None:
+def _needs_follow_up(rig: Rig, *, visible_hold: bool = True) -> None:
     _opened(rig, rig.start())
-    assert rig.service.config.policy.visible_follow_up_hold
+    assert rig.service.config.policy.visible_follow_up_hold == visible_hold
     assert not rig.forgejo.labelled  # No visible hold on the first turn.
     rig.forgejo.review(1401, "claude-reviewer", "REQUEST_CHANGES", sha(1401))
+
+
+@pytest.mark.parametrize("draft,title", [(True, "Draft repair"), (False, "WIP: repair")])
+def test_draft_follow_up_parks_without_admission_and_resumes_when_ready(tmp_path: Path, draft, title):
+    rig = Rig(tmp_path, visible_hold=True)
+    _needs_follow_up(rig)
+    pr = rig.forgejo.pulls[1401]
+    rig.forgejo.pulls[1401] = replace(pr, draft=draft, title=title)
+    work = rig.service.work
+    cases = work.tasks.cases.for_span(work.config.id, 1)
+    for seconds in (120, 180, 240):
+        result = rig.tick(seconds)
+        assert not result.get("admission_failed")
+        assert result["sweep"]["dispatched"] == []
+    assert work.tasks.cases.for_span(work.config.id, 1) == cases
+    assert rig.forgejo.labelled == []
+    [obs] = rig.service.store.q.mend_observations(watch_id=work.config.id).fetchall()
+    assert obs.turn == "director"
+    assert rig.service.store.supervisor_usage(work.config.id)["finisher"] == 0
+    [event] = [row for row in work.records.events(work.config.id) if "draft/WIP" in row.text]
+    assert "Task 1" in event.text and "#1401" in event.text and not event.ambient
+
+    rig.forgejo.pulls[1401] = pr
+    assert len(rig.tick(300)["sweep"]["dispatched"]) == 1
+    assert rig.forgejo.labelled == [("add", 1401, "wip")]
+
+
+@pytest.mark.parametrize("pinned,stale_listing", [(False, True), (True, False), (True, True)])
+def test_follow_up_parks_on_live_draft_refusal(tmp_path: Path, monkeypatch, pinned: bool, stale_listing: bool):
+    rig = Rig(tmp_path, visible_hold=not pinned)
+    _needs_follow_up(rig, visible_hold=not pinned)
+    if pinned:
+        definition = json.loads(StateChart.from_defs("mend_turn.star").definition)
+        definition["source"] = definition["source"].replace(
+            'action = "start_follow_up", visible_hold = policy.visible_follow_up_hold',
+            'action = "start_follow_up", visible_hold = True',
+        )
+        rig.service.bound = replace(
+            rig.service.bound, turn_chart=StateChart.from_source(chart_name="mend_turn", **definition)
+        )
+    work = rig.service.work
+    cases = work.tasks.cases.for_span(work.config.id, 1)
+    pr = rig.forgejo.pulls[1401]
+    if stale_listing:
+        listed = rig.forgejo.open_pulls()
+        monkeypatch.setattr(rig.forgejo, "open_pulls", lambda: listed)
+    rig.forgejo.pulls[1401] = replace(pr, draft=True)
+
+    result = rig.tick(120)
+    [refused] = result["admission_failed"]
+    assert "draft/WIP" in refused["reason"]
+    [obs] = rig.service.store.q.mend_observations(watch_id=work.config.id).fetchall()
+    assert obs.turn == "director"
+    for seconds in (180, 240):
+        result = rig.tick(seconds)
+        assert not result.get("admission_failed")
+        assert result["sweep"]["dispatched"] == []
+    assert work.tasks.cases.for_span(work.config.id, 1) == cases
+    assert rig.forgejo.labelled == []
+    assert rig.service.store.supervisor_usage(work.config.id)["finisher"] == 0
+    [wake] = [row for row in work.records.events(work.config.id) if "draft/WIP" in row.text]
+    assert not wake.ambient and "mark it ready" in wake.text
+
+    rig.forgejo.pulls[1401] = pr
+    assert len(rig.tick(300)["sweep"]["dispatched"]) == 1
+    assert rig.forgejo.labelled == [("add", 1401, "wip")]
 
 
 @pytest.mark.parametrize("replacement", [False, True])

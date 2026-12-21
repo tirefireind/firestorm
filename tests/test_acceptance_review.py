@@ -254,7 +254,7 @@ def _submit_acceptance_tool(rig, activation, pr, report):
     async def emit(*args, **kwargs):
         pass
 
-    runtime = SimpleNamespace(store=rig.web, emit=emit)
+    runtime = SimpleNamespace(store=rig.web, emit=emit, driver_path=rig.dispatch_path)
     assert request["url"] == "http://bridge.invalid/api/agent/pr-review"
     assert request["method"] == "POST"
     route = next(

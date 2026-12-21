@@ -32,7 +32,7 @@ from firestorm.plugins.forgejo import ForgejoError
 from firestorm.runtime.attachments import MAX_REQUEST_BYTES
 from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
-from firestorm.watch.cases import read_agent_audit, read_watch_status
+from firestorm.watch.cases import read_agent_audit, read_watch_status, review_expects_report
 from firestorm.watch.config import SUPERVISE
 from firestorm.watch.review_refinement import decide_refinement
 
@@ -99,8 +99,16 @@ def watch_routes(
         try:
             command_id, pr, head_sha = body["idempotency_key"], body["pr"], body["head_sha"]
             report = body.get("report")
-            verdict = body["verdict"] if report is None else "no_verdict"
-            review_body = body["body"] if report is None else "Structured review report submitted."
+            panel = review_expects_report(host.driver_path, activation_id)
+            if panel:
+                if report is None or body.get("verdict", "no_verdict") != "no_verdict":
+                    raise ValueError("This panel assignment needs a structured report, not a standalone verdict.")
+                verdict = "no_verdict"  # Neutral transport value; the panel decides the verdict.
+                review_body = summary = "Structured review report submitted."
+            else:
+                if report is not None:
+                    raise ValueError("This standalone review needs verdict, body and summary without a report.")
+                verdict, review_body, summary = body["verdict"], body["body"], body["summary"]
             passes, refinement = None, None
             if (
                 verdict in ("approve", "request_changes")
@@ -139,7 +147,7 @@ def watch_routes(
                 head_sha=head_sha,
                 verdict=verdict,
                 body=review_body,
-                summary=body["summary"] if report is None else "Structured review report submitted.",
+                summary=summary,
                 checks=body.get("checks", []),
                 ci_unrelated=body.get("ci_unrelated", []),
                 max_severity=body.get("max_severity"),
@@ -149,6 +157,9 @@ def watch_routes(
             )
         except (KeyError, TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
+        except sqlite3.OperationalError:
+            log.warning("Review intake storage unavailable for %s", activation_id, exc_info=True)
+            return JSONResponse({"error": "Review intake storage unavailable; retry the submission."}, status_code=503)
         if result.get("status") != "refinement_requested" and not result["duplicate"]:
             await host.emit(
                 activation_id,
@@ -156,7 +167,7 @@ def watch_routes(
                 verdict=result["verdict"] if report is None else "report",
                 pr=body["pr"],
                 head_sha=body["head_sha"],
-                summary=body.get("summary") or "Structured review report submitted.",
+                summary=summary,
                 checks=body.get("checks", []),
                 ci_unrelated=body.get("ci_unrelated", []),
             )

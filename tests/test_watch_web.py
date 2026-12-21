@@ -85,9 +85,9 @@ def console(tmp_path: Path):
     def render(name: str, **context) -> HTMLResponse:
         return HTMLResponse(f"{name}:{sorted(context)}")
 
-    runtime = SimpleNamespace(
-        store=web, driver_path=tmp_path / "dispatch.sqlite3", emit=emit, _replay_runner_journal=lambda _: None
-    )
+    dispatch_path = tmp_path / "dispatch.sqlite3"
+    DispatchStore(dispatch_path).db.close()
+    runtime = SimpleNamespace(store=web, driver_path=dispatch_path, emit=emit, _replay_runner_journal=lambda _: None)
     routes = {route.path: route for route in watch_routes(lambda: runtime, agent_session, render)}
     return SimpleNamespace(web=web, routes=routes, emitted=emitted, tmp_path=tmp_path, runtime=runtime)
 
@@ -204,10 +204,38 @@ def test_a_critic_may_name_ci_failures_it_could_not_tie_to_the_change(console) -
     assert console.emitted[-1][2]["ci_unrelated"] == ["//packages/game:test_halden_ship"]
 
 
+@pytest.mark.parametrize("verdict", ["approve", "request_changes", None])
+def test_standalone_report_is_rejected_without_consuming_the_verdict(console, verdict) -> None:
+    console.web.register_activation(
+        activation_id="cr-standalone", job_id="cl-review", role="critic", task_ref=f"pr:8@{HEAD}", tasking="Review #8"
+    )
+    body = {
+        "activation_id": "cr-standalone",
+        "idempotency_key": "review-8",
+        "pr": 8,
+        "head_sha": HEAD,
+        "report": {"schema_version": 1, "findings": []},
+        **({"verdict": verdict, "body": "Review text", "summary": "Reviewed."} if verdict else {}),
+    }
+    route = console.routes["/api/agent/pr-review"]
+    status, response = call(route, body=body)
+    assert status == 409 and "standalone" in response["error"]
+    assert console.web.pr_review_for_activation("cr-standalone") is None
+    assert console.emitted == []
+    del body["report"]
+    body.update(verdict=verdict or "approve", body="Review text", summary="Reviewed.")
+    assert call(route, body=body)[1]["verdict"] == body["verdict"]
+
+
 def test_a_structured_review_report_is_validated_and_recorded_idempotently(console) -> None:
     console.web.register_activation(
         activation_id="cr-report", job_id="cl-review", role="critic", task_ref=f"pr:8@{HEAD}", tasking="Review #8"
     )
+    dispatch = DispatchStore(console.runtime.driver_path)
+    with closing(dispatch.db), dispatch.db:
+        dispatch.watches.q.insert_review_run_future(
+            run_id="run-8", future_key="lens", request_hash="pinned", activation_id="cr-report"
+        )
     body = {
         "activation_id": "cr-report",
         "idempotency_key": "report-8",
@@ -216,6 +244,10 @@ def test_a_structured_review_report_is_validated_and_recorded_idempotently(conso
         "report": {"schema_version": 1, "findings": []},
     }
     route = console.routes["/api/agent/pr-review"]
+    standalone = {key: value for key, value in body.items() if key != "report"}
+    standalone.update(verdict="approve", body="Review text", summary="Reviewed.")
+    assert call(route, body=standalone)[0] == 409
+    assert call(route, body={**body, "verdict": "approve"})[0] == 409
     assert call(route, body={**body, "report": {**body["report"], "schema_version": 3}})[0] == 409
     # An actor cannot opt its assignment into another report version, even by
     # supplying the host's option as an extra member of the transport envelope.
@@ -232,6 +264,27 @@ def test_a_structured_review_report_is_validated_and_recorded_idempotently(conso
     recorded = console.web.pr_review_for_activation("cr-report")
     assert recorded["verdict"] == "no_verdict"
     assert recorded["report"] == {"checks": [], "limitations": [], **body["report"]}
+
+
+def test_review_intake_retries_if_the_configured_dispatch_db_is_unavailable(console) -> None:
+    console.web.register_activation(
+        activation_id="cr-1", job_id="cl-review", role="critic", task_ref=f"pr:7@{HEAD}", tasking="Review #7"
+    )
+    console.runtime.driver_path = console.runtime.driver_path.with_name("missing.sqlite3")
+    status, _ = call(
+        console.routes["/api/agent/pr-review"],
+        body={
+            "activation_id": "cr-1",
+            "idempotency_key": "call-1",
+            "pr": 7,
+            "head_sha": HEAD,
+            "verdict": "approve",
+            "body": "Looks right.",
+            "summary": "Clean.",
+        },
+    )
+    assert status == 503
+    assert console.web.pr_review_for_activation("cr-1") is None
 
 
 def test_a_menders_outcome_is_saved_once_and_only_from_a_mender(console) -> None:

@@ -738,7 +738,7 @@ class WatchStore:
             )
 
     def replace_observations(self, watch_id: str, rows: list[dict[str, Any]], now: datetime) -> None:
-        """Keep `since` while a pull request's turn is unchanged, so a stall has an age."""
+        """Keep the age of an unchanged turn and queue any new handoff in the same transaction."""
         stamp = _stamp(now)
         with self.db:
             prior = {row.pr: row for row in self.q.observations(watch_id=watch_id).fetchall()}
@@ -764,11 +764,9 @@ class WatchStore:
                     invoked_from=row.get("invoked_from"), target_scope=row.get("target_scope"),
                 )
                 before = prior.get(row["pr"])
-                since = (
-                    before.since
-                    if before and (before.turn, before.head_sha) == (row["turn"], row["head_sha"])
-                    else stamp
-                )
+                same_turn = before and (before.turn, before.head_sha) == (row["turn"], row["head_sha"])
+                if not same_turn and (wake := row.get("owner_wake")):
+                    self.q.insert_dispatch_event(at=stamp, ambient=0, **wake)
                 self.q.insert_observation(
                     watch_id=watch_id,
                     pr=row["pr"],
@@ -776,7 +774,7 @@ class WatchStore:
                     head_sha=row["head_sha"],
                     turn=row["turn"],
                     reason=row["reason"][:300],
-                    since=since,
+                    since=before.since if same_turn else stamp,
                     observed_at=stamp,
                 )
 
@@ -993,8 +991,35 @@ class MendCases:
         with self.db:
             self.q.set_mend_observation_reason(watch_id=watch_id, span=span, reason=reason[:300])
 
-    def replace_observations(self, watch_id: str, rows: list[dict[str, Any]], now: datetime) -> None:
-        """Keep `since` while a span's turn is unchanged, so a stall has an age."""
+    def _wake_director_turn(self, watch_id: str, span: int, reason: str, stamp: str) -> None:
+        self.q.insert_dispatch_event(
+            watch_id=watch_id, at=stamp, text=f"Task {span} needs your attention: {reason[:300]}",
+            ambient=0, plan_root_id=None,
+        )
+
+    def park_draft(
+        self, watch_id: str, span: int, pr: int, reason: str, now: datetime, *, wake: bool,
+    ) -> None:
+        """Remember the live refusal before the next sweep can offer the same task."""
+        stamp = _stamp(now)
+        with self.db:
+            before = self.q.mend_observation_turn(watch_id=watch_id, span=span)
+            if before is None:
+                return
+            self.q.park_mend_observation_for_draft(watch_id=watch_id, span=span, pr=pr, reason=reason, at=stamp)
+            self.store._record_transition(watch_id, "mend_turn", f"span:{span}", "director", "draft/WIP", stamp)
+            if wake and before.turn != "director":
+                self._wake_director_turn(watch_id, span, reason, stamp)
+
+    def replace_observations(
+        self,
+        watch_id: str,
+        rows: list[dict[str, Any]],
+        now: datetime,
+        *,
+        wake_on_director_turn: bool = False,
+    ) -> None:
+        """Record turns and any actionable handoff atomically, not once per sweep."""
         stamp = _stamp(now)
         with self.db:
             prior = {row.span: row for row in self.q.mend_observations(watch_id=watch_id).fetchall()}
@@ -1014,6 +1039,8 @@ class MendCases:
                     stamp,
                     invoked_from=row.get("invoked_from"), target_scope=row.get("target_scope"),
                 )
+                if wake_on_director_turn and row["turn"] == "director" and (not before or before.turn != "director"):
+                    self._wake_director_turn(watch_id, row["span"], row["reason"], stamp)
                 self.q.insert_mend_observation(
                     watch_id=watch_id,
                     span=row["span"],
@@ -1023,6 +1050,7 @@ class MendCases:
                     reason=row["reason"][:300],
                     observed_at=stamp,
                     since=before.since if before and before.turn == row["turn"] else stamp,
+                    draft_pr=row.get("draft_pr"),
                 )
 
 
@@ -1034,6 +1062,15 @@ def _read_db(path: Path | None, fn: Any) -> Any:
             return fn(WatchStore(db, migrate=False))
         except sqlite3.OperationalError:
             return None
+
+
+def review_expects_report(path: Path | None, activation_id: str) -> bool:
+    """Workflow futures submit reports; the dispatcher pins the future before launch."""
+    if path is None:
+        return False
+    # When dispatch is configured, an unreadable database is not evidence of a standalone review.
+    with closing(read_only(path, database="dispatch")) as db:
+        return Queries(db).review_run_future(activation_id=activation_id) is not None
 
 
 def read_packet(path: Path, activation_id: str) -> dict[str, Any] | None:

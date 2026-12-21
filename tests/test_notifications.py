@@ -321,6 +321,45 @@ def test_reply_receipt_releases_only_its_own_owner_hold(runtime, receipt, state)
     asyncio.run(exercise())
 
 
+def test_consultation_expiry_wakes_a_replacement_prime_once(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "state.sqlite3"))
+    runtime = Runtime()
+    store = runtime.store
+    add_job(store, "sv-prime", "Prime", "goal:contact-light/source")
+    for activation in ("first-head", "next-head"):
+        store.register_activation(
+            activation_id=activation, job_id="sv-prime", role="supervisor", task_ref="goal:sv-prime", tasking="Prime"
+        )
+    question = asyncio.run(
+        runtime.question(
+            "sv-prime",
+            "Adapter contract",
+            "Should it stay private?",
+            details={
+                "decision_needed": "Choose the adapter scope.",
+                "options": [
+                    {"id": "private", "label": "Keep private", "consequence": "No migration.", "recommended": True},
+                    {"id": "public", "label": "Make public", "consequence": "Migrate consumers."},
+                ],
+            },
+            session_id="first-head",
+            idempotency_key="first-question",
+        )
+    )
+    note = store.needs_attention()[0]
+    deadline = datetime.fromisoformat(note["created_at"]).replace(tzinfo=timezone.utc) + timedelta(
+        seconds=runtime.owner_question_ttl
+    )
+    store.set_session_status("first-head", "archived")
+
+    assert runtime.expire_owner_questions(now=deadline) == 1
+    assert runtime.expire_owner_questions(now=deadline) == 0
+    assert store.fire_due_agent_wakes("sv-prime", deadline) == (1, False)
+    assert store.fire_due_agent_wakes("sv-prime", deadline) == (0, False)
+    [message] = store.pending_session_messages("next-head")
+    assert question in message.message and "expired" in message.message
+
+
 @pytest.mark.parametrize("dismiss_first", [False, True])
 def test_unanswered_owner_questions_expire_and_the_agent_can_ask_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dismiss_first: bool

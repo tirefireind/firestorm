@@ -74,6 +74,7 @@ from firestorm.watch.review_continuation import (
 from firestorm.watch.review_continuation import compatibility_policy as compatibility_continuation
 from firestorm.watch.review_publication import (
     FINISH_STATES,
+    OWNER_ATTENTION_STATES,
     PUBLICATION,
     PublicationPolicy,
     compatibility_policy,
@@ -756,6 +757,23 @@ class Reviewing(ReplayObservations):
                 # this snapshot does not admit new actor requests.
                 if offered.dispatch or (run and run.state in ("running", "held")):
                     ready.append((pr, reviews, ci_state, contexts, offered, decision, intake))
+                elif (
+                    owner and not self.config.dry_run and observed and run is None and state is None
+                    and decision.turn == offered.turn == "director"
+                    and decision.trace is not None and decision.trace.exit == "escalated"
+                ):
+                    # Admission can turn an escalation into a wait with the same turn.
+                    # Use the chart's original exit; ordinary approval is terminal, not escalated.
+                    latest = self.cases.q.latest_review_case_at_head(watch_id=watch_id, pr=pr.number, head_sha=pr.head_sha)
+                    settled = latest and latest.base_ref == pr.base_ref and latest.state in OWNER_ATTENTION_STATES
+                    if not settled and (recipient := self._review_wake_owner(owner)):
+                        observations[-1]["owner_wake"] = {
+                            "watch_id": recipient,
+                            "text": f"Review of #{pr.number} at {pr.head_sha[:10]} needs owner attention: {decision.reason}",
+                            "plan_root_id": self.service.web_store.envelopes.cause(
+                                pull_cause(self.config.repo_key, pr.number)
+                            ),
+                        }
         # The merge-triggered full snapshot, not these branch tips alone, admits work.
         ready = [item for item in ready if item[0].number not in changed]
         self.cases.replace_observations(watch_id, observations, now)
@@ -2459,7 +2477,7 @@ class Reviewing(ReplayObservations):
             outcome["acceptance_live"] = writable and (
                 receipt_live or outcome["state"] in ("no_verdict", "needs_decision")
             )
-        return pr, outcome, "answer" in effects
+        return pr, outcome, "answer" in effects or outcome["state"] in OWNER_ATTENTION_STATES
 
     def _publication_snapshot(
         self,
@@ -2502,7 +2520,7 @@ class Reviewing(ReplayObservations):
         except RuleError as exc:
             return await self.service.close(case.activation_id, "failed", now, detail=str(exc)[:300])
         if answer:
-            self._answer(case, review, outcome["state"], outcome.get("review_url"), now, pr=pr)
+            self._answer(case, review, outcome["state"], outcome.get("review_url"), now, pr=pr, detail=outcome["detail"])
         outcome.pop("published_at", None)
         return await self.service.close(
             case.activation_id, outcome.pop("state"), now, verdict=review["verdict"], **outcome
@@ -2537,6 +2555,10 @@ class Reviewing(ReplayObservations):
             row.branch == pr.base_ref for row in self.cases.q.dispatch_branches(watch_id=requester)
         )
 
+    def _review_wake_owner(self, candidate: str | None) -> str | None:
+        job = self.service.web_store.job(candidate) if candidate else None
+        return candidate if job and job["tracker"] == f"{TRACKER_BY_KIND[SUPERVISE]}:{self.config.repo}" else None
+
     def _answer(
         self,
         case: Any,
@@ -2546,6 +2568,7 @@ class Reviewing(ReplayObservations):
         now: datetime,
         *,
         pr: PullRequest | None = None,
+        detail: str | None = None,
         include_body: bool = False,
         policy: PublicationPolicy | None = None,
     ) -> None:
@@ -2553,7 +2576,12 @@ class Reviewing(ReplayObservations):
         asked = next(
             (request for request in self.cases.open_review_requests(self.config.id) if request.pr == case.pr), None
         )
-        if asked is None:
+        # These settlements require owner action without a confirmed Forgejo review to
+        # surface the handoff through ordinary PR following.
+        owner = None
+        if state in OWNER_ATTENTION_STATES and pr is not None and not self.config.dry_run:
+            owner = self._review_wake_owner(self.repairs.observe_owner(pr))
+        if asked is None and owner is None:
             return
         posted = {
             "posted": "posted",
@@ -2567,6 +2595,21 @@ class Reviewing(ReplayObservations):
             "dry_run": "dry run, not posted",
             "duplicate_finding": "repeat blocking finding withheld for owner decision",
         }.get(state, state)
+        text = (
+            f"Review of #{case.pr} at {case.head_sha[:10]}: "
+            f"{review['verdict']} ({posted}{', ' + url if url else ''}). "
+            + (f"{detail} " if state == "publication_unresolved" and detail else "")
+            + review["summary"]
+            + ("\n\n" + review["body"][:6000] if include_body else "")
+        )
+        root = self.service.web_store.envelopes.cause(pull_cause(self.config.repo_key, case.pr))
+        if owner and (asked is None or asked.requester != owner):
+            with self.cases.db:
+                self.cases.q.insert_dispatch_event(
+                    watch_id=owner, at=now.isoformat(), text=text[:4000], ambient=0, plan_root_id=root
+                )
+        if asked is None:
+            return
         assigned, integration = self._requester_assignment(asked.requester, pr) if pr else (False, False)
         try:
             policy = policy or self._publication_policy(case)
@@ -2586,7 +2629,9 @@ class Reviewing(ReplayObservations):
             ):
                 raise RuleError("invalid review requester disposition")
         except RuleError as exc:
-            log.warning("%s did not answer review request for #%s: %s", self.config.id, case.pr, exc)
+            log.warning("%s could not route review request for #%s: %s", self.config.id, case.pr, exc)
+            if asked.requester == owner:
+                self.cases.tell_requester(asked, "answered", text, now, close=True, ambient=False, root_id=root)
             return
         self.cases.record_decision(
             self.config.id,
@@ -2599,18 +2644,17 @@ class Reviewing(ReplayObservations):
             invoked_from=policy.target.get("invoked_from") or policy.target.get("name"),
             target_scope=target_scope(policy.target),
         )
-        if reply["mode"] == "skip":
+        wakes_owner = asked.requester == owner
+        if reply["mode"] == "skip" and not wakes_owner:
             return
         self.cases.tell_requester(
             asked,
             "answered",
-            f"Review of #{case.pr} at {case.head_sha[:10]}: "
-            f"{review['verdict']} ({posted}{', ' + url if url else ''}). {review['summary']}"
-            + ("\n\n" + review["body"][:6000] if include_body else ""),
+            text,
             now,
-            close=reply["close"],
-            ambient=reply["mode"] == "ambient",
-            root_id=self.service.web_store.envelopes.cause(pull_cause(self.config.repo_key, case.pr)),
+            close=reply["close"] or wakes_owner,
+            ambient=reply["mode"] == "ambient" and not wakes_owner,
+            root_id=root,
         )
 
     def free(self, activation_id: str) -> None:
@@ -2673,7 +2717,7 @@ class Reviewing(ReplayObservations):
             detail = self.pr_location(case.pr) | {"outcome": state} | (outcome.pop("pr_detail", None) or {})
             self.cases.release_held(case.activation_id, state, now=now, pr_detail=detail, **outcome)
             if review and answer and state != case.state:
-                self._answer(case, review, state, outcome.get("review_url"), now, pr=pr)
+                self._answer(case, review, state, outcome.get("review_url"), now, pr=pr, detail=outcome.get("detail"))
             if state != case.state:
                 released.append({"activation_id": case.activation_id, "state": state, **outcome})
         return released
