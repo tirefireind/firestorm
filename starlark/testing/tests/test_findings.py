@@ -329,7 +329,7 @@ def test_prior_read_keeps_pending_rechecks_ahead_of_closed_history_and_retains_r
     store = {d["doc_id"]: d for d in findings.composite_docs([old, verified, pending])}
     prior = read_priors(store, limit=2)
     assert prior == [pending, verified]
-    repeat = merged(fragment(observation(path="rechecked.py"), run="later"))
+    repeat = merged(fragment(observation(path="rechecked.py", evidence_kind="speculative"), run="later"))
     result = findings_fixture.recon(repeat, prior, None, 12)
     assert [c["finding_key"] for c in result["recheck_candidates"]] == [pending["finding_key"]]
     assert [c["finding_key"] for c in result["oscillation_suppressed"]] == [verified["finding_key"]]
@@ -339,21 +339,35 @@ def test_oscillation_needs_a_verified_resolution_old_enough_and_unchanged_span()
     [prior] = scored(*merged(fragment()))
     resolved = {**prior, "status": "resolved", "resolved_round": 2, "last_round": 2, "resolved_head_sha": "b" * 40}
     [doc] = findings.composite_docs([resolved])
-    [again] = merged(fragment(run="round4", head="c" * 40))
+    speculative = observation(evidence_kind="speculative")
+    [again] = merged(fragment(speculative, run="round4", head="c" * 40))
     unchanged = {prior["finding_key"]: True}
     assert findings_fixture.recon([again], [doc["doc"]], None, 3, unchanged)["oscillation_suppressed"] == []
     assert findings_fixture.recon([again], [doc["doc"]], None, 4)["oscillation_suppressed"] == []
     suppressed = findings_fixture.recon([again], [doc["doc"]], None, 4, unchanged)
     assert suppressed["composites"] == []
     assert suppressed["oscillation_suppressed"][0]["finding_key"] == prior["finding_key"]
-    [at_resolution_head] = merged(fragment(run="round4", head="b" * 40))
+    [at_resolution_head] = merged(fragment(speculative, run="round4", head="b" * 40))
     assert findings_fixture.recon([at_resolution_head], [resolved], None, 4)["composites"] == []
-    [at_original_head] = merged(fragment(run="round4", head="a" * 40))
+    [at_original_head] = merged(fragment(speculative, run="round4", head="a" * 40))
     assert findings_fixture.recon([at_original_head], [resolved], None, 4)["composites"][0]["status"] == "new"
-    [moved] = merged(fragment(observation(line=194), run="round4", head="c" * 40))
+    [moved] = merged(fragment(observation(line=194, evidence_kind="speculative"), run="round4", head="c" * 40))
     assert findings_fixture.recon([moved], [resolved], None, 4, unchanged)["composites"][0]["status"] == "new"
     expired = {**resolved, "status": "expired"}
     assert findings_fixture.recon([again], [expired], None, 4, unchanged)["composites"][0]["status"] == "new"
+
+
+@pytest.mark.parametrize("evidence_kind", ["executed_check", "code_trace"])
+@pytest.mark.parametrize("same_blob", [True, False])
+def test_current_evidence_reopens_resolved_identity(evidence_kind, same_blob):
+    [prior] = scored(*merged(fragment()))
+    resolved = {**prior, "status": "resolved", "resolved_round": 2, "last_round": 2, "resolved_head_sha": "b" * 40}
+    current = merged(fragment(observation(evidence_kind=evidence_kind), run="round4", head="c" * 40))
+    result = findings_fixture.recon(current, [resolved], None, 4, {prior["finding_key"]: same_blob})
+    [reopened] = result["composites"]
+    assert reopened["status"] == "persisting" and reopened["finding_key"] == prior["finding_key"]
+    assert reopened["rounds_seen"] == 2 and reopened["last_seen_round"] == 4
+    assert not result["oscillation_suppressed"] and not result["recheck_candidates"]
 
 
 @pytest.mark.parametrize(

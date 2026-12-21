@@ -1,5 +1,6 @@
 """Path-routed matrix reviews, using the same typed target as a standalone critic."""
 
+load("@firestorm//defs:findings.star", "COMPOSITE_COLLECTION", "FRAGMENT_COLLECTION", "findings")
 load("@firestorm//defs:minions.star", "review_minion")
 load("@firestorm//defs:review.star", "select_reviewers")
 
@@ -67,16 +68,59 @@ DEFAULT_LENSES = [
     ),
 ]
 
-def review_panel(name, lenses = None, slots = 5, report_protocol = storm.prompt("prompts/review_lens_protocol.md.j2"), **kwargs):
-    """Build a review_minion with the packaged matrix, or replace it with project lenses."""
+def _structured_lens(name, focus, paths = None):
+    return review_lens(name, focus, _critic(name), paths = paths)
+
+FRESH_EYES_LENSES = [
+    _structured_lens("correctness_and_invariants", "Behavior, contracts, and invariants."),
+    _structured_lens("tests_and_boundaries", "Test integrity, missing boundary cases, and verified behavior."),
+    _structured_lens("lifecycle_and_concurrency", "State transitions, concurrency, retries, and failure edges.", [
+        "**/watch/**", "**/*worker*", "**/*scheduler*", "**/*lifecycle*", "**/*async*", "**/*.go", "**/*.rs",
+    ]),
+    _structured_lens("sql_and_transactions", "Transaction boundaries, locking, and migrations.", [
+        "**/*.sql", "**/*store*", "**/cases.py", "**/*migration*",
+    ]),
+    _structured_lens("security_and_capabilities", "Trust boundaries, capabilities, and secret handling.", [
+        "**/*.star", "**/*sandbox*", "**/*auth*", "**/*capabilit*", "**/activation.py",
+    ]),
+    _structured_lens("ui_and_live_state", "Client behavior and live-state synchronization.", [
+        "**/*.html", "**/*.html.j2", "**/*.js", "**/*.ts", "**/*.tsx", "**/*.jsx", "**/*.css",
+    ]),
+]
+
+_RECHECK_KEY = "p0_recheck"
+_RECHECK_ACTOR = storm.actor(
+    name = _RECHECK_KEY,
+    role = "critic",
+    model = storm.model("openai/gpt-6.2-sol", thinking = "medium", tier = "workhorse"),
+    template = storm.prompt("prompts/p0_recheck.md.j2"),
+    budget = storm.budget(elapsed = duration.minutes(8)),
+)
+
+
+def review_panel(name, lenses = None, slots = 5, report_protocol = None, version = 1, workflow = None, **kwargs):
+    """V1 is the default. V2 can bind a graph using local scorer callables."""
+    if version == 1 and workflow == None:
+        workflow = storm.graph_ref("@firestorm//defs:review_panel.star", "panel_workflow")
+        options = dict(workflow_options = struct(reviewers = DEFAULT_LENSES if lenses == None else lenses))
+    elif version == 2:
+        workflow = workflow or storm.graph_ref("@firestorm//defs:review_panel.star", "fresh_eyes_panel")
+        options = dict(panel = struct(
+            reviewers = FRESH_EYES_LENSES if lenses == None else lenses,
+            fresh_eyes = True,
+            report_version = 2,
+            recheck_actor = _RECHECK_ACTOR,
+        ))
+    else:
+        fail("review_panel requires version 1 or 2; workflow overrides require version 2")
     return review_minion(
         name = name,
         slots = slots,
-        workflow = storm.graph_ref("@firestorm//defs:review_panel.star", "panel_workflow"),
-        workflow_options = struct(reviewers = DEFAULT_LENSES if lenses == None else lenses),
-        report_protocol = report_protocol,
-        **kwargs
+        workflow = workflow,
+        report_protocol = report_protocol or storm.prompt("prompts/review_lens_protocol.md.j2"),
+        **dict(options, **kwargs)
     )
+
 
 def _rank(finding):
     return (
@@ -231,18 +275,20 @@ def combine_reports(lenses, results):
         result["acceptance"] = acceptance
     return result
 
+def _lens_offer(lens, patch):
+    return dict(
+        key = lens.name,
+        actor = lens.actor,
+        deadline = getattr(lens, "deadline", None) or duration.hours(2),
+        retry = getattr(lens, "retry", None) or struct(attempts = 2, initial = duration.minutes(1), cap = duration.minutes(5)),
+        inputs = {"patch": patch, "novelty": dict(patch, full = True), "instructions": lens.instructions},
+    )
+
+
 def _offer(_phase, patch, roster, _results):
     # Review the whole pinned PR diff, not just the changes since the last review.
-    return [
-        dict(
-            key = lens.name,
-            actor = lens.actor,
-            deadline = getattr(lens, "deadline", None) or duration.hours(2),
-            retry = getattr(lens, "retry", None) or struct(attempts = 2, initial = duration.minutes(1), cap = duration.minutes(5)),
-            inputs = {"patch": patch, "novelty": dict(patch, full = True), "instructions": lens.instructions},
-        )
-        for lens in select_reviewers(roster.reviewers, patch)
-    ]
+    return [_lens_offer(lens, patch) for lens in select_reviewers(roster.reviewers, patch)]
+
 
 def _aggregate(_phase, patch, roster, results):
     result = combine_reports(select_reviewers(roster.reviewers, patch), results)
@@ -266,3 +312,264 @@ panel_workflow = storm.rule(
         "publish": storm.effect("post"),
     },
 )
+# The query reads the run prefix named in the journaled pointer receipt, not
+# whatever is latest on replay. Live pointers are advanced only by the host
+# when it settles a live publication; pinned dry runs keep their own history.
+_ROUNDS = "finding_rounds"
+_BATCH = 128
+_HISTORY_LIMIT = 256
+
+
+def _put_batches(effects, key, collection, documents):
+    for i in range(0, len(documents), _BATCH):
+        effects["%s-%d" % (key, i)] = dict(
+            effect = "docs_put",
+            args = dict(collection = collection, documents = documents[i:i + _BATCH]),
+        )
+
+
+def _embeddings(effects, settled, rows):
+    vectors, space, compatible = {}, None, True
+    keys = []
+    for i in range(0, len(rows), _BATCH):
+        batch = rows[i:i + _BATCH]
+        key = "panel-embed-%d" % i
+        keys.append(key)
+        effects[key] = dict(effect = "embed", args = dict(texts = [text for _, text in batch], profile = "default"))
+        receipt = settled.get(key)
+        if receipt == None or receipt["status"] != "ok":
+            continue
+        current = (receipt["embedding_space"], len(receipt["vectors"][0]))
+        if space != None and current != space:
+            # Never compare vectors from different models or dimensions.
+            compatible = False
+        space = current
+        vectors.update(zip([key for key, _ in batch], receipt["vectors"]))
+    if any([key not in settled for key in keys]):
+        return None
+    return vectors if compatible else {}
+
+
+def _acceptance_observations(report):
+    return [dict(
+        location = dict(path = f["file"], start_line = f["line"], end_line = f["line"]),
+        classification = dict(category = "requirement_drift", raw_severity = "P1", fault_steps = 1, evidence_kind = "code_trace"),
+        title = "Delivery does not meet the requirement",
+        claim = f["actual"],
+        evidence = f["evidence"],
+        acceptance = {field: f[field] for field in ["required", "actual", "acceptance_condition"]},
+    ) for f in report.get("deficiencies", [])]
+
+
+def _collect(event, lenses, reports):
+    fragments, coverage, missing = [], {}, []
+    pr, change = event["pr"], event["change"]
+    acceptance, technical = None, False
+    for lens, result in zip(lenses, reports):
+        observations = []
+        state, report = result["state"], result.get("report")
+        is_acceptance = lens.actor["name"] == _ACCEPTANCE_ACTOR
+        if state == "reported":
+            if is_acceptance and report.get("lens") == lens.name and "acceptance_verdict" in report:
+                acceptance = report
+                state = report["acceptance_verdict"]
+                observations = _acceptance_observations(report)
+            elif not is_acceptance and report.get("schema_version") == 2 and "rechecks" not in report:
+                observations = report["findings"]
+                state = "incomplete" if report.get("limitations") else "reported"
+                technical = technical or state == "reported"
+            else:
+                state = "invalid report"
+        coverage[lens.name] = state
+        if (is_acceptance and acceptance == None) or (not is_acceptance and state != "reported" and lens.required):
+            missing.append(lens.name)
+        if observations:
+            model = lens.actor["model"]
+            fragments.extend(findings.fragment_docs(observations, dict(
+                run_id = event["run_id"], activation_id = result["activation_id"],
+                pr = pr["number"], head_sha = pr["head_sha"], base_sha = change["base_sha"],
+                lens = lens.name, actor = lens.actor["name"], model = model["provider"] + "/" + model["model"],
+            )))
+    return struct(fragments = fragments, coverage = coverage, missing = missing, acceptance = acceptance, technical = technical)
+
+
+def _recheck_offer(actor, patch, candidates):
+    return dict(
+        key = _RECHECK_KEY,
+        actor = actor,
+        deadline = duration.minutes(10),
+        retry = None,
+        inputs = dict(patch = patch, candidates = [dict(
+            finding_key = c["finding_key"], location = c["match_anchor"]["location"],
+            title = c["match_anchor"]["title"], claim = c["match_anchor"]["claim"][:1500],
+        ) for c in candidates]),
+    )
+
+
+def _checked(settled, candidates):
+    report = settled.get("report") or {}
+    results = report.get("rechecks", [])
+    if settled["state"] != "reported" or report.get("schema_version") != 2 or report.get("limitations") or report.get("findings"):
+        return {}
+    expected = {c["finding_key"]: True for c in candidates}
+    by_key = {check["finding_key"]: check for check in results}
+    if len(by_key) != len(results) or sorted(by_key) != sorted(expected):
+        return {}
+    return by_key
+
+
+def _publication(composites, coverage, verdict, summary, acceptance = None, **details):
+    result = dict(
+        schema_version = 2, verdict = verdict, summary = summary, coverage = coverage,
+        body = findings.render_review(composites, coverage, summary), findings = composites, **details
+    )
+    if acceptance != None:
+        result["acceptance"] = acceptance
+    return dict(result = result, publish = verdict != "no_verdict", max_body_chars = 59000)
+
+
+def _sort_document(document):
+    return document["sort_key"]
+
+
+def panel_workflow_v2(event, attrs, settled, scorer = findings.default_scorer, shadow_scorers = []):
+    """Return the deterministic request prefix and, once settled, a publication."""
+    patch = event["change"]["patch"]
+    lenses = select_reviewers(attrs["panel"].reviewers, patch)
+    actors = [_lens_offer(lens, patch) for lens in lenses]
+    effects = {}
+    plan = dict(actors = actors, host_effects = effects, publication = None)
+    if any([lens.name not in settled for lens in lenses]):
+        return plan
+    collected = _collect(event, lenses, [settled[lens.name] for lens in lenses])
+    _put_batches(effects, "panel-fragments", FRAGMENT_COLLECTION, collected.fragments)
+    if any([key not in settled for key in effects]):
+        return plan
+
+    acceptance = collected.acceptance
+    gate = acceptance["acceptance_verdict"] if acceptance else None
+    if gate in ["inconclusive", "needs_decision"]:
+        return dict(plan, publication = _publication([], collected.coverage, "no_verdict",
+                                                      "Acceptance did not establish a verdict.", acceptance))
+    if collected.missing or (not collected.technical and gate != "rejected"):
+        return dict(plan, publication = _publication([], collected.coverage, "no_verdict",
+                                                      "Review coverage is incomplete; prior findings were not changed.",
+                                                      acceptance if gate == "accepted" else None))
+
+    run_id, pr = event["run_id"], event["pr"]["number"]
+    partition = "pr:%d" % pr
+    dry_run = event.get("dry_run") or attrs.get("dry_run")
+    pointer = ("dry:" if dry_run else "") + partition
+    effects["panel-round"] = dict(effect = "docs_get", args = dict(collection = _ROUNDS, doc_id = pointer))
+    if "panel-round" not in settled:
+        return plan
+    previous = settled["panel-round"]["document"]
+    prior = []
+    number = 1
+    if previous != None:
+        tip = previous["doc"]
+        number = tip["round"] + 1
+        query = dict(sort_gt = None, sort_gte = None, sort_lt = None, sort_lte = None, where = {})
+        query.update(findings.prior_query(pr))
+        effects["panel-priors"] = dict(effect = "docs_query", args = dict(query, sort_prefix = tip["run_id"] + ":"))
+        if "panel-priors" not in settled:
+            return plan
+        prior = [row["doc"] for row in settled["panel-priors"]["documents"]]
+    fragments = [row["doc"] for row in collected.fragments]
+    embeddings = _embeddings(effects, settled, [
+        (f["fragment_id"], f["canonical_text"]) for f in fragments
+    ] + [
+        (p["medoid_fragment_id"], p["match_anchor"]["canonical_text"]) for p in prior if p["status"] != "expired"
+    ])
+    if embeddings == None:
+        return plan
+    blobs = event["change"].get("head_blobs", {})
+    unchanged = {
+        p["finding_key"]: True for p in prior if p.get("resolved_blob") and
+        p["resolved_blob"] == blobs.get(p["match_anchor"]["location"]["path"])
+    }
+    merged = findings.merge(fragments, embeddings)
+    reconciled = findings.reconcile_prior(merged, prior, embeddings = embeddings, round_number = number, unchanged_lines = unchanged)
+    candidates = reconciled.recheck_candidates
+    confirmed, resolved = [], []
+    coverage = dict(collected.coverage)
+    if candidates:
+        actors.append(_recheck_offer(attrs["panel"].recheck_actor, patch, candidates))
+        if _RECHECK_KEY not in settled:
+            return plan
+        checked = _checked(settled[_RECHECK_KEY], candidates)
+        if not checked or any([c["disposition"] == "inconclusive" for c in checked.values()]):
+            coverage[_RECHECK_KEY] = "incomplete"
+            return dict(plan, publication = _publication([], coverage, "no_verdict",
+                                                          "A prior critical finding still needs verification; prior findings were not changed.",
+                                                          acceptance if gate == "accepted" else None))
+        coverage[_RECHECK_KEY] = "reported"
+        for c in candidates:
+            check = checked[c["finding_key"]]
+            if check["disposition"] == "resolved":
+                resolved.append(dict(c, status = "resolved", resolved_round = number,
+                                     resolved_head_sha = patch["to_sha"], recheck_evidence = check["evidence"],
+                                     resolved_blob = blobs.get(c["match_anchor"]["location"]["path"])))
+            else:
+                # Refresh the evidence without manufacturing a lens vote or a
+                # new observation identity.
+                confirmed.append(dict(c, status = "persisting", rounds_seen = c["rounds_seen"] + 1,
+                                      last_seen_round = number, evidence = check["evidence"]))
+
+    score_ctx = struct(pr = pr, round_number = number, head_sha = patch["to_sha"], base_sha = event["change"]["base_sha"])
+    active = findings.score_composites(reconciled.composites + confirmed, score_ctx, scorer, shadow_scorers)
+    if len(active) > _HISTORY_LIMIT:
+        fail("too many active findings to reconcile the next review round")
+    active_keys = {c["finding_key"]: True for c in active}
+    closed = [p for p in prior if p["status"] in ["expired", "resolved"] and p["finding_key"] not in active_keys]
+    state = findings.composite_docs(active + reconciled.expired + resolved + closed)
+    snapshot = sorted(state, key = _sort_document, reverse = True)[:_HISTORY_LIMIT]
+    _put_batches(effects, "panel-composites", COMPOSITE_COLLECTION, [
+        dict(row, doc_id = run_id + ":" + row["doc_id"], sort_key = run_id + ":" + row["sort_key"])
+        for row in snapshot
+    ])
+    # The snapshot is staged until publication; only pinned dry runs can move
+    # their own non-live pointer before the host's settlement.
+    if any([key not in settled for key in effects]):
+        return plan
+    if dry_run:
+        effects["panel-save-round"] = dict(effect = "docs_put", args = dict(collection = _ROUNDS, documents = [
+            dict(doc_id = pointer, doc = dict(run_id = run_id, round = number), partition_key = partition, schema_ver = 2),
+        ]))
+        if "panel-save-round" not in settled:
+            return plan
+    blocking = len([c for c in active if c["policy"]["blocking"]])
+    verdict = "request_changes" if blocking or gate == "rejected" else "approve"
+    summary = "%d blocking, %d advisory; %d expired, %d resolved, %d suppressed." % (
+        blocking, len(active) - blocking, len(reconciled.expired), len(resolved), len(reconciled.oscillation_suppressed),
+    )
+    return dict(plan, publication = _publication(
+        active, coverage, verdict, summary, acceptance,
+        finding_round = number,
+        expired = [c["finding_key"] for c in reconciled.expired], resolved = [c["finding_key"] for c in resolved],
+        oscillation_suppressed = [c["finding_key"] for c in reconciled.oscillation_suppressed],
+    ))
+
+
+def fresh_eyes_workflow(plan = panel_workflow_v2):
+    """Declare the receipt-driven panel graph, optionally with a custom scorer plan."""
+    return storm.rule(
+        name = "fresh_eyes_panel",
+        arguments = [_Patch, _Patch, _Patch],  # Event, pinned attributes, settled receipts.
+        entry = "plan",
+        graph = {
+            "plan": storm.node(plan, _Patch, handoffs = {
+                "spawn_actor": "launch_lens", "docs_get": "read_round", "docs_query": "read_findings",
+                "docs_put": "save_documents", "embed": "compute_embeddings", "post": "publish",
+            }),
+            "launch_lens": storm.effect("spawn_actor"),
+            "read_round": storm.effect("docs_get"),
+            "read_findings": storm.effect("docs_query"),
+            "save_documents": storm.effect("docs_put"),
+            "compute_embeddings": storm.effect("embed"),
+            "publish": storm.effect("post"),
+        },
+    )
+
+
+fresh_eyes_panel = fresh_eyes_workflow()

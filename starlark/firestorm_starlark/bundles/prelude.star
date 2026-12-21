@@ -154,8 +154,13 @@ def _wire(value):
     return value
 
 def _checked_panel(value, where):
-    if type(value) != "struct" or dir(value) != ["reviewers"]:
-        fail("%s must be struct(reviewers = [...])" % where)
+    if type(value) != "struct" or dir(value) not in [["reviewers"], ["fresh_eyes", "recheck_actor", "report_version", "reviewers"]]:
+        fail("%s must declare reviewers and, for v2, report_version, fresh_eyes, and recheck_actor" % where)
+    options = {}
+    if hasattr(value, "report_version"):
+        if value.report_version != 2 or type(value.fresh_eyes) != "bool" or not _is_actor(value.recheck_actor):
+            fail("%s requires report_version = 2, a boolean fresh_eyes, and a recheck actor bundle" % where)
+        options = dict(report_version = 2, fresh_eyes = value.fresh_eyes, recheck_actor = value.recheck_actor)
     if type(value.reviewers) != "list" or not value.reviewers or len(value.reviewers) > 32:
         fail("%s.reviewers must contain 1 to 32 reviewer records" % where)
     reviewers = []
@@ -172,7 +177,7 @@ def _checked_panel(value, where):
         instructions = getattr(reviewer, "instructions", "")
         deadline = getattr(reviewer, "deadline", None)
         retry = getattr(reviewer, "retry", None)
-        if not valid_key(name) or name in names:
+        if not valid_key(name) or name in names or (options and name == "p0_recheck"):
             fail("%s: reviewer name %r must be unique and use 1 to 80 letters, digits, dots, underscores or hyphens" % (where, name))
         if not _is_actor(actor):
             fail("%s.%s: actor must be an actor_bundle" % (where, name))
@@ -191,7 +196,7 @@ def _checked_panel(value, where):
         if retry != None:
             fields["retry"] = retry
         reviewers.append(struct(**fields))
-    return _wire(struct(reviewers = reviewers))
+    return _wire(struct(reviewers = reviewers, **options))
 
 def _duration_between(value, minimum, maximum):
     if _kind_of(value) != "duration":

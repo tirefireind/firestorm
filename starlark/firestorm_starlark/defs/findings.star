@@ -287,7 +287,7 @@ def _span(view):
     return (location["path"], location["start_line"], location["end_line"])
 
 
-def _suppresses(current, previous, round_number, unchanged_lines):
+def _unchanged_resolution(current, previous, round_number, unchanged_lines):
     return (
         previous["status"] == "resolved" and
         round_number - previous["resolved_round"] >= 2 and
@@ -338,7 +338,12 @@ def _bipartite(edges, order):
 
 
 def reconcile_prior(composites, prior_composites, similarity_matrix = None, *, embeddings = None, round_number = None, unchanged_lines = None):
-    """Match active lineages first, then eligible verified resolutions.
+    """Match active lineages first, then resolved lineages.
+
+    A speculative match is linked to the prior P0, but cannot refresh it.
+    Return the prior as a recheck candidate instead of a new advisory lineage.
+    An unchanged span can suppress speculation about a resolved finding, but
+    current executed checks and code traces can reopen its lineage.
 
     Pass embeddings keyed by medoid_fragment_id for both rounds (one embedding
     space, from each match_anchor), or an already computed current-by-prior
@@ -375,9 +380,13 @@ def reconcile_prior(composites, prior_composites, similarity_matrix = None, *, e
         current = composites[i]
         view = current["match_anchor"]
         words = _words(view)
+        speculative = current["classification"]["evidence_kind"] == "speculative"
         for j, previous in enumerate(prior_composites):
             live = previous["status"] in _ACTIVE
-            if not live and not _suppresses(current, previous, number, unchanged_lines or {}):
+            if not live and not (
+                previous["status"] == "resolved" and
+                (not speculative or _unchanged_resolution(current, previous, number, unchanged_lines or {}))
+            ):
                 continue
             cosine = similarities[i].get(j) if similarity_matrix == None else similarities[i][j]
             strength = _match(view, previous["match_anchor"], cosine, DEFAULT_MERGE, words, prior_words[j])
@@ -386,18 +395,24 @@ def reconcile_prior(composites, prior_composites, similarity_matrix = None, *, e
         active[i] = sorted(active[i])
         resolved[i] = sorted(resolved[i])
     matched = _bipartite(active, order)
-    suppressed = _bipartite(resolved, [(key, i) for key, i in order if i not in matched])
-    used = {j: True for j in matched.values()}
+    matched.update(_bipartite(resolved, [(key, i) for key, i in order if i not in matched]))
+    refreshed = {}
     persisted = []
     oscillations = []
     for _, i in order:
         current = composites[i]
-        if i in suppressed:
-            prior = prior_composites[suppressed[i]]
-            oscillations.append(dict(current, status = "oscillation_suppressed", finding_key = prior["finding_key"], resolved_round = prior["resolved_round"]))
-            continue
         if i in matched:
-            prior = prior_composites[matched[i]]
+            j = matched[i]
+            prior = prior_composites[j]
+            if current["classification"]["evidence_kind"] == "speculative":
+                if prior["status"] == "resolved":
+                    oscillations.append(dict(current, status = "oscillation_suppressed", finding_key = prior["finding_key"], resolved_round = prior["resolved_round"]))
+                    continue
+                if prior["policy"]["policy_severity"] == "P0":
+                    # Keep the match for identity, but leave the critical lineage
+                    # unrefreshed so it takes the same recheck path as a missing P0.
+                    continue
+            refreshed[j] = True
             fields = dict(status = "persisting", finding_key = prior["finding_key"], rounds_seen = prior["rounds_seen"] + 1, first_seen_round = prior["first_seen_round"])
         else:
             fields = dict(status = "new", finding_key = "f-" + current["fragment_id"], rounds_seen = 1, first_seen_round = number)
@@ -405,7 +420,7 @@ def reconcile_prior(composites, prior_composites, similarity_matrix = None, *, e
     expired, recheck = [], []
     for _, j in sorted([(p["finding_key"], j) for j, p in enumerate(prior_composites)]):
         prior = prior_composites[j]
-        if j not in used and prior["status"] in _ACTIVE:
+        if j not in refreshed and prior["status"] in _ACTIVE:
             if prior["policy"]["policy_severity"] == "P0":
                 recheck.append(dict(prior, status = "recheck_candidate", last_round = number))
             else:

@@ -392,6 +392,7 @@ class RunnerHost:
         idle_compaction_seconds: float = IDLE_COMPACTION_SECONDS,
         min_compaction_tokens: int = MIN_COMPACTION_TOKENS,
         compact_at_tokens: int | None = None,
+        review_report_contract: str | None = None,
     ) -> None:
         self.activation_id = activation_id
         self.cwd = cwd
@@ -431,6 +432,7 @@ class RunnerHost:
             raise ValueError("a ledger home is for a supervisor and its menders")
         self.ledger_home = ledger_home
         self.ci_diagnostics = ci_diagnostics and profile.allows("ci_diagnostics")
+        self.review_report_contract = review_report_contract
         self.guard_json = json.dumps(
             validate_command_guard(json.loads(guard_json))
             if guard_json is not None
@@ -793,6 +795,7 @@ class RunnerHost:
             "FIRESTORM_ACTIVATION_ID": self.activation_id,
             "FIRESTORM_ROLE": self.session_class,  # Mixed releases still use this key.
             "FIRESTORM_CI_DIAGNOSTICS": "1" if self.ci_diagnostics else "0",
+            "FIRESTORM_REVIEW_REPORT_CONTRACT": self.review_report_contract or "",
             "FIRESTORM_ACTIVATION_TOKEN": self.activation_token,
             "FIRESTORM_BRIDGE_URL": os.environ.get("FIRESTORM_BRIDGE_URL", "http://127.0.0.1:8765"),
             "FIRESTORM_MODEL_PARAMETERS": self.request_parameters_json,

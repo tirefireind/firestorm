@@ -21,14 +21,16 @@ from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR, Bundle, BundleError, 
 from firestorm.bundles.prompt_fragments import packaged_fragments
 from firestorm.bundles.review_report import ACCEPTANCE_ACTOR, validate_acceptance_report
 from firestorm.bundles.runtime import RuleError, actor_requests, is_graph, record
+from firestorm.plugins.documents import DocumentStore
 from firestorm.plugins.embeddings import EmbeddingClient
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
-from firestorm.plugins.protocol import HostAccess
+from firestorm.plugins.protocol import MAX_COROUTINE_FUTURES, HostAccess
+from firestorm.plugins.values import valid_key
 from firestorm.plugins.workflow_effects import SYNC_REPLAY_LIMIT, WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.pr_events import revision
 from firestorm.watch.pull_checkout import fetch_pull
-from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, review_roster
+from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, PANEL_PLAN_HOST_EFFECTS, review_roster
 from firestorm.watch.review_publication import PublicationPolicy, compatibility_policy
 from firestorm.watch.review_publication import bind as bind_publication
 from firestorm.watch.review_snapshot import base_advance_matches, reviewed_patch_changed, workflow_publication_id
@@ -36,6 +38,7 @@ from firestorm.watch.scheduler import Request
 
 _ACTIVE = ("running", "held")
 _REPLAY_BACKSTOP = timedelta(seconds=30)
+_FINDING_ROUNDS = "finding_rounds"
 
 
 @dataclass(frozen=True)
@@ -124,10 +127,32 @@ class ReviewRule:
     def legacy_options(self) -> bool:
         return isinstance(self.implementation, str)
 
+    @property
+    def panel_options(self) -> dict[str, Any]:
+        panel = self.attrs.get("panel") or {}
+        return panel.get("fields", {}) if isinstance(panel, dict) and panel.get("kind") == "starlark_struct" else {}
+
     def replay_attrs(self) -> dict[str, Any]:
         return (self.attrs.get(REVIEW_ROSTER_ATTR) or {}) if self.legacy_options else self.attrs
 
     def plan(self, event: dict[str, Any], settled: dict[str, Any]) -> dict[str, Any]:
+        plan = self._plan(event, settled)
+        # Apply this to every pinned graph/history dialect. Staging grants never
+        # authorize writes to live history, even for older opt-in panels.
+        for request in plan.get("host_effects", {}).values():
+            args = request["args"]
+            if args.get("collection") != _FINDING_ROUNDS:
+                continue
+            doc_ids = []
+            if request["effect"] == "docs_put" and isinstance(args["documents"], list):
+                doc_ids = [doc.get("doc_id") for doc in args["documents"] if isinstance(doc, dict)]
+            elif request["effect"] == "docs_patch":
+                doc_ids = [args["doc_id"]]
+            if any(isinstance(doc_id, str) and doc_id.startswith("pr:") for doc_id in doc_ids):
+                raise RuleError("only live publication may advance a live finding round")
+        return plan
+
+    def _plan(self, event: dict[str, Any], settled: dict[str, Any]) -> dict[str, Any]:
         ref = self.implementation
         if not is_graph(ref):
             return self.rules.history.replay(
@@ -136,12 +161,7 @@ class ReviewRule:
             )
 
         # The roster and patch come from the admission pin. The host, not the graph,
-        # owns the durable wait and only supplies results for the offered futures.
-        args = (event["change"]["patch"], review_roster(self.attrs))
-        offered, path = self.rules.native.evaluate(ref, OFFER_PHASE, *args, {})
-        if not isinstance(offered, list):
-            raise RuleError("a pull workflow offer must return a list of actor requests")
-        actors = {}
+        # owns durable waits and only invokes handoffs declared by the evaluated node.
         graph = self.rules.native.graph(ref)
 
         def effect_inputs(node: str, effect: str) -> set[str]:
@@ -150,16 +170,44 @@ class ReviewRule:
             except ValueError as exc:
                 raise RuleError(str(exc)) from exc
 
-        if offered:
-            fields = effect_inputs(path[-1], "spawn_actor")
-            for request in offered:
-                if not isinstance(request, dict) or request.keys() != fields:
-                    raise RuleError("a pull workflow offer must match the spawn_actor signature")
-                key = request["key"]
-                if not isinstance(key, str) or key in actors:
-                    raise RuleError(f"invalid or repeated actor future: {key!r}")
-                actors[key] = {name: value for name, value in request.items() if name != "key"}
-        actors = actor_requests(actors)
+        if self.attrs.get("panel") is not None:
+            output, path = self.rules.native.evaluate(ref, event, self.attrs, settled)
+            if not isinstance(output, dict) or output.keys() != {"actors", "host_effects", "publication"}:
+                raise RuleError("a fresh-eyes panel must return actors, host_effects and publication")
+            actors = self._actor_plan(output["actors"], path[-1], effect_inputs)
+            effects = output["host_effects"]
+            if not isinstance(effects, dict) or len(effects) + len(actors) > MAX_COROUTINE_FUTURES:
+                raise RuleError(f"a fresh-eyes panel can declare at most {MAX_COROUTINE_FUTURES} futures")
+            if actors.keys() & effects.keys() or any(not valid_key(key) for key in effects):
+                raise RuleError("a fresh-eyes panel requires unique bounded actor and host future keys")
+            for request in effects.values():
+                if not isinstance(request, dict) or request.keys() != {"effect", "args"}:
+                    raise RuleError("a fresh-eyes host effect must specify an effect and arguments")
+                name, arguments = request["effect"], request["args"]
+                if (
+                    not isinstance(name, str)
+                    or name not in PANEL_PLAN_HOST_EFFECTS
+                    or not isinstance(arguments, dict)
+                    or arguments.keys() != effect_inputs(path[-1], name)
+                ):
+                    raise RuleError("a fresh-eyes host effect must match a declared handoff signature")
+            pending = bool((actors.keys() | effects.keys()) - settled.keys())
+            publication = output["publication"]
+            if pending and publication is not None:
+                raise RuleError("a fresh-eyes panel cannot publish with unsettled futures")
+            if not pending and publication is None:
+                raise RuleError("a fresh-eyes panel must make progress or return a publication")
+            return {
+                "actors": actors,
+                "host_effects": effects,
+                "suspended": pending,
+                "publications": [] if pending else [self._publication_plan(publication, path[-1], effect_inputs)],
+                "completions": [],
+            }
+
+        args = (event["change"]["patch"], review_roster(self.attrs))
+        offered, path = self.rules.native.evaluate(ref, OFFER_PHASE, *args, {})
+        actors = self._actor_plan(offered, path[-1], effect_inputs)
         plan = {
             "actors": actors,
             "publications": [],
@@ -170,16 +218,40 @@ class ReviewRule:
             publication, path = self.rules.native.evaluate(
                 ref, AGGREGATE_PHASE, *args, {key: settled[key] for key in actors}
             )
-            # This binds even record-only settlement to the publication runner; it grants no forge write.
-            fields = effect_inputs(path[-1], "post")
-            if (
-                not isinstance(publication, dict)
-                or publication.keys() != fields
-                or type(publication["publish"]) is not bool
-            ):
-                raise RuleError("a pull workflow aggregate must return a publication plan")
-            plan["publications"].append(publication)
+            plan["publications"].append(self._publication_plan(publication, path[-1], effect_inputs))
         return plan
+
+    @staticmethod
+    def _actor_plan(
+        offered: Any, node: str, effect_inputs: Callable[[str, str], set[str]],
+    ) -> dict[str, Any]:
+        if not isinstance(offered, list):
+            raise RuleError("a pull workflow offer must return a list of actor requests")
+        actors = {}
+        if offered:
+            fields = effect_inputs(node, "spawn_actor")
+            for request in offered:
+                if not isinstance(request, dict) or request.keys() != fields:
+                    raise RuleError("a pull workflow offer must match the spawn_actor signature")
+                key = request["key"]
+                if not isinstance(key, str) or key in actors:
+                    raise RuleError(f"invalid or repeated actor future: {key!r}")
+                actors[key] = {name: value for name, value in request.items() if name != "key"}
+        return actor_requests(actors)
+
+    @staticmethod
+    def _publication_plan(
+        publication: Any, node: str, effect_inputs: Callable[[str, str], set[str]],
+    ) -> dict[str, Any]:
+        # Even a record-only settlement binds to the publication runner (no forge write).
+        fields = effect_inputs(node, "post")
+        if (
+            not isinstance(publication, dict)
+            or publication.keys() != fields
+            or type(publication["publish"]) is not bool
+        ):
+            raise RuleError("a pull workflow aggregate must return a publication plan")
+        return publication
 
     @property
     def report_protocol(self) -> str:
@@ -471,7 +543,9 @@ class ReviewWorkflow:
             None,
         )
 
-    def _change(self, pr: PullRequest, fetched: Any, manifest_id: str, *, legacy: bool) -> dict[str, Any]:
+    def _change(
+        self, pr: PullRequest, fetched: Any, manifest_id: str, *, legacy: bool, fresh_eyes: bool = False,
+    ) -> dict[str, Any]:
         review = self.review
         patch = review.checkout.patch(fetched.merge_base, fetched.head_sha)
         change = {
@@ -480,6 +554,12 @@ class ReviewWorkflow:
             "patch": patch,
             "previous": None,
         }
+        if fresh_eyes:
+            # Exact blob identity proves unchanged lines across heads. Paths outside the
+            # patch need no special Git reads; without proof they are not suppressed.
+            entries = review.checkout.tree_blobs(fetched.head_sha, tuple(row["path"] for row in patch["files"]))
+            change["head_blobs"] = {path: oid for path, (mode, oid) in entries.items() if mode in {"100644", "100755"}}
+            return change
         past = review.cases.q.last_posted_review_run(watch_id=review.config.id, pr=pr.number)
         if past:
             prior = json.loads(past.event_json)["change"]["patch"]
@@ -545,6 +625,7 @@ class ReviewWorkflow:
         error = None
         key, group, resources, legacy = f"{pr.number}@{pr.head_sha}", None, {}, False
         pinned_directions = ""
+        fresh_eyes, report_contracts = False, {}
         assignment, clarification = None, None
         acceptance_required = self.requires_acceptance()
         if acceptance_required:
@@ -554,6 +635,15 @@ class ReviewWorkflow:
             key, group = binding.identity(pr)
             resources = binding.resources(pr)
             legacy = binding.legacy_options
+            options = binding.panel_options
+            fresh_eyes = options.get("fresh_eyes", False)
+            if options.get("report_version") == 2:
+                report_contracts = {
+                    lens["fields"]["name"]: "fragments"
+                    for lens in options["reviewers"]
+                    if lens["fields"]["actor"]["name"] != ACCEPTANCE_ACTOR
+                }
+                report_contracts["p0_recheck"] = "recheck"
             pinned_directions = review._storm_instructions(pr, bundle=binding.bundle)
             if acceptance_required:
                 assignment = review.acceptance_assignment(pr)
@@ -561,8 +651,10 @@ class ReviewWorkflow:
                     clarification = self._clarification(pr, assignment["owner_job_id"])
         except RuleError as exc:
             error = str(exc)
+        run_id = uuid4().hex
         event = {
-            "change": self._change(pr, fetched, manifest_id, legacy=legacy),
+            **({"run_id": run_id, "report_contracts": report_contracts, "fresh_eyes": fresh_eyes} if report_contracts else {}),
+            "change": self._change(pr, fetched, manifest_id, legacy=legacy, fresh_eyes=fresh_eyes),
             "pr": _pull_input(pr),
             "manifest_id": manifest_id,
             "param_values": values,
@@ -572,11 +664,11 @@ class ReviewWorkflow:
             "acceptance_required": acceptance_required,
             **({"acceptance_assignment": assignment} if assignment else {}),
             **({"acceptance_clarification": clarification} if clarification else {}),
-            "actor_context": review.actor_context(pr, reviews, *args[2:6], fetched, forge_access=False),
+            "actor_context": review.actor_context(pr, [] if fresh_eyes else reviews, *args[2:6], fetched, forge_access=False),
             "ci": {"state": args[2], "contexts": args[3]},
             "reviews": [
                 {"user": review.user, "state": review.state, "commit_id": review.commit_id, "body": review.body[:3000]}
-                for review in reviews[-24:]
+                for review in ([] if fresh_eyes else reviews[-24:])
             ],
             "args": {
                 "requested_by": args[5].requester,
@@ -585,7 +677,6 @@ class ReviewWorkflow:
             if args[5] is not None
             else {},
         }
-        run_id = uuid4().hex
         with review.cases.db:
             review.cases.q.stale_failed_review_runs(watch_id=watch_id, pr=pr.number, manifest_id=manifest_id)
             inserted = review.cases.q.insert_review_run(
@@ -742,6 +833,8 @@ class ReviewWorkflow:
                     if not submitted or not isinstance(submitted.get("report"), dict):
                         raise RuleError(f"settled actor future {key} has no structured report")
                     settled[key] = {"state": "reported", "report": submitted["report"]}
+                    if event.get("report_contracts"):
+                        settled[key]["activation_id"] = row.activation_id
                     continue
                 if now >= expires_at:
                     submitted = review.result(row.activation_id) if row and row.state == "running" else None
@@ -799,7 +892,10 @@ class ReviewWorkflow:
         self._schedule(run.id, min(next_wakeups))
         return [
             WorkflowOffer(
-                self._offer(run, key, request, expires_at, fingerprints[key], binding, args, event),
+                replace(
+                    self._offer(run, key, request, expires_at, fingerprints[key], binding, args, event),
+                    continuing=bool(event.get("report_contracts") and rows),
+                ),
                 (lambda key=key, expires_at=expires_at: self._start_effect(
                     run.id, key, fingerprints[key], expires_at, wake=True,
                 )) if fresh else None,
@@ -838,6 +934,18 @@ class ReviewWorkflow:
             raise RuleError(f"pull future {key} needs a bundled prompt")
         acceptance = request["actor"]["name"] == ACCEPTANCE_ACTOR
         context = event.get("actor_context")
+        inputs = {**request["inputs"], "lens": key}
+        contract = event.get("report_contracts", {}).get(key)
+        if event.get("report_contracts") and not acceptance and contract is None:
+            raise RuleError(f"v2 panel future {key} must be a declared lens or the recheck")
+        if event.get("fresh_eyes") and not acceptance:
+            hidden = {"previous", "previous_review", "prior_reviews", "reviews", "last_reviewed_sha", "incremental_diff"}
+            context = {name: value for name, value in context.items() if name not in hidden}
+            inputs = {name: value for name, value in inputs.items() if name not in hidden}
+            patch = event["change"]["patch"]
+            inputs.update(patch=patch, novelty={**patch, "full": True})
+        if contract == "fragments":
+            inputs["review_report_version"] = 2
         if acceptance:
             clarification = event.get("acceptance_clarification") or {}
             # For older runs replay the text they pinned; never consult mutable owner messages here.
@@ -854,10 +962,11 @@ class ReviewWorkflow:
             future=(run.id, key, fingerprint),
             expires_at=expires_at,
             template=template,
-            report_protocol="" if acceptance else binding.report_protocol,
+            report_protocol="" if acceptance or contract == "recheck" else binding.report_protocol,
+            review_report_contract=contract,
             pinned_directions="" if acceptance else event.get("director_context", ""),
             pinned_context=context,
-            inputs={**request["inputs"], "lens": key},
+            inputs=inputs,
             actor=settings["persona"] | {"tool_timeouts": settings["tool_timeouts"], "manifest_id": run.manifest_id},
         )
 
@@ -888,6 +997,13 @@ class ReviewWorkflow:
             raise RuleError("a pull flow must declare whether its result goes to the forge")
         acceptance = result.get("acceptance")
         event = json.loads(run.event_json)
+        structured_findings = bool(event.get("report_contracts"))
+        finding_round = result.get("finding_round") if structured_findings else None
+        if finding_round is not None and (
+            type(finding_round) is not int or not 1 <= finding_round <= 999_999_999_999
+            or result.get("schema_version") != 2 or verdict == "no_verdict" or not publish
+        ):
+            raise RuleError("only a publishable structured verdict can propose a finding round")
         if acceptance is not None:
             try:
                 validate_acceptance_report(acceptance)
@@ -946,7 +1062,9 @@ class ReviewWorkflow:
             # Historic runs with no persisted key retain the exact-head/target checks.
             identity_matches=identity_matches if run.rule_key is not None else None,
             consult=consult if acceptance is not None else None,
+            structured_findings=structured_findings,
         )
+        findings_live = outcome.pop("findings_live", False)
         if consultation := outcome.pop("consultation_id", None):
             result = {**result, "consultation_id": consultation}
         if acceptance is not None:
@@ -965,6 +1083,19 @@ class ReviewWorkflow:
             result = {**result, "error": summary}
         with review.cases.db:
             review.cases.q.finish_review_run(id=run.id, state=outcome["state"], result_json=json.dumps(result))
+            if findings_live and finding_round is not None:
+                # Project the confirmed publication and its live baseline in the
+                # same dispatch transaction. If interrupted, the forge receipt
+                # can be recovered and the staged snapshot is still there.
+                partition = f"pr:{run.pr}"
+                docs = DocumentStore(
+                    review.cases.q, HostAccess(frozenset(), holds=lambda _: False, storm_id=review.config.id),
+                    run.id, now,
+                )
+                docs.put(_FINDING_ROUNDS, [dict(
+                    doc_id=partition, doc=dict(run_id=run.id, round=finding_round),
+                    partition_key=partition, schema_ver=2,
+                )])
             self._record_result(run, outcome, verdict, now)
         review.cases.note(review.config.id, pr.number, f"flow {outcome['state']}: {summary}"[:300])
         if answer:

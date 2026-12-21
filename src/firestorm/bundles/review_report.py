@@ -59,6 +59,18 @@ _FRAGMENT_SCHEMA = Draft202012Validator(
             "summary": {**_FRAGMENT_TEXT, "maxLength": 600},
             "checks": {**_NOTES, "items": _FRAGMENT_TEXT},
             "limitations": {**_NOTES, "items": _FRAGMENT_TEXT},
+            "rechecks": {
+                "type": "array", "maxItems": 256,
+                "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["finding_key", "disposition", "evidence"],
+                    "properties": {
+                        "finding_key": {"type": "string", "pattern": r"^f-[a-zA-Z0-9_.-]{1,120}\Z"},
+                        "disposition": {"enum": ["confirmed", "resolved", "inconclusive"]},
+                        "evidence": _FRAGMENT_TEXT,
+                    },
+                },
+            },
             "findings": {
                 "type": "array",
                 "maxItems": 24,
@@ -225,6 +237,10 @@ def _validate_fragment_report(report: dict[str, Any]) -> dict[str, Any]:
     _validate(_FRAGMENT_SCHEMA, report)
     if type(report["schema_version"]) is not int:
         raise ValueError("review report schema_version must be an integer")
+    if "rechecks" in report:
+        keys = {check["finding_key"] for check in report["rechecks"]}
+        if report["findings"] or len(keys) != len(report["rechecks"]):
+            raise ValueError("recheck reports require unique finding keys and no new findings")
     for finding in report["findings"]:
         location = finding["location"]
         for path in (location["path"], *location.get("related_paths", [])):
