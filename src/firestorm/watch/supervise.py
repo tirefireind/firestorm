@@ -1438,10 +1438,8 @@ class Supervising:
     def _own_branches(self) -> set[str]:
         return {row.branch for row in self.records.branches(self.config.id)}
 
-    def _require_chat_pull_owner(self, pr: PullRequest) -> None:
-        """A shared forge login and the PR's target branch do not establish ownership."""
-        if not self.service.conversation:
-            return
+    def _require_pull_owner(self, pr: PullRequest, own: set[str]) -> None:
+        """A recorded owner is authoritative; use job-local branch or task evidence only in its absence."""
         config, web = self.config, self.service.web_store
         if (pr.head_repo, pr.base_repo) != (config.repo, config.repo):
             raise ValueError(f"#{pr.number} must be in this job's repository")
@@ -1449,8 +1447,19 @@ class Supervising:
         if owner is not None:
             if owner.owner_job_id != config.id:
                 raise ValueError(f"#{pr.number} belongs to another job")
-        elif self.service.store.branch_owner(web, config.repo_key, config.repo, pr.head_ref) != config.id:
-            raise ValueError(f"#{pr.number} must be on a branch assigned to this job")
+            return
+        if self.service.conversation:
+            if self.service.store.branch_owner(web, config.repo_key, config.repo, pr.head_ref) != config.id:
+                raise ValueError(f"#{pr.number} must be on a branch assigned to this job")
+            return
+        if (pr.base_ref in own and pr.base_ref != config.trusted_ref) or self._is_task_branch(pr.head_ref):
+            return
+        task = self._task_of(pr.head_ref)
+        if not any(
+            row.state == "open" and (row.pr == pr.number or row.task == task)
+            for row in self.records.tasks(config.id)
+        ):
+            raise ValueError(f"#{pr.number} is not owned by this job")
 
     def _branch_namespace(self) -> str:
         prefix = self.config.policy.branch_prefix
@@ -2676,7 +2685,8 @@ class Supervising:
             pr = self.forgejo.pull(payload["pr"])
             if pr.author != config.login:
                 raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
-            self._require_chat_pull_owner(pr)
+            if self.service.conversation:
+                self._require_pull_owner(pr, own)
             self.forgejo.edit_pull(pr.number, title=payload.get("title"), body=payload.get("body"))
             if payload.get("body") is not None and pr.head_ref in own and pr.base_ref not in own:
                 return (
@@ -2689,14 +2699,10 @@ class Supervising:
                 raise ValueError("dismiss_review is for the prime that owns the pull request's target branch")
             return self._dismiss_review(payload, own)
         if action == "close_pull":
-            # Only the prime's own component pull requests: opened by its login, into a branch it made or
-            # adopted. Never one into the trusted ref, and never anyone else's.
             pr = self.forgejo.pull(payload["pr"])
             if pr.author != config.login:
                 raise ValueError(f"#{pr.number} was opened by {pr.author}, not {config.login}")
-            if pr.base_ref not in own or pr.base_ref == config.trusted_ref:
-                raise ValueError(f"#{pr.number} is into {pr.base_ref}, not one of your branches")
-            self._require_chat_pull_owner(pr)
+            self._require_pull_owner(pr, own)
             if pr.state != "open":
                 raise ValueError(f"#{pr.number} is not open")
             self.forgejo.comment(pr.number, f"Closed by supervisor {config.id}: {payload['reason']}")
@@ -2706,7 +2712,8 @@ class Supervising:
                 and config.policy.hold_label in pr.labels
             ):
                 self.forgejo.remove_label(pr.number, config.policy.hold_label)
-            self.forgejo.close_pull(pr.number)
+            closed = self.forgejo.close_pull(pr.number)
+            self.service.web_store.observe_owned_pr(config.repo_key, closed)
             # The task on it, by its record, its minion's cases or its branch: stopped, so its token and
             # its open-pull-request slot are free now.
             stopped = []

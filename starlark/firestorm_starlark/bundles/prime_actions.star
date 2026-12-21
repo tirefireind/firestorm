@@ -287,7 +287,7 @@ PRIME_ACTIONS = [
         "title": _line("one line", mandatory = False),
         "body": _text("the pull request description", mandatory = False),
     }),
-    _runtime_action("close_pull", _close_pull_impl, doc = "close a redundant, subsumed or abandoned pull request you opened into one of your branches (never trunk); the task on it stops and its slot is freed, and its branch stays", args = {
+    _runtime_action("close_pull", _close_pull_impl, doc = "close a redundant, subsumed or abandoned open pull request owned by this job and authored by its forge login, including into trunk; the task stops, its slot is freed, and its branch stays", args = {
         "pr": _number("your pull request to close"),
         "reason": _line("why"),
     }),

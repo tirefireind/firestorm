@@ -2628,17 +2628,18 @@ def test_supervisor_retargets_a_child_after_its_parent_merges_and_restacks_only_
     )
 
 
-def _opened(rig: Rig, head: str, number: int = 1401) -> None:
-    """Task 1's implementer opened a PR into the working branch, and the head has heard."""
-    rig.ask(head, "create_branch", branch=WORKING)
-    rig.ask(head, "spawn_task", title="Task", brief="b", base=WORKING)
+def _opened(rig: Rig, head: str, number: int = 1401, *, base: str = WORKING) -> None:
+    """Task 1's implementer opened a PR, and the head has heard."""
+    if base == WORKING:
+        rig.ask(head, "create_branch", branch=WORKING)
+    rig.ask(head, "spawn_task", title="Task", brief="b", base=base)
     tick = rig.tick(60)
     implementers = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
     assert len(implementers) == 1, [row["reason"] for row in tick.get("admission_failed", [])]
     [implementer] = implementers
     repo = rig.service.config.repo
     rig.forgejo.pulls[number] = pull(
-        number, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude", head_repo=repo, base_repo=repo
+        number, head_ref="arrdem/sv-netauth-1-task", base_ref=base, author="claude", head_repo=repo, base_repo=repo
     )
     rig.web.record_repair(
         command_id="r1",
@@ -2750,31 +2751,96 @@ def test_the_directors_parked_task_frees_its_token_and_can_be_handed_off(tmp_pat
     assert parked_usage == 0
 
 
-def test_a_prime_closes_its_own_redundant_pull_request_and_the_task_on_it_frees_its_slot(tmp_path: Path):
-    """A component pull request into the prime's branch that another has subsumed holds an open-pull-request
-    slot until someone closes it. The prime closes its own, into its own branches, and nothing else."""
+@pytest.mark.parametrize("base", [WORKING, "trunk"])
+def test_a_prime_closes_its_own_task_pull_and_frees_its_slot(tmp_path: Path, base: str):
     rig = Rig(tmp_path)
     head = rig.start()
-    _opened(rig, head)
-    rig.forgejo.add_label(1401, "wip")
-    rig.forgejo.pulls[1500] = pull(1500, base_ref="trunk", author="claude")
-    rig.forgejo.pulls[1501] = pull(1501, base_ref=WORKING, author="arrdem")
-    rig.ask(head, "close_pull", pr=1500, reason="Redundant.")
-    rig.ask(head, "close_pull", pr=1501, reason="Redundant.")
-    rig.ask(head, "close_pull", pr=1401, reason="Subsumed by #1402.")
-    rig.tick(300)
-    rig.settle(head)
-    rig.tick(310)
-    told = rig.told(head)
-    assert "refused: #1500 is into trunk, not one of your branches" in told
-    assert "refused: #1501 was opened by arrdem, not claude" in told
-    assert (rig.forgejo.pulls[1500].state, rig.forgejo.pulls[1501].state) == ("open", "open")
-    closed = rig.forgejo.pulls[1401]
+    _opened(rig, head, base=base)
+    config = rig.service.config
+    pr = rig.forgejo.pulls[1401]
+    rig.forgejo.branches[pr.head_ref] = pr.head_sha
+    key = {"repo": config.repo_key, "pr_number": pr.number}
+    owner = rig.web.q.pr_owner(**key)
+    assert (owner.owner_job_id, owner.state, owner.origin_task) == (config.id, "open", 1)
+    rig.forgejo.add_label(pr.number, "wip")
+    rig.service.work.tasks.rebases.remember(1, pr, pr.base_sha, NOW)
+
+    rig.ask(head, "close_pull", pr=pr.number, reason="Subsumed by #1402.")
+    rig.tick(300, sweep=False)
+
+    closed = rig.forgejo.pulls[pr.number]
     assert (closed.state, closed.merged) == ("closed", False)
-    assert rig.forgejo.comments == [(1401, "Closed by supervisor sv-netauth: Subsumed by #1402.")]
-    assert ("remove", 1401, "wip") in rig.forgejo.labelled
-    assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=1).state == "stopped"
-    assert "closed #1401 and stopped task 1" in told
+    assert rig.web.q.pr_owner(**key).state == "closed"
+    assert pr.number not in {p.number for p in rig.forgejo.open_pulls()}
+    assert rig.forgejo.branch_head(pr.head_ref) == pr.head_sha == closed.head_sha
+    assert rig.forgejo.comments == [(pr.number, "Closed by supervisor sv-netauth: Subsumed by #1402.")]
+    assert ("remove", pr.number, "wip") in rig.forgejo.labelled
+    assert rig.dispatch.watches.q.dispatch_task(watch_id=config.id, task=1).state == "stopped"
+    assert not rig.dispatch.watches.q.pending_rebases(watch_id=config.id).fetchall()
+    rig.settle(head)
+    rig.tick(310, sweep=False)
+    assert "closed #1401 and stopped task 1" in rig.told(head)
+
+
+def test_a_prime_refuses_pulls_without_authority(tmp_path: Path):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(60)
+    config = rig.service.config
+    other = commands.create_agent(rig.web, mode="implementer", task="Own separate PRs.")["job_id"]
+    pulls = [
+        pull(1500, head_repo=config.repo, base_repo=config.repo),
+        pull(1501, head_repo=config.repo, base_repo=config.repo, author="arrdem"),
+        pull(1502, head_repo=config.repo, base_repo=config.repo, head_ref="arrdem/sv-netauth-1-task"),
+        pull(1503, head_repo=config.repo, base_repo=config.repo, base_ref=WORKING),
+        pull(1504, head_repo="fork/source", base_repo=config.repo, base_ref=WORKING),
+        pull(1505, head_repo=config.repo, base_repo=config.repo, base_ref=WORKING, state="closed"),
+    ]
+    rig.web.register_pr_ownership(config.repo_key, pulls[1], config.id)
+    for pr in pulls[2:4]:
+        rig.web.register_pr_ownership(config.repo_key, pr, other)
+    refusals = [
+        "is not owned by this job",
+        "was opened by arrdem, not claude",
+        "belongs to another job",
+        "belongs to another job",
+        "must be in this job's repository",
+        "is not open",
+    ]
+    for pr, refusal in zip(pulls, refusals, strict=True):
+        rig.forgejo.pulls[pr.number] = pr
+        with pytest.raises(ValueError, match=f"#{pr.number} {refusal}"):
+            asyncio.run(rig.service.work._carry_out("close_pull", {"pr": pr.number, "reason": "Redundant."}, NOW))
+        assert rig.forgejo.pulls[pr.number] == pr
+    assert not rig.forgejo.comments
+
+
+@pytest.mark.parametrize("source", ["working branch", "task branch", "dispatch task", "stopped task"])
+def test_a_prime_closes_legacy_pulls_only_with_job_local_evidence(tmp_path: Path, source: str):
+    rig = Rig(tmp_path)
+    head = rig.start()
+    config = rig.service.config
+    base = WORKING if source == "working branch" else config.trusted_ref
+    head_ref = "arrdem/sv-netauth-1-task" if source == "task branch" else "arrdem/legacy-head"
+    pr = pull(1500, base_ref=base, head_ref=head_ref, head_repo=config.repo, base_repo=config.repo)
+    records = rig.service.work.records
+    if source == "working branch":
+        rig.ask(head, "create_branch", branch=base)
+        rig.tick(60)
+    if source in {"dispatch task", "stopped task"}:
+        records.add_task(config.id, title="Legacy task", brief="Work", base=base, now=NOW, pr=pr.number)
+    if source == "stopped task":
+        records.close_task(config.id, 1, "stopped", "No longer working this PR", NOW)
+    rig.forgejo.pulls[pr.number] = pr
+
+    rig.ask(head, "close_pull", pr=pr.number, reason="Redundant.")
+    rig.tick(300, sweep=False)
+
+    assert rig.forgejo.pulls[pr.number].state == ("open" if source == "stopped task" else "closed")
+    assert rig.web.q.pr_owner(repo=config.repo_key, pr_number=pr.number) is None
+    if source == "dispatch task":
+        assert records.task(config.id, 1).state == "stopped"
 
 
 def test_a_pull_request_into_the_heads_branch_merges_when_approved_at_head_and_green(tmp_path: Path):
