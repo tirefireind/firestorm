@@ -54,6 +54,7 @@ from firestorm.plugins.agent import (
     goal_session_routing,
 )
 from firestorm.plugins.forgejo import PullRequest
+from firestorm.plugins.saved import session_result_kind
 from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
 from firestorm.projects import describe
@@ -520,8 +521,9 @@ class Store:
         tx.retire_job_owner_incidents(job_id=job_id)
         return notified_parent
 
-    def activation_result(self, activation_id: str, role: str) -> dict[str, Any] | None:
-        if role == "critic":
+    def activation_result(self, activation_id: str, session_class: str | None) -> dict[str, Any] | None:
+        kind = session_result_kind(session_class)
+        if kind == "review":
             review = self.pr_review_for_activation(activation_id)
             return (
                 {
@@ -532,7 +534,7 @@ class Store:
                 if review
                 else None
             )
-        if role == "mender":
+        if kind == "repair":
             repair = self.repair_for_activation(activation_id)
             return (
                 {

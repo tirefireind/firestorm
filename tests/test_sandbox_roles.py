@@ -83,7 +83,7 @@ def test_launch_defaults_keep_cli_worker_and_direct_host_coordination(tmp_path, 
     assert activation_main.main() == 0
     assert _parser().parse_args(launched["command"][1:]).role == "mender"
 
-    assert _host(tmp_path, "direct", None, explicit_cache=False).role == "supervisor"
+    assert _host(tmp_path, "direct", None, explicit_cache=False).driver_summary()["role"] == "supervisor"
     with pytest.raises(ValueError, match="needs an explicit Bazel cache"):
         _host(tmp_path, "explicit", "supervisor", explicit_cache=False)
 

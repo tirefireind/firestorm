@@ -3,11 +3,13 @@
     "actions": ["spawn_task", "spawn_supervisor"],
     "buckets": ["implementer", "finisher", "supervisor"]
   },
+  "inspection_contract_refs": ["minion_ref", "review_ref", "rebase_ref"],
+  "session_results": {"critic": "review", "mender": "repair"},
   "targets": {
-    "review": {"overlay": "pulls", "source_kinds": ["forgejo_pull_requests"], "standing": ["forgejo_pulls"], "slot_path": []},
-    "mend": {"overlay": "repair", "source_kinds": ["midden_flake_spans", "sinbin_ledger"], "standing": ["midden_flakes", "sinbin_entries"], "slot_path": []},
+    "review": {"overlay": "pulls", "source_kinds": ["forgejo_pull_requests"], "standing": ["forgejo_pulls"], "slot_path": [], "inspection_contract": "pull_review"},
+    "mend": {"overlay": "repair", "source_kinds": ["midden_flake_spans", "sinbin_ledger"], "standing": ["midden_flakes", "sinbin_entries"], "slot_path": [], "inspection_contract": "task_delivery"},
     "prime": {"overlay": "coordinate", "source_kinds": ["supervisor"], "template": true, "slot_path": ["minion_ref"], "attachments": {"minion_ref": "mend", "rebase_ref": "rebase"}},
-    "rebase": {},
+    "rebase": {"inspection_contract": "conflict_resolution"},
     "watchdog": {}
   },
   "rules": {
