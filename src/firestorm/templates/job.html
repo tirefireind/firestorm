@@ -130,7 +130,6 @@ let openInteractive=!selected&&new URLSearchParams(location.search).has('convers
 function linkRef(s){if(!s?.agent_name)return s?.id;const newest=currentSessions.filter(o=>o.agent_name===s.agent_name).sort((a,b)=>String(b.started_at).localeCompare(String(a.started_at)))[0];return newest?.id===s.id?s.agent_name:s.id}
 const overviewUrl=`/jobs/${encodeURIComponent(jobId)}`;
 function conversationUrl(sessionId,questionId){const query=new URLSearchParams({session:sessionId});if(questionId)query.set('question',questionId);return `${overviewUrl}?${query}`}
-// What a role is called where people read it: prime -> minion -> daemon. Stored roles are unchanged.
 function renderOverviewAttention(){
   const target=document.querySelector('#overview-attention');
   const items=notificationItems===null?currentSessions.filter(s=>s.attention_count).map(s=>({url:conversationUrl(linkRef(s),s.attention_question_id),session_id:s.id,consultation_id:s.attention_question_id,title:(s.display_name||s.daemon)})):notificationItems.filter(item=>item.job_id===jobId);
@@ -377,6 +376,8 @@ renderSessions(consoleSessions(JSON.parse(document.querySelector('#initial-sessi
 renderTaskQueue(JSON.parse(document.querySelector('#initial-task-queue').textContent));
 setInterval(()=>document.querySelectorAll('.finished-ago').forEach(el=>el.textContent=finishedText(el.dataset.epoch)),60000);
 
+</script>
+<script id="storm-details-script">
 // Beside the conversation: the session's assignment and the job's resources and live ledgers.
 (()=>{
 const toggle=document.querySelector('#drawer-toggle'),drawer=document.querySelector('#drawer'),slip=document.querySelector('#slip-form'),slipStatus=document.querySelector('#slip-status');
@@ -384,12 +385,13 @@ const conversation=drawer.closest('[data-drawer]');
 const assignment=document.querySelector('#drawer-assignment'),jobDetails=document.querySelector('#drawer-job');
 const order=['claimed','blocked','review','ready','waiting','integrated'];let timer=null,requestId=0,renderedAssignment=null;
 const el=(tag,text,cls)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node};
-function renderAssignment(data){
-  const snapshot=JSON.stringify(data);
+function renderAssignment(data,actorLabel){
+  const snapshot=JSON.stringify([data,actorLabel]);
   if(snapshot===renderedAssignment)return;
   renderedAssignment=snapshot;
   const fields=el('dl'),add=(label,value)=>{const cell=el('dd');cell.append(value);fields.append(el('dt',label),cell)};
   add('Task',data.task_ref?el('code',data.task_ref):'No task reference recorded.');
+  add('Actor',actorLabel);
   add('Actor config',data.actor_config?el('code',JSON.stringify(data.actor_config)):'No actor config saved.');
   add('Outcome',data.result?`${data.result.state} · ${data.result.summary}`:'No submitted result recorded.');
   add('Observed usage',`${data.usage.total_tokens.toLocaleString()} tokens · $${data.usage.cost_usd.toFixed(5)}`);
@@ -401,10 +403,16 @@ function renderAssignment(data){
   assignment.replaceChildren(el('h4','Assignment and launch packet'),fields,prompt);
 }
 function render(data){
-  if(data.assignment)renderAssignment(data.assignment);
+  if(data.assignment)renderAssignment(data.assignment,data.display.actor_label);
   const parts=[];
-  const r=data.resources||{},dl=el('dl');
-  const rows=[['Repository',r.repo&&`${r.repo} @ ${r.trusted_ref}`],['Readable',(r.readable||[]).join(', ')||'none'],['Minions',r.minions?(r.minions.join(', ')||'none'):null],['Tokens',r.tokens==null?null:(r.usage?`${Object.values(r.usage).reduce((a,b)=>a+b,0)}/${r.tokens} in use`:`${r.tokens}`)]];
+  const r=data.resources,dl=el('dl');
+  const capacity=({limit,used})=>used==null?`limit ${limit} · usage unavailable`:`${used}/${limit} in use`;
+  const rows=[['Repository',r.repo&&`${r.repo} @ ${r.trusted_ref}`],['Readable',(r.readable||[]).join(', ')||'none'],['Minions',r.minions?(r.minions.join(', ')||'none'):null]];
+  const allocation=data.display.allocation;
+  if(allocation){
+    rows.push(['Tokens',capacity(allocation)]);
+    for(const bucket of allocation.buckets)rows.push([bucket.label,capacity(bucket)]);
+  }
   for(const [name,value] of rows){if(value==null)continue;dl.append(el('dt',name),el('dd',value))}
   parts.push(el('h4','Resources'),dl);
   const loop=data.goal_loop;parts.push(el('h4','Goal loop'));
@@ -443,7 +451,7 @@ async function refresh(){
   if(!selected||conversation.dataset.drawer==='hidden')return;
   const request=++requestId;
   try{
-    const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}/drawer?${new URLSearchParams({session:selected})}`);
+    const response=await fetch(`${overviewUrl}/drawer?${new URLSearchParams({session:selected})}`);
     if(!response.ok)throw new Error('Details unavailable');
     const data=await response.json();
     if(request===requestId)render(data);
