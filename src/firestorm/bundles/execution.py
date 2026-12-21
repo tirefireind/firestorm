@@ -6,10 +6,10 @@ from collections.abc import Callable
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any
 
-from firestorm.bundles.history import HistoricalRules
+from firestorm.bundles.history import HistoricalRules, verify_rule_layers
 from firestorm.bundles.manifest import Bundle
 from firestorm.bundles.runtime import RuleError, RuleRuntime, is_graph
-from firestorm.bundles.stormfile import PRELUDE, function_parts
+from firestorm.bundles.stormfile import function_parts
 
 if TYPE_CHECKING:
     from firestorm.statechart import StateChart
@@ -21,7 +21,11 @@ class PinnedRules:
         self.manifest_id = bundle.manifest_id
         if manifest_id is not None and self.manifest_id != manifest_id:
             raise RuleError("pinned bundle does not match its recorded revision")
-        self.native = RuleRuntime(bundle)
+
+    @cached_property
+    def native(self) -> RuleRuntime:
+        verify_rule_layers(self.bundle)
+        return RuleRuntime(self.bundle)
 
     @cached_property
     def history(self) -> HistoricalRules:
@@ -47,12 +51,13 @@ class PinnedRules:
 
         label, name = function_parts(ref)
         manifest, layers = self.bundle.manifest, self.bundle.layers
+        graph = self.native.graph(ref)
         sources = {key: layers[layer] for key, layer in manifest["modules"].items()}
         return StateChart.from_graph(
-            self.native.graph(ref),
+            graph,
             name,
             label,
             sources,
-            prelude=layers[manifest["prelude"]] if "prelude" in manifest else PRELUDE,
+            prelude=layers[manifest["prelude"]] if "prelude" in manifest else None,
             chart_prelude=layers[manifest["machine_prelude"]] if "machine_prelude" in manifest else None,
         )

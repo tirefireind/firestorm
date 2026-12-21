@@ -73,10 +73,7 @@ def _observed_conformance(definitions: list[Any], traces: list[Any]) -> dict[str
         if key not in checked:
             checked.add(key)
             try:
-                chart = StateChart.from_definition(definitions_by_key[key], row.chart)
-                if chart.digest != row.digest:
-                    raise ValueError("chart definition digest does not match trace")
-                charts[key] = chart
+                charts[key] = StateChart.from_definition(definitions_by_key[key], row.chart, expected_digest=row.digest)
             except (KeyError, TypeError, ValueError, starlark.StarlarkError) as exc:
                 illegal.append(f"{row.chart}@{row.digest[:12]}: invalid recorded definition ({exc})")
         chart = charts.get(key)

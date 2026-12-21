@@ -302,7 +302,12 @@ def _namespaces(prelude: str) -> str:
     )
 
 
-_LEGACY_CONSTRUCTORS = "action = _legacy_action\nflow_rule = _legacy_rule\nflowset = _legacy_flowset\n"
+# Exact pre-layer interpreter inputs from the #1404 replay baseline, not a loadable
+# authoring library. Missing manifest layers and embedded JSON null both pin this ABI.
+_PRELAYER_PRELUDE, _PRELAYER_NAMESPACES, _PRELAYER_ALIASES = re.split(
+    r"\n# Saved (?:namespace bindings|constructor aliases)\n",
+    files("firestorm_starlark").joinpath("host/prelayer_prelude.txt").read_text(),
+)
 
 
 def new_module(
@@ -326,7 +331,7 @@ def new_module(
     made.add_callable("_current_repo", _current_repo)
     made.add_callable("_param", declare_param)
     made.add_callable("_apply", apply)
-    definitions = PRELUDE if prelude is None else prelude
+    definitions = _PRELAYER_PRELUDE if prelude is None else prelude
     sl.eval(
         made,
         sl.parse("prelude.star", definitions, dialect=STARLARK_DIALECT),
@@ -335,10 +340,10 @@ def new_module(
     if chart_prelude is not None:
         # Old applied bundles and decision definitions saved two independent layers.
         sl.eval(made, sl.parse("machine_prelude.star", chart_prelude, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
-    sl.eval(made, sl.parse("namespaces.star", _namespaces(definitions), dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
+    namespaces = _PRELAYER_NAMESPACES if prelude is None else _namespaces(definitions)
+    sl.eval(made, sl.parse("namespaces.star", namespaces, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
     if prelude is None:
-        # Pre-layer bundles used bare action(function) and flow_rule(function, ...).
-        sl.eval(made, sl.parse("legacy_constructors", _LEGACY_CONSTRUCTORS, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
+        sl.eval(made, sl.parse("legacy_constructors", _PRELAYER_ALIASES, dialect=STARLARK_DIALECT), STARLARK_GLOBALS)
     return made
 
 

@@ -16,6 +16,7 @@ from textwrap import dedent
 
 import pytest
 
+from firestorm.bundles import stormfile
 from firestorm.bundles.binding import actor_settings, applied_chart, standing_targets
 from firestorm.bundles.cli import main
 from firestorm.bundles.execution import PinnedRules
@@ -497,6 +498,46 @@ def test_runtime_policies_are_pinned_with_the_watched_targets() -> None:
     assert all("reflexes" not in flow and "secrets" not in flow for flow in flows.values())
 
 
+def test_replay_pre_layer_bundle_uses_legacy_bindings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Pre-layer module syntax, not a modern graph with its layer keys deleted.
+    label = ":old.star"
+    source = """
+def run(ctx):
+    ctx.actions.done(ctx.attr["message"] + ctx.event["suffix"])
+
+act = action(":old.star.run")
+old_flow = flow_rule(":old.star.run", attrs = {}, actions = [act])
+deployment = flowset(name = "old", flows = [old_flow(name = "old-job")])
+
+def decide(facts):
+    return step.done(reason = deployment["flows"][0]["rule"] + facts["suffix"])
+
+stored_chart = storm.machine(name = "old_chart", entry = decide, args = [dict], decision = True)
+"""
+    layer = digest(source)
+    old = Bundle({"version": 1, "layers": [layer], "modules": {label: layer}}, {layer: source})
+    directory = write(old, tmp_path / "old-pin")
+    saved = read(directory)
+    assert saved.manifest_id == old.manifest_id
+    assert saved.manifest == old.manifest and saved.layers == old.layers
+    assert not {"prelude", "machine_prelude"}.intersection(saved.manifest)
+    rules = PinnedRules(saved, old.manifest_id)
+    ref = {"kind": "machine_ref", "label": label, "name": "old_chart"}
+    chart = rules.decision(ref)
+    assert chart.rule_graph is None and (chart.name, chart.entries) == ("old_chart", ("decide",))
+    trace = chart.trace(chart.decide({"suffix": "!"}))
+    assert json.loads(trace.observation_json)["outcome"]["reason"] == "run!"
+    assert json.loads(trace.definition)["prelude"] is None
+
+    monkeypatch.setattr(stormfile, "PRELUDE", 'fail("not the historical prelude")')
+    replayed = PinnedRules(read(directory), old.manifest_id)
+    result, effects = replayed.history.complete(":old.star.run", {"suffix": "!"}, {"message": "saved"})
+    assert result == "saved!" and effects == []
+    embedded = StateChart.from_definition(trace.definition, trace.chart, expected_digest=trace.digest)
+    for pinned_chart in (replayed.decision(ref), embedded):
+        assert pinned_chart.trace(pinned_chart.decide({"suffix": "!"})) == trace
+
+
 def test_replay_loads_both_saved_prelude_layers(tmp_path: Path) -> None:
     # Minimal older split prelude with different output from the installed prelude.
     prelude = """
@@ -552,6 +593,11 @@ chart = storm.machine(name = "chart", entry = decide, args = [storm.record()], d
     replayed = StateChart.from_definition(chart.definition, chart.name)
     assert replayed.digest == chart.digest
     assert replayed.decide({})["reason"] == "saved rule layer: saved chart layer"
+    # Decoding an existing receipt must not re-encode it to the current serializer's bytes.
+    original = json.dumps(json.loads(chart.definition), indent=2)
+    embedded = StateChart.from_definition(original, chart.name)
+    assert embedded.definition == original and embedded.digest == digest(original).removeprefix("sha256:")
+    assert embedded.decide({}) == replayed.decide({})
     history = HistoricalRules(saved, saved.manifest_id)
     assert history.call({"kind": "function", "label": helper, "name": "reason"}) == "saved rule layer"
 

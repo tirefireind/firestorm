@@ -11,7 +11,7 @@ from typing import Any
 from firestorm._watch_queries import Queries
 
 from firestorm.bundles.binding import applied_chart
-from firestorm.bundles.manifest import Bundle, read
+from firestorm.bundles.manifest import Bundle, digest, read_pin
 from firestorm.bundles.runtime import RuleError
 from firestorm.connections import read_only
 from firestorm.plugins.forgejo import ci_verdict
@@ -271,7 +271,20 @@ def replay_review_continuation(
             if candidate is not None and (turn is None or instant != row.observed_at):
                 turn, instant = DeliveryReplay(), row.observed_at
             selection = row.phase if row.chart == CONTINUATION and row.phase in (STATUS, VERDICTS) else None
-            key = (row.chart, selection, row.definition_json if candidate is None else None)
+            key = (row.chart, selection, (row.digest, row.definition_json) if candidate is None else None)
+            if candidate is None:
+                if row.definition_json is None:
+                    raise ValueError(f"missing recorded definition for {row.chart}@{row.digest}")
+                # Embedded charts verify their own digest format at the decoder boundary.
+                if row.chart in (CONTINUATION, PUBLICATION):
+                    if digest(row.definition_json) != row.digest:
+                        raise ValueError(f"policy definition digest does not match trace for {row.chart}")
+                    pin = json.loads(row.definition_json)
+                    if not isinstance(pin, dict):
+                        raise ValueError(f"invalid recorded policy definition for {row.chart}")
+                    # Check every receipt, even on a cache hit. Status receipts omit the copy.
+                    if (selection != STATUS or "policy" in observed) and observed.get("policy") != pin:
+                        raise ValueError(f"observation policy does not match recorded definition for {row.chart}/{row.phase}")
             if key not in policies:
                 if candidate is not None:
                     if row.chart == CONTINUATION:
@@ -285,12 +298,10 @@ def replay_review_continuation(
                         ref = target.get("decisions", {}).get("landing")
                         policy = applied_chart(candidate, ref) if ref else None
                 elif selection:
-                    pin = json.loads(row.definition_json)
                     override = pin["override"]
                     bundle = None
                     if override:
-                        revision = override["manifest_id"]
-                        bundle = read(instance / "bundles" / revision.removeprefix("sha256:"))
+                        bundle = read_pin(instance, override["manifest_id"])
                     ref = override["ref"] if override else None
                     if selection == STATUS:
                         baseline = pin["baseline"]
@@ -303,19 +314,17 @@ def replay_review_continuation(
                     if policy.definition != pin:
                         raise ValueError(f"Review {selection} replay policy does not match recorded pin")
                 elif row.chart in (CONTINUATION, PUBLICATION):
-                    pin = observed["policy"]
                     fallback = compatibility_policy() if row.chart == CONTINUATION else publication_fallback()
                     if pin == fallback.definition:
                         policy = fallback
                     else:
-                        revision = pin["manifest_id"]
-                        bundle = read(instance / "bundles" / revision.removeprefix("sha256:"))
+                        bundle = read_pin(instance, pin["manifest_id"])
                         cls = ContinuationPolicy if row.chart == CONTINUATION else PublicationPolicy
                         policy = cls(bundle, pin["ref"])
                         if policy.definition != pin:
                             raise ValueError("Review continuation replay policy does not match recorded pin")
                 else:
-                    policy = StateChart.from_definition(row.definition_json, row.chart)
+                    policy = StateChart.from_definition(row.definition_json, row.chart, expected_digest=row.digest)
                 policies[key] = policy
             policy = policies[key]
             replayed_refused = None
