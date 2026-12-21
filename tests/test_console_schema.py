@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from firestorm._queries import Queries
+from firestorm._queries import _MIGRATIONS, SCHEMA, Queries
 from job_fixtures import add_job
 
 from firestorm.ops.reset_instance import archive_instance
@@ -92,6 +92,7 @@ def _previous_session_schema(path: Path) -> None:
             db.execute("DROP TRIGGER mirror_session_class")
             db.execute("DROP VIEW parked_conversation_reply")
             db.execute("DROP VIEW consultation_goal_receiver")
+            db.execute("DROP TABLE goal_session_routing_v1")
             db.execute("ALTER TABLE agent_session DROP COLUMN session_class")
 
 
@@ -204,13 +205,195 @@ def test_non_migrating_session_readers_require_a_completed_bridge(tmp_path: Path
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("ALTER TABLE agent_session ADD COLUMN session_class TEXT")
         db.execute(PREVIOUS_REGISTER, ("unbridged", "mender", "running", "running"))
-    with pytest.raises(RuntimeError, match="lacks the session class bridge"):
+    # The schema-managed service checks all declared tables first; the thread-local
+    # reader checks the session bridge before routing because it never reconciles.
+    with pytest.raises(RuntimeError, match="lacks goal_session_routing_v1"):
         Store(path, migrate=False)
     with pytest.raises(RuntimeError, match="lacks the session class bridge"):
         Store.open_read_only(path)
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT session_class FROM agent_session").fetchone() == (None,)
         assert not Queries(db).session_class_bridge_ready()
+
+
+def test_goal_session_routing_upgrade_is_atomic_and_keeps_previous_readers(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "web.sqlite3"
+    old_views = ("parked_conversation_reply", "consultation_goal_receiver")
+    historical = dict(_MIGRATIONS)
+    store = Store(path)
+    with closing(store.db) as db:
+        add_job(store, "job-a", "Job A", "goal:o/r")
+        db.executescript(
+            "DROP VIEW parked_conversation_reply; DROP VIEW consultation_goal_receiver; "
+            "DROP TABLE goal_session_routing_v1;"
+        )
+        db.executescript(historical["migration_0029_parked_conversation_replies"])
+        db.executescript(historical["migration_0030_consultation_goal_receivers"])
+
+    def old_write(db, sid, persona):
+        with db:
+            db.execute(PREVIOUS_REGISTER, (sid, persona, "running", "running"))
+            db.execute("UPDATE agent_session SET task_ref = 'goal:job-a' WHERE id = ?", (sid,))
+
+    with closing(sqlite3.connect(path)) as previous:
+        old_write(previous, "old-head", "supervisor")
+        old_write(previous, "unknown", "legacy.uninstalled")
+        with pytest.raises(RuntimeError, match="lacks goal-session routing"):
+            Store.open_read_only(path)
+        old_ddl = [previous.execute("SELECT sql FROM sqlite_schema WHERE name = ?", (v,)).fetchone() for v in old_views]
+        seed = Queries.seed_goal_session_routing
+
+        def interrupt(tx, **row):
+            seed(tx, **row)
+            assert len(tx.goal_session_routing_facts().fetchall()) == 1
+            assert not previous.execute("SELECT 1 FROM sqlite_schema WHERE name = 'goal_session_routing_v1'").fetchone()
+            assert previous.execute("SELECT id FROM consultation_goal_receiver").fetchall() == [("old-head",)]
+            raise RuntimeError("interrupted goal-session policy seed")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(Queries, "seed_goal_session_routing", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted goal-session policy seed"):
+                Store(path)
+        assert not previous.execute("SELECT 1 FROM sqlite_schema WHERE name = 'goal_session_routing_v1'").fetchone()
+        assert [
+            previous.execute("SELECT sql FROM sqlite_schema WHERE name = ?", (v,)).fetchone() for v in old_views
+        ] == old_ddl
+        old_write(previous, "after-rollback", "implementer")
+
+        Store(path).db.close()
+        # The generated single-statement upgrade must reach the same schema as
+        # the compiler's declaration, including the two previous-release views.
+        with closing(sqlite3.connect(":memory:")) as declared:
+            declared.executescript(SCHEMA)
+            for name in (*old_views, "goal_session_routing_v1"):
+                lookup = "SELECT sql FROM sqlite_schema WHERE name = ?"
+                assert previous.execute(lookup, (name,)).fetchone() == declared.execute(lookup, (name,)).fetchone()
+        current = Store(path, migrate=False)
+        with closing(current.db):
+            assert current.q.active_consultation_owner_session(job_id="job-a").id == "after-rollback"
+            old_write(previous, "old-release-after-upgrade", "supervisor")
+            current.register_activation(
+                activation_id="candidate", job_id="job-a", role="implementer", task_ref="goal:job-a", tasking="Goal"
+            )
+            assert current.q.active_consultation_owner_session(job_id="job-a").id == "candidate"
+        assert previous.execute("SELECT id FROM consultation_goal_receiver ORDER BY session_order").fetchall() == [
+            ("old-head",),
+            ("after-rollback",),
+            ("old-release-after-upgrade",),
+            ("candidate",),
+        ]
+        reader = Store.open_read_only(path)
+        with closing(reader.db):
+            assert reader.session("old-release-after-upgrade")["persona"] == "supervisor"
+            assert reader.q.active_consultation_owner_session(job_id="job-a").id == "candidate"
+
+
+def test_goal_session_routing_keeps_lane_history_and_storm_authority_distinct(tmp_path: Path) -> None:
+    store = Store(tmp_path / "web.sqlite3")
+    with closing(store.db) as db:
+        job = "job-a"
+        goal = f"goal:{job}"
+        add_job(store, job, "Initial title", "goal:o/r")
+        with db:
+            store.q.insert_conversation(
+                id=job, job_id=job, project="o/r", forge="example", mode="implementer", launch="{}"
+            )
+        for sid, role, task in (
+            ("operator", "implementer", goal),
+            ("coordinator", "supervisor", goal),
+            ("worker", "critic", goal),  # A goal-shaped task ref alone grants nothing.
+        ):
+            store.register_activation(activation_id=sid, job_id=job, role=role, task_ref=task, tasking="Goal")
+        with db:
+            assert not store.q.title_conversation_from_compaction(job_id=job, session_id="operator", title="Stale")
+            assert not store.q.title_conversation_from_compaction(job_id=job, session_id="worker", title="Worker")
+            assert store.q.title_conversation_from_compaction(job_id=job, session_id="coordinator", title="Current")
+            db.execute("UPDATE job SET title_pinned = 1 WHERE id = ?", (job,))
+            assert not store.q.title_conversation_from_compaction(job_id=job, session_id="coordinator", title="Auto")
+            assert store.job(job)["title"] == "Current"
+
+            for sid in ("operator", "coordinator", "worker"):
+                cutoff = store.q.insert_event(job_id=job, session_id=sid, kind="note", body="{}")
+                db.execute(
+                    "INSERT INTO consultation (id, job_id, session_id, title, question, state) "
+                    "VALUES (?, ?, ?, 'Title', 'Question?', 'resolved')",
+                    (sid, job, sid),
+                )
+                store.q.insert_consultation_message(
+                    id=sid,
+                    consultation_id=sid,
+                    revision=1,
+                    role="owner",
+                    kind="option",
+                    body='{"message":"Proceed"}',
+                    idempotency_key=sid,
+                )
+            assert store.q.fork_session(job_id=job, seq=cutoff, task_ref=goal).id == "coordinator"
+            assert [row.session_id for row in store.q.fork_history(job_id=job, seq=cutoff, task_ref=goal)] == [
+                "operator",
+                "coordinator",
+            ]
+            assert [row["session_id"] for row in store.director_directives(job)] == ["coordinator"]
+
+            db.execute("UPDATE agent_session SET status = 'hibernated' WHERE id = 'operator'")
+            db.execute(
+                "INSERT INTO session_message (idempotency_key, session_id, message, status) "
+                "VALUES ('follow', 'operator', 'Follow up', 'queued')"
+            )
+            assert store.q.conversation_wake_pending(job_id=job).pending
+            assert not store.q.carry_queued_conversation_messages(session_id="coordinator")
+        store.register_activation(
+            activation_id="replacement", job_id=job, role="implementer", task_ref=goal, tasking="Goal"
+        )
+        with db:
+            assert store.q.carry_queued_conversation_messages(session_id="replacement") == 1
+            assert not store.q.conversation_wake_pending(job_id=job).pending
+
+
+@pytest.mark.parametrize(
+    ("asker_class", "head_class", "inherits"),
+    [
+        ("legacy.uninstalled", "legacy.uninstalled", False),
+        ("critic", "critic", False),
+        ("supervisor", "implementer", False),
+        ("implementer", "implementer", True),
+    ],
+)
+def test_parked_asker_handoff_requires_eligible_sessions_in_the_same_lane(
+    tmp_path: Path, asker_class: str, head_class: str, inherits: bool
+) -> None:
+    store = Store(tmp_path / "web.sqlite3")
+    with closing(store.db) as db:
+        add_job(store, "job-a", "Goal", "goal:o/r")
+        with db:
+            store.q.insert_conversation(
+                id="chat", job_id="job-a", project="o/r", forge="example", mode="implementer", launch="{}"
+            )
+            for sid, cls, status in (("asker", asker_class, "hibernated"), ("head", head_class, "running")):
+                # Include stored classes that current registration would not admit.
+                store.q.register_session(
+                    id=sid,
+                    job_id="job-a",
+                    session_class=cls,
+                    daemon="Test",
+                    tasking="Goal",
+                    task_ref="goal:job-a",
+                    status=status,
+                )
+            db.execute(
+                "INSERT INTO consultation (id, job_id, session_id, title, question, state) "
+                "VALUES ('question', 'job-a', 'asker', 'Title', 'Question?', 'awaiting_owner')"
+            )
+        question = store.consultation_by_id("question")
+        assert store.owns_agent_question(question, "asker")  # Authorship is not a handoff.
+        assert store.owns_agent_question(question, "head") is inherits
+        if inherits:
+            result = store.supersede_agent_question("question", 1, "Obsolete", source_session="head")
+            assert result["question_state"] == "superseded"
+        else:
+            with pytest.raises(ValueError, match="does not belong"):
+                store.supersede_agent_question("question", 1, "Obsolete", source_session="head")
+            assert store.consultation_by_id("question")["state"] == "awaiting_owner"
 
 
 def test_reset_instance_archives_historical_dbs_and_boots_clean(tmp_path: Path) -> None:

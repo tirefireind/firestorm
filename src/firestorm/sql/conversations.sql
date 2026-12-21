@@ -106,9 +106,10 @@ UPDATE job SET title = :title, updated_at = CURRENT_TIMESTAMP
 WHERE id = :job_id AND NOT title_pinned AND title != :title
     AND EXISTS (SELECT 1 FROM conversation WHERE job_id = :job_id)
     AND :session_id = (
-        SELECT id FROM agent_session
-        WHERE job_id = :job_id AND session_class IN ('implementer', 'supervisor')
-        ORDER BY rowid DESC LIMIT 1
+        SELECT s.id FROM agent_session AS s
+        JOIN goal_session_routing_v1 AS route ON route.session_class = s.session_class
+        WHERE s.job_id = :job_id AND route.receiver
+        ORDER BY s.rowid DESC LIMIT 1
     );
 
 -- name: legacy-goal-jobs
@@ -143,10 +144,11 @@ UPDATE session_message SET session_id = :session_id
 WHERE status = 'queued' AND session_id IN (
     SELECT old.id FROM agent_session AS old
     JOIN agent_session AS current ON current.job_id = old.job_id AND current.task_ref = old.task_ref
+    JOIN goal_session_routing_v1 AS replacement ON replacement.session_class = current.session_class
+    JOIN goal_session_routing_v1 AS prior ON prior.session_class = old.session_class AND prior.lane = replacement.lane
     JOIN conversation AS c ON c.job_id = current.job_id
     WHERE current.id = :session_id AND current.status = 'running'
-        AND current.session_class IN ('supervisor', 'implementer')
-        AND old.session_class = current.session_class AND old.status IN ('hibernated', 'archived')
+        AND replacement.receiver AND prior.receiver AND old.status IN ('hibernated', 'archived')
 )
 AND idempotency_key NOT GLOB 'agent-wake:*'
 AND NOT EXISTS (SELECT 1 FROM pr_repair WHERE message_key = session_message.idempotency_key);
@@ -156,8 +158,11 @@ AND NOT EXISTS (SELECT 1 FROM pr_repair WHERE message_key = session_message.idem
 UPDATE reply SET delivery_session_id = :session_id
 WHERE idempotency_key IN (
     SELECT p.idempotency_key FROM parked_conversation_reply AS p
-    JOIN agent_session AS current ON current.job_id = p.job_id AND current.session_class = p.session_class
+    JOIN goal_session_routing_v1 AS prior ON prior.session_class = p.session_class
+    JOIN agent_session AS current ON current.job_id = p.job_id
+    JOIN goal_session_routing_v1 AS replacement ON replacement.session_class = current.session_class
     WHERE current.id = :session_id AND current.status = 'running' AND current.task_ref = 'goal:' || current.job_id
+        AND replacement.receiver AND replacement.lane = prior.lane
 );
 
 -- name: active-conversation-sessions
@@ -272,8 +277,9 @@ LIMIT 1;
 -- name: parked-head-needs-consultation-route?
 -- Promotion removes the conversation row used to deliver replies to a parked asker.
 SELECT 1 AS found FROM consultation AS c JOIN agent_session AS s ON s.id = c.session_id
+JOIN goal_session_routing_v1 AS route ON route.session_class = s.session_class
 WHERE c.job_id = :job_id AND s.task_ref = 'goal:' || c.job_id
-    AND s.session_class IN ('supervisor', 'implementer') AND s.status IN ('hibernating', 'hibernated')
+    AND route.receiver AND s.status IN ('hibernating', 'hibernated')
     AND json_extract(c.evidence_refs, '$[2]') IS NOT 'firestorm/acceptance'
     AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id)
     -- Both current and legacy host mailbox incidents are acknowledged without a runner.

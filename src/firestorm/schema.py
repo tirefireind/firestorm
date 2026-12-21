@@ -15,6 +15,8 @@ from anosqlc_migrate import reconcile
 from anosqlc_migrate.introspect import reflect, target_schema
 from firestorm._queries import Queries
 
+from firestorm.plugins.agent import GOAL_SESSION_ROUTING
+
 
 def missing(conn: sqlite3.Connection, schema: str) -> list[str]:
     """The tables and columns `schema` declares that the live database lacks."""
@@ -64,6 +66,43 @@ def prepare_session_classes(queries: Queries, *, migrate: bool) -> bool:
         tx.backfill_session_classes()
         tx.mirror_session_class()
     return True
+
+
+def prepare_goal_session_routing(queries: Queries, *, migrate: bool) -> None:
+    """Install the versioned view definitions and their trusted policy together."""
+    expected = {key: (facts.receiver, facts.lane, facts.storm_authority) for key, facts in GOAL_SESSION_ROUTING.items()}
+
+    def ready(tx: Queries) -> bool:
+        if not tx.goal_session_routing_installed():
+            return False
+        actual = {
+            row.session_class: (row.receiver, row.lane, row.storm_authority)
+            for row in tx.goal_session_routing_facts()
+        }
+        # Schema-only reconciliation can leave an empty table; that is not a receipt.
+        if actual and actual != expected:
+            raise RuntimeError("Firestorm web schema has a goal-session routing policy different from this release")
+        return actual == expected
+
+    if ready(queries):
+        return
+    if not migrate:
+        raise RuntimeError("Firestorm web schema lacks goal-session routing; run the migration first")
+
+    # Reconciliation does not replace existing views. Keep the generated DDL and
+    # policy seed under the same write lock so neither can be observed on its own.
+    with queries.transaction(mode="IMMEDIATE") as tx:
+        if ready(tx):
+            return  # Another opener finished while we waited for the write lock.
+        tx.create_goal_session_routing()
+        tx.drop_parked_conversation_reply_view()
+        tx.create_parked_conversation_reply_view()
+        tx.drop_consultation_goal_receiver_view()
+        tx.create_consultation_goal_receiver_view()
+        for key, (receiver, lane, authority) in expected.items():
+            tx.seed_goal_session_routing(
+                session_class=key, receiver=receiver, lane=lane, storm_authority=authority
+            )
 
 
 def prepare_saved_revisions(queries: Queries, *, migrate: bool) -> None:
