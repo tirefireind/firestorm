@@ -199,14 +199,6 @@ def conversation_allows_action(mode: str, action: str, *, cross_job_control: boo
     )
 
 
-def conversation_can_finish(store: Any, conversation: dict[str, Any]) -> bool:
-    # The persisted bounded flag is trusted provenance, not reconstructed from
-    # which modes can be delegated today.
-    return conversation_policy(conversation["mode"]).standalone_finish or bool(
-        (store.conversation_configuration(conversation["job_id"]) or {}).get("bounded")
-    )
-
-
 def job_template(store: Any, job_id: str) -> str | None:
     """The applied prime template an invoked job explicitly names, when present."""
     return (store.storm_configuration(job_id) or {}).get("options", {}).get("template")
@@ -412,7 +404,7 @@ def submit(
     action = actions.aliases.get(action, action)
     if conversation and not (
         conversation_allows_action(conversation["mode"], action, cross_job_control=has_cross_job_control(settings))
-        or action == "finish" and conversation_can_finish(store, conversation)
+        or action == "finish" and store.conversation_allows_auto_close(job_id, conversation["mode"], runner_finish=True)
     ):
         raise ValueError(f"{action} is unavailable in this conversation")
     if store.fork_metadata(job_id) and action not in {"finish", "set_title", "grade_turn", "record_negative_finding"}:
@@ -499,7 +491,10 @@ def _queue(
             payload_hash=digest,
         )
         conversation = store.conversation_for_job(job_id) if action == "finish" else None
-        if conversation and conversation_can_finish(store, conversation):
+        if conversation:
+            # Recheck after admission; an ineligible finish must not enter the dispatcher queue.
+            if not store.conversation_allows_auto_close(job_id, conversation["mode"], runner_finish=True):
+                raise ValueError("finish is unavailable in this conversation")
             # Commit the typed receipt with command deduplication, before the runner can take more input.
             if store.console_session(activation_id)["status"] != "running":
                 raise ValueError("the conversation's activation is no longer running")

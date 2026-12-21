@@ -914,10 +914,8 @@ class WatchService:
     def _retire_finished_conversation(self, now: datetime) -> None:
         """Close through the normal conversation path, only after the runner has durably parked."""
         web, job = self.web_store, self.job_id
-        if not commands.conversation_can_finish(web, self.conversation):
-            return
         parked = web.q.hibernated_conversation_head(job_id=job)
-        if not parked or not (receipt := web.q.conversation_finish_request(session_id=parked.id, parked=True)):
+        if not parked or not (receipt := web.conversation_finish_request(job, parked.id, parked=True)):
             return
         if conversation_policy(self.conversation["mode"]).owns_worktree:
             # A direct PR publication and finish can happen in the same turn.
@@ -937,7 +935,7 @@ class WatchService:
         events = records.q.undelivered_dispatch_events(watch_id=job).fetchall()
         if events:
             records.delivered(job, events[-1].seq, now)
-        summary = json.loads(receipt.body)["summary"]
+        summary = receipt["summary"]
         if web.close_conversation(
             self.conversation["id"],
             idle_sessions=(),
@@ -972,6 +970,8 @@ class WatchService:
             if conversation is None:
                 continue
             job_id = conversation["job_id"]
+            if not web.conversation_allows_auto_close(job_id, conversation["mode"]):
+                continue
             idle = await commands.idle_conversation_sessions(web, job_id, self.instance_root, driver=self.driver)
             if idle is not None and web.close_conversation(
                 candidate.id,
@@ -1870,7 +1870,7 @@ class WatchService:
             self._idle_heads.pop(sid, None)
             # Only an already accepted, still-current finish handback may park
             # a failed head. The delivery fence rechecks it after journal replay.
-            if not self.web_store.q.conversation_finish_request(session_id=sid, parked=False):
+            if not self.web_store.conversation_finish_request(self.job_id, sid, parked=False):
                 return
         else:
             observed, since = self._idle_heads.get(sid, (None, now))
@@ -1879,7 +1879,7 @@ class WatchService:
                 self._idle_heads[sid] = (sequence, since)
             if (
                 (now - since).total_seconds() < self.idle_hibernate_seconds
-                and not self.web_store.q.conversation_finish_request(session_id=sid, parked=False)
+                and not self.web_store.conversation_finish_request(self.job_id, sid, parked=False)
             ):
                 return
         try:

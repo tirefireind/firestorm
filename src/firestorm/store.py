@@ -95,6 +95,8 @@ def conversation_url(job_id: str, session_id: str, question_id: str | None = Non
 
 
 CONVERSATION_TRACKER = "conversation"
+# Persisted launch key for director control. Normally under options, also read at the launch boundary.
+_CONVERSATION_CONTROL_OPTION = "apex"
 PR_REPAIR_MESSAGE_PREFIX = "review-repair:"
 AGENT_WAKE_MESSAGE_PREFIX = "agent-wake:"
 PARENT_NOTICE_WAKE_PREFIX = "parent-notice:"
@@ -2132,6 +2134,30 @@ class Store:
     def active_conversation_sessions(self, job_id: str) -> tuple[str, ...]:
         return tuple(row.id for row in self.q.active_conversation_sessions(job_id=job_id))
 
+    @staticmethod
+    def _conversation_allows_auto_close(mode: str, launch: dict[str, Any], *, runner_finish: bool) -> bool:
+        # A director-controlled conversation cannot be retired by its runner or a PR outcome.
+        if launch.get(_CONVERSATION_CONTROL_OPTION) or launch.get("options", {}).get(_CONVERSATION_CONTROL_OPTION):
+            return False
+        policy = conversation_policy(mode)
+        bounded = bool(launch.get("bounded"))
+        if runner_finish:
+            return bounded or policy.standalone_finish
+        return not bounded and policy.owns_worktree
+
+    def conversation_allows_auto_close(self, job_id: str, mode: str, *, runner_finish: bool = False) -> bool:
+        return self._conversation_allows_auto_close(
+            mode, self.conversation_configuration(job_id) or {}, runner_finish=runner_finish,
+        )
+
+    def conversation_finish_request(self, job_id: str, session_id: str, *, parked: bool) -> dict[str, Any] | None:
+        """Read a current finish receipt only if the conversation is still eligible to self-finish."""
+        conversation = self.q.conversation_for_job(job_id=job_id)
+        if conversation and self.conversation_allows_auto_close(job_id, conversation.mode, runner_finish=True):
+            receipt = self.q.conversation_finish_request(session_id=session_id, parked=parked)
+            return json.loads(receipt.body) if receipt else None
+        return None
+
     def close_conversation(
         self,
         conversation_id: str,
@@ -2162,14 +2188,13 @@ class Store:
             ):
                 return False
             if auto_close_at is not None:
-                bounded = (self.conversation_configuration(job_id) or {}).get("bounded", False)
-                policy = conversation_policy(conversation.mode)
-                self_finish = finished_head is not None and policy.standalone_finish and not bounded
-                if finished_head is None:
-                    if bounded or not policy.owns_worktree:
-                        return False
-                elif not (bounded or policy.standalone_finish) or idle_sessions or conversation.state != "running":
+                launch = self.conversation_configuration(job_id) or {}
+                runner_finish = finished_head is not None
+                if not self._conversation_allows_auto_close(conversation.mode, launch, runner_finish=runner_finish):
                     return False
+                if runner_finish and (idle_sessions or conversation.state != "running"):
+                    return False
+                self_finish = runner_finish and not launch.get("bounded")
                 # Standalone finish may retire timers. Explicit finish may retire a
                 # discussion via finish_job, but the pending-reply fence above still applies.
                 if (
@@ -2181,6 +2206,7 @@ class Store:
                     )
                     or tx.conversation_has_pending_repair(job_id=job_id)
                     or tx.conversation_has_unfinished_pulls(job_id=job_id)
+                    or tx.conversation_has_open_children(job_id=job_id)
                 ):
                     return False
                 if idle_sessions:
@@ -2195,11 +2221,7 @@ class Store:
                         return False
                     close_session = parked.id
                 if finished_head is not None:
-                    if (
-                        close_session != finished_head
-                        or has_pending_mail is None
-                        or tx.conversation_has_open_children(job_id=job_id)
-                    ):
+                    if close_session != finished_head or has_pending_mail is None:
                         return False
                     receipt = tx.conversation_finish_request(session_id=finished_head, parked=True)
                     if receipt is None:
@@ -3340,15 +3362,18 @@ class Store:
             )
             terminal = watch_id is not None and now is not None and state != "open"
             conversation = tx.conversation_for_job(job_id=owner.owner_job_id) if terminal else None
-            # A closure receipt subsumes outstanding notices if the conversation is ready
-            # to close. Otherwise a bounded helper needs the outcome to decide when to finish.
+            # A closure receipt subsumes notices for a passive-close owner, or for a
+            # bounded helper that has already handed back. Apex keeps the outcome as a notice.
             auto_close = False
             if conversation and not tx.conversation_has_unfinished_pulls(job_id=owner.owner_job_id):
-                if (self.conversation_configuration(owner.owner_job_id) or {}).get("bounded"):
+                launch = self.conversation_configuration(owner.owner_job_id) or {}
+                if launch.get("bounded"):
                     parked = tx.hibernated_conversation_head(job_id=owner.owner_job_id)
-                    auto_close = bool(parked and tx.conversation_finish_request(session_id=parked.id, parked=True))
+                    auto_close = bool(
+                        parked and self.conversation_finish_request(owner.owner_job_id, parked.id, parked=True)
+                    )
                 else:
-                    auto_close = conversation_policy(conversation.mode).owns_worktree
+                    auto_close = self._conversation_allows_auto_close(conversation.mode, launch, runner_finish=False)
             if auto_close or (owner.state, owner.head_sha) != (state, pr.head_sha):
                 for wake in tx.superseded_pr_wakes(
                     job_id=owner.owner_job_id,
@@ -4265,12 +4290,9 @@ class Store:
     def has_due_head_wake(self, job_id: str, now: datetime) -> bool:
         return any(wake.is_head for wake in self.q.due_agent_wakes(job_id=job_id, now=now.astimezone(UTC).isoformat()))
 
-    @staticmethod
-    def _finishing_conversation(tx: Queries, job_id: str) -> bool:
-        if not tx.conversation_for_job(job_id=job_id):
-            return False
+    def _finishing_conversation(self, tx: Queries, job_id: str) -> bool:
         head = tx.conversation_message_session(job_id=job_id)
-        return bool(head and tx.conversation_finish_request(session_id=head.id, parked=False))
+        return bool(head and self.conversation_finish_request(job_id, head.id, parked=False))
 
     def _discard_stale_finish_wakes(self, tx: Queries, job_id: str) -> None:
         if self._finishing_conversation(tx, job_id):
@@ -4544,7 +4566,7 @@ class Store:
                 return False
             if finish_sequence is not None and (
                 session.runner_cursor < finish_sequence
-                or not tx.conversation_finish_request(session_id=session_id, parked=False)
+                or not self.conversation_finish_request(job_id, session_id, parked=False)
             ):
                 return False
             # Questions are durable. Only input addressed to this runner can hold its slot.
@@ -5292,8 +5314,10 @@ class Store:
     @staticmethod
     def _scope_conversation_options(launch: dict[str, Any], parent_job_id: str | None) -> None:
         if launch.get("started_by") or launch.get("bounded") or parent_job_id:
+            # A delegated conversation does not inherit the director's control setting in either location.
+            launch.pop(_CONVERSATION_CONTROL_OPTION, None)
             options = launch["options"]
-            options["apex"] = False
+            options[_CONVERSATION_CONTROL_OPTION] = False
             # An older delegated read-only chat keeps its task but no longer gets the director's prompt.
             if (initial_prompt := options.pop("initial_prompt", None)) is not None:
                 options["goal"] = initial_prompt
@@ -5304,7 +5328,7 @@ class Store:
             return None
         launch = json.loads(row.launch)
         if (
-            launch["options"].get("apex") is True
+            launch["options"].get(_CONVERSATION_CONTROL_OPTION) is True
             and launch.get("started_by") == DIRECTOR_MCP_OWNER
             and launch.get("created_by") is None
             and not (launch.get("bounded") or row.parent_job_id)
