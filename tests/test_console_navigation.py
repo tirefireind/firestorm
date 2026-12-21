@@ -2402,6 +2402,11 @@ def test_loose_conversation_keeps_its_bookmarks_after_its_runner_changes(console
     assert consultation.headers["location"] == question_url
 
 
+
+def test_tool_calls_show_as_people_read_them() -> None:
+    """Scripts, Pi's JS API, edits as diffs, writes and briefs, from calls shaped as agents make them (tool_view.mjs)."""
+    subprocess.run([os.environ["FIRESTORM_TEST_NODE"], str(Path(__file__).with_name("tool_view.mjs"))], check=True)
+
 def test_session_counts_and_folds_pending_tools_during_replay_and_live_feed(console, monkeypatch) -> None:
     app, runtime, _question = console
     session = "tool-count-session"
