@@ -2130,13 +2130,15 @@ class Store:
                         return False
                 elif not (bounded or policy.standalone_finish) or idle_sessions or conversation.state != "running":
                     return False
-                # An explicit standalone finish retires scheduled timers, but never
-                # discards pending input, a consultation, or owned work.
+                # Standalone finish may retire timers. Explicit finish may retire a
+                # discussion via finish_job, but the pending-reply fence above still applies.
                 if (
                     idle_sessions is None
                     or (not self_finish and tx.has_pending_agent_wakes(job_id=job_id))
                     or tx.conversation_wake_pending(job_id=job_id).pending
-                    or tx.conversation_has_pending_consultation(job_id=job_id)
+                    or tx.conversation_has_pending_consultation(
+                        job_id=job_id, include_discussing=finished_head is None
+                    )
                     or tx.conversation_has_pending_repair(job_id=job_id)
                     or tx.conversation_has_unfinished_pulls(job_id=job_id)
                 ):

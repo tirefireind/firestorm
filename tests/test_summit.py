@@ -1080,10 +1080,12 @@ def _validation_question(runtime, job, sid):
     )
 
 
-def test_settled_validation_helper_parks_with_obsolete_discussion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bounded", [True, False], ids=["helper", "standalone"])
+def test_explicit_finish_retires_a_delivered_discussion(tmp_path, monkeypatch, bounded):
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Validate both patches.", started_by=commands.CONTROL_MCP_OWNER, bounded=True
+        rig.web, task="Validate both patches.", started_by=commands.CONTROL_MCP_OWNER if bounded else None,
+        bounded=bounded,
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
@@ -1098,8 +1100,7 @@ def test_settled_validation_helper_parks_with_obsolete_discussion(tmp_path, monk
 
     with closing(runtime.store.db):
         cid = _validation_question(runtime, job, sid)
-        [notice] = runtime.store.needs_attention()
-        runtime.mark_notification_read(notice["id"])
+        assert rig.web.unread_question_notification(cid, 1)
         assert rig.web.consultation_by_id(cid)["state"] == "awaiting_owner"
         assert rig.web.job(job)["state"] == "needs_owner"
         rig.web.answer_consultation_durable(
@@ -1107,6 +1108,14 @@ def test_settled_validation_helper_parks_with_obsolete_discussion(tmp_path, monk
         )
         asyncio.run(runtime._deliver_pending_replies(sid, Runner()))
         assert rig.web.consultation_by_id(cid)["state"] == "discussing"
+        assert not rig.web.q.conversation_has_pending_reply(job_id=job)
+        if not bounded:
+            # An owned merge alone must not close the same discussion.
+            repo = service.config.repo
+            pr = pull(11, head_repo=repo, base_repo=repo, state="closed", merged=True)
+            rig.web.register_pr_ownership(service.config.repo_key, pr, job)
+            assert not rig.web.close_conversation(job, idle_sessions=(sid,), auto_close_at=NOW)
+            assert rig.web.consultation_by_id(cid)["state"] == "discussing"
         rig.ask(sid, "finish", summary="Both local validations passed.")
         rig.settle(sid)
         rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
@@ -1116,13 +1125,10 @@ def test_settled_validation_helper_parks_with_obsolete_discussion(tmp_path, monk
         record_helper_exit(rig, sid)
         rig.tick(3, service, sweep=False)
         assert rig.web.session(sid)["status"] == "hibernated"
-        assert rig.web.job(job)["state"] == "running"  # Parking is not close or implicit withdrawal.
-        with pytest.raises(ValueError, match="revision"):
-            runtime.store.supersede_agent_question(cid, 2, "Both passed.")
-        assert runtime.store.supersede_agent_question(cid, 1, "Both passed.")["question_state"] == "superseded"
-        assert not rig.web.conversation_wake_pending(job)
-        rig.tick(4, service, sweep=False)
         assert rig.web.job(job)["state"] == "done"
+        assert rig.web.consultation_by_id(cid)["state"] == "superseded"
+        assert not rig.web.unread_question_notification(cid, 1)
+        assert rig.web.q.reply(idempotency_key="clarify").status == "accepted"
         assert len(rig.runners.launched) == 1
 
 
@@ -1354,7 +1360,11 @@ def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_
 
 
 @pytest.mark.parametrize("bounded,blocker", [
-    *[(True, blocker) for blocker in ("input", "mail", "wake", "pr", "consultation", "child", "later_turn")],
+    *[(True, blocker) for blocker in ("input", "mail", "wake", "pr", "child", "later_turn")],
+    *[(True, f"consultation:{state}") for state in (
+        "awaiting_lead", "awaiting_orchestrator", "awaiting_owner", "response_queued", "delivering",
+    )],
+    *[(True, f"reply:{status}") for status in ("queued", "sending", "uncertain")],
     (False, "child"),
 ])
 def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, blocker: str) -> None:
@@ -1381,13 +1391,14 @@ def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, b
     elif blocker == "pr":
         repo = service.config.repo
         rig.web.register_pr_ownership(service.config.repo_key, pull(11, head_repo=repo, base_repo=repo), job)
-    elif blocker == "consultation":
+    elif blocker.startswith(("consultation:", "reply:")):
+        kind, status = blocker.split(":")
         with rig.web.db:
             rig.web.q.open_consultation(
                 id="question",
                 job_id=job,
                 session_id=sid,
-                state="awaiting_owner",
+                state=status if kind == "consultation" else "discussing",
                 revision=1,
                 title="Still waiting",
                 question="What next?",
@@ -1400,6 +1411,11 @@ def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, b
                 independent_work="[]",
                 affected_assignments="[]",
             )
+            if kind == "reply":
+                rig.web.q.queue_reply_once(idempotency_key="late-reply", consultation_id="question", message="More?")
+                if status != "queued":
+                    rig.web.q.bind_reply_delivery(idempotency_key="late-reply", session_id=sid)
+                    rig.web.q.set_reply_status(idempotency_key="late-reply", status=status)
     elif blocker == "child":
         commands.create_agent(rig.web, task="Keep working.", parent_job_id=job)
     elif blocker == "later_turn":

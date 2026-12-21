@@ -137,15 +137,16 @@ def _blockers(store, watches, conversation, head, cursor) -> list[str]:
         blockers.append("head is transitioning, unknown, or not the only active session")
     elif head.status == "hibernated" and not head.parked_and_replayed:
         blockers.append("hibernation exit has not been replayed")
+    pending_consultation = q.conversation_has_pending_consultation(job_id=job, include_discussing=True)
     for label, blocked in (
         ("pending input", q.conversation_has_pending_input(job_id=job)),
         ("pending continuation", head and q.pending_continuations(session_id=head.id).fetchone()),
-        ("pending consultation", q.conversation_has_pending_consultation(job_id=job)),
+        ("pending consultation", pending_consultation),
         (
             "pending consultation reply",
             q.conversation_has_pending_reply(job_id=job)
             or (
-                not q.conversation_has_pending_consultation(job_id=job)
+                not pending_consultation
                 and head
                 and q.open_session_consultation(session_id=head.id)
             ),

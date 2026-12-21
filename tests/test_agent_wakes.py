@@ -216,7 +216,7 @@ def test_withdraw_own_question_cancels_a_queued_reply_without_sending(rig):
         assert withdrawn.json() == {"ok": True, "question_state": "superseded"}
     assert store.q.reply(idempotency_key="pending-answer").status == "cancelled"
     assert not store.awaiting_owner_input_for_session(ORIGIN)
-    assert not store.q.conversation_has_pending_consultation(job_id=JOB)
+    assert not store.q.conversation_has_pending_consultation(job_id=JOB, include_discussing=True)
     assert not store.q.conversation_has_pending_reply(job_id=JOB)
     assert not store.conversation_wake_pending(JOB)
     assert store.job(JOB)["state"] == "running"
