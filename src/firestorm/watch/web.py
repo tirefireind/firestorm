@@ -344,7 +344,9 @@ def watch_routes(
         profile = profile_for(_session["session_class"])
         if what == "self" and own_conversation:
             return JSONResponse({"ok": True, "result": {"role": _session["session_class"], **own_conversation}})
-        if (own_conversation or profile.scope == "conversation") and not commands.job_settings(store, own).apex:
+        if (own_conversation or profile.scope == "conversation") and not commands.has_cross_job_control(
+            commands.job_settings(store, own)
+        ):
             scope_error = {"error": "this session can only read its own conversation"}
             if what in {
                 "sessions",
@@ -398,7 +400,9 @@ def watch_routes(
 
             job = str(arguments.get("job_id") or _session["job_id"])
             store, driver = runtime().store, runtime().driver_path
-            if job != _session["job_id"] and not commands.job_settings(store, _session["job_id"]).apex:
+            if job != _session["job_id"] and not commands.has_cross_job_control(
+                commands.job_settings(store, _session["job_id"])
+            ):
                 return JSONResponse(
                     {"error": "only the director's apex session reads into another storm"}, status_code=403
                 )
@@ -439,7 +443,7 @@ def watch_routes(
         if what in {"storm", "consultations", "efficacy"}:
             target = str(arguments.get("job_id") or own)
             cross_job_read = delegate_lookup or (target != own and profile.scope == "coordination")
-            if cross_job_read and not commands.job_settings(store, own).apex:
+            if cross_job_read and not commands.has_cross_job_control(commands.job_settings(store, own)):
                 return JSONResponse(
                     {"error": "only the director's apex session reads into another storm"}, status_code=403
                 )
@@ -448,7 +452,11 @@ def watch_routes(
         elif what == "consultation" and profile.scope == "coordination":
             own = _session["job_id"]
             found_c = runtime().store.consultation_by_id(str(arguments.get("consultation_id") or ""))
-            if found_c and found_c["job_id"] != own and not commands.job_settings(runtime().store, own).apex:
+            if (
+                found_c
+                and found_c["job_id"] != own
+                and not commands.has_cross_job_control(commands.job_settings(runtime().store, own))
+            ):
                 return JSONResponse(
                     {"error": "only the director's apex session reads into another storm"}, status_code=403
                 )
@@ -470,7 +478,7 @@ def watch_routes(
             if job and (job["tracker"].startswith("goal:") or what == "pull_request"):
                 store = runtime().store
                 owner = commands.job_settings(store, own)
-                if not owner.apex:
+                if not commands.has_cross_job_control(owner):
                     if job["tracker"].startswith("goal:"):
                         return JSONResponse(
                             {"error": "only the director's apex session reads into another storm"}, status_code=403
@@ -518,7 +526,7 @@ def watch_routes(
         if conversation and not conversation_policy(conversation["mode"]).bundle_edits:
             return JSONResponse({"error": "bundle revisions require a storm or Apex chat session"}, status_code=403)
         settings = commands.job_settings(store, session["job_id"], instance_root=instance)
-        if action == "revise_capacity" and not settings.apex:
+        if action == "revise_capacity" and not commands.has_cross_job_control(settings):
             return JSONResponse({"error": "capacity revisions require an apex session"}, status_code=403)
         found = resolve(
             instance,
@@ -529,7 +537,7 @@ def watch_routes(
         )
         own = (
             set(groups)
-            if settings.apex
+            if commands.has_cross_job_control(settings)
             else {
                 name
                 for name, group in groups.items()

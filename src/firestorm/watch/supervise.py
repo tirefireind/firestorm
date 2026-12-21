@@ -2764,7 +2764,7 @@ class Supervising:
                 )
             return f"edited #{pr.number}"
         if action == "dismiss_review":
-            if config.apex:
+            if commands.has_cross_job_control(config):
                 raise ValueError("dismiss_review is for the prime that owns the pull request's target branch")
             return self._dismiss_review(payload, own)
         if action == "close_pull":

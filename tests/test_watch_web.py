@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from job_fixtures import add_job
+from job_fixtures import add_job, review_graph, review_source, seed_graph_job
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
@@ -517,6 +517,49 @@ def test_status_reads_the_dispatchers_view_without_writing_it(console) -> None:
         "watch.html:['watch']",
     )
     assert call(route, path_params={"watch_id": "pr1089"})[0] == 404
+
+
+def test_non_apex_prime_reads_only_same_repository_pulls_through_agent_bridge(console, monkeypatch) -> None:
+    forge, own_repo = "https://forge.example", "acme/app"
+    job = commands.create_supervisor(
+        console.web,
+        name="reader",
+        title="Reader",
+        goal="Read review status.",
+        project={"forge": forge, "name": own_repo},
+    )["job_id"]
+    assert not commands.has_cross_job_control(commands.job_settings(console.web, job))
+    console.web.register_activation(
+        activation_id="prime-reader",
+        job_id=job,
+        role="supervisor",
+        task_ref=f"goal:{job}",
+        tasking="Read review status",
+    )
+
+    # Use recorded observations, without live Forgejo access.
+    monkeypatch.delenv("FIRESTORM_TEST_PULL_READ_TOKEN", raising=False)
+    dispatch = DispatchStore(console.runtime.driver_path)
+    with closing(dispatch.db):
+        for watch, repo in (("own-repo-review", own_repo), ("other-repo-review", "acme/other")):
+            source = review_source(
+                forge=forge, repo=repo, clone=f"{forge}/{repo}.git", credential="env:FIRESTORM_TEST_PULL_READ_TOKEN"
+            )
+            seed_graph_job(console.web, watch, watch, f"forgejo:{repo}", review_graph(source, name=watch))
+            dispatch.watches.ensure(watch)
+            pull = {"pr": 7, "title": f"Fix in {repo}", "head_sha": HEAD, "turn": "reviewer", "reason": "ready"}
+            dispatch.watches.replace_observations(watch, [pull], NOW)
+
+    route = console.routes["/api/agent/look"]
+    body = {"activation_id": "prime-reader", "what": "pull_request"}
+    status, reply = call(route, body={**body, "arguments": {"watch_id": "own-repo-review", "number": 7}})
+    assert status == 200, reply
+    assert reply["result"]["pr"] == 7
+    assert reply["result"]["turn"]["title"] == f"Fix in {own_repo}"
+    assert call(route, body={**body, "arguments": {"watch_id": "other-repo-review", "number": 7}}) == (
+        403,
+        {"error": "this pull request belongs to another repository"},
+    )
 
 
 def test_an_interactive_chat_has_coding_and_apex_control(console, tmp_path: Path) -> None:
