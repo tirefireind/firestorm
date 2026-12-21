@@ -184,13 +184,13 @@ def analyze_bundle(bundle: Bundle, *, manifest_id: str | None = None) -> Applied
             return None, f"pinned graph unavailable: {exc}"
 
     targets = {}
-    for deployment in bundle.deployments:
-        for target in deployment["flows"]:
+    for deployment in bundle.iter_deployments():
+        for target in deployment.targets:
             name = target["name"]
             targets[name] = AppliedTarget(
-                deployment["name"],
+                deployment.name,
                 target,
-                tuple(trigger for trigger in deployment["triggers"] if trigger["target"] == name),
+                tuple(trigger for trigger in deployment.triggers(required=True) if trigger["target"] == name),
                 tuple(_links(target["attr"], ("attr",))),
                 tuple(
                     PinnedSlot(path, label, symbol, kind, modules.get(label), *describe(label, symbol, kind))

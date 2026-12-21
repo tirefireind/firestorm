@@ -74,7 +74,7 @@ def _bundle(
 
 def _setup_flow(tmp_path, **kwargs):
     bundle = _bundle(tmp_path, **kwargs)
-    [target] = bundle.manifest["flowsets"][0]["flows"]
+    [target] = next(bundle.iter_deployments()).targets
     return ReviewRule(bundle, target, PinnedRules(bundle), target["attr"]["workflow"])
 
 
@@ -913,7 +913,7 @@ panel = storm.rule(name = "test_panel", arguments = [storm.provider(kind) for ki
             _bundle(tmp_path, target="review_minion", options=options)
         return
     bundle = _bundle(tmp_path, target="review_minion", options=options)
-    [target] = bundle.deployments[0]["flows"]
+    [target] = next(bundle.iter_deployments()).targets
     rule = ReviewRule(bundle, target, PinnedRules(bundle), target["attr"]["workflow"])
     plan = rule.plan({"change": {"patch": {}}}, {})
     assert plan["actors"] == {} and not plan["suspended"]

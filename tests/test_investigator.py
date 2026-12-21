@@ -97,12 +97,12 @@ def start(ctx, pr, label):
             + policy
         )
         bundle = build_saved_fixture(storm)
-        target = next(t for t in bundle.manifest["flowsets"][0]["flows"] if t["name"] == "cl-prime")
+        target = next(t for t in next(bundle.iter_deployments()).targets if t["name"] == "cl-prime")
         if legacy:
             # Model a manifest built before the ABI selector existed.
             del target["attr"]["investigator_abi"]
         bundle = read(write(bundle, tmp_path / "store"))
-        target = next(t for t in bundle.manifest["flowsets"][0]["flows"] if t["name"] == "cl-prime")
+        target = next(t for t in next(bundle.iter_deployments()).targets if t["name"] == "cl-prime")
         return NS(bundle=bundle, target=target)
 
     bound = binding(DEFAULT_POLICY)

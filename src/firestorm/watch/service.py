@@ -131,6 +131,35 @@ REBIND_AFTER = timedelta(seconds=60)
 
 
 @dataclass(frozen=True)
+class _CoordinationContext:
+    """Facts from the current settings and conversation, not from an activation's saved pin."""
+
+    config: WatchConfig
+    detached: bool
+
+    @property
+    def coordinates(self) -> bool:
+        return self.config.kind == SUPERVISE
+
+    @property
+    def invokes_binding(self) -> bool:
+        return self.coordinates and not self.config.interactive
+
+    @property
+    def repository(self) -> tuple[str, str] | None:
+        if self.config.repo and self.config.forgejo_url:
+            return self.config.forgejo_url.rstrip("/"), self.config.repo
+        return None
+
+    @property
+    def seeds_missing_plan(self) -> bool:
+        return self.coordinates and not self.detached
+
+    def defaults_to_worker_checks(self, task_ref: str) -> bool:
+        return self.coordinates and not task_ref.startswith("trusted-refresh:")
+
+
+@dataclass(frozen=True)
 class Bound:
     """The settings, workspace contract and actors loaded for one source."""
 
@@ -323,7 +352,8 @@ class WatchService:
             return self.fault
         try:
             seen = active_manifest(self.instance_root)
-            overrides = self.web_store.tunable_overrides(self.job_id, now=now) if seen and not self.conversation else {}
+            use_applied = bool(seen and not self.conversation)
+            overrides = self.web_store.tunable_overrides(self.job_id, now=now) if use_applied else {}
             if (
                 self.bound is None
                 or self.bound.graph_revision != revision
@@ -334,7 +364,7 @@ class WatchService:
                 job = self.web_store.job(self.job_id) or {}
                 repository = job.get("tracker", "").partition(":")[2]
                 direct = None
-                if seen and not self.conversation:
+                if use_applied:
                     direct = standing_target_for_job(self.instance_root, self.job_id, job, overrides=overrides)
                 if direct:
                     if settings is None and bundle is not None:
@@ -359,7 +389,7 @@ class WatchService:
                         raise ValueError("the job has no workflow")
                     else:
                         definition = bundle
-                        if seen and not self.conversation:
+                        if use_applied:
                             forge = job.get("project_forge")
                             applied = (
                                 resolve(
@@ -418,37 +448,39 @@ class WatchService:
             inputs = {role: tuple(names) for role, names in defaults["inputs"].items()}
         environment = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
         job = self.web_store.job(self.job_id) or {}
-        repo_spec = (
-            {
+        coordination = _CoordinationContext(config, detached=bool(self.conversation))
+        repository = coordination.repository
+        repo_spec = None
+        if repository is not None:
+            forge, repo = repository
+            repo_spec = {
                 "kind": "git_repo",
-                "name": config.repo.split("/")[-1],
-                "forge": config.forgejo_url.rstrip("/"),
-                "repo": config.repo,
+                "name": repo.split("/")[-1],
+                "forge": forge,
+                "repo": repo,
                 "clone": config.clone_url,
                 "trusted_ref": config.trusted_ref,
             }
-            if config.repo and config.forgejo_url
-            else None
-        )
-        repo_key = (config.forgejo_url.rstrip("/"), config.repo) if config.repo and config.forgejo_url else None
-        # Detached conversations never bind to a project's storm template or attach a storm graph.
+        invoke_binding = coordination.invokes_binding
+        # A detached conversation keeps the observed revision but does not use applied bindings or actions.
+        applied = seen if not coordination.detached else None
         found = (
             job_binding(
                 self.instance_root,
                 self.job_id,
                 (*config.roles, "resolver", EFFICACY_AUDIT.session_class),
                 title=job.get("title"),
-                minions=config.minions if config.kind == SUPERVISE and not config.interactive else None,
+                minions=config.minions if invoke_binding else None,
                 interactive=config.interactive,
-                repository=repo_key,
+                repository=repository,
                 project_repo=repo_spec,
                 template=config.template,
                 project_default=False,
-                invoke=config.kind == SUPERVISE and not config.interactive,
+                invoke=invoke_binding,
                 resolved=direct[1] if direct else None,
                 overrides=overrides,
             )
-            if seen and not self.conversation
+            if applied
             else None
         )
         if config.template and found is None:
@@ -482,7 +514,7 @@ class WatchService:
             config = applied_config(config, found["resolved"])
         if config.role and config.role not in sources and not (found and found["workflow"]):
             raise ValueError(f"the target has no actor bound as {config.role}")
-        if found and config.kind == SUPERVISE:
+        if found and coordination.coordinates:
             policy_target = found["resolved"].attachment("mend")
         else:
             policy_target = found["target"] if found else {}
@@ -589,10 +621,10 @@ class WatchService:
             param_values=found["resolved"].param_values if found else {},
             advisory_slots=found["resolved"].advisory_slots(config) if found else None,
             actions_manifest=self._actions_manifest(
-                None if self.conversation else seen,
+                applied,
                 config.template,
-                invoke=config.kind == SUPERVISE,
-                repository=repo_key,
+                invoke=coordination.coordinates,  # Unlike binding, action lookup does not use interactive mode.
+                repository=repository,
             ),
         )
         role = INTERACTIVE_IMPLEMENTER if config.interactive else (config.role or HEAD)
@@ -609,7 +641,7 @@ class WatchService:
 
     def _actions_manifest(
         self,
-        seen: str | None,
+        applied: str | None,
         template: str | None,
         *,
         invoke: bool,
@@ -619,7 +651,7 @@ class WatchService:
         None when it has only every prime's, which its tool already knows."""
         actions = (
             for_job(self.instance_root, self.job_id, template=template, invoke=invoke, repository=repository)
-            if seen
+            if applied
             else prime_actions()
         )
         if actions is prime_actions():
@@ -1262,11 +1294,13 @@ class WatchService:
         did not start, if it did not. `resume` is the activation whose Pi session this one
         continues, and that session's id. `start_idle` continues a conversation without a new turn."""
         bound = self.bound
-        role = role or self.config.role
+        config = self.config
+        coordination = _CoordinationContext(config, detached=bool(self.conversation))
+        role = role or config.role
         profile = profile_for(role)
         # Persisted forks must not inspect or inherit the project scratch/readable mounts.
-        local_only = bool(self.web_store.fork_metadata(self.config.id))
-        text_only = self.config.text_only
+        local_only = bool(self.web_store.fork_metadata(config.id))
+        text_only = config.text_only
         readable_paths = () if local_only or text_only else self._launch_readable_paths(role, worktree)
         if "readable" in context:
             context = {**context, "readable": [str(path) for path in readable_paths]}
@@ -1284,7 +1318,7 @@ class WatchService:
         if model_override is not None:
             same_model = all(actor[key] == model_override[key] for key in ("provider", "model"))
             actor = {**actor, **model_override, "parameters": actor["parameters"] if same_model else {}}
-        if self.conversation and "max_elapsed_seconds" in actor["budget"]:
+        if coordination.detached and "max_elapsed_seconds" in actor["budget"]:
             actor = {
                 **actor,
                 "budget": {key: limit for key, limit in actor["budget"].items() if key != "max_elapsed_seconds"},
@@ -1341,7 +1375,9 @@ class WatchService:
             credential = self._credential_file(activation_id, forge, secrets) if forge or secrets else None
             ledger_home = (
                 self.ledger_home()
-                if not text_only and profile.allows("ledger") and (not self.conversation or profile.allows("conversation_ledger"))
+                if not text_only
+                and profile.allows("ledger")
+                and (not coordination.detached or profile.allows("conversation_ledger"))
                 else None
             )
             self.audit.record(activation_id, WORKSPACE, str(worktree), "acquire", now)
@@ -1367,11 +1403,9 @@ class WatchService:
                         activation_id, VISIBLE_PULL_HOLD, pull_resource(repo_key, hold_pull), "acquire", now, detail
                     ),
                 )
-            use_ship = (
-                ship_when_green
-                if ship_when_green is not None
-                else self.config.kind == SUPERVISE and profile.allows("worker_checks") and not task_ref.startswith("trusted-refresh:")
-            )
+            use_ship = ship_when_green
+            if use_ship is None:
+                use_ship = profile.allows("worker_checks") and coordination.defaults_to_worker_checks(task_ref)
             ci_diagnostics = not text_only and profile.allows("ci_diagnostics") and RunnerDiagnostics.configured_for(
                 self.environ, self.config.forgejo_url, self.config.repo
             )
@@ -1520,9 +1554,11 @@ class WatchService:
         """The job's tattle ledgers. Leaky on purpose: no activation's ending, restart or
         cleanup removes it, so the same head keeps the same ledgers through a whole run and
         they stay on disk afterwards for audit and recovery."""
-        home = self.instance_root / "ledgers" / self.config.id
+        config = self.config
+        coordination = _CoordinationContext(config, detached=bool(self.conversation))
+        home = self.instance_root / "ledgers" / config.id
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if (self.config.kind == SUPERVISE and not self.conversation) or (home / "plan.jsonl").is_file():
+        if coordination.seeds_missing_plan or (home / "plan.jsonl").is_file():
             ensure_plan_default(home)
         return home
 

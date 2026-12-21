@@ -166,8 +166,8 @@ def source_pin(tmp_path, request):
     built = build_stormfile(config / "Stormfile")
     bundle = read(write(built, tmp_path / "pin"))
     assert bundle.manifest_id == built.manifest_id
-    [deployment] = bundle.manifest["flowsets"]
-    [target] = [flow for flow in deployment["flows"] if flow["name"] == "source-review"]
+    [deployment] = bundle.iter_deployments()
+    [target] = [target for target in deployment.targets if target["name"] == "source-review"]
     return bundle, deployment, target
 
 
@@ -176,7 +176,7 @@ def test_source_review_rule_reachability_and_lease_ceiling(source_pin):
     applied = analyze_bundle(bundle).targets[target["name"]]
     assert_review_sweep(bundle, applied)
     bindings = {slot.symbol: slot for slot in applied.slots if slot.graph is not None}
-    assert applied.deployment == deployment["name"]
+    assert applied.deployment == deployment.name
     assert [(trigger["source"]["kind"], [on["kind"] for on in trigger["on"]]) for trigger in applied.triggers] == [
         ("forgejo_pulls", ["timer", "webhook"]),
     ]
@@ -288,7 +288,7 @@ landing = storm.rule(name = "my-landing", decision = True, graph = {
 @pytest.mark.parametrize("restacked", [False, True], ids=["new-head", "requested-after-restack"])
 def test_source_review_pin_from_admission_to_landing(source_pin, tmp_path, restacked):
     bundle, deployment, target = source_pin
-    [trigger] = [trigger for trigger in deployment["triggers"] if trigger["target"] == target["name"]]
+    [trigger] = [trigger for trigger in deployment.triggers(required=True) if trigger["target"] == target["name"]]
     config = trigger_config(target, trigger)
     decisions = target["decisions"]
     turn = applied_chart(bundle, decisions["turn"])
