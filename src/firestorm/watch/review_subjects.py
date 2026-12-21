@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from firestorm.bundles.review_report import FRAGMENT_REPORT_VERSION
 from firestorm.watch.finding_classifier import split_blocking_findings
 
 
@@ -11,8 +12,10 @@ def review_subjects(review: dict[str, Any]) -> list[dict[str, str]]:
     ref = review["command_id"]
     subjects = [{"kind": "review_submission", "ref": ref, "title": f"Review of PR #{review['pr']}"}]
     report = review["report"]
-    if report is not None and "acceptance_verdict" in report:
-        # Acceptance is a verdict about the assignment, not a list of PR findings.
+    if report is not None and (
+        "acceptance_verdict" in report or report.get("schema_version") == FRAGMENT_REPORT_VERSION
+    ):
+        # Neither acceptance nor unscored observations provide blocking findings.
         return subjects
     if report is not None:
         entries = (
