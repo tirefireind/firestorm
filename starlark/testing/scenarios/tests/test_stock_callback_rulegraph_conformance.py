@@ -229,6 +229,54 @@ def test_watchdog_and_supervision_callback_pins(stock_pins, name, watchdog, prim
 
 
 @pytest.mark.parametrize(
+    ("name", "coordinator"), [("source", "logic-audit-prime"), ("full", "widget-prime"), ("review", None)]
+)
+def test_trusted_ref_refresh_authority(stock_pins, name, coordinator):
+    bundle, topology = stock_pins[name]
+    path = ("attr", "trusted_ref_refresh")
+    # Follow's child publication uses pull_head; no other slot gets working_ref.
+    slots = {(target.name, slot.path): slot for target in topology.targets.values() for slot in target.slots}
+    expected = {(coordinator, path)} if coordinator is not None else set()
+    assert {key for key in slots if key[1] == path} == expected
+    assert {
+        key
+        for key, slot in slots.items()
+        if slot.graph is not None
+        and any(r.signature.lease == "working_ref" for r in slot.graph.analysis.effects.values())
+    } == expected
+    if coordinator is None:
+        return
+
+    graph = pinned_graph(bundle, topology.targets[coordinator], path, "trusted_ref_refresh.star", "trusted_ref_refresh")
+    handoffs = {
+        "admit": {},
+        "request": {"queue": "refresh_queue"},
+        "observe": {"missing": "refresh_settle", "landed": "refresh_landed"},
+        "repinned": {
+            "landed": "refresh_landed",
+            "current": "refresh_settle",
+            "unrelated": "refresh_settle",
+            "queue": "refresh_queue",
+        },
+        "advance": {"prepare": "refresh_prepare", "publish": "refresh_publish"},
+    }
+    assert_reach(
+        graph,
+        {phase: actions.values() for phase, actions in handoffs.items()},
+        {
+            "refresh_queue": authority("watch", "write_watch_state"),
+            "refresh_settle": authority("watch", "write_watch_state"),
+            "refresh_landed": authority("watch", "write_watch_state"),
+            "refresh_prepare": authority("git", "prepare_checkout", None, "host_workspace"),
+            "refresh_publish": authority("git", "publish_owned_branch", "working_ref", "host_workspace"),
+        },
+    )
+    assert {(h.source, h.action, h.target, h.effect) for h in graph.analysis.handoffs} == {
+        (phase, action, effect, effect) for phase, actions in handoffs.items() for action, effect in actions.items()
+    }
+
+
+@pytest.mark.parametrize(
     ("fault", "problem"),
     [
         ("opaque", "opaque policy body"),

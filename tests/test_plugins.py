@@ -1,5 +1,6 @@
 """The abstract catalog and the host authority boundary use the same plugin contracts."""
 
+from dataclasses import replace
 from importlib.resources import files
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -72,6 +73,34 @@ def test_install_refuses_bucket_keys_that_would_drop_or_misapply_saved_caps(mode
         fresh["key"], takeover["key"] = takeover["key"], fresh["key"]
     with pytest.raises(ValueError, match="must match the saved allocation protocol in order"):
         agent.AssignmentPolicy.load(installed)
+
+
+def test_audit_activation_refuses_a_runner_admitted_coordinator():
+    installed = agent._load_host_policy()["efficacy_audit"]
+    coordinator = installed["fallback_class"]
+    assert coordinator in agent.admitted_session_classes("runner")
+    assert agent.profile_for(coordinator).allows("supervise")
+    with pytest.raises(ValueError, match="must match the saved audit binding class"):
+        agent.AuditActivation(**(installed | {"session_class": coordinator}))
+
+
+@pytest.mark.parametrize("invalid", ["not_runner", "cannot_report", "can_supervise"])
+def test_audit_activation_refuses_an_incompatible_profile(monkeypatch, invalid):
+    installed = agent._load_host_policy()["efficacy_audit"]
+    session_class = installed["session_class"]
+    profile = agent.profile_for(session_class)
+    if invalid == "not_runner":
+        profile = replace(profile, admission=profile.admission - {"runner"})
+        refusal = "needs an admitted runner class"
+    elif invalid == "cannot_report":
+        profile = replace(profile, grants=profile.grants - {agent.AUDIT_REPORT_GRANT})
+        refusal = "needs audit reporting without ordinary command authority"
+    else:
+        profile = replace(profile, grants=profile.grants | {"supervise"})
+        refusal = "needs audit reporting without ordinary command authority"
+    monkeypatch.setattr(agent, "PROFILES", agent.PROFILES | {session_class: profile})
+    with pytest.raises(ValueError, match=refusal):
+        agent.AuditActivation(**installed)
 
 
 def test_checkout_dispatch_and_signature_share_the_same_registration():

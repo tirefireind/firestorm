@@ -302,13 +302,17 @@ def auditor_of(rig: Rig) -> list[dict]:
 def test_a_new_alarm_wakes_the_model_auditor_once_with_its_dossier(tmp_path: Path) -> None:
     """A prime whose source names a watchdog authority has a model auditor woken on each new alarm:
     a bounded session, handed the dossier and told its authority. The same alarm does not wake it again."""
-    rig, _head = dry_run(tmp_path, authority="steer")
+    rig, head = dry_run(tmp_path, authority="steer")
     rig.tick(20 * 60)
     [initial] = read_efficacy(rig.dispatch_path, "sv-netauth")["findings"]
     assert initial["severity"] == "warning" and initial["summary"].startswith("dry_spin:")
     assert initial["evidence"].startswith("# Efficacy dossier: sv-netauth")
     assert not any(item.get("kind") == "efficacy_finding" for item in rig.web.needs_attention())
     [auditor] = auditor_of(rig)
+    head_launch = next(launch for launch in rig.runners.launched if launch["activation_id"] == head)
+    assert auditor["model_config"]["model"] == head_launch["model_config"]["model"]
+    assert auditor["model_config"]["budget"]["max_elapsed_seconds"] == 900
+    assert auditor["forge_file"] is None and "ledger_home" not in auditor
     prompt = rig.runners.prompts[auditor["activation_id"]]
     assert "Your authority is steer" in prompt and initial["evidence"] in prompt
     assert "`prune_deadlock`" in prompt and "`redrive_prime`" not in prompt
@@ -389,13 +393,18 @@ def initial_severity(alarms, has_auditor):
     return "info" if has_auditor and alarms[0]["target"] == "saved" else "needs_director"
 """
     key = digest(historical)
+    template = "Pinned audit for {{ job }} ({{ authority }}): {{ dossier }}"
+    prompt_key = digest(template)
+    actor = auditor["attr"]["auditor"]
+    actor["template"]["digest"] = prompt_key
+    actor["budget"]["elapsed"]["seconds"] = 1200
     manifest["modules"][label] = key
-    manifest["layers"] = sorted([*manifest["layers"], key])
+    manifest["layers"] = sorted([*manifest["layers"], key, prompt_key])
     auditor["decisions"] = {
         name: {"kind": "function", "label": label, "name": name}
         for name in ("score", "wake", "cooldown_seconds", "initial_severity")
     }
-    bundle = replace(stock, manifest=manifest, layers=stock.layers | {key: historical})
+    bundle = replace(stock, manifest=manifest, layers=stock.layers | {key: historical, prompt_key: template})
     install(
         bundle,
         tmp_path,
@@ -424,6 +433,19 @@ def initial_severity(alarms, has_auditor):
     )
     assert partial.decide("initial_severity", first.fresh, True) == "warning"
     assert watchdog.initial_severity(first.fresh, has_auditor=True) == "info"
+
+    # The launch uses the actor from that same binding, not the fallbacks.
+    [launch] = auditor_of(rig)
+    activation = launch["activation_id"]
+    packet = rig.dispatch.watches.packet(activation)
+    assert packet["actor"]["manifest_id"] == rig.service.bound.manifest_id
+    assert packet["actor_profile_revision"] == 0  # The actor comes from a bundle, not a saved profile row.
+    assert packet["prompt"].startswith("Pinned audit for sv-netauth (redrive): # Efficacy dossier: sv-netauth")
+    assert launch["model_config"]["model"] == "gpt-6.1-sol"
+    assert launch["model_config"]["budget"]["max_elapsed_seconds"] == 1200
+    # The supervisor's existing audit ceiling still applies to explicit actor budgets.
+    asyncio.run(work._tend_auditors(NOW + timedelta(minutes=15)))
+    assert work.records.audit(activation).state == "failed"
 
 
 def test_typed_wake_requires_a_handoff_before_auditor_receipts(tmp_path: Path) -> None:

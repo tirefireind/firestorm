@@ -139,6 +139,9 @@ _researcher = {
     ],
 }
 
+# The bridge and queue check this grant on the authenticated session, not the launch.
+_audit_report_grant = "watchdog_report"
+
 _auditor = {
     "tools": [
       "read",
@@ -156,7 +159,7 @@ _auditor = {
       "consult",
       "withdraw_consultation",
       "actor_environment",
-      "watchdog_report",
+      _audit_report_grant,
       "look",
       "readable_mounts"
     ],
@@ -471,6 +474,15 @@ def host_policy():
         "runner_default": "mender",
         "runner_host_default": "supervisor",
         "profiles": _classes,
+        "audit_report_grant": _audit_report_grant,
+        # Dispatch metadata only. The source authorizes waking an audit; the
+        # authenticated session's grants and the source's authority govern its actions.
+        "efficacy_audit": {
+            "session_class": "watchdog",
+            "fallback_class": "supervisor",
+            "fallback_prompt": "watchdog.md.j2",
+            "elapsed_seconds": 900,
+        },
         "fallback_actors": _fallback_actors,
         "coordinator_creation": _coordinator_creation,
         "assignment": _assignment,

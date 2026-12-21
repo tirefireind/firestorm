@@ -16,7 +16,7 @@ import starlark as sl
 from firestorm.bundles import params
 from firestorm.chat_models import PARAMETER_BOUNDS
 from firestorm.plugins.protocol import Effect, EffectSignature, NativePlugin
-from firestorm.plugins.saved import ASSIGNMENT_ACTION_IDS, ASSIGNMENT_BUCKET_KEYS
+from firestorm.plugins.saved import ASSIGNMENT_ACTION_IDS, ASSIGNMENT_BUCKET_KEYS, EFFICACY_AUDIT_BINDING_CLASS
 from firestorm.plugins.values import require, valid_key
 
 
@@ -45,6 +45,7 @@ def _load_host_policy() -> dict[str, Any]:
 
 
 _HOST = _load_host_policy()
+AUDIT_REPORT_GRANT = _HOST["audit_report_grant"]
 DELEGATED_ANSWER_NAMESPACE = _HOST["consultation_author"]["namespace"]
 
 PROFILES = MappingProxyType(
@@ -182,6 +183,32 @@ def delegated_answer_attribution(principal: str) -> str | None:
 def admitted_session_classes(surface: str) -> tuple[str, ...]:
     """List installed classes accepted at this entry point, in policy order."""
     return tuple(name for name, profile in PROFILES.items() if surface in profile.admission)
+
+
+@dataclass(frozen=True)
+class AuditActivation:
+    """An installed audit launch selection; it does not confer session grants."""
+
+    session_class: str
+    fallback_class: str
+    fallback_prompt: str
+    elapsed_seconds: int
+
+    def __post_init__(self) -> None:
+        if self.session_class != EFFICACY_AUDIT_BINDING_CLASS:
+            raise ValueError("installed audit activation must match the saved audit binding class")
+        profile = PROFILES.get(self.session_class)
+        if profile is None or "runner" not in profile.admission:
+            raise ValueError("installed audit activation needs an admitted runner class")
+        if not profile.allows(AUDIT_REPORT_GRANT) or profile.allows("supervise"):
+            raise ValueError("installed audit activation needs audit reporting without ordinary command authority")
+        if self.fallback_class not in admitted_session_classes("source"):
+            raise ValueError("installed audit activation needs an admitted source fallback class")
+        if type(self.elapsed_seconds) is not int or self.elapsed_seconds <= 0:
+            raise ValueError("installed audit activation needs a positive elapsed budget")
+
+
+EFFICACY_AUDIT = AuditActivation(**_HOST["efficacy_audit"])
 
 
 @dataclass(frozen=True)
