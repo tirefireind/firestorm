@@ -455,14 +455,23 @@ class StateChart:
         *,
         filename: str = "<chart>",
         modules: Mapping[str, str] | None = None,
-        prelude: str = PRELUDE,
+        prelude: str | None = PRELUDE,
         chart_prelude: str | None = None,
         historical: bool = False,
     ) -> StateChart:
-        charts = load_charts(
-            source, filename=filename, chart_name=chart_name, modules=modules,
-            prelude=prelude, chart_prelude=chart_prelude, historical=historical,
+        charts = _decode_charts(
+            source,
+            filename=filename,
+            chart_name=chart_name,
+            modules=modules,
+            prelude=prelude,
+            chart_prelude=chart_prelude,
+            historical=historical,
         )
+        return cls._select_chart(charts, filename, chart_name)
+
+    @staticmethod
+    def _select_chart(charts: dict[str, StateChart], filename: str, chart_name: str | None) -> StateChart:
         if chart_name is None:
             if len(charts) != 1:
                 raise ValueError(f"{filename} declares {len(charts)} machines; specify chart_name")
@@ -479,14 +488,16 @@ class StateChart:
         filename: str,
         sources: Mapping[str, str],
         *,
-        prelude: str,
+        prelude: str | None,
         chart_prelude: str | None,
     ) -> StateChart:
         """Expose a native decision graph through the existing decision receipt API."""
         source = sources[filename]
         imports: dict[str, str] = {}
         _dependencies(ast.parse(source, filename=filename), sources, imports)
-        return cls._graph_decision(graph, symbol, filename, _definition(source, filename, imports, prelude, chart_prelude))
+        return cls._graph_decision(
+            graph, symbol, filename, _definition(source, filename, imports, prelude, chart_prelude)
+        )
 
     @classmethod
     def _graph_decision(cls, graph: RuleGraph, symbol: str, filename: str, definition: str) -> StateChart:
@@ -504,9 +515,22 @@ class StateChart:
         return item
 
     @classmethod
-    def from_definition(cls, definition: str, chart_name: str) -> StateChart:
-        definition_data = json.loads(definition)
-        return cls.from_source(chart_name=chart_name, **definition_data)
+    def from_definition(cls, definition: str, chart_name: str, *, expected_digest: str | None = None) -> StateChart:
+        """Decode a receipt's embedded sources, retaining the original definition and digest."""
+        if expected_digest is not None and sha256(definition.encode()).hexdigest() != expected_digest:
+            raise ValueError("chart definition digest does not match trace")
+        saved = json.loads(definition)
+        filename = saved["filename"]
+        charts = _decode_charts(
+            saved["source"],
+            filename=filename,
+            chart_name=chart_name,
+            modules=saved["modules"],
+            prelude=saved["prelude"],
+            chart_prelude=saved.get("chart_prelude"),
+            saved_definition=definition,
+        )
+        return cls._select_chart(charts, filename, chart_name)
 
     @classmethod
     def from_defs(cls, filename: str, chart_name: str | None = None) -> StateChart:
@@ -517,7 +541,7 @@ class StateChart:
 
     def load(self) -> None:
         source = files("firestorm_starlark").joinpath(self.resource).read_text()
-        loaded = next(iter(load_charts(source, filename=self.resource, single=True).values()))
+        loaded = next(iter(_decode_charts(source, filename=self.resource, single=True).values()))
         self.__dict__.update(loaded.__dict__)
         if self.verify_completeness():
             raise ValueError(f"invalid state machine {self.resource}: {'; '.join(self.verify_completeness())}")
@@ -693,7 +717,7 @@ def _compile_starlark(
     machine_decls: list[_MachineDecl],
     *,
     modules: dict[str, str],
-    prelude: str,
+    prelude: str | None,
     chart_prelude: str | None,
 ) -> Any:
     fn_map = ", ".join(f"{name!r}: {name}" for name in fn_names)
@@ -726,7 +750,7 @@ def _dependencies(tree: ast.Module, modules: Mapping[str, str], found: dict[str,
 
 
 def _definition(
-    source: str, filename: str, imports: dict[str, str], prelude: str, chart_prelude: str | None
+    source: str, filename: str, imports: dict[str, str], prelude: str | None, chart_prelude: str | None
 ) -> str:
     return json.dumps(
         {
@@ -741,18 +765,44 @@ def _definition(
     )
 
 
-def load_charts(
+def _decode_charts(
     source: str,
     *,
     filename: str = "<chart>",
     single: bool = False,
     chart_name: str | None = None,
     modules: Mapping[str, str] | None = None,
-    prelude: str = PRELUDE,
+    prelude: str | None = PRELUDE,
     chart_prelude: str | None = None,
     historical: bool = False,
+    saved_definition: str | None = None,
 ) -> dict[str, StateChart]:
+    """Decode using only supplied sources and the selected DSL, not Stormfile admission."""
     tree = ast.parse(source, filename=filename)
+    imports: dict[str, str] = {}
+    _dependencies(tree, modules or {}, imports)
+    definition = saved_definition
+    if definition is None:
+        definition = _definition(source, filename, imports, prelude, chart_prelude)
+    loader = library_loader({**imports, filename: source}, prelude=prelude, chart_prelude=chart_prelude)
+
+    def graph_export(symbol: str) -> RuleGraph:
+        return RuleGraph({"kind": "graph_ref", "label": filename, "name": symbol}, loader)
+
+    unresolved = None
+    if saved_definition is not None and chart_name is not None:
+        # Native pins resolve the Starlark export, not the legacy machine AST.
+        # A sibling machine that uses valid Starlark outside the old AST subset
+        # must not prevent replay of a graph that already produced a receipt.
+        try:
+            kind = reference_kind(filename, chart_name, loader)
+        except starlark.StarlarkError as exc:
+            unresolved = exc
+        else:
+            if kind == "graph_ref":
+                graph = graph_export(chart_name)
+                return {chart_name: StateChart._graph_decision(graph, chart_name, filename, definition)}
+
     functions: dict[str, ast.FunctionDef] = {}
     decls: list[_MachineDecl] = []
     assignments: dict[str, None] = {}
@@ -783,14 +833,11 @@ def load_charts(
             line_idx = stmt.lineno - 1
             rewritten_lines[line_idx] = f"{binding} = {rewritten_lines[line_idx].lstrip()}"
 
-    imports: dict[str, str] = {}
-    _dependencies(tree, modules or {}, imports)
-    definition = _definition(source, filename, imports, prelude, chart_prelude)
+    if unresolved is not None and not any(decl.name == chart_name for decl in decls):
+        raise unresolved
     charts: dict[str, StateChart] = {}
     candidates = [chart_name] if chart_name is not None else assignments
-    if candidates and not historical:
-        sources = {**imports, filename: source}
-        loader = library_loader(sources, prelude=prelude, chart_prelude=chart_prelude)
+    if candidates and not historical and saved_definition is None:
         for symbol in candidates:
             try:
                 kind = reference_kind(filename, symbol, loader)
@@ -801,7 +848,7 @@ def load_charts(
                 raise
             if kind != "graph_ref":
                 continue
-            graph = RuleGraph({"kind": "graph_ref", "label": filename, "name": symbol}, loader)
+            graph = graph_export(symbol)
             if not graph.decision:
                 continue
             charts[symbol] = StateChart._graph_decision(graph, symbol, filename, definition)
