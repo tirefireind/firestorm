@@ -389,7 +389,10 @@ WITH last_call AS (
         thinking_level AS thinking,
         event_seq AS seq
     FROM model_call
-    WHERE activation_id = :activation_id AND provider IS NOT NULL AND model IS NOT NULL
+    -- A compaction can use its own model; it is spend, not a chat model selection.
+    WHERE
+        activation_id = :activation_id AND provider IS NOT NULL AND model IS NOT NULL
+        AND stop_reason IS NOT 'compaction'
     ORDER BY event_seq DESC LIMIT 1
 ),
 
@@ -454,7 +457,8 @@ SELECT
         WHERE e.session_id = :activation_id AND e.kind = 'compaction_end'
     ) AS compaction_seq
 FROM model_call AS m
-WHERE m.activation_id = :activation_id AND NOT EXISTS (
+-- The compaction prompt itself is not the next turn's chat context.
+WHERE m.activation_id = :activation_id AND m.stop_reason IS NOT 'compaction' AND NOT EXISTS (
     SELECT 1 FROM event AS e
     WHERE e.session_id = :activation_id AND e.kind = 'chat_model_changed' AND e.seq > m.event_seq
 )

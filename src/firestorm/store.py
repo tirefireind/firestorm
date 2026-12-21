@@ -144,6 +144,10 @@ CONSOLE_EVENT_BYTES = 65536
 _CONSOLE_PARTS = frozenset({"thinking", "text", "image", "toolCall"})
 
 
+def _text_or_none(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _console_size(payload: dict[str, Any]) -> int:
     """The bytes the console is sent: UTF-8 JSON, not ASCII escapes, which triple the size of CJK text."""
     return len(json.dumps(payload, ensure_ascii=False).encode())
@@ -1440,6 +1444,28 @@ class Store:
             cost_from_provider=int(from_provider) if isinstance(from_provider, bool) else None,
         )
 
+    def _compaction_call(
+        self, activation_id: str, segment_id: str, offset: int, entry: dict[str, Any]
+    ) -> dict[str, Any]:
+        # Pi's native compaction entry usually has usage but no model. Use the
+        # session's chat model at ingestion if the entry doesn't name its own.
+        provider, model = (
+            value if isinstance(value, str) and value else None for value in (entry.get("provider"), entry.get("model"))
+        )
+        if (provider is None or model is None) and (latest := self.latest_chat_model(activation_id)):
+            # Don't join a model to a different provider (or vice versa).
+            if provider in (None, latest["provider"]) and model in (None, latest["model"]):
+                provider, model = latest["provider"], latest["model"]
+        entry_id = entry.get("id")
+        identity = entry_id if isinstance(entry_id, str) and entry_id else f"offset:{offset}"
+        return {
+            "responseId": f"compaction:{segment_id}:{identity}",
+            "stopReason": "compaction",
+            "provider": provider,
+            "model": model,
+            "usage": entry["usage"],
+        }
+
     def summarize_exited_transcript(self, session_id: str) -> bool:
         """Drain an exited runner's native tail; return false if ownership is still unknown."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
@@ -1543,9 +1569,16 @@ class Store:
                                 continue
                         elif raw["type"] == "custom" and raw.get("customType") == "firestorm_rate_limit":
                             kind = "rate_limit_summary"
-                        elif raw["type"] == "compaction" and (title := compaction_title(raw.get("summary"))):
-                            kind = "compaction_title"
-                            body["title"] = title
+                        elif raw["type"] == "compaction":
+                            title = compaction_title(raw.get("summary"))
+                            if isinstance(raw.get("usage"), dict):
+                                kind = "model_call_summary"
+                            elif title:
+                                kind = "compaction_title"
+                            else:
+                                continue
+                            if title:
+                                body["title"] = title
                         else:
                             continue
                         if tx.native_transcript_summarized(segment_id=cursor.segment_id, byte_offset=offset):
@@ -1560,10 +1593,12 @@ class Store:
                             segment_id=cursor.segment_id, byte_offset=offset, event_seq=seq
                         )
                         if kind == "model_call_summary":
+                            if raw["type"] == "compaction":
+                                message = self._compaction_call(sid, cursor.segment_id, offset, raw)
                             self._record_model_call(seq, session, at, message, root_id=root_id)
                         elif kind == "rate_limit_summary":
                             self._record_rate_limit(seq, session, sid, {"entry": raw, "recorded_at": at})
-                        elif title:
+                        if title:
                             tx.title_conversation_from_compaction(job_id=session.job_id, session_id=sid, title=title)
                     if committed > cursor.next_offset:
                         tx.advance_native_transcript_summary(
@@ -2404,6 +2439,51 @@ class Store:
         """The provider's most recent quota reading, as a response's headers gave it."""
         row = self.uq.latest_rate_limit_sample()
         return asdict(row) if row else None
+
+    def record_quota_samples(self, sampled_at: str, providers: list[dict[str, Any]]) -> int:
+        """Keep one pi-usage reading of every provider; returns how many providers it recorded."""
+        recorded = 0
+        with self.db:
+            for provider in providers:
+                sample_id = self.uq.record_quota_sample(
+                    sampled_at=sampled_at,
+                    provider=str(provider["provider"]),
+                    family=str(provider.get("family") or provider["provider"]),
+                    account=_text_or_none(provider.get("account")),
+                    plan=_text_or_none(provider.get("plan")),
+                    error=_text_or_none(provider.get("error")),
+                    details=json.dumps(provider.get("details") or []),
+                )
+                for window in provider.get("windows") or []:
+                    self.uq.record_quota_window(
+                        sample_id=sample_id,
+                        window_id=_text_or_none(window.get("id")),
+                        label=str(window["label"]),
+                        window_group=_text_or_none(window.get("group")),
+                        used_percent=float(window["used_percent"]),
+                        resets_at=_text_or_none(window.get("resets_at")),
+                    )
+                for balance in provider.get("balances") or []:
+                    self.uq.record_quota_balance(
+                        sample_id=sample_id,
+                        label=str(balance["label"]),
+                        amount=float(balance["amount"]),
+                        currency=str(balance["currency"]),
+                    )
+                recorded += 1
+        return recorded
+
+    def latest_quota_samples(self) -> list[dict[str, Any]]:
+        """Each provider's most recent pi-usage reading: its windows, balances, plan or error."""
+        return [
+            {
+                **asdict(row),
+                "details": json.loads(row.details),
+                "windows": json.loads(row.windows),
+                "balances": json.loads(row.balances),
+            }
+            for row in self.uq.latest_quota_samples().fetchall()
+        ]
 
     def usage_credits(self, since: str) -> list[dict[str, Any]]:
         """Each job's model calls by model since a time, with their tokens and their credits."""
