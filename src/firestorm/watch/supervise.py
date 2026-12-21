@@ -53,6 +53,7 @@ from firestorm.envelopes import activation_dispatch, command_cause, input_cause,
 from firestorm.flows.ledgers import LedgerError
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
 from firestorm.plugins.agent import ASSIGNMENT_POLICY, EFFICACY_AUDIT, AssignmentAllocation, conversation_policy
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
 from firestorm.plugins.midden import Span
@@ -1676,7 +1677,8 @@ class Supervising:
             default=None,
         )
         managed = (
-            task is not None and "mend" in config.minions
+            task is not None
+            and ATTACHMENT_POLICY.allows("managed_pull", config.minions)
             and (task.base == pr.base_ref or (pr.base_ref in protected and self._is_task_branch(task.base)))
             and pr.author == config.login and pr.head_repo == pr.base_repo == config.repo
         )
@@ -1761,7 +1763,7 @@ class Supervising:
         all_pulls = self.forgejo.open_pulls()
         rebase = self.tasks.rebases
         automatic = bool(config.rebase and config.rebase.automatic)
-        mend = "mend" in config.minions
+        manages_pulls = ATTACHMENT_POLICY.allows("managed_pull", config.minions)
         legacy_known = set(self.records.followed(config.id))
         parents = {self._task_of(row.base) for row in tasks.values()}
         parent_pulls = {row.pr for row in history if row.pr is not None and row.task in parents}
@@ -1803,7 +1805,7 @@ class Supervising:
                 merged=pr.merged,
                 open=pr.state == "open",
                 automatic=automatic,
-                mend=mend,
+                mend=manages_pulls,
             )
             effects = observation.actions if number in selected_pulls else ()
             for effect in effects:
@@ -1870,7 +1872,7 @@ class Supervising:
             decision = rebase.follow(
                 "snapshot", now, pr,
                 open=state == "open",
-                mend=mend,
+                mend=manages_pulls,
                 assigned=task is not None,
                 assignment_base=task is not None
                 and (task.base == pr.base_ref or (pr.base_ref in own and self._is_task_branch(task.base))),
@@ -1925,7 +1927,7 @@ class Supervising:
                 legacy=False,
                 legacy_phase=None,
                 automatic=automatic,
-                mend=mend,
+                mend=manages_pulls,
             )
             item = f"pr:{pr.number}"
             self.service.store.record_pipeline_wait(config.id, item, landing.value["phase"], now)
@@ -2031,7 +2033,9 @@ class Supervising:
         rebase = self.tasks.rebases
         if (
             not parent.merged
-            or not (config.rebase and config.rebase.automatic and "mend" in config.minions)
+            or not (
+                config.rebase and config.rebase.automatic and ATTACHMENT_POLICY.allows("managed_pull", config.minions)
+            )
             or parent.base_ref not in own
             or parent.base_ref == config.trusted_ref
             or parent.author != config.login
@@ -2097,7 +2101,7 @@ class Supervising:
         if self.config.policy.visible_follow_up_hold:
             return  # The activation owns only its own label event, never an orphan or a human hold.
         label = self.config.policy.hold_label
-        owns_label = "mend" in self.config.minions and label in pr.labels
+        owns_label = ATTACHMENT_POLICY.allows("managed_pull", self.config.minions) and label in pr.labels
         owns_pull = pr.base_repo == self.config.repo and pr.author == self.config.login and pr.base_ref in own
         if not owns_label or not owns_pull or self.service.store.pull_held(self.config.repo_key, pr.number):
             return
@@ -2402,6 +2406,7 @@ class Supervising:
 
     async def _bound(self, action: str, payload: dict[str, Any], now: datetime, *, root_id: str | None = None) -> str:
         """One harness binding, by the action that has always carried it out."""
+        commands.require_attachment(action, self.config)
         if action == "scout":
             if self.service.conversation or self.config.interactive:
                 raise ValueError("scout is available only to storm supervisors")
@@ -2462,22 +2467,15 @@ class Supervising:
         if action == "queue_plan_item":
             return self._queue_plan_item(payload)
         if action == "attach_minion":
-            from firestorm.watch.commands import (  # noqa: PLC0415 -- commands imports watch peers
-                ATTACHMENT_CAPABILITIES,
-                attach_minion,
-            )
-
-            kind, attached = attach_minion(
+            kind, attached = commands.attach_minion(
                 self.service.web_store,
                 config.id,
                 payload["minion"],
                 note=f"{config.id} attached the {payload['minion']} minion",
                 instance_root=self.service.instance_root,
             )
-            message = ATTACHMENT_CAPABILITIES[kind].attached_message
+            message = ATTACHMENT_POLICY.capabilities[kind].attached_message
             return f"attached the {kind} minion: {message}. Attached: {', '.join(attached) or 'none'}"
-        if action == "spawn_task" and "mend" not in config.minions:
-            raise ValueError(f"no mend minion is attached to {config.id}; attach_minion mend first")
         if action == "rebase_pull":
             if config.rebase is None:
                 raise ValueError("this workflow has no rebase fragment")

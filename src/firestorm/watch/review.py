@@ -22,6 +22,7 @@ from firestorm.bundles.manifest import digest
 from firestorm.bundles.prompt_fragments import director_context
 from firestorm.bundles.runtime import RuleError
 from firestorm.envelopes import pull_cause
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import (
     ANNOTATIONS,
     STATUS_DESCRIPTION_LIMIT,
@@ -2550,7 +2551,7 @@ class Reviewing(ReplayObservations):
             or pr.head_repo != config.repo
             or pr.base_repo != config.repo
             or pr.author != config.login
-            or "mend" not in config.minions
+            or not ATTACHMENT_POLICY.allows("managed_pull", config.minions)
             or not self.cases.q.assigned_dispatch_pull(watch_id=requester, pr=pr.number, base=pr.base_ref)
         ):
             return False, False

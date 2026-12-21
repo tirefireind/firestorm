@@ -24,6 +24,7 @@ from firestorm.bundles.binding import target_scope
 from firestorm.bundles.follow import AMBIENT, FollowDecision, SupervisorFollow
 from firestorm.bundles.runtime import RuleError
 from firestorm.envelopes import pull_cause
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError, Fetched, GitRebase, legacy_refresh_branch
 from firestorm.watch.config import WatchConfig, human_gated_ref
@@ -544,7 +545,7 @@ class TaskCatchUp(HostAutoRebase):
             not config.enabled
             or config.dry_run
             or not (config.rebase and config.rebase.automatic)
-            or not {"mend", "rebase"} <= set(config.minions)
+            or not ATTACHMENT_POLICY.allows("topic_catch_up", config.minions)
             or not tasks.token
         ):
             return RebaseRefused("the job has no active topic rewrite capability")

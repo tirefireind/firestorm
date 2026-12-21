@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from firestorm.plugins.agent import ASSIGNMENT_POLICY
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError
 
 
@@ -103,7 +104,7 @@ class ExternalIncidents:
 
     def route(self, now: datetime) -> None:
         work, config = self.work, self.work.config
-        if "mend" not in config.minions or work._stopped_by_parent():
+        if not ATTACHMENT_POLICY.allows("task_dispatch", config.minions) or work._stopped_by_parent():
             return
         own = work._own_branches() - {config.trusted_ref}
         for row in self._rows():

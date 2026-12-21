@@ -1,0 +1,36 @@
+{
+  "capabilities": {
+    "mend": {
+      "rule": "mend_minion",
+      "saved": true,
+      "default": true,
+      "takes": ["title", "brief", "base"],
+      "may": ["pr", "item", "rows", "allow_new_tests"],
+      "does": "an implementer does one task of your goal and opens one pull request, or finishes pr; Firestorm follows its pull request up through review, CI and conflicts",
+      "attached_message": "spawn_task and invoke_minion mend now start implementers"
+    },
+    "rebase": {
+      "rule": "rebase_minion",
+      "saved": true,
+      "default": "rebase",
+      "takes": ["pr"],
+      "may": [],
+      "does": "rebases an assigned pull request with Git and the ledger rules, then Terra",
+      "attached_message": "rebase_pull and invoke_minion rebase now rebase your pull requests, and a conflict starts a rebase on its own"
+    },
+    "review": {
+      "rule": "review_minion",
+      "saved": false,
+      "default": false,
+      "takes": ["pr"],
+      "may": ["note"],
+      "does": "the review watch for your repository reviews a pull request now, first among reviews",
+      "attached_message": "it serves every prime: invoke_minion review asks it to review a pull request now"
+    }
+  },
+  "gates": {
+    "task_dispatch": ["mend"],
+    "managed_pull": ["mend"],
+    "topic_catch_up": ["mend", "rebase"]
+  }
+}

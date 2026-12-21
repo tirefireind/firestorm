@@ -15,6 +15,7 @@ from typing import Any
 from firestorm import storms
 from firestorm.bundles.personas import SEARCH
 from firestorm.plugins.agent import ASSIGNMENT_POLICY
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError
 from firestorm.runtime.suspension import suspension_clock
@@ -186,7 +187,7 @@ class SpareSearches:
             )
         try:
             if (
-                "mend" not in self.work.config.minions
+                not ATTACHMENT_POLICY.allows("task_dispatch", self.work.config.minions)
                 or not self.work._heads_running()
                 or self.running()
                 or self.stopping()

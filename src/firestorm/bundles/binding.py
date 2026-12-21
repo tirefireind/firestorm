@@ -12,7 +12,8 @@ from typing import Any
 from firestorm.bundles import params
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, BundleError, Deployment, read
-from firestorm.plugins.saved import actor_paths, source_sessions, target_binding
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
+from firestorm.plugins.saved import actor_paths, attachment_fields, attachment_ref, source_sessions, target_binding
 from firestorm.plugins.saved import adapter as adapter
 from firestorm.statechart import StateChart
 from firestorm.watch.config import (
@@ -101,6 +102,12 @@ class Resolved:
     triggers: list[dict[str, Any]]
     #: Effective overrides on this target, suitable for pinning alongside the immutable manifest ID.
     param_values: dict[str, Any] = field(default_factory=dict)
+
+    def linked(self, field_name: str) -> dict[str, Any]:
+        return self.targets.get((self.target["attr"].get(field_name) or {}).get("ref"), {})
+
+    def attachment(self, capability: str) -> dict[str, Any]:
+        return self.targets.get(attachment_ref(self.target, capability), {})
 
     def param_states(self, overrides: dict[str, Any]) -> dict[str, Any]:
         schemas = self.bundle.manifest.get("params", {})
@@ -216,36 +223,39 @@ def bundle_targets(
     return targets, triggers
 
 
-def _instantiate(
+def _bind_target(
     bundle: Bundle,
-    template: dict[str, Any],
-    job_id: str,
+    target: dict[str, Any],
+    *,
+    invoke_as: str | None,
     title: str | None,
-    minions: tuple[str, ...] | None,
-    project_repo: dict[str, Any] | None = None,
+    selected: tuple[str, ...] | None,
+    project_repo: dict[str, Any] | None,
 ) -> Bundle:
-    """The bundle with `template` invoked as the storm `job_id`, in place of the template."""
-    invoked = Bundle(copy.deepcopy(bundle.manifest), bundle.layers)
-    for deployment in invoked.iter_deployments():
+    """Mask a private bound view, whether the job names a target directly or invokes it."""
+    if invoke_as is None and selected is None:
+        return bundle
+    bound = Bundle(copy.deepcopy(bundle.manifest), bundle.layers)
+    for deployment in bound.iter_deployments():
         targets = deployment.target_index()
-        if template["name"] not in targets:
+        if (storm := targets.get(target["name"])) is None:
             continue
-        storm = targets[template["name"]]
-        storm["name"] = job_id
-        storm["invoked_from"] = template["name"]
+        for field_name in ATTACHMENT_POLICY.detached_fields(attachment_fields(storm), selected):
+            if field_name in storm["attr"]:
+                storm["attr"][field_name] = None
+        if invoke_as is None:
+            continue
+        storm["name"] = invoke_as
+        storm["invoked_from"] = target["name"]
         # Retain declared authority before binding a global template to a project.
-        storm["declared_scope"] = target_scope(template)
+        storm["declared_scope"] = target_scope(target)
         if title:
             storm["attr"]["title"] = title
         if project_repo is not None and storm["attr"].get("repo") is None:
             storm["attr"]["repo"] = dict(project_repo)
-        capacity = invoked.manifest.get("invocations", {}).get(job_id, {})
+        capacity = bound.manifest.get("invocations", {}).get(invoke_as, {})
         if "allocation" in capacity:
             storm["attr"]["allocation"] = capacity["allocation"]
-        attachments = storm.get("attachments", target_binding(storm).attachments)
-        for attachment, minion in attachments.items():
-            if minions is not None and minion not in minions:
-                storm["attr"][attachment] = None
         if project_repo is not None:
             # Bind the target repository onto any repo-parameterized referenced minions.
             seen_refs: set[str] = set()
@@ -265,14 +275,14 @@ def _instantiate(
                 for value in attrs.values():
                     if isinstance(value, dict) and isinstance(value.get("ref"), str):
                         queue.append(value["ref"])
-        tasks = (storm["attr"].get("minion_ref") or {}).get("ref")
+        tasks = attachment_ref(storm, "mend")
         if tasks in targets:
             attributes = targets[tasks]["attr"]
             if not attributes.get("branch_prefix"):
                 prefix = storm["attr"].get("branch_prefix", "arrdem/{job}-")
-                attributes["branch_prefix"] = prefix.replace("{job}", job_id)
+                attributes["branch_prefix"] = prefix.replace("{job}", invoke_as)
             attributes.update({key: capacity[key] for key in ("slots", "max_open") if key in capacity})
-    return invoked
+    return bound
 
 
 def _repo_key(repository: tuple[str, str] | None) -> tuple[str, str] | None:
@@ -318,14 +328,30 @@ def resolve(
     Repo-scoped targets only match when `repository` matches their declared `(forge, repo)`.
     Global templates (where `attr.repo` is None) match when explicitly requested by `template`
     name and bind `project_repo` onto the instantiated flow and its referenced minions.
+    An explicit attachment selection limits the job's bound references on every match. `None` leaves
+    declared references intact for callers inspecting a template without a saved selection.
     `overrides` is the active SQLite snapshot for this job, never a change to an applied bundle.
     `inspection` selects only the active deployment pointers and permits absent bodies for display.
     """
+
+    def bind(pin: str, bundle: Bundle, target: dict[str, Any], *, instantiate: bool = False) -> Resolved:
+        bound = _bind_target(
+            bundle,
+            target,
+            invoke_as=job_id if instantiate else None,
+            title=title,
+            selected=minions,
+            project_repo=project_repo,
+        )
+        targets, triggers = bundle_targets(bound)
+        name = job_id if instantiate else target["name"]
+        return Resolved(pin, bound, targets[name], targets, triggers).with_overrides(overrides)
+
     wanted = _repo_key(repository)
     global_match: tuple[str, Bundle, dict[str, Any]] | None = None
     bundles = _inspection_bundles(instance) if inspection else ((b.manifest_id, b) for b in active_bundles(instance))
     for pin, bundle in bundles:
-        targets, triggers = bundle_targets(bundle)
+        targets, _ = bundle_targets(bundle)
 
         def matches_repo(target: dict[str, Any]) -> bool:
             target_repo = _target_repo_key(target)
@@ -343,11 +369,7 @@ def resolve(
                 target_repo is not None and (wanted is None or target_repo == wanted)
             ):
                 capacity = bundle.manifest.get("invocations", {}).get(job_id)
-                if is_template(target) and capacity:
-                    invoked = _instantiate(bundle, target, job_id, title, minions, project_repo=project_repo)
-                    targets, triggers = bundle_targets(invoked)
-                    return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
-                return Resolved(pin, bundle, target, targets, triggers).with_overrides(overrides)
+                return bind(pin, bundle, target, instantiate=is_template(target) and bool(capacity))
         primes = [
             candidate
             for candidate in targets.values()
@@ -356,21 +378,16 @@ def resolve(
             and (template is None or candidate["name"] == template)
         ]
         if project_default and primes:
-            return Resolved(pin, bundle, primes[0], targets, triggers).with_overrides(overrides)
+            return bind(pin, bundle, primes[0])
         if (invoke or template is not None) and primes:
-            invoked = _instantiate(bundle, primes[0], job_id, title, minions, project_repo=project_repo)
-            targets, triggers = bundle_targets(invoked)
-            return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
+            return bind(pin, bundle, primes[0], instantiate=True)
         if global_match is None and template is not None and wanted is not None:
             for candidate in targets.values():
                 if is_global_template(candidate) and candidate["name"] == template:
                     global_match = (pin, bundle, candidate)
                     break
     if global_match is not None:
-        pin, bundle, candidate = global_match
-        invoked = _instantiate(bundle, candidate, job_id, title, minions, project_repo=project_repo)
-        targets, triggers = bundle_targets(invoked)
-        return Resolved(pin, invoked, targets[job_id], targets, triggers).with_overrides(overrides)
+        return bind(*global_match, instantiate=True)
     return None
 
 
@@ -490,12 +507,10 @@ def job_binding(
     mounts = list(attributes.get("mounts") or [])
     identity = None
     if interactive:
-        task_id = (attributes.get("minion_ref") or {}).get("ref")
-        tasks = found.targets.get(task_id, {}).get("attr", {})
+        tasks = found.attachment("mend").get("attr", {})
         identity = tasks.get("identity")
         mounts.extend(tasks.get("mounts") or [])
-    rebase_target = (attributes.get("rebase_ref") or {}).get("ref")
-    rebase = found.targets.get(rebase_target, {}).get("attr", {})
+    rebase = found.linked("rebase_ref").get("attr", {})
     sampling_target = found.targets.get((attributes.get(_SAMPLING_REF) or {}).get("ref"), {})
     return {
         "manifest_id": found.manifest_id,
@@ -552,7 +567,8 @@ def _mend_settings(config: WatchConfig, attributes: dict[str, Any]) -> WatchConf
     )
 
 
-def _overlay_pulls(config: WatchConfig, attributes: dict[str, Any], linked: Any) -> WatchConfig:
+def _overlay_pulls(config: WatchConfig, found: Resolved) -> WatchConfig:
+    attributes = found.target["attr"]
     return replace(
         config,
         slots=attributes["slots"],
@@ -572,19 +588,22 @@ def _overlay_pulls(config: WatchConfig, attributes: dict[str, Any], linked: Any)
     )
 
 
-def _overlay_repair(config: WatchConfig, attributes: dict[str, Any], linked: Any) -> WatchConfig:
-    return replace(_mend_settings(config, attributes), rebase=_rebase_settings(linked("rebase_ref")))
+def _overlay_repair(config: WatchConfig, found: Resolved) -> WatchConfig:
+    return replace(
+        _mend_settings(config, found.target["attr"]), rebase=_rebase_settings(found.linked("rebase_ref").get("attr", {}))
+    )
 
 
-def _overlay_coordinate(config: WatchConfig, attributes: dict[str, Any], linked: Any) -> WatchConfig:
-    tasks, watchdog = linked("minion_ref"), linked(_SAMPLING_REF)
-    config = _mend_settings(config, tasks)
+def _overlay_coordinate(config: WatchConfig, found: Resolved) -> WatchConfig:
+    attributes = found.target["attr"]
+    watchdog = found.linked(_SAMPLING_REF).get("attr", {})
+    config = _mend_settings(config, found.attachment("mend").get("attr", {}))
     allocation = attributes["allocation"]
     buckets = {"supervisor" if key == "prime" else key: value for key, value in allocation["buckets"].items()}
     return replace(
         config,
         allocation=supervisor_allocation({"tokens": allocation["tokens"], **buckets}, config.slots),
-        rebase=_rebase_settings(linked("rebase_ref")),
+        rebase=_rebase_settings(found.attachment("rebase").get("attr", {})),
         watchdog_authority=watchdog.get("authority", ""),
         watchdog_every_seconds=(watchdog.get("every") or {"seconds": config.watchdog_every_seconds})["seconds"],
         watchdog_thresholds=Thresholds(
@@ -605,13 +624,7 @@ def applied_config(config: WatchConfig, found: Resolved) -> WatchConfig:
     declaration = target_binding(found.target)
     if config.kind not in declaration.source_kinds:
         return config
-    attributes = found.target["attr"]
-
-    def linked(field: str) -> dict[str, Any]:
-        ref = (attributes.get(field) or {}).get("ref")
-        return found.targets.get(ref, {}).get("attr", {})
-
-    return _OVERLAYS[declaration.overlay](config, attributes, linked)
+    return _OVERLAYS[declaration.overlay](config, found)
 
 
 def applied_job_settings(
