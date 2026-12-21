@@ -1237,6 +1237,8 @@ def test_idle_compaction_is_once_per_context_even_across_host_restart(tmp_path: 
             assert time.monotonic() - settled_at >= settings["idle_compaction_seconds"]
             [first] = _compactions(host)
             assert (first["reason"], first["status"], first["estimatedTokensAfter"]) == ("idle", "succeeded", 75_000)
+            [compacted] = [event for event in host.journal.iter_after(0) if event["type"] == "compaction_end"]
+            assert (await client.summary())["last_compaction_sequence"] == compacted["sequence"] > 0
             await asyncio.sleep(0.16)
             assert _compactions(host) == [first]
         finally:
@@ -1249,12 +1251,31 @@ def test_idle_compaction_is_once_per_context_even_across_host_restart(tmp_path: 
         try:
             await asyncio.sleep(0.16)
             assert _compactions(restarted) == [first]
+            assert (await client.summary())["last_compaction_sequence"] == compacted["sequence"]
             assert (await client.send_message("new-turn", "Now review your findings"))["status"] == "accepted"
             await _wait_for_runner(lambda: len(_compactions(restarted)) == 2)
             second = _compactions(restarted)[-1]
             assert second["context_sequence"] > first["context_sequence"] and second["reason"] == "idle"
         finally:
             await restarted.close()
+
+    asyncio.run(exercise())
+
+
+def test_compact_journal_replays_compaction_cursor_without_the_summary(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        settings = _compaction_settings(tmp_path, delay=0)
+        settings["journal_path"] = tmp_path / "lifecycle.jsonl"
+        host = RunnerHost(**settings)
+        result = {"summary": "Pi's private compaction summary"}
+        await host._on_pi_event({"type": "compaction_end", "result": result})
+        await host._on_pi_event({"type": "compaction_end", "result": result, "errorMessage": "Failed"})
+
+        done, failed = host.journal.read_after(0)
+        assert done["succeeded"] and "result" not in done
+        assert "succeeded" not in failed
+        assert host.driver_summary()["last_compaction_sequence"] == done["sequence"] > 0
+        assert RunnerHost(**settings).driver_summary()["last_compaction_sequence"] == done["sequence"]
 
     asyncio.run(exercise())
 
@@ -1372,6 +1393,7 @@ def test_a_prompt_arriving_during_compaction_is_delivered_after_it(tmp_path: Pat
             [done] = _compactions(host)
             [prompt] = [event for event in host.journal.iter_after(0) if event.get("type") == "owner_message"]
             assert done["status"] == "timed_out" and done["sequence"] < prompt["sequence"]
+            assert (await client.summary())["last_compaction_sequence"] == 0
         finally:
             await host.close()
 
@@ -1496,6 +1518,93 @@ def test_web_restart_replays_legacy_journal_without_repersisting_spam(
         assert (rollup["before_output_s"], rollup["streaming_s"]) == (10, 10)
     finally:
         runtime.store.db.close()
+
+
+def test_guarded_notice_requires_a_fresh_compaction_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    async def exercise() -> None:
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=3600))
+        entered, release = asyncio.Event(), asyncio.Event()
+        await host.start()
+        try:
+            client = await _start_chat(host)
+            rpc = host.rpc.command
+
+            async def command(kind, **kwargs):
+                if kind == "get_commands":
+                    commands = [{"name": "firestorm-notice", "source": "extension"}]
+                    return {"success": True, "data": {"commands": commands}}
+                if kind == "prompt" and kwargs["message"].startswith("/firestorm-notice "):
+                    return {"success": True, "data": {"disposition": "handled"}}
+                if kind == "compact":
+                    entered.set()
+                    await release.wait()
+                return await rpc(kind, **kwargs)
+
+            monkeypatch.setattr(host.rpc, "command", command)
+            before = (await client.summary())["last_compaction_sequence"]
+            assert before == 0
+            await client.compact_detached("chat")
+            await asyncio.wait_for(entered.wait(), timeout=2)
+
+            notice = "wake:prime:1"
+            reply = await asyncio.wait_for(client.send_notice(notice, "stale", expected_compaction_sequence=before), 2)
+            assert reply["status"] == "compaction_changed"
+            assert not [e for e in host.journal.iter_after(0) if e.get("command_id") == notice]
+
+            release.set()
+            await _wait_for_runner(lambda: host._compaction_task is None)
+            [finished] = [e for e in host.journal.iter_after(0) if e["type"] == "compaction_end"]
+            after = (await client.summary())["last_compaction_sequence"]
+            assert after == finished["sequence"] > before
+            stale = await client.send_notice(notice, "stale", expected_compaction_sequence=before)
+            assert stale["status"] == "compaction_changed"
+            fresh = await client.send_notice(notice, "fresh snapshot", expected_compaction_sequence=after)
+            assert fresh["status"] == "accepted"
+            [admitted] = [e for e in host.journal.iter_after(0) if e["type"] == "firestorm_notice"]
+            assert admitted["message"] == "fresh snapshot" and admitted["sequence"] > after
+        finally:
+            release.set()
+            await host.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("supports_context_notice", [True, False])
+def test_guarded_delta_carries_a_compaction_snapshot(tmp_path: Path, supports_context_notice: bool) -> None:
+    async def exercise() -> None:
+        host = RunnerHost(**_compaction_settings(tmp_path, delay=3600))
+        calls = []
+        commands = [{"name": "firestorm-notice", "source": "extension"}]
+        if supports_context_notice:
+            commands.append({"name": "firestorm-context-notice", "source": "extension"})
+
+        async def command(kind, **fields):
+            if kind == "get_commands":
+                return {"success": True, "data": {"commands": commands}}
+            calls.append((kind, fields["message"]))
+            return {"success": True, "data": {"disposition": "handled"}}
+
+        host.rpc = SimpleNamespace(command=command)
+        host._phase = "running"
+        await host._on_pi_event({"type": "agent_settled"})
+        wake = {"command_id": "wake:prime:1", "message": "delta", "expected_compaction_sequence": 0}
+        snapshot = "<objective>Current objective.</objective>"
+        wake["compaction_context"] = snapshot
+        assert (await host.send_message(wake, source="notice"))["status"] == "accepted"
+        [(kind, argument)] = calls
+        slash, payload = argument.split(" ", 1)
+        assert kind == "prompt"
+        if supports_context_notice:
+            assert slash == "/firestorm-context-notice"
+            assert json.loads(payload) == {"message": "delta", "compactionContext": snapshot}
+            [notice] = [e for e in host.journal.iter_after(0) if e["type"] == "firestorm_notice"]
+            assert notice["message"] == "delta"
+            assert "compaction_context" not in notice
+        else:
+            assert slash == "/firestorm-notice"
+            assert json.loads(payload) == f"delta\n\n{snapshot}"
+
+    asyncio.run(exercise())
 
 
 def test_runner_close_drains_open_tail_with_terminal_event(tmp_path: Path) -> None:

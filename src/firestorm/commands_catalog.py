@@ -24,8 +24,11 @@ PRIME_COMMANDS = {
     "/goal": "Restate this prime’s goal and start a fresh session.",
     "/subgoal": "Add a numbered subgoal, or list, remove <n>, or clear subgoals.",
 }
+NOTICE_COMMAND = "firestorm-notice"
+CONTEXT_NOTICE_COMMAND = "firestorm-context-notice"
+
 # Never route a console command (even if not available here) or an internal extension to Pi's prompt RPC.
-RESERVED = {*CONSOLE_COMMANDS, *PRIME_COMMANDS, "/clear", "/firestorm-notice"}
+RESERVED = {*CONSOLE_COMMANDS, *PRIME_COMMANDS, "/clear", f"/{NOTICE_COMMAND}", f"/{CONTEXT_NOTICE_COMMAND}"}
 
 
 def slash_command(message: str) -> tuple[str, str] | None:
