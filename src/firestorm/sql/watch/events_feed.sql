@@ -244,12 +244,9 @@ CREATE INDEX IF NOT EXISTS dispatch_feed_triage_top ON state_transition_event (
 -- name: feed-dispatch-events
 -- All filters precede each arm's limit, in the final sort order. For the two
 -- large streams, choose either the full or the non-noop index at runtime.
+-- Review/PR facts and the repair kind determine the actor scope. The bound
+-- aliases preserve historical class-like filters without asserting a runner class.
 WITH jobs AS (SELECT value FROM json_each(:jobs)),
--- Reuse the historical node labels across the start, result and rejection arms.
-feed_labels AS (
-    SELECT 'critic' AS review_label,
-           'mender' AS repair_label
-),
 sweeps AS NOT MATERIALIZED (
     SELECT id, watch_id, reason, error, noop, triggers, last_trace, 'sweep:' || id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', at), '') AS at_key,
         CASE WHEN error IS NULL THEN 'trigger' ELSE 'error' END AS kind,
@@ -355,7 +352,7 @@ sweeps AS NOT MATERIALIZED (
             ORDER BY d.id DESC LIMIT 1
         ) END, 'triggers', json(CASE WHEN cause.sweep_token IS NOT NULL THEN COALESCE(sweep.triggers, '[]') END))
     FROM (
-        SELECT *, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', started_at), '') AS at_key, json_array((SELECT review_label FROM feed_labels), 'actor:review', 'pr:' || pr) AS nodes
+        SELECT *, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', started_at), '') AS at_key, json_array(:review_alias, 'actor:review', 'pr:' || pr) AS nodes
         FROM watch_case
         WHERE (:job_id IS NULL OR watch_id = :job_id)
         AND (:jobs IS NULL OR watch_id IN (SELECT value FROM jobs))
@@ -380,7 +377,7 @@ sweeps AS NOT MATERIALIZED (
         ) END, 'triggers', json(CASE WHEN cause.sweep_token IS NOT NULL THEN COALESCE(sweep.triggers, '[]') END))
     FROM (
         SELECT *, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', started_at), '') AS at_key,
-            json_array((SELECT repair_label FROM feed_labels), CASE WHEN kind = 'rebase' THEN 'actor:rebase' ELSE 'actor:mend' END, 'span:' || span, 'pr:' || pr) AS nodes
+            json_array(:repair_alias, CASE WHEN kind = 'rebase' THEN 'actor:rebase' ELSE 'actor:mend' END, 'span:' || span, 'pr:' || pr) AS nodes
         FROM mend_case
         WHERE (:job_id IS NULL OR watch_id = :job_id)
         AND (:jobs IS NULL OR watch_id IN (SELECT value FROM jobs))
@@ -400,7 +397,7 @@ sweeps AS NOT MATERIALIZED (
             'review-finish:' || activation_id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', finished_at), '') AS at_key, watch_id,
             CASE WHEN state = 'failed' THEN 'error' ELSE 'verdict' END, 'review_result',
             'Review ' || replace(state, '_', ' ') || ' · PR #' || pr || COALESCE(' · ' || replace(verdict, '_', ' '), ''),
-            activation_id, pr, 0, json_array((SELECT review_label FROM feed_labels), 'actor:review', 'pr:' || pr) AS nodes,
+            activation_id, pr, 0, json_array(:review_alias, 'actor:review', 'pr:' || pr) AS nodes,
             json_patch(
                 json_object('state', state, 'verdict', verdict, 'revision', head_sha, 'review_url', review_url, 'detail', detail,
                             'head_sha', head_sha, 'base_ref', base_ref, 'base_sha', base_sha, 'outcome', state,
@@ -420,7 +417,7 @@ sweeps AS NOT MATERIALIZED (
         SELECT
             'pr-fact:' || id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', at), '') AS at_key, watch_id, CASE WHEN source IN ('pr_action_required', 'pr_head_changed') THEN 'lifecycle' ELSE 'verdict' END,
             source, json_extract(detail, '$.summary'), session_id, pr, 0,
-            json_array((SELECT review_label FROM feed_labels), 'actor:review', 'pr:' || pr) AS nodes, detail
+            json_array(:review_alias, 'actor:review', 'pr:' || pr) AS nodes, detail
         FROM pr_feed_fact
         WHERE (:job_id IS NULL OR watch_id = :job_id)
         AND (:jobs IS NULL OR watch_id IN (SELECT value FROM jobs))
@@ -435,7 +432,7 @@ sweeps AS NOT MATERIALIZED (
             'repair-finish:' || c.activation_id AS feed_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', c.finished_at), '') AS at_key, c.watch_id,
             CASE WHEN c.state = 'failed' THEN 'error' ELSE 'verdict' END, 'repair_result',
             'Repair ' || replace(c.state, '_', ' ') || ' · span #' || c.span, c.activation_id, c.pr, 0,
-            json_array((SELECT repair_label FROM feed_labels), CASE WHEN c.kind = 'rebase' THEN 'actor:rebase' ELSE 'actor:mend' END, 'span:' || c.span, 'pr:' || c.pr) AS nodes,
+            json_array(:repair_alias, CASE WHEN c.kind = 'rebase' THEN 'actor:rebase' ELSE 'actor:mend' END, 'span:' || c.span, 'pr:' || c.pr) AS nodes,
             json_patch(
                 json_object('state', c.state, 'span', c.span, 'revision', NULLIF(c.head_sha, ''), 'pr_url', c.pr_url, 'detail', c.detail),
                 CASE WHEN r.state = 'published' AND r.new_head_sha != '' THEN
@@ -493,7 +490,7 @@ sweeps AS NOT MATERIALIZED (
         SELECT
             'review-oscillation:' || activation_id AS id, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', recorded_at), '') AS at_key, watch_id,
             'verdict', 'review_finding_oscillation', 'Repeat review finding withheld · PR #' || pr_number,
-            NULL, pr_number, 0, json_array((SELECT review_label FROM feed_labels), 'actor:review', 'pr:' || pr_number) AS nodes,
+            NULL, pr_number, 0, json_array(:review_alias, 'actor:review', 'pr:' || pr_number) AS nodes,
             json_remove(detail_json, '$.candidate.body_text', '$.prior.body_text')
         FROM review_finding_rejection
         WHERE (:job_id IS NULL OR watch_id = :job_id)

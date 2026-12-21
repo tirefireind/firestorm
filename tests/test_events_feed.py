@@ -15,7 +15,9 @@ from firestorm import app as console
 from firestorm.activity import activity_for_event
 from firestorm.bundles.follow import SupervisorFollow
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.events_view import EventFilters, read_events
 from firestorm.ops.dispatch_cli import run
+from firestorm.plugins.agent import FEED_SESSION_PRESENTATION, FEED_SOURCE_ALIASES
 from firestorm.statechart import DecisionTrace
 from firestorm.store import Store
 from firestorm.watch.review_reactor import ReviewReactor
@@ -113,7 +115,7 @@ def instance(tmp_path, monkeypatch):
 
 def web_events(web, **overrides):
     params = {"project": None, "job_id": None, "jobs": None, "kind": None, "node": None, "since": None, "limit": 80}
-    return web.q.feed_web_events(**(params | overrides)).fetchall()
+    return web.q.feed_web_events(presentation=FEED_SESSION_PRESENTATION, **(params | overrides)).fetchall()
 
 
 @pytest.mark.parametrize("kind", [None, "notification"])
@@ -186,7 +188,7 @@ def test_events_api_serves_other_requests_while_feed_read_is_waiting(instance, m
 
 def dispatch_events(watch, **overrides):
     params = dict(job_id=None, jobs=None, kind=None, node=None, since=None, limit=60, include_noop=0)
-    return watch.q.feed_dispatch_events(**(params | overrides)).fetchall()
+    return watch.q.feed_dispatch_events(**FEED_SOURCE_ALIASES, **(params | overrides)).fetchall()
 
 
 @pytest.mark.parametrize("include_noop", [0, 1])
@@ -263,6 +265,52 @@ def test_web_feed_filters_before_limit_and_sorts_normalized_ties(instance):
     rows = web_events(web, job_id=JOB, limit=2, **scope)
     assert [row.id for row in rows] == ["session-end:review", expected[0]]
     assert web_events(web, kind="lifecycle", job_id=JOB)[-1].at is None
+
+
+@pytest.mark.parametrize(
+    ("session_class", "task_ref", "actor"),
+    [
+        ("critic", "rebase:12", "review"),
+        ("resolver", "pr:12", "rebase"),
+        ("rebaser", "pr:12", "rebase"),
+        ("finisher", "span:12", "mend"),
+        ("implementer", "Trusted-Refresh:12", "rebase"),
+        ("mender", "rebase:12", "rebase"),
+        ("search", "query", "watchdog"),
+        ("watchdog", "", "watchdog"),
+        ("future-class", "rebase:12", "rebase"),
+        ("future-class", "rebaser:12", "future-class"),
+    ],
+)
+def test_session_events_and_active_health_share_actor_scopes(instance, session_class, task_ref, actor):
+    web, _ = instance
+    # Historical and unknown classes may be stored without being admitted for new sessions.
+    with web.db:
+        web.q.register_session(
+            id="subject",
+            job_id=JOB,
+            session_class=session_class,
+            daemon="fixture",
+            tasking="Inspect",
+            task_ref=task_ref,
+            status="running",
+        )
+    runner = web.append("subject", JOB, "agent_start", {})["seq"]
+    actor_node = f"actor:{actor}"
+    graph = {"nodes": {"actor-ref": {"scope": actor_node}, "stored-class": {"scope": session_class}}}
+    filters = EventFilters(job_id=JOB, node="actor-ref")
+    result = read_events(web, None, filters, graph=graph, health=True)
+    assert {row["id"] for row in result["events"]} == {"session:subject", f"runner:{runner}"}
+    assert all(row["nodes"] == [session_class, actor_node] for row in result["events"])
+    for counts in result["health"]["nodes"].values():
+        assert (counts["events"], counts["active"]) == (2, 1)
+
+    web.set_session_status("subject", "archived")
+    result = read_events(web, None, filters, graph=graph, health=True)
+    assert {row["id"] for row in result["events"]} == {"session:subject", f"runner:{runner}", "session-end:subject"}
+    assert all(row["nodes"] == [session_class, actor_node] for row in result["events"])
+    for counts in result["health"]["nodes"].values():
+        assert (counts["events"], counts["active"]) == (3, 0)
 
 
 @pytest.fixture
@@ -364,6 +412,14 @@ def test_dispatch_feed_filters_before_limit_and_matches_pr_projection(populated,
                 (activation_id, watch_id, span, label, branch, trunk_sha, attempt, slot, state, started_at, finished_at)
             VALUES ('repair-act', ?, 3, 'Build failure', 'repair', 'tip', 1, 0, 'failed', ?, ?)
         """, (JOB, since, since))
+        watch.db.execute(
+            """
+            INSERT INTO mend_case
+                (activation_id, watch_id, span, label, branch, trunk_sha, attempt, slot, state, started_at, finished_at, kind)
+            VALUES ('rebase-act', ?, 4, 'Rebase conflict', 'rebase', 'tip', 1, 0, 'failed', ?, ?, 'rebase')
+            """,
+            (JOB, since, since),
+        )
         watch.db.execute("""
             INSERT INTO auto_rebase (repo, watch_id, pr, head_sha, base_sha, attempted_at, finished_at, outcome)
             VALUES ('owner/two', ?, 12, 'head', 'base', ?, ?, 'conflict')
@@ -379,6 +435,11 @@ def test_dispatch_feed_filters_before_limit_and_matches_pr_projection(populated,
         for column in ("job_id", "source", "summary", "session_id", "pr", "noop", "nodes", "detail"):
             assert getattr(row, column) == original[column]
 
+    # A repair's kind, not its historical class-like filter, determines the actor scope.
+    for suffix in ("start", "finish"):
+        assert json.loads(projected[f"repair-{suffix}:rebase-act"].nodes)[:2] == ["mender", "actor:rebase"]
+        assert json.loads(projected[f"repair-{suffix}:repair-act"].nodes)[:2] == ["mender", "actor:mend"]
+
     for row_id in ("decision:9", "decision:10"):
         assert json.loads(projected[row_id].detail)["sweep"] == 99
         assert json.loads(projected[row_id].detail)["triggers"] == [12]
@@ -389,9 +450,10 @@ def test_dispatch_feed_filters_before_limit_and_matches_pr_projection(populated,
     assert not dispatch_events(watch, job_id=JOB, jobs=json.dumps([OTHER]))
     assert not dispatch_events(watch, node="not-a-node")
     assert not dispatch_events(watch, jobs="[]")
+    scopes = (None, "actor:review", "critic", "trigger", "actor:rebase", "actor:mend", "mender", "policy:review_turn:ready")
     for include_noop in (0, 1):
         for kind in {row.kind for row in all_rows} | {None}:
-            for node in (None, "actor:review", "trigger", "actor:rebase", "policy:review_turn:ready"):
+            for node in scopes:
                 opts = dict(include_noop=include_noop, kind=kind, node=node, since=since, limit=2,
                             jobs=json.dumps([JOB, OTHER]))
                 expected = [

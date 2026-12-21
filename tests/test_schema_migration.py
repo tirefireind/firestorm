@@ -16,6 +16,7 @@ from firestorm.bundles.personas import default_persona
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops import migrate
 from firestorm.ops.migrate import migrate_databases
+from firestorm.plugins.agent import FEED_SOURCE_ALIASES
 from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.workflow_effects import WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.schema import prepare
@@ -383,7 +384,14 @@ def _journal_rows(db: sqlite3.Connection, prefix: str) -> dict:
 
 def _dispatch_feed(q):
     return q.feed_dispatch_events(
-        job_id="watch-a", jobs=None, kind=None, node=None, since=None, limit=20, include_noop=1,
+        job_id="watch-a",
+        jobs=None,
+        kind=None,
+        node=None,
+        since=None,
+        limit=20,
+        include_noop=1,
+        **FEED_SOURCE_ALIASES,
     ).fetchall()
 
 

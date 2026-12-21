@@ -394,6 +394,22 @@ def host_policy():
                 "critic": {"review_labels": True},
                 "worker": {"links_task": True},
             },
+            "event_feed": {
+                # These classes keep their actor scope even on a rebase assignment.
+                "fixed_actors": {"critic": "review"},
+                "task_actors": {"rebase:": "rebase", "trusted-refresh:": "rebase"},
+                "class_actors": {
+                    "rebaser": "rebase",
+                    "resolver": "rebase",
+                    "mender": "mend",
+                    "finisher": "mend",
+                    "implementer": "mend",
+                    "search": "watchdog",
+                },
+                # Source-specific compatibility scopes for dispatch facts, not
+                # evidence that a session of either class actually ran.
+                "source_aliases": {"review_alias": "critic", "repair_alias": "mender"},
+            },
             "conversation_default": {"label": "Chat", "session_class": "supervisor"},
             "conversations": {
                 "implementer": {"label": "Implementer", "session_class": "implementer"},
