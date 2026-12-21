@@ -23,7 +23,7 @@
   <ul>
     {% for question in pending_questions %}
     <li><a class="waiting-card" href="{{ question['url'] }}">
-      <span class="waiting-who">{{ question['job_title'] or 'An agent' }}{% if question['session_class'] %} · {{ question['session_class'] }}{% endif %}</span>
+      <span class="waiting-who">{{ question['job_title'] or 'An agent' }}{% if question['actor_label'] %} · {{ question['actor_label'] }}{% endif %}</span>
       <span class="waiting-what">{{ question['title'] }}</span>
       <span class="waiting-meta muted">{% if question['waited'] %}asked {{ question['waited'] }} ago{% endif %}{% if question['waited'] and question['project'] %} · {% endif %}{{ question['project'] or '' }}</span>
     </a></li>
@@ -78,37 +78,15 @@
     });
     return;
   }
-  const form = document.querySelector('#composer');
   const chips = document.querySelectorAll('.project-pick-open');
   const picker = document.querySelector('.project-pick'), adder = document.querySelector('.project-add');
   const adding = adder.querySelector('form'), input = adding.elements;
   const items = [...picker.querySelectorAll('[data-project]')];
-  const roleChip = document.querySelector('.role-pick-open'), roles = document.querySelector('.role-pick');
-  const modes = [...roles.querySelectorAll('[data-mode]')];
-  const templateRow = document.querySelector('#template-row');
-  function syncTemplateRow() {
-    const selected = modes.find(item => item.dataset.mode === form.elements.mode.value);
-    if (templateRow) templateRow.hidden = selected?.dataset.modeKind !== 'storm';
-  }
-  syncTemplateRow();
-  for (const modal of [picker, adder, roles]) {
+  for (const modal of [picker, adder, document.querySelector('.role-pick')]) {
     modal.addEventListener('click', event => { if (event.target === modal) modal.close(); });
     for (const button of modal.querySelectorAll('.modal-close')) button.addEventListener('click', () => modal.close());
   }
   for (const chip of chips) chip.addEventListener('click', () => { window.FirestormSheet.close(); picker.showModal(); });
-  roleChip.addEventListener('click', () => { window.FirestormSheet.close(); roles.showModal(); });
-  // The role picked is the composer's to send, kept in a hidden field no reload check can see change: a role other
-  // than the one drawn marks the composer unsent work (static/version.js), so an update does not reset it.
-  const drawnMode = form.elements.mode.value;
-  for (const item of modes) item.addEventListener('click', event => {
-    event.preventDefault();
-    form.elements.mode.value = item.dataset.mode;
-    if (item.dataset.mode === drawnMode) delete form.dataset.unsaved; else form.dataset.unsaved = '';
-    roleChip.querySelector('span').textContent = item.querySelector('span').textContent;
-    for (const other of modes) other.setAttribute('aria-checked', String(other === item));
-    syncTemplateRow();
-    roles.close();
-  });
   function pick(name) {
     location.href = `/?project=${encodeURIComponent(name)}`;
   }

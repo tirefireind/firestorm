@@ -65,6 +65,7 @@ from firestorm.navigation import CONVERSATION_END_STATES, navigation, project_ho
 from firestorm.overview import render_task_graph, sparkline
 from firestorm.overview import task_queue as build_task_queue
 from firestorm.plugins.agent import (
+    ASSIGNMENT_POLICY,
     DEFAULT_CONVERSATION_MODE,
     admitted_session_classes,
     conversation_display,
@@ -1452,7 +1453,14 @@ async def events_page(request: Request) -> HTMLResponse:
 def _waiting_questions() -> list[dict[str, Any]]:
     """Questions awaiting the owner, each with how long it has waited."""
     now = datetime.now(timezone.utc)
-    return [{**row, "waited": waited(row.get("asked_at"), now)} for row in runtime.store.console_pending_questions()]
+    return [
+        {
+            **row,
+            "actor_label": session_display(row["session_class"]).label if row["session_class"] else None,
+            "waited": waited(row.get("asked_at"), now),
+        }
+        for row in runtime.store.console_pending_questions()
+    ]
 
 
 async def index(request: Request) -> HTMLResponse:
@@ -1820,15 +1828,45 @@ def _activation_packet_and_result(session: dict[str, Any]) -> tuple[dict[str, An
 
 async def job_drawer(request: Request) -> JSONResponse:
     """The selected session's assignment, beside its job's resources, goals and live ledgers."""
+    return _job_drawer(request, console=False)
+
+
+async def console_job_drawer(request: Request) -> JSONResponse:
+    """The console's live drawer, with presentation metadata on the same snapshot."""
+    return _job_drawer(request, console=True)
+
+
+def _allocation_display(resources: dict[str, Any]) -> dict[str, Any] | None:
+    if (tokens := resources.get("tokens")) is None:
+        return None
+    usage, limits = resources["usage"], resources["limits"]
+    return {
+        "limit": tokens,
+        "used": sum(usage.values()) if usage is not None else None,
+        "buckets": [
+            {
+                "label": bucket.label,
+                "limit": limits[bucket.key],
+                "used": usage.get(bucket.key) if usage is not None else None,
+            }
+            for bucket in ASSIGNMENT_POLICY.buckets.values()
+            if bucket.key in limits
+        ],
+    }
+
+
+def _job_drawer(request: Request, *, console: bool) -> JSONResponse:
     job_id = request.path_params["job_id"]
     if not runtime.store.job(job_id):
         return JSONResponse({"error": f"there is no job {job_id}"}, status_code=404)
-    assignment = None
+    assignment = actor_label = None
     if session_id := request.query_params.get("session"):
         session = runtime.store.console_session(session_id)
         if not session or session["job_id"] != job_id:
             return JSONResponse({"error": "Activation not found"}, status_code=404)
         packet, result = _activation_packet_and_result(session)
+        if console:
+            actor_label = session_display(session["session_class"]).label
         assignment = {
             "session_id": session_id,
             "task_ref": session.get("task_ref"),
@@ -1853,21 +1891,22 @@ async def job_drawer(request: Request) -> JSONResponse:
     focus = goal_loop_ledgers(
         tracked_rows(found), [resources.get("trusted_ref") or "trunk"], (loop or {}).get("focus_ledgers", [])
     )["active"]
-    return JSONResponse(
-        {
-            "job": job_id,
-            "assignment": assignment,
-            "resources": resources,
-            "goal": goal,
-            "subgoals": subgoals,
-            "ledgers": ledgers,
-            "goal_loop": loop,
-            "focus_ledgers": [
-                {key: ledger[key] for key in ("name", "kind", "count", "baseline", "delta", "trunk_count")}
-                for ledger in focus
-            ],
-        }
-    )
+    snapshot = {
+        "job": job_id,
+        "assignment": assignment,
+        "resources": resources,
+        "goal": goal,
+        "subgoals": subgoals,
+        "ledgers": ledgers,
+        "goal_loop": loop,
+        "focus_ledgers": [
+            {key: ledger[key] for key in ("name", "kind", "count", "baseline", "delta", "trunk_count")}
+            for ledger in focus
+        ],
+    }
+    if console:
+        snapshot["display"] = {"actor_label": actor_label, "allocation": _allocation_display(resources)}
+    return JSONResponse(snapshot)
 
 
 async def slip_ledger_item(request: Request) -> JSONResponse:
@@ -2466,6 +2505,7 @@ async def activation_view(request: Request) -> HTMLResponse:
     activation = {
         "id": activation_id,
         "role": session["session_class"],
+        "actor_label": session_display(session["session_class"]).label,
         "state": session["status"],
         "trigger": session.get("tasking") or "",
         "created_at": session["started_at"],
@@ -3816,6 +3856,7 @@ app = Starlette(
         Route("/api/jobs/{job_id}/star", star_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/title", rename_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/drawer", job_drawer),
+        Route("/jobs/{job_id}/drawer", console_job_drawer),
         Route("/api/jobs/{job_id}/ledgers/{ledger}/items", slip_ledger_item, methods=["POST"]),
         Route("/api/jobs/{job_id}/subgoals", restate_job_subgoals, methods=["POST"]),
         Route("/api/bundles/actor", revise_bundle_actor, methods=["POST"]),

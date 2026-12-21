@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs';
 
 const versionSource = readFileSync(process.argv[2], 'utf8');
 const notificationsSource = readFileSync(process.argv[3], 'utf8');
-const homeSource = readFileSync(process.argv[4], 'utf8');  // home.html's own script: its role picker.
+const composerSource = readFileSync(process.argv[4], 'utf8');  // Home's role picker lives in the composer.
 
 class Element {
   constructor(tag, attrs = {}) {
@@ -292,19 +292,16 @@ function home() {
   let reloads = 0;
   const on = () => ({listeners: {}, addEventListener(name, listener) { this.listeners[name] = listener; }});
   const dialog = () => ({...on(), open: false, showModal() { this.open = true; }, close() { this.open = false; }});
-  const form = {...on(), dataset: {}, elements: {mode: {value: 'implementer'}}};
+  const form = {...on(), dataset: {}, elements: {mode: {value: 'implementer'}, task: on()}, querySelector: () => ({})};
   const label = {textContent: 'Implementer'};
   const roleChip = {...on(), querySelector: () => label};
-  const mode = (name, words) => ({...on(), dataset: {mode: name}, attrs: {}, setAttribute(key, value) { this.attrs[key] = value; },
-    querySelector: () => ({textContent: words})});
-  const modes = [mode('implementer', 'Implementer'), mode('prime', 'Drive a goal (a new storm)')];
+  const mode = (name, kind, words) => ({...on(), dataset: {mode: name, modeKind: kind}, attrs: {},
+    setAttribute(key, value) { this.attrs[key] = value; }, querySelector: () => ({textContent: words})});
+  const modes = [mode('implementer', 'conversation', 'Implementer'), mode('prime', 'storm', 'Drive a goal (a new storm)')];
   const roles = {...dialog(), querySelectorAll: selector => (selector === '[data-mode]' ? modes : [])};
-  const picker = {...dialog(), querySelectorAll: () => [], querySelector: () => on()};
-  const adding = {...on(), elements: {path: {focus() {}}}, querySelector: () => ({})};
-  const adder = {...dialog(), querySelectorAll: () => [], querySelector: () => adding};
   const templateRow = {hidden: true};
   const found = {
-    '#cold-boot-project-form': null, '#composer': form, '.project-pick': picker, '.project-add': adder,
+    '#composer': form, '.composer-status': {},
     '.role-pick-open': roleChip, '.role-pick': roles, '#template-row': templateRow,
     'meta[name="firestorm-version"]': {content: 'v1'},
   };
@@ -319,11 +316,13 @@ function home() {
     },
     querySelectorAll: selector => (selector === 'textarea, input' ? [] : []),
   };
-  const window = {FirestormSheet: {close() {}}};
+  const window = {
+    FirestormSheet: {close() {}}, FirestormFiles: {attach() {}}, FirestormChatSettings: {attach() {}},
+  };
   const storage = new Map();
   const sessionStorage = {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)};
   const location = {reload: () => { reloads += 1; }};
-  for (const source of [homeSource, versionSource]) {
+  for (const source of [composerSource, versionSource]) {
     new Function('window', 'document', 'sessionStorage', 'location', 'setInterval', 'setTimeout', source)(
       window, document, sessionStorage, location, callback => timers.push(callback), callback => callback(),
     );
