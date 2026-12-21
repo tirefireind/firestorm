@@ -13,11 +13,11 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from firestorm import storms
-from firestorm.bundles.personas import SEARCH
 from firestorm.plugins.agent import ASSIGNMENT_POLICY
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError
+from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.session_transcript import native_slices
 from firestorm.trackers.tattle import TattleError
