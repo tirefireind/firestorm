@@ -453,12 +453,12 @@ def reference_kind(label: str, name: str, loader: Any) -> str:
     return sl.eval(new_starlark_module(), ast, STARLARK_GLOBALS, loader)
 
 
-def _validate_references(declaration: dict[str, Any], loader: Any, *, current: bool) -> None:
+def _validate_references(declaration: dict[str, Any], loader: Any, *, required_kind: str | None = "graph_ref") -> None:
     for label, name, kind in sorted(
-        {(label, name, kind) for _, label, name, kind in reference_slots(declaration, strict=current)}
+        {(label, name, kind) for _, label, name, kind in reference_slots(declaration, strict=required_kind is not None)}
     ):
-        if current and kind != "graph_ref":
-            raise StormfileError(f"{label} {name} must be a storm.graph_ref; opaque policy is replay-only")
+        if required_kind is not None and kind != required_kind:
+            raise StormfileError(f"{label} {name} must be a storm.{required_kind}; opaque policy is replay-only")
         if reference_kind(label, name, loader) != kind:
             raise StormfileError(f"{label} {name} must be a {kind}")
 
@@ -469,8 +469,8 @@ def _evaluate_entry(
     loader: Any,
     make_module: Any,
     *,
-    current: bool,
     deployments: list[dict[str, Any]],
+    check_references: Callable[[dict[str, Any], Any], None],
 ) -> tuple[list[dict[str, Any]], set[int], sl.Module]:
     applied: list[list[dict[str, Any]]] = []
     selected: set[int] = set()
@@ -478,24 +478,19 @@ def _evaluate_entry(
     def apply(selection: Any) -> None:
         if applied:
             raise ValueError("a Stormfile calls apply() once")
-        if not isinstance(selection, list):
+        if not isinstance(selection, list) or any(
+            type(index) is not int or not 0 <= index < len(deployments) for index in selection
+        ):
             raise ValueError("apply() takes a list of deployment declarations")
-        if current:
-            if any(type(index) is not int or not 0 <= index < len(deployments) for index in selection):
-                raise ValueError("apply() takes a list of deployment declarations")
-            selected.update(selection)
-            applied.append([deployments[index] for index in selection])
-        else:
-            if any(_kind(deployment) != "flowset" for deployment in selection):
-                raise ValueError("apply() takes a list of deployment declarations")
-            applied.append(selection)
+        selected.update(selection)
+        applied.append([deployments[index] for index in selection])
 
     module = make_module(apply)
     sl.eval(module, sl.parse(entry.name, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
     if not applied:
         raise StormfileError(f"{entry.name} applies nothing: end it with apply([flowset(...)])")
     for deployment in applied[0]:
-        _validate_references(deployment, loader, current=current)
+        check_references(deployment, loader)
     return applied[0], selected, module
 
 
@@ -503,7 +498,7 @@ def evaluate(
     stormfile: Path, *, current_repo: dict[str, Any] | None = None, repo_root: Path | None = None
 ) -> Evaluation:
     """Evaluate one Stormfile or a directory of entrypoints into a single bundle graph."""
-    return _evaluate(stormfile, current_repo=current_repo, repo_root=repo_root, prelude=PRELUDE)
+    return _evaluate(stormfile, current_repo=current_repo, repo_root=repo_root)
 
 
 def _evaluate(
@@ -511,8 +506,10 @@ def _evaluate(
     *,
     current_repo: dict[str, Any] | None,
     repo_root: Path | None,
-    prelude: str,
+    module_factory: Callable[..., Any] = new_module,
+    check_references: Callable[[dict[str, Any], Any], None] = _validate_references,
 ) -> Evaluation:
+    """Read source paths; fixture modules must use the same declaration registration as live modules."""
     stormfile = stormfile.resolve()
     if repo_root is not None:
         repo_root = repo_root.resolve()
@@ -533,7 +530,8 @@ def _evaluate(
         lambda label: resolve_label(label, paths[0], repo_root=repo_root, workspace=workspace).read_text(),
         directory=directory,
         current_repo=current_repo,
-        prelude=prelude,
+        module_factory=module_factory,
+        check_references=check_references,
     )
 
 
@@ -553,7 +551,6 @@ def evaluate_frozen(
         sources.__getitem__,
         directory=Path("."),
         current_repo=current_repo,
-        prelude=PRELUDE,
         export_modules=export_modules,
     )
     if evaluation.validation_modules != sources:
@@ -568,7 +565,8 @@ def _evaluate_sources(
     *,
     directory: Path,
     current_repo: dict[str, Any] | None,
-    prelude: str,
+    module_factory: Callable[..., Any] = new_module,
+    check_references: Callable[[dict[str, Any], Any], None] = _validate_references,
     export_modules: dict[str, sl.FrozenModule] | None = None,
 ) -> Evaluation:
     modules: dict[str, str] = {}
@@ -597,8 +595,7 @@ def _evaluate_sources(
         return declared
 
     make_module = partial(
-        new_module,
-        prelude=prelude,
+        module_factory,
         current_repo=current_repo,
         declare_param=declare_param,
         register_target=targets.append,
@@ -614,13 +611,12 @@ def _evaluate_sources(
             frozen[label] = loaded.freeze()
         return frozen[label]
 
-    current = "def _rule(" in prelude
     loader = sl.FileLoader(load)
     try:
         for label in entries:
             entry, text = Path(label), read_entry(label)
             applied, chosen, module = _evaluate_entry(
-                entry, text, loader, make_module, current=current, deployments=deployments
+                entry, text, loader, make_module, deployments=deployments, check_references=check_references
             )
             if export_modules is not None:
                 export_modules[label] = module.freeze()
@@ -641,10 +637,10 @@ def _evaluate_sources(
         target_index = deployment_index = 0
         while target_index < len(targets) or deployment_index < len(deployments):
             while target_index < len(targets):
-                _validate_references(targets[target_index], loader, current=current)
+                check_references(targets[target_index], loader)
                 target_index += 1
             while deployment_index < len(deployments):
-                _validate_references(deployments[deployment_index], loader, current=current)
+                check_references(deployments[deployment_index], loader)
                 deployment_index += 1
     except sl.StarlarkError as exc:
         raise StormfileError(str(exc)) from exc
@@ -663,7 +659,3 @@ def _evaluate_sources(
         entries=entries,
         current_repo=current_repo,
     )
-
-
-def _kind(value: Any) -> str | None:
-    return value.get("kind") if isinstance(value, dict) else None
