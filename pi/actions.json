@@ -226,7 +226,7 @@
      "values": []
     }
    },
-   "doc": "close a redundant, subsumed or abandoned pull request you opened into one of your branches (never trunk); the task on it stops and its slot is freed, and its branch stays"
+   "doc": "close a redundant, subsumed or abandoned open pull request owned by this job and authored by its forge login, including into trunk; the task stops, its slot is freed, and its branch stays"
   },
   "create_branch": {
    "aliases": [],

@@ -26,6 +26,8 @@ Pi activations receive a role-based tool allowlist enforced in `runtime/activati
 - **Tasks, branches, pulls & minions (`supervisor`):** `spawn_task`, `stop_task`, `scout`, `create_branch`, `adopt_branch`, `refresh_trusted_ref`, `open_pull`, `edit_pull`, `close_pull`, `register_pr`, `rebase_pull`, `rerun_ci`, `request_review`, `dismiss_review`, `record_external_incident`, `attach_minion`, `invoke_minion`.
 - **Cross-storm, conversations & consultations (Apex):** `create_storm`, `spawn_supervisor`, `stop_supervisor`, `steer_goal`, `steer_subgoals`, `pause_storm`, `resume_storm`, `cancel_storm`, `archive_storm`, `queue_plan_item`, `discard_plan_items`, `start_conversation`, `close_conversation`, `send_storm_message`, `answer_consultation`, `retire_legacy_helper`, `set_title`.
 
+`close_pull` lets a prime or PR-owning conversation close its own obsolete open PR, including one into `trunk`. Another job's PR or another author's PR is never eligible. See [closing obsolete PRs](review-workflows.md#closing-obsolete-prs) for how ownership is checked before registration.
+
 ## 2. Director / Apex MCP (`//projects/firestorm:firestorm-mcp`)
 
 Repository-scoped MCP server (stdio, streamable-http, or SSE) for external Apex clients and human directors. Apex sessions running inside Firestorm use the instance-wide Pi tools above instead.

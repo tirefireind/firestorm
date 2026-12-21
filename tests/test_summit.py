@@ -694,18 +694,25 @@ def test_bounded_implementer_can_publish_but_has_no_apex_authority(tmp_path: Pat
     assert rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=17).owner_job_id == job
     assert rig.forgejo.pulls[17].title == "Fix adapter compatibility"
     assert rig.forgejo.pulls[18].title == pr.title
-    rig.forgejo.pulls[19] = replace(pr, number=19, base_ref=branch, head_ref=component_branch)
-    other = replace(pr, number=20, base_ref=branch, head_ref="arrdem/other-component")
+    rig.forgejo.pulls[19] = replace(pr, number=19, head_ref=component_branch)
+    other = replace(pr, number=20, head_ref=component_branch)
     rig.forgejo.pulls[20] = other
-    rig.web.register_pr_ownership(service.config.repo_key, other, "sv-netauth")
-    rig.ask(sid, "close_pull", pr=19, reason="Superseded by the integration PR.")
-    rig.ask(sid, "close_pull", pr=17, reason="Cannot close a trunk PR.")
-    rig.ask(sid, "close_pull", pr=20, reason="Cannot close another job's PR.")
-    rig.tick(5, service)
+    repo_key = service.config.repo_key
+    rig.web.register_pr_ownership(repo_key, other, "sv-netauth")
+    assert rig.web.q.pr_owner(repo=repo_key, pr_number=18) is None
+    assert rig.web.q.pr_owner(repo=repo_key, pr_number=19) is None
+    rig.ask(sid, "close_pull", pr=19, reason="Obsolete PR on my assigned branch.")
+    rig.ask(sid, "close_pull", pr=17, reason="Obsolete registered PR.")
+    rig.ask(sid, "close_pull", pr=18, reason="Unowned trunk PR.")
+    rig.ask(sid, "close_pull", pr=20, reason="Another job's trunk PR.")
+    rig.tick(5, service, sweep=False)
     assert rig.forgejo.pulls[19].state == "closed"
-    assert rig.forgejo.pulls[17].state == "open"
+    assert rig.forgejo.pulls[17].state == "closed"
+    assert rig.web.q.pr_owner(repo=repo_key, pr_number=17).state == "closed"
+    assert rig.forgejo.pulls[18].state == "open"
     assert rig.forgejo.pulls[20].state == "open"
-    rig.ask(sid, "finish", summary="Adapter fixed; tracked in #17.")
+    assert {number for number, _ in rig.forgejo.comments} == {17, 19}
+    rig.ask(sid, "finish", summary="Obsolete PRs closed.")
     assert any(event["type"] == "conversation_finish_requested" for event in rig.web.events(sid))
 
 

@@ -104,6 +104,12 @@ Set `auto_rebase_bases = ["integration"]` (a subset of `auto_merge_bases`) to le
 
 When review observes a merge conflict it does not handle through replay (including PRs into `trunk`), Firestorm wakes the registered conversation owner at most once per conflicted head. Drafts, holds, and heads with queued or active review repairs do not get this fallback wake. Moving the base alone does not repeat it. Technical-review scope controls reviews and replay, not status notification for already registered owners of observed pulls.
 
+## Closing obsolete PRs
+
+A prime or PR-owning conversation can use `close_pull` on its own open PRs, including PRs into the trusted ref. This grants no merge authority. The PR must have been opened by the job's forge login and both branches must be in the job's repository. A recorded PR owner takes precedence over any branch or task evidence. If ownership has not been recorded yet, a prime needs an owned non-trusted target branch, a job task branch, or a matching open task. A conversation needs the head branch assigned to it. A shared login alone is not enough.
+
+On closure, Firestorm records the terminal PR state for its owner and stops the associated open task and its rebase. The branch and its commits stay on the forge.
+
 ## Supervised catch-up (`catch_up_v2`)
 
 Opt specific prime jobs into `catch_up_jobs = ["job-id"]` alongside `rebase_ref` (and provision the reserved `firestorm:catch-up` label in Forgejo + reviewer `hold_labels`) to replay approved PRs with failing CI on an older base:
