@@ -247,3 +247,13 @@ ol {
     max-width: none;
   }
 }
+
+/* Highlighted code (Prism, through code_highlight.js), the same in a reply's fenced block and a command's script:
+   the livery's colours, keywords in orange, strings in blue, numbers and variables in red, comments muted. */
+.token:is(.keyword, .important, .atrule, .rule) { color: var(--tfi-orange-dark); font-weight: 600; }
+.token:is(.string, .char, .template-string, .url, .attr-value, .regex) { color: var(--tfi-blue); }
+.token:is(.number, .boolean, .constant, .variable, .symbol) { color: var(--tfi-red); }
+.token:is(.function, .class-name, .builtin) { color: var(--tfi-caution, var(--tfi-orange)); }
+.token:is(.comment, .prolog, .doctype, .cdata, .shebang) { color: var(--tfi-dark-grey); font-style: italic; }
+.token:is(.punctuation, .operator) { color: var(--tfi-dark-grey); }
+.token.interpolation { color: var(--tfi-black); }

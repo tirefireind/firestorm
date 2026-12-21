@@ -313,10 +313,6 @@ body.standalone-session {
 .session-pane .cmd-code > pre { max-height: 24rem; overflow: auto; padding-left: .6rem; border-left: 2px solid var(--tfi-light-grey); }
 .session-pane .cmd-code.cmd-nested { margin-left: 1rem; }
 .session-pane .cmd-code.cmd-prompt > pre::before { content: "$ "; color: var(--tfi-dark-grey); }
-.session-pane .tok-keyword { color: var(--tfi-orange-dark); font-weight: 600; }
-.session-pane .tok-string { color: var(--tfi-blue); }
-.session-pane .tok-comment { color: var(--tfi-dark-grey); font-style: italic; }
-.session-pane :is(.tok-number, .tok-var) { color: var(--tfi-red); }
 /* An edit's diff: a hunk per edit, removed lines red, added lines green, the lines both share plain. */
 /* The whole diff scrolls in one place, however many edits it has, so the output stays near. */
 .session-pane .cmd-diff { display: grid; gap: .35rem; max-height: 24rem; overflow: auto; }

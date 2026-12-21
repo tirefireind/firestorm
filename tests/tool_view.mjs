@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const root = {};
-new Function('window', readFileSync(new URL('../src/firestorm/static/tool_view.js', import.meta.url), 'utf8'))(root);
+for (const file of ['vendor/prism.js', 'code_highlight.js', 'tool_view.js'])
+  new Function('window', readFileSync(new URL(`../src/firestorm/static/${file}`, import.meta.url), 'utf8'))(root);
 const {commandView, highlight, lineDiff} = root.FirestormToolView;
 const view = (name, args) => commandView(name, JSON.stringify(args));
 const kinds = blocks => blocks.map(block => block.kind);
@@ -28,7 +29,7 @@ const rig = [
 ].join('\n');
 const blocks = view('bash', {command: rig, timeout: 900});
 assert.deepEqual(kinds(blocks), ['code', 'code', 'code', 'field']);
-assert.deepEqual(blocks[0], {kind: 'code', lang: 'shell', text: rig.split('\n').slice(0, 3).join('\n'), prompt: true});
+assert.deepEqual(blocks[0], {kind: 'code', lang: 'bash', text: rig.split('\n').slice(0, 3).join('\n'), prompt: true});
 assert.equal(blocks[1].lang, 'python');
 assert.equal(blocks[1].label, '<<PY · python · 2 lines');
 assert.equal(blocks[1].nested, true);
@@ -42,7 +43,11 @@ assert.equal(view('bash', {command: `rg -n ${'x'.repeat(200)}`})[0].kind, 'code'
 
 // Pi's JS API: highlighted JavaScript, its whole files in template literals.
 const pi = 'await tools.write({path:"projects/firestorm/pi/src/lsp-client.ts",content:`import { spawn } from "node:child_process";\nconst MAX_MESSAGE = 4 * 1024 * 1024;\n`});';
-assert.deepEqual(view('codemode', {code: pi}), [{kind: 'code', lang: 'js', text: pi, label: 'Pi JS · 3 lines'}]);
+assert.deepEqual(view('codemode', {code: pi}), [{kind: 'code', lang: 'javascript', text: pi, label: 'Pi JS · 3 lines'}]);
+// A Starlark file is highlighted as Python, by its extension or its name.
+assert.equal(view('write', {path: 'projects/firestorm/BUILD.bazel', content: 'py_library(name = "lib")'})[1].lang, 'starlark');
+assert.equal(view('write', {path: 'Stormfile', content: 'storm()'})[1].lang, 'starlark');
+assert.equal(view('write', {path: 'tools/python/defs.bzl', content: 'def f(): pass'})[1].lang, 'starlark');
 
 // An edit is its file and a diff per change: removed lines, added lines, and those both share.
 const edit = view('edit', {path: 'projects/firestorm/src/firestorm/bundles/binding.py', edits: [
@@ -91,18 +96,50 @@ assert.deepEqual(review[3], {kind: 'prose', label: 'body', text: '- **P1** `stor
 assert.deepEqual(review[4].items, ['git diff --check passed.', 'bazel test //projects/firestorm/...: 62 passed.']);
 assert.deepEqual(commandView('bash', 'not json'), [{kind: 'line', text: 'not json'}], 'arguments that are not JSON show as they are');
 
-// Highlighting marks words, strings, numbers and comments, and together its pieces are the text exactly.
+// Highlighting (Prism's, through code_highlight.js) marks keywords, strings, numbers and comments, and together its
+// pieces are the text exactly. Starlark is Python's grammar.
 const python = "def route(x):  # pick one\n    return 'left' if x > 1 else None\n";
-const marked = highlight(python, 'python');
-assert.equal(marked.map(([, text]) => text).join(''), python);
-assert.deepEqual(marked.filter(([cls]) => cls).map(([cls, text]) => [cls, text]), [
-  ['tok-keyword', 'def'], ['tok-comment', '# pick one'], ['tok-keyword', 'return'], ['tok-string', "'left'"],
-  ['tok-keyword', 'if'], ['tok-number', '1'], ['tok-keyword', 'else'], ['tok-keyword', 'None'],
-]);
+const pieces = highlight(python, 'python');
+assert.equal(pieces.map(([, text]) => text).join(''), python);
+const marks = new Map(pieces.filter(([cls]) => cls).map(([cls, text]) => [text, cls]));
+assert.equal(marks.get('def'), 'token keyword');
+assert.equal(marks.get('# pick one'), 'token comment');
+assert.equal(marks.get("'left'"), 'token string');
+assert.equal(marks.get('1'), 'token number');
+assert.deepEqual(highlight('load("//x.bzl", "y")', 'starlark'), highlight('load("//x.bzl", "y")', 'python'));
 const shell = `trap 'rm -rf "$d"' EXIT\nfor f in $files; do echo "$f"; done  # each`;
-assert.equal(highlight(shell, 'shell').map(([, text]) => text).join(''), shell);
-assert.ok(highlight(shell, 'shell').some(([cls, text]) => cls === 'tok-var' && text === '$files'));
+assert.equal(highlight(shell, 'bash').map(([, text]) => text).join(''), shell);
+assert.ok(highlight(shell, 'bash').some(([cls, text]) => cls === 'token variable' && text === '$files'));
 assert.deepEqual(highlight('plain words', null), [[null, 'plain words']]);
+assert.deepEqual(highlight('fn main() {}', 'rust'), [[null, 'fn main() {}']], 'a language Prism does not know stays as it is');
+
+// A reply's fenced blocks are highlighted in place, by their language-* class; others are left alone. The block is
+// rebuilt from its pieces as text nodes and spans, so what it says, and what copying it gives, is unchanged: a
+// non-breaking space stays one, and markup in the code stays text.
+const doc = {
+  createTextNode: text => ({text}),
+  createElement: () => ({className: '', textContent: ''}),
+};
+const block = (className, text) => ({className, textContent: text, ownerDocument: doc, parts: null, replaceChildren(...parts) { this.parts = parts; }});
+const shownOf = code => code.parts.map(part => part.text ?? part.textContent).join('');
+const blocks2 = [block('language-js', 'const weight = "10\u00a0kg";'), block('language-starlark', 'def f(): pass'), block('language-rust', 'fn x() {}')];
+root.FirestormHighlight.codeBlocks({querySelectorAll: () => blocks2});
+assert.ok(blocks2[0].parts.some(part => part.className === 'token keyword' && part.textContent === 'const'));
+assert.equal(shownOf(blocks2[0]), 'const weight = "10\u00a0kg";', 'the text is unchanged, its non-breaking space too');
+assert.ok(blocks2[1].parts.some(part => part.className === 'token keyword' && part.textContent === 'def'), 'Starlark as Python');
+assert.equal(blocks2[2].parts, null, 'a language Prism does not know is left alone');
+const hostile = block('language-js', 'const s = "<img src=x onerror=alert(1)>";');
+root.FirestormHighlight.codeBlocks({querySelectorAll: () => [hostile]});
+assert.equal(shownOf(hostile), 'const s = "<img src=x onerror=alert(1)>";', 'markup in the code stays text');
+// Names that are an object's own properties are not languages: they stay plain rather than throw.
+assert.deepEqual(highlight('x', 'constructor'), [[null, 'x']]);
+assert.deepEqual(view('write', {path: 'fixtures/constructor', content: 'x'})[1], {kind: 'code', lang: null, text: 'x'});
+const unlabelled = block('language-constructor', 'x');
+root.FirestormHighlight.codeBlocks({querySelectorAll: () => [unlabelled]});
+assert.equal(unlabelled.parts, null);
+// The vendored bundle carries Prism's MIT notice, as its terms require of every copy served.
+const bundle = readFileSync(new URL('../src/firestorm/static/vendor/prism.js', import.meta.url), 'utf8');
+assert.match(bundle.slice(0, 2000), /Copyright \(c\) 2012 Lea Verou[\s\S]*Permission is hereby granted, free of charge[\s\S]*THE SOFTWARE IS PROVIDED "AS IS"/);
 
 // A diff too large to align line by line still shows every line: the old ones go, the new ones come.
 const big = Array.from({length: 600}, (_, i) => `line ${i}`).join('\n');
