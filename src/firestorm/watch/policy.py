@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache, partial
+from typing import Protocol
 
 import starlark
 
@@ -17,6 +18,10 @@ from firestorm.plugins.forgejo import VERDICT_STATES, PullRequest, Review
 from firestorm.statechart import DecisionTrace, StateChart, validate_turn_result
 
 OUT_OF_SCOPE, AUTHOR, SETTLING, REVIEWER, DIRECTOR = ("out_of_scope", "author", "settling", "reviewer", "director")
+
+
+class TurnObserver(Protocol):
+    def __call__(self, trace: DecisionTrace, slot: str | None = None, /) -> None: ...
 
 
 @cache
@@ -56,6 +61,7 @@ class Decision:
     dispatch: bool = False
     last_reviewed_sha: str | None = None
     trace: DecisionTrace | None = field(default=None, compare=False)
+    slot: str | None = field(default=None, compare=False)
 
 
 def _pull(pr: PullRequest, now: datetime) -> dict:
@@ -102,9 +108,9 @@ def _reviews(reviews: Sequence[Review]) -> list[dict]:
     ]
 
 
-def _decision(chart: StateChart, result: dict) -> Decision:
+def _decision(chart: StateChart, result: dict, slot: str | None = None) -> Decision:
     validate_turn_result(result)
-    return Decision(result["turn"], result["reason"], result["dispatch"], result.get("sha"), chart.trace(result))
+    return Decision(result["turn"], result["reason"], result["dispatch"], result.get("sha"), chart.trace(result), slot)
 
 
 def hold(pr: PullRequest, *, now: datetime, policy: Policy) -> tuple[str | None, bool]:
@@ -130,12 +136,16 @@ def legacy_review_admission() -> StateChart:
     )
 
 
-def _intake_chart(chart: StateChart | None, compat: StateChart | None = None) -> StateChart:
-    # Pre-intake bundles cannot name a compatibility policy. Their fallback
-    # must not resolve through the host's evolving native review turn.
-    return (
-        chart if chart is not None and chart.arity == 3 else compat or (legacy_review_admission() if chart else _review_chart())
-    )
+def _intake_chart(chart: StateChart | None, compat: StateChart | None) -> tuple[StateChart, str | None]:
+    """Select the chart and any override of the caller's primary receipt slot."""
+    if chart is not None and chart.arity == 3:
+        return chart, None
+    if compat is not None:
+        return compat, "turn_compat"
+    if chart is not None:
+        # Replay binds this fixed policy for bundles that predate the explicit slot.
+        return legacy_review_admission(), "turn_compat"
+    return _review_chart(), None
 
 
 def intake_fault(result: dict, start: str | None, facts: dict) -> ValueError | None:
@@ -157,8 +167,9 @@ def intake_fault(result: dict, start: str | None, facts: dict) -> ValueError | N
 def _evaluate(
     chart: StateChart,
     args: tuple[dict, ...],
-    observe: Callable[[DecisionTrace], None] | None,
+    observe: TurnObserver | None,
     *,
+    slot: str | None = None,
     start: str | None = None,
     intake: bool = False,
     compatibility_probe: bool = False,
@@ -167,18 +178,18 @@ def _evaluate(
         result = chart.decide(*args, start=start)
     except (ValueError, starlark.StarlarkError):
         if observe is not None and intake:
-            observe(chart.trace_attempt(*args, start=start, disposition="evaluation_error"))
+            observe(chart.trace_attempt(*args, start=start, disposition="evaluation_error"), slot)
         raise
     fault = intake_fault(result, start, args[-1]) if intake else None
     if observe is not None and not (compatibility_probe and result.get("action") == "observe"):
-        observe(chart.trace(result, host_disposition="refused") if fault else chart.trace(result))
+        observe(chart.trace(result, host_disposition="refused") if fault else chart.trace(result), slot)
     if fault is not None:
         raise fault
     return result
 
 
-def _observation_gate(chart: StateChart, result: dict) -> Decision:
-    decision = _decision(chart, result)
+def _observation_gate(chart: StateChart, result: dict, slot: str | None = None) -> Decision:
+    decision = _decision(chart, result, slot)
     if decision.dispatch:
         raise ValueError("a review observation cannot dispatch before evidence is collected")
     return decision
@@ -191,7 +202,7 @@ def scope(
     policy: Policy,
     active_hold: bool = False,
     chart: StateChart | None = None,
-    observe: Callable[[DecisionTrace], None] | None = None,
+    observe: TurnObserver | None = None,
     intake: dict | None = None,
     compat: StateChart | None = None,
 ) -> Decision | None:
@@ -199,13 +210,13 @@ def scope(
     chart = chart or _review_chart()
     args = ({**_pull(pr, now), "scope_only": True, "active_hold": active_hold}, _policy(policy))
     if chart.arity == 3 or intake is not None:
-        selected = _intake_chart(chart, compat)
+        selected, slot = _intake_chart(chart, compat)
         result = _evaluate(
-            selected, (*args, (intake or {}) | {"legacy": selected is not chart}), observe,
-            intake=True, compatibility_probe=selected is not chart,
+            selected, (*args, (intake or {}) | {"legacy": slot is not None}), observe,
+            slot=slot, intake=True, compatibility_probe=slot is not None,
         )
-        if selected is chart or result.get("action") != "observe":
-            return None if result.get("action") == "observe" else _observation_gate(selected, result)
+        if slot is None or result.get("action") != "observe":
+            return None if result.get("action") == "observe" else _observation_gate(selected, result, slot)
     result = _evaluate(chart, args, observe)
     return None if result.get("action") == "observe" else _observation_gate(chart, result)
 
@@ -217,13 +228,15 @@ def observe_review(
     policy: Policy,
     chart: StateChart | None,
     intake: dict,
-    observe: Callable[[DecisionTrace], None],
+    observe: TurnObserver,
     compat: StateChart | None = None,
 ) -> tuple[str | None, Decision | None, bool]:
-    chart = _intake_chart(chart, compat)
-    result = _evaluate(chart, (_pull(pr, now), _policy(policy), intake), observe, start="observe_review", intake=True)
+    selected, slot = _intake_chart(chart, compat)
+    result = _evaluate(
+        selected, (_pull(pr, now), _policy(policy), intake), observe, slot=slot, start="observe_review", intake=True,
+    )
     action = result.get("action")
-    gate = None if action in {"observe", "probe_git"} else _observation_gate(chart, result)
+    gate = None if action in {"observe", "probe_git"} else _observation_gate(selected, result, slot)
     return action, gate, result.get("managed", False)
 
 
@@ -236,10 +249,10 @@ def admit_offer(
     intake: dict,
     decision: Decision,
     recovering: bool,
-    observe: Callable[[DecisionTrace], None],
+    observe: TurnObserver,
     compat: StateChart | None = None,
 ) -> Decision:
-    chart = _intake_chart(chart, compat)
+    selected, slot = _intake_chart(chart, compat)
     facts = intake | {
         "previous": {
             "turn": decision.turn,
@@ -249,13 +262,16 @@ def admit_offer(
         },
         "recovering": recovering,
     }
-    result = _evaluate(chart, (_pull(pr, now), _policy(policy), facts), observe, start="admit_offer")
-    return _decision(chart, result)
+    result = _evaluate(selected, (_pull(pr, now), _policy(policy), facts), observe, slot=slot, start="admit_offer")
+    return _decision(selected, result, slot)
 
 
-def unavailable_offer_trace(chart: StateChart | None, missing: str, compat: StateChart | None = None) -> DecisionTrace:
-    # No offer evaluation happened; in particular, a failed read is not a missing CI context.
-    return _intake_chart(chart, compat).trace_attempt(start="admit_offer", disposition="unavailable", missing=missing)
+def unavailable_offer_trace(
+    chart: StateChart | None, missing: str, compat: StateChart | None,
+) -> tuple[DecisionTrace, str | None]:
+    # No offer evaluation happened; record the same slot the offer would have used.
+    selected, slot = _intake_chart(chart, compat)
+    return selected.trace_attempt(start="admit_offer", disposition="unavailable", missing=missing), slot
 
 
 def review_inputs(reviews: Sequence[Review], *facts: object) -> list:
@@ -361,7 +377,7 @@ def decide(
     chart: StateChart | None = None,
     intake: dict | None = None,
     compat: StateChart | None = None,
-    observe: Callable[[DecisionTrace], None] | None = None,
+    observe: TurnObserver | None = None,
 ) -> Decision:
     chart = chart or _review_chart()
     if approval_applies is not None and equivalent_heads:
@@ -399,9 +415,9 @@ def decide(
     if chart.arity == 3:
         return _decision(chart, _evaluate(chart, (*args, intake or {}), observe))
     if intake is not None:
-        adapter = _intake_chart(chart, compat)
-        result = _evaluate(adapter, (turn_facts(adapter), args[1], intake | {"legacy": True}), observe)
+        selected, slot = _intake_chart(chart, compat)
+        result = _evaluate(selected, (turn_facts(selected), args[1], intake | {"legacy": True}), observe, slot=slot)
         if result.get("action") != "delegate":
-            return _decision(adapter, result)
+            return _decision(selected, result, slot)
         args[1]["max_change_requests"] = result["change_limit"]
     return _decision(chart, _evaluate(chart, args, observe))

@@ -4321,6 +4321,56 @@ apply([flowset(name = "reviews", flows = [review], triggers = [
     install(compiled, instance, environ={"REVIEWER": "secret"})
 
 
+def test_legacy_turn_attributes_same_module_compat_dispatch_to_its_own_slot(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(11)])
+    apply_standing_review(tmp_path)
+    project = tmp_path / "project"
+    (project / "turns.star").write_text("""
+load("@firestorm//defs:review_sweep.star", "review_admission")
+
+def nominate(pr, policy):
+    if pr.get("scope_only"):
+        return step.classical(action = "observe")
+    return step.dispatch(turn = "reviewer", reason = "two-argument turn nominated this pull")
+
+turn = storm.rule(name = "turn", arguments = [storm.provider("dict")] * 2, decision = True,
+                  graph = {"run": storm.node(nominate, storm.provider("dict"))})
+
+compat = review_admission
+""")
+    path = project / "Stormfile"
+    path.write_text(
+        path.read_text().replace(
+            "quiet = duration.minutes(0)",
+            'quiet = duration.minutes(0), decisions = {"turn": storm.graph_ref(":turns.star", "turn"), '
+            '"turn_compat": storm.graph_ref(":turns.star", "compat")}',
+        )
+    )
+    install(build_stormfile(path), tmp_path, environ={"REVIEWER": "secret"})
+
+    tick = rig.tick()
+    assert tick["sweep"]["error"] is None, tick
+    assert len(tick["sweep"]["dispatched"]) == 1
+    bound = rig.service.bound
+    assert bound.turn_chart.digest == bound.turn_compat_chart.digest
+    assert bound.turn_chart.name != bound.turn_compat_chart.name
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+    compat_calls = [json.loads(row.observation_json) for row in rows if row.chart == "compat"]
+    assert {call["start"] for call in compat_calls} == {None, "observe_review", "admit_offer"}
+    assert {call["decision_slot"] for call in compat_calls} == {"turn_compat"}
+    assert any(row.chart == "turn" and json.loads(row.observation_json)["decision_slot"] == "turn" for row in rows)
+    [admit] = [row for row in rows if row.phase == "review_offer_grant"]
+    observation = json.loads(admit.observation_json)
+    assert admit.chart == "compat"
+    pinned = StateChart.from_definition(bound.turn_compat_chart.definition, admit.chart)
+    assert (
+        pinned.decide(
+            observation["facts"], observation["prior_state"], *observation["additional_args"], start=observation["start"]
+        )
+        == observation["outcome"]
+    )
+
+
 @pytest.mark.parametrize("arity", [2, 3])
 def test_offer_only_turn_binds_a_separate_observation_only_baseline(tmp_path: Path, arity: int) -> None:
     rig = Rig(tmp_path, [pull(11)])
