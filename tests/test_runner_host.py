@@ -34,7 +34,7 @@ from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal, runner_journal_path
-from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES
+from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES, LiveTranscript
 from firestorm.runtime.paths import control_cwd
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
@@ -2791,6 +2791,23 @@ def test_slow_live_reader_does_not_backpressure_pi_or_write_updates(tmp_path):
             await client
 
     asyncio.run(exercise())
+
+
+def test_a_running_calls_arguments_are_live_until_pi_commits_them(tmp_path: Path) -> None:
+    """Pi commits the message that asked for a call only as its turn ends: until then, the live transcript carries what
+    the call runs, so the console can show a long command while it runs. Arguments too large for a frame wait."""
+    native = tmp_path / "time_pi-id.jsonl"
+    native.write_bytes(b'{"type":"session","id":"pi-id"}\n')
+    live = LiveTranscript()
+    command = {"command": "bazel test //projects/firestorm/...", "timeout": 600}
+    live.observe({"type": "tool_execution_start", "toolCallId": "long", "toolName": "bash", "args": command}, native)
+    huge = {"type": "tool_execution_start", "toolCallId": "huge", "toolName": "write", "args": {"content": "x" * 70_000}}
+    live.observe(huge, native)
+    assert live.snapshot() == [
+        {"key": "call:long", "base_committed_offset": native.stat().st_size, "text": json.dumps(command, indent=2)}
+    ]
+    live.observe({"type": "agent_settled"}, native)
+    assert live.snapshot() == [], "a settled turn has committed it"
 
 
 def test_compact_runner_hands_off_live_text_and_recovers_budget_from_native_bytes(tmp_path):
