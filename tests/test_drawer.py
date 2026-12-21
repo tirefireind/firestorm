@@ -111,7 +111,7 @@ def test_the_drawer_serves_the_selected_activations_launch_packet(console) -> No
             slot=0,
             now=datetime.now(timezone.utc),
             graph_revision=3,
-            persona_revision=2,
+            actor_profile_revision=2,
             actor=actor,
             prompt=prompt,
         )
@@ -158,6 +158,7 @@ def test_the_drawer_serves_the_selected_activations_launch_packet(console) -> No
 
     direct = client.get(f"/jobs/{job}/activations/{session}?show_prompt=1")
     assert direct.status_code == 200 and 'id="assignment"' in direct.text
+    assert "Policy revision 3" in direct.text and "Actor profile revision 2" in direct.text
     assert "<details open>" in direct.text and "Treat &lt;markup&gt; as text." in direct.text
 
 

@@ -259,7 +259,7 @@ def review(dispatch, pr, at, *, state="posted", revision=HEAD, base_ref=BASE, ve
         slot=0,
         now=now,
         graph_revision=1,
-        persona_revision=1,
+        actor_profile_revision=1,
         actor={},
         prompt="",
     )
@@ -426,7 +426,7 @@ def test_digest_captures_rebase_publication(watch, assisted):
             slot=0,
             now=NOW,
             graph_revision=1,
-            persona_revision=1,
+            actor_profile_revision=1,
             actor={},
             prompt="",
             kind="rebase",

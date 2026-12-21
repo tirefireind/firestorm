@@ -671,7 +671,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
             "launched_with": (
                 {
                     "graph_revision": packet["graph_revision"],
-                    "persona_revision": packet["persona_revision"],
+                    "persona_revision": packet["actor_profile_revision"],
                     "actor": {key: packet["actor"][key] for key in ("provider", "model", "thinking")},
                 }
                 if packet

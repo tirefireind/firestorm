@@ -368,12 +368,12 @@ INSERT INTO watch_case (activation_id, watch_id, pr, head_sha, base_ref, base_sh
 VALUES (:activation_id, :watch_id, :pr, :head_sha, :base_ref, :base_sha, :attempt, :slot, 'running', :started_at, :patch_base_sha);
 
 -- name: insert-packet!
-INSERT INTO watch_packet (activation_id, graph_revision, persona_revision, actor, prompt)
-VALUES (:activation_id, :graph_revision, :persona_revision, :actor, :prompt);
+INSERT INTO activation_packet (activation_id, graph_revision, actor_profile_revision, actor, prompt)
+VALUES (:activation_id, :graph_revision, :actor_profile_revision, :actor, :prompt);
 
 -- name: packet?
-SELECT * FROM watch_packet
-WHERE activation_id = :activation_id;
+SELECT activation_id, graph_revision, actor_profile_revision, actor, prompt
+FROM activation_packet WHERE activation_id = :activation_id;
 
 -- name: record-watch-error!
 UPDATE watch SET last_error = :error
@@ -3056,3 +3056,46 @@ SELECT min(
         SELECT embedding_space, text_sha256 FROM workflow_embedding_ref
     ))
 ) AS total;
+
+-- name: migration_0062_activation_packet_profile#
+-- Old binaries' managed startup requires watch_packet to still be a table, not a view.
+-- Keep it as a rollback mirror for the lifetime of those binaries. Packets are written once.
+-- Queries.migrate commits the backfill, triggers and migration receipt together.
+BEGIN IMMEDIATE;
+
+CREATE TABLE activation_packet (
+    activation_id TEXT PRIMARY KEY NOT NULL,
+    graph_revision INTEGER NOT NULL,
+    actor_profile_revision INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    prompt TEXT NOT NULL
+);
+
+-- The rollback table keeps the frozen five-column order from migration_0002.
+INSERT INTO activation_packet (activation_id, graph_revision, actor_profile_revision, actor, prompt)
+SELECT * FROM watch_packet;
+
+-- The conflict clause stops the echo of a mirrored insert. Direct inserts still reject duplicates.
+CREATE TRIGGER activation_packet_from_previous AFTER INSERT ON watch_packet
+BEGIN
+    INSERT INTO activation_packet (activation_id, graph_revision, actor_profile_revision, actor, prompt)
+    VALUES (NEW.activation_id, NEW.graph_revision, NEW.persona_revision, NEW.actor, NEW.prompt)
+    ON CONFLICT (activation_id) DO NOTHING;
+END;
+
+CREATE TRIGGER activation_packet_to_previous AFTER INSERT ON activation_packet
+BEGIN
+    INSERT INTO watch_packet
+    VALUES (NEW.activation_id, NEW.graph_revision, NEW.actor_profile_revision, NEW.actor, NEW.prompt)
+    ON CONFLICT (activation_id) DO NOTHING;
+END;
+
+CREATE TRIGGER activation_packet_remove_from_current AFTER DELETE ON watch_packet
+BEGIN
+    DELETE FROM activation_packet WHERE activation_id = OLD.activation_id;
+END;
+
+CREATE TRIGGER activation_packet_remove_from_previous AFTER DELETE ON activation_packet
+BEGIN
+    DELETE FROM watch_packet WHERE activation_id = OLD.activation_id;
+END;

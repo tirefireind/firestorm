@@ -61,7 +61,7 @@ def console(tmp_path: Path, monkeypatch):
             slot=0,
             now=started,
             graph_revision=3 if head == HEAD else 1,
-            persona_revision=2 if head == HEAD else 1,
+            actor_profile_revision=2 if head == HEAD else 1,
             actor={"provider": "openai", "model": "gpt-6.1-sol", "thinking": "high", "budget": {}},
             prompt="You are an independent reviewer.",
         )
@@ -497,7 +497,7 @@ def mending(console):
     console.cases.ensure("cl-mend")
     packet = dict(
         graph_revision=2,
-        persona_revision=1,
+        actor_profile_revision=1,
         prompt="You are repairing one test.",
         actor={"provider": "openai", "model": "gpt-6.1-sol", "thinking": "high", "budget": {}},
     )

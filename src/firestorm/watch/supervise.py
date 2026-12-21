@@ -2847,7 +2847,7 @@ class Supervising:
                 self.service.store.q.insert_packet(
                     activation_id=activation_id,
                     graph_revision=packet["graph_revision"],
-                    persona_revision=packet["persona_revision"],
+                    actor_profile_revision=packet["actor_profile_revision"],
                     actor=json.dumps(packet["actor"], sort_keys=True),
                     prompt=packet["prompt"],
                 )
@@ -3132,7 +3132,7 @@ class Supervising:
                 self.service.store.q.insert_packet(
                     activation_id=activation_id,
                     graph_revision=packet["graph_revision"],
-                    persona_revision=packet["persona_revision"],
+                    actor_profile_revision=packet["actor_profile_revision"],
                     actor=json.dumps(packet["actor"], sort_keys=True),
                     prompt=packet["prompt"],
                 )

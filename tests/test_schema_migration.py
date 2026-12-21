@@ -21,6 +21,7 @@ from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.workflow_effects import WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.schema import prepare
 from firestorm.store import Store
+from firestorm.watch.cases import read_packet
 
 
 @pytest.mark.parametrize("quick_check", [False, True])
@@ -261,6 +262,110 @@ def _interrupt_dispatch_migration(tmp_path: Path, web_path: Path, monkeypatch: p
         m.setattr(_watch_queries.Queries, "migrate", interrupt_receipt)
         with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
             migrate_databases(tmp_path, web_path)
+
+
+_PACKET_CUTOVER = "migration_0062_activation_packet_profile"
+_INSERT_PREVIOUS_PACKET = """
+    INSERT INTO watch_packet (activation_id, graph_revision, persona_revision, actor, prompt)
+    VALUES (?, ?, ?, ?, ?)
+"""
+_SELECT_PREVIOUS_PACKET = "SELECT * FROM watch_packet WHERE activation_id = ?"
+_PACKET_PROMPT = "First line\r\nRésumé \x00 with trailing spaces  \n"
+_PACKET_ACTOR = '{"model": "pinned-model", "provider": "local"}'
+
+
+def test_fresh_activation_packet_storage(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite3"
+    dispatch = DispatchStore(path)
+    with closing(dispatch.db) as db, db:
+        dispatch.watches.q.insert_packet(
+            activation_id="fresh",
+            graph_revision=12,
+            actor_profile_revision=0,
+            actor=_PACKET_ACTOR,
+            prompt=_PACKET_PROMPT,
+        )
+        assert tuple(db.execute(_SELECT_PREVIOUS_PACKET, ("fresh",)).fetchone()) == (
+            "fresh",
+            12,
+            0,
+            _PACKET_ACTOR,
+            _PACKET_PROMPT,
+        )
+    assert read_packet(path, "fresh") == {
+        "activation_id": "fresh",
+        "graph_revision": 12,
+        "actor_profile_revision": 0,
+        "actor": json.loads(_PACKET_ACTOR),
+        "prompt": _PACKET_PROMPT,
+    }
+
+
+def test_activation_packet_cutover_survives_interruption_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "dispatch.sqlite3"
+    web_path = tmp_path / "web.sqlite3"
+    previous_migrations = tuple(entry for entry in _watch_queries._MIGRATIONS if entry[0] < _PACKET_CUTOVER)
+    previous_packet_schema = dict(previous_migrations)["migration_0002_watch_packet"]
+    saved = ("saved", 42, 7, _PACKET_ACTOR, _PACKET_PROMPT)
+    with monkeypatch.context() as m:
+        m.setattr(_watch_queries, "_MIGRATIONS", previous_migrations)
+        migrate_databases(tmp_path, web_path)
+
+    # Keep the previous daemon's connection open across both attempts at rollout.
+    with closing(sqlite3.connect(path)) as old:
+        with old:
+            old.execute(_INSERT_PREVIOUS_PACKET, saved)
+        _interrupt_dispatch_migration(tmp_path, web_path, monkeypatch)
+        assert old.execute(_SELECT_PREVIOUS_PACKET, ("saved",)).fetchone() == saved
+        assert not old.execute("SELECT 1 FROM sqlite_schema WHERE name = 'activation_packet'").fetchone()
+        assert not old.execute("SELECT 1 FROM anosqlc_migration WHERE name = ?", (_PACKET_CUTOVER,)).fetchone()
+        with pytest.raises(RuntimeError, match="dispatch schema is not prepared: it lacks activation_packet"):
+            DispatchStore(path, migrate=False)
+
+        migrate_databases(tmp_path, web_path)
+        new = DispatchStore(path, migrate=False)
+        with closing(new.db) as db:
+            assert tuple(db.execute("SELECT * FROM activation_packet").fetchone()) == saved
+            from_old = ("from-old", 8, 0, _PACKET_ACTOR, _PACKET_PROMPT)
+            with old:
+                old.execute(_INSERT_PREVIOUS_PACKET, from_old)
+            row = db.execute("SELECT * FROM activation_packet WHERE activation_id = ?", ("from-old",)).fetchone()
+            assert tuple(row) == from_old
+            from_new = {
+                "activation_id": "from-new",
+                "graph_revision": 9,
+                "actor_profile_revision": 5,
+                "actor": _PACKET_ACTOR,
+                "prompt": _PACKET_PROMPT,
+            }
+            with db:
+                new.watches.q.insert_packet(**from_new)
+            assert old.execute(_SELECT_PREVIOUS_PACKET, ("from-new",)).fetchone() == tuple(from_new.values())
+            with pytest.raises(sqlite3.IntegrityError), db:
+                new.watches.q.insert_packet(**(from_new | {"prompt": "must not overwrite"}))
+            with pytest.raises(sqlite3.IntegrityError), old:
+                old.execute(_INSERT_PREVIOUS_PACKET, from_old)
+
+    # Reopen with the old release's requirements and migrations after the new writer stops.
+    with closing(sqlite3.connect(path)) as rollback, rollback:
+        prepare(rollback, previous_packet_schema, migrate=False, store="dispatch")
+        with monkeypatch.context() as m:
+            m.setattr(_watch_queries, "_MIGRATIONS", previous_migrations)
+            assert _watch_queries.Queries(rollback).migrate() == []
+        assert rollback.execute(_SELECT_PREVIOUS_PACKET, ("from-new",)).fetchone() == tuple(from_new.values())
+        rollback.execute(_INSERT_PREVIOUS_PACKET, ("rollback", 31, 17, _PACKET_ACTOR, _PACKET_PROMPT))
+
+    migrate_databases(tmp_path, web_path)
+    assert read_packet(path, "rollback") == {
+        "activation_id": "rollback",
+        "graph_revision": 31,
+        "actor_profile_revision": 17,
+        "actor": json.loads(_PACKET_ACTOR),
+        "prompt": _PACKET_PROMPT,
+    }
+    assert read_packet(path, "from-new")["prompt"] == _PACKET_PROMPT
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgraded"])

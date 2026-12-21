@@ -485,7 +485,7 @@ def test_pipeline_telemetry_accounts_for_waits_and_uses_task_time_once(
         return NOW + timedelta(seconds=seconds)
 
     task = records.add_task(job, title="Move state", brief="Move owned state.", base=WORKING, now=at(0))
-    common = dict(graph_revision=1, persona_revision=1, actor={}, prompt="fixture")
+    common = dict(graph_revision=1, actor_profile_revision=1, actor={}, prompt="fixture")
     queue = {
         "job": job,
         "key": f"span:{task}",

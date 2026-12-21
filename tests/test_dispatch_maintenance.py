@@ -221,7 +221,7 @@ def test_dry_run_backup_apply_and_vacuum(tmp_path: Path):
         # A negative dispatch predecessor is just as important as a true cause.
         pinned = _trace(watch, OLD, effect="wait")
         watch.start_case(activation_id="case", watch_id="watch", pr=12, head_sha="head", base_ref="trunk",
-                         base_sha="base", attempt=1, slot=0, now=OLD, graph_revision=1, persona_revision=1,
+                         base_sha="base", attempt=1, slot=0, now=OLD, graph_revision=1, actor_profile_revision=1,
                          actor={"model": "test"}, prompt="test")
         start = _trace(watch, NOW)
         for seconds in range(1, 101):

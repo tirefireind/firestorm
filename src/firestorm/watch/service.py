@@ -127,7 +127,7 @@ class Bound:
     """The settings, workspace contract and actors loaded for one source."""
 
     graph_revision: int
-    persona_revisions: dict[str, int]
+    actor_profile_revisions: dict[str, int]
     workflow: SavedGraph | None
     config: WatchConfig
     templates: dict[str, jinja2.Template]
@@ -353,7 +353,7 @@ class WatchService:
         direct: tuple[WatchConfig, Resolved] | None = None,
     ) -> None:
         workflow = None
-        persona_revisions = {}
+        actor_profile_revisions = {}
         if direct is not None:
             config, _ = direct
             actors, sources, inputs = {}, {}, {}
@@ -379,7 +379,7 @@ class WatchService:
                 role: {**workflow.actors[role], "tool_timeouts": workflow.tool_timeouts.get(role, {})}
                 for role in config.roles
             }
-            persona_revisions = {role: definition["persona_refs"][role] for role in config.roles}
+            actor_profile_revisions = {role: definition["persona_refs"][role] for role in config.roles}
         environment = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
         job = self.web_store.job(self.job_id) or {}
         repo_spec = (
@@ -519,7 +519,7 @@ class WatchService:
             workflow=workflow,
             config=config,
             inputs=inputs,
-            persona_revisions=persona_revisions,
+            actor_profile_revisions=actor_profile_revisions,
             template_sources=sources,
             templates={role: environment.from_string(source) for role, source in sources.items()},
             actors=actors,
@@ -1253,11 +1253,11 @@ class WatchService:
             skill_paths = bound.skills.get(role)
         # Recorded before launch, with exactly what it is launched with: a crash from here
         # on leaves a case the next tick collects.
-        # A daemon role has no persona of the job's: it runs on the overrides it was given.
+        # Launches without a saved profile run on overrides and record revision zero.
         packet_actor = {"manifest_id": bound.manifest_id, **actor} if bound.manifest_id else actor
         record(
             graph_revision=bound.graph_revision,
-            persona_revision=bound.persona_revisions.get(role, 0),
+            actor_profile_revision=bound.actor_profile_revisions.get(role, 0),
             actor=packet_actor,
             prompt=prompt,
         )
