@@ -756,7 +756,7 @@ class WatchService:
         triggers: list[dict[str, Any]],
     ) -> dict[str, Any]:
         last = self.store.last_sweep(self.job_id)
-        clock = self.store.q.workflow_replay_clock(watch_id=self.job_id).next_at
+        clock = self.store.q.review_run_replay_clock(watch_id=self.job_id).next_at
         wakes = self.web_store.q.due_agent_wakes(job_id=self.job_id, now=now.astimezone(timezone.utc).isoformat())
         return {
             "triggers": [{key: t[key] for key in ("id", "source", "retry")} for t in triggers],
