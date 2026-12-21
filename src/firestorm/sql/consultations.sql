@@ -508,7 +508,8 @@ WHERE idempotency_key = :idempotency_key AND session_id = :session_id
 
 -- name: finish-session-message-delivery!
 UPDATE session_message SET status = :status
-WHERE idempotency_key = :idempotency_key AND (:session_id IS NULL OR session_id = :session_id) AND status = 'sending';
+WHERE idempotency_key = :idempotency_key AND (:session_id IS NULL OR session_id = :session_id)
+    AND (status = 'sending' OR (status = 'cancelling' AND :status IN ('accepted', 'rejected')));
 
 -- name: set-session-message-status!
 UPDATE session_message SET status = :status

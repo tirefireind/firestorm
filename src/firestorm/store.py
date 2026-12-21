@@ -973,10 +973,15 @@ class Store:
     def consume_watch_triggers(
         self, watch_id: str, selected: list[dict[str, Any]], *, dropped: tuple[str, ...] = ()
     ) -> None:
+        from firestorm.watch.commands import JOB_COMMAND_TRIGGER  # noqa: PLC0415 -- commands uses this store
+
         with self.db:
             for trigger_id in [t["id"] for t in selected] + list(dropped):
                 self.wq.consume_watch_trigger(id=trigger_id)
-            if any(trigger["source"] != DETACH_CONVERSATION_TRIGGER for trigger in selected):
+            sources = {trigger["source"] for trigger in selected} - {DETACH_CONVERSATION_TRIGGER}
+            # Draining a runner's commands and acknowledging them is not new work
+            # for a finishing head. Never clear a wake already requested by real input.
+            if sources and (sources != {JOB_COMMAND_TRIGGER} or not self._finishing_conversation(self.q, watch_id)):
                 self.q.request_parked_wake(job_id=watch_id)
 
     def take_watch_triggers(self, watch_id: str) -> list[dict[str, Any]]:
@@ -3146,7 +3151,7 @@ class Store:
                     auto_close=int(auto_close),
                 ).fetchall():
                     tx.cancel_retired_agent_wake(id=wake.id)
-                    tx.reject_unclaimed_pr_wake(idempotency_key=AGENT_WAKE_MESSAGE_PREFIX + wake.id)
+                    tx.retire_pr_wake_delivery(idempotency_key=AGENT_WAKE_MESSAGE_PREFIX + wake.id)
             if (
                 conversation
                 and not auto_close
@@ -3172,10 +3177,10 @@ class Store:
         identity = json.dumps([repo, pr.number, pr.head_sha, event_kind])
         return "pr-status:" + str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
 
-    def has_pr_ci_wake(self, repo: str, pr: PullRequest) -> bool:
-        return self.q.agent_wake(id=self._pr_status_wake_id(repo, pr, "ci_failure")) is not None
+    def has_pr_status_wake(self, repo: str, pr: PullRequest, event_kind: str) -> bool:
+        return self.q.agent_wake(id=self._pr_status_wake_id(repo, pr, event_kind)) is not None
 
-    def record_pr_ci_wake(
+    def queue_pr_status_wake(
         self,
         repo: str,
         pr: PullRequest,
@@ -3184,7 +3189,10 @@ class Store:
         owner_job_id: str,
         watch_id: str,
         now: datetime,
+        event_kind: str,
     ) -> bool:
+        if event_kind not in {"ci_failure", "merge_conflict"}:
+            raise ValueError("not an open PR status wake")
         with self.q.transaction(mode="IMMEDIATE") as tx:
             owner = tx.pr_owner(repo=repo, pr_number=pr.number)
             if (
@@ -3198,12 +3206,17 @@ class Store:
             conversation = tx.conversation_for_job(job_id=owner_job_id)
             if not conversation or conversation.state not in ("running", PAUSED, "needs_owner"):
                 return False
+            if event_kind == "merge_conflict" and (
+                pr.mergeable is not False or pr.wip
+                or tx.outstanding_repair_on_head(repo=repo, pr=pr.number, head_sha=pr.head_sha)
+            ):
+                return False
             return self._insert_pr_status_wake(
                 tx,
                 repo,
                 pr,
                 owner.owner_job_id,
-                "ci_failure",
+                event_kind,
                 summary,
                 watch_id,
                 now,
@@ -4004,6 +4017,19 @@ class Store:
     def has_due_head_wake(self, job_id: str, now: datetime) -> bool:
         return any(wake.is_head for wake in self.q.due_agent_wakes(job_id=job_id, now=now.astimezone(UTC).isoformat()))
 
+    @staticmethod
+    def _finishing_conversation(tx: Queries, job_id: str) -> bool:
+        if not tx.conversation_for_job(job_id=job_id):
+            return False
+        head = tx.conversation_message_session(job_id=job_id)
+        return bool(head and tx.conversation_finish_request(session_id=head.id, parked=False))
+
+    def _discard_stale_finish_wakes(self, tx: Queries, job_id: str) -> None:
+        if self._finishing_conversation(tx, job_id):
+            for wake in tx.stale_finishing_pr_wakes(job_id=job_id).fetchall():
+                tx.cancel_retired_agent_wake(id=wake.id)
+                tx.retire_pr_wake_delivery(idempotency_key=AGENT_WAKE_MESSAGE_PREFIX + wake.id)
+
     def fire_due_agent_wakes(self, job_id: str, now: datetime) -> tuple[int, bool]:
         """Atomically publish into the durable runner outbox, or request admission of a missing head.
 
@@ -4011,7 +4037,13 @@ class Store:
         pending until a receiver exists; no dispatcher restart can publish it twice.
         """
         stamp = now.astimezone(UTC).isoformat()
-        if not self.q.due_agent_wakes(job_id=job_id, now=stamp).fetchall():
+        if (
+            not self.q.due_agent_wakes(job_id=job_id, now=stamp).fetchone()
+            and not (
+                self._finishing_conversation(self.q, job_id)
+                and self.q.stale_finishing_pr_wakes(job_id=job_id).fetchone()
+            )
+        ):
             return 0, False
         fired = 0
         needs_head = False
@@ -4019,6 +4051,7 @@ class Store:
             state = self.job(job_id)["state"]
             if state in {ARCHIVED, STOPPED, "paused"}:
                 return 0, False
+            self._discard_stale_finish_wakes(tx, job_id)
             for wake in tx.due_agent_wakes(job_id=job_id, now=stamp).fetchall():
                 message_key = AGENT_WAKE_MESSAGE_PREFIX + wake.id
                 if not wake.receiver or state == DONE:
@@ -4077,6 +4110,10 @@ class Store:
                     idempotency_key=row.idempotency_key, session_id=session_id, outcome=status,
                 ):
                     continue
+                if status == "accepted" and row.pr_status:
+                    self._record_pr_owner_wake(
+                        tx, row.job_id, session_id, {**json.loads(row.pr_status), "delivery_id": row.idempotency_key},
+                    )
                 if status in ("unconfirmed", "rejected"):
                     title, explanation = (
                         ("Scheduled wake delivery unconfirmed", "The retired runner's journal cannot prove whether Pi received the wake. Firestorm did not replay it.")
@@ -4289,8 +4326,12 @@ class Store:
             return bool(self.q.claim_session_message(idempotency_key=idempotency_key, session_id=session_id))
 
     def claim_agent_wake_message(self, idempotency_key: str, session_id: str) -> bool:
-        with self.db:
-            return bool(self.q.claim_agent_wake_message(idempotency_key=idempotency_key, session_id=session_id))
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            if idempotency_key.startswith(AGENT_WAKE_MESSAGE_PREFIX + "pr-status:"):
+                session = tx.session(id=session_id)
+                if session:
+                    self._discard_stale_finish_wakes(tx, session.job_id)
+            return bool(tx.claim_agent_wake_message(idempotency_key=idempotency_key, session_id=session_id))
 
     @staticmethod
     def _record_repair_delivery(
@@ -4458,14 +4499,18 @@ class Store:
             if not recorded:
                 return False
             if status == "accepted":
-                kind = "pr_owner_wake"
-                tx.insert_event(
-                    job_id=job_id, session_id=session_id, kind=kind,
-                    body=json.dumps({**detail, "type": kind, "outcome": "owner_woken", "action_required": False}),
-                )
+                self._record_pr_owner_wake(tx, job_id, session_id, detail)
             elif status == "rejected":
                 self._apply_repair_refusal(tx, message_key, policy)
             return True
+
+    @staticmethod
+    def _record_pr_owner_wake(tx: Queries, job_id: str, session_id: str, detail: dict[str, Any]) -> None:
+        kind = "pr_owner_wake"
+        tx.insert_event(
+            job_id=job_id, session_id=session_id, kind=kind,
+            body=json.dumps({**detail, "type": kind, "outcome": "owner_woken", "action_required": False}),
+        )
 
     def _apply_repair_refusal(self, tx: Queries, message_key: str, policy: RepairPolicy | None) -> None:
         # The receipt belongs to the exact active command. During the RPC the

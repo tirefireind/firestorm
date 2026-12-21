@@ -59,17 +59,36 @@ ON CONFLICT (id) DO NOTHING;
 SELECT id FROM agent_wake
 WHERE job_id = :job_id AND state IN ('pending', 'fired') AND pr_status IS NOT NULL
     AND (:auto_close OR (
-        json_extract(pr_status, '$.event_kind') = 'ci_failure'
+        json_extract(pr_status, '$.event_kind') IN ('ci_failure', 'merge_conflict')
         AND json_extract(pr_status, '$.forge') || '/' || json_extract(pr_status, '$.repo') = :repo
         AND json_extract(pr_status, '$.pr') = :pr
         AND (:state != 'open' OR json_extract(pr_status, '$.head_sha') != :head_sha)
     ))
     AND (state = 'pending' OR EXISTS (
-        SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || agent_wake.id AND status = 'queued'
+        SELECT 1 FROM session_message WHERE idempotency_key = 'agent-wake:' || agent_wake.id
+            AND status IN ('queued', 'sending', 'uncertain')
     ));
 
--- name: reject-unclaimed-pr-wake!
-UPDATE session_message SET status = 'rejected' WHERE idempotency_key = :idempotency_key AND status = 'queued';
+-- name: stale-finishing-pr-wakes
+-- A terminal echo is not work. Keep actionable notices for an exact, still-open owned head.
+-- A claim may be retried even if the previous RPC outcome is unknown.
+SELECT w.id FROM agent_wake AS w
+WHERE w.job_id = :job_id AND w.pr_status IS NOT NULL
+    AND (w.state = 'pending' OR (w.state = 'fired' AND EXISTS (
+        SELECT 1 FROM session_message
+        WHERE idempotency_key = 'agent-wake:' || w.id AND status IN ('queued', 'sending', 'uncertain')
+    )))
+    AND (json_extract(w.pr_status, '$.event_kind') IN ('merged', 'closed') OR NOT EXISTS (
+        SELECT 1 FROM pr_ownership AS p WHERE p.owner_job_id = w.job_id AND p.state = 'open'
+            AND p.repo = json_extract(w.pr_status, '$.forge') || '/' || json_extract(w.pr_status, '$.repo')
+            AND p.pr_number = json_extract(w.pr_status, '$.pr')
+            AND p.head_sha = json_extract(w.pr_status, '$.head_sha')
+    ));
+
+-- name: retire-pr-wake-delivery!
+-- A retired notice is no longer input but a previously sent RPC can still settle.
+UPDATE session_message SET status = CASE WHEN status = 'queued' THEN 'rejected' ELSE 'cancelling' END
+WHERE idempotency_key = :idempotency_key AND status IN ('queued', 'sending', 'uncertain');
 
 -- name: agent-wake?
 SELECT * FROM agent_wake WHERE id = :id;
@@ -152,11 +171,12 @@ WHERE idempotency_key = :idempotency_key AND session_id = :session_id
     AND EXISTS (SELECT 1 FROM agent_session WHERE id = :session_id AND status = 'running');
 
 -- name: retired-agent-wake-claims
-SELECT m.idempotency_key, m.status, w.id AS wake_id, w.job_id, w.conversation_id, w.reason
+SELECT m.idempotency_key, m.status, w.id AS wake_id, w.job_id, w.conversation_id, w.reason, w.pr_status
 FROM session_message AS m
 JOIN agent_session AS s ON s.id = m.session_id
 JOIN agent_wake AS w ON w.id = substr(m.idempotency_key, length('agent-wake:') + 1)
-WHERE m.session_id = :session_id AND s.status = 'archived'
+WHERE m.session_id = :session_id
+    AND (s.status = 'archived' OR (s.status = 'hibernating' AND m.status = 'cancelling'))
     AND m.status IN ('sending', 'uncertain', 'cancelling') AND m.idempotency_key GLOB 'agent-wake:*'
     AND w.state = 'fired';
 
@@ -167,7 +187,10 @@ UPDATE session_message SET status = CASE
 END
 WHERE idempotency_key = :idempotency_key AND session_id = :session_id
     AND status IN ('sending', 'uncertain', 'cancelling')
-    AND EXISTS (SELECT 1 FROM agent_session WHERE id = :session_id AND status = 'archived');
+    AND EXISTS (
+        SELECT 1 FROM agent_session AS s WHERE s.id = :session_id
+            AND (s.status = 'archived' OR (s.status = 'hibernating' AND session_message.status = 'cancelling'))
+    );
 
 -- name: reject-job-agent-wake-messages!
 -- Outstanding claims still need journal reconciliation, but may not be rerouted after explicit close.

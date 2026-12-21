@@ -3340,6 +3340,12 @@ class Supervising:
     ) -> bool:
         if not events:
             return False
+        if self.service.conversation and self.service.web_store.q.conversation_finish_request(
+            session_id=activation, parked=False,
+        ):
+            # Finish subsumes dispatcher receipts, not directed mailbox messages.
+            self.records.delivered(self.config.id, events[-1].seq, now)
+            return False
         message = "Firestorm, since you last heard:\n" + "\n".join(f"- [{row.at[:16]}] {row.text}" for row in events)
         command = f"wake:{self.config.id}:{events[-1].seq}"
         root = next((row.plan_root_id for row in events if not row.ambient and row.plan_root_id), None)

@@ -68,6 +68,7 @@ BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}")
 #: repository's rules reach the implementer whole, so a long brief only adds the head's own demands.
 MAX_BRIEF = 400
 MAX_SCOUT_QUESTION, MAX_SCOUT_PATHS = 500, 8
+JOB_COMMAND_TRIGGER = "supervisor"  # Keep existing persisted trigger receipts readable.
 
 
 def scout_input(payload: dict[str, Any]) -> tuple[str, list[str], str | None]:
@@ -465,7 +466,7 @@ def submit(
     if action == "attach_minion":
         minion_kind(store, job_id, payload["minion"])
     _require_minion(store, job_id, action)
-    result = _queue(store, dispatch_path, command_id, job_id, activation_id, action, payload, "supervisor")
+    result = _queue(store, dispatch_path, command_id, job_id, activation_id, action, payload, JOB_COMMAND_TRIGGER)
     wake_dispatcher(instance_root or (dispatch_path.parent if dispatch_path is not None else None))
     return result
 

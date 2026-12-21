@@ -891,7 +891,7 @@ def choose(facts):
     [pending] = owner_ci_observations(rig)
     assert pending["outcome"]["intent"]["action"] == "notify"
     assert pending["receipt"] == "non_failing_selection"
-    assert not rig.web.has_pr_ci_wake(repo, pr)
+    assert not rig.web.has_pr_status_wake(repo, pr, "ci_failure")
     assert not rig.web.pending_session_messages(session)
 
     rig.forgejo.set_commit_status(pr.head_sha, context="ci/test", state="failure", description="Failed")
@@ -900,7 +900,7 @@ def choose(facts):
     assert failed["facts"]["head_sha"] == pending["facts"]["head_sha"] == pr.head_sha
     assert failed["outcome"] == pending["outcome"]
     assert failed["receipt"] == "queued"
-    assert rig.web.has_pr_ci_wake(repo, pr)
+    assert rig.web.has_pr_status_wake(repo, pr, "ci_failure")
     [notice] = rig.web.pending_session_messages(session)
     assert "ci/test (failure)" in notice.message and "(pending)" not in notice.message
     assert trigger(2) == 0
@@ -940,7 +940,7 @@ def choose(facts):
     ]
     rig.service.work._observe_owner_ci(pr, NOW, checks)
     [observed] = owner_ci_observations(rig)
-    assert rig.web.has_pr_ci_wake(repo, pr) == (receipt == "queued")
+    assert rig.web.has_pr_status_wake(repo, pr, "ci_failure") == (receipt == "queued")
     assert observed["receipt"] == receipt
     if receipt == "queued":
         assert rig.web.fire_due_agent_wakes(owner, NOW)[0] == 1
@@ -960,7 +960,7 @@ def choose(facts):
     assert compared["before"] == reproduced["before"]
     assert compared["recorded_receipt"] == receipt  # A counterfactual notify is not a queue receipt.
     assert compared["after"]["intent"] == {"action": "notify", "check_ids": [0, 1]}
-    assert rig.web.has_pr_ci_wake(repo, pr) == (receipt == "queued")
+    assert rig.web.has_pr_status_wake(repo, pr, "ci_failure") == (receipt == "queued")
     assert owner_ci_observations(rig) == [observed]
 
 
@@ -995,7 +995,7 @@ def test_owner_ci_wake_host_fences(tmp_path: Path, case: str, receipt: str | Non
 
     assert rig.service.refresh(NOW) is None
     rig.service.work._observe_owner_ci(pr, NOW, [{"context": "ci/test", "status": "failure"}])
-    assert rig.web.has_pr_ci_wake(repo, pr) == (receipt == "queued")
+    assert rig.web.has_pr_status_wake(repo, pr, "ci_failure") == (receipt == "queued")
     rows = owner_ci_observations(rig)
     if receipt:
         [row] = rows
@@ -1005,6 +1005,70 @@ def test_owner_ci_wake_host_fences(tmp_path: Path, case: str, receipt: str | Non
         assert rows == []
     if case == "repair_observation":
         assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number).head_sha == pr.head_sha
+
+
+@pytest.mark.parametrize("review_in_scope", [True, False])
+def test_conflicted_trunk_pr_wakes_parked_owner_once_per_head(tmp_path: Path, review_in_scope: bool) -> None:
+    pr = pull(70, mergeable=False)
+    scope = {} if review_in_scope else {"only_pulls": [99]}
+    rig = Rig(tmp_path, [pr], every_seconds=30, scope=scope)
+    owner, repo = "change-team", "https://forge/o/r"
+    old = register_chat(rig, owner, bounded=True)
+    rig.web.q.set_session_status(id=old, status="hibernated", ended_at=NOW.isoformat())
+    rig.web.db.commit()
+    rig.web.register_pr_ownership(repo, pr, owner)
+
+    assert not rig.tick(0)["sweep"]["error"]
+    if not review_in_scope:
+        assert not rig.runners.launched
+    assert rig.web.fire_due_agent_wakes(owner, NOW) == (0, True)
+    rig.web.register_activation(
+        activation_id="resumed", job_id=owner, role="implementer", task_ref=f"goal:{owner}", tasking="Resolve conflict"
+    )
+    assert rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=1)) == (1, False)
+    [notice] = rig.web.pending_session_messages("resumed")
+    assert "merge conflict" in notice.message and "into trunk" in notice.message
+    assert rig.web.claim_agent_wake_message(notice.idempotency_key, "resumed")
+    assert rig.web.finish_session_message_delivery(notice.idempotency_key, "accepted", session_id="resumed")
+    feed = read_events(rig.web, rig.tmp_path / "dispatch.sqlite3", EventFilters(job_id=owner))["events"]
+    [wake] = [row for row in feed if row["source"] == "pr_owner_wake"]
+    assert (wake["detail"]["event_kind"], wake["detail"]["head_sha"]) == ("merge_conflict", pr.head_sha)
+
+    rig.forgejo.pulls[pr.number] = replace(pr, base_sha=sha(701))
+    rig.tick(30)
+    assert rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=30)) == (0, False)
+    rig.forgejo.pulls[pr.number] = replace(pr, base_sha=sha(701), head_sha=sha(702))
+    rig.tick(60)
+    assert rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=60)) == (1, False)
+    [next_notice] = rig.web.pending_session_messages("resumed")
+    assert next_notice.idempotency_key != notice.idempotency_key
+    rig.forgejo.pulls[pr.number] = replace(pr, base_sha=sha(701), head_sha=sha(703), mergeable=None)
+    rig.tick(90)
+    assert rig.web.fire_due_agent_wakes(owner, NOW + timedelta(seconds=90)) == (0, False)
+    assert not rig.web.pending_session_messages("resumed")
+
+
+@pytest.mark.parametrize("blocker", ["draft", "hold", "queued_repair", "active_repair"])
+def test_conflict_wake_refuses_draft_held_or_repair_owned_head(tmp_path: Path, blocker: str) -> None:
+    pr = pull(70, mergeable=False, draft=blocker == "draft", labels=("wip",), updated_at=NOW)
+    if blocker != "hold":
+        pr = replace(pr, labels=())
+    rig = Rig(tmp_path, [pr], hold={"labels": ["wip"]})
+    owner, repo = "change-team", "https://forge/o/r"
+    register_chat(rig, owner, bounded=True)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    if blocker.endswith("_repair"):
+        with rig.web.q.transaction() as tx:
+            tx.enqueue_pr_repair(
+                owner_job_id=owner, repo=repo, pr_number=pr.number, head_sha=pr.head_sha, branch=pr.head_ref,
+                base_ref=pr.base_ref, base_sha=pr.base_sha, patch_base_sha=None, validated_base_sha=pr.base_sha,
+                publication="existing-review", prompt="Handle the conflict first.", policy_pin=None,
+            )
+            if blocker == "active_repair":
+                rig.web.db.execute("UPDATE pr_repair SET state = 'active' WHERE publication = 'existing-review'")
+    assert rig.service.refresh(NOW) is None
+    rig.service.work._observe_owner_conflict(pr, NOW, owner)
+    assert not rig.web.has_pr_status_wake(repo, pr, "merge_conflict")
 
 
 @pytest.mark.parametrize("merged", [False, True])

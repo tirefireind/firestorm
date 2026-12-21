@@ -23,6 +23,7 @@ from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox_host import MailboxHost
 from firestorm.plugins.forgejo import ForgejoError
+from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.legacy_retirement import legacy_retirement
@@ -850,6 +851,107 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
     assert rig.web.job(job)["state"] == "running"
 
 
+@pytest.mark.parametrize("delivery", ["due", "queued", "uncertain", "in_flight", "lost_reply"])
+def test_bounded_helper_finishes_despite_stale_automated_wakes(tmp_path: Path, delivery: str) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web, task="Fix one adapter.", started_by=commands.CONTROL_MCP_OWNER, bounded=True
+    )["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    _saved_chat(tmp_path, sid)
+    repo = service.config.repo
+    pr = pull(17, head_repo=repo, base_repo=repo)
+    live = replace(pr, state="closed", merged=True)
+    rig.forgejo.pulls[17] = live
+    rig.web.register_pr_ownership(service.config.repo_key, pr, job)
+    assert rig.web.observe_owned_pr(service.config.repo_key, live, watch_id="cl-review", now=NOW)
+    if delivery != "due":
+        assert rig.web.fire_due_agent_wakes(job, NOW) == (1, False)
+        [notice] = rig.web.pending_session_messages(sid)
+        if delivery in {"in_flight", "uncertain", "lost_reply"}:
+            assert rig.web.claim_agent_wake_message(notice.idempotency_key, sid)
+        if delivery in {"uncertain", "lost_reply"}:
+            # Neither a busy refusal before admission nor a lost response proves delivery to the broker.
+            assert rig.web.finish_session_message_delivery(notice.idempotency_key, "uncertain", session_id=sid)
+
+    rig.ask(sid, "finish", summary="Adapter merged.")
+    records = service.work.records
+    records.event(job, "An old command completed.", NOW)
+    if delivery == "due":
+        assert rig.web.fire_due_agent_wakes(job, NOW) == (0, False)
+    else:
+        assert not rig.web.claim_agent_wake_message(notice.idempotency_key, sid)
+    if delivery == "in_flight":
+        # Already admitted notices can race finish and reach SQLite later with their causal starts.
+        for key in (notice.idempotency_key, f"wake:{job}:1"):
+            for event in (
+                {"type": "firestorm_notice", "command_id": key, "role": "notice", "message": "Old update."},
+                {"type": "agent_start", "causal_command_id": key},
+                {"type": "agent_settled"},
+            ):
+                rig.web.append_runner_event(sid, {
+                    **event, "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+                    "recorded_at": datetime.now(UTC).isoformat(),
+                })
+        assert rig.web.finish_session_message_delivery(notice.idempotency_key, "accepted", session_id=sid)
+    assert rig.web.q.conversation_finish_request(session_id=sid, parked=False)
+    events = records.wake_events(job)
+    assert events
+    asyncio.run(service.work._tell_head(sid, events, NOW))
+    assert "An old command completed" not in rig.told(sid)
+    assert not rig.web.pending_session_messages(sid)
+
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    records.event(job, "A delayed command receipt arrived during parking.", NOW)
+    if delivery in {"uncertain", "lost_reply"}:
+        journal = EventJournal(runner_journal_path(tmp_path / "activations" / sid), sid)
+        if delivery == "lost_reply":
+            journal.append({"type": "command_result", "command_id": notice.idempotency_key, "status": "accepted"})
+        journal.append({"type": "runner_stopped", "stop_command_id": f"hibernate:{sid}"})
+    record_helper_exit(rig, sid)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.job(job)["state"] == "done"
+    if delivery in {"uncertain", "lost_reply"}:
+        expected = "accepted" if delivery == "lost_reply" else "rejected"
+        assert rig.web.q.session_message(idempotency_key=notice.idempotency_key).status == expected
+        assert not rig.web.finish_session_message_delivery(notice.idempotency_key, "accepted", session_id=sid)
+        receipts = [e for e in rig.web.events(sid) if e["type"] == "pr_owner_wake"]
+        assert len(receipts) == (1 if delivery == "lost_reply" else 0)
+
+
+@pytest.mark.parametrize("directed_wake", [False, True])
+def test_command_trigger_drains_without_restarting_a_finishing_helper(tmp_path: Path, directed_wake: bool) -> None:
+    rig = Rig(tmp_path)
+    job = commands.create_agent(
+        rig.web, task="Fix one adapter.", started_by=commands.CONTROL_MCP_OWNER, bounded=True
+    )["job_id"]
+    service = rig.make(job)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(job)
+    _saved_chat(tmp_path, sid)
+    rig.ask(sid, "set_title", title="Adapter is fixed")
+    rig.ask(sid, "finish", summary="Adapter fixed.")
+    if directed_wake:
+        rig.web.submit_watch_trigger(job, source="console", reason="wake")
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.job(job)["title"] == "Adapter is fixed"
+    assert rig.web.conversation_wake_pending(job) == directed_wake
+    record_helper_exit(rig, sid)
+    rig.tick(2, service, sweep=False)
+    assert rig.web.job(job)["state"] == ("running" if directed_wake else "done")
+    if not directed_wake:
+        assert not rig.web.active_conversation_sessions(job)
+
+
 def test_bounded_helper_stays_resident_for_an_applied_consultation_reply(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(
@@ -1263,7 +1365,7 @@ def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, b
         assert rig.web.q.session_message(idempotency_key="more-work").status == "queued"
 
 
-@pytest.mark.parametrize("blocker", ["new_input", "cancellation", "next_run"])
+@pytest.mark.parametrize("blocker", ["new_input", "activation", "timer", "cancellation", "next_run"])
 def test_an_in_run_retry_does_not_shield_finish_against_later_work(tmp_path: Path, blocker: str) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(
@@ -1286,6 +1388,10 @@ def test_an_in_run_retry_does_not_shield_finish_against_later_work(tmp_path: Pat
     assert rig.web.q.conversation_finish_request(session_id=sid, parked=False)
     if blocker == "new_input":
         record("owner_message", role="user", message="Keep going.")
+    elif blocker == "activation":
+        record("activation_prompt", role="user", message="Keep going.")
+    elif blocker == "timer":
+        record("firestorm_notice", role="notice", command_id="agent-wake:scheduled-id", message="Check again.")
     elif blocker == "cancellation":
         record("agent_settled", aborted=True)
     else:
