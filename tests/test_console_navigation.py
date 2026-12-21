@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,7 @@ from firestorm.lookout import build_lookout
 from firestorm.mailbox_host import MailboxHost
 from firestorm.navigation import navigation
 from firestorm.projects import forge_of
+from firestorm.runtime.attachments import MAX_BATCH_BYTES, MAX_REQUEST_BYTES
 from firestorm.runtime.boot_identity import write_birth_marker
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
@@ -579,7 +581,7 @@ def test_text_upload_is_downloadable_from_the_transcript(console, name: str, bro
 
 @pytest.mark.parametrize(
     ("content", "error"),
-    [(b"invalid\xff", "valid UTF-8"), (b"binary\x00", "not binary data"), (b"x" * ((512 << 10) + 1), "512 KiB")],
+    [(b"invalid\xff", "valid UTF-8"), (b"binary\x00", "not binary data"), (b"x" * ((16 << 20) + 1), "16 MiB")],
 )
 def test_bad_text_uploads_are_rejected_without_saving_an_artifact(console, content: bytes, error: str) -> None:
     app, runtime, _question = console
@@ -821,6 +823,104 @@ def test_the_file_viewer_opens_attachments_a_session_received(
     assert view("second-001", first["id"]).status_code == 200, "received it in a turn"
     assert view("fourth-001", first["id"]).status_code == 404, "never received it"
 
+
+def test_a_text_file_of_megabytes_is_a_legitimate_upload(console) -> None:
+    """A log of several MiB, over the old 512 KiB cap and up to 16 MiB, is saved as an attachment like any other."""
+    app, runtime, _question = console
+    log = b"E   assert response.status == 200\n" * ((3 << 20) // 34)
+    (saved,) = runtime._save_uploads(
+        "buer-001", [{"name": "ci.log", "mime_type": "", "data": base64.b64encode(log).decode()}]
+    )
+    assert saved["size"] == len(log) and saved["mime_type"] == "text/plain"
+    assert (runtime.store.artifact_root / saved["id"]).read_bytes() == log
+
+
+def _batch(*sizes: int, start: int = 0) -> list[dict[str, str]]:
+    """Text files of these sizes, as the composer sends them: base64, in the message's JSON."""
+    return [
+        {"name": f"part{i}.log", "mime_type": "", "data": base64.b64encode(bytes([97 + i]) * size).decode()}
+        for i, size in enumerate(sizes, start)
+    ]
+
+
+def test_a_text_only_chat_is_refused_text_it_could_not_read_before_anything_is_queued(
+    console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text over 512 KiB reaches the agent as a file to read, and a text-only chat has no tool to read one."""
+    app, runtime, _question = console
+    runtime.store.add_project(path=str(_checkout(tmp_path / "text_only_repo", default="trunk")))
+    monkeypatch.setattr(runtime.pi_models, "available", _async_value([{"provider": "openai", "model": "gpt-6.2-sol"}]))
+    routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
+    big, small = _batch(1 << 20), _batch(10 << 10, start=1)
+    unreadable = "text over 512 KiB is given to the agent as a file to read"
+
+    def start(attachments: list[dict[str, str]]):
+        body = {"task": "Summarize", "mode": TEXT_ONLY_MODE, "project": "arrdem/source", "attachments": attachments}
+        return _post(routes["/api/agents"], "/api/agents", body)
+
+    jobs = {job["id"] for job in runtime.store.jobs(include_conversations=True)}
+    refused = start(big)
+    assert refused.status_code == 409 and unreadable in json.loads(refused.body)["error"]
+    assert {job["id"] for job in runtime.store.jobs(include_conversations=True)} == jobs, "no chat registered"
+    assert not any(runtime.store.artifact_root.glob("*.log")), "and no file kept"
+    opened = start(small)
+    assert opened.status_code == 200, opened.body
+    job_id = json.loads(opened.body)["job_id"]
+
+    runtime.store.register_activation(
+        activation_id="text-only-001", job_id=job_id, role="implementer", task_ref=f"goal:{job_id}", tasking="Chat"
+    )
+
+    def send(key: str, attachments: list[dict[str, str]]):
+        body = {"message": "and this", "idempotency_key": key, "attachments": attachments}
+        return _post(app.send_message, "/api/sessions/text-only-001/messages", body, session_id="text-only-001")
+
+    followed = send("big", big)
+    assert followed.status_code == 409 and unreadable in json.loads(followed.body)["error"]
+    assert runtime.store.q.session_message(idempotency_key="big") is None, "not queued"
+    assert send("small", small).status_code == 200
+
+
+def test_a_full_batch_of_files_fits_both_upload_routes_and_the_ingress(
+    console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the composer accepts (16 MiB of files together: session_tool_count.mjs holds its picker to it) both routes
+    take. (The ingress's own limit, 32m, is above MAX_REQUEST_BYTES; that is checked by hand, not here.)"""
+    app, runtime, _question = console
+    wire = 4 * -(-MAX_BATCH_BYTES // 3) + (64 << 10)  # base64, and room for the message and the JSON around it
+    assert MAX_BATCH_BYTES == 16 << 20 and wire <= MAX_REQUEST_BYTES
+
+    full, over = _batch(8 << 20, 8 << 20), _batch(8 << 20, (8 << 20) + 1, start=2)
+    sent = _post(
+        app.send_message,
+        "/api/sessions/buer-001/messages",
+        {"message": "both logs", "idempotency_key": "full", "attachments": full},
+        session_id="buer-001",
+    )
+    assert sent.status_code == 200, sent.body
+    refused = _post(
+        app.send_message,
+        "/api/sessions/buer-001/messages",
+        {"message": "too much", "idempotency_key": "over", "attachments": over},
+        session_id="buer-001",
+    )
+    assert (refused.status_code, json.loads(refused.body)["error"]) == (
+        409,
+        "one message's attachments must be at most 16 MiB together",
+    )
+    kept = {path.name for path in runtime.store.artifact_root.iterdir()}
+    assert not any(name.startswith(hashlib.sha256(b"c" * (8 << 20)).hexdigest()) for name in kept), "none of it kept"
+
+    runtime.store.add_project(path=str(_checkout(tmp_path / "batch_repo", default="trunk")))
+    monkeypatch.setattr(runtime.pi_models, "available", _async_value([{"provider": "openai", "model": "gpt-6.2-sol"}]))
+    routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
+    opened = _post(
+        routes["/api/agents"], "/api/agents", {"task": "Read both", "project": "arrdem/source", "attachments": full}
+    )
+    assert opened.status_code == 200, opened.body
+    assert len(job_settings(runtime.store, json.loads(opened.body)["job_id"]).attachments) == 2
+    body = {"task": "Too much", "project": "arrdem/source", "attachments": over}
+    assert _post(routes["/api/agents"], "/api/agents", body).status_code == 409
 
 def test_event_and_question_links_point_read_old_entries_and_ignore_foreign_events(console) -> None:
     app, runtime, question = console

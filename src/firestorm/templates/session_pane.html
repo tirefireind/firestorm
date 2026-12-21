@@ -35,7 +35,7 @@
     <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Commands and skills" hidden></div>
   </div>
   <div class="composer-toolbar">
-    <button id="choose-files" class="composer-attach" type="button" aria-label="Attach files" title="Attach images, Markdown, or other UTF-8 text · up to 4 files · 512 KiB per text file (or paste or drop files on the box)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></button>
+    <button id="choose-files" class="composer-attach" type="button" aria-label="Attach files" title="Attach images, Markdown, or other UTF-8 text · up to 4 files · 16 MiB together (or paste or drop files on the box)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg></button>
     <input id="attachment-files" type="file" accept="{{ (upload_images + upload_text_suffixes)|join(',') }}" multiple hidden>
     <p id="live-state" class="live-indicator">Connecting event feed…</p>
     {% with cs_model=session_pane.chat_model, cs_compact=session_pane.compact_at_tokens, cs_live=session_pane.chat_settings_live %}{% include "chat_settings.html" %}{% endwith %}

@@ -10,7 +10,9 @@
 // accept lists the image types and text suffixes allowed), and its textarea.
 (() => {
   if (window.FirestormFiles) return;
-  const MAX_FILES = 4, MAX_TEXT = 512 * 1024, MAX_IMAGE = 8 * 1024 * 1024;
+  // Up to 16 MiB a file, image or text, and 16 MiB for a message's files together, as the server takes them
+  // (runtime/attachments.py MAX_BATCH_BYTES): base64 in one request, they must fit its size cap and the ingress's.
+  const MAX_FILES = 4, MAX_FILE = 16 * 1024 * 1024, MAX_BATCH = 16 * 1024 * 1024;
   function attach(form, { say = () => {} } = {}) {
     const tray = form.querySelector('.attachment-tray'), input = form.querySelector('input[type=file]');
     const textarea = form.querySelector('textarea');
@@ -58,7 +60,9 @@
         const isText = suffixes.has(suffix(file));
         if (!isText && !images.has(file.type)) { say(`${file.name} is not a supported image or text file`); continue; }
         if (selected.length >= MAX_FILES) { say('Up to four files can be attached to one message'); break; }
-        if (file.size > (isText ? MAX_TEXT : MAX_IMAGE)) { say(`${file.name} is over the ${isText ? '512 KiB' : '8 MiB'} limit`); continue; }
+        if (file.size > MAX_FILE) { say(`${file.name} is over the 16 MiB limit`); continue; }
+        const batchBytes = selected.reduce((total, item) => total + item.file.size, 0);
+        if (batchBytes + file.size > MAX_BATCH) { say(`${file.name} would take this message's files past 16 MiB together`); continue; }
         selected.push({ file, isText });
       }
       show();

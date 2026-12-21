@@ -28,6 +28,13 @@ def worker_pi_transcript(session_dir: Path, session_id: str) -> Path:
     return files[0].resolve()
 
 
+def session_files(session_dir: Path) -> Path:
+    """Files kept beside a transcript, for as long as it: attachments too large for a prompt, read from here.
+
+    Every activation that resumes the transcript, and a fork that copies it, finds them at the path it names."""
+    return session_dir.parent / "files"
+
+
 def control_cwd(session_dir: Path) -> Path:
     """Private cwd shared by read-only activations that use the same Pi session directory."""
     return session_dir.parent / "control-cwd"

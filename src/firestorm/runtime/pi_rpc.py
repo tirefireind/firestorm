@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
-MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
+# Pi echoes a prompt's images back base64-encoded on one line: up to MAX_IMAGE_TOTAL_BYTES of them is 43 MiB.
+MAX_RPC_LINE_BYTES = 64 * 1024 * 1024
 RPC_COMMAND_TIMEOUT_SECONDS = 30
 
 
