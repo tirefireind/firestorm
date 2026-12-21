@@ -40,6 +40,7 @@ from firestorm.connections import read_only
 from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.mailbox_view import snapshots as mailbox_snapshots
 from firestorm.plugins.forgejo import Forgejo, ForgejoError
+from firestorm.plugins.saved import session_result_kind
 from firestorm.session_transcript import legacy_mcp_page, native_mcp_page, native_slices
 from firestorm.statechart import StateChart
 from firestorm.store import watched
@@ -306,8 +307,8 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         status["watch"].update(project=row["project"], project_forge=row["project_forge"])
         return status
 
-    def session_row(session_id: str) -> Any:
-        row = runtime().store.session(session_id)
+    def session_row(session_id: str) -> dict[str, Any]:
+        row = runtime().store.console_session(session_id)
         if row is None:
             raise ValueError(f"no such session: {session_id}")
         return row
@@ -322,7 +323,7 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         ]
 
     def storm_summary(row: dict[str, Any], mailbox: dict[str, Any] | None) -> dict[str, Any]:
-        sessions = runtime().store.sessions(row["id"])
+        sessions = runtime().store.console_sessions(row["id"])
         return {
             **{key: row[key] for key in ("id", "title", "tracker", "state", "project", "project_forge")},
             "sessions": len(sessions),
@@ -604,12 +605,12 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         store = runtime().store
         if store.job(job_id) is None:
             raise ValueError(f"no such job: {job_id}")
-        rows = [row for row in store.sessions_with_activity(job_id) if status in ("all", row["status"])]
+        rows = [row for row in store.console_sessions_with_activity(job_id) if status in ("all", row["status"])]
         rows.sort(key=lambda row: row["started_at"], reverse=True)
         return [
             {
                 "session_id": row["id"],
-                "role": row["persona"],
+                "role": row["session_class"],
                 "task": row["tasking"],
                 "task_ref": row["task_ref"],
                 "status": row["status"],
@@ -631,18 +632,20 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         row = session_row(session_id)
         spent = store.uq.activation_spend(activation_id=session_id)
         root = store.envelopes.active_root(session_id)
+        session_class = row["session_class"]
         try:
-            result = store.activation_result(session_id, row["persona"])
+            result = store.activation_result(session_id, session_class)
         except ValueError:
             result = None
-        review = store.pr_review_for_activation(session_id) if row["persona"] == "critic" else None
-        repair = store.repair_for_activation(session_id) if row["persona"] == "mender" else None
+        result_kind = session_result_kind(session_class)
+        review = store.pr_review_for_activation(session_id) if result_kind == "review" else None
+        repair = store.repair_for_activation(session_id) if result_kind == "repair" else None
         path = runtime().driver_path
         packet = read_packet(path, session_id) if path else None
         return {
             "session_id": row["id"],
             "job_id": row["job_id"],
-            "role": row["persona"],
+            "role": session_class,
             "task": row["tasking"],
             "task_ref": row["task_ref"],
             "status": row["status"],

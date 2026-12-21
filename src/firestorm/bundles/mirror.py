@@ -1,13 +1,8 @@
-"""A prime's mirror: what it is made of, as the instance's applied bundle declares it.
+"""Read-only views of an applied bundle: a template's mirror and any target's self-graph.
 
-A prime sees itself on starting, on resuming and whenever it asks (`firestorm_look` with
-`what="self"`): its self-graph, the prime and every minion its Ref edges reach; a contract for each
-minion, generated from its declaration, saying what triggers it, what it owns and what it does on
-its own; and what the prime must never do itself. So it perceives its minions' reflexes as part of
-its own body, not as interference.
-
-A job has a mirror only when an applied bundle names it as a prime. The console draws any job an applied
-bundle names, a prime or a minion, from its self-graph (`self_graph`).
+The mirror accompanies startup, resume and `firestorm_look(what="self")`. It shows the
+job's graph and the contracts of its attached targets: their triggers, ownership and
+autonomous behavior. The console can also inspect a standalone target with `self_graph`.
 """
 
 from __future__ import annotations
@@ -18,12 +13,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from firestorm.bundles.binding import adapter, is_template, resolve
+from firestorm.bundles.binding import Resolved, is_template, resolve
 from firestorm.bundles.topology import analyze_bundle
 from firestorm.flows.graph import graph_document, portrait, render_ascii
+from firestorm.plugins.saved import INSPECTION_CONTRACT_REFS, target_binding
 from firestorm.watch.config import DEFAULT_MERGE_MODE
 
-#: What a prime never does itself: each is a minion's, or nobody's.
+#: Existing guidance presented alongside a template's contracts.
 NEVER = (
     "add or remove a hold label on any pull request: Firestorm manages holds for your tasks",
     "have a worker touch a pull request or branch other than its own task's",
@@ -37,9 +33,21 @@ def _ref(target: dict[str, Any], name: str) -> str | None:
     return value["ref"] if isinstance(value, dict) and "ref" in value else None
 
 
-def _contract(target: dict[str, Any], prime: dict[str, Any], triggers: list[dict[str, Any]]) -> str:
+def _contracts(found: Resolved) -> list[str]:
+    target = found.target
+    template = is_template(target)
+    working_branch = target["attr"].get("working_branch") if template else None
+    shown = [] if template else [target]
+    for field in INSPECTION_CONTRACT_REFS:
+        if (ref := _ref(target, field)) and ref in found.targets:
+            shown.append(found.targets[ref])
+    return [_contract(item, working_branch, found.triggers) for item in shown]
+
+
+def _contract(target: dict[str, Any], working_branch: str | None, triggers: list[dict[str, Any]]) -> str:
     name, rule, attr = target["name"], target["rule"], target["attr"]
-    if adapter(target) == "mend":
+    contract = target_binding(target).inspection_contract
+    if contract == "task_delivery":
         hold = (
             f"It leases the pull request locally and with a Forgejo {attr['hold_label']} label during follow-ups, "
             "and releases only its own visible hold. "
@@ -47,11 +55,10 @@ def _contract(target: dict[str, Any], prime: dict[str, Any], triggers: list[dict
             else f"It leases the pull request during follow-ups and releases orphaned {attr['hold_label']} labels on owned pulls. "
         )
         review, rebase = _ref(target, "review_ref"), _ref(target, "rebase_ref")
-        branch = prime["attr"].get("working_branch")
         mode = attr.get("merge") or DEFAULT_MERGE_MODE
         if mode == "auto":
             merge = (
-                f"merges into your working branch{f' {branch}' if branch else ''} when a reviewer approves its "
+                f"merges into your working branch{f' {working_branch}' if working_branch else ''} when a reviewer approves its "
                 "head and CI there is green, forgiven failures included"
             )
         elif mode == "review-watch":
@@ -65,7 +72,7 @@ def _contract(target: dict[str, Any], prime: dict[str, Any], triggers: list[dict
             + (f"asks {review} for a review on each push, " if review else "")
             + f"and {merge}."
         )
-    if adapter(target) == "review":
+    if contract == "pull_review":
         on = [
             f"a timer every {_every(item['every']['seconds'])}"
             if item["kind"] == "timer"
@@ -81,7 +88,7 @@ def _contract(target: dict[str, Any], prime: dict[str, Any], triggers: list[dict
             + (f"It is started by {' and '.join(on)}, " if on else "")
             + "and your request_review asks it now. Its verdict is its own: new information is a new commit."
         )
-    if adapter(target) == "rebase":
+    if contract == "conflict_resolution":
         ledgers = attr["sinbin_ledgers"]
         return (
             f"{name} ({rule}) rebases a conflicted pull request with Git and the ledger rules"
@@ -114,7 +121,7 @@ def _takes(name: str, spec: dict[str, Any]) -> str:
 
 
 def own_actions(target: dict[str, Any]) -> list[dict[str, Any]]:
-    """The actions a target declares beside every prime's, by name: each one's doc and what its arguments take."""
+    """Named actions declared by a target, with their docs and argument constraints."""
     return [
         {
             "name": name,
@@ -136,8 +143,7 @@ def mirror(
     invoke: bool = False,
     repository: tuple[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """A prime storm's mirror from the instance's applied bundles, the prime template invoked as it; None for
-    a job no applied bundle declares as a prime."""
+    """Inspect the job's applied template, or return None if it is not a template invocation."""
     found = resolve(
         instance,
         job_id,
@@ -150,12 +156,6 @@ def mirror(
     )
     if found is None or not is_template(found.target):
         return None
-    prime = found.target
-    reached = [
-        found.targets[ref]
-        for ref in (_ref(prime, field) for field in ("minion_ref", "review_ref", "rebase_ref"))
-        if ref and ref in found.targets
-    ]
     topology = analyze_bundle(found.bundle, manifest_id=found.manifest_id)
     graph = graph_document(found.bundle, job_id, topology=topology)
     return {
@@ -163,14 +163,10 @@ def mirror(
         "ascii": render_ascii(found.bundle, job_id, topology=topology),
         "dot": graph["dot"],
         "analysis": graph["analysis"],
-        "contracts": [_contract(target, prime, found.triggers) for target in reached],
+        "contracts": _contracts(found),
         "never": list(NEVER),
-        "actions": own_actions(prime),
+        "actions": own_actions(found.target),
     }
-
-
-#: The attrs by which a target reaches the minions it is made of.
-_REFS = ("minion_ref", "review_ref", "rebase_ref")
 
 
 @lru_cache(maxsize=64)
@@ -198,9 +194,7 @@ def self_graph(
     repository: tuple[str, str] | None = None,
     draw: bool = True,
 ) -> dict[str, Any] | None:
-    """What the console draws for a job an applied bundle declares, a minion or a prime storm invoked from its
-    template: its graph (as text, DOT and SVG), the contract of each minion it is or reaches, the actor bundles
-    it runs, and its declaration."""
+    """The console's applied graph, with optional drawings, contracts and target details."""
     found = resolve(
         instance,
         job_id,
@@ -218,9 +212,6 @@ def self_graph(
     if not draw:
         return graph
     target = found.target
-    prime = target if is_template(target) else {"attr": {}}
-    reached = [found.targets[ref] for ref in (_ref(target, field) for field in _REFS) if ref and ref in found.targets]
-    shown = reached if is_template(target) else [target, *reached]
     actors = sorted(
         {
             value["name"]
@@ -235,7 +226,7 @@ def self_graph(
         **graph,
         "svg": (drawn := svg(graph["dot"])),
         "svg_tall": svg(portrait(graph["dot"])) if drawn else None,
-        "contracts": [_contract(item, prime, found.triggers) for item in shown],
+        "contracts": _contracts(found),
         "actors": actors,
         "target": target,
         "actions": own_actions(target),
@@ -243,7 +234,7 @@ def self_graph(
 
 
 def mirror_text(seen: dict[str, Any]) -> str:
-    """The mirror as a prime reads it in its prompt and its look."""
+    """Render the mirror for the session prompt and look tool."""
     return (
         "\n".join(
             [

@@ -414,15 +414,15 @@ class RunnerHost:
             for key, value in self.budget.items()
         ):
             raise ValueError("invalid activation budget")
-        explicit_role = role is not None
-        role = role or RUNNER_HOST_DEFAULT_SESSION_CLASS
-        profile = profile_for(role)
+        # The launcher still sends the legacy role selector.
+        session_class = role or RUNNER_HOST_DEFAULT_SESSION_CLASS
+        profile = profile_for(session_class)
         if unsandboxed and (not profile.allows("unsandboxed") or local_only):
             raise ValueError("only a director's head can run unsandboxed")
         self.unsandboxed = unsandboxed
         if bazel_cache_dir is None:
-            if explicit_role:
-                raise ValueError(f"a {role} needs an explicit Bazel cache")
+            if role is not None:
+                raise ValueError(f"a {session_class} needs an explicit Bazel cache")
             bazel_cache_dir = session_dir.parent / "bazel-cache"
         self.bazel_cache_dir = bazel_cache_dir
         self.cache_root = cache_root
@@ -483,7 +483,7 @@ class RunnerHost:
         self.credential_env = {**secrets, **forge_environment(forge, worktree=worktree)}
         if start_idle and profile.lifecycle != "conversation":
             raise ValueError("only conversation runners can start idle")
-        self.role = role
+        self.session_class = session_class
         self.profile = profile
         self.allow_restart = allow_restart
         self.start_idle = start_idle
@@ -791,7 +791,7 @@ class RunnerHost:
             return {}  # No bridge credentials or tools in a tank.
         return {
             "FIRESTORM_ACTIVATION_ID": self.activation_id,
-            "FIRESTORM_ROLE": self.role,  # Mixed releases still use the legacy class.
+            "FIRESTORM_ROLE": self.session_class,  # Mixed releases still use this key.
             "FIRESTORM_CI_DIAGNOSTICS": "1" if self.ci_diagnostics else "0",
             "FIRESTORM_ACTIVATION_TOKEN": self.activation_token,
             "FIRESTORM_BRIDGE_URL": os.environ.get("FIRESTORM_BRIDGE_URL", "http://127.0.0.1:8765"),
@@ -809,7 +809,7 @@ class RunnerHost:
                 else {}
             ),
             **({"FIRESTORM_TEST_TARGET": self.test_target} if self.test_target is not None else {}),
-            # The actions the head's tool offers, where its job's Stormfile adds its own to every prime's.
+            # Actions the job's Stormfile adds to the head's tool.
             **({"FIRESTORM_ACTIONS_MANIFEST": self.actions_json} if self.actions_json is not None else {}),
         }
 
@@ -1030,7 +1030,7 @@ class RunnerHost:
         result["active_tools"] = len(self._active_tools)
         result["pending_messages"] = self._has_unsettled_input()
         result["pi_session_id"] = self._state.get("sessionId")
-        result["role"] = self.role
+        result["role"] = self.session_class
         result["task_ref"] = self.task_ref
         result["interrupt"] = dict(self._interrupt) if self._interrupt else None
         # A ready conversation is intentionally unprompted, not missing its assignment.
@@ -2252,6 +2252,14 @@ class RunnerHost:
             writer.close()
             await writer.wait_closed()
 
+    def _check_driver_assignment(self, request: dict[str, Any]) -> None:
+        if (
+            request.get("role") != self.session_class
+            or request.get("task_ref") != self.task_ref
+            or request.get("task_revision") is not None
+        ):
+            raise ValueError("activation assignment does not match runner binding")
+
     async def _driver_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         stop_accepted = False
         try:
@@ -2275,12 +2283,7 @@ class RunnerHost:
             elif request.get("operation") == "start_activation":
                 if self.start_idle:
                     raise ValueError("this conversation does not take an initial prompt")
-                if (
-                    request.get("role") != self.role
-                    or request.get("task_ref") != self.task_ref
-                    or request.get("task_revision") is not None
-                ):
-                    raise ValueError("activation assignment does not match runner binding")
+                self._check_driver_assignment(request)
                 if request.get("command_id") != f"initial:{self.activation_id}":
                     raise ValueError("initial command ID must match activation")
                 message = request["message"]
@@ -2312,12 +2315,7 @@ class RunnerHost:
                 stop_accepted = result["status"] == "accepted"
                 await self._line(writer, {"ok": True, **result})
             elif request.get("operation") == "interrupt_activation":
-                if (
-                    request.get("role") != self.role
-                    or request.get("task_ref") != self.task_ref
-                    or request.get("task_revision") is not None
-                ):
-                    raise ValueError("activation assignment does not match runner binding")
+                self._check_driver_assignment(request)
                 result = await self.request_interrupt(request.get("command_id"), request.get("outcome"))
                 await self._line(writer, {"ok": True, **result})
             else:
