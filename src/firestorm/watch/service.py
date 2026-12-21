@@ -1846,7 +1846,8 @@ class WatchService:
         ):
             return
         try:
-            # Already-resident runners from before this release still support the settled stop fence.
+            # A guarded hibernation can ask the runner to compact before stopping.
+            # Already-resident legacy runners only support the ordinary settled stop.
             guard = {} if legacy else {"hibernate_at": sequence}
             if failed_turn and not legacy:
                 guard["finish_handback"] = True

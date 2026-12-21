@@ -57,8 +57,8 @@ QUEUED_PREVIEW_CHARS = 1000
 QUEUED_PREVIEW_BYTES = 16 << 10
 UNPROMPTED_TIMEOUT_SECONDS = 300
 HARD_DEADLINE_GRACE_SECONDS = 120
-IDLE_COMPACTION_SECONDS = 300
-MIN_COMPACTION_TOKENS = 65536
+IDLE_COMPACTION_SECONDS = 900
+MIN_COMPACTION_TOKENS = 196_608
 COMPACTION_TIMEOUT_SECONDS = 180
 COMPACTION_ABORT_TIMEOUT_SECONDS = 2
 _BOTHASH_REASONS = {"script", "repetition", "garbled", "punctuation", "capitalization"}
@@ -568,7 +568,7 @@ class RunnerHost:
         self._context_sequence = 0  # Last message that could have changed Pi's context.
         self._compaction_checked = 0
         self._last_compaction_sequence = 0
-        self._detach_compaction = False
+        self._live_detach_pending = False
         self._idle_timer: asyncio.TimerHandle | None = None
         self._compaction_task: asyncio.Task[dict[str, Any]] | None = None
         self._model_switching = False
@@ -1105,9 +1105,14 @@ class RunnerHost:
             return sequence
         return None
 
+    def _automatic_compaction_enabled(self) -> bool:
+        # The bound lifecycle, not whether Pi opened a saved transcript, tells
+        # us whether the activation is meant to stay available between turns.
+        return self.profile.lifecycle == "conversation" and self.idle_compaction_seconds > 0
+
     def _can_compact(self, *, manual: bool = False) -> bool:
         return (
-            (manual or (self.idle_compaction_seconds > 0 and self._context_sequence > self._compaction_checked))
+            (manual or (self._automatic_compaction_enabled() and self._context_sequence > self._compaction_checked))
             and self._phase == "running"
             and self.rpc is not None
             and self.rpc.process.returncode is None
@@ -1129,12 +1134,12 @@ class RunnerHost:
             self._idle_timer.cancel()
             self._idle_timer = None
         if self._summary["agent_phase"] == "settled" and self._context_sequence <= self._compaction_checked:
-            self._detach_compaction = False
+            self._live_detach_pending = False
         if self._can_compact() and not self._compaction_task:
-            delay = 0 if self._detach_compaction else self.idle_compaction_seconds
-            self._idle_timer = asyncio.get_running_loop().call_later(delay, self._start_compaction)
+            delay, reason = (0, "detach") if self._live_detach_pending else (self.idle_compaction_seconds, "idle")
+            self._idle_timer = asyncio.get_running_loop().call_later(delay, self._start_compaction, reason)
 
-    def _start_compaction(self) -> bool:
+    def _start_compaction(self, reason: str) -> bool:
         if self._compaction_task:
             return True
         if not self._can_compact():
@@ -1142,8 +1147,7 @@ class RunnerHost:
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
-        reason = "detach" if self._detach_compaction else "idle"
-        self._detach_compaction = False
+        self._live_detach_pending = False
         self._compaction_task = asyncio.create_task(
             self._compact(reason, self._context_sequence, self._last_settled_sequence)
         )
@@ -1162,7 +1166,7 @@ class RunnerHost:
                 if not manual:
                     stats = await rpc.command("get_session_stats")
                     tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
-                    if not stats.get("success") or type(tokens) is not int or tokens < self.min_compaction_tokens:
+                    if not stats.get("success") or type(tokens) is not int or tokens <= self.min_compaction_tokens:
                         return result
                 state = await rpc.command("get_state")
                 data = state.get("data") or {}
@@ -2156,8 +2160,9 @@ class RunnerHost:
         # resume this Pi session as soon as it gets an accepted response.
         if self._compaction_task:
             return {"command_id": command_id, "status": "compacting"}
-        self._detach_compaction = True
-        if self._start_compaction():
+        # Ordinary retirement may wait for a compact already in flight, but
+        # only guarded hibernation can start a new one before stopping.
+        if hibernate_at is not None and self._start_compaction("detach"):
             return {"command_id": command_id, "status": "compacting"}
         self.journal.append({"type": "runner_stop_requested", "command_id": command_id}, durable=True)
         self._stop_command_id = command_id
@@ -2256,8 +2261,8 @@ class RunnerHost:
             elif request.get("operation") == "compact_detached":
                 if request.get("activation_id") != self.activation_id:
                     raise ValueError("detach request does not match this activation")
-                if not self._compaction_task:
-                    self._detach_compaction = True
+                if self._automatic_compaction_enabled() and not self._compaction_task:
+                    self._live_detach_pending = True
                     self._arm_idle_compaction()
                 await self._line(writer, {"ok": True})
             elif request.get("operation") == "stop_after_settled":
