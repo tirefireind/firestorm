@@ -471,7 +471,7 @@ def _evaluate_entry(
     *,
     current: bool,
     deployments: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], set[int]]:
+) -> tuple[list[dict[str, Any]], set[int], sl.Module]:
     applied: list[list[dict[str, Any]]] = []
     selected: set[int] = set()
 
@@ -496,7 +496,7 @@ def _evaluate_entry(
         raise StormfileError(f"{entry.name} applies nothing: end it with apply([flowset(...)])")
     for deployment in applied[0]:
         _validate_references(deployment, loader, current=current)
-    return applied[0], selected
+    return applied[0], selected, module
 
 
 def evaluate(
@@ -541,18 +541,24 @@ def evaluate_frozen(
     entries: tuple[str, ...],
     sources: Mapping[str, str],
     current_repo: dict[str, Any] | None,
+    *,
+    export_modules: dict[str, sl.FrozenModule] | None = None,
 ) -> Evaluation:
-    """Re-run current authoring against explicit, digest-verified inputs, without checkout access."""
+    """Re-run current authoring, optionally capturing evaluated modules for export analysis."""
     if not entries or len(set(entries)) != len(entries):
         raise StormfileError("invalid authoring entrypoints; rebuild the bundle")
-    return _evaluate_sources(
+    evaluation = _evaluate_sources(
         entries,
         sources.__getitem__,
         sources.__getitem__,
         directory=Path("."),
         current_repo=current_repo,
         prelude=PRELUDE,
+        export_modules=export_modules,
     )
+    if evaluation.validation_modules != sources:
+        raise StormfileError("frozen modules must match the evaluated authoring closure")
+    return evaluation
 
 
 def _evaluate_sources(
@@ -563,6 +569,7 @@ def _evaluate_sources(
     directory: Path,
     current_repo: dict[str, Any] | None,
     prelude: str,
+    export_modules: dict[str, sl.FrozenModule] | None = None,
 ) -> Evaluation:
     modules: dict[str, str] = {}
     frozen: dict[str, Any] = {}
@@ -612,9 +619,11 @@ def _evaluate_sources(
     try:
         for label in entries:
             entry, text = Path(label), read_entry(label)
-            applied, chosen = _evaluate_entry(
+            applied, chosen, module = _evaluate_entry(
                 entry, text, loader, make_module, current=current, deployments=deployments
             )
+            if export_modules is not None:
+                export_modules[label] = module.freeze()
             selected.update(chosen)
             for deployment in applied:
                 names = [("flowset", deployment["name"])] + [
@@ -639,6 +648,8 @@ def _evaluate_sources(
                 deployment_index += 1
     except sl.StarlarkError as exc:
         raise StormfileError(str(exc)) from exc
+    if export_modules is not None:
+        export_modules.update(frozen)
     return Evaluation(
         deployments=applied_deployments,
         modules=pinned_modules,
