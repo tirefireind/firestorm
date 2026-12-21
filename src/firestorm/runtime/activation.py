@@ -23,7 +23,7 @@ from firestorm.runtime.paths import driver_directory, valid_pi_session_id, worke
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
 from firestorm.runtime.suspension import resume_activation, suspend_activation
 from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
-from firestorm.runtime.worker_checks import check_packet, default_ship_when_green_packet
+from firestorm.runtime.worker_checks import resolve_worker_checks, validate_test_policy
 
 ORPHAN_STOP_GRACE_SECONDS = 15
 PI_EXTENSION = Path(__file__).resolve().parents[3] / "pi" / "src" / "index.ts"
@@ -459,18 +459,27 @@ class ActivationManager:
         if guard_json is not None:
             validate_command_guard(json.loads(guard_json))
             command.extend(["--command-guard", guard_json])
-        if ship_when_green:
-            if not profile.allows("worker_checks"):
-                raise ValueError("only an implementer is governed to ship when green")
-            checks_json = checks_json or default_ship_when_green_packet()
+        worker_checks_allowed = profile.allows("worker_checks")
+        checks_json = resolve_worker_checks(
+            # The launcher historically defaults an empty packet when shipping when green.
+            (checks_json or None) if ship_when_green else checks_json,
+            allowed=worker_checks_allowed,
+            ship_when_green=ship_when_green,
+            ship_grant_error="only an implementer is governed to ship when green",
+            packet_grant_error="worker checks require a mender",
+        )
         if checks_json is not None:
-            if not profile.allows("worker_checks"):
-                raise ValueError("worker checks require a mender")
-            check_packet(json.loads(checks_json))
             command.extend(["--worker-checks", checks_json])
+        validate_test_policy(
+            test_policy,
+            test_base,
+            test_target,
+            allowed=worker_checks_allowed,
+            strict=False,
+            invalid_policy_error="a test policy requires a mender and its pinned Git base",
+        )
         if test_policy is not None:
-            if not profile.allows("worker_checks") or test_base is None:
-                raise ValueError("a test policy requires a mender and its pinned Git base")
+            assert test_base is not None  # Validated together with test_policy above.
             command.extend(["--test-policy", test_policy, "--test-base", test_base])
             if test_target is not None:
                 command.extend(["--test-target", test_target])
