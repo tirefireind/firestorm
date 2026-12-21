@@ -71,21 +71,20 @@ WITH project_jobs AS (
     SELECT c.job_id FROM conversation AS c LEFT JOIN job AS j ON j.id = c.job_id
     WHERE c.project = :project AND j.project IS NULL
 ), sessions AS NOT MATERIALIZED (
-    SELECT
-        id, job_id, session_class, task_ref, tasking, started_at, ended_at,
-        CASE
-            WHEN session_class = 'critic' THEN 'review'
-            WHEN session_class IN ('rebaser', 'resolver') OR task_ref LIKE 'rebase:%' OR task_ref LIKE 'trusted-refresh:%'
-                THEN 'rebase'
-            WHEN session_class IN ('mender', 'finisher', 'implementer') THEN 'mend'
-            WHEN session_class IN ('watchdog', 'search') THEN 'watchdog'
-            ELSE session_class
-        END AS actor
+    SELECT id, job_id, session_class, task_ref, tasking, started_at, ended_at,
+           -- Interpret the installed display projection here so node filtering
+           -- stays inside each indexed top-N arm. Keep precedence in sync with session_actor_node.
+           json_array(session_class, 'actor:' || COALESCE(
+               (SELECT value FROM json_each(:presentation, '$.fixed_actors') WHERE key = session_class),
+               (SELECT value FROM json_each(:presentation, '$.task_actors')
+                WHERE instr(lower(task_ref), key) = 1 ORDER BY id LIMIT 1),
+               (SELECT value FROM json_each(:presentation, '$.class_actors') WHERE key = session_class),
+               session_class
+           )) AS nodes
     FROM agent_session
     WHERE (:job_id IS NULL OR job_id = :job_id)
 ), scoped_sessions AS NOT MATERIALIZED (
-    SELECT *, json_array(session_class, 'actor:' || actor) AS nodes
-    FROM sessions
+    SELECT * FROM sessions
     WHERE (:jobs IS NULL OR job_id IN (SELECT value FROM json_each(:jobs)))
     AND (:project IS NULL OR job_id IN (SELECT id FROM project_jobs))
 ), scoped_events AS NOT MATERIALIZED (
@@ -101,7 +100,7 @@ WITH project_jobs AS (
         e.job_id, CASE WHEN e.kind IN ('message_end', 'rpc_error', 'pi_process_exited') THEN 'error' ELSE 'lifecycle' END AS kind,
         CASE WHEN e.kind = 'message_end' THEN 'model_error' ELSE e.kind END AS source,
         CASE WHEN e.kind = 'message_end' THEN 'Model error' ELSE replace(e.kind, '_', ' ') END || ' · ' || s.tasking AS summary,
-        s.id AS session_id, NULL AS pr, 0 AS noop, json_array(s.session_class, 'actor:' || s.actor) AS nodes,
+        s.id AS session_id, NULL AS pr, 0 AS noop, s.nodes,
         json_object('event_seq', e.seq, 'role', s.session_class, 'assignment', s.task_ref,
                     'return_code', json_extract(e.body, '$.return_code'),
                     'message', substr(COALESCE(json_extract(e.body, '$.message.errorMessage'), json_extract(e.body, '$.error')), 1, 600)) AS detail

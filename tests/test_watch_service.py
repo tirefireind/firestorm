@@ -31,6 +31,7 @@ from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, r
 from firestorm.bundles.stormfile import DEFS
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
+from firestorm.plugins.agent import FEED_SESSION_PRESENTATION
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError, Fetched, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager
@@ -3744,7 +3745,14 @@ def route(facts):
         assert reopened.q.repair_attempts(repo=repo, pr_number=pr.number).attempts == budget
         assert circuit_events(reopened) == [event]
         feed = reopened.q.feed_web_events(
-            project="o/r", job_id=owner, jobs=None, node=None, kind="lifecycle", limit=10, since=None
+            project="o/r",
+            job_id=owner,
+            jobs=None,
+            node=None,
+            kind="lifecycle",
+            limit=10,
+            since=None,
+            presentation=FEED_SESSION_PRESENTATION,
         )
         [visible] = [row for row in feed if row.source == "review_repair_circuit_open"]
         assert visible.pr == pr.number and json.loads(visible.detail) == event
