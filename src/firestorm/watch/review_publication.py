@@ -22,6 +22,8 @@ PUBLICATION = "review_publication"
 # Shared contract between publication execution and both critic persistence paths.
 FINISH_STATES = frozenset({"held", "stale", "dry_run", "no_verdict", "withheld", "failed", "publication_unresolved"})
 CRITIC_SETTLEMENT_STATES = FINISH_STATES | {"posted", "duplicate_finding"}
+# These settlements leave a director turn without a confirmed Forgejo review.
+OWNER_ATTENTION_STATES = frozenset({"no_verdict", "publication_unresolved"})
 _REFERENCE = {"kind": "function", "name": PUBLICATION, "label": f"{REPOSITORY_DEFS_LABEL}:review_publication_v1.star"}
 _COMPAT_DIGEST = "sha256:98999101a344b03bd5a96b2661af1f9f739b343521247768effce739e550a796"
 

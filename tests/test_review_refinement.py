@@ -202,7 +202,7 @@ def _bridge(store, driver_path, dispatch, bundle, targets, checkout, base, head)
     store.register_bundle_job(JOB, "Review", "forgejo:o/r", project="o/r", forge="https://forge")
     emitted = []
 
-    def activate(activation_id="critic", target="review", *, old=False, merge_base=base):
+    def activate(activation_id="critic", target="review", *, old=False, merge_base=base, future=None):
         store.register_activation(
             activation_id=activation_id, job_id=JOB, role="critic", task_ref=f"pr:7@{head}", tasking="Review #7"
         )
@@ -222,6 +222,7 @@ def _bridge(store, driver_path, dispatch, bundle, targets, checkout, base, head)
             persona_revision=0,
             actor={"manifest_id": bundle.manifest_id, **refinement_pin(settings, checkout, checkout)},
             prompt="Review",
+            future=future,
         )
 
     def agent_session(request, activation_id, operation):
@@ -375,11 +376,12 @@ def test_intake_accepts_normally_without_eligible_refinement(bridge, reason, cap
     bridge.activate(
         target={"off": "off", "broken_policy": "broken"}.get(reason, "review"),
         old=reason == "old_bundle",
+        future=("run", "lens", "pinned") if reason == "structured" else None,
         **({"merge_base": "f" * 40} if reason == "invalid_coverage" else {}),
     )
     fields = {"report": {"schema_version": 1, "findings": []}} if reason == "structured" else {}
     status, verdict = bridge.submit(
-        "one", verdict="no_verdict" if reason == "no_verdict" else "request_changes", **fields
+        "one", verdict="no_verdict" if reason in {"structured", "no_verdict"} else "request_changes", **fields
     )
     assert status == 200 and "refinement" not in verdict
     assert bridge.store.pr_review_for_activation("critic") is not None

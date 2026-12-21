@@ -451,7 +451,8 @@ SELECT
     c.id,
     c.session_id,
     c.job_id,
-    c.revision
+    c.revision,
+    c.title
 FROM consultation AS c INNER JOIN notification AS n ON c.id = n.consultation_id AND c.revision = n.revision
 WHERE
     c.state = 'awaiting_owner' AND n.recipient = 'owner' AND n.channel = 'in_app' AND n.created_at <= :cutoff

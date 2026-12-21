@@ -402,7 +402,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Submit pull request review",
 		description: fragmentReview
 			? "Submit a v2 observation report for the assigned pull request head."
-			: "Submit the result for the assigned pull request head. Supply report for a structured reviewer assignment, or verdict, body, summary and checks for a standalone verdict.",
+			: "Submit the result for the assigned pull request head. For a panel assignment supply report (never approve or request_changes as the outer verdict). For a standalone assignment supply verdict, body, summary and checks, without report.",
 		promptSnippet: fragmentReview
 			? "Submit a v2 observation report for the assigned head; stop when recorded"
 			: "Submit a report or verdict for the assigned head; stop when recorded, or follow any requested refinement and resubmit",
@@ -501,7 +501,7 @@ export default function (pi: ExtensionAPI) {
 			return {
 				content: [{ type: "text", text: params.report
 					? `Report recorded as ${result.command_id} for the workflow.`
-					: `Verdict ${result.verdict} recorded as ${result.command_id}. Firestorm posts it; this review is finished.` }],
+					: `Verdict ${result.verdict} recorded as ${result.command_id}. Firestorm handles publication; this review is finished.` }],
 				details: result,
 			};
 		},

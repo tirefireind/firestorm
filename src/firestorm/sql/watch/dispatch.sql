@@ -463,9 +463,23 @@ SELECT * FROM mend_observation
 WHERE watch_id = :watch_id
 ORDER BY span;
 
+-- name: mend-observation-turn?
+SELECT turn FROM mend_observation
+WHERE watch_id = :watch_id AND span = :span;
+
+-- name: mend-draft-parks
+SELECT span, draft_pr FROM mend_observation
+WHERE watch_id = :watch_id AND draft_pr IS NOT NULL;
+
 -- name: insert-mend-observation!
-INSERT INTO mend_observation (watch_id, span, label, open_sha, turn, reason, since, observed_at)
-VALUES (:watch_id, :span, :label, :open_sha, :turn, :reason, :since, :observed_at);
+INSERT INTO mend_observation (watch_id, span, label, open_sha, turn, reason, since, observed_at, draft_pr)
+VALUES (:watch_id, :span, :label, :open_sha, :turn, :reason, :since, :observed_at, :draft_pr);
+
+-- name: park-mend-observation-for-draft!
+UPDATE mend_observation
+SET draft_pr = :pr, reason = :reason, observed_at = :at,
+    since = CASE WHEN turn = 'director' THEN since ELSE :at END, turn = 'director'
+WHERE watch_id = :watch_id AND span = :span;
 
 -- name: clear-ticket-observations!
 DELETE FROM ticket_observation
@@ -2888,3 +2902,7 @@ DELETE FROM embedding_cache WHERE (embedding_space, text_sha256) IN (
     ORDER BY last_used_at, embedding_space, text_sha256
     LIMIT max(0, (SELECT count(*) FROM embedding_cache) - :max_entries)
 );
+
+-- name: migration_0060_mend_observation_draft#
+-- A live pull refused a follow-up that would acquire a visible hold.
+ALTER TABLE mend_observation ADD COLUMN draft_pr INTEGER;

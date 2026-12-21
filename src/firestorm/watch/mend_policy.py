@@ -93,6 +93,7 @@ class RepairPull:
     ci_logs: bool = False
     ci: TriageResult | None = None
     ci_rerun: bool = False
+    wip: bool = False
 
 
 @dataclass(frozen=True)

@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, TypeVar
@@ -39,7 +39,7 @@ from starlette.routing import WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from firestorm import project_home, session_files, session_transcript
+from firestorm import project_home, session_files, session_transcript, storms
 from firestorm.activity import activity_for_event, display_activity, sidebar_activity
 from firestorm.archive import archived_work
 from firestorm.bundles import editing, params
@@ -870,12 +870,13 @@ class Runtime:
 
     def expire_owner_questions(self, *, now: datetime | None = None) -> int:
         """Retire overdue owner questions subject to the timeout, including ones already read."""
-        cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=self.owner_question_ttl)
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = now - timedelta(seconds=self.owner_question_ttl)
         questions = [
             asdict(row)
             for row in self.store.q.overdue_owner_questions(cutoff=cutoff.strftime("%Y-%m-%d %H:%M:%S")).fetchall()
         ]
-        expired = 0
+        expired, queued_wake = 0, False
         with self.store.db:
             for question in questions:
                 state = advance_consultation("awaiting_owner", "timeout")
@@ -894,8 +895,29 @@ class Runtime:
                 self.store.q.record_consultation_event(
                     job_id=question["job_id"], session_id=question["session_id"], body=json.dumps(event)
                 )
-                self.store.q.resume_job_from_owner(job_id=question["job_id"])
+                job_id, session_id = question["job_id"], question["session_id"]
+                session = self.store.session(session_id)
+                if (
+                    session
+                    and session["task_ref"] == f"goal:{job_id}"
+                    and self.store.job(job_id)["state"] not in {storms.ARCHIVED, storms.DONE, storms.STOPPED}
+                ):
+                    # Reuse the durable wake outbox so the notice follows a replaced head.
+                    key = f"consultation-expired:{question['id']}:{question['revision']}"
+                    self.store.q.insert_agent_wake(
+                        id=key,
+                        job_id=job_id,
+                        conversation_id=None,
+                        session_id=session_id,
+                        wake_key=key,
+                        wake_at=now.isoformat(),
+                        reason=f"Consultation {question['id']} ({question['title']}) expired without an owner response.",
+                    )
+                    queued_wake = True
+                self.store.q.resume_job_from_owner(job_id=job_id)
                 expired += 1
+        if queued_wake:
+            wake_dispatcher(self.driver_path.parent if self.driver_path else None)
         return expired
 
     async def sweep_owner_questions(self) -> None:
@@ -1602,7 +1624,6 @@ async def revise_bundle_capacity(request: Request) -> JSONResponse:
 
 async def storm_lifecycle(request: Request) -> JSONResponse:
     """The director plays, pauses, stops or archives a storm from the console: any storm, not only a campaign."""
-    from firestorm import storms  # noqa: PLC0415
 
     job_id = request.path_params["job_id"]
     if not runtime.store.job(job_id) or runtime.store.conversation_for_job(job_id):
@@ -1986,7 +2007,6 @@ async def projects_api(request: Request) -> JSONResponse:
 
 async def jobs_view(_: Request) -> HTMLResponse:
     """Every job in one list, and the packaged workflows that could become one."""
-    from firestorm import storms  # noqa: PLC0415
 
     jobs = []
     for row in runtime.store.jobs():

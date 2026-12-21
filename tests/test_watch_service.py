@@ -6104,6 +6104,122 @@ def test_requested_verdict_wakes_an_assigned_prime_only_when_it_needs_attention(
     assert bool(event.ambient) is ambient
 
 
+@pytest.mark.parametrize("verdict", ["no_verdict", "approve"])
+def test_unsolicited_director_handoff_wakes_the_pr_owner_once(tmp_path: Path, monkeypatch, verdict: str) -> None:
+    rig = Rig(tmp_path, [pull(12, author="claude")])
+    commands.create_supervisor(
+        rig.web,
+        name="owner",
+        title="Owner",
+        goal="Own the change",
+        project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+    )
+    records = Records(rig.dispatch.watches)
+    records.add_branch("sv-owner", rig.forgejo.pulls[12].head_ref, "trunk", TRUNK, NOW)
+    [critic] = rig.tick()["sweep"]["dispatched"]
+    attempts = []
+
+    def lost_post(number, **kwargs):
+        attempts.append(number)
+        raise ForgejoError("proxy did not forward POST", status=503)
+
+    monkeypatch.setattr(rig.forgejo, "post_review", lost_post)
+    summary = "Required evidence is missing." if verdict == "no_verdict" else "Reviewed and approved."
+    rig.submit(critic, verdict=verdict, summary=summary)
+    for seconds in (10, 70, 130, 1000, 1400):
+        rig.tick(seconds)
+    assert rig.turns()[12][0] == "director"
+    assert attempts == ([12] if verdict == "approve" else [])
+    [event] = records.wake_events("sv-owner")
+    assert "Review of #12" in event.text and summary in event.text and not event.ambient
+    if verdict == "approve":
+        assert rig.cases()[critic]["state"] == "publication_unresolved"
+        assert "Forgejo review write could not be confirmed" in event.text
+        assert "Firestorm did not repost" in event.text
+
+
+@pytest.mark.parametrize("verdict", ["request_changes", "approve"])
+def test_review_convergence_handoff_wakes_owner_but_approval_is_quiet(tmp_path: Path, verdict: str) -> None:
+    pr = pull(12, author="claude")
+    rig = Rig(tmp_path, [pr], every_seconds=30, verdict={"max_change_requests": 1})
+    commands.create_supervisor(
+        rig.web,
+        name="owner",
+        title="Owner",
+        goal="Own the change",
+        project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+    )
+    records = Records(rig.dispatch.watches)
+    records.add_branch("sv-owner", pr.head_ref, "trunk", TRUNK, NOW)
+    [activation] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(activation, verdict=verdict)
+    rig.tick(10)
+    rig.tick(40)
+    assert records.wake_events("sv-owner") == []
+
+    if verdict == "request_changes":
+        assert rig.turns()[12] == ("author", "changes requested at head")
+        head = "f" * 40
+        rig.forgejo.pulls[12] = replace(pr, head_sha=head)
+        assert rig.tick(80)["sweep"]["dispatched"] == []
+        reason = "diverged: 1 change requests without convergence"
+        assert rig.turns()[12] == ("director", reason)
+        assert not rig.dispatch.watches.q.latest_review_case_at_head(watch_id="cl-review", pr=12, head_sha=head)
+        [event] = records.wake_events("sv-owner")
+        assert not event.ambient and f"Review of #12 at {head[:10]} needs owner attention: {reason}" in event.text
+        expected = [event]
+    else:
+        assert rig.turns()[12] == ("director", "approved at head")
+        expected = []
+
+    rig.service = rig.make_service("cl-review")
+    for seconds in (120, 300, 1200):
+        assert rig.tick(seconds)["sweep"]["dispatched"] == []
+        assert records.wake_events("sv-owner") == expected
+
+
+def test_exhausting_critic_retries_wakes_the_pr_owner_once(tmp_path: Path) -> None:
+    pr = pull(12, author="claude")
+    rig = Rig(tmp_path, [pr], every_seconds=30, retry={"attempts": 2, "after_seconds": 60})
+    commands.create_supervisor(
+        rig.web,
+        name="owner",
+        title="Owner",
+        goal="Own the change",
+        project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+    )
+    records = Records(rig.dispatch.watches)
+    records.add_branch("sv-owner", pr.head_ref, "trunk", TRUNK, NOW)
+    [critic] = rig.tick()["sweep"]["dispatched"]
+    for sequence in range(1, 4):
+        settle(rig, critic, sequence)
+        first = rig.tick(sequence * 10)
+    assert first["collected"][0]["state"] == "failed"
+    assert rig.turns()[12][0] == "reviewer"
+    assert records.wake_events("sv-owner") == []
+
+    [retry] = rig.tick(90)["sweep"]["dispatched"]
+    assert retry != critic
+    for sequence in range(1, 4):
+        settle(rig, retry, sequence)
+        second = rig.tick(90 + sequence * 10)
+    assert second["collected"][0]["state"] == "failed"
+    assert second["sweep"]["dispatched"] == []
+    assert rig.turns()[12] == ("director", "review failed 2 times: settled 3 times without submitting a verdict")
+
+    [event] = records.wake_events("sv-owner")
+    assert not event.ambient
+    assert f"Review of #12 at {pr.head_sha[:10]} needs owner attention" in event.text
+    assert "review failed 2 times: settled 3 times without submitting a verdict" in event.text
+
+    rig.service = rig.make_service("cl-review")  # The observation survives a dispatcher restart.
+    for seconds in (180, 300, 1200):
+        assert rig.tick(seconds)["sweep"]["dispatched"] == []
+    assert rig.forgejo.pulls[12] == pr
+    assert rig.forgejo.posted == []
+    assert records.wake_events("sv-owner") == [event]
+
+
 def test_director_directives_combines_current_storm_chat_and_applied_owner_options(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [])
     commands.create_supervisor(
