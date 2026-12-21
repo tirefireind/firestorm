@@ -12,8 +12,11 @@ from typing import Any
 
 from firestorm.bundles.binding import review_turn_slot
 from firestorm.bundles.execution import PinnedRules
+from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR
 from firestorm.bundles.repair import _HANDOFFS as REPAIR_HANDOFFS  # same phase ceilings as RepairPolicy
-from firestorm.bundles.rule_graph import Handoff, RuleGraph
+from firestorm.bundles.rule_graph import Reachability, RuleGraph
+from firestorm.bundles.runtime import pack_records
+from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, review_roster
 from firestorm.watch.review_reactor import REACTOR_ACTIONS, reactor_effect
 from firestorm.watch.review_sweep import ORDER, SELECT, SWEEP_HANDOFFS
 
@@ -28,7 +31,7 @@ class Invocation:
     handoffs: Mapping[str, str] = field(default_factory=dict)
     required: tuple[str, str] | None = None
 
-    def check(self, graph: RuleGraph) -> frozenset[Handoff]:
+    def check(self, graph: RuleGraph) -> Reachability:
         try:
             reach = graph.invocation(
                 self.entry,
@@ -43,7 +46,7 @@ class Invocation:
                     )
         except ValueError as exc:
             raise ValueError(f"{self.phase or self.entry}: {exc}") from exc
-        return reach.handoffs
+        return reach
 
 
 # Plain calls through PinnedRules.policy (except refinement, which calls the graph directly).
@@ -155,6 +158,30 @@ def _repair_calls(graph: RuleGraph, slot: str) -> tuple[tuple[str, ...], list[In
     ]
 
 
+def _check_workflow(target: Mapping[str, Any], graph: RuleGraph) -> None:
+    # A scalar override can replace a falsey default with a non-record at bind time.
+    # Overrides of fields *inside* the roster (e.g. a reviewer's model) are unaffected.
+    if any(binding["path"] == [REVIEW_ROSTER_ATTR] for binding in target.get("param_bindings", ())):
+        raise ValueError(f"{REVIEW_ROSTER_ATTR} cannot be a scalar tunable")
+    _, records = pack_records([review_roster(target["attr"])])
+    if [0] not in records:
+        raise ValueError(f"{REVIEW_ROSTER_ATTR} must resolve to a struct for the review workflow roster")
+    graph.check_inputs("string", "dict", "struct", "dict")
+
+    calls = {
+        OFFER_PHASE: Invocation(graph.entry, "list", OFFER_PHASE, {"spawn_actor": "spawn_actor"}),
+        AGGREGATE_PHASE: Invocation(graph.entry, "dict", AGGREGATE_PHASE, {"post": "post"}, required=("post", "post")),
+    }
+    reaches = {phase: call.check(graph) for phase, call in calls.items()}
+    for node in sorted(graph.analysis.states):
+        phases = {phase for phase, reach in reaches.items() if node in reach.states}
+        if not phases:
+            raise ValueError(f"{node}: no review workflow host invocation")
+        # Check labels as well as nodes: an extra phase may alias an invoked node.
+        if unused := graph.selector_cases(node) - phases:
+            raise ValueError(f"{node}: no review workflow host invocation for {min(unused)!r}")
+
+
 def check_review_slot(
     target: Mapping[str, Any],
     path: tuple[str | int, ...],
@@ -196,12 +223,9 @@ def check_review_slot(
             )
             for phase, actions in REACTOR_ACTIONS.items()
         ]
-    elif path == ("attr", "workflow"):
-        inputs = ("string", "dict", "struct", "dict")
-        calls = [
-            Invocation(graph.entry, "list", "offer", {"spawn_actor": "spawn_actor"}),
-            Invocation(graph.entry, "dict", "aggregate", {"post": "post"}, required=("post", "post")),
-        ]
+    elif path in {("attr", "workflow"), ("implementation",)}:
+        _check_workflow(target, graph)
+        return
     elif path == ("attr", "review_publication"):
         inputs = ("string", "dict")
         calls = [
@@ -214,7 +238,7 @@ def check_review_slot(
         return
     if inputs is not None:
         graph.check_inputs(*inputs)
-    invoked = set().union(*(call.check(graph) for call in calls))
+    invoked = set().union(*(call.check(graph).handoffs for call in calls))
     if unused := graph.analysis.handoffs - invoked:
         handoff = min(unused)
         raise ValueError(f"{handoff.source}.{handoff.action} has no review host invocation")

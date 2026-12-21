@@ -52,6 +52,7 @@ from firestorm.plugins.saved import target_binding
 TEMPLATES = files("firestorm").joinpath("templates")
 _JINJA = jinja2.Environment(autoescape=False)
 _DEPLOYMENTS_KEY = "flowsets"  # Part of the digest-bearing manifest format.
+REVIEW_ROSTER_ATTR = "workflow_options"  # Persisted attribute of review targets.
 
 
 class BundleError(ValueError):
@@ -496,7 +497,7 @@ def _contract_problems(flow: Mapping[str, Any], layers: Mapping[str, str]) -> li
             if key in HOST_ONLY_ENV or (isinstance(secret, str) and secret in host_secrets):
                 problems.append(f"{flow['name']}: {value['name']}'s {key} would forward host-only credentials")
     if protocol := flow["attr"].get("report_protocol"):
-        contracts.append(("workflow_options.reviewers.actor", "review report protocol", protocol))
+        contracts.append((f"{REVIEW_ROSTER_ATTR}.reviewers.actor", "review report protocol", protocol))
     for name, actor, template in contracts:
         if "adapter" not in flow and "." in name and name not in inputs:
             # Legacy bundles stored reviewer dictionaries without their contract.
