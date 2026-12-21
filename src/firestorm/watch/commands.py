@@ -51,6 +51,8 @@ from firestorm.plugins.agent import (
     coordinator_launch_defaults,
     session_allows,
 )
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
+from firestorm.plugins.saved import attachment_ref
 from firestorm.runtime.attachments import attachment_refs
 from firestorm.runtime.paths import control_cwd, driver_directory, session_files
 from firestorm.runtime.runner_client import DriverClient
@@ -60,7 +62,6 @@ from firestorm.watch.config import (
     DIRECTOR_MCP_OWNER,
     MAX_GOAL,
     MAX_SUPERVISOR_TITLE,
-    MINIONS,
     SUPERVISE,
     WatchConfig,
     validate_source,
@@ -241,48 +242,6 @@ def pr_repair_publisher_settings(
 
 
 @dataclass(frozen=True)
-class AttachmentCapability:
-    rule: str
-    action: str
-    takes: tuple[str, ...]
-    may: tuple[str, ...]
-    does: str
-    attached_message: str
-
-
-#: Built-in names in catalog and lookup order. MINIONS defines which kinds are saved as attachments;
-#: the other capability (review) is always available.
-ATTACHMENT_CAPABILITIES: dict[str, AttachmentCapability] = {
-    "mend": AttachmentCapability(
-        rule="mend_minion",
-        action="spawn_task",
-        takes=("title", "brief", "base"),
-        may=("pr", "item", "rows", "allow_new_tests"),
-        does="an implementer does one task of your goal and opens one pull request, or finishes pr; "
-        "Firestorm follows its pull request up through review, CI and conflicts",
-        attached_message="spawn_task and invoke_minion mend now start implementers",
-    ),
-    "rebase": AttachmentCapability(
-        rule="rebase_minion",
-        action="rebase_pull",
-        takes=("pr",),
-        may=(),
-        does="rebases an assigned pull request with Git and the ledger rules, then Terra",
-        attached_message="rebase_pull and invoke_minion rebase now rebase your pull requests, and a conflict "
-        "starts a rebase on its own",
-    ),
-    "review": AttachmentCapability(
-        rule="review_minion",
-        action="request_review",
-        takes=("pr",),
-        may=("note",),
-        does="the review watch for your repository reviews a pull request now, first among reviews",
-        attached_message="it serves every prime: invoke_minion review asks it to review a pull request now",
-    ),
-}
-
-
-@dataclass(frozen=True)
 class _AttachmentTarget:
     name: str
     kind: str
@@ -291,7 +250,7 @@ class _AttachmentTarget:
 
 def _attachment_targets(instance_root: Path | None) -> list[_AttachmentTarget]:
     """Built-in names win; applied targets follow in pointer and declaration order."""
-    found = [_AttachmentTarget(kind, kind) for kind in ATTACHMENT_CAPABILITIES]
+    found = [_AttachmentTarget(kind, kind) for kind in ATTACHMENT_POLICY.capabilities]
     if instance_root is not None:
         from firestorm.bundles.editing import _active, bundle  # noqa: PLC0415 -- bundles are optional here
 
@@ -300,7 +259,7 @@ def _attachment_targets(instance_root: Path | None) -> list[_AttachmentTarget]:
                 found.extend(
                     _AttachmentTarget(target["name"], kind, name)
                     for target in deployment.targets
-                    if (kind := adapter(target)) is not None and kind in ATTACHMENT_CAPABILITIES
+                    if (kind := adapter(target)) is not None and kind in ATTACHMENT_POLICY.capabilities
                 )
     return found
 
@@ -310,11 +269,11 @@ def minion_catalog(store: Any, job_id: str, instance_root: Path | None = None) -
     attached = job_settings(store, job_id).minions
     entries = []
     for target in _attachment_targets(instance_root):
-        spec = ATTACHMENT_CAPABILITIES[target.kind]
+        spec = ATTACHMENT_POLICY.capabilities[target.kind]
         entry: dict[str, Any] = {"name": target.name, "rule": spec.rule}
         if target.deployment is not None:
             entry.update(kind=target.kind, flowset=target.deployment)
-        entry.update(attached=target.kind not in MINIONS or target.kind in attached, does=spec.does)
+        entry.update(attached=not spec.saved or target.kind in attached, does=spec.does)
         if target.deployment is None:
             entry["invoke"] = {"action": spec.action, "takes": list(spec.takes), "may": list(spec.may)}
         entries.append(entry)
@@ -342,9 +301,9 @@ def attach_minion(
     if config.interactive:
         raise ValueError("an interactive implementer has no minions")
     attached = list(config.minions)
-    if kind not in MINIONS or kind in attached:
+    if not ATTACHMENT_POLICY.capabilities[kind].saved or kind in attached:
         return kind, attached
-    attached = [minion for minion in MINIONS if minion in attached or minion == kind]
+    attached = [key for key in ATTACHMENT_POLICY.saved if key in attached or key == kind]
     if row := store.storm_configuration(job_id):
         store.revise_storm_configuration(
             job_id, expected_revision=row["revision"], options={**row["options"], "minions": attached}, note=note
@@ -382,7 +341,7 @@ def _attachment_command(store: Any, job_id: str, action: str, payload: dict[str,
         _attachment_kind(payload["minion"])
     elif action == "invoke_minion":
         kind = _attachment_kind(payload["minion"])
-        spec = ATTACHMENT_CAPABILITIES[kind]
+        spec = ATTACHMENT_POLICY.capabilities[kind]
         item = {key: value for key, value in payload.items() if key != "minion"}
         if set(spec.takes) - set(item) or set(item) - set(spec.takes) - set(spec.may):
             raise ValueError(
@@ -390,10 +349,15 @@ def _attachment_command(store: Any, job_id: str, action: str, payload: dict[str,
                 + (f", and optionally {', '.join(spec.may)}" if spec.may else "")
             )
         action, payload = spec.action, _checked(spec.action, item)
-    needs = next((kind for kind in MINIONS if ATTACHMENT_CAPABILITIES[kind].action == action), None)
-    if needs and needs not in job_settings(store, job_id).minions:
-        raise ValueError(f"no {needs} minion is attached to {job_id}; attach_minion {needs} first")
+    if action in ATTACHMENT_POLICY.action_requirements:
+        require_attachment(action, job_settings(store, job_id))
     return action, payload
+
+
+def require_attachment(action: str, config: WatchConfig) -> None:
+    """Enforce the installed attachment prerequisite without conferring any other authority."""
+    if (need := ATTACHMENT_POLICY.action_requirements.get(action)) and need not in config.minions:
+        raise ValueError(f"no {need} minion is attached to {config.id}; attach_minion {need} first")
 
 
 def _reserve_assignment(store: Any, dispatch_path: Path | None, job_id: str, bucket: str) -> None:
@@ -806,9 +770,9 @@ def create_supervisor(
                 f"no storm template is applied for {repo_spec['repo']}; add a Stormfile or name a global storm template"
             )
         if policy.kind == "storm" and job_id in found.target["attr"].get("catch_up_jobs", []):
-            if not found.target["attr"].get("rebase_ref"):
+            if not attachment_ref(found.target, "rebase"):
                 raise ValueError("topic catch-up needs a rebase minion on the prime template")
-            minions = ["mend", "rebase"]
+            minions = list(ATTACHMENT_POLICY.gates["topic_catch_up"])
     elif template is not None:
         raise ValueError("the named prime template is not applied to this repository")
     options = _supervisor_options(

@@ -15,6 +15,7 @@ from firestorm import storms
 from firestorm.bundles.binding import applied_chart, review_turn_slot, target_scope
 from firestorm.bundles.repair import pinned_bundle
 from firestorm.bundles.runtime import RuleError
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest, Review
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.statechart import StateChart
@@ -188,7 +189,11 @@ class ReplayObservations:
             authors.add(settings.login)
             if settings.kind == SUPERVISE:
                 branches.update(row.branch for row in self.cases.q.dispatch_branches(watch_id=job["id"]))
-                if settings.rebase and "mend" in settings.minions and job["state"] not in (*storms.HELD, storms.DONE):
+                if (
+                    settings.rebase
+                    and ATTACHMENT_POLICY.allows("managed_pull", settings.minions)
+                    and job["state"] not in (*storms.HELD, storms.DONE)
+                ):
                     restacks.append(settings)
         branches.discard(self.config.trusted_ref)
         return authors, branches, restacks

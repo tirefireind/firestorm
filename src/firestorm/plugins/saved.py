@@ -23,6 +23,7 @@ _DATA = json.loads(files("firestorm_starlark").joinpath("host/saved_bindings.jso
 # Immutable IDs used by the command queue and saved allocation limits, not session classes.
 ASSIGNMENT_ACTION_IDS = tuple(_DATA["assignment_wire"]["actions"])
 ASSIGNMENT_BUCKET_KEYS = tuple(_DATA["assignment_wire"]["buckets"])
+ATTACHMENT_ACTION_IDS = MappingProxyType(_DATA["attachment_wire"])
 # The one actor class addressed by the historical audit rule's binding.
 (EFFICACY_AUDIT_BINDING_CLASS,) = _DATA["rules"][_DATA["efficacy_audit_rule"]]["roles"]
 # Ordered display links, not the invocation's optional attachment selectors or the full graph edges.
@@ -66,6 +67,19 @@ def adapter(target: Mapping[str, Any]) -> str | None:
 def target_binding(target: Mapping[str, Any], *, infer: bool = True) -> SavedTarget:
     selector = adapter(target) if infer else target.get("adapter")
     return _TARGETS.get(selector, SavedTarget())
+
+
+def attachment_fields(target: Mapping[str, Any]) -> dict[str, str]:
+    """Pins may declare extra selectors, but the host's established slots keep their meaning."""
+    return {**target.get("attachments", {}), **target_binding(target).attachments}
+
+
+def attachment_ref(target: Mapping[str, Any], capability: str) -> str | None:
+    """Read a host-recognized attachment slot from the (possibly masked) target."""
+    for field_name, key in target_binding(target).attachments.items():
+        if key == capability:
+            return (target["attr"].get(field_name) or {}).get("ref")
+    return None
 
 
 def actor_paths(target: Mapping[str, Any]) -> Mapping[str, list[str]]:

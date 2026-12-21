@@ -24,6 +24,7 @@ from typing import Any, Mapping
 
 from firestorm.chat_models import validate_chat_model
 from firestorm.plugins.agent import ASSIGNMENT_POLICY, AssignmentAllocation
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.saved import source_kinds, source_sessions
 from firestorm.runtime.attachments import attachment_refs
 from firestorm.titles import MAX_JOB_TITLE
@@ -137,9 +138,6 @@ _SUPERVISE_OPTIONAL = {
 TEXT_ONLY_MODE = "text-only"
 #: A prime's numbered subgoals: acceptance criteria or guardrails the director adds to its goal.
 MAX_SUBGOALS, MAX_SUBGOAL = 20, 500
-#: The minions a prime can bring online: implementers for its tasks (and their follow-ups), and the
-#: rebase operation. The instance's review watch serves every prime and is never attached.
-MINIONS = ("mend", "rebase")
 #: The longest goal a supervisor is given: it is part of its workflow revision.
 MAX_GOAL = 32768
 MAX_SUPERVISOR_TITLE = MAX_JOB_TITLE
@@ -277,10 +275,11 @@ def _minions(options: Mapping[str, Any], where: str) -> tuple[str, ...]:
     implementers, and the rebase operation if it configures one."""
     named = options.get("minions")
     if named is None:
-        return ("mend",) + (("rebase",) if "rebase" in options else ())
-    if not isinstance(named, list) or any(name not in MINIONS for name in named):
-        raise ValueError(f"{where}minions is a list of {', '.join(MINIONS)}")
-    return tuple(name for name in MINIONS if name in named)
+        return ATTACHMENT_POLICY.defaults(options)
+    saved = ATTACHMENT_POLICY.saved
+    if not isinstance(named, list) or any(name not in saved for name in named):
+        raise ValueError(f"{where}minions is a list of {', '.join(saved)}")
+    return tuple(key for key in saved if key in named)
 
 
 def _rebase(options: Mapping[str, Any], where: str) -> RebasePolicy:

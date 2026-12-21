@@ -13,6 +13,7 @@ from starlark import StarlarkError
 
 from firestorm import storms
 from firestorm.bundles.binding import active_manifest, resolve, target_scope
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict, ci_verdict
 from firestorm.plugins.git import CheckoutError
 from firestorm.watch import commands
@@ -176,7 +177,11 @@ class ProtectedLanding:
         if web.job_repository(owner) != repo or web.conversation_for_job(owner):
             return "director", ""
         settings = commands.job_settings(web, owner)
-        if settings.kind != SUPERVISE or not settings.enabled or "mend" not in settings.minions:
+        if (
+            settings.kind != SUPERVISE
+            or not settings.enabled
+            or not ATTACHMENT_POLICY.allows("managed_pull", settings.minions)
+        ):
             return "director", ""
         found = resolve(
             service.instance_root,
@@ -188,8 +193,7 @@ class ProtectedLanding:
         )
         if found is None or target_scope(found.target) != repo:
             return "director", ""
-        ref = (found.target["attr"].get("minion_ref") or {}).get("ref")
-        tasks = found.targets.get(ref, {}).get("attr", {})
+        tasks = found.attachment("mend").get("attr", {})
         delivery = tasks.get("merge") or "director"
         if delivery == "review-watch" and (
             (tasks.get("review_ref") or {}).get("ref") != service.job_id

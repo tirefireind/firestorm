@@ -4,6 +4,7 @@ minion attached without losing its conversation, and a minion invoked on one ite
 from __future__ import annotations
 
 import json
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,9 @@ from starlette.testclient import TestClient
 from test_supervise import WORKING, Rig, pull
 
 from firestorm import app as app_module
+from firestorm.bundles.actions import BINDINGS, prime_actions
 from firestorm.bundles.manifest import Bundle, activate, write
+from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY, AttachmentPolicy
 from firestorm.watch import commands
 
 
@@ -134,6 +137,58 @@ def test_live_and_scoped_commands_use_the_same_saved_attachment_gate(tmp_path: P
             (result["command_id"], commands.CONTROL_MCP_OWNER),
         }
         assert all((row.action, json.loads(row.payload)) == ("spawn_task", payload) for row in queued)
+
+
+def test_dispatch_rechecks_attachments_after_queueing(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    job_id = "sv-netauth"
+    cfg = rig.web.storm_configuration(job_id)
+    rig.web.revise_storm_configuration(
+        job_id,
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "rebase": {"automatic": False}},
+        note="Legacy defaults attach both capabilities when rebase is configured",
+    )
+    head = rig.start()
+    assert commands.job_settings(rig.web, job_id).minions == ("mend", "rebase")
+    rig.ask(head, "invoke_minion", minion="mend", title="Task", brief="b", base=WORKING)
+    rig.ask(head, "rebase_pull", pr=1401)
+    rig.ask(head, "invoke_minion", minion="review", pr=1401)
+    rig.forgejo.pulls[1401] = pull(1401, head_ref="arrdem/sv-netauth-1-task", base_ref=WORKING, author="claude")
+
+    cfg = rig.web.storm_configuration(job_id)
+    rig.web.revise_storm_configuration(
+        job_id,
+        expected_revision=cfg["revision"],
+        options={**cfg["options"], "minions": []},
+        note="Remove both attachments before dispatch",
+    )
+    summary = rig.tick(10)
+    assert not summary.get("fault"), summary
+    said = "\n".join(event.text for event in rig.service.work.records.events(job_id))
+    assert f"no mend minion is attached to {job_id}" in said
+    assert f"no rebase minion is attached to {job_id}" in said
+    # Review reaches its own repository check without requiring an attachment.
+    assert "no review watch covers" in said
+    assert not rig.service.work.records.tasks(job_id)
+    assert not rig.web.wq.pending_job_commands(job_id=job_id).fetchall()
+
+
+def test_installed_attachment_invocations_match_the_command_abi() -> None:
+    manifest = prime_actions().manifest
+    for spec in ATTACHMENT_POLICY.capabilities.values():
+        args = manifest[spec.action]["args"]
+        assert spec.action in BINDINGS.values()
+        assert set(spec.takes) == {name for name, arg in args.items() if arg["mandatory"]}
+        assert set(spec.may) <= args.keys() - set(spec.takes)
+
+
+@pytest.mark.parametrize("attachment", ["unknown", "review"])
+def test_installed_gate_requires_a_saved_attachment(attachment: str) -> None:
+    policy = json.loads(files("firestorm_starlark").joinpath("host/attachment_policy.json").read_text())
+    policy["gates"]["task_dispatch"] = [attachment]
+    with pytest.raises(ValueError, match="invalid installed attachment requirements for task_dispatch"):
+        AttachmentPolicy.load(policy)
 
 
 def test_a_minion_is_invoked_only_once_attached_and_review_always_serves(tmp_path: Path) -> None:

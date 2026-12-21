@@ -486,8 +486,7 @@ class WatchService:
         if config.role and config.role not in sources and not (found and found["workflow"]):
             raise ValueError(f"the target has no actor bound as {config.role}")
         if found and config.kind == SUPERVISE:
-            task_ref = (found["target"]["attr"].get("minion_ref") or {}).get("ref")
-            policy_target = found["targets"].get(task_ref, {})
+            policy_target = found["resolved"].attachment("mend")
         else:
             policy_target = found["target"] if found else {}
         rules = PinnedRules(found["bundle"]) if found else None
