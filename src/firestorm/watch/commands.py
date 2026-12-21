@@ -41,6 +41,7 @@ from firestorm.pi_jsonl import fork_cutoff_digest, fork_message_fingerprint
 from firestorm.pi_session_import import parse_pi_session
 from firestorm.plugins.agent import (
     ASSIGNMENT_POLICY,
+    AUDIT_REPORT_GRANT,
     CONTROL_ACTIONS,
     CONVERSATION_COMMON_ACTIONS,
     DEFAULT_CONVERSATION_MODE,
@@ -149,7 +150,7 @@ def submit_audit_command(store: Any, *, command_id: str, activation_id: str, act
     if not isinstance(payload, dict) or len(json.dumps(payload)) > 20000:
         raise ValueError(f"{action} takes a bounded object")
     session = store.console_session(activation_id)
-    if not session or not session_allows(session["session_class"], session["status"], "watchdog_report"):
+    if not session or not session_allows(session["session_class"], session["status"], AUDIT_REPORT_GRANT):
         raise ValueError("this is not a live watchdog activation")
     action = AUDIT_COMMAND_PREFIX + action
     digest = hashlib.sha256(json.dumps([action, payload], sort_keys=True).encode()).hexdigest()

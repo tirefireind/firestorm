@@ -34,11 +34,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
-from importlib.resources import files
 from pathlib import Path
 from typing import Any
-
-import jinja2
 
 from firestorm import storms
 from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
@@ -55,7 +52,7 @@ from firestorm.burndown_list import sync as sync_burndown_list
 from firestorm.envelopes import activation_dispatch, command_cause, input_cause, job_cause, pull_cause
 from firestorm.flows.ledgers import LedgerError
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
-from firestorm.plugins.agent import ASSIGNMENT_POLICY, AssignmentAllocation, conversation_policy
+from firestorm.plugins.agent import ASSIGNMENT_POLICY, EFFICACY_AUDIT, AssignmentAllocation, conversation_policy
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
 from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
 from firestorm.plugins.midden import Span
@@ -83,10 +80,6 @@ from firestorm.watch.worklist import TattleWorklist, WorklistItem, row_covered, 
 log = logging.getLogger(__name__)
 
 HEAD, IMPLEMENTER = "supervisor", "mender"
-#: A prime's model auditor: its runner role, its prompt, and how long one audit may run.
-AUDITOR = "watchdog"
-AUDITOR_TEMPLATE = files("firestorm").joinpath("templates", "prompts", "watchdog.md.j2")
-AUDIT_BUDGET = timedelta(minutes=15)
 #: How much of what happened one message to the head carries; the rest waits for the next.
 MAX_EVENTS = 40
 #: Who a blocked plan item waits on, by its tattle `awaits`: the head is the plan's orchestrator.
@@ -2856,16 +2849,9 @@ class Supervising:
     async def _start_auditor(self, alarm_key: str, dossier: str, now: datetime) -> bool:
         """Wake a bounded model auditor with the dossier and its authority; return whether it started."""
         config = self.config
-        authority = config.watchdog_authority
-        prompt = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(
-            AUDITOR_TEMPLATE.read_text()
+        actor, prompt = self.service.bound.resolve_audit_activation(
+            job=config.id, authority=config.watchdog_authority, dossier=dossier
         )
-        bound = self.service.bound
-        prompt = bound.templates.get(AUDITOR, prompt).render(job=config.id, authority=authority, dossier=dossier)
-        actor = bound.actors.get(AUDITOR) or {
-            **bound.actors[HEAD],
-            "budget": {**bound.actors[HEAD]["budget"], "max_elapsed_seconds": 900},
-        }
         attempt = len(self.records.audits(config.id)) + 1
         activation_id = self.service.activation_id("wd", 0, hashlib.sha256(alarm_key.encode()).hexdigest(), attempt)
 
@@ -2880,7 +2866,7 @@ class Supervising:
                     prompt=packet["prompt"],
                 )
 
-        # It reads what the prime reads, as the prime's model; it holds no forge credential.
+        # Whether bound explicitly or using the head's model, it holds no forge credential.
         reason = await self.service.launch(
             activation_id=activation_id,
             task_ref=f"watchdog:{config.id}",
@@ -2890,7 +2876,7 @@ class Supervising:
             record=record,
             forge=None,
             now=now,
-            role=AUDITOR,
+            role=EFFICACY_AUDIT.session_class,
             actor_override=actor,
             prompt_override=prompt,
         )
@@ -2914,7 +2900,7 @@ class Supervising:
                 await self.service.close(row.activation_id, "failed", now, detail="model turn failed")
             elif summary.get("agent_phase") == "settled" and not summary.get("is_streaming"):
                 await self.service.close(row.activation_id, "finished", now, detail="the audit settled")
-            elif now - datetime.fromisoformat(row.started_at) >= AUDIT_BUDGET:
+            elif now - datetime.fromisoformat(row.started_at) >= timedelta(seconds=EFFICACY_AUDIT.elapsed_seconds):
                 await self.service.close(row.activation_id, "failed", now, detail="over its budget")
 
     def _stopped_by_parent(self) -> bool:

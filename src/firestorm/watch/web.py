@@ -27,7 +27,7 @@ from firestorm.bundles.reconcile import project_direction_source
 from firestorm.chat_models import validate_chat_model
 from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
-from firestorm.plugins.agent import DEFAULT_CONVERSATION_MODE, conversation_policy, profile_for
+from firestorm.plugins.agent import AUDIT_REPORT_GRANT, DEFAULT_CONVERSATION_MODE, conversation_policy, profile_for
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.runtime.attachments import MAX_REQUEST_BYTES
 from firestorm.store import Store, watched
@@ -253,7 +253,7 @@ def watch_routes(
         auditor's authority and tells it."""
         body = await request.json()
         activation_id = body.get("activation_id")
-        _session, error = agent_session(request, activation_id, "watchdog_report")
+        _session, error = agent_session(request, activation_id, AUDIT_REPORT_GRANT)
         if error:
             return error
         payload = {
