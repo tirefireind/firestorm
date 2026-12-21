@@ -1,14 +1,20 @@
 """The bundled matrix routes, settles and publishes a single review of the pinned PR."""
 
+import asyncio
 import json
+import os
+import subprocess
 from dataclasses import replace
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from jsonschema import Draft202012Validator
 from saved_fixture import build_saved_fixture
 from test_supervise import Rig
+from test_watch_web import call
 from watch_rig import NOW, TRUNK, pull
 
 from firestorm.bundles.continuation_replay import replay_review_continuation
@@ -21,10 +27,13 @@ from firestorm.driver.main import _register_applied_jobs
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.events_view import EventFilters, read_events
 from firestorm.plugins import embeddings
+from firestorm.runtime import runner_main
+from firestorm.runtime.activation import ActivationManager
 from firestorm.statechart import DEFS
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_retention import RETENTION
 from firestorm.watch.review_workflow import ReviewRule
+from firestorm.watch.web import watch_routes
 
 _ALWAYS = ["correctness_and_races", "reward_hack_and_tests"]
 _STORMFILE = """
@@ -50,8 +59,9 @@ def _bundle(
     options="",
     model='storm.model("openai/gpt-6.1-terra", tier = "fast")',
     reactor=None,
+    local_prompt="A custom reviewer for PR {{ pr }}.",
 ):
-    (tmp_path / "local.md.j2").write_text("A custom reviewer for PR {{ pr }}.")
+    (tmp_path / "local.md.j2").write_text(local_prompt)
     if reactor is not None:
         (tmp_path / "reactor.star").write_text(
             'load("//projects/firestorm/defs:review_reactor.star", "review_reactor")\n\n' + reactor
@@ -245,7 +255,7 @@ def _installed_review(rig, bundle, patch):
 
 
 @pytest.mark.parametrize("matrix", [True, False])
-def test_watch_collects_reports_in_parallel_and_posts_once(tmp_path: Path, matrix: bool) -> None:
+def test_watch_collects_reports_in_parallel_and_posts_once(tmp_path: Path, monkeypatch, matrix: bool) -> None:
     rig = Rig(tmp_path)
     bundle = _bundle(tmp_path, **({} if matrix else {"target": "review_minion", "options": "critic = critic"}))
     rules = (".claude/skills/pr-review/SKILL.md", ".claude/CLAUDE.md")
@@ -258,6 +268,14 @@ def test_watch_collects_reports_in_parallel_and_posts_once(tmp_path: Path, matri
     assert len(launches) == (4 if matrix else 1), snapshot
     assert all(launch["role"] == "critic" for launch in launches)
     assert not rig.forgejo.posted
+    assignment = {"pr": candidate.number, "head_sha": candidate.head_sha}
+    params = {
+        **assignment,
+        **({"report": _report(selected[0])} if matrix else {"verdict": "approve", "body": "Looks good."}),
+    }
+    schema, _ = _launched_review_tool(tmp_path, monkeypatch, launches[0], params)
+    schema.validate(params)
+    assert not schema.is_valid({**assignment, "report": {"schema_version": 2, "findings": []}})
 
     def record(activation, **fields):
         rig.web.record_pr_review(
@@ -312,6 +330,159 @@ def test_watch_collects_reports_in_parallel_and_posts_once(tmp_path: Path, matri
     else:
         assert posted["event"] == "APPROVED"
         assert posted["body"].startswith("Standalone approval.")
+
+
+
+def _launched_review_tool(tmp_path, monkeypatch, launch, params):
+    """Run the bound command through the runner, then load Pi's real tool with its environment."""
+    script = Path(__file__).resolve().parent.parent / "pi/tests/submit_review_tool.ts"
+    node = Path(os.environ["TATTLE_NODE"]).resolve()
+    captured = {}
+
+    async def read_launch_env(host):
+        captured.update(host.pi_environment())
+
+    with monkeypatch.context() as patch:
+        patch.chdir(tmp_path)  # Keep Unix socket names short.
+        manager = ActivationManager(instance_root=Path("."), runner_command=["runner"])
+        command = {}
+        patch.setattr(manager.tmux, "launch", lambda **kwargs: command.update(kwargs))
+        manager.launch(**launch)
+        patch.setattr(runner_main, "run_host", read_launch_env)
+        asyncio.run(runner_main._run(runner_main._parser().parse_args(command["command"][1:])))
+
+    activation_id = launch["activation_id"]
+    result = subprocess.run(
+        [str(node), str(script)],
+        input=json.dumps({"activationId": activation_id, "toolCallId": f"review:{activation_id}", "params": params}),
+        env=captured,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    submitted = json.loads(result.stdout)
+    return Draft202012Validator(submitted["schema"]), submitted["body"]
+
+
+def test_opted_in_watch_pins_fresh_context_and_pi_report_contracts(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    bundle = _bundle(
+        tmp_path,
+        options='version = 2, lenses = [review_lens("logic", "Check logic", critic)], '
+        'dry_run = storm.param("dry-run", "bool", False)',
+        local_prompt="{{ patch.from_sha }}..{{ patch.to_sha }} full={{ novelty.full }}\n"
+                     "{{ reviews | default('no reviews') }}",
+    )
+    watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
+    monkeypatch.setattr(rig.checkout, "tree_blobs", lambda *args: {}, raising=False)
+    rig.forgejo.review(pr.number, "previous-critic", "REQUEST_CHANGES", "a" * 40, "Stale review prose")
+
+    def no_legacy_embedding(_):
+        pytest.fail("v2 findings must not pass through the legacy publication repeat guard")
+
+    snapshot = rig.tick(0, watch)
+    assert snapshot["sweep"]["error"] is None, snapshot
+    monkeypatch.setattr(watch.work, "finding_embeddings", SimpleNamespace(embed=no_legacy_embedding))
+    [launch] = rig.runners.launched
+    activation = launch["activation_id"]
+    prompt = rig.runners.prompts[activation]
+    assert f"{'e' * 40}..{pr.head_sha} full=True" in prompt
+    assert "no reviews" in prompt and "Stale review prose" not in prompt
+    assert "schema_version: 2" in prompt
+
+    async def emit(*args, **kwargs):
+        pass
+
+    runtime = SimpleNamespace(store=rig.web, emit=emit, driver_path=rig.dispatch_path)
+
+    def route_for(activation_id):
+        routes = watch_routes(lambda: runtime, lambda *_: (rig.web.session(activation_id), None), None)
+        return next(route for route in routes if route.path == "/api/agent/pr-review")
+
+    route = route_for(activation)
+    body = {"activation_id": activation, "pr": pr.number, "head_sha": pr.head_sha, "idempotency_key": "v2"}
+    assert call(route, body={**body, "report": {"schema_version": 1, "findings": []}})[0] == 409
+    assert call(route, body={**body, "report": {"schema_version": 2, "findings": [], "rechecks": []}})[0] == 409
+    report = {"schema_version": 2, "findings": [{
+        "location": {"path": "worker.py", "start_line": 1, "end_line": 1},
+        "classification": {"category": "security_or_trust", "fault_steps": 1,
+                           "evidence_kind": "executed_check", "raw_severity": "P0"},
+        "title": "Worker output replaces the trusted verdict",
+        "claim": "The display treats worker output as a host verdict.",
+        "evidence": "A fixture with a failed host verdict displayed the worker's success message.",
+    }]}
+    params = {"pr": pr.number, "head_sha": pr.head_sha, "report": report}
+    schema, submitted = _launched_review_tool(tmp_path, monkeypatch, launch, params)
+    schema.validate(params)
+    status, result = call(route, body=submitted)
+    assert (status, result["verdict"]) == (200, "no_verdict"), result
+    rig.tick(6, watch, sweep=False)
+    rig.tick(12, watch)
+    [posted] = rig.forgejo.posted
+    assert posted["event"] == "REQUEST_CHANGES"
+    assert "[fk:" in posted["body"] and report["findings"][0]["title"] in posted["body"]
+    run = watch.work.workflows.run(pr)
+    [finding] = json.loads(run.result_json)["findings"]
+    assert finding["activation_id"] == activation
+
+    def live_round():
+        row = rig.dispatch.watches.q.storm_document(
+            storm_id="matrix", collection="finding_rounds", doc_id=f"pr:{pr.number}"
+        )
+        return json.loads(row.doc_json)
+
+    assert live_round() == {"round": 1, "run_id": run.id}
+
+    # The next lens sees no prior findings. Its missing P0 triggers a real recheck offer.
+    next_pr = replace(pr, head_sha="c" * 40)
+    rig.forgejo.pulls[pr.number] = next_pr
+    rig.tick(18, watch)
+    _, lens = rig.runners.launched
+    empty_report = {"schema_version": 2, "findings": []}
+    assignment = {"pr": next_pr.number, "head_sha": next_pr.head_sha}
+    params = {**assignment, "report": empty_report}
+    _, submitted = _launched_review_tool(tmp_path, monkeypatch, lens, params)
+    status, result = call(route_for(lens["activation_id"]), body=submitted)
+    assert status == 200, result
+    rig.tick(24, watch, sweep=False)
+    rig.tick(30, watch)
+    _, _, recheck = rig.runners.launched
+    recheck_id = recheck["activation_id"]
+    assert finding["finding_key"] in rig.runners.prompts[recheck_id]
+    recheck_report = {**empty_report, "rechecks": [{
+        "finding_key": finding["finding_key"], "disposition": "resolved",
+        "evidence": "The same fixture now displays the host's failed verdict.",
+    }]}
+    params = {**assignment, "report": recheck_report}
+    recheck_schema, submitted = _launched_review_tool(tmp_path, monkeypatch, recheck, params)
+    recheck_schema.validate(params)
+    assert not schema.is_valid({**assignment, "report": recheck_report})
+    assert not recheck_schema.is_valid({**assignment, "report": empty_report})
+    assert not recheck_schema.is_valid({**assignment, "report": {**report, "rechecks": recheck_report["rechecks"]}})
+    recheck_route = route_for(recheck_id)
+    assert call(recheck_route, body={**submitted, "report": empty_report})[0] == 409
+    assert call(recheck_route, body=submitted)[0] == 200
+
+    # The recheck was admitted live, but the current tunable withholds publication.
+    # Its staged resolution must not become the live baseline while held.
+    rig.web.set_tunable_overrides(
+        "matrix", bundle.manifest["params"], {"dry-run": True}, updated_by="tester", reason="Hold final recheck",
+    )
+    watch = rig.make("matrix")
+    rig.tick(36, watch, sweep=False)
+    rig.tick(42, watch)
+    held = watch.work.workflows.run(next_pr)
+    assert held.state == "held"
+    assert [posted["event"] for posted in rig.forgejo.posted] == ["REQUEST_CHANGES"]
+    assert live_round() == {"round": 1, "run_id": run.id}
+
+    rig.web.reset_tunable_override("matrix", "dry-run")
+    watch = rig.make("matrix")
+    rig.tick(48, watch)
+    assert [posted["event"] for posted in rig.forgejo.posted] == ["REQUEST_CHANGES", "APPROVED"]
+    assert live_round() == {"round": 2, "run_id": held.id}
+    assert len(rig.runners.launched) == 3  # Publication replay does not rerun the recheck.
 
 
 _RETAIN_DEFERRED = 'review_retention = storm.function(":retention.star", "retain_deferred")'
@@ -1174,12 +1345,16 @@ publication = storm.rule(name = "custom_publication", arguments = [storm.provide
     assert rig.forgejo.posted == [posted]
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize(("initial", "live"), [(True, False), (False, True), (False, False)])
-def test_review_publication_respects_pinned_and_live_dry_run(tmp_path: Path, initial: bool, live: bool) -> None:
+def test_review_publication_respects_pinned_and_live_dry_run(
+    tmp_path: Path, monkeypatch, initial: bool, live: bool, version: int,
+) -> None:
     rig = Rig(tmp_path)
+    monkeypatch.setattr(rig.checkout, "tree_blobs", lambda *args: {}, raising=False)
     bundle = _bundle(
         tmp_path,
-        options='lenses = [review_lens("logic", "Check logic", critic)], '
+        options=f'version = {version}, lenses = [review_lens("logic", "Check logic", critic)], '
         'dry_run = storm.param("dry-run", "bool", False)',
     )
     watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
@@ -1203,7 +1378,8 @@ def test_review_publication_respects_pinned_and_live_dry_run(tmp_path: Path, ini
     rig.web.record_pr_review(
         command_id="dry-run-test", activation_id=launch["activation_id"], pr=candidate.number,
         head_sha=candidate.head_sha, checks=[], verdict="no_verdict", body="Report.", summary="Report.",
-        report=_report("logic"),
+        report={"schema_version": 2, "findings": []} if version == 2 else _report("logic"),
+        expected_report_version=2 if version == 2 else None,
     )
     rig.tick(6, watch)
     assert watch.config.dry_run is live
@@ -1216,6 +1392,15 @@ def test_review_publication_respects_pinned_and_live_dry_run(tmp_path: Path, ini
         [posted] = rig.forgejo.posted
         assert posted["event"] == "APPROVED"
         assert finished.state == "posted"
+    if version == 2:
+        pointers = {
+            prefix: rig.dispatch.watches.q.storm_document(
+                storm_id="matrix", collection="finding_rounds", doc_id=f"{prefix}pr:{candidate.number}"
+            )
+            for prefix in ("dry:", "")
+        }
+        assert bool(pointers["dry:"]) is initial
+        assert bool(pointers[""]) is (not initial and not live)
 
 
 @pytest.mark.parametrize("action", ["release", "wait"])

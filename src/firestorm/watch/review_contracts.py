@@ -15,7 +15,7 @@ from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR
 from firestorm.bundles.repair import _HANDOFFS as REPAIR_HANDOFFS  # same phase ceilings as RepairPolicy
 from firestorm.bundles.rule_graph import Invocation, RuleGraph, check_invocations
 from firestorm.bundles.runtime import pack_records
-from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, review_roster
+from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, PANEL_PLAN_HANDOFFS, review_roster
 from firestorm.watch.review_reactor import REACTOR_ACTIONS, reactor_effect
 from firestorm.watch.review_sweep import ORDER, SELECT, SWEEP_HANDOFFS
 
@@ -137,6 +137,14 @@ def _repair_calls(graph: RuleGraph, slot: str) -> tuple[tuple[str, ...], list[In
 
 
 def _check_workflow(target: Mapping[str, Any], graph: RuleGraph) -> None:
+    if target["attr"].get("panel") is not None:
+        graph.check_inputs("dict", "dict", "dict")
+        check_invocations(
+            graph,
+            [Invocation(graph.entry, "dict", handoffs=PANEL_PLAN_HANDOFFS, required=("post", "post"))],
+            host="fresh-eyes panel host",
+        )
+        return
     # A scalar override can replace a falsey default with a non-record at bind time.
     # Overrides of fields *inside* the roster (e.g. a reviewer's model) are unaffected.
     if any(binding["path"] == [REVIEW_ROSTER_ATTR] for binding in target.get("param_bindings", ())):

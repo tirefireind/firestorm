@@ -43,7 +43,7 @@ The old `ctx.actions.spawn_actor`, `ctx.actions.await_all` and `ctx.item.post` i
 
 ### Durable documents and embeddings
 
-Saved coroutine pull workflows can still call `ctx.actions.docs` and `ctx.actions.embed`. These are synchronous in Starlark: a call suspends the function until the host journals its receipt, then returns the receipt on replay. Use stable future keys, distinct from actor keys. Arguments are captured at the call, so later mutations do not change earlier requests. Calling with different arguments under an already journaled key fails the run. Graph callbacks, timers, and webhooks do not have these actions.
+Saved coroutine pull workflows can still call `ctx.actions.docs` and `ctx.actions.embed`. These are synchronous in Starlark: a call suspends the function until the host journals its receipt, then returns the receipt on replay. Use stable future keys, distinct from actor keys. Arguments are captured at the call, so later mutations do not change earlier requests. Calling with different arguments under an already journaled key fails the run. Graph callbacks, timers, and webhooks do not have these coroutine actions; the fresh-eyes graph uses declared handoffs to the same receipt journal.
 
 - `docs.put(key, collection, doc_id, doc, partition_key = "", sort_key = "", schema_ver = 1, expires_at = None)` and `docs.put_many(key, collection, documents)` return `{"status": "ok", "documents": [{"doc_id": ..., "rev": ..., "changed": ...}]}`. Batch entries are maps with `doc_id`, `doc`, and the same optional metadata. Batches commit together (up to 128 documents, each a JSON object of at most 64 KiB). Writing identical content and metadata does not bump the revision. `expires_at` is an optional timezone-aware ISO 8601 timestamp.
 - `docs.get(key, collection, doc_id)` returns `status = "ok"` and `document`, or `status = "not_found"` and `document = None`. `docs.query(key, collection, partition_key = None, sort_prefix = None, sort_gt = None, sort_gte = None, sort_lt = None, sort_lte = None, where = {}, limit = 256)` returns `status = "ok"` and `documents` ordered by descending sort key then ascending ID. A document includes `doc`, `doc_id`, `partition_key`, `sort_key`, `schema_ver`, `rev`, `run_id` (the last writer), and timestamps. Expired documents are absent from new reads.
@@ -69,6 +69,36 @@ review = review_panel(name = "review", repo = REPO, identity = REVIEWER)
 - **Default lenses:** Always runs `correctness_and_races` and `reward_hack_and_tests`; adds `sql_and_transactions` (`**/*.sql`, `**/store.py`, `**/cases.py`), `ui_and_live_state` (`**/*.html`, `**/*.js`, `**/*.css`), and `security_and_capabilities` (`**/*.star`, `**/sandbox*`, `**/activation.py`). Routing inspects both sides of renames across the full pinned PR patch and runs up to `slots` (default 5) lenses concurrently.
 - **Custom lenses:** Load `review_lens` and `DEFAULT_LENSES` to extend or replace defaults (`review_lens(name, focus, actor, paths = [...], always = False, required = True, deadline = ..., retry = ...)`).
 - **Finding aggregation & gating:** Findings at the same location or similar claims within 3 lines merge (highest severity kept, confirming lenses listed). Only P0/P1 findings backed by concrete `reproduction` evidence block; critic hints are not votes. If a required lens fails or expires, evidenced blockers still publish; otherwise the panel records `no_verdict` and publishes nothing.
+
+## Fresh-eyes panel (opt-in v2)
+
+Use `review_panel(..., version = 2)` to opt in; omitting `version` keeps the existing matrix. V2's defaults (`FRESH_EYES_LENSES`) always run correctness/invariants and tests/boundaries lenses, route lifecycle, SQL, security and UI lenses by path, and still offer `acceptance_lens()` as a separate requirement gate. Technical lenses receive the complete pinned PR patch (merge base to head), no earlier reviews, and a version-2 observation contract. Already-started panels get preference over fresh review offers within the same scheduler class and explicit-request tier.
+
+The panel keeps observations and lineage state in the storm's document store. It joins corroborating observations with host embeddings where available and falls back to same-file lexical matching. Missing findings below P0 expire when required coverage is complete. A prior P0 that is missing or matched only by speculation gets a separate short recheck; only explicit current-head evidence can resolve it, and an incomplete recheck leaves the round unpublished. An unchanged span can suppress a speculative repeat of a resolved finding, but a current executed check or code trace can reopen the same finding even if its file did not change.
+
+The graph stages a complete snapshot under the run ID. Only the watch advances the live baseline, in the same dispatch transaction that records successful settlement of a current, authorized Forgejo review. If dry-run is enabled while a live round is in flight, the staged snapshot stays out of live history unless the held round later publishes. Runs admitted in dry-run mode have a separate pointer and cannot promote to live history.
+
+The v2 RuleGraph plans from the pinned event, target attributes, and settled receipts. It returns the full prefix of actor and host requests on each pass, with a publication only after all requests settle. The watch resolves handoffs at the evaluated node, validates their signatures, and owns actor scheduling, document and embedding receipts, and snapshot-checked publication. Current Stormfiles do not use the saved coroutine interface.
+
+To override scoring, export a graph from a bundled module and bind it with `review_panel(..., version = 2, workflow = storm.graph_ref(":policy.star", "run"))`:
+
+```python
+load("@firestorm//defs:review_panel.star", "fresh_eyes_workflow", "panel_workflow_v2")
+load("@firestorm//defs:findings.star", "default_scorer")
+
+def project_scorer(composite, ctx):
+    return struct(
+        scorer_id = "project-v1", score = 0.4, policy_severity = "P2",
+        blocking = False, factors = {}, rationale = "Project advisory policy.",
+    )
+
+def plan(event, attrs, settled):
+    return panel_workflow_v2(event, attrs, settled, scorer = project_scorer, shadow_scorers = [default_scorer])
+
+run = fresh_eyes_workflow(plan)
+```
+
+Shadow scores are retained with the findings for comparison but do not change the review verdict. This opt-in does not enable any production or shadow panel.
 
 ## Independent acceptance review (`firestorm/acceptance`)
 

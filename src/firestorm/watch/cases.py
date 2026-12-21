@@ -1073,13 +1073,20 @@ def _read_db(path: Path | None, fn: Any) -> Any:
             return None
 
 
-def review_expects_report(path: Path | None, activation_id: str) -> bool:
-    """Workflow futures submit reports; the dispatcher pins the future before launch."""
+def review_report_contract(path: Path | None, activation_id: str) -> str | None:
+    """Read the contract from the run that owns the future, never the report being submitted."""
     if path is None:
-        return False
+        return None
     # When dispatch is configured, an unreadable database is not evidence of a standalone review.
     with closing(read_only(path, database="dispatch")) as db:
-        return Queries(db).review_run_future(activation_id=activation_id) is not None
+        queries = Queries(db)
+        future = queries.review_run_future(activation_id=activation_id)
+        if future is None:
+            return None
+        run = queries.review_run_by_id(id=future.run_id)
+        if run is None:
+            return "legacy"  # An old future without a run cannot opt into a new contract.
+        return json.loads(run.event_json).get("report_contracts", {}).get(future.future_key, "legacy")
 
 
 def read_packet(path: Path, activation_id: str) -> dict[str, Any] | None:

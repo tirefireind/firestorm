@@ -666,9 +666,14 @@ class ReviewCheckout:
 
     def existing_tree_paths(self, sha: str, paths: tuple[str, ...]) -> set[str]:
         """Probe tree entries without a checkout, ignoring any non-blob candidates."""
+        return set(self.tree_blobs(sha, paths))
+
+    def tree_blobs(self, sha: str, paths: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+        """Identify exact pinned blobs by path, with their tree mode and object ID."""
         if not _COMMIT_ID.fullmatch(sha):
             raise CheckoutError("tree paths need a commit ID")
-        found = set()
+        requested = set(paths)
+        found = {}
         # Bound argv even for large PRs. ls-tree does not recurse into unrelated directories.
         for i in range(0, len(paths), 256):
             result = self._git_process("ls-tree", "--full-tree", "-z", sha, "--", *paths[i:i + 256], timeout=5)
@@ -676,9 +681,10 @@ class ReviewCheckout:
                 raise CheckoutError("could not read paths from a pinned commit")
             for entry in result.stdout.split("\0"):
                 meta, _, path = entry.partition("\t")
-                if " blob " in meta:
-                    found.add(path)
-        return found.intersection(paths)
+                if path in requested and " blob " in meta:
+                    mode, _, oid = meta.split()
+                    found[path] = (mode, oid)
+        return found
 
     def patch(self, old: str, new: str) -> dict[str, Any]:
         """Read a Git patch between pinned commits, with paths kept separately from the text."""

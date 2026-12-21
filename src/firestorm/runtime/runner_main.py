@@ -53,6 +53,7 @@ def _parser() -> argparse.ArgumentParser:
         "--bazel-cache-dir", type=Path, help="critic and mender only: Bazel output root shared by a watch"
     )
     parser.add_argument("--ci-diagnostics", action="store_true", help="expose CI diagnostics to this source role")
+    parser.add_argument("--review-report-contract", choices=["fragments", "recheck"], help="pinned v2 review contract")
     parser.add_argument("--cache-root", type=Path, help="instance cache root for shared checkout tools")
     parser.add_argument(
         "--readable-path",
@@ -125,6 +126,7 @@ async def _run(args: argparse.Namespace) -> None:
         unsandboxed=args.unsandboxed,
         ledger_home=args.ledger_home,
         ci_diagnostics=args.ci_diagnostics,
+        review_report_contract=args.review_report_contract,
         agent_id=args.agent_id,
         ship_when_green=args.ship_when_green,
         checks_json=args.worker_checks,

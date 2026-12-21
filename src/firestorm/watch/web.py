@@ -24,6 +24,7 @@ from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.bundles.reconcile import project_direction_source
+from firestorm.bundles.review_report import FRAGMENT_REPORT_VERSION
 from firestorm.chat_models import validate_chat_model
 from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
@@ -32,7 +33,7 @@ from firestorm.plugins.forgejo import ForgejoError
 from firestorm.runtime.attachments import MAX_REQUEST_BYTES
 from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
-from firestorm.watch.cases import read_agent_audit, read_watch_status, review_expects_report
+from firestorm.watch.cases import read_agent_audit, read_watch_status, review_report_contract
 from firestorm.watch.config import SUPERVISE
 from firestorm.watch.review_refinement import decide_refinement
 
@@ -99,8 +100,8 @@ def watch_routes(
         try:
             command_id, pr, head_sha = body["idempotency_key"], body["pr"], body["head_sha"]
             report = body.get("report")
-            panel = review_expects_report(host.driver_path, activation_id)
-            if panel:
+            contract = review_report_contract(host.driver_path, activation_id)
+            if contract is not None:
                 if report is None or body.get("verdict", "no_verdict") != "no_verdict":
                     raise ValueError("This panel assignment needs a structured report, not a standalone verdict.")
                 verdict = "no_verdict"  # Neutral transport value; the panel decides the verdict.
@@ -153,6 +154,8 @@ def watch_routes(
                 max_severity=body.get("max_severity"),
                 report=report,
                 expected_passes=passes,
+                expected_report_version=FRAGMENT_REPORT_VERSION if contract in {"fragments", "recheck"} else None,
+                expected_recheck=contract == "recheck",
                 refinement=refinement,
             )
         except (KeyError, TypeError, ValueError) as exc:
