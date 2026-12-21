@@ -268,7 +268,8 @@ assert.equal(fold.tagName, 'details');
 assert.equal(fold.children[0].tagName, 'summary');
 assert.match(fold.children[0].textContent, /^bash · running /);
 assert.equal(cancel.tagName, 'button');
-assert.equal(cancel.textContent, 'Cancel');
+assert.equal(cancel.textContent, '×', 'each running row has its stop button, an × on its right');
+assert.equal(cancel.getAttribute('aria-label'), 'Stop bash');
 assert.equal(requests.length, 0, 'arguments are not loaded until expansion');
 fold.open = true;
 await fold.listeners.toggle();
@@ -889,3 +890,16 @@ const [badRow, goodRow] = closedRun.children[1].children.slice(-2);  // the run'
 assert.match(shownText(badRow.querySelector('.call-command')), /newText.*2/, 'the rejected call as it was given');
 assert.equal(outputOf(badRow), 'Validation failed: newText must be a string');
 assert.equal(shownText(goodRow.querySelector('.call-command')), '$ ls projects', 'its sibling as usual');
+
+// A native session's running call: Pi commits the message that asked for it only as its turn ends, so a long command's
+// row takes what it runs from the runner's live frame for the call, rather than waiting minutes on the commit.
+receive({type: 'transcript_cursor', native_after: 0, committed_offset: 0});
+send({type: 'tool_execution_start', toolCallId: 'long-native', toolName: 'bash'});
+const [nativeFold, nativeStop] = liveRows().find(row => row.dataset.toolCallId === 'long-native').children;
+nativeFold.open = true;
+await nativeFold.listeners.toggle();
+assert.equal(commandOf(nativeFold), 'Waiting for committed tool arguments…');
+const running = {command: 'bazel test //projects/firestorm/...'};
+receive({type: 'live_transcript', frames: [{key: 'call:long-native', base_committed_offset: 0, text: JSON.stringify(running, null, 2)}]});
+assert.equal(commandOf(nativeFold), '$ bazel test //projects/firestorm/...', 'what it runs, before the commit');
+assert.equal(nativeStop.textContent, '×');

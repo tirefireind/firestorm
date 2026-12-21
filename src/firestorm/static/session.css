@@ -466,7 +466,16 @@ body.standalone-session {
 .session-pane .live-call-fold > summary::after { content: " ›"; display: inline-block; margin-left: .25rem; transition: transform .12s; }
 .session-pane .live-call-fold[open] > summary::after { transform: rotate(90deg); }
 .session-pane .live-call pre.call-output { max-height: 8rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
-.session-pane .live-call button { font: inherit; padding: .1rem .5rem; border: 1px solid var(--tfi-light-grey); border-radius: 6px; background: transparent; color: var(--tfi-dark-grey); }
+/* A running call's stop button: an × on the row's right, red as the pointer reaches it. */
+.session-pane .live-call-stop {
+  display: grid; place-items: center; width: 1.5rem; height: 1.5rem; padding: 0; font: inherit; font-size: 1rem; line-height: 1;
+  border: 1px solid var(--tfi-light-grey); border-radius: 6px; background: transparent; color: var(--tfi-dark-grey); cursor: pointer;
+}
+.session-pane .live-call-stop:hover:not(:disabled), .session-pane .live-call-stop:focus-visible {
+  border-color: var(--tfi-red); color: var(--tfi-red);
+}
+.session-pane .live-call-stop.cancelling { opacity: .5; cursor: progress; }
+.session-pane .live-call-stop.failed { border-color: var(--tfi-red); color: var(--tfi-red); cursor: help; }
 
 @media (max-width: 760px) {
   /* Keep the state text accessible while showing only its dot in the phone toolbar. */
