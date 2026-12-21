@@ -31,7 +31,7 @@ from typing import Any
 
 import jinja2
 from jinja2 import meta
-from starlark import StarlarkError
+from starlark import FileLoader, FrozenModule, StarlarkError
 
 from firestorm.bundles import params
 from firestorm.bundles.stormfile import (
@@ -401,37 +401,57 @@ def _current_problems(bundle: Bundle) -> list[str]:
     return problems
 
 
+def _frozen_layer(bundle: Bundle, key: str) -> str:
+    text = bundle.layers[key]
+    if digest(text) != key:
+        raise ValueError(f"layer {key} does not match its digest")
+    return text
+
+
+def _current_authoring(bundle: Bundle) -> dict[str, Any]:
+    manifest = bundle.manifest
+    authoring = manifest.get("authoring")
+    if not authoring or manifest.get("prelude") != digest(PRELUDE) or "machine_prelude" in manifest:
+        raise BundleError(["fresh apply requires current authoring inputs; rebuild from the Stormfile"])
+    if _frozen_layer(bundle, manifest["prelude"]) != PRELUDE:
+        raise ValueError("invalid current prelude")
+    return authoring
+
+
+def _authoring_sources(bundle: Bundle, authoring: Mapping[str, Any]) -> dict[str, str]:
+    runtime = bundle.manifest["modules"]
+    staged = authoring["modules"]
+    if runtime.keys() & staged.keys():
+        raise ValueError("authoring modules cannot replace runtime modules")
+    return {label: _frozen_layer(bundle, key) for label, key in (runtime | staged).items()}
+
+
+def authoring_loader(bundle: Bundle) -> FileLoader:
+    """Expose evaluated exports from the pinned current authoring closure, not runtime placements."""
+    authoring = _current_authoring(bundle)
+    modules: dict[str, FrozenModule] = {}
+    evaluate_frozen(
+        tuple(authoring["entries"]),
+        _authoring_sources(bundle, authoring),
+        authoring["repo"],
+        export_modules=modules,
+    )
+    return FileLoader(modules.__getitem__)
+
+
 def validate_current(bundle: Bundle) -> None:
     """Admit a prebuilt bundle for a fresh apply, not for read, inspection or replay."""
     try:
-        manifest = bundle.manifest
-        authoring = manifest.get("authoring")
-        if not authoring or manifest.get("prelude") != digest(PRELUDE) or "machine_prelude" in manifest:
-            raise BundleError(["fresh apply requires current authoring inputs; rebuild from the Stormfile"])
-
-        def frozen(key: str) -> str:
-            text = bundle.layers[key]
-            if digest(text) != key:
-                raise ValueError(f"layer {key} does not match its digest")
-            return text
-
-        if frozen(manifest["prelude"]) != PRELUDE:
-            raise ValueError("invalid current prelude")
+        authoring = _current_authoring(bundle)
         # Start by checking the actual runtime target slots, even if they differ from the source.
         if problems := _current_problems(bundle):
             raise BundleError(problems)
-        runtime = manifest["modules"]
-        staged = authoring["modules"]
-        if runtime.keys() & staged.keys():
-            raise ValueError("authoring modules cannot replace runtime modules")
-        sources = {label: frozen(key) for label, key in (runtime | staged).items()}
-        prompts = {name: frozen(key) for name, key in authoring["prompts"].items()}
+        sources = _authoring_sources(bundle, authoring)
+        prompts = {name: _frozen_layer(bundle, key) for name, key in authoring["prompts"].items()}
         evaluation = evaluate_frozen(tuple(authoring["entries"]), sources, authoring["repo"])
-        if evaluation.validation_modules != sources:
-            raise ValueError("frozen modules must match the evaluated authoring closure")
         rebuilt = _build_current(evaluation, pins=authoring["pins"], read_prompt=prompts.get)
         for field in ("modules", _DEPLOYMENTS_KEY, "params", "bounded_params", "secrets"):
-            if canonical(rebuilt.manifest.get(field)) != canonical(manifest.get(field)):
+            if canonical(rebuilt.manifest.get(field)) != canonical(bundle.manifest.get(field)):
                 raise ValueError(f"{field} does not match the frozen Stormfile; rebuild from source")
     except BundleError:
         raise

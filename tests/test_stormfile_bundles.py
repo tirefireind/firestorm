@@ -39,6 +39,7 @@ from firestorm.bundles.prompt_fragments import fragment
 from firestorm.bundles.repair import RepairPolicy, choose_offer, decide_repair, step
 from firestorm.bundles.runtime import RuleError, RuleRuntime, record
 from firestorm.bundles.stormfile import StormfileError, evaluate
+from firestorm.bundles.topology import analyze_graph_export
 from firestorm.statechart import StateChart
 from firestorm.watch.config import WatchConfig
 from firestorm.watch.review_reactor import ReactorError, ReviewReactor
@@ -1156,6 +1157,95 @@ def test_staged_only_reference_is_an_admission_input_not_a_runtime_pin(tmp_path)
     path.unlink()
     policy.unlink()
     validate_current(read(write(after, tmp_path / "prebuilt")))
+
+
+_UNBOUND_GRAPH = """
+def never_run(mode): fail("static analysis must not call this")
+
+unbound = storm.rule(name = "unbound", arguments = [storm.provider("string")], graph = {
+    "run": storm.select(0, {"preview": "preview", "publish": "gate"}),
+    "gate": storm.select(0, {"publish": "publish"}),
+    "preview": storm.node(never_run, storm.provider("dict")),
+    "publish": storm.node(never_run, storm.provider("dict"), handoffs = {"save": "write"}),
+    "write": storm.effect("docs_put"),
+})
+"""
+
+
+@pytest.mark.parametrize("staged_only", [False, True])
+def test_analyze_frozen_unbound_graph_export_without_host(tmp_path, staged_only):
+    module = tmp_path / "policy.star"
+    if staged_only:
+        module.write_text(_GRAPH_BODY + _UNBOUND_GRAPH)
+        path = _project(tmp_path, _WEBHOOK_TARGETS + "storm.apply([])\n")
+    else:
+        module.write_text(_UNBOUND_GRAPH)
+        path = _project(tmp_path, 'load(":policy.star", "unbound")\nstorm.apply([])\n')
+    bundle = build_stormfile(path)
+    assert not bundle.deployments
+    assert (":policy.star" in bundle.manifest["modules"]) == (not staged_only)
+    assert (":policy.star" in bundle.manifest["authoring"]["modules"]) == staged_only
+    assert build_stormfile(path).manifest_id == bundle.manifest_id
+    module.unlink()
+    path.unlink()
+    reopened = read(write(bundle, tmp_path / "prebuilt"))
+    validate_current(reopened)
+
+    # The intrinsic signature can name an effect even though there is no slot or grant.
+    graph = analyze_graph_export(reopened, ":policy.star", "unbound")
+    requirement = graph.analysis.effects["docs_put"]
+    assert (requirement.plugin, requirement.signature.grant) == ("docs", "write_storm_documents")
+    preview = graph.reachable(cases={0: "preview"})
+    assert preview.states == {"run", "preview"}
+    assert not preview.effects and not preview.handoffs
+    publish = graph.reachable(cases={0: "publish"})
+    assert publish.states == {"run", "gate", "publish", "write"}
+    assert publish.effects == {"docs_put": requirement}
+    if staged_only:
+        with pytest.raises(RuleError, match="rule must come from a bundled module"):
+            RuleRuntime(reopened).graph({"kind": "graph_ref", "label": ":policy.star", "name": "unbound"})
+
+
+def test_analyze_frozen_entrypoint_export_uses_authoring_context(tmp_path):
+    source = _UNBOUND_GRAPH.replace('name = "unbound"', 'name = storm.current_repo()["name"]')
+    path = _project(tmp_path, source + "\nstorm.apply([])\n")
+    bundle = build_stormfile(path, current_repo={"name": "pinned-repo"})
+    path.unlink()
+    reopened = read(write(bundle, tmp_path / "prebuilt"))
+    validate_current(reopened)
+    graph = analyze_graph_export(reopened, path.name, "unbound")
+    assert graph.name == "pinned-repo"
+    assert graph.reachable(cases={0: "publish"}).effects.keys() == {"docs_put"}
+
+
+def test_impossible_branch_in_unbound_export_refused_in_staged_and_frozen_authoring(tmp_path):
+    module = tmp_path / "policy.star"
+    source = _GRAPH_BODY + _UNBOUND_GRAPH
+    module.write_text(source)
+    path = _project(tmp_path, _WEBHOOK_TARGETS + "storm.apply([])\n")
+    bundle = build_stormfile(path)
+    assert not bundle.deployments and ":policy.star" not in bundle.manifest["modules"]
+    assert ":policy.star" in bundle.manifest["authoring"]["modules"]
+
+    # 'preview' is a valid destination, but it cannot be selected again after 'publish'.
+    invalid = source.replace('{"publish": "publish"}', '{"publish": "publish", "preview": "preview"}')
+    module.write_text(invalid)
+    expected = "unbound: unreachable selector branch gate['preview']"
+    assert expected in "\n".join(check(path))
+
+    old_key = bundle.manifest["authoring"]["modules"][":policy.star"]
+    key = digest(invalid)
+    bundle.layers[key] = invalid
+    del bundle.layers[old_key]
+    bundle.manifest["authoring"]["modules"][":policy.star"] = key
+    bundle.manifest["layers"] = sorted(bundle.layers)
+    module.unlink()
+    path.unlink()
+    reopened = read(write(bundle, tmp_path / "prebuilt"))
+    with pytest.raises(BundleError, match=re.escape(expected)):
+        validate_current(reopened)
+    with pytest.raises(StormfileError, match=re.escape(expected)):
+        analyze_graph_export(reopened, ":policy.star", "unbound")
 
 
 @pytest.mark.parametrize(("invalid", "expected"), [
