@@ -106,10 +106,10 @@ def test_a_frontier_workflow_reads_the_frontier_and_binds_no_persona(tmp_path: P
         "chit_frontier",
         Path(TREE),
     )
-    assert workflow.roles == () and workflow.actors == {}
+    assert workflow.actor_profiles == {}
     web = Store(tmp_path / "web.sqlite3")
     seed_graph_job(web, "cl-deliver", "Deliver", "chit:o/r", chart())
-    assert web.graph_bundle("cl-deliver")["persona_refs"] == {}
+    assert web.graph_bundle("cl-deliver").actor_refs == {}
 
 
 class FakeChit:
@@ -148,9 +148,9 @@ class Rig:
         current = self.web.graph_bundle("cl-deliver")
         self.web.add_graph_bundle(
             "cl-deliver",
-            expected_revision=current["revision"],
+            expected_revision=current.revision,
             source=chart(**options),
-            persona_refs=current["persona_refs"],
+            actor_refs=current.actor_refs,
             note="test tree",
         )
         self.service = WatchService(

@@ -15,7 +15,7 @@ from test_watch_service import Rig as ReviewRig
 from test_watch_service import chart as review_chart
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 
-from firestorm.bundles.personas import default_persona
+from firestorm.bundles.personas import default_actor_profile
 from firestorm.driver.main import _source_jobs
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.forgejo import ForgejoError
@@ -132,9 +132,9 @@ class Rig:
         current = self.web.graph_bundle("cl-mend")
         return self.web.add_graph_bundle(
             "cl-mend",
-            expected_revision=current["revision"],
+            expected_revision=current.revision,
             source=chart(**options),
-            persona_refs=current["persona_refs"],
+            actor_refs=current.actor_refs,
             note="test midden",
         )["graph_revision"]
 
@@ -606,7 +606,7 @@ def test_a_sweep_starts_one_mender_at_trunk_head_for_the_oldest_span_that_is_its
     assert rig.checkout.dropped == ["bot/flake-14-repository-wall-clock-gate"]
     launch = rig.runners.launched[0]
     assert (launch["role"], launch["task_ref"], launch["cwd"].name) == ("mender", f"span:14@{TRUNK}", "0")
-    actor = {**default_persona("mender")[0], "tool_timeouts": {"default": 1800, "bash": 3600}}
+    actor = {**default_actor_profile("mender").config, "tool_timeouts": {"default": 1800, "bash": 3600}}
     assert launch["model_config"] == actor
     # The mender opens its own pull request, so it is handed the author's account and identity.
     assert json.loads(launch["forge_file"].read_text()) == {
@@ -916,12 +916,12 @@ def test_the_dispatcher_drives_a_mending_job_beside_a_review_job(tmp_path: Path)
     web = Store(tmp_path / "web.sqlite3")
     seed_graph_job(web, "cl-review", "Review", "forgejo:o/r", review_chart())
     assert seed_graph_job(web, "cl-mend", "Mend", "midden:o/r", chart()) == 1
-    assert (web.job("cl-mend")["tracker"], web.graph_bundle("cl-mend")["persona_refs"]) == ("midden:o/r", {"mender": 1})
+    assert (web.job("cl-mend")["tracker"], web.graph_bundle("cl-mend").actor_refs) == ("midden:o/r", {"mender": 1})
     assert _source_jobs(web) == ["cl-mend", "cl-review"]
     # Each kind of job takes only its own persona.
     with pytest.raises(ValueError, match="graph needs one versioned pointer per persona"):
         web.add_graph_bundle(
-            "cl-mend", expected_revision=1, persona_refs={"critic": 1}, note="wrong role", source=chart()
+            "cl-mend", expected_revision=1, actor_refs={"critic": 1}, note="wrong role", source=chart()
         )
 
 

@@ -16,6 +16,7 @@ from job_fixtures import (
     supervisor_graph,
 )
 
+from firestorm.bundles.personas import ActorProfile
 from firestorm.driver.main import _config, _source_jobs
 from firestorm.store import Store
 from firestorm.watch import commands
@@ -181,30 +182,30 @@ def test_store_validates_graph_revisions_and_preserves_source_job_edits(tmp_path
         store.add_graph_bundle(
             "cl-review",
             expected_revision=1,
-            persona_refs={"critic": 1},
+            actor_refs={"critic": 1},
             note="too fast",
             source=REVIEW.replace("every_seconds = 300", "every_seconds = 5"),
         )
     with pytest.raises(ValueError, match="graph needs one versioned pointer per persona"):
         store.add_graph_bundle(
-            "cl-review", expected_revision=1, persona_refs={"critic": 1, "mender": 1}, note="mixed", source=REVIEW
+            "cl-review", expected_revision=1, actor_refs={"critic": 1, "mender": 1}, note="mixed", source=REVIEW
         )
 
     edited = REVIEW.replace("every_seconds = 300", "every_seconds = 600")
     assert store.add_graph_bundle(
-        "cl-review", expected_revision=1, persona_refs={"critic": 1}, note="ten minutes", source=edited
+        "cl-review", expected_revision=1, actor_refs={"critic": 1}, note="ten minutes", source=edited
     ) == {"graph_revision": 2}
     store.db.close()
 
     reopened = Store(tmp_path / "web.sqlite3")
     try:
         assert _source_jobs(reopened) == ["cl-review"]
-        assert reopened.graph_bundle("cl-review")["source"] == edited
+        assert reopened.graph_bundle("cl-review").source == edited
     finally:
         reopened.db.close()
 
 
-def test_saved_actor_bundle_keeps_its_payload_and_revision(tmp_path: Path) -> None:
+def test_saved_actor_bundle_replays_the_exact_revision(tmp_path: Path) -> None:
     db = tmp_path / "web.sqlite3"
     saved_config = {
         "template": "prompts/critic.md.j2",
@@ -215,6 +216,7 @@ def test_saved_actor_bundle_keeps_its_payload_and_revision(tmp_path: Path) -> No
         "budget": {"max_elapsed_seconds": 1800},
     }
     saved_prompt = "Saved review prompt; do not replace with the installed default.\n"
+    source = REVIEW + '\npersona_template(role = "critic", template = "prompts/critic.md.j2")\n'
     store = Store(db)
     with store.q.transaction(mode="IMMEDIATE") as tx:
         tx.upsert_job(id="cl-review", title="Review", tracker="forgejo:o/r", dispatch_managed=0)
@@ -227,20 +229,28 @@ def test_saved_actor_bundle_keeps_its_payload_and_revision(tmp_path: Path) -> No
             note="Historical review actor",
         )
         tx.insert_graph_revision(
-            job_id="cl-review", revision=2, source=REVIEW, actor_refs='{"critic": 3}', note="Historical graph"
+            job_id="cl-review", revision=2, source=source, actor_refs='{"critic": 3}', note="Historical graph"
         )
+    store.add_actor_revision(
+        "cl-review",
+        "critic",
+        expected_revision=3,
+        config={**saved_config, "model": "newer-model"},
+        template_source="Newer prompt.\n",
+        note="Newer actor",
+    )
     store.db.close()
 
-    reopened = Store(db)
+    reopened = Store.open_read_only(db)
     try:
-        bundle = reopened.current_graph_bundle("cl-review")
-        assert bundle["revision"] == 2
-        assert bundle["persona_refs"] == {"critic": 3}
-        assert bundle["personas"]["critic"]["revision"] == 3
-        workflow = SavedGraph()
-        workflow.load(source=bundle["source"], personas=bundle["personas"])
-        assert workflow.actors == {"critic": saved_config}
-        assert workflow.templates == {"critic": saved_prompt}
+        assert reopened.current_graph_bundle("cl-review").actor_refs == {"critic": 4}
+        bundle = reopened.resolved_graph_bundle("cl-review", 2)
+        assert bundle.source == source
+        assert bundle.actor_refs == {"critic": 3}
+        actor = bundle.actor_revisions["critic"]
+        assert (actor.session_class, actor.revision) == ("critic", 3)
+        workflow = SavedGraph.from_bundle(bundle)
+        assert workflow.actor_profiles == {"critic": ActorProfile(saved_config, saved_prompt)}
     finally:
         reopened.db.close()
 

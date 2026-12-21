@@ -26,7 +26,7 @@ from firestorm.bundles.binding import standing_targets
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.editing import bundle
 from firestorm.bundles.manifest import Bundle, BundleError, build_stormfile, digest, install, write
-from firestorm.bundles.personas import default_persona
+from firestorm.bundles.personas import ActorProfile, default_actor_profile
 from firestorm.bundles.repair_replay import replay_repair_delivery
 from firestorm.bundles.replay import replay_bundle, replay_repair_arbitration, replay_stormfile
 from firestorm.bundles.stormfile import DEFS
@@ -113,9 +113,9 @@ class Rig:
         current = self.web.graph_bundle(watch_id)
         return self.web.add_graph_bundle(
             watch_id,
-            expected_revision=current["revision"],
+            expected_revision=current.revision,
             source=chart(**options),
-            persona_refs=current["persona_refs"],
+            actor_refs=current.actor_refs,
             note="test forge",
         )["graph_revision"]
 
@@ -225,7 +225,7 @@ def test_the_critic_is_launched_sandboxed_with_a_packet_naming_the_pinned_commit
     assert launch["bazel_cache_dir"] == tmp_path / "watch" / "cl-review" / "bazel-cache"
     assert launch["readable_paths"] == (docs,)
     # The persona's actor, with the tool timeouts the workflow declares for the role.
-    actor = {**default_persona("critic")[0], "tool_timeouts": {"default": 1800, "bash": 900}}
+    actor = {**default_actor_profile("critic").config, "tool_timeouts": {"default": 1800, "bash": 900}}
     assert launch["model_config"] == actor
     prompt = rig.runners.prompts[activation_id]
     system_prompt = launch["system_prompt"] or ""
@@ -556,28 +556,30 @@ def test_snapshot_launches_critic_with_trusted_docs_and_bounded_diff(
     rig.checkout.review_diff = checkout.review_diff
     if legacy_inputs:
         current = rig.web.graph_bundle("cl-review")
-        source = current["source"]
+        source = current.source
         for name in ("diff_patch", "diff_patch_omitted", "trusted_docs_in_system"):
             source = source.replace(f'"{name}", ', "")
-        persona = rig.web.persona_bundle("cl-review", "critic")
+        actor = rig.web.actor_revision("cl-review", "critic")
         legacy_template = "{% for doc in trusted_docs %}{{ doc.text }}{% endfor %}"
-        legacy = rig.web.add_persona_bundle(
+        legacy = rig.web.add_actor_revision(
             "cl-review",
             "critic",
-            expected_revision=persona["revision"],
-            config=persona["config"],
+            expected_revision=actor.revision,
+            config=actor.config,
             template_source=legacy_template,
             note="inline-only critic template",
             select_in_graph=False,
         )
         # Save the old graph against its contemporaneous default; dispatch uses the persisted persona.
         with monkeypatch.context() as patch:
-            patch.setattr("firestorm.workflow.default_persona", lambda *_: (persona["config"], legacy_template))
+            patch.setattr(
+                "firestorm.workflow.default_actor_profile", lambda *_: ActorProfile(actor.config, legacy_template)
+            )
             rig.web.add_graph_bundle(
                 "cl-review",
-                expected_revision=current["revision"],
+                expected_revision=current.revision,
                 source=source,
-                persona_refs={"critic": legacy["persona_revision"]},
+                actor_refs={"critic": legacy["persona_revision"]},
                 note="critic inputs from before inline snapshots",
             )
 
@@ -5876,8 +5878,9 @@ def test_a_saved_revision_takes_effect_on_the_next_tick_and_a_review_keeps_what_
     rig = Rig(tmp_path, [pull(10), pull(11), pull(12)], slots=1)
     [ten] = rig.tick()["sweep"]["dispatched"]
     # In the console: another model and a longer prompt for the critic, then three slots.
-    config, template = default_persona("critic")
-    saved = rig.web.add_persona_bundle(
+    profile = default_actor_profile("critic")
+    config, template = profile.config, profile.template_source
+    saved = rig.web.add_actor_revision(
         "cl-review",
         "critic",
         expected_revision=1,

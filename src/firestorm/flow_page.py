@@ -25,8 +25,7 @@ def flow_summary(
         configs = [applied_job_settings(instance_root, validate_source(job_id, row["kind"], row["options"]))]
         goal = configs[0].goal or (store.job(job_id) or {}).get("title", "")
     elif graph := store.current_graph_bundle(job_id):
-        workflow = SavedGraph()
-        workflow.load(source=graph["source"], personas=graph["personas"])
+        workflow = SavedGraph.from_bundle(graph)
         configs = [
             applied_job_settings(instance_root, replace(entry["settings"], id=job_id))
             for entry in workflow.sources.values()

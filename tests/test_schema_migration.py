@@ -13,7 +13,7 @@ import pytest
 from job_fixtures import add_job, review_graph, review_source
 
 from firestorm import _queries, _watch_queries, _watch_web_queries
-from firestorm.bundles.personas import default_persona
+from firestorm.bundles.personas import default_actor_profile
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.ops import migrate
 from firestorm.ops.migrate import migrate_databases
@@ -108,7 +108,8 @@ def test_saved_revision_cutover_keeps_mixed_version_edits(tmp_path: Path) -> Non
     path = tmp_path / "web.sqlite3"
     job = "cl-review"
     role = "critic"
-    config, template = default_persona(role)
+    profile = default_actor_profile(role)
+    config, template = profile.config, profile.template_source
     config_text = json.dumps(config, indent=2) + "\n"
     source = review_graph(review_source()) + "# Keep this comment and trailing whitespace.  \n"
     timestamp = "2026-12-18 14:30:00"
@@ -163,10 +164,10 @@ def test_saved_revision_cutover_keeps_mixed_version_edits(tmp_path: Path) -> Non
 
         web = Store(path, migrate=False)
         with closing(web.db):
-            assert [row["revision"] for row in web.persona_bundle_history(job, role)] == [4, 2]
-            assert [row["revision"] for row in web.persona_bundle_history(job, role, before=4)] == [2]
-            assert web.resolved_graph_bundle(job, 3)["personas"][role]["revision"] == 4
-            assert web.current_graph_bundle(job)["personas"][role]["revision"] == 2
+            assert [row.revision for row in web.actor_revision_history(job, role)] == [4, 2]
+            assert [row.revision for row in web.actor_revision_history(job, role, before=4)] == [2]
+            assert web.resolved_graph_bundle(job, 3).actor_revisions[role].revision == 4
+            assert web.current_graph_bundle(job).actor_revisions[role].revision == 2
 
             # An old writer's actor + graph edit is invisible to the new reader until commit.
             old.execute("PRAGMA recursive_triggers = ON")
@@ -176,18 +177,18 @@ def test_saved_revision_cutover_keeps_mixed_version_edits(tmp_path: Path) -> Non
                     "VALUES (?, ?, 5, ?, ?, 'old edit')",
                     (job, role, config_text, template),
                 )
-                assert web.persona_bundle(job, role)["revision"] == 4
+                assert web.actor_revision(job, role).revision == 4
                 old.execute(
                     "INSERT INTO graph_bundle (job_id, revision, source, persona_refs, note) "
                     "VALUES (?, 10, ?, ?, 'old pin')",
                     (job, source, '{"critic":5}'),
                 )
-                assert web.graph_bundle(job)["revision"] == 9
-            assert web.current_graph_bundle(job)["personas"][role]["revision"] == 5
+                assert web.graph_bundle(job).revision == 9
+            assert web.current_graph_bundle(job).actor_revisions[role].revision == 5
 
             # The new writer advances both histories; the old reader sees the exact same rows.
             web.db.execute("PRAGMA recursive_triggers = ON")
-            saved = web.add_persona_bundle(
+            saved = web.add_actor_revision(
                 job, role, expected_revision=5, config=config, template_source=template, note="new edit"
             )
             assert saved == {"persona_revision": 6, "graph_revision": 11}
@@ -200,7 +201,7 @@ def test_saved_revision_cutover_keeps_mixed_version_edits(tmp_path: Path) -> Non
 
             # A graph-only edit can still select a historical actor, not the latest revision.
             restored = web.add_graph_bundle(
-                job, expected_revision=11, source=source, persona_refs={role: 2}, note="restore pin"
+                job, expected_revision=11, source=source, actor_refs={role: 2}, note="restore pin"
             )
             assert restored == {"graph_revision": 12}
             assert old.execute("SELECT persona_refs FROM graph_bundle WHERE revision = 12").fetchone() == (
@@ -210,14 +211,14 @@ def test_saved_revision_cutover_keeps_mixed_version_edits(tmp_path: Path) -> Non
     Store(path).db.close()  # A later migrating restart must not recopy or change any edits.
     reopened = Store(path, migrate=False)
     with closing(reopened.db):
-        assert [row["revision"] for row in reopened.persona_bundle_history(job, role)] == [6, 5, 4, 2]
-        assert reopened.graph_bundle(job)["revision"] == 12
-        assert reopened.current_graph_bundle(job)["personas"][role]["revision"] == 2
-        assert reopened.resolved_graph_bundle(job, 11)["personas"][role]["revision"] == 6
+        assert [row.revision for row in reopened.actor_revision_history(job, role)] == [6, 5, 4, 2]
+        assert reopened.graph_bundle(job).revision == 12
+        assert reopened.current_graph_bundle(job).actor_revisions[role].revision == 2
+        assert reopened.resolved_graph_bundle(job, 11).actor_revisions[role].revision == 6
 
     reader = Store.open_read_only(path)
     with closing(reader.db):
-        assert reader.current_graph_bundle(job)["personas"][role]["revision"] == 2
+        assert reader.current_graph_bundle(job).actor_revisions[role].revision == 2
 
 
 _DISPATCH_CUTOVER = "migration_0055_dispatch_bookkeeping"
