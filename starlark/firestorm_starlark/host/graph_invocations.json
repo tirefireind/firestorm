@@ -30,6 +30,16 @@
     }
   },
   "prime": {
+    "attr.head_offer": {
+      "inputs": ["string", "bool", "bool", "string"],
+      "decision": true,
+      "calls": [{"result": "string"}]
+    },
+    "attr.task_offer": {
+      "inputs": ["dict", "string"],
+      "decision": true,
+      "calls": [{"result": ["dict", "NoneType"]}]
+    },
     "attr.trusted_ref_refresh": {
       "inputs": ["string", "dict"],
       "decision": true,

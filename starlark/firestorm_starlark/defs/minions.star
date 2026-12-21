@@ -218,6 +218,8 @@ prime = storm.rule(
         "allocation": attr.allocation(mandatory = True),
         "branch_prefix": attr.string(default = "arrdem/{job}-"),
         "catch_up_jobs": attr.string_list(default = []),
+        "head_offer": attr.policy(default = None),
+        "task_offer": attr.policy(default = None),
         "trusted_ref_refresh": attr.policy(default = None),
     },
     inputs = {"head": [
