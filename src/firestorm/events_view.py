@@ -93,7 +93,7 @@ def _rows(
             presentation=FEED_SESSION_PRESENTATION,
             **opts,
         ),
-        store.wq.feed_watch_web_events(jobs=job_scope, **opts),
+        store.wq.feed_watch_web_events(jobs=job_scope, **FEED_SOURCE_ALIASES, **opts),
     ]
     if dispatch:
         sources.append(

@@ -140,8 +140,8 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
             **conversation,
             "url": f"/conversations/{conversation['id']}",
             "sessions": [
-                {"session_id": s["id"], "role": s["persona"], "status": s["status"], "task": s["tasking"]}
-                for s in store.sessions(job_id)
+                {"session_id": s["id"], "role": s["session_class"], "status": s["status"], "task": s["tasking"]}
+                for s in store.console_sessions(job_id)
             ],
             "open_consultations": len(store.list_consultations(job_id=job_id, state="awaiting_owner")),
         }
@@ -273,8 +273,8 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
             if not include_archived and job["state"] == storms.ARCHIVED:
                 continue
             live = [
-                {"session_id": s["id"], "role": s["persona"], "status": s["status"]}
-                for s in store.sessions(job["id"])
+                {"session_id": s["id"], "role": s["session_class"], "status": s["status"]}
+                for s in store.console_sessions(job["id"])
                 if s["status"] == "running"
             ]
             listed.append(
@@ -339,8 +339,8 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
             "subgoals": list(config.subgoals),
             "template": config.template,
             "sessions": [
-                {"session_id": s["id"], "role": s["persona"], "status": s["status"], "task": s["tasking"]}
-                for s in store.sessions(job_id)
+                {"session_id": s["id"], "role": s["session_class"], "status": s["status"], "task": s["tasking"]}
+                for s in store.console_sessions(job_id)
             ],
             "consultations": store.list_consultations(job_id=job_id, limit=12),
             "branches": branches,
@@ -377,7 +377,7 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
         session_id: str, after: int | str | None = None, limit: int = 30, max_chars: int = 1200
     ) -> dict[str, Any]:
         """Read bounded recent turns and tool calls from a session in this repository."""
-        session = store.session(session_id)
+        session = store.console_session(session_id)
         if session is None:
             raise ValueError("unknown session")
         scoped_session_owner(session["job_id"])
@@ -549,7 +549,7 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
                 raise ValueError("closing a conversation needs a job_id")
             conversation = scoped_conversation(job_id, legacy_job=True)
             if session_id:
-                session = store.session(session_id)
+                session = store.console_session(session_id)
                 if not session or session["job_id"] != job_id:
                     raise ValueError("this conversation has no such session")
             closed = await close_conversation(conversation["id"], force=force)
@@ -613,7 +613,7 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
                 target = store.q.conversation_message_session(job_id=job_id)
                 sid = target.id if target else None
             if sid is None:
-                sid = next((s["id"] for s in store.sessions(job_id) if s["status"] == "running"), None)
+                sid = next((s["id"] for s in store.console_sessions(job_id) if s["status"] == "running"), None)
             if sid is None:
                 raise ValueError("there is no live or hibernated session to message")
             result = store.queue_director_message(job_id, sid, key, message or "")
