@@ -117,13 +117,17 @@ class WatchStore:
                     job_id=job_id, branch=branch, worktree_modes=json.dumps(worktree_conversation_modes())
                 )
 
-    def observe_pr_owner(self, web: Any, repo_key: str, project: str, pr: PullRequest) -> str | None:
+    def observe_pr_owner(
+        self, web: Any, repo_key: str, project: str, pr: PullRequest, *, discover: bool = True,
+    ) -> str | None:
         if (pr.head_repo, pr.base_repo) != (project, project):
             return None
         known = web.q.pr_owner(repo=repo_key, pr_number=pr.number)
         if known:
             web.observe_owned_pr(repo_key, pr)
             return known.owner_job_id
+        if not discover:
+            return None
         owner = self.branch_owner(web, repo_key, project, pr.head_ref)
         if not owner:
             return None

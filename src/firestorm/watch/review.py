@@ -620,6 +620,7 @@ class Reviewing(ReplayObservations):
         if changed:
             await self._reconcile_reviews(opened, now)
         deferred, approved_conflicts = set(), set()
+        conflicted_owners: list[tuple[PullRequest, str]] = []
         acceptance_required = self.workflows.requires_acceptance()
         sweep_paths: dict[int, dict] = {}
         admissions: dict[int, dict] = {}
@@ -628,7 +629,9 @@ class Reviewing(ReplayObservations):
         for pr in pulls:
             upstream = selection_turns.setdefault(pr.number, []) if capture_turns else None
             gate = self._review_scope(pr, now, phase="scope", selection_turns=upstream)
-            owner = self.repairs.observe_owner(pr) if gate is None else None
+            # Review scope still governs discovery and replay. Already registered
+            # owners get status for observed pulls even when review intake declines.
+            owner = self.repairs.observe_owner(pr, discover=gate is None)
             replay = ReplaySweep(self, pr, pulls, branches, restacks, owner, now)
             decision, current_reviews, intake = self._review_evidence(
                 replay,
@@ -729,6 +732,9 @@ class Reviewing(ReplayObservations):
                     continue
                 if rejection is not None:
                     log.warning("%s could not auto-merge #%s into %s: %s", watch_id, pr.number, pr.base_ref, rejection)
+            if not merged and owner and pr.mergeable is False:
+                # Replay gets first refusal, including any follow-up after a failed landing.
+                conflicted_owners.append((pr, owner))
             if merged:
                 # Use the confirmed landing immediately, not the stale poll that started this sweep.
                 changed.update(self._apply_host_merges(opened))
@@ -820,6 +826,9 @@ class Reviewing(ReplayObservations):
             deferred=frozenset(deferred | changed),
             approved_conflicts=frozenset(approved_conflicts),
         )
+        for pr, owner in conflicted_owners:
+            if pr.number not in changed:
+                self._observe_owner_conflict(pr, now, owner)
         await self.service.reconcile_conversation_closures(now)
         for request in offers:
             if start_clock := on_selected.get(request.key):
@@ -1730,6 +1739,42 @@ class Reviewing(ReplayObservations):
             return MergeReceipt(MergeOutcome.UNCONFIRMED, reason="Forgejo did not acknowledge the merge")
         return MergeReceipt(MergeOutcome.MERGED, pull=live)
 
+    def _observe_owner_conflict(self, pr: PullRequest, now: datetime, owner: str) -> None:
+        config, web = self.config, self.service.web_store
+        if (
+            config.dry_run
+            or pr.wip
+            or (pr.base_repo, pr.head_repo) != (config.repo, config.repo)
+            or self.cases.pull_held(config.repo_key, pr.number)
+            or hold(pr, now=now, policy=config.policy)[1]
+            or not web.conversation_for_job(owner)
+            or web.has_pr_status_wake(config.repo_key, pr, "merge_conflict")
+        ):
+            return
+        try:
+            live = self.forgejo.pull(pr.number)
+        except ForgejoError:
+            log.warning("%s could not verify conflict for owned PR #%s", config.id, pr.number)
+            return
+        if (
+            live.number != pr.number
+            or (live.head_repo, live.base_repo) != (pr.head_repo, pr.base_repo)
+            or live.head_ref != pr.head_ref
+            or revision(live) != revision(pr)
+            or hold(live, now=now, policy=config.policy)[1]
+        ):
+            return
+        if web.queue_pr_status_wake(
+            config.repo_key,
+            live,
+            f"{config.repo} PR #{live.number} has a merge conflict at {live.head_sha[:12]} into {live.base_ref}.",
+            owner_job_id=owner,
+            watch_id=config.id,
+            now=now,
+            event_kind="merge_conflict",
+        ):
+            commands.wake_dispatcher(self.service.instance_root)
+
     def _observe_owner_ci(
         self,
         pr: PullRequest,
@@ -1751,7 +1796,7 @@ class Reviewing(ReplayObservations):
         conversation = web.conversation_for_job(owner.owner_job_id)
         if not conversation or conversation["state"] not in ("running", storms.PAUSED, "needs_owner"):
             return
-        if web.has_pr_ci_wake(config.repo_key, pr):
+        if web.has_pr_status_wake(config.repo_key, pr, "ci_failure"):
             return
         try:
             if contexts is None:
@@ -1844,13 +1889,14 @@ class Reviewing(ReplayObservations):
         if runs:
             checks += "; Forgejo Actions runs: " + ", ".join(f"#{run}" for run in runs[:5])
         summary = f"CI failed on {config.repo} PR #{pr.number} at {pr.head_sha[:12]}: {checks}."
-        queued = web.record_pr_ci_wake(
+        queued = web.queue_pr_status_wake(
             config.repo_key,
             live,
             summary,
             owner_job_id=owner_job_id,
             watch_id=config.id,
             now=now,
+            event_kind="ci_failure",
         )
         return "queued" if queued else "not_queued"
 

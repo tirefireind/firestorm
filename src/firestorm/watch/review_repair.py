@@ -598,14 +598,16 @@ class ReviewRepairs:
                 policy=policy,
             )
 
-    def observe_owner(self, pr: PullRequest, *, now: datetime | None = None) -> str | None:
+    def observe_owner(
+        self, pr: PullRequest, *, now: datetime | None = None, discover: bool = True,
+    ) -> str | None:
         config, web = self.watch.config, self.service.web_store
         if now is not None and (pr.merged or pr.state != "open") and pr.base_repo == config.repo:
             if owner := web.q.pr_owner(repo=config.repo_key, pr_number=pr.number):
                 if web.observe_owned_pr(config.repo_key, pr, watch_id=None if config.dry_run else config.id, now=now):
                     commands.wake_dispatcher(self.service.instance_root)
                 return owner.owner_job_id
-        return self.watch.cases.observe_pr_owner(web, config.repo_key, config.repo, pr)
+        return self.watch.cases.observe_pr_owner(web, config.repo_key, config.repo, pr, discover=discover)
 
     def _reconcile_snapshot(self, row: Any, pr: PullRequest | None) -> bool:
         web, config = self.service.web_store, self.watch.config
