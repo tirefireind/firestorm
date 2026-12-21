@@ -263,8 +263,10 @@ LIMIT 1;
 
 -- name: conversation-has-pending-consultation?
 SELECT 1 AS found FROM consultation
-WHERE job_id = :job_id
-AND state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering', 'discussing')
+WHERE job_id = :job_id AND (
+    state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering')
+    OR (:include_discussing AND state = 'discussing')
+)
 LIMIT 1;
 
 -- name: parked-head-needs-consultation-route?
