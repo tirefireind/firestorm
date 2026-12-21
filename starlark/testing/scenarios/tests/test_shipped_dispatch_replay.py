@@ -21,7 +21,6 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 from firestorm.bundles.manifest import build_stormfile, digest, install, read_pin, validate_current
 from firestorm.bundles.reconcile import reconcile_project_stormfile
 from firestorm.bundles.rule_graph import RuleGraph
-from firestorm.bundles.topology import analyze_bundle
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError
@@ -135,10 +134,10 @@ class DispatchReplay:
             checks=[],
         )
 
-    def assert_post(self, service, activation, manifest, head=HEAD):
+    def assert_post(self, service, activation, manifest, head=HEAD, *, previous_heads=()):
         assert_effects(
             [[(r["pr"], r["event"], r["commit_id"]) for r in self.forge.posted]],
-            [[(PR, "APPROVED", head)]],
+            [[(PR, "APPROVED", commit) for commit in (*previous_heads, head)]],
         )
         entity = f"publication:{activation}"
         write = self.decision(service, PUBLICATION, "write", entity)
@@ -146,7 +145,21 @@ class DispatchReplay:
         assert write.revision == settle.revision == manifest
         assert json.loads(write.observation_json)["facts"]["head"] == head
         facts = json.loads(settle.observation_json)["facts"]
-        assert (facts["outcome"], facts["review_id"], facts["receipt_live"]) == ("posted", 1, True)
+        assert (facts["outcome"], facts["review_id"], facts["receipt_live"]) == (
+            "posted",
+            len(previous_heads) + 1,
+            True,
+        )
+
+    def request_refresh(self, activation, branch, *, command_id="refresh"):
+        commands.submit(
+            self.web,
+            dispatch_path=self.root / "dispatch.sqlite3",
+            command_id=command_id,
+            activation_id=activation,
+            action="refresh_trusted_ref",
+            payload={"branch": branch},
+        )
 
 
 def git(path, *args):
@@ -457,22 +470,35 @@ def test_failed_prime_repin_sweep_withdraws_old_offers(prime_offers, runfiles, t
 
 
 @pytest.mark.parametrize(
-    ("stormfile", "template", "forge", "repo", "trusted_ref"),
+    ("stormfile", "template", "forge", "repo", "trusted_ref", "missing_slot"),
     [
-        (".firestorm/Stormfile", "logic-audit-prime", "https://git.tirefireind.us", "arrdem/source", "trunk"),
+        (".firestorm/Stormfile", "logic-audit-prime", "https://git.tirefireind.us", "arrdem/source", "trunk", False),
         (
             "projects/firestorm/storms/full.Stormfile",
             "widget-prime",
             "https://forge.example.com",
             "example/widget",
             "main",
+            False,
         ),
+        (".firestorm/Stormfile", "logic-audit-prime", "https://git.tirefireind.us", "arrdem/source", "trunk", True),
     ],
-    ids=["source", "full"],
+    ids=["source", "full", "saved-without-refresh-slot"],
 )
-def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile, template, forge, repo, trusted_ref):
+def test_trusted_ref_refresh_dispatch(
+    tmp_path, runfiles, monkeypatch, stormfile, template, forge, repo, trusted_ref, missing_slot
+):
     log = DispatchReplay(tmp_path)
     bundle = build_stormfile(runfiles / stormfile)
+    slot = "trusted_ref_refresh"
+    label = "@firestorm//defs:trusted_ref_refresh.star"
+    if missing_slot:
+        # Round-trip the old shape: neither a slot nor a layer to resolve.
+        [target] = bundle.named_targets(template)
+        del target["attr"][slot]
+        layer = bundle.manifest["modules"].pop(label)
+        bundle.manifest["layers"].remove(layer)
+        del bundle.layers[layer]
     install(bundle, tmp_path, environ=SECRETS, now=NOW)
     prime = log.prime("refresh", template, {"forge": forge, "name": repo, "trusted_ref": trusted_ref})
     log.forge.branches[trusted_ref] = BASE
@@ -482,36 +508,21 @@ def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile
     [head] = log.runners.launched
     activation = head["activation_id"]
 
-    slot = next(
-        slot for slot in analyze_bundle(bundle).targets[template].slots if slot.path == ("attr", "trusted_ref_refresh")
-    )
-    assert (slot.label, slot.symbol, slot.kind) == (
-        "@firestorm//defs:trusted_ref_refresh.star",
-        "trusted_ref_refresh",
-        "graph_ref",
-    )
-    assert prime.bound.target["attr"]["trusted_ref_refresh"] == {
-        "kind": slot.kind,
-        "label": slot.label,
-        "name": slot.symbol,
-    }
-    assert prime.bound.bundle.manifest["modules"][slot.label] == slot.digest
-    exposed = {item.effect for item in slot.graph.analysis.handoffs}
-    assert exposed == {"refresh_queue", "refresh_settle", "refresh_landed", "refresh_prepare", "refresh_publish"}
-    publish = slot.graph.analysis.effects["refresh_publish"]
-    assert (publish.plugin, publish.signature.grant, publish.signature.lease, publish.signature.filesystems) == (
-        "git",
-        "publish_owned_branch",
-        "working_ref",
-        {"host_workspace"},
-    )
+    policy = prime.bound.attr_graph(slot)
+    if missing_slot:
+        assert policy is None
+        assert slot not in prime.bound.target["attr"] and label not in prime.bound.bundle.manifest["modules"]
+    else:
+        assert prime.bound.target["attr"][slot] == {"kind": "graph_ref", "label": label, "name": slot}
+        assert policy is not None
 
     decisions = []
     evaluate = RuleGraph.evaluate
 
     def evaluate_refresh(graph, args, records, **kwargs):
         result, path = evaluate(graph, args, records, **kwargs)
-        if graph.name == "trusted_ref_refresh":
+        if graph.name == slot:
+            assert graph is policy  # Dispatch must use this binding, not a graph loaded from ambient code.
             decisions.append((args[0], result))
         return result, path
 
@@ -560,14 +571,13 @@ def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile
     monkeypatch.setattr(GitRebase, "paths", lambda *_: {"widget.py"})
 
     def ask(id_, branch=working):
-        commands.submit(
-            log.web,
-            dispatch_path=tmp_path / "dispatch.sqlite3",
-            command_id=id_,
-            activation_id=activation,
-            action="refresh_trusted_ref",
-            payload={"branch": branch},
-        )
+        log.request_refresh(activation, branch, command_id=id_)
+
+    def assert_decisions(expected, *, tail=False):
+        if missing_slot:
+            assert decisions == []
+        else:
+            assert_effects(decisions[-len(expected) :] if tail else decisions, expected)
 
     def row():
         return log.dispatch.watches.q.working_ref_rebase(watch_id=prime.job_id, target=working)
@@ -577,13 +587,13 @@ def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile
     ask("current")
     log.tick(prime, 10)
     assert row() is None
-    assert_effects(decisions, [("admit", "inspect"), ("request", "current")])
+    assert_decisions([("admit", "inspect"), ("request", "current")])
 
     log.forge.branches[working] = HEAD
     ask("unrelated")
     log.tick(prime, 20)
     assert row() is None
-    assert decisions[-1] == ("request", "unrelated")
+    assert_decisions([("request", "unrelated")], tail=True)
 
     decisions.clear()
     # The fake reports a common ancestor, unless the working branch has been replaced with unrelated history.
@@ -601,15 +611,14 @@ def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile
     log.tick(prime, 30)
     assert (row().state, row().base_sha, row().trusted_sha) == ("blocked", HEAD, BASE)
     assert "conflicts in widget.py" in row().detail
-    assert_effects(
-        decisions,
+    assert_decisions(
         [
             ("admit", "inspect"),
             ("request", "queue"),
             ("admit", "pending"),
             ("observe", "pinned"),
             ("advance", "prepare"),
-        ],
+        ]
     )
     assert pushes == []
 
@@ -620,18 +629,20 @@ def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile
     log.tick(prime, 40)
     assert (row().state, row().trusted_sha, row().candidate) == ("prepared", BASE, candidate)
     assert pushes == []  # The graph requested publish, but the final ref check vetoed it.
-    assert decisions[-1] == ("advance", "publish")
+    assert_decisions([("advance", "publish")], tail=True)
     move_during_prepare.clear()
     interval = prime.config.interval_seconds
     assert interval > 0
     log.tick(prime, 40 + interval)
     assert (row().state, row().trusted_sha, row().candidate) == ("prepared", NEXT, second_candidate)
-    assert ("observe", "repin") in decisions and ("repinned", "queue") in decisions
+    assert_decisions(
+        [("observe", "repin"), ("repinned", "queue"), ("advance", "prepare"), ("advance", "publish")], tail=True
+    )
     assert_effects([attempts, pushes], [[BASE, BASE, NEXT], [(second_candidate, HEAD, NEXT)]])
 
     log.tick(prime, 40 + 2 * interval)
     assert row().state == "landed"
-    assert decisions[-1] == ("observe", "landed")
+    assert_decisions([("observe", "landed")], tail=True)
     assert pushes == [(second_candidate, HEAD, NEXT)]
 
     # A ref may also move to unrelated history; retain the verified pins in the blocked record.
@@ -642,7 +653,7 @@ def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile
     assert row().state == "prepared"
     log.tick(prime, 50 + 3 * interval)
     assert (row().state, row().base_sha, row().trusted_sha) == ("blocked", HEAD, NEXT)
-    assert decisions[-2:] == [("observe", "repin"), ("repinned", "unrelated")]
+    assert_decisions([("observe", "repin"), ("repinned", "unrelated")], tail=True)
     assert pushes == [(second_candidate, HEAD, NEXT)]
 
 
@@ -837,7 +848,7 @@ def test_review_timer_and_event_share_one_critic_post(tmp_path, runfiles, monkey
     assert json.loads(plan.observation_json)["outcome"]["action"] == "recover"
 
 
-def test_full_ingress_review_restack_and_director(tmp_path, runfiles, monkeypatch):
+def test_full_refresh_restacks_and_reviews_child_at_new_head(tmp_path, runfiles, monkeypatch):
     log = DispatchReplay(tmp_path)
     checkout = tmp_path / "widget"
     checkout.mkdir()
@@ -885,7 +896,7 @@ def test_full_ingress_review_restack_and_director(tmp_path, runfiles, monkeypatc
     records.add_task(prime.job_id, title="Recover topic", brief="Preserve the task", base=base_ref, now=NOW, pr=PR)
     log.web.register_pr_ownership(prime.config.repo_key, topic, prime.job_id)
     log.forge.pulls[PR] = topic
-    log.forge.branches.update({base_ref: FORK, branch: HEAD})
+    log.forge.branches.update({"main": TRUNK, base_ref: FORK, branch: HEAD})
     log.forge.login = "widget-reviewer"
 
     secret = b"widget-ingress-test-only"
@@ -930,11 +941,55 @@ def test_full_ingress_review_restack_and_director(tmp_path, runfiles, monkeypatc
     assert before.revision == HEAD and json.loads(before.observation_json)["facts"]["approved"] is True
     assert log.forge.merged == []  # Even a fresh approval is not authority to auto-land in director mode.
 
-    # The managed base moves after the review. Git prepares a candidate whose
-    # patch equivalence is not established, and only its transport changes refs.
-    log.forge.pulls[PR] = replace(topic, base_sha=BASE, mergeable=False)
-    log.forge.branches[base_ref] = BASE
+    # Move the managed base through the director's real refresh command. The
+    # fake Git transport moves only the ref; Forgejo's PR snapshot still lags it.
     pushes = []
+    merge_base = log.checkout.merge_base
+
+    def common_ancestor(left, right):
+        return "d" * 40 if {left, right} == {FORK, TRUNK} else merge_base(left, right)
+
+    def refresh_candidate(_git, trusted):
+        assert trusted == TRUNK
+        assert log.checkout.trees[-1][1] == FORK
+        return BASE
+
+    def refresh_transport(_git, verb, *args, **kwargs):
+        if verb != "push":
+            assert verb in {"update-ref", "rev-list"}
+            return ""
+        assert args == (
+            "--no-verify",
+            f"--force-with-lease=refs/heads/{base_ref}:{FORK}",
+            "https://forge.example.com/example/widget.git",
+            f"{BASE}:refs/heads/{base_ref}",
+        )
+        assert kwargs["credentials"]["user"] == prime.config.login
+        assert log.forge.branches[base_ref] == FORK and log.forge.branches["main"] == TRUNK
+        pushes.append((base_ref, FORK, BASE))
+        log.forge.branches[base_ref] = BASE
+
+    checkout_at = log.checkout.checkout_at
+
+    def detached_checkout(path, sha, *, skip_lfs=False):
+        return checkout_at(path, sha)
+
+    monkeypatch.setattr(log.checkout, "checkout_at", detached_checkout)
+    monkeypatch.setattr(log.checkout, "merge_base", common_ancestor)
+    monkeypatch.setattr(log.checkout, "fetch_ref", log.checkout.fetch_tracked)
+    monkeypatch.setattr(GitRebase, "linear_candidate", refresh_candidate)
+    monkeypatch.setattr(GitRebase, "run", refresh_transport)
+    log.request_refresh(director, base_ref)
+    log.tick(prime, 2 * interval)
+    cases = log.dispatch.watches
+    refresh = cases.q.working_ref_rebase(watch_id=prime.job_id, target=base_ref)
+    assert (refresh.state, refresh.base_sha, refresh.trusted_sha, refresh.candidate) == ("landed", FORK, TRUNK, BASE)
+    assert pushes == [(base_ref, FORK, BASE)]
+    assert (log.forge.pull(PR).base_sha, log.forge.pull(PR).head_sha) == (FORK, HEAD)
+
+    # Forgejo catches up to the refreshed base. The child has diverged, and Git
+    # cannot prove that its restack preserves the reviewed patch.
+    log.forge.pulls[PR] = replace(topic, base_sha=log.forge.branches[base_ref], mergeable=False)
 
     class RestackGit:
         clean_rebase = False
@@ -962,17 +1017,22 @@ def test_full_ingress_review_restack_and_director(tmp_path, runfiles, monkeypatc
             )
             pushes.append((branch, HEAD, NEXT))
             log.forge.branches[branch] = NEXT
-            log.forge.pulls[PR] = replace(log.forge.pulls[PR], head_sha=NEXT, merge_base=BASE, mergeable=True)
+            log.forge.pulls[PR] = replace(
+                log.forge.pulls[PR],
+                head_sha=NEXT,
+                merge_base=BASE,
+                mergeable=True,
+                updated_at=NOW + timedelta(seconds=3 * interval),
+            )
 
     monkeypatch.setattr("firestorm.watch.rebase.GitRebase", RestackGit)
     log.tick(
         prime,
-        2 * interval,
+        3 * interval,
         no_actor_receipts=(f"Rebase of #{PR} at {HEAD[:10]} onto {BASE[:10]}: Git published {NEXT}",),
     )
-    log.tick(prime, 3 * interval)  # Observe the publication on a fresh sweep.
-    assert_effects([pushes], [[(branch, HEAD, NEXT)]])
-    cases = log.dispatch.watches
+    log.tick(prime, 4 * interval)  # Observe the publication on a fresh sweep.
+    assert_effects(pushes, [(base_ref, FORK, BASE), (branch, HEAD, NEXT)])
     row = cases.q.rebase_at_head(watch_id=prime.job_id, pr=PR, head_sha=HEAD, base_sha=BASE)
     assert row.state == "published"
     assert not cases.equivalent_heads(prime.config.repo_key, PR, NEXT)
@@ -1002,4 +1062,12 @@ def test_full_ingress_review_restack_and_director(tmp_path, runfiles, monkeypatc
     [notice] = [e for e in records.events(prime.job_id) if f"at {NEXT[:10]}" in e.text]
     # Managed status updates enter the director's journal without interrupting its turn.
     assert notice.ambient and "no verdict at head yet" in notice.text
+
+    after_quiet = max(4 * interval, 3 * interval + review.config.policy.debounce_seconds)
+    log.web.submit_watch_trigger(review.job_id, source="scenario:restacked-head")
+    [fresh] = log.tick(review, after_quiet)["sweep"]["dispatched"]
+    assert fresh != activation and review.bound.manifest_id == pin
+    log.report(fresh, NEXT)  # The activation must name the actual published child head.
+    log.tick(review, after_quiet + 1)
+    log.assert_post(review, fresh, pin, NEXT, previous_heads=(HEAD,))
     assert not log.forge.merged and log.forge.branches[base_ref] == BASE
