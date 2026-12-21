@@ -11,7 +11,7 @@ hands the flake spans still in effect on a branch to a `mender`, and `sinbin_led
 the entries of a remove-only ledger. `chit_frontier` reads chit's dispatch frontier
 from the shared chit tree and starts no agent. `supervisor` starts a head
 agent that works toward a goal it was given by asking for implementers, on tasks it
-writes, and for supervisors under it; it is the only kind whose source starts two roles.
+writes, and for supervisors under it. The saved source policy orders each agent roster.
 """
 
 from __future__ import annotations
@@ -255,7 +255,7 @@ class WatchConfig:
     clone_url: str
     credential: str
     kind: str = REVIEW
-    role: str | None = "critic"
+    role: str | None = field(default_factory=lambda: source_sessions(REVIEW)[0])
     policy: Policy | MendPolicy | FrontierPolicy = field(default_factory=lambda: Policy(reviewer_login=""))
     enabled: bool = True
     trusted_ref: str = "trunk"
@@ -414,8 +414,7 @@ def _numbers(value: Any, where: str, what: str) -> tuple[int, ...]:
     return tuple(value)
 
 
-def _runner_secrets(value: Any, kind: str, where: str) -> dict[str, dict[str, str]]:
-    roles = source_sessions(kind)
+def _runner_secrets(value: Any, roles: tuple[str, ...], where: str) -> dict[str, dict[str, str]]:
     if not isinstance(value, dict) or set(value) - set(roles):
         raise ValueError(f"{where}runner_secrets takes only these roles: {', '.join(roles)}")
     for secrets in value.values():
@@ -436,7 +435,8 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
     if kind not in source_kinds():
         raise ValueError(f"{where}unknown kind {kind!r}; the kinds are {sorted(source_kinds())}")
     sessions = source_sessions(kind)
-    if not sessions and "role" in options:
+    primary_role = sessions[0] if sessions else None
+    if primary_role is None and "role" in options:
         raise ValueError(f"{where}a {kind} source starts no agent, so it names no role")
     shape = _SOURCE_SHAPES[kind]
     unknown = set(options) - {*shape.required, *shape.optional, *shape.groups}
@@ -445,8 +445,8 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
     for key in shape.required:
         if not isinstance(options.get(key), str) or not options[key]:
             raise ValueError(f"{where}{key} is required")
-    if sessions and options["role"] != sessions[0]:
-        raise ValueError(f"{where}a {kind} source feeds the {sessions[0]} role")
+    if primary_role is not None and options["role"] != primary_role:
+        raise ValueError(f"{where}a {kind} source feeds the {primary_role} role")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", options["repo"]):
         raise ValueError(f"{where}repo must be owner/name")
     for key in ("credential", "midden_credential"):
@@ -478,7 +478,8 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
         clone_url=options["clone"],
         credential=options["credential"],
         kind=kind,
-        role=options["role"],
+        role=primary_role,
+        other_roles=sessions[1:],
         enabled=source.get("enabled"),
         trusted_ref=str(source.get("trusted_ref")),
         skill=str(source.get("skill")),
@@ -487,7 +488,7 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
         max_nudges=retry.whole("nudges"),
         agent_token=source.get("agent_credential"),
         readable_paths=paths,
-        runner_secrets=_runner_secrets(source.get("runner_secrets"), kind, where),
+        runner_secrets=_runner_secrets(source.get("runner_secrets"), sessions, where),
     )
     if "rebase" in options:
         common["rebase"] = _rebase(groups["rebase"], where)
@@ -680,7 +681,6 @@ def _supervise(where: str, source: _SourceOptions, allocation: Mapping[str, Any]
         chat_model=validate_chat_model(chat_model) if "chat_model" in source.raw else chat_model,
         compact_at_tokens=_compact_at(source.get("compact_at_tokens"), where),
         attachments=tuple(attachment_refs(source.get("attachments"))),
-        other_roles=source_sessions(SUPERVISE)[1:],
         allocation=supervisor_allocation(allocation, slots, where=f"{where}allocation."),
     )
 
