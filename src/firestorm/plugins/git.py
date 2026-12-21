@@ -8,6 +8,7 @@ so the second review in a slot starts warm.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,9 +21,10 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any
 
-from firestorm.plugins.forgejo import PullRequest
 from firestorm.plugins.protocol import Effect, EffectSignature, NativePlugin
 from firestorm.runtime.control_sandbox import forge_environment, shared_tool_cache
+
+log = logging.getLogger(__name__)
 
 _COMMIT_ID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _MERGE_CACHE_SIZE = 512
@@ -558,8 +560,16 @@ class ReviewCheckout:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._git("clone", "--bare", "--no-tags", self.clone_url, str(self.repo), cwd=self.root)
 
-    def fetch(self, pr: int, base_ref: str, trusted_ref: str) -> Fetched:
-        """Bring in exactly the three commits a review needs and name them."""
+    def fetch(
+        self,
+        pr: int,
+        base_ref: str,
+        trusted_ref: str,
+        *,
+        head_ref: str | None = None,
+        expected_head_sha: str | None = None,
+    ) -> Fetched:
+        """Fetch the review refs. Only an origin branch tip at the pin can replace the pull head."""
         self.ensure_clone()
         refs = {
             "head": f"refs/firestorm/pr/{pr}",
@@ -576,12 +586,66 @@ class ReviewCheckout:
             f"+refs/heads/{trusted_ref}:{refs['trusted']}",
         )
         shas = {name: self._git("rev-parse", "--verify", f"{ref}^{{commit}}") for name, ref in refs.items()}
+        head = self._resolve_pull_head(pr, refs["head"], shas["head"], head_ref, expected_head_sha)
         return Fetched(
-            head_sha=shas["head"],
+            head_sha=head,
             base_sha=shas["base"],
             trusted_sha=shas["trusted"],
-            merge_base=self._git("merge-base", shas["base"], shas["head"]),
+            merge_base=self._git("merge-base", shas["base"], head),
         )
+
+    def fetch_pull_head(
+        self, pr: int, *, head_ref: str | None = None, expected_head_sha: str | None = None
+    ) -> str:
+        """Fetch only head refs, returning the observed tip; ancestry callers verify their own pin."""
+        self.ensure_clone()
+        ref = f"refs/firestorm/pr/{pr}"
+        self._git("fetch", "--no-tags", "--force", "origin", f"+refs/pull/{pr}/head:{ref}")
+        head = self._git("rev-parse", "--verify", f"{ref}^{{commit}}")
+        return self._resolve_pull_head(pr, ref, head, head_ref, expected_head_sha, for_ancestry=True)
+
+    def _resolve_pull_head(
+        self,
+        pr: int,
+        ref: str,
+        pull_sha: str,
+        head_ref: str | None,
+        expected_head_sha: str | None,
+        *,
+        for_ancestry: bool = False,
+    ) -> str:
+        # The caller may name an origin branch, never a branch in a different repository.
+        if (
+            not head_ref
+            or "\0" in head_ref
+            or not expected_head_sha
+            or not re.fullmatch(r"[0-9a-fA-F]{40}", expected_head_sha)
+        ):
+            return pull_sha
+        expected = expected_head_sha.lower()
+        if pull_sha == expected:
+            return pull_sha
+        branch = f"refs/heads/{head_ref}"
+        try:
+            self._git("check-ref-format", branch)
+            self._git("fetch", "--no-tags", "--force", "origin", f"+{branch}:{ref}")
+            tip = self._git("rev-parse", "--verify", f"{ref}^{{commit}}")
+        except CheckoutError:
+            return pull_sha  # Keep the observed mismatch if the branch was deleted or could not be fetched.
+        # Both fetch paths can load objects for a pinned ancestry check. A full
+        # checkout may only substitute the branch tip if it still equals the pin.
+        resolved: str | None = tip
+        if tip != expected:
+            try:
+                resolved = self._git("rev-parse", "--verify", f"{expected}^{{commit}}")
+            except CheckoutError:
+                resolved = None
+        if resolved == expected:
+            log.warning(
+                "stale refs/pull/%s/head at %s: verified expected head %s after fetching %s at %s",
+                pr, pull_sha, expected, branch, tip,
+            )
+        return tip if for_ancestry or tip == expected else pull_sha
 
     def local_pull(self, head_sha: str, base_sha: str) -> Fetched | None:
         """Read an immutable pair already fetched by this clone."""
@@ -683,13 +747,22 @@ class ReviewCheckout:
         self._merge_checks[pair] = clean
         return clean
 
-    def pull_merges_cleanly(self, pr: PullRequest, trusted_ref: str) -> bool | None:
+    def pull_merges_cleanly(
+        self,
+        pr: int,
+        base_ref: str,
+        trusted_ref: str,
+        *,
+        base_sha: str,
+        expected_head_sha: str,
+        head_ref: str | None = None,
+    ) -> bool | None:
         """Verify the immutable pair, throttling fetches while its objects are missing."""
-        pair = (pr.base_sha, pr.head_sha)
+        pair = (base_sha, expected_head_sha)
         result = self.merges_cleanly(*pair)
         if result is not None or not all(_COMMIT_ID.fullmatch(sha) for sha in pair):
             return result
-        key = (pr.number, *pair)
+        key = (pr, *pair)
         retry_at = self._merge_fetch_retry_at.get(key)
         if retry_at is not None and monotonic() < retry_at:
             return None
@@ -698,7 +771,7 @@ class ReviewCheckout:
                 self._git("cat-file", "-e", f"{sha}^{{commit}}")
         except CheckoutError:
             try:
-                self.fetch(pr.number, pr.base_ref, trusted_ref)
+                self.fetch(pr, base_ref, trusted_ref, head_ref=head_ref, expected_head_sha=expected_head_sha)
             except CheckoutError:
                 return None
             finally:

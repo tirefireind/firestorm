@@ -274,10 +274,19 @@ class FakeCheckout:
             ),
         )
 
-    def pull_merges_cleanly(self, pr: PullRequest, trusted_ref: str) -> bool | None:
-        return self.merges_cleanly(pr.base_sha, pr.head_sha)
+    def pull_merges_cleanly(
+        self, pr: int, base_ref: str, trusted_ref: str, *,
+        base_sha: str, expected_head_sha: str, head_ref: str | None = None,
+    ) -> bool | None:
+        return self.merges_cleanly(base_sha, expected_head_sha)
 
-    def fetch(self, pr: int, base_ref: str, trusted_ref: str) -> Fetched:
+    def fetch_pull_head(self, pr: int, *, head_ref: str | None = None, expected_head_sha: str | None = None) -> str:
+        return self.forgejo.pulls[pr].head_sha
+
+    def fetch(
+        self, pr: int, base_ref: str, trusted_ref: str, *,
+        head_ref: str | None = None, expected_head_sha: str | None = None,
+    ) -> Fetched:
         current = self.forgejo.pulls[pr]
         return Fetched(head_sha=current.head_sha, base_sha=current.base_sha, trusted_sha=TRUNK, merge_base="e" * 40)
 

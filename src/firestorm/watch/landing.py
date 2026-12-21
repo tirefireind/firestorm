@@ -19,6 +19,7 @@ from firestorm.plugins.git import CheckoutError
 from firestorm.watch import commands
 from firestorm.watch.config import LANDING_TOKEN_ENV, SUPERVISE
 from firestorm.watch.policy import scope
+from firestorm.watch.pull_checkout import fetch_pull, fetch_pull_head
 from firestorm.watch.rebase import SHA, shares_open_branch
 from firestorm.watch.review_continuation import MergeOutcome, MergeReceipt, Readiness, checked_ci
 
@@ -251,10 +252,24 @@ class ProtectedLanding:
     def _ancestry(self, pr: PullRequest, opened: list[PullRequest], *, memoize: bool = True) -> str:
         # Git catches stacks in either direction, even when head names differ or come from forks.
         checkout = self.watch.checkout
+        def unknown(subject: PullRequest, fetched_head: str | None, reason: str) -> str:
+            log.warning(
+                "landing ancestry unknown for PR #%s: blocked by PR #%s (expected_head_sha=%s, fetched_head_sha=%s): %s",
+                pr.number, subject.number, subject.head_sha, fetched_head, reason,
+            )
+            return "unknown"
+
         if len(opened) > 1 and checkout.local_pull(pr.head_sha, pr.base_sha) is None:
-            fetched = checkout.fetch(pr.number, pr.base_ref, self.watch.config.trusted_ref)
-            if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
-                return "unknown"
+            fetched_head = None
+            reason = f"could not verify ancestry at the pinned head and base {pr.base_sha}"
+            try:
+                fetched_head = fetch_pull(checkout, pr, self.watch.config.trusted_ref).head_sha
+            except CheckoutError as exc:
+                reason = str(exc)
+            # The full fetch can load our exact commits even when its ref tips
+            # moved or their merge-base failed. Live refs are fenced at landing.
+            if checkout.local_pull(pr.head_sha, pr.base_sha) is None:
+                return unknown(pr, fetched_head, reason)
 
         cache = self._ancestry_pairs if memoize and len(opened) > 1 and checkout.has_stable_ancestry() else None
         published = set()
@@ -262,18 +277,26 @@ class ProtectedLanding:
             if other.number == pr.number:
                 continue
             if not SHA.fullmatch(other.head_sha):
-                return "unknown"
+                return unknown(other, None, "invalid head pin")
             key = (pr.head_sha, pr.base_sha, other.head_sha)
             verdict = cache.get(key) if cache is not None else None
             if verdict is None:
-                common = checkout.merge_bases(pr.head_sha, other.head_sha)
-                if common is None:
-                    fetched = checkout.fetch(other.number, other.base_ref, self.watch.config.trusted_ref)
-                    if fetched.head_sha != other.head_sha:
-                        return "unknown"
+                fetched_head = None
+                reason = "could not verify ancestry at the pinned head"
+                try:
                     common = checkout.merge_bases(pr.head_sha, other.head_sha)
+                    if common is None:
+                        try:
+                            fetched_head = fetch_pull_head(checkout, other)
+                        except CheckoutError as exc:
+                            reason = str(exc)
+                        # The fetched ref may have moved ahead. Only the exact pinned
+                        # commit, not the mutable tip we fetched, can settle this pair.
+                        common = checkout.merge_bases(pr.head_sha, other.head_sha)
+                except CheckoutError as exc:
+                    return unknown(other, fetched_head, str(exc))
                 if common is None:
-                    return "unknown"
+                    return unknown(other, fetched_head, reason)
                 verdict = "independent"
                 for sha in common:
                     if sha in published:
