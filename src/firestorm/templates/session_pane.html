@@ -702,6 +702,8 @@ function markdown(el, {typed = false} = {}) {
   USE_PROFILES: {html: true}, ALLOW_DATA_ATTR: false,
   FORBID_TAGS: ['style', 'link'], FORBID_ATTR: ['id', 'name', 'target', 'style'],
  });
+ // Fenced code is highlighted (code_highlight.js): Prism escapes what it highlights, so it follows the sanitizer.
+ window.FirestormHighlight?.codeBlocks(el);
  // A table scrolls sideways in its own box rather than squeezing its columns to fit the bubble.
  for (const table of el.querySelectorAll('table')) {
   const scroll = document.createElement('div');
