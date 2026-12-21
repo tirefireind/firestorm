@@ -20,9 +20,7 @@ _WATCH = NativePlugin(
             EffectSignature(("span", "pull", "head", "base", "visible_hold"), "activation", "start_repair")
         ),
         "mend_start_restack": Effect(EffectSignature(("pull", "head", "base"), "activation", "schedule_restack")),
-        "mend_close_follow_up": Effect(
-            EffectSignature(("activation", "pull", "head"), "settlement", "close_repair")
-        ),
+        "mend_close_follow_up": Effect(EffectSignature(("activation", "pull", "head"), "settlement", "close_repair")),
         # The review reactor can request these operations only on the bound watch's
         # observations. The service still checks the live fences and owns execution.
         "review_take_triggers": Effect(
@@ -131,4 +129,90 @@ _WATCH = NativePlugin(
     },
 )
 
-PLUGINS = PluginRegistry((agent.PLUGIN, chit.PLUGIN, forgejo.PLUGIN, git.PLUGIN, ledger.PLUGIN, midden.PLUGIN, _WATCH))
+_DOCS = NativePlugin(
+    "docs",
+    effects={
+        "docs_put": Effect(
+            EffectSignature(("collection", "documents"), "document_receipt", "write_storm_documents"),
+            starlark="""    def docs_put_many(key, collection, documents):
+        return host_effect(key, "docs_put", dict(collection = collection, documents = documents))
+
+    def docs_put(key, collection, doc_id, doc, partition_key = "", sort_key = "", schema_ver = 1, expires_at = None):
+        return docs_put_many(key, collection, [dict(
+            doc_id = doc_id, doc = doc, partition_key = partition_key, sort_key = sort_key,
+            schema_ver = schema_ver, expires_at = expires_at,
+        )])
+""",
+        ),
+        "docs_get": Effect(
+            EffectSignature(("collection", "doc_id"), "document_receipt", "read_storm_documents"),
+            starlark="""    def docs_get(key, collection, doc_id):
+        return host_effect(key, "docs_get", dict(collection = collection, doc_id = doc_id))
+""",
+        ),
+        "docs_query": Effect(
+            EffectSignature(
+                (
+                    "collection",
+                    "partition_key",
+                    "sort_prefix",
+                    "sort_gt",
+                    "sort_gte",
+                    "sort_lt",
+                    "sort_lte",
+                    "where",
+                    "limit",
+                ),
+                "document_receipt",
+                "read_storm_documents",
+            ),
+            starlark="""    def docs_query(
+        key, collection, partition_key = None, sort_prefix = None, sort_gt = None, sort_gte = None,
+        sort_lt = None, sort_lte = None, where = {}, limit = 256,
+    ):
+        return host_effect(key, "docs_query", dict(
+            collection = collection, partition_key = partition_key, sort_prefix = sort_prefix, sort_gt = sort_gt,
+            sort_gte = sort_gte, sort_lt = sort_lt, sort_lte = sort_lte, where = where, limit = limit,
+        ))
+""",
+        ),
+        "docs_patch": Effect(
+            EffectSignature(
+                ("collection", "doc_id", "patch", "expected_rev"),
+                "document_receipt",
+                "write_storm_documents",
+            ),
+            starlark="""    def docs_patch(key, collection, doc_id, patch, expected_rev = None):
+        return host_effect(key, "docs_patch", dict(
+            collection = collection, doc_id = doc_id, patch = patch, expected_rev = expected_rev,
+        ))
+""",
+        ),
+    },
+)
+
+_EMBEDDINGS = NativePlugin(
+    "embeddings",
+    effects={
+        "embed": Effect(
+            EffectSignature(("texts", "profile"), "embedding_receipt", "compute_embeddings"),
+            starlark="""    def embed(key, texts, profile = "default"):
+        return host_effect(key, "embed", dict(texts = texts, profile = profile))
+""",
+        ),
+    },
+)
+
+PLUGINS = PluginRegistry(
+    (
+        agent.PLUGIN,
+        chit.PLUGIN,
+        forgejo.PLUGIN,
+        git.PLUGIN,
+        ledger.PLUGIN,
+        midden.PLUGIN,
+        _WATCH,
+        _DOCS,
+        _EMBEDDINGS,
+    )
+)

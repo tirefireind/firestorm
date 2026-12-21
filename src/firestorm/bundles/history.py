@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import starlark as sl
@@ -15,7 +16,9 @@ import starlark as sl
 from firestorm.bundles.manifest import Bundle, bundle_loader, digest
 from firestorm.bundles.runtime import RuleError, actor_requests, pack_records
 from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, function_parts, new_starlark_module
+from firestorm.plugins.protocol import MAX_COROUTINE_FUTURES
 from firestorm.plugins.registry import PLUGINS
+from firestorm.plugins.values import valid_key
 
 if TYPE_CHECKING:
     from firestorm.statechart import StateChart
@@ -36,21 +39,33 @@ def call(args, paths):
 
 _HARNESS = (
     """
-def replay(values, paths, results, legacy, webhook):
+def replay(values, paths, results, legacy, webhook, allow_host_effects):
     event, attrs, resources = _restore(values, paths)
     actors = {}
     publications = []
     completions = []
     webhook_effects = []
 
+    def flow_plan():
+        return {"actors": actors, "publications": publications, "completions": completions}
+
+    def host_effect(key, name, args):
+        if key in actors:
+            fail("duplicate effect future: %s" % key)
+        _capture_host_effect(key, name, args)
+        if key not in results:
+            _suspend(flow_plan())
+        return results[key]
+
 """
+    + "".join(PLUGINS.effects[name].starlark for name in ("docs_put", "docs_get", "docs_query", "docs_patch", "embed"))
     + PLUGINS.effects["spawn_actor"].starlark
     + """
     def await_all(futures):
         if [key for key in futures if key not in actors]:
             fail("await_all requires futures from spawn_actor")
         if [key for key in futures if key not in results]:
-            _suspend({"actors": actors, "publications": publications, "completions": completions})
+            _suspend(flow_plan())
         return [results[key] for key in futures]
 
 """
@@ -69,6 +84,11 @@ def replay(values, paths, results, legacy, webhook):
     actions = dict(spawn_actor = spawn_actor, await_all = await_all, done = done)
     if webhook:
         actions.update(trigger_watch = trigger_watch, wake_pr_owner = wake_pr_owner)
+    if allow_host_effects:
+        actions.update(
+            docs = struct(put = docs_put, put_many = docs_put_many, get = docs_get, query = docs_query, patch = docs_patch),
+            embed = embed,
+        )
     item = event.get("pr", {})
     _entry(struct(
         event = event,
@@ -78,7 +98,7 @@ def replay(values, paths, results, legacy, webhook):
         actions = struct(**actions),
         item = struct(post = post, **item),
     ))
-    plan = {"actors": actors, "publications": publications, "completions": completions}
+    plan = flow_plan()
     if webhook:
         plan["webhook_effects"] = webhook_effects
     return plan
@@ -110,6 +130,12 @@ def verify_rule_layers(bundle: Bundle) -> None:
             raise RuleError(f"pinned layer {layer} does not match its digest")
 
 
+@dataclass
+class _ReplayPass:
+    waiting: dict[str, Any] | None = None
+    host_effects: dict[str, Any] = field(default_factory=dict)
+
+
 class HistoricalRules:
     def __init__(self, bundle: Bundle, manifest_id: str) -> None:
         if bundle.manifest_id != manifest_id:
@@ -118,11 +144,21 @@ class HistoricalRules:
         self._bundle = bundle
         self._loader = bundle_loader(bundle)
         self._cache: dict[tuple[str, str, bool], sl.FrozenModule] = {}
-        self._waiting: ContextVar[dict[str, Any] | None] = ContextVar("historical_waiting", default=None)
+        self._replay_pass: ContextVar[_ReplayPass] = ContextVar("historical_replay_pass")
 
     def _suspend(self, plan: dict[str, Any]) -> None:
-        self._waiting.set(plan)
+        self._replay_pass.get().waiting = plan
         raise RuntimeError("flow is waiting for effects")
+
+    def _capture_host_effect(self, key: str, name: str, args: dict[str, Any]) -> None:
+        # The bridge converts nested Starlark containers to detached Python values
+        # here, even when the harness is about to return an already-settled receipt.
+        effects = self._replay_pass.get().host_effects
+        if not valid_key(key):
+            raise ValueError("host effect futures require bounded string keys")
+        if key in effects:
+            raise ValueError(f"duplicate effect future: {key}")
+        effects[key] = {"effect": name, "args": args}
 
     def _module(self, ref: dict[str, str] | str, *, coroutine: bool = False) -> sl.FrozenModule:
         if not isinstance(ref, str) and (not isinstance(ref, dict) or ref.get("kind") != "function"):
@@ -140,6 +176,7 @@ class HistoricalRules:
             source = f"load({json.dumps(label)}, _entry = {json.dumps(function)})\n" + _RESTORE
             if coroutine:
                 module.add_callable("_suspend", self._suspend)
+                module.add_callable("_capture_host_effect", self._capture_host_effect)
                 source += _HARNESS
             try:
                 ast = sl.parse("flow_runtime.star", source, dialect=STARLARK_DIALECT)
@@ -196,22 +233,36 @@ class HistoricalRules:
         *,
         resources: dict[str, Any] | None = None,
         webhook: bool = False,
+        allow_host_effects: bool = False,
     ) -> dict[str, Any]:
         legacy = isinstance(ref, str)
         module = self._module(ref, coroutine=True)
-        tracking = self._waiting.set(None)
+        current_pass = _ReplayPass()
+        tracking = self._replay_pass.set(current_pass)
         try:
-            plan = module.call("replay", *pack_records([event, attrs, resources or {}]), results, legacy, webhook)
+            plan = module.call(
+                "replay",
+                *pack_records([event, attrs, resources or {}]),
+                results,
+                legacy,
+                webhook,
+                allow_host_effects,
+            )
             suspended = False
         except sl.StarlarkError as exc:
-            plan = self._waiting.get()
+            plan = current_pass.waiting
             if plan is None:
                 raise RuleError(f"could not evaluate flow: {exc}") from exc
             suspended = True
         finally:
-            self._waiting.reset(tracking)
+            self._replay_pass.reset(tracking)
         actors, publications, completions = plan["actors"], plan["publications"], plan["completions"]
         actors = actor_requests(actors, default_attempts=2 if legacy else 1)
+        host_effects = current_pass.host_effects
+        if len(actors) + len(host_effects) > MAX_COROUTINE_FUTURES or actors.keys() & host_effects:
+            raise RuleError(f"a flow can declare at most {MAX_COROUTINE_FUTURES} futures with unique bounded keys")
+        if allow_host_effects:
+            plan["host_effects"] = host_effects
         if len(publications) + len(completions) > 1:
             raise RuleError("a flow can finish or publish only once")
         if (publications or completions) and set(actors) - results.keys():

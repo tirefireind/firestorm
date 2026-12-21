@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol
 
+MAX_COROUTINE_FUTURES = 63
+
 
 @dataclass(frozen=True)
 class EffectSignature:
@@ -32,6 +34,7 @@ class HostAccess:
     grants: frozenset[str]
     holds: Callable[[str], bool]
     filesystem: str = "none"
+    storm_id: str | None = None
 
 
 @dataclass(frozen=True)
