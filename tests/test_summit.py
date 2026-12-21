@@ -558,10 +558,49 @@ def test_implementer_can_finish_only_its_own_conversation(tmp_path: Path) -> Non
     assert receipt["reason"] == "implementer_finished"
 
 
+def test_apex_implementer_cannot_finish_even_with_a_legacy_receipt(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    owner = commands.create_agent(rig.web, task="Coordinate an adapter fix.")["job_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [sid] = rig.web.active_conversation_sessions(owner)
+    _saved_chat(tmp_path, sid)
+    assert commands.job_settings(rig.web, owner).apex
+    assert 'action="finish"' not in rig.runners.prompts[sid]
+    with pytest.raises(ValueError, match="finish is unavailable"):
+        rig.ask(sid, "finish", summary="Adapter fixed.")
+    assert rig.web.q.conversation_finish_request(session_id=sid, parked=False) is None
+
+    # Simulate a receipt accepted by an older console before the upgrade.
+    with rig.web.q.transaction() as tx:
+        tx.insert_event(
+            job_id=owner, session_id=sid, kind="conversation_finish_requested",
+            body=json.dumps({"type": "conversation_finish_requested", "command_id": "old-finish", "summary": "Done."}),
+        )
+    rig.settle(sid)
+    rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
+    rig.tick(1, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "running"  # No early handback on the stale receipt.
+
+    service.idle_hibernate_seconds = 0
+    rig.tick(2, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernating"
+    record_helper_exit(rig, sid)
+    rig.tick(3, service, sweep=False)
+    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.q.conversation_finish_request(session_id=sid, parked=True)
+    assert not rig.web.close_conversation(
+        owner, idle_sessions=(), auto_close_at=NOW, finished_head=sid, has_pending_mail=lambda _: False,
+    )
+    assert rig.web.job(owner)["state"] == "running"
+    assert not any(e["type"] == "conversation_auto_closed" for e in rig.web.events(sid))
+    assert rig.web.close_conversation(owner)  # Explicit director close is unaffected.
+
+
 @pytest.mark.parametrize("forge_available", [True, False])
 def test_finish_checks_for_directly_published_prs_after_parking(tmp_path: Path, monkeypatch, forge_available: bool) -> None:
     rig = Rig(tmp_path)
-    owner = commands.create_agent(rig.web, task="Fix one adapter.")["job_id"]
+    owner = commands.create_agent(rig.web, task="Fix one adapter.", started_by=commands.CONTROL_MCP_OWNER)["job_id"]
     service = rig.make(owner)
     rig.tick(0, service)
     [sid] = rig.web.active_conversation_sessions(owner)
@@ -594,7 +633,7 @@ def test_finish_checks_for_directly_published_prs_after_parking(tmp_path: Path, 
 
 def test_finish_refreshes_owned_pr_state_without_a_review_watch(tmp_path: Path, monkeypatch) -> None:
     rig = Rig(tmp_path)
-    owner = commands.create_agent(rig.web, task="Fix one adapter.")["job_id"]
+    owner = commands.create_agent(rig.web, task="Fix one adapter.", started_by=commands.CONTROL_MCP_OWNER)["job_id"]
     service = rig.make(owner)
     rig.tick(0, service)
     [sid] = rig.web.active_conversation_sessions(owner)
@@ -789,10 +828,12 @@ def test_reopening_a_legacy_delegated_conversation_does_not_restore_apex(tmp_pat
     launch = json.loads(rig.web.q.conversation_launch(job_id=job).launch)
     assert launch["options"]["apex"] is False
     launch["options"]["apex"] = True
+    launch["apex"] = True
     with rig.web.q.transaction() as tx:
         tx.update_conversation_launch(id=job, launch=json.dumps(launch))
         tx.set_job_state(job_id=job, state="done")
     assert rig.web.reopen_conversation(job)["state"] == "running"
+    assert not rig.web.conversation_configuration(job).get("apex", False)
     assert not commands.job_settings(rig.web, job).apex
     assert job not in rig.web.cross_job_authorities()
     if provenance == {"bounded": True}:
@@ -1118,8 +1159,7 @@ def _validation_question(runtime, job, sid):
 def test_explicit_finish_retires_a_delivered_discussion(tmp_path, monkeypatch, bounded):
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Validate both patches.", started_by=commands.CONTROL_MCP_OWNER if bounded else None,
-        bounded=bounded,
+        rig.web, task="Validate both patches.", started_by=commands.CONTROL_MCP_OWNER, bounded=bounded,
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)
@@ -1404,7 +1444,7 @@ def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_
 def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, blocker: str) -> None:
     rig = Rig(tmp_path)
     job = commands.create_agent(
-        rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER if bounded else None, bounded=bounded
+        rig.web, task="Audit one adapter.", started_by=commands.CONTROL_MCP_OWNER, bounded=bounded
     )["job_id"]
     service = rig.make(job)
     rig.tick(0, service)

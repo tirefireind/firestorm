@@ -3263,6 +3263,9 @@ class Supervising:
                     context,
                     branch=branch,
                     director_access=config.apex,
+                    can_finish=not conversation or self.service.web_store.conversation_allows_auto_close(
+                        config.id, conversation["mode"], runner_finish=True,
+                    ),
                     suggest_title=bool(
                         not heads and conversation and conversation["title"] == config.title
                         and not conversation["title_pinned"]
@@ -3456,8 +3459,8 @@ class Supervising:
     ) -> bool:
         if not events:
             return False
-        if self.service.conversation and self.service.web_store.q.conversation_finish_request(
-            session_id=activation, parked=False,
+        if self.service.conversation and self.service.web_store.conversation_finish_request(
+            self.config.id, activation, parked=False,
         ):
             # Finish subsumes dispatcher receipts, not directed mailbox messages.
             self.records.delivered(self.config.id, events[-1].seq, now)
