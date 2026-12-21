@@ -219,6 +219,9 @@ def test_watchdog_and_supervision_callback_pins(stock_pins, name, watchdog, prim
         bundle, reached[prime], ("decisions", "prime_event_ambient"), "supervision.star", "prime_event_ambient"
     )
     assert_reach(ambient, {"run": ()}, {})
+    for symbol in ("head_offer", "task_offer"):
+        graph = pinned_graph(bundle, reached[prime], ("attr", symbol), "offers.star", symbol)
+        assert_reach(graph, {"run": ()}, {})
 
     # The graph stages above replaced these separate opaque bindings.
     assert not {"merge_phase", "release_orphan_hold"} & reached[prime].declaration["decisions"].keys()

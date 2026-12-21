@@ -33,6 +33,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,8 @@ from firestorm.bundles.follow import AMBIENT
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH
 from firestorm.bundles.prompt_fragments import fragment
+from firestorm.bundles.rule_graph import RuleGraph
+from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, library_loader
 from firestorm.burndown_list import hotspots as list_hotspots
 from firestorm.burndown_list import label as list_label
 from firestorm.burndown_list import sync as sync_burndown_list
@@ -392,6 +395,16 @@ def _has_native_objection(pr: PullRequest, reviews: list[Any]) -> bool:
     # landing. In particular, a push does not supersede a reviewer's verdict.
     return bool(
         review_status(reviews, pr.author, "", "pending", "", "pending", None, True, select=None).get("mandatory")
+    )
+
+
+@cache
+def _default_offer_graph(slot: str) -> RuleGraph:
+    """Unbound jobs and older pins use the same installed policy as the shipped templates."""
+    label = f"{DEFS_LABEL}:offers.star"
+    return RuleGraph(
+        {"kind": "graph_ref", "label": label, "name": slot},
+        library_loader({label: DEFS.joinpath("offers.star").read_text()}),
     )
 
 
@@ -876,14 +889,30 @@ class Supervising:
         """Each tracked debt ledger's rows now, on the prime's own branches: its burndown list."""
         return self.ledgers.debt_rows(self.config.id, self._own_branches() - {self.config.trusted_ref})
 
-    def smallest_debt_ledger(self, debt: dict[str, list[str]]) -> str | None:
-        """Prefer the smallest remaining in-scope ledger, with the prime's focus breaking a tie."""
+    def _offer_decision(self, slot: str, *facts: Any) -> Any:
+        bound = self.service.bound
+        graph = bound.attr_graph(slot) if bound is not None else None
+        if graph is None:
+            graph = _default_offer_graph(slot)
+        return graph.evaluate(list(facts), [])[0]
+
+    def _task_offer_rank(self, debt: dict[str, list[str]]) -> tuple[str, int] | None:
         grade = self.records.goal_loop(self.config.id)
         focus = json.loads(grade.focus_ledgers) if grade else []
-        first = focus[0] if focus else None
-        return min(
-            (name for name, rows in debt.items() if rows), key=lambda n: (len(debt[n]), n != first, n), default=None
+        rank = self._offer_decision(
+            "task_offer", {name: len(rows) for name, rows in debt.items()}, focus[0] if focus else ""
         )
+        if rank is None:
+            return None
+        ledger, priority = rank.get("ledger"), rank.get("priority")
+        if not isinstance(ledger, str) or not debt.get(ledger) or type(priority) is not int:
+            raise ValueError("task offer rank must name a ledger with open debt and an integer priority")
+        return ledger, priority
+
+    def smallest_debt_ledger(self, debt: dict[str, list[str]]) -> str | None:
+        """Use the same ledger choice for the watchdog's priority-stall analysis and task offers."""
+        rank = self._task_offer_rank(debt)
+        return rank[0] if rank else None
 
     def task_ledgers(self, tasks: list[Any], names: set[str]) -> dict[int, set[str]]:
         """Resolve exact ledger and plan-item references in briefs, including earlier work on the same PR."""
@@ -905,16 +934,16 @@ class Supervising:
     def _prioritize_tasks(self) -> None:
         if not self._offered:
             return
-        debt = self._debt_rows()
-        first = self.smallest_debt_ledger(debt)
-        if first is None:
+        rank = self._task_offer_rank(self._debt_rows())
+        if rank is None:
             return
+        first, priority = rank
         tasks = self.records.tasks(self.config.id)
         linked = self.task_ledgers(tasks, {first})
         for request in self._offered:
             task = request.key.removeprefix("span:")
             if task.isdecimal() and first in linked.get(int(task), ()):
-                request.priority = -10
+                request.priority = priority
 
     @staticmethod
     def _hotspots(debt: dict[str, list[str]], limit: int) -> str:
@@ -1017,34 +1046,22 @@ class Supervising:
             return []
         return [self._wake_text("burned_down")]
 
-    def _resurrected(self, previous: Any) -> bool:
-        """Whether a storm whose head finished has work again: played since, a restated goal, something it was
-        told, a new plan item, or a tracked ledger grown since. A storm that has none is settled as done."""
-        store, job = self.service.web_store, self.config.id
+    def _head_work_signal(self, previous: Any, job: dict[str, Any]) -> str:
+        """Observe the first fresh signal without reading plan or ledger history unnecessarily."""
         since = _parse(previous.finished_at or previous.started_at)
-        state = (store.job(job) or {}).get("state")
-        played = state not in (storms.DONE, None) and _parse(str((store.job(job) or {}).get("updated_at"))) > since
+        if job.get("state") not in (storms.DONE, None) and _parse(str(job.get("updated_at"))) > since:
+            return "played"
         # A head from before heads recorded their goal has no digest: that is no restated goal.
-        work = (
-            played
-            or bool(previous.goal_digest)
-            and previous.goal_digest != self._goal_digest()
-            or any(
-                _parse(row.at) > since and not row.ambient and not row.text.startswith("You asked finish")
-                for row in self.records.events(job)
-            )
-            or any(
-                _parse(event.get("ts") or "") > since for event in self._plan_events() if event.get("event") == "queued"
-            )
-            or self.ledgers.grew_since(job, since)
-        )
-        if not work:
-            if state not in (storms.DONE, *storms.HELD):
-                storms.finish(store, job)  # finished before storms could be done: settle it now
-            return False
-        if state == storms.DONE:
-            storms.resume(store, job)
-        return True
+        if previous.goal_digest and previous.goal_digest != self._goal_digest():
+            return "goal_changed"
+        if any(
+            _parse(row.at) > since and not row.ambient and not row.text.startswith("You asked finish")
+            for row in self.records.events(self.config.id)
+        ):
+            return "event"
+        if any(_parse(event.get("ts") or "") > since for event in self._plan_events() if event.get("event") == "queued"):
+            return "queued_item"
+        return "ledger_growth" if self.ledgers.grew_since(self.config.id, since) else ""
 
     def _plan_events(self) -> list[dict[str, Any]]:
         plan = self.service.instance_root / "ledgers" / self.config.id / "plan.jsonl"
@@ -2920,21 +2937,32 @@ class Supervising:
         if any(row.state == "running" for row in heads):
             return None
         previous = heads[-1] if heads else None
-        store = self.service.web_store
-        if (
-            previous is not None
-            and previous.state == "hibernated"
-            and self.service.conversation
-            and not store.conversation_wake_pending(self.config.id)
-            and not store.has_due_head_wake(self.config.id, now)
-        ):
-            return None
         if previous and previous.activation_id in self.service.stopping | self.service.unreleased:
             return None  # The retiring runner may still be writing the shared Pi session.
-        # Only the latest head says whether the storm is done; new work since it finished resurrects it.
-        if previous is not None and previous.state == "finished" and not self.service.conversation:
-            if not store.has_due_head_wake(self.config.id, now) and not self._resurrected(previous):
-                return None
+        store = self.service.web_store
+        conversation = bool(self.service.conversation)
+        state = previous.state if previous else ""
+        sleeping = conversation and state == "hibernated"
+        finished = not conversation and state == "finished"
+        wake = (sleeping and store.conversation_wake_pending(self.config.id)) or (
+            (sleeping or finished) and store.has_due_head_wake(self.config.id, now)
+        )
+        # Only the latest head says whether the storm is done. An exact wake does not need work history.
+        inspect = finished and not wake
+        job = (store.job(self.config.id) or {}) if inspect else {}
+        work = self._head_work_signal(previous, job) if inspect else ""
+        action = self._offer_decision("head_offer", state, conversation, wake, work)
+        if action == "wait" or (sleeping and not wake):
+            return None
+        if action == "settle" and inspect and not work:
+            if job.get("state") not in (storms.DONE, *storms.HELD):
+                storms.finish(store, self.config.id)  # A finished head can predate the job's done state.
+            return None
+        if action == "reopen" and inspect and work:
+            if job.get("state") == storms.DONE:
+                storms.resume(store, self.config.id)
+        elif action != "offer" or inspect:
+            raise ValueError(f"invalid head offer decision {action!r} for head state {state!r}")
 
         async def start(slot: int, now: datetime) -> dict[str, Any]:
             if self.service.conversation and self.service.web_store.job(self.config.id)["state"] in (
