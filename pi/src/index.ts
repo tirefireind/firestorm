@@ -402,7 +402,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Submit pull request review",
 		description: fragmentReview
 			? "Submit a v2 observation report for the assigned pull request head."
-			: "Submit the result for the assigned pull request head. Supply report for a structured reviewer assignment, or verdict, body, summary and checks for a standalone verdict.",
+			: "Submit the result for the assigned pull request head. For a panel assignment supply report (never approve or request_changes as the outer verdict). For a standalone assignment supply verdict, body, summary and checks, without report.",
 		promptSnippet: fragmentReview
 			? "Submit a v2 observation report for the assigned head; stop when recorded"
 			: "Submit a report or verdict for the assigned head; stop when recorded, or follow any requested refinement and resubmit",
@@ -501,7 +501,7 @@ export default function (pi: ExtensionAPI) {
 			return {
 				content: [{ type: "text", text: params.report
 					? `Report recorded as ${result.command_id} for the workflow.`
-					: `Verdict ${result.verdict} recorded as ${result.command_id}. Firestorm posts it; this review is finished.` }],
+					: `Verdict ${result.verdict} recorded as ${result.command_id}. Firestorm handles publication; this review is finished.` }],
 				details: result,
 			};
 		},
@@ -626,7 +626,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "firestorm_look",
 		label: "Look at what Firestorm sees",
-		description: "Read what Firestorm sees: `overview` (storms with their projects, conversations, watches, and the admission queue), `storm` {job_id} (inspect a storm by ID even before it starts), `conversations` {project?}, `watch` {watch_id} (one watch in full: pull requests, flake spans, ledger entries or chit tickets, and their turns), `pull_request` {watch_id, number}, `flake_span` {watch_id, span}, `sessions` {job_id}, `session` {session_id}, `transcript` {session_id, after, limit}, `self` (your conversation or your storm's workflow), `minions` (the minions available to your storm), and `ledgers` {job_id?, ledger?, query?, status?, include_rows?, limit?} (a storm's burndown ledgers and plan). An Apex session can inspect storms across every project on this instance.",
+		description: "Read what Firestorm sees: `overview` (storms with their projects, conversations, watches, and the admission queue), `storm` {job_id} (inspect a storm by ID even before it starts), `consultations` {parent_job_id?, subtree?, include_discussing?} (Apex can list direct or recursive delegates’ open consultations), `conversations` {project?}, `watch` {watch_id} (one watch in full: pull requests, flake spans, ledger entries or chit tickets, and their turns), `pull_request` {watch_id, number}, `flake_span` {watch_id, span}, `sessions` {job_id}, `session` {session_id}, `transcript` {session_id, after, limit}, `self` (your conversation or your storm's workflow), `minions` (the minions available to your storm), and `ledgers` {job_id?, ledger?, query?, status?, include_rows?, limit?} (a storm's burndown ledgers and plan). An Apex session can inspect storms across every project on this instance.",
 		promptSnippet: "Read Firestorm's jobs, watches, pull requests, tasks and agent sessions",
 		parameters: {
 			type: "object",

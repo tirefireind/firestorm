@@ -756,7 +756,7 @@ class WatchService:
         triggers: list[dict[str, Any]],
     ) -> dict[str, Any]:
         last = self.store.last_sweep(self.job_id)
-        clock = self.store.q.workflow_replay_clock(watch_id=self.job_id).next_at
+        clock = self.store.q.review_run_replay_clock(watch_id=self.job_id).next_at
         wakes = self.web_store.q.due_agent_wakes(job_id=self.job_id, now=now.astimezone(timezone.utc).isoformat())
         return {
             "triggers": [{key: t[key] for key in ("id", "source", "retry")} for t in triggers],
@@ -894,19 +894,25 @@ class WatchService:
         events = records.q.undelivered_dispatch_events(watch_id=job).fetchall()
         if events:
             records.delivered(job, events[-1].seq, now)
+        summary = json.loads(receipt.body)["summary"]
         if web.close_conversation(
             self.conversation["id"],
             idle_sessions=(),
             auto_close_at=now,
             finished_head=parked.id,
+            summary=summary,
             has_pending_mail=self._conversation_has_pending_mail,
         ):
+            # Cross-job authorities already get the durable terminal notice from the store.
             parent = self.conversation["parent_job_id"]
-            bounded = (web.conversation_configuration(job) or {}).get("bounded")
-            if bounded and parent and (web.job(parent) or {}).get("state") == "running":
-                summary = json.loads(receipt.body)["summary"]
-                self.work.records.event(parent, f"Helper {job} finished: {summary}", now)
-                web.submit_watch_trigger(parent, source="watchdog", reason=f"helper {job} finished")
+            if (
+                parent
+                and (web.conversation_configuration(job) or {}).get("bounded")
+                and (web.job(parent) or {}).get("state") == "running"
+                and parent not in web.cross_job_authorities()
+            ):
+                records.event(parent, f"Helper {job} finished: {summary}", now)
+                web.submit_watch_trigger(parent, source="helper-completion", reason=f"helper {job} finished")
             commands.wake_dispatcher(self.instance_root)
 
     def _conversation_has_pending_mail(self, job_id: str) -> bool:

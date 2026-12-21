@@ -179,6 +179,54 @@ def test_missing_readable_extra_does_not_discard_valid_mounts_or_bypass_validati
                 sandbox(overlap)
 
 
+@pytest.mark.parametrize("role", ["critic", "mender", "supervisor", "tank-reader", "tank-writer"])
+def test_every_filesystem_policy_reads_the_transcripts_kept_files(tmp_path, monkeypatch, role):
+    """Large attachments are kept beside the transcript and named in its prompts by path: every policy mounts them
+    read-only, whichever activation resumes the transcript. (The mount contract only: a tank's own file tools still
+    refuse paths outside its checkout, and tanks take no uploads.)"""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    common = tmp_path / "repo.git"
+    common.mkdir()
+    pi = tmp_path / "projects/firestorm/pi/src"
+    pi.mkdir(parents=True)
+    for entry in ("index.ts", "tank-files.ts"):
+        (pi / entry).touch()
+    tattle = tmp_path / "projects/tattle/pi/src/extension.ts"
+    tattle.parent.mkdir(parents=True)
+    tattle.touch()
+    (tmp_path / "bwrap").touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    linked = common / "worktrees" / "checkout"  # a critic's checkout is a linked worktree of the store
+    linked.mkdir(parents=True)
+
+    def git(command, **_):
+        return str(linked if "--absolute-git-dir" in command else common)
+
+    monkeypatch.setattr(control_sandbox.subprocess, "check_output", git)
+    session_dir = tmp_path / "activations" / "root-1" / "pi-session"
+    session_dir.mkdir(parents=True)
+    entry = "tank-files.ts" if role.startswith("tank-") else "index.ts"
+
+    prefix = control_sandbox.prepare_session_sandbox(
+        PROFILES[role],
+        session_dir,
+        sys.executable,
+        worktree=checkout,
+        extension_path=pi / entry,
+        bazel_cache_dir=tmp_path / "cache",
+        artifact_dir=tmp_path / "artifact",
+    ).prefix
+    kept = str((tmp_path / "activations" / "root-1" / "files").resolve())
+    binds = [
+        prefix[i : i + 3]
+        for i in range(len(prefix) - 2)
+        if prefix[i].startswith("--") and kept in prefix[i + 1 : i + 3]
+    ]
+    assert binds == [("--ro-bind", kept, kept)]
+
+
 @pytest.mark.parametrize(("role", "bind"), [("tank-reader", "--ro-bind"), ("tank-writer", "--bind")])
 def test_room_launch_mounts_only_its_workspace_and_room_resources(tmp_path_factory, monkeypatch, role, bind):
     root = tmp_path_factory.mktemp("room")

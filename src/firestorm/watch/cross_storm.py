@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from firestorm.mailbox_policy import resolve_policy
+from firestorm.plugins.agent import delegated_answer_principal
 from firestorm.trackers.tattle import packaged_tracker
 from firestorm.watch import commands
 from firestorm.watch.legacy_retirement import legacy_retirement
@@ -175,25 +176,28 @@ async def carry_out(
 
         if action == "archive_storm":
             return storms.archive(store, job, work.service.instance_root)
-        said = {"pause_storm": storms.pause, "resume_storm": storms.resume, "cancel_storm": storms.stop}[action](
-            store, job
-        )
+        if action == "cancel_storm":
+            said = storms.stop(store, job, summary=payload.get("reason") or "")
+        else:
+            said = {"pause_storm": storms.pause, "resume_storm": storms.resume}[action](store, job)
         work.records.event(
             job, f"{me}: {said}" + (f" ({payload['reason']})" if payload.get("reason") else ""), now, ambient=True
         )
         store.submit_watch_trigger(job, source=f"apex:{me}", reason=action)
         return said
     if action == "answer_consultation":
+        author = delegated_answer_principal(me)
         res = store.answer_consultation_durable(
             job_id=job,
             consultation_id=payload["consultation_id"],
             expected_revision=payload["expected_revision"],
             key=f"apex-consult:{me}:{payload['consultation_id']}:{payload['expected_revision']}",
+            answered_by=author,
             option_id=payload.get("option_id"),
             message=payload.get("message") or "",
             ignore=bool(payload.get("ignore", False)),
         )
-        store.submit_watch_trigger(job, source=f"apex:{me}", reason="consultation answered")
+        store.submit_watch_trigger(job, source=author, reason="consultation answered")
         return f"consultation {res['consultation_id']} is now {res['state']}"
     if action == "send_storm_message":
         # Only an explicit caller address pins an incarnation before admission.

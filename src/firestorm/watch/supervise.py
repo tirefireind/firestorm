@@ -821,6 +821,7 @@ class Supervising:
         if (
             not c
             or c["job_id"] != self.config.id
+            or (web.consultation_decision(c["decision"]) or {}).get("answered_by", "director") != "director"
             or c["state"] not in {"response_queued", "delivering", "discussing", "resolved", "applied"}
         ):
             return None
@@ -2760,12 +2761,14 @@ class Supervising:
             for head in self._heads_running():
                 await self.service.close(head.activation_id, "finished", now, detail=payload["summary"])
             if config.parent:
+                self.records.put_child(config.parent, config.id, "finished", now)
+            # Done: it runs nothing and holds no token until new work resurrects it.
+            notified_parent = storms.finish(self.service.web_store, config.id, summary=payload["summary"])
+            # If the transition queued a durable notice for this parent, don't wake it via dispatch as well.
+            if config.parent and config.parent != notified_parent:
                 self.records.event(
                     config.parent, f"Prime {config.id} finished: {payload['summary']}", now, root_id=root_id
                 )
-                self.records.put_child(config.parent, config.id, "finished", now)
-            # Done: it runs nothing and holds no token until new work resurrects it.
-            storms.finish(self.service.web_store, config.id)
             return "finished"
         raise ValueError(f"unknown action {action}")
 

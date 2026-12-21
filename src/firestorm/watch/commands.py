@@ -50,7 +50,7 @@ from firestorm.plugins.agent import (
     session_allows,
 )
 from firestorm.runtime.attachments import attachment_refs
-from firestorm.runtime.paths import control_cwd, driver_directory
+from firestorm.runtime.paths import control_cwd, driver_directory, session_files
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.titles import normalize_job_title
 from firestorm.watch.cases import read_supervisor_usage
@@ -1642,6 +1642,17 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
         activation_root = staged_activation
         destination = activation_root / "pi-session"
         destination.mkdir(mode=0o700)
+        # The files the copied history names by path (large attachments) come too, and only those: an attachment
+        # after the fork point is not the fork's. Its paths then name the fork's copies.
+        parent_files = _fork_path(root, "activations", session_root, "files")
+        if parent_files.is_dir():
+            kept, prefix = session_files(destination), f"{parent_files.resolve()}/"
+            for name in sorted(set(re.findall(re.escape(prefix) + r'([^"<>\\\s]+)', text))):
+                source = (parent_files / name).resolve()
+                if source.is_relative_to(parent_files.resolve()) and source.is_file() and not source.is_symlink():
+                    (kept / name).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    shutil.copy2(source, kept / name)
+            text = text.replace(prefix, f"{kept.resolve()}/")
         header = json.loads(text.splitlines()[0])
         transcript_path = destination / f"fork_{header['id']}.jsonl"
         end_offset = transcript_path.write_bytes(text.encode())

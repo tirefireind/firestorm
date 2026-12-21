@@ -769,12 +769,21 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         }
 
     @mcp.tool()
-    def consultations(job_id: str | None = None, state: str | None = None, limit: int = 20) -> list[dict]:
-        """List structured consultations (questions, options, revisions, and decisions), newest first."""
+    def consultations(
+        job_id: str | None = None, state: str | None = None, limit: int = 20, *,
+        parent_job_id: str | None = None, subtree: bool = False, include_discussing: bool = False,
+    ) -> list[dict]:
+        """List consultations, newest first. A parent filter lists its delegates' open questions.
+
+        subtree includes indirect descendants; include_discussing also shows current discussions.
+        """
         store = runtime().store
         if job_id is not None and store.job(job_id) is None:
             raise ValueError(f"no such job: {job_id}")
-        return store.list_consultations(job_id=job_id, state=state, limit=limit)
+        return store.list_consultations(
+            job_id=job_id, state=state, limit=limit, parent_job_id=parent_job_id,
+            subtree=subtree, include_discussing=include_discussing,
+        )
 
     @mcp.tool()
     def consultation(consultation_id: str) -> dict:

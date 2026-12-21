@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, TypeVar
@@ -39,7 +39,7 @@ from starlette.routing import WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from firestorm import project_home, session_files, session_transcript
+from firestorm import project_home, session_files, session_transcript, storms
 from firestorm.activity import activity_for_event, display_activity, sidebar_activity
 from firestorm.archive import archived_work
 from firestorm.bundles import editing, params
@@ -70,18 +70,24 @@ from firestorm.plugins.agent import (
     conversation_display,
     conversation_modes,
     conversation_policy,
+    delegated_answer_attribution,
     session_allows,
     session_display,
 )
 from firestorm.runtime.attachments import (
+    BATCH_SIZE_ERROR,
     IMAGE_SIZE_ERROR,
     IMAGE_SUFFIXES,
+    INLINE_TEXT_BYTES,
     MAX_ATTACHMENTS,
+    MAX_BATCH_BYTES,
     MAX_IMAGE_BYTES,
     MAX_IMAGE_TOTAL_BYTES,
+    MAX_REQUEST_BYTES,
     MAX_TEXT_BYTES,
     TEXT_SIZE_ERROR,
     TEXT_SUFFIXES,
+    UNREADABLE_TEXT_ERROR,
     decode_text,
 )
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, runner_pid_absent
@@ -435,10 +441,14 @@ class Runtime:
                 decision = json.loads(c["decision"] or "{}")
                 selected = decision.get("selected_option") if state in {"resolved", "applied"} else None
                 message = item["message"]
+                attribution = delegated_answer_attribution(decision.get("answered_by", "director"))
                 if selected:
-                    message = f"Owner answered your question: {selected['label']}.\n{selected['consequence']}" + (
-                        f"\nOwner note: {message}" if message.strip() else ""
+                    speaker = attribution or "Owner"
+                    message = f"{speaker} answered your question: {selected['label']}.\n{selected['consequence']}" + (
+                        f"\n{speaker} note: {message}" if message.strip() else ""
                     )
+                elif decision.get("kind") == "reply" and attribution:
+                    message = f"{attribution} replied to your question:\n{message}"
                 if self.store.acceptance_question(c):
                     message = f"Acceptance question: {c['decision_needed']}\n\n{message}"
                 try:
@@ -816,6 +826,9 @@ class Runtime:
                 self.store.envelopes.link(f"consultation:{cid}", root)
             self.store.q.notify_owner_of_question(id=str(uuid.uuid4()), consultation_id=cid, revision=revision)
             self.store.q.job_needs_owner(job_id=job_id)
+            self.store.wake_parent_consultation(
+                self.store.q, job_id, cid, revision, title.strip(), normalized["decision_needed"], normalized_options,
+            )
         await self.emit(
             session["id"],
             "consultation",
@@ -853,6 +866,7 @@ class Runtime:
             consultation_id=consultation_id,
             expected_revision=expected_revision,
             key=f"ignore:{consultation_id}",
+            answered_by="director",
             ignore=True,
             message=note,
         )
@@ -865,12 +879,13 @@ class Runtime:
 
     def expire_owner_questions(self, *, now: datetime | None = None) -> int:
         """Retire overdue owner questions subject to the timeout, including ones already read."""
-        cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=self.owner_question_ttl)
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = now - timedelta(seconds=self.owner_question_ttl)
         questions = [
             asdict(row)
             for row in self.store.q.overdue_owner_questions(cutoff=cutoff.strftime("%Y-%m-%d %H:%M:%S")).fetchall()
         ]
-        expired = 0
+        expired, queued_wake = 0, False
         with self.store.db:
             for question in questions:
                 state = advance_consultation("awaiting_owner", "timeout")
@@ -889,8 +904,29 @@ class Runtime:
                 self.store.q.record_consultation_event(
                     job_id=question["job_id"], session_id=question["session_id"], body=json.dumps(event)
                 )
-                self.store.q.resume_job_from_owner(job_id=question["job_id"])
+                job_id, session_id = question["job_id"], question["session_id"]
+                session = self.store.session(session_id)
+                if (
+                    session
+                    and session["task_ref"] == f"goal:{job_id}"
+                    and self.store.job(job_id)["state"] not in {storms.ARCHIVED, storms.DONE, storms.STOPPED}
+                ):
+                    # Reuse the durable wake outbox so the notice follows a replaced head.
+                    key = f"consultation-expired:{question['id']}:{question['revision']}"
+                    self.store.q.insert_agent_wake(
+                        id=key,
+                        job_id=job_id,
+                        conversation_id=None,
+                        session_id=session_id,
+                        wake_key=key,
+                        wake_at=now.isoformat(),
+                        reason=f"Consultation {question['id']} ({question['title']}) expired without an owner response.",
+                    )
+                    queued_wake = True
+                self.store.q.resume_job_from_owner(job_id=job_id)
                 expired += 1
+        if queued_wake:
+            wake_dispatcher(self.driver_path.parent if self.driver_path else None)
         return expired
 
     async def sweep_owner_questions(self) -> None:
@@ -944,6 +980,7 @@ class Runtime:
             consultation_id=c["id"],
             expected_revision=c["revision"],
             key=key,
+            answered_by="director",
             option_id=option_id,
             message=message,
             attachments=attachments,
@@ -1076,7 +1113,9 @@ class Runtime:
             raise ValueError("this parked session no longer belongs to a conversation; send to a live session")
         if not message.strip() and not uploads:
             raise ValueError("message or attachment is required")
-        attachments = self._save_uploads(session_id, uploads)
+        # A text-only chat has no tool to read a file: text too large for the prompt is refused here, not queued.
+        text_only = bool(conversation) and job_settings(self.store, session["job_id"]).text_only
+        attachments = self._save_uploads(session_id, uploads, reads_files=not text_only)
         if conversation:
             result = self.store.queue_session_message(session["job_id"], session_id, key, message, attachments)
             if result["status"] == "queued":
@@ -1152,12 +1191,28 @@ class Runtime:
         await self.emit(session_id, "delivery", status="observed", detail="runner journal observed the owner message")
         return {"status": "observed", "duplicate": False}
 
-    def _save_uploads(self, session_id: str | None, uploads: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Check and keep uploads as content-addressed artifacts; with no session yet, keep only the files."""
+    def _save_uploads(
+        self, session_id: str | None, uploads: list[dict[str, Any]], *, reads_files: bool = True
+    ) -> list[dict[str, Any]]:
+        """Check and keep uploads as content-addressed artifacts; with no session yet, keep only the files.
+
+        What the batch as a whole may hold is checked before any file is kept: its total, and, for a session with no
+        tool to read a file (`reads_files` false: text-only), text too large to go in the prompt."""
         if not isinstance(uploads, list) or len(uploads) > MAX_ATTACHMENTS:
             raise ValueError("attach up to four files per message")
+        sizes = []
+        for upload in uploads:
+            encoded = upload.get("data", "") if isinstance(upload, dict) else ""
+            encoded = encoded if isinstance(encoded, str) else ""
+            sizes.append(len(encoded) * 3 // 4 - (len(encoded) - len(encoded.rstrip("="))))  # base64's decoded size
+            name = str(upload.get("name", "")) if isinstance(upload, dict) else ""
+            is_text = Path(name).suffix.lower() in TEXT_SUFFIXES
+            if not reads_files and is_text and sizes[-1] > INLINE_TEXT_BYTES:
+                raise ValueError(UNREADABLE_TEXT_ERROR)
+        if sum(sizes) > MAX_BATCH_BYTES:
+            raise ValueError(BATCH_SIZE_ERROR)
         result = []
-        image_total = 0
+        image_total = batch_total = 0
         for upload in uploads:
             if not isinstance(upload, dict):
                 raise ValueError("invalid attachment")
@@ -1178,6 +1233,9 @@ class Runtime:
                 data = base64.b64decode(encoded, validate=True)
             except (binascii.Error, ValueError, TypeError) as exc:
                 raise ValueError("invalid attachment data") from exc
+            batch_total += len(data)
+            if batch_total > MAX_BATCH_BYTES:
+                raise ValueError(BATCH_SIZE_ERROR)
             if text_mime:
                 decode_text(data)
             else:
@@ -1249,6 +1307,7 @@ _TEMPLATES.globals["app_asset_version"] = hashlib.sha256(
 # What this console is made from: an open page compares it with the version its feed reports, and reloads when the
 # console has changed under it (static/version.js).
 _TEMPLATES.globals["server_version"] = SERVER_VERSION
+_TEMPLATES.globals["delegated_answer_attribution"] = delegated_answer_attribution
 # The livery's stylesheet is served unversioned at /static/tfi.css; without this a browser keeps
 # yesterday's kit (and, say, an unstyled menu button) until its cache gives up.
 _TEMPLATES.globals["livery_css_version"] = hashlib.sha256(
@@ -1576,7 +1635,6 @@ async def revise_bundle_capacity(request: Request) -> JSONResponse:
 
 async def storm_lifecycle(request: Request) -> JSONResponse:
     """The director plays, pauses, stops or archives a storm from the console: any storm, not only a campaign."""
-    from firestorm import storms  # noqa: PLC0415
 
     job_id = request.path_params["job_id"]
     if not runtime.store.job(job_id) or runtime.store.conversation_for_job(job_id):
@@ -1960,7 +2018,6 @@ async def projects_api(request: Request) -> JSONResponse:
 
 async def jobs_view(_: Request) -> HTMLResponse:
     """Every job in one list, and the packaged workflows that could become one."""
-    from firestorm import storms  # noqa: PLC0415
 
     jobs = []
     for row in runtime.store.jobs():
@@ -2904,6 +2961,7 @@ async def consultation_view(request: Request) -> HTMLResponse:
         return render(
             "acceptance_consultation.html",
             consultation=consultation,
+            decision=runtime.store.consultation_decision(consultation["decision"]),
             clarification=runtime.store.acceptance_clarification(consultation["id"], consultation["job_id"]),
             nav=navigation(runtime.store, job_id=consultation["job_id"]),
         )
@@ -2911,6 +2969,7 @@ async def consultation_view(request: Request) -> HTMLResponse:
         return render(
             "mailbox_consultation.html",
             consultation=consultation,
+            decision=runtime.store.consultation_decision(consultation["decision"]),
             nav=navigation(runtime.store, job_id=consultation["job_id"]),
         )
     return RedirectResponse(
@@ -3174,7 +3233,7 @@ async def notification_read(request: Request) -> JSONResponse:
 
 async def send_message(request: Request) -> JSONResponse:
     raw = await request.body()
-    if len(raw) > 24 * 1024 * 1024:
+    if len(raw) > MAX_REQUEST_BYTES:
         return JSONResponse({"error": "message payload is too large"}, status_code=413)
     try:
         body = json.loads(raw)

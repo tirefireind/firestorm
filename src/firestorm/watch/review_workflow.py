@@ -253,7 +253,7 @@ class ReviewWorkflow:
         # Acceptance certifies the delivery at a pinned base, unlike a technical review.
         if pr.base_sha != run.base_sha and event.get("acceptance_required"):
             return False
-        if run.flow_key is None or run.state == "failed":
+        if run.rule_key is None or run.state == "failed":
             return True
         try:
             return self._identity_matches(pr, run, event)
@@ -267,14 +267,14 @@ class ReviewWorkflow:
             # All other fields (e.g. review-tier labels) must still come from the live pull.
             pr = replace(pr, base_sha=run.base_sha, mergeable=event.get("pr", {}).get("mergeable", pr.mergeable))
         identity = self._pinned_flow(run.manifest_id, event.get("param_values", {})).identity(pr)
-        return (run.flow_key, run.supersession_group) == identity
+        return (run.rule_key, run.supersession_group) == identity
 
     def requires_acceptance(self) -> bool:
         target = self.review.service.bound.target or {}
         return _requires_acceptance(target.get("attr") or {})
 
     def _runs(self, pr: PullRequest) -> Any:
-        return self.review.cases.q.workflow_matching_runs(
+        return self.review.cases.q.matching_review_runs(
             watch_id=self.review.config.id, pr=pr.number, head_sha=pr.head_sha, base_ref=pr.base_ref
         )
 
@@ -300,7 +300,7 @@ class ReviewWorkflow:
     def begin_sweep(self, now: datetime) -> None:
         cases = self.review.cases
         with cases.db:
-            cases.q.defer_due_workflows(
+            cases.q.defer_due_review_runs(
                 watch_id=self.review.config.id,
                 now=now.astimezone(UTC).isoformat(),
                 next_replay_at=(now + _REPLAY_BACKSTOP).astimezone(UTC).isoformat(),
@@ -311,7 +311,7 @@ class ReviewWorkflow:
     ) -> None:
         # Fence publication first. Children can be reaped independently after a crash.
         cases = self.review.cases
-        for run in cases.q.live_workflow_runs(watch_id=self.review.config.id).fetchall():
+        for run in cases.q.live_review_runs(watch_id=self.review.config.id).fetchall():
             pr = opened.get(run.pr)
             reason = self.review.snapshot_change(pr, run)
             if reason is None and pr is not None and pr.head_sha:
@@ -377,11 +377,11 @@ class ReviewWorkflow:
                     continue
             with cases.db:
                 # Keep the result so a recorded clarification remains available to later runs.
-                cases.q.retire_workflow(id=run.id)
+                cases.q.retire_review_run(id=run.id)
 
     def _schedule(self, run_id: str, wake_at: datetime) -> None:
         with self.review.cases.db:
-            self.review.cases.q.schedule_workflow_replay(
+            self.review.cases.q.schedule_review_run_replay(
                 id=run_id, next_replay_at=wake_at.astimezone(UTC).isoformat()
             )
 
@@ -473,7 +473,7 @@ class ReviewWorkflow:
             "patch": patch,
             "previous": None,
         }
-        past = review.cases.q.last_reviewed_workflow(watch_id=review.config.id, pr=pr.number)
+        past = review.cases.q.last_posted_review_run(watch_id=review.config.id, pr=pr.number)
         if past:
             prior = json.loads(past.event_json)["change"]["patch"]
             previous_patch = None
@@ -526,7 +526,7 @@ class ReviewWorkflow:
         with review.cases.db:
             for run in self._decision_runs(number).fetchall():
                 if run.state == "needs_decision" and self._decision_clarification(run, assignment["owner_job_id"]):
-                    review.cases.q.retire_workflow(id=run.id)
+                    review.cases.q.retire_review_run(id=run.id)
 
     def _start(self, pr: PullRequest, reviews: list[Review], args: tuple[Any, ...]) -> Any:
         review, watch_id = self.review, self.review.config.id
@@ -580,7 +580,7 @@ class ReviewWorkflow:
         }
         run_id = uuid4().hex
         with review.cases.db:
-            review.cases.q.stale_failed_workflow_revision(watch_id=watch_id, pr=pr.number, manifest_id=manifest_id)
+            review.cases.q.stale_failed_review_runs(watch_id=watch_id, pr=pr.number, manifest_id=manifest_id)
             inserted = review.cases.q.insert_review_run(
                 id=run_id,
                 watch_id=watch_id,
@@ -590,11 +590,11 @@ class ReviewWorkflow:
                 base_sha=pr.base_sha,
                 manifest_id=manifest_id,
                 event_json=json.dumps(event),
-                flow_key=key,
+                rule_key=key,
                 supersession_group=group,
             )
             if inserted and group is not None:
-                review.cases.q.supersede_workflow_group(watch_id=watch_id, supersession_group=group, id=run_id)
+                review.cases.q.supersede_review_run_group(watch_id=watch_id, supersession_group=group, id=run_id)
             if inserted and error:
                 self._finish(run_id, "failed", {"error": error})
         return review.cases.q.review_run_by_id(id=run_id) if inserted else self.run(pr)
@@ -793,7 +793,7 @@ class ReviewWorkflow:
             if wake:
                 wake_at = expires_at.astimezone(UTC).isoformat()
                 scheduled = cases.q.review_run_by_id(id=run_id).next_replay_at
-                cases.q.schedule_workflow_replay(id=run_id, next_replay_at=min(scheduled or wake_at, wake_at))
+                cases.q.schedule_review_run_replay(id=run_id, next_replay_at=min(scheduled or wake_at, wake_at))
 
 
     def _offer(
@@ -919,7 +919,7 @@ class ReviewWorkflow:
             require_exact_base=bool(event.get("acceptance_required")),
             pins=event.get("pr", {}),
             # Historic runs with no persisted key retain the exact-head/target checks.
-            identity_matches=identity_matches if run.flow_key is not None else None,
+            identity_matches=identity_matches if run.rule_key is not None else None,
             consult=consult if acceptance is not None else None,
         )
         if consultation := outcome.pop("consultation_id", None):
@@ -944,7 +944,8 @@ class ReviewWorkflow:
         review.cases.note(review.config.id, pr.number, f"flow {outcome['state']}: {summary}"[:300])
         if answer:
             review._answer(
-                case, result, outcome["state"], outcome.get("review_url"), now, pr=pr, include_body=True, policy=policy
+                case, result, outcome["state"], outcome.get("review_url"), now,
+                pr=pr, detail=outcome["detail"], include_body=True, policy=policy,
             )
 
 

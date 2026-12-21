@@ -220,7 +220,7 @@ class Rig:
                     base_ref=pr.base_ref,
                     base_sha=base,
                     manifest_id="test-panel",
-                    flow_key=None,
+                    rule_key=None,
                     supersession_group=None,
                     event_json=json.dumps(
                         {

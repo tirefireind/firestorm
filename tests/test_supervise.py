@@ -36,6 +36,7 @@ from firestorm.plugins.git import CheckoutError, GitRebase, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
+from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
 from firestorm.watch import commands
 from firestorm.watch.config import TEXT_ONLY_MODE
@@ -1331,10 +1332,10 @@ def test_parked_chat_send_losing_promotion_returns_conflict(tmp_path, monkeypatc
         else:
             save_uploads = runtime._save_uploads
 
-            def promote_while_preparing_message(*args):
+            def promote_while_preparing_message(*args, **kwargs):
                 # Another connection commits promotion before this request can enqueue.
                 rig.web.promote_conversation(job)
-                return save_uploads(*args)
+                return save_uploads(*args, **kwargs)
 
             monkeypatch.setattr(runtime, "_save_uploads", promote_while_preparing_message)
         with TestClient(Starlette(routes=[route])) as client:
@@ -3206,12 +3207,22 @@ def test_approval_is_a_non_author_approval_at_head_and_no_change_request_there(r
     assert approved_at_head(pull(5), forgejo.reviews(5)) is approved
 
 
-def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard(tmp_path: Path):
-    rig = Rig(tmp_path, apex=True)
+@pytest.mark.parametrize("apex", [True, False], ids=["apex", "legacy"])
+def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard(tmp_path: Path, monkeypatch, apex):
+    rig = Rig(tmp_path, apex=apex)
     head = rig.start()
-    rig.ask(head, "spawn_supervisor", name="ledgers", title="Build the ledgers", goal="Build every missing ledger.")
-    rig.tick(60)
-    assert rig.runners.launched[0]["unsandboxed"] is True
+    parent = rig.service.job_id
+    if apex:
+        rig.ask(head, "spawn_supervisor", name="ledgers", title="Build the ledgers", goal="Build every missing ledger.")
+        rig.tick(60)
+        assert rig.runners.launched[0]["unsandboxed"] is True
+    else:
+        # An existing supervised child can predate the cross-job grant on the parent.
+        commands.create_supervisor(
+            rig.web, name="ledgers", title="Build the ledgers", goal="Build every missing ledger.",
+            parent=parent, project=DEFAULT_PROJECT, readable=["/docs/book"],
+        )
+        rig.service.work.records.put_child(parent, "sv-ledgers", "running", NOW)
     child = rig.web.storm_configuration("sv-ledgers")
     assert child["revision"] == 1 and child["options"]["parent"] == "sv-netauth"
     assert "/docs/book" in child["options"]["readable"]  # it reads what its parent reads
@@ -3221,7 +3232,8 @@ def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard
     assert not child_launch.get("unsandboxed")
     child_head = child_launch["activation_id"]
     assert "You answer to the prime sv-netauth" in rig.runners.prompts[child_head]
-    rig.ask(child_head, "finish", summary="All four ledgers exist.")
+    summary = "All four ledgers exist."
+    rig.ask(child_head, "finish", summary=summary)
     rig.tick(80, service=under)
     assert child_head not in rig.runners.summaries  # its runner was stopped
     rig.tick(90, service=under)
@@ -3229,9 +3241,26 @@ def test_a_supervisor_under_a_supervisor_runs_on_its_own_and_its_finish_is_heard
         launch["task_ref"] == "goal:sv-ledgers" and launch["activation_id"] != child_head
         for launch in rig.runners.launched
     )  # a finished head is not restarted
-    rig.settle(head)
-    rig.tick(100)
-    assert "Prime sv-ledgers finished: All four ledgers exist." in rig.told(head)
+    assert rig.web.job("sv-ledgers")["state"] == "done"
+    [child_record] = rig.service.work.records.children(parent)
+    assert (child_record.child, child_record.state) == ("sv-ledgers", "finished")
+
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    runtime = Runtime()
+    with closing(runtime.store.db):
+        for t in (100, 110):
+            rig.settle(head)
+            rig.tick(t)
+            asyncio.run(runtime._deliver_pending_session_messages(head, rig.runners.messenger(head)))
+    notices = [(key, text) for key, text in rig.runners.messages.get(head, []) if summary in text]
+    assert len(notices) == 1, notices
+    [(key, text)] = notices
+    if apex:
+        assert key.startswith("agent-wake:parent-notice:")
+        assert f"Build the ledgers (sv-ledgers) is done. {summary}" in text
+    else:
+        assert key.startswith(f"wake:{parent}:")
+        assert f"Prime sv-ledgers finished: {summary}" in text
 
 
 def _save_session(tmp_path: Path, activation_id: str) -> None:
@@ -4078,11 +4107,77 @@ def test_rerun_ci_is_bound_to_failed_forge_runs_and_one_attempt_per_head(tmp_pat
     assert "CI was already rerun once at" in repeat.text and not repeat.ambient
 
 
-def _needs_follow_up(rig: Rig) -> None:
+def _needs_follow_up(rig: Rig, *, visible_hold: bool = True) -> None:
     _opened(rig, rig.start())
-    assert rig.service.config.policy.visible_follow_up_hold
+    assert rig.service.config.policy.visible_follow_up_hold == visible_hold
     assert not rig.forgejo.labelled  # No visible hold on the first turn.
     rig.forgejo.review(1401, "claude-reviewer", "REQUEST_CHANGES", sha(1401))
+
+
+@pytest.mark.parametrize("draft,title", [(True, "Draft repair"), (False, "WIP: repair")])
+def test_draft_follow_up_parks_without_admission_and_resumes_when_ready(tmp_path: Path, draft, title):
+    rig = Rig(tmp_path, visible_hold=True)
+    _needs_follow_up(rig)
+    pr = rig.forgejo.pulls[1401]
+    rig.forgejo.pulls[1401] = replace(pr, draft=draft, title=title)
+    work = rig.service.work
+    cases = work.tasks.cases.for_span(work.config.id, 1)
+    for seconds in (120, 180, 240):
+        result = rig.tick(seconds)
+        assert not result.get("admission_failed")
+        assert result["sweep"]["dispatched"] == []
+    assert work.tasks.cases.for_span(work.config.id, 1) == cases
+    assert rig.forgejo.labelled == []
+    [obs] = rig.service.store.q.mend_observations(watch_id=work.config.id).fetchall()
+    assert obs.turn == "director"
+    assert rig.service.store.supervisor_usage(work.config.id)["finisher"] == 0
+    [event] = [row for row in work.records.events(work.config.id) if "draft/WIP" in row.text]
+    assert "Task 1" in event.text and "#1401" in event.text and not event.ambient
+
+    rig.forgejo.pulls[1401] = pr
+    assert len(rig.tick(300)["sweep"]["dispatched"]) == 1
+    assert rig.forgejo.labelled == [("add", 1401, "wip")]
+
+
+@pytest.mark.parametrize("pinned,stale_listing", [(False, True), (True, False), (True, True)])
+def test_follow_up_parks_on_live_draft_refusal(tmp_path: Path, monkeypatch, pinned: bool, stale_listing: bool):
+    rig = Rig(tmp_path, visible_hold=not pinned)
+    _needs_follow_up(rig, visible_hold=not pinned)
+    if pinned:
+        definition = json.loads(StateChart.from_defs("mend_turn.star").definition)
+        definition["source"] = definition["source"].replace(
+            'action = "start_follow_up", visible_hold = policy.visible_follow_up_hold',
+            'action = "start_follow_up", visible_hold = True',
+        )
+        rig.service.bound = replace(
+            rig.service.bound, turn_chart=StateChart.from_source(chart_name="mend_turn", **definition)
+        )
+    work = rig.service.work
+    cases = work.tasks.cases.for_span(work.config.id, 1)
+    pr = rig.forgejo.pulls[1401]
+    if stale_listing:
+        listed = rig.forgejo.open_pulls()
+        monkeypatch.setattr(rig.forgejo, "open_pulls", lambda: listed)
+    rig.forgejo.pulls[1401] = replace(pr, draft=True)
+
+    result = rig.tick(120)
+    [refused] = result["admission_failed"]
+    assert "draft/WIP" in refused["reason"]
+    [obs] = rig.service.store.q.mend_observations(watch_id=work.config.id).fetchall()
+    assert obs.turn == "director"
+    for seconds in (180, 240):
+        result = rig.tick(seconds)
+        assert not result.get("admission_failed")
+        assert result["sweep"]["dispatched"] == []
+    assert work.tasks.cases.for_span(work.config.id, 1) == cases
+    assert rig.forgejo.labelled == []
+    assert rig.service.store.supervisor_usage(work.config.id)["finisher"] == 0
+    [wake] = [row for row in work.records.events(work.config.id) if "draft/WIP" in row.text]
+    assert not wake.ambient and "mark it ready" in wake.text
+
+    rig.forgejo.pulls[1401] = pr
+    assert len(rig.tick(300)["sweep"]["dispatched"]) == 1
+    assert rig.forgejo.labelled == [("add", 1401, "wip")]
 
 
 @pytest.mark.parametrize("replacement", [False, True])

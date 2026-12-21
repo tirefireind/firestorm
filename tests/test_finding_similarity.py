@@ -229,7 +229,7 @@ def test_workflow_publication_checks_new_findings_and_recovers_already_posted_on
                 base_sha=pull_request.base_sha,
                 manifest_id="test",
                 event_json="{}",
-                flow_key=None,
+                rule_key=None,
                 supersession_group=None,
             )
         return cases.q.review_run_by_id(id=run_id)

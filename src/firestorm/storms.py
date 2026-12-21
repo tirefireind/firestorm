@@ -44,15 +44,15 @@ def resume(store: Any, job_id: str) -> str:
     return f"{job_id} is running"
 
 
-def stop(store: Any, job_id: str) -> str:
+def stop(store: Any, job_id: str, *, summary: str = "") -> str:
     if _job(store, job_id)["state"] == ARCHIVED:
         raise ValueError(f"{job_id} is archived")
-    store.set_job_state(job_id, STOPPED)
+    store.set_job_state(job_id, STOPPED, summary=summary)
     return f"stopped {job_id}: every agent it runs is stopped on its next tick"
 
 
-def finish(store: Any, job_id: str) -> None:
-    store.set_job_state(job_id, DONE)
+def finish(store: Any, job_id: str, *, summary: str = "") -> str | None:
+    return store.set_job_state(job_id, DONE, summary=summary)
 
 
 def archive(store: Any, job_id: str, instance_root: Path | None) -> str:

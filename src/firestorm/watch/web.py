@@ -29,9 +29,10 @@ from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
 from firestorm.plugins.agent import DEFAULT_CONVERSATION_MODE, conversation_policy, profile_for
 from firestorm.plugins.forgejo import ForgejoError
+from firestorm.runtime.attachments import MAX_REQUEST_BYTES
 from firestorm.store import Store, watched
 from firestorm.watch import commands, webhook
-from firestorm.watch.cases import read_agent_audit, read_watch_status
+from firestorm.watch.cases import read_agent_audit, read_watch_status, review_expects_report
 from firestorm.watch.config import SUPERVISE
 from firestorm.watch.review_refinement import decide_refinement
 
@@ -98,8 +99,16 @@ def watch_routes(
         try:
             command_id, pr, head_sha = body["idempotency_key"], body["pr"], body["head_sha"]
             report = body.get("report")
-            verdict = body["verdict"] if report is None else "no_verdict"
-            review_body = body["body"] if report is None else "Structured review report submitted."
+            panel = review_expects_report(host.driver_path, activation_id)
+            if panel:
+                if report is None or body.get("verdict", "no_verdict") != "no_verdict":
+                    raise ValueError("This panel assignment needs a structured report, not a standalone verdict.")
+                verdict = "no_verdict"  # Neutral transport value; the panel decides the verdict.
+                review_body = summary = "Structured review report submitted."
+            else:
+                if report is not None:
+                    raise ValueError("This standalone review needs verdict, body and summary without a report.")
+                verdict, review_body, summary = body["verdict"], body["body"], body["summary"]
             passes, refinement = None, None
             if (
                 verdict in ("approve", "request_changes")
@@ -138,7 +147,7 @@ def watch_routes(
                 head_sha=head_sha,
                 verdict=verdict,
                 body=review_body,
-                summary=body["summary"] if report is None else "Structured review report submitted.",
+                summary=summary,
                 checks=body.get("checks", []),
                 ci_unrelated=body.get("ci_unrelated", []),
                 max_severity=body.get("max_severity"),
@@ -148,6 +157,9 @@ def watch_routes(
             )
         except (KeyError, TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
+        except sqlite3.OperationalError:
+            log.warning("Review intake storage unavailable for %s", activation_id, exc_info=True)
+            return JSONResponse({"error": "Review intake storage unavailable; retry the submission."}, status_code=503)
         if result.get("status") != "refinement_requested" and not result["duplicate"]:
             await host.emit(
                 activation_id,
@@ -155,7 +167,7 @@ def watch_routes(
                 verdict=result["verdict"] if report is None else "report",
                 pr=body["pr"],
                 head_sha=body["head_sha"],
-                summary=body.get("summary") or "Structured review report submitted.",
+                summary=summary,
                 checks=body.get("checks", []),
                 ci_unrelated=body.get("ci_unrelated", []),
             )
@@ -418,18 +430,18 @@ def watch_routes(
             return JSONResponse({"ok": True, "result": {"projects": runtime().store.projects()}})
         if what == "models":
             return JSONResponse({"ok": True, "result": {"models": await runtime().pi_models.available()}})
+        delegate_lookup = what == "consultations" and (
+            arguments.get("parent_job_id") is not None or arguments.get("subtree", False)
+        )
         if what in {"storm", "consultations", "efficacy"}:
-            own = _session["job_id"]
             target = str(arguments.get("job_id") or own)
-            if (
-                target != own
-                and profile.scope == "coordination"
-                and not commands.job_settings(runtime().store, own).apex
-            ):
+            cross_job_read = delegate_lookup or (target != own and profile.scope == "coordination")
+            if cross_job_read and not commands.job_settings(store, own).apex:
                 return JSONResponse(
                     {"error": "only the director's apex session reads into another storm"}, status_code=403
                 )
-            arguments["job_id"] = target
+            if not delegate_lookup:
+                arguments["job_id"] = target
         elif what == "consultation" and profile.scope == "coordination":
             own = _session["job_id"]
             found_c = runtime().store.consultation_by_id(str(arguments.get("consultation_id") or ""))
@@ -619,7 +631,7 @@ def watch_routes(
         """Start the mode the director selected in the landing page."""
         try:
             raw = await request.body()
-            if len(raw) > 24 * 1024 * 1024:
+            if len(raw) > MAX_REQUEST_BYTES:
                 return JSONResponse({"error": "the opening message is too large"}, status_code=413)
             body = json.loads(raw)
             app = runtime()
@@ -633,9 +645,11 @@ def watch_routes(
                 if selected not in await app.pi_models.available():
                     raise ValueError("The selected model is unavailable in Pi")
             uploads = body.get("attachments") or []
+            # A text-only chat has no tool to read a file: refuse text too large for its prompt before it exists.
+            text_only = conversation_policy(body.get("mode") or DEFAULT_CONVERSATION_MODE).text_only
             attachments = [
                 {key: value for key, value in ref.items() if key != "url"}
-                for ref in (app._save_uploads(None, uploads) if uploads else [])
+                for ref in (app._save_uploads(None, uploads, reads_files=not text_only) if uploads else [])
             ]
             made = commands.create_agent(
                 app.store,

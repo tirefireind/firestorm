@@ -2563,7 +2563,7 @@ cl_review = review_minion(
     assert all("firestorm_submit_review" in prompt for prompt in prompts)
     assert {launch["role"] for launch in launches} == {"critic"}
     original_run = watch.work.workflows.run(candidate)
-    assert original_run.flow_key == f"31@{original_head}"
+    assert original_run.rule_key == f"31@{original_head}"
     assert original_run.supersession_group == "31"
     assert rig.forgejo.statuses[original_head, "firestorm/review"]["status"] == "pending"
     finding = {
@@ -3266,7 +3266,7 @@ storm.apply([storm.flowset(name = "receipt-flows", flows = [target], triggers = 
     outcome = rig.tick(302, watch, sweep=False)
     assert outcome["sweep"] and outcome["sweep"]["error"] is None, outcome
     run = watch.work.workflows.run(pr)
-    assert run.flow_key == f"receipt/{pr.head_sha}"
+    assert run.rule_key == f"receipt/{pr.head_sha}"
     assert run.supersession_group == f"pull/{pr.number}"
     launches = rig.runners.launched
     if mode == "undeclared_actor":
