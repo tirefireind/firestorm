@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from firestorm import app as app_module
 from firestorm import mailbox_view
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox import Mailbox
@@ -90,6 +91,94 @@ def console(tmp_path: Path):
     runtime = SimpleNamespace(store=web, driver_path=dispatch_path, emit=emit, _replay_runner_journal=lambda _: None)
     routes = {route.path: route for route in watch_routes(lambda: runtime, agent_session, render)}
     return SimpleNamespace(web=web, routes=routes, emitted=emitted, tmp_path=tmp_path, runtime=runtime)
+
+
+@pytest.fixture(params=["pr-review", "repair"])
+def result_intake(console, monkeypatch, request):
+    kind = request.param
+    if kind == "pr-review":
+        role, task_ref = "critic", f"pr:7@{HEAD}"
+        payload = {"pr": 7, "head_sha": HEAD, "verdict": "approve", "body": "Looks right.", "checks": []}
+        record = console.web.record_pr_review
+    else:
+        role, task_ref = "mender", f"span:14@{HEAD}"
+        payload = {"span": 14, "outcome": "no_fix", "root_cause": "No actionable defect found.", "evidence": []}
+        record = console.web.record_repair
+    console.web.register_activation(
+        activation_id="result-head", job_id="cl-review", role=role, task_ref=task_ref, tasking="Assigned work"
+    )
+    console.runtime.runner_root = console.tmp_path
+    token = console.tmp_path / "result-head" / "activation.token"
+    token.parent.mkdir()
+    token.write_text("result-token\n")
+    monkeypatch.setattr(app_module, "runtime", console.runtime, raising=False)
+    route = next(route for route in app_module.app.routes if route.path == f"/api/agent/{kind}")
+    submission = dict(activation_id="result-head", command_id="result-1", summary="Work complete.", **payload)
+
+    def submit(*, authorized=True):
+        body = {key: value for key, value in submission.items() if key != "command_id"}
+        return call(
+            route,
+            body={**body, "idempotency_key": submission["command_id"]},
+            headers={"Authorization": "Bearer result-token"} if authorized else {},
+        )
+
+    return kind, role, record, submission, submit
+
+
+@pytest.mark.parametrize("invalid", ["wrong class", "unknown class", "archived", "unknown"])
+def test_result_requires_a_live_permitted_class_at_both_boundaries(console, result_intake, invalid):
+    _, role, record, submission, submit = result_intake
+    diagnostic = {"error": "activation is not a live permitted agent session"}
+    assert submit(authorized=False) == (401, {"error": "activation credentials rejected"})
+    if invalid.endswith("class"):
+        # Bypass registration to model an older or inconsistent persisted class without changing the assignment.
+        session_class = "implementer" if invalid == "wrong class" else "unrecognized"
+        console.web.db.execute("UPDATE agent_session SET session_class = ? WHERE id = 'result-head'", (session_class,))
+    else:
+        console.web.set_session_status("result-head", invalid)
+    assert submit() == (409, diagnostic)
+    with pytest.raises(ValueError, match=rf"^{role} activation is not live$"):
+        record(**submission)
+    assert console.web.activation_result(submission["activation_id"], role) is None
+    assert not console.emitted
+
+
+def test_result_rechecks_liveness_after_bridge_admission(console, result_intake, monkeypatch):
+    _, role, record, submission, submit = result_intake
+
+    def archive_then_record(**fields):
+        # A second connection settles the activation after the bridge read but before intake.
+        other = Store(console.web.path)
+        with closing(other.db):
+            other.set_session_status(submission["activation_id"], "archived")
+        return record(**fields)
+
+    monkeypatch.setattr(console.web, record.__name__, archive_then_record)
+    assert submit() == (409, {"error": f"{role} activation is not live"})
+    assert console.web.activation_result(submission["activation_id"], role) is None
+    assert not console.emitted
+
+
+def test_stored_result_replays_after_archival_but_bridge_still_requires_liveness(console, result_intake):
+    kind, _, record, submission, submit = result_intake
+    status, response = submit()
+    assert status == 200 and response["duplicate"] is False
+    if kind == "pr-review":
+        # Historical reviews hashed the payload before max_severity was added to it.
+        payload = {key: value for key, value in submission.items() if key != "command_id"} | {"ci_unrelated": []}
+        legacy_digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        console.web.db.execute(
+            "UPDATE pr_review_submission SET payload_hash = ? WHERE command_id = ?",
+            (legacy_digest, submission["command_id"]),
+        )
+    console.web.set_session_status(submission["activation_id"], "archived")
+    assert submit() == (409, {"error": "activation is not a live permitted agent session"})
+    assert response.pop("ok") is True
+    assert record(**submission) == {**response, "duplicate": True}
+    with pytest.raises(ValueError, match="reused with different content"):
+        record(**(submission | {"summary": "Different result."}))
+    assert len(console.emitted) == 1
 
 
 def test_ci_diagnostics_is_scoped_to_the_activations_repository_and_exact_forgejo_tasks(console, monkeypatch):

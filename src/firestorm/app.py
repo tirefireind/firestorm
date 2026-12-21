@@ -1019,8 +1019,11 @@ class Runtime:
         status = self.store.q.reply(idempotency_key=key).status
         return {"status": status, "duplicate": False}
 
-    def _prime_commands_available(self, session: dict[str, Any]) -> bool:
-        return session["session_class"] == "supervisor" and job_goal(self.store, session["job_id"]) is not None
+    def _goal_commands_available(self, session: dict[str, Any]) -> bool:
+        return (
+            session_allows(session["session_class"], session["status"], "tune")
+            and job_goal(self.store, session["job_id"]) is not None
+        )
 
     async def commands(self, session: dict[str, Any]) -> list[Command]:
         live = session["status"] == "running"
@@ -1030,7 +1033,7 @@ class Runtime:
                 reported = await asyncio.wait_for(runner.commands(), timeout=1.5)
             except (OSError, RuntimeError, ValueError):
                 pass  # Don't advertise a command this runner can't confirm it supports.
-        commands = console_commands(runner=reported is not None, prime=live and self._prime_commands_available(session))
+        commands = console_commands(runner=reported is not None, prime=self._goal_commands_available(session))
         return sorted(commands + (reported or []), key=lambda command: (command["kind"], command["name"].casefold()))
 
     async def _run_slash(
@@ -1058,7 +1061,7 @@ class Runtime:
         if session["status"] != "running":
             raise ValueError("This command needs a live session. Send a message to wake the conversation first.")
         if name in {"/goal", "/subgoal"}:
-            if not self._prime_commands_available(session):
+            if not self._goal_commands_available(session):
                 raise ValueError(f"{name} is only available on a prime with a goal")
             if name == "/goal":
                 _change_job_goal(self.store, job, arguments)
