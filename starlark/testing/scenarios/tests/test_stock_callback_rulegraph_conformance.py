@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pin_conformance import assert_pinned_graph, assert_review_sweep
 
 from firestorm.bundles.manifest import build_stormfile, digest, read, write
 from firestorm.bundles.stormfile import DEFS
@@ -162,16 +163,9 @@ def stock_pins(tmp_path_factory):
 
 
 def pinned_graph(bundle, target, path, module, symbol):
-    where = f"{target.name}:{'.'.join(path)}"
-    slots = [slot for slot in target.slots if slot.path == path]
-    assert len(slots) == 1, f"{where}: expected one pin, found {len(slots)}"
-    [slot] = slots
-    assert slot.graph is not None and slot.unknown is None, f"{where}: {slot.unknown}"
-    label = f"@firestorm//defs:{module}"
-    assert (slot.kind, slot.label, slot.symbol) == ("graph_ref", label, symbol), where
-    assert slot.digest == bundle.manifest["modules"][label] == digest(bundle.layers[slot.digest]), where
-    assert slot.digest == digest(DEFS.joinpath(module).read_text()), where
-    return slot.graph
+    return assert_pinned_graph(
+        bundle, target, path, f"@firestorm//defs:{module}", symbol, digest(DEFS.joinpath(module).read_text())
+    )
 
 
 def assert_reach(graph, phases, ceiling):
@@ -194,6 +188,8 @@ def assert_reach(graph, phases, ceiling):
 def test_review_callback_pins(stock_pins, name):
     bundle, topology = stock_pins[name]
     review = topology.targets["source-review" if name == "source" else "widget-review"]
+    if name != "source":
+        assert_review_sweep(bundle, review)  # Source checks its sweep in its own Stormfile suite.
     for path, symbol in REVIEW.items():
         graph = pinned_graph(bundle, review, path, "review_rules.star", symbol)
         assert_reach(graph, REVIEW_PHASES.get(symbol, {"run": ()}), REVIEW_AUTHORITY)
