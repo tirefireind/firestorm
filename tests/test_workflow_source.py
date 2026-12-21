@@ -173,6 +173,113 @@ def test_source_settings_and_credentials_are_validated_and_never_leaked() -> Non
             validate_source("src", kind, {**base, **change})
 
 
+@pytest.mark.parametrize(("kind", "base"), [("midden_flake_spans", MENDING), ("sinbin_ledger", LEDGER)])
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"z": False, "role": None, "a": False}, "unknown settings ['a', 'z']"),
+        ({"repo": None, "forge": None, "repair": None}, "forge is required"),
+        (
+            {"rebase": None, "retry": None, "follow_up": None},
+            "follow_up takes only ['hold_hours', 'hold_label', 'max_rounds', 'verdict_wait_hours']",
+        ),
+        ({"slots": None, "retry": {"nudges": None}}, "slots must be an integer of at least 1"),
+        ({"repair": {}, "follow_up": {"hold_label": None}}, "follow_up.hold_label must be a label name"),
+        (
+            {"repair": {"branch_prefix": "bot/fix-", "author_name": None}, "retry": {"attempts": None}},
+            "repair.author_name and repair.author_email must name a commit author",
+        ),
+        ({"retry": {"attempts": None}}, "retry.attempts must be an integer of at least 1"),
+    ],
+)
+def test_shared_repair_option_errors_keep_their_order(kind: str, base: dict, change: dict, error: str) -> None:
+    with pytest.raises(ValueError) as exc:
+        validate_source("mixed", kind, {**base, **change})
+    assert str(exc.value) == f"source mixed: {error}"
+
+
+@pytest.mark.parametrize(
+    ("kind", "base", "change", "error"),
+    [
+        (
+            "midden_flake_spans",
+            MENDING,
+            {"midden_forge": None, "scope": {"only_spans": None}},
+            "midden_forge is the midden's name for the forge",
+        ),
+        (
+            "sinbin_ledger",
+            LEDGER,
+            {"ledger": "../l.sinbin", "scope": {"only_spans": None}},
+            "scope.only_spans must be a list of span ids",
+        ),
+        ("sinbin_ledger", LEDGER, {"ledger": "../l.sinbin"}, "ledger must be a repository path to a .sinbin ledger"),
+        ("sinbin_ledger", LEDGER, {"midden_forge": "tirefire"}, "unknown settings ['midden_forge']"),
+        (
+            "sinbin_ledger",
+            LEDGER,
+            {"scope": {"min_age_hours": 0}},
+            "scope takes only ['exclude_labels', 'labels', 'only_spans']",
+        ),
+    ],
+)
+def test_repair_host_options_keep_their_own_gates(kind: str, base: dict, change: dict, error: str) -> None:
+    with pytest.raises(ValueError) as exc:
+        validate_source("mixed", kind, {**base, **change})
+    assert str(exc.value) == f"source mixed: {error}"
+
+
+def test_shared_repair_options_keep_defaults_and_saved_spelling() -> None:
+    defaults = validate_source("flakes", "midden_flake_spans", MENDING)
+    assert (defaults.slots, defaults.interval_seconds, defaults.midden_forge, defaults.rebase) == (
+        1,
+        300,
+        "tirefire",
+        None,
+    )
+    assert defaults.policy.max_attempts == 3
+    assert (defaults.author_name, defaults.author_email) == (MENDING["login"], f"{MENDING['login']}@claude.ai")
+    assert validate_source("ledger", "sinbin_ledger", LEDGER).policy == defaults.policy
+
+    shared = {
+        "enabled": False,
+        "slots": 3,
+        "scope": {"labels": ["ci*"], "exclude_labels": ["slow"], "only_spans": [3, 7]},
+        "repair": {"branch_prefix": "bot/fix-", "max_open": 4},
+        "follow_up": {"verdict_wait_hours": 0},
+        "retry": {"attempts": 5, "nudges": 0},
+        "rebase": {},
+    }
+    policies = []
+    for kind, base, graph in (("midden_flake_spans", MENDING, mend_graph), ("sinbin_ledger", LEDGER, ledger_graph)):
+        options = {**base, **shared}
+        source = load(graph(source_call("mixed", kind, "Mixed", options))).sources["mixed"]
+        assert source["options"] == options
+        config = source["settings"]
+        assert (config.enabled, config.slots, config.max_nudges, config.rebase.automatic) == (False, 3, 0, True)
+        assert (config.policy.only_spans, config.policy.max_open_pull_requests) == ((3, 7), 4)
+        assert (config.policy.verdict_wait_seconds, config.policy.max_attempts) == (0, 5)
+        policies.append(config.policy)
+    assert policies[0] == policies[1]
+
+
+def test_saved_source_slot_defaults_and_explicit_null() -> None:
+    review = validate_source("pulls", "forgejo_pull_requests", OPTIONS)
+    assert (review.slots, review.policy.hold_expires_seconds, review.policy.max_attempts) == (2, 12 * 3600, 4)
+    assert (
+        validate_source(
+            "pulls", "forgejo_pull_requests", {**OPTIONS, "hold": {"expires_hours": None}}
+        ).policy.hold_expires_seconds
+        is None
+    )
+
+    coordinator = {**OPTIONS, "role": "supervisor", "goal": "Go", "repair": MENDING["repair"]}
+    default = validate_source("head", "supervisor", coordinator)
+    scaled = validate_source("head", "supervisor", {**coordinator, "slots": 3})
+    assert (default.slots, default.allocation.tokens) == (1, 1)
+    assert (scaled.slots, scaled.allocation.tokens) == (3, 3)
+
+
 def test_store_validates_graph_revisions_and_preserves_source_job_edits(tmp_path: Path) -> None:
     store = Store(tmp_path / "web.sqlite3")
     assert _source_jobs(store) == []

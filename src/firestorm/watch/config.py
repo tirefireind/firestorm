@@ -65,75 +65,126 @@ def validate_auto_rebase_bases(bases: list[str] | tuple[str, ...], merge_bases: 
 
 TRACKER_BY_KIND = {REVIEW: "forgejo", MEND: "midden", LEDGER: "sinbin", CHIT: "chit", SUPERVISE: "goal"}
 INGRESS_TRIGGER_PREFIX = "ingress:"
-SKILL_BY_KIND = {
-    REVIEW: ".claude/skills/pr-review/SKILL.md",
-    MEND: ".claude/skills/test-repair/SKILL.md",
-    LEDGER: ".claude/skills/test-repair/SKILL.md",
-    CHIT: "",
-    SUPERVISE: "",
-}
 #: Kinds whose items are repaired one pull request at a time, and followed up until they land.
 REPAIRING = (MEND, LEDGER, SUPERVISE)
-
-_REQUIRED = {
-    REVIEW: ("forge", "repo", "clone", "login", "credential", "role"),
-    MEND: ("forge", "repo", "clone", "login", "credential", "role", "midden", "midden_credential"),
-    LEDGER: ("forge", "repo", "clone", "login", "credential", "role", "ledger"),
-    CHIT: ("repo", "root"),
-    SUPERVISE: ("forge", "repo", "clone", "login", "credential", "role", "goal"),
-}
-_GROUPS = {
-    REVIEW: {
-        "scope": {"active_within_hours", "max_age_hours", "min_pr", "only_pulls", "exclude_labels"},
-        "hold": {"labels", "expires_hours"},
-        "ready": {"quiet_seconds"},
-        "verdict": {"max_change_requests", "sign", "dry_run"},
-        "retry": {"after_seconds", "cap_seconds", "attempts", "nudges"},
-    },
-    MEND: {
-        "scope": {"labels", "exclude_labels", "only_spans", "min_age_hours"},
-        "repair": {"branch_prefix", "author_name", "author_email", "max_pull_requests", "burnin_days", "max_open"},
-        "follow_up": {"max_rounds", "hold_label", "hold_hours", "verdict_wait_hours"},
-        "retry": {"after_seconds", "cap_seconds", "attempts", "nudges"},
-    },
-}
-_GROUPS[LEDGER] = {**_GROUPS[MEND], "scope": {"labels", "exclude_labels", "only_spans"}}
-_GROUPS[CHIT] = {"scope": {"milestones"}}
-_GROUPS[SUPERVISE] = {key: value for key, value in _GROUPS[MEND].items() if key != "scope"}
-_GROUPS[SUPERVISE]["allocation"] = {"tokens", *ASSIGNMENT_POLICY.keys}
-#: A prime whose source names a watchdog has a model auditor woken on each new efficacy alarm.
-_GROUPS[SUPERVISE]["watchdog"] = {"authority"}
 WATCHDOG_AUTHORITIES = ("advise", "steer", "redrive")
-for _kind in REPAIRING:
-    _GROUPS[_kind]["rebase"] = {"automatic", "sinbin_ledgers"}
-_OPTIONAL = {
-    "every_seconds",
-    "slots",
-    "trusted_ref",
-    "skill",
-    "readable",
-    "agent_credential",
-    "runner_secrets",
-    "enabled",
+
+
+@dataclass(frozen=True)
+class _SourceShape:
+    # Required fields and groups are checked in declaration order, not the caller's order.
+    required: tuple[str, ...]
+    optional: Mapping[str, Any]
+    groups: Mapping[str, Mapping[str, Any]]
+
+
+@dataclass(frozen=True)
+class _SourceOptions:
+    """Read defaults at the point of validation, without filling in the saved options."""
+
+    raw: Mapping[str, Any]
+    defaults: Mapping[str, Any]
+    where: str
+
+    def get(self, key: str) -> Any:
+        if key in self.raw:
+            return self.raw[key]
+        default = self.defaults[key]
+        return default.copy() if isinstance(default, (dict, list)) else default
+
+    def whole(self, key: str, *, low: int = 0) -> int | None:
+        return _whole(self.raw, key, self.defaults[key], low=low, where=self.where)
+
+
+_FORGE_REQUIRED = ("forge", "repo", "clone", "login", "credential", "role")
+_POLL_OPTIONS = {"every_seconds": 300, "enabled": True}
+_AGENT_OPTIONS = {
+    **_POLL_OPTIONS,
+    "slots": 1,
+    "trusted_ref": "trunk",
+    "skill": "",
+    "readable": [],
+    "agent_credential": True,
+    "runner_secrets": {},
 }
-#: A source that starts no agent has nothing to give one: no slots, skill, credential or paths.
-_CHIT_OPTIONAL = {"every_seconds", "enabled"}
-_MEND_OPTIONAL = {"midden_forge"}
-#: A supervisor may name the supervisor it answers to, and a title for its job.
-_SUPERVISE_OPTIONAL = {
-    "parent",
-    "title",
-    "minions",
-    "subgoals",
-    "apex",
-    "interactive",
-    "template",
-    "chat_model",
-    "compact_at_tokens",
-    "attachments",
-    "initial_prompt",
-    "text_only",
+_RETRY = {"after_seconds": 1800, "cap_seconds": 21600, "attempts": 3, "nudges": 2}
+_REPAIR_SCOPE = {"labels": [], "exclude_labels": [], "only_spans": []}
+_REQUIRED = object()
+_DELEGATED = object()
+_REPAIR_GROUPS = {
+    "repair": {
+        "branch_prefix": _REQUIRED,
+        "author_name": lambda login: login,
+        "author_email": lambda login: f"{login}@claude.ai",
+        "max_pull_requests": 2,
+        "burnin_days": 3,
+        "max_open": 6,
+    },
+    "follow_up": {"max_rounds": 3, "hold_label": "wip", "hold_hours": 12, "verdict_wait_hours": 4},
+    "retry": _RETRY,
 }
+_REBASE_GROUP = {"rebase": {"automatic": True, "sinbin_ledgers": []}}
+_REPAIR_OPTIONS = {**_AGENT_OPTIONS, "skill": ".claude/skills/test-repair/SKILL.md"}
+
+_SOURCE_SHAPES = {
+    REVIEW: _SourceShape(
+        _FORGE_REQUIRED,
+        {**_AGENT_OPTIONS, "slots": 2, "skill": ".claude/skills/pr-review/SKILL.md"},
+        {
+            "scope": {
+                "active_within_hours": None,
+                "max_age_hours": None,
+                "min_pr": 0,
+                "only_pulls": [],
+                "exclude_labels": [],
+            },
+            "hold": {"labels": [], "expires_hours": 12},
+            "ready": {"quiet_seconds": 300},
+            "verdict": {"max_change_requests": 3, "sign": True, "dry_run": False},
+            "retry": {**_RETRY, "attempts": 4},
+        },
+    ),
+    MEND: _SourceShape(
+        (*_FORGE_REQUIRED, "midden", "midden_credential"),
+        {**_REPAIR_OPTIONS, "midden_forge": "tirefire"},
+        {"scope": {**_REPAIR_SCOPE, "min_age_hours": 0}, **_REPAIR_GROUPS, **_REBASE_GROUP},
+    ),
+    LEDGER: _SourceShape(
+        (*_FORGE_REQUIRED, "ledger"),
+        _REPAIR_OPTIONS,
+        {"scope": _REPAIR_SCOPE, **_REPAIR_GROUPS, **_REBASE_GROUP},
+    ),
+    # A source that starts no agent has nothing to give one: no slots, skill, credential or paths.
+    CHIT: _SourceShape(("repo", "root"), _POLL_OPTIONS, {"scope": {"milestones": []}}),
+    SUPERVISE: _SourceShape(
+        (*_FORGE_REQUIRED, "goal"),
+        {
+            **_AGENT_OPTIONS,
+            # A supervisor may name the supervisor it answers to, and a title for its job.
+            "parent": "",
+            "title": "",
+            "minions": None,  # None asks the attachment policy for the effective list.
+            "subgoals": [],
+            "apex": False,
+            "interactive": False,
+            "template": None,
+            "chat_model": None,
+            "compact_at_tokens": None,
+            "attachments": [],
+            "initial_prompt": None,
+            "text_only": False,
+        },
+        {
+            **_REPAIR_GROUPS,
+            # The allocation decoder derives tokens from slots and bucket limits from policy.
+            "allocation": dict.fromkeys(("tokens", *ASSIGNMENT_POLICY.keys), _DELEGATED),
+            # A prime whose source names a watchdog has a model auditor woken on each new efficacy alarm.
+            "watchdog": {"authority": "advise"},
+            **_REBASE_GROUP,
+        },
+    ),
+}
+
 #: Machine callers can submit untrusted text without granting model tools.
 TEXT_ONLY_MODE = "text-only"
 #: A prime's numbered subgoals: acceptance criteria or guardrails the director adds to its goal.
@@ -208,9 +259,9 @@ class WatchConfig:
     policy: Policy | MendPolicy | FrontierPolicy = field(default_factory=lambda: Policy(reviewer_login=""))
     enabled: bool = True
     trusted_ref: str = "trunk"
-    skill: str = SKILL_BY_KIND[REVIEW]
-    interval_seconds: int = 300
-    slots: int = 2
+    skill: str = _SOURCE_SHAPES[REVIEW].optional["skill"]
+    interval_seconds: int = _POLL_OPTIONS["every_seconds"]
+    slots: int = _SOURCE_SHAPES[REVIEW].optional["slots"]
     max_nudges: int = 2
     dry_run: bool = False
     sign_reviews: bool = True
@@ -315,21 +366,21 @@ class RebasePolicy:
     resolve_seconds: int = 1200
 
 
-def _minions(options: Mapping[str, Any], where: str) -> tuple[str, ...]:
+def _minions(source: _SourceOptions, where: str) -> tuple[str, ...]:
     """The minions a prime has attached. A revision written before minions could be attached has
     implementers, and the rebase operation if it configures one."""
-    named = options.get("minions")
+    named = source.get("minions")
     if named is None:
-        return ATTACHMENT_POLICY.defaults(options)
+        return ATTACHMENT_POLICY.defaults(source.raw)
     saved = ATTACHMENT_POLICY.saved
     if not isinstance(named, list) or any(name not in saved for name in named):
         raise ValueError(f"{where}minions is a list of {', '.join(saved)}")
     return tuple(key for key in saved if key in named)
 
 
-def _rebase(options: Mapping[str, Any], where: str) -> RebasePolicy:
-    automatic = options.get("automatic", True)
-    paths = options.get("sinbin_ledgers", [])
+def _rebase(options: _SourceOptions, where: str) -> RebasePolicy:
+    automatic = options.get("automatic")
+    paths = options.get("sinbin_ledgers")
     if type(automatic) is not bool or not isinstance(paths, list) or len(paths) > 32:
         raise ValueError(f"{where}rebase expects an automatic flag and a list of ledger paths")
     if any(
@@ -387,15 +438,11 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
     sessions = source_sessions(kind)
     if not sessions and "role" in options:
         raise ValueError(f"{where}a {kind} source starts no agent, so it names no role")
-    optional = (
-        _CHIT_OPTIONAL
-        if kind == CHIT
-        else _OPTIONAL | (_MEND_OPTIONAL if kind == MEND else _SUPERVISE_OPTIONAL if kind == SUPERVISE else set())
-    )
-    unknown = set(options) - (set(_REQUIRED[kind]) | optional | set(_GROUPS[kind]))
+    shape = _SOURCE_SHAPES[kind]
+    unknown = set(options) - {*shape.required, *shape.optional, *shape.groups}
     if unknown:
         raise ValueError(f"{where}unknown settings {sorted(unknown)}")
-    for key in _REQUIRED[kind]:
+    for key in shape.required:
         if not isinstance(options.get(key), str) or not options[key]:
             raise ValueError(f"{where}{key} is required")
     if sessions and options["role"] != sessions[0]:
@@ -405,21 +452,24 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
     for key in ("credential", "midden_credential"):
         if key in options and not re.fullmatch(_CREDENTIAL, options[key]):
             raise ValueError(f"{where}{key} names where the token is: env:NAME or an op:// reference")
-    groups = {group: options.get(group, {}) for group in _GROUPS[kind]}
-    for group, known in _GROUPS[kind].items():
-        if not isinstance(groups[group], dict) or set(groups[group]) - known:
-            raise ValueError(f"{where}{group} takes only {sorted(known)}")
-    readable = options.get("readable", [])
+    groups = {}
+    for group, defaults in shape.groups.items():
+        supplied = options.get(group, {})
+        if not isinstance(supplied, dict) or set(supplied) - defaults.keys():
+            raise ValueError(f"{where}{group} takes only {sorted(defaults)}")
+        groups[group] = _SourceOptions(supplied, defaults, f"{where}{group}.")
+    source = _SourceOptions(options, shape.optional, where)
+    readable = source.get("readable") if "readable" in shape.optional else []
     if not isinstance(readable, list) or not all(isinstance(path, str) and path for path in readable):
         raise ValueError(f"{where}readable must be a list of paths")
     paths = tuple(Path(path).expanduser() for path in readable)
     if any(not path.is_absolute() for path in paths):
         raise ValueError(f"{where}readable paths must be absolute or start with ~")
     for flag in ("agent_credential", "enabled"):
-        if type(options.get(flag, True)) is not bool:
+        if flag in shape.optional and type(source.get(flag)) is not bool:
             raise ValueError(f"{where}{flag} must be True or False")
     if kind == CHIT:
-        return _frontier(name, where, options, groups["scope"])
+        return _frontier(name, where, source, groups["scope"])
     retry = groups["retry"]
     common = dict(
         id=name,
@@ -429,25 +479,25 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
         credential=options["credential"],
         kind=kind,
         role=options["role"],
-        enabled=options.get("enabled", True),
-        trusted_ref=str(options.get("trusted_ref", "trunk")),
-        skill=str(options.get("skill", SKILL_BY_KIND[kind])),
-        interval_seconds=_whole(options, "every_seconds", 300, low=30, where=where),
-        slots=_whole(options, "slots", 2 if kind == REVIEW else 1, low=1, where=where),
-        max_nudges=_whole(retry, "nudges", 2, where=f"{where}retry."),
-        agent_token=options.get("agent_credential", True),
+        enabled=source.get("enabled"),
+        trusted_ref=str(source.get("trusted_ref")),
+        skill=str(source.get("skill")),
+        interval_seconds=source.whole("every_seconds", low=30),
+        slots=source.whole("slots", low=1),
+        max_nudges=retry.whole("nudges"),
+        agent_token=source.get("agent_credential"),
         readable_paths=paths,
-        runner_secrets=_runner_secrets(options.get("runner_secrets", {}), kind, where),
+        runner_secrets=_runner_secrets(source.get("runner_secrets"), kind, where),
     )
     if "rebase" in options:
         common["rebase"] = _rebase(groups["rebase"], where)
     backoff = dict(
-        redispatch_after_seconds=_whole(retry, "after_seconds", 1800, low=1, where=f"{where}retry."),
-        redispatch_backoff_cap_seconds=_whole(retry, "cap_seconds", 21600, low=1, where=f"{where}retry."),
+        redispatch_after_seconds=retry.whole("after_seconds", low=1),
+        redispatch_backoff_cap_seconds=retry.whole("cap_seconds", low=1),
     )
     if kind == SUPERVISE:
-        common["minions"] = _minions(options, where)
-        subgoals = options.get("subgoals", [])
+        common["minions"] = _minions(source, where)
+        subgoals = source.get("subgoals")
         if (
             not isinstance(subgoals, list)
             or len(subgoals) > MAX_SUBGOALS
@@ -459,74 +509,75 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
             raise ValueError(f"{where}subgoals is a list of at most {MAX_SUBGOALS} one-line criteria")
         common["subgoals"] = tuple(subgoal.strip() for subgoal in subgoals)
         if "watchdog" in options:
-            authority = groups["watchdog"].get("authority", "advise")
+            authority = groups["watchdog"].get("authority")
             if authority not in WATCHDOG_AUTHORITIES:
                 raise ValueError(f"{where}watchdog.authority is one of {', '.join(WATCHDOG_AUTHORITIES)}")
             common["watchdog_authority"] = authority
         if "rebase" not in common["minions"]:
             common.pop("rebase", None)
         elif "rebase" not in common:
-            common["rebase"] = RebasePolicy(True, ())
+            common["rebase"] = _rebase(groups["rebase"], where)
         return WatchConfig(
             **common,
-            **_mend(where, kind, options, {"scope": {}, **groups}, backoff),
-            **_supervise(where, options, groups["allocation"], common["slots"]),
+            **_repair_settings(where, kind, source, groups, backoff),
+            **_supervise(where, source, groups["allocation"].raw, common["slots"]),
         )
     if kind in REPAIRING:
-        return WatchConfig(**common, **_mend(where, kind, options, groups, backoff))
+        return WatchConfig(**common, **_repair_settings(where, kind, source, groups, backoff))
     scope, hold, ready, verdict = (groups[group] for group in ("scope", "hold", "ready", "verdict"))
-    exclude = _strings(scope.get("exclude_labels", []), f"{where}scope.exclude_labels")
-    held = _strings(hold.get("labels", []), f"{where}hold.labels")
+    exclude = _strings(scope.get("exclude_labels"), f"{where}scope.exclude_labels")
+    held = _strings(hold.get("labels"), f"{where}hold.labels")
     if set(exclude) & set(held):
         raise ValueError(f"{where}a label cannot both exclude and hold a pull request")
-    only = _numbers(scope.get("only_pulls", []), f"{where}scope.only_pulls", "pull request numbers")
-    age = _whole(scope, "max_age_hours", None, low=1, where=f"{where}scope.")
-    active = _whole(scope, "active_within_hours", None, low=1, where=f"{where}scope.")
-    lease = hold.get("expires_hours", 12)
+    only = _numbers(scope.get("only_pulls"), f"{where}scope.only_pulls", "pull request numbers")
+    age = scope.whole("max_age_hours", low=1)
+    active = scope.whole("active_within_hours", low=1)
+    lease = hold.get("expires_hours")
     if lease is not None and (type(lease) is not int or lease < 1):
         raise ValueError(f"{where}hold.expires_hours must be a positive integer or None")
-    for flag, owner in (("sign", verdict), ("dry_run", verdict)):
-        if type(owner.get(flag, True)) is not bool:
+    for flag in ("sign", "dry_run"):
+        if type(verdict.get(flag)) is not bool:
             raise ValueError(f"{where}{flag} must be True or False")
     policy = Policy(
         reviewer_login=options["login"],
-        min_pr=_whole(scope, "min_pr", 0, where=f"{where}scope."),
+        min_pr=scope.whole("min_pr"),
         only_pulls=only,
         max_age_seconds=age * 3600 if age is not None else None,
         active_within_seconds=active * 3600 if active is not None else None,
         exclude_labels=exclude,
         hold_labels=held,
         hold_expires_seconds=lease * 3600 if lease is not None else None,
-        debounce_seconds=_whole(ready, "quiet_seconds", 300, where=f"{where}ready."),
-        max_change_requests=_whole(verdict, "max_change_requests", 3, low=1, where=f"{where}verdict."),
-        max_attempts=_whole(retry, "attempts", 4, low=1, where=f"{where}retry."),
+        debounce_seconds=ready.whole("quiet_seconds"),
+        max_change_requests=verdict.whole("max_change_requests", low=1),
+        max_attempts=retry.whole("attempts", low=1),
         **backoff,
     )
-    return WatchConfig(
-        **common, policy=policy, dry_run=verdict.get("dry_run", False), sign_reviews=verdict.get("sign", True)
-    )
+    return WatchConfig(**common, policy=policy, dry_run=verdict.get("dry_run"), sign_reviews=verdict.get("sign"))
 
 
-def _mend(
+def _repair_settings(
     where: str,
     kind: str,
-    options: Mapping[str, Any],
-    groups: Mapping[str, Mapping[str, Any]],
+    source: _SourceOptions,
+    groups: Mapping[str, _SourceOptions],
     backoff: Mapping[str, int],
 ) -> dict[str, Any]:
-    scope, repair, retry, later = groups["scope"], groups["repair"], groups["retry"], groups["follow_up"]
-    hold = later.get("hold_label", "wip")
+    options = source.raw
+    scope = groups.get("scope", _SourceOptions({}, _REPAIR_SCOPE, f"{where}scope."))
+    repair, retry, later = groups["repair"], groups["retry"], groups["follow_up"]
+    hold = later.get("hold_label")
     if not isinstance(hold, str) or not re.fullmatch(r"[^\n]{1,50}", hold):
         raise ValueError(f"{where}follow_up.hold_label must be a label name")
     # The prefix is how a repair's pull request is found again, so it must be one branch namespace,
     # and one the source names: there is no namespace to assume for someone else's branches.
-    if "branch_prefix" not in repair:
+    prefix = repair.get("branch_prefix")
+    if prefix is _REQUIRED:
         raise ValueError(f"{where}repair.branch_prefix is required: the branch namespace its pull requests use")
-    prefix = repair["branch_prefix"]
     if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{2,60}[/-]", prefix):
         raise ValueError(f"{where}repair.branch_prefix must be a branch name prefix ending in / or -")
-    name = repair.get("author_name", options["login"])
-    email = repair.get("author_email", f"{options['login']}@claude.ai")
+    login = options["login"]
+    name = repair.raw.get("author_name", repair.defaults["author_name"](login))
+    email = repair.raw.get("author_email", repair.defaults["author_email"](login))
     if (
         not isinstance(name, str)
         or not re.fullmatch(r"[^<>\n]{1,80}", name)
@@ -534,44 +585,47 @@ def _mend(
         or not re.fullmatch(r"[^<>\s@]+@[^<>\s@]+", email)
     ):
         raise ValueError(f"{where}repair.author_name and repair.author_email must name a commit author")
-    if options.get("agent_credential") is False and kind != SUPERVISE:
+    if source.get("agent_credential") is False and kind != SUPERVISE:
         raise ValueError(f"{where}a mender opens its own pull request, so it holds the forge credential")
-    forge = options.get("midden_forge", "tirefire") if kind == MEND else ""
-    if kind == MEND and (not isinstance(forge, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", forge)):
-        raise ValueError(f"{where}midden_forge is the midden's name for the forge")
+    forge = _midden_forge(source.get("midden_forge"), where) if kind == MEND else ""
     policy = MendPolicy(
-        author_login=options["login"],
-        labels=_strings(scope.get("labels", []), f"{where}scope.labels", "label patterns"),
-        exclude_labels=_strings(scope.get("exclude_labels", []), f"{where}scope.exclude_labels", "label patterns"),
-        only_spans=_numbers(scope.get("only_spans", []), f"{where}scope.only_spans", "span ids"),
-        min_age_seconds=_whole(scope, "min_age_hours", 0, where=f"{where}scope.") * 3600 if kind == MEND else 0,
+        author_login=login,
+        labels=_strings(scope.get("labels"), f"{where}scope.labels", "label patterns"),
+        exclude_labels=_strings(scope.get("exclude_labels"), f"{where}scope.exclude_labels", "label patterns"),
+        only_spans=_numbers(scope.get("only_spans"), f"{where}scope.only_spans", "span ids"),
+        min_age_seconds=scope.whole("min_age_hours") * 3600 if kind == MEND else 0,
         branch_prefix=prefix,
-        max_pull_requests=_whole(repair, "max_pull_requests", 2, low=1, where=f"{where}repair."),
-        max_open_pull_requests=_whole(repair, "max_open", 6, low=1, where=f"{where}repair."),
-        burnin_seconds=_whole(repair, "burnin_days", 3, low=1, where=f"{where}repair.") * 86400,
-        max_follow_ups=_whole(later, "max_rounds", 3, low=1, where=f"{where}follow_up."),
+        max_pull_requests=repair.whole("max_pull_requests", low=1),
+        max_open_pull_requests=repair.whole("max_open", low=1),
+        burnin_seconds=repair.whole("burnin_days", low=1) * 86400,
+        max_follow_ups=later.whole("max_rounds", low=1),
         hold_label=hold,
-        hold_seconds=_whole(later, "hold_hours", 12, low=1, where=f"{where}follow_up.") * 3600,
-        verdict_wait_seconds=_whole(later, "verdict_wait_hours", 4, low=0, where=f"{where}follow_up.") * 3600,
-        max_attempts=_whole(retry, "attempts", 3, low=1, where=f"{where}retry."),
+        hold_seconds=later.whole("hold_hours", low=1) * 3600,
+        verdict_wait_seconds=later.whole("verdict_wait_hours") * 3600,
+        max_attempts=retry.whole("attempts", low=1),
         **backoff,
     )
+    settings: dict[str, Any] = {"policy": policy, "author_name": name, "author_email": email}
     if kind == LEDGER:
-        ledger = options["ledger"]
-        # A path in the repository, read at the trusted branch's head: never absolute, never up.
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.sinbin", ledger) or ".." in ledger.split("/"):
-            raise ValueError(f"{where}ledger must be a repository path to a .sinbin ledger")
-        return dict(policy=policy, ledger_path=ledger, author_name=name, author_email=email)
-    if kind == SUPERVISE:
-        return dict(policy=policy, author_name=name, author_email=email)
-    return dict(
-        policy=policy,
-        midden_url=options["midden"],
-        midden_forge=forge,
-        midden_credential=options["midden_credential"],
-        author_name=name,
-        author_email=email,
-    )
+        settings["ledger_path"] = _ledger_path(options["ledger"], where)
+    elif kind == MEND:
+        settings.update(
+            midden_url=options["midden"], midden_forge=forge, midden_credential=options["midden_credential"]
+        )
+    return settings
+
+
+def _midden_forge(forge: object, where: str) -> str:
+    if not isinstance(forge, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", forge):
+        raise ValueError(f"{where}midden_forge is the midden's name for the forge")
+    return forge
+
+
+def _ledger_path(path: str, where: str) -> str:
+    # A path in the repository, read at the trusted branch's head: never absolute, never up.
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.sinbin", path) or ".." in path.split("/"):
+        raise ValueError(f"{where}ledger must be a repository path to a .sinbin ledger")
+    return path
 
 
 def _compact_at(tokens: object, where: str) -> int | None:
@@ -580,39 +634,40 @@ def _compact_at(tokens: object, where: str) -> int | None:
     return tokens
 
 
-def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, int], slots: int) -> dict[str, Any]:
-    goal = options["goal"]
+def _supervise(where: str, source: _SourceOptions, allocation: Mapping[str, Any], slots: int) -> dict[str, Any]:
+    goal = source.raw["goal"]
     if len(goal) > MAX_GOAL:
         raise ValueError(f"{where}goal must be at most {MAX_GOAL} characters")
-    parent = options.get("parent", "")
+    parent = source.get("parent")
     if not isinstance(parent, str) or (parent and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", parent)):
         raise ValueError(f"{where}parent names the job of the supervisor this one answers to")
-    apex = options.get("apex", False)
+    apex = source.get("apex")
     if not isinstance(apex, bool):
         raise ValueError(f"{where}apex is True or False")
-    initial_prompt = options.get("initial_prompt")
+    initial_prompt = source.get("initial_prompt")
     if initial_prompt is not None and (
         not apex or not isinstance(initial_prompt, str) or not initial_prompt.strip() or len(initial_prompt) > MAX_GOAL
     ):
         raise ValueError(f"{where}initial_prompt requires director access and a message of 1 to {MAX_GOAL} characters")
-    interactive = options.get("interactive", False)
+    interactive = source.get("interactive")
     if not isinstance(interactive, bool):
         raise ValueError(f"{where}interactive is True or False")
-    if interactive and (parent or _minions(options, where)):
+    if interactive and (parent or _minions(source, where)):
         raise ValueError(f"{where}an interactive chat session has no minions or parent")
-    text_only = options.get("text_only", False)
+    text_only = source.get("text_only")
     if not isinstance(text_only, bool):
         raise ValueError(f"{where}text_only is True or False")  # noqa: TRY004 -- invalid launch configuration
-    if text_only and (apex or interactive or parent or _minions(options, where) or options.get("readable")):
+    if text_only and (apex or interactive or parent or _minions(source, where) or source.get("readable")):
         raise ValueError(f"{where}a text-only session has no tools, extra paths, minions, or parent")
-    title = options.get("title", "")
+    title = source.get("title")
     if not isinstance(title, str) or "\n" in title or len(title) > MAX_SUPERVISOR_TITLE:
         raise ValueError(f"{where}title is one line of at most {MAX_SUPERVISOR_TITLE} characters")
-    template = options.get("template")
+    template = source.get("template")
     if template is not None and (
         not isinstance(template, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", template)
     ):
         raise ValueError(f"{where}template names an applied prime target")
+    chat_model = source.get("chat_model")
     return dict(
         goal=goal,
         parent=parent,
@@ -622,9 +677,9 @@ def _supervise(where: str, options: Mapping[str, Any], allocation: Mapping[str, 
         interactive=interactive,
         text_only=text_only,
         template=template,
-        chat_model=validate_chat_model(options["chat_model"]) if "chat_model" in options else None,
-        compact_at_tokens=_compact_at(options.get("compact_at_tokens"), where),
-        attachments=tuple(attachment_refs(options.get("attachments", []))),
+        chat_model=validate_chat_model(chat_model) if "chat_model" in source.raw else chat_model,
+        compact_at_tokens=_compact_at(source.get("compact_at_tokens"), where),
+        attachments=tuple(attachment_refs(source.get("attachments"))),
         other_roles=source_sessions(SUPERVISE)[1:],
         allocation=supervisor_allocation(allocation, slots, where=f"{where}allocation."),
     )
@@ -640,11 +695,11 @@ def supervisor_allocation(values: Mapping[str, Any], slots: int, *, where: str =
     return AssignmentAllocation(tokens, limits)
 
 
-def _frontier(name: str, where: str, options: Mapping[str, Any], scope: Mapping[str, Any]) -> WatchConfig:
-    root = Path(options["root"]).expanduser()
+def _frontier(name: str, where: str, source: _SourceOptions, scope: _SourceOptions) -> WatchConfig:
+    root = Path(source.raw["root"]).expanduser()
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError(f"{where}root is the shared chit tree's absolute path")
-    milestones = scope.get("milestones", [])
+    milestones = scope.get("milestones")
     if not isinstance(milestones, list) or not all(
         isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", item) for item in milestones
     ):
@@ -652,16 +707,16 @@ def _frontier(name: str, where: str, options: Mapping[str, Any], scope: Mapping[
     return WatchConfig(
         id=name,
         forgejo_url="",
-        repo=options["repo"],
+        repo=source.raw["repo"],
         clone_url="",
         credential="",
         kind=CHIT,
         role=None,
         policy=FrontierPolicy(milestones=tuple(dict.fromkeys(milestones))),
-        enabled=options.get("enabled", True),
+        enabled=source.get("enabled"),
         chit_root=root,
         skill="",
-        interval_seconds=_whole(options, "every_seconds", 300, low=30, where=where),
+        interval_seconds=source.whole("every_seconds", low=30),
         slots=1,
         agent_token=False,
     )
