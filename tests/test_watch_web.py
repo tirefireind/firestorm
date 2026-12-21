@@ -216,16 +216,22 @@ def test_a_structured_review_report_is_validated_and_recorded_idempotently(conso
         "report": {"schema_version": 1, "findings": []},
     }
     route = console.routes["/api/agent/pr-review"]
-    assert call(route, body={**body, "report": {**body["report"], "schema_version": 2}})[0] == 409
+    assert call(route, body={**body, "report": {**body["report"], "schema_version": 3}})[0] == 409
+    # An actor cannot opt its assignment into another report version, even by
+    # supplying the host's option as an extra member of the transport envelope.
+    status, error = call(
+        route, body={**body, "report": {"schema_version": 2, "findings": []}, "expected_report_version": 2},
+    )
+    assert status == 409
+    assert "not enabled" in error["error"]
+    assert console.web.pr_review_for_activation("cr-report") is None
+    assert not console.emitted
     assert call(route, body={**body, "head_sha": "b" * 40})[0] == 409
     assert call(route, body=body)[0] == 200
     assert call(route, body=body)[1]["duplicate"]
-    assert console.web.pr_review_for_activation("cr-report")["report"] == {
-        "schema_version": 1,
-        "findings": [],
-        "checks": [],
-        "limitations": [],
-    }
+    recorded = console.web.pr_review_for_activation("cr-report")
+    assert recorded["verdict"] == "no_verdict"
+    assert recorded["report"] == {"checks": [], "limitations": [], **body["report"]}
 
 
 def test_a_menders_outcome_is_saved_once_and_only_from_a_mender(console) -> None:

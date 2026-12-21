@@ -238,6 +238,62 @@ def test_acceptance_review_transcript_has_review_subject_but_no_findings(console
         assert 'data-kind="review_finding"' not in page.text
 
 
+def test_fragment_review_transcript_keeps_submission_without_blocking_findings(console_runtime):
+    store = console_runtime.store
+    store.register_activation(
+        activation_id="fragment-critic",
+        job_id="job",
+        role="critic",
+        task_ref="pr:13@def",
+        tasking="Trace the reader",
+    )
+    report = {
+        "schema_version": 2,
+        "findings": [
+            {
+                "location": {"path": "reader.py", "start_line": 14, "end_line": 14},
+                "classification": {
+                    "category": "bug_or_contract",
+                    "fault_steps": 1,
+                    "evidence_kind": "code_trace",
+                    "raw_severity": "P0",
+                },
+                "title": "An empty record loses its offset",
+                "claim": "The empty-record path resets the caller's offset.",
+                "evidence": "Line 14 returns zero without consulting the offset.",
+            },
+        ],
+    }
+    submission = {
+        "command_id": "fragment-report",
+        "activation_id": "fragment-critic",
+        "pr": 13,
+        "head_sha": "def",
+        "verdict": "no_verdict",
+        "body": "Structured review report submitted.",
+        "summary": "Recorded observations.",
+        "checks": [],
+        "expected_report_version": 2,
+    }
+    with pytest.raises(ValueError, match="requires a v2 observation report"):
+        store.record_pr_review(**submission, report={"schema_version": 1, "findings": []})
+    store.record_pr_review(**submission, report=report)
+    assert store.pr_review_for_activation("fragment-critic")["report"] == report
+    store.set_session_status("fragment-critic", "archived")
+    with TestClient(Starlette(routes=app_module.app.routes)) as client:
+        page = client.get("/sessions/fragment-critic?embed=1")
+        assert page.status_code == 200
+        assert 'value="fragment-report" data-kind="review_submission"' in page.text
+        assert 'data-kind="review_finding"' not in page.text
+    with pytest.raises(ValueError, match="unknown blocking finding"):
+        store.add_label(
+            subject_kind="review_finding",
+            subject_ref="fragment-report#finding-1",
+            namespace="topic",
+            label="reader",
+        )
+
+
 def test_split_blocking_findings():
     first, second = split_blocking_findings(REVIEW)
     assert first == f"A job might stay in progress\n{CONTRIVED}"
