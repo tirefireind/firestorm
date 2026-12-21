@@ -403,16 +403,12 @@ class WatchService:
             [entry] = workflow.sources.values()
             config = replace(entry["settings"], id=self.job_id)
             for role in config.roles:
-                if "workspace" not in workflow.resources.get(role, {}):
+                if "workspace" not in workflow.actors[role].resources:
                     raise ValueError(f"the workflow declares no workspace for {role}")
-            sources = {
-                session_class: profile.template_source for session_class, profile in workflow.actor_profiles.items()
-            }
-            inputs = dict(workflow.inputs)
-            actors = {
-                role: {**workflow.actor_profiles[role].config, "tool_timeouts": workflow.tool_timeouts.get(role, {})}
-                for role in config.roles
-            }
+            defaults = workflow.actor_defaults()
+            sources = defaults["templates"]
+            inputs = defaults["inputs"]
+            actors = {role: defaults["actors"][role] for role in config.roles}
             actor_profile_revisions = {role: definition.actor_revisions[role].revision for role in config.roles}
         else:
             config = validate_source(self.job_id, definition["kind"], definition["options"])

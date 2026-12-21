@@ -81,8 +81,9 @@ def test_saved_graph_resource_hooks_round_trip_the_checkout_lease(
         workflow = load(supervisor_graph("sv-x", options))
     else:
         workflow = load(GRAPHS[chart])
-    assert workflow.resources[role]["workspace"] == kind
-    assert workflow.tool_timeouts[role] == timeouts
+    actor = workflow.actors[role]
+    assert actor.resources["workspace"] == kind
+    assert actor.tool_timeouts == timeouts
 
     commit = "a4" * 20
     branch = "example/work"
@@ -250,7 +251,8 @@ def test_saved_actor_bundle_replays_the_exact_revision(tmp_path: Path) -> None:
         actor = bundle.actor_revisions["critic"]
         assert (actor.session_class, actor.revision) == ("critic", 3)
         workflow = SavedGraph.from_bundle(bundle)
-        assert workflow.actor_profiles == {"critic": ActorProfile(saved_config, saved_prompt)}
+        assert list(workflow.actors) == ["critic"]
+        assert workflow.actors["critic"].profile == ActorProfile(saved_config, saved_prompt)
     finally:
         reopened.db.close()
 
