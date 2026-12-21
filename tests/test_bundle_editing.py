@@ -51,8 +51,8 @@ def test_an_applied_group_shows_every_actor(instance: Path) -> None:
 def test_capacity_revision_uses_prime_capability_for_a_renamed_template(instance: Path) -> None:
     active = applied(instance)["contact-light"]
     original = bundle(instance, active["manifest_id"])
-    [flowset] = original.manifest["flowsets"]
-    next(flow for flow in flowset["flows"] if flow["name"] == "cl-prime")["rule"] = "project_prime"
+    [deployment] = original.iter_deployments()
+    next(target for target in deployment.targets if target["name"] == "cl-prime")["rule"] = "project_prime"
     install(original, instance, environ=SECRETS, read_1password=lambda _: True)
 
     revised = revise_capacity(
@@ -141,8 +141,8 @@ def test_mid_flow_actor_mutation_reaches_job_binding_on_next_tick(instance: Path
 
 
 def critic_source(old) -> str:
-    [flowset] = old.manifest["flowsets"]
-    [review] = [flow for flow in flowset["flows"] if flow["name"] == "cl-review"]
+    [deployment] = old.iter_deployments()
+    [review] = [target for target in deployment.targets if target["name"] == "cl-review"]
     return old.layers[review["attr"]["critic"]["template"]["digest"]]
 
 

@@ -40,8 +40,8 @@ def pinned(tmp_path: Path) -> Path:
 
 def _open(pinned):
     bundle = read(pinned)
-    [flowset] = bundle.manifest["flowsets"]
-    [target] = flowset["flows"]
+    [deployment] = bundle.iter_deployments()
+    [target] = deployment.targets
     return partial(HistoricalRules(bundle, bundle.manifest_id).replay, target["implementation"]), target["attr"]
 
 

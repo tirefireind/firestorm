@@ -1069,7 +1069,7 @@ def _install_follow(path, source):
     bundle = build_stormfile(path)
     if source is None:
         # Install the decision tables of a pre-follow bundle, including the attached rebase hook.
-        flows = {flow["name"]: flow for fs in bundle.manifest["flowsets"] for flow in fs["flows"]}
+        flows = {target["name"]: target for deployment in bundle.iter_deployments() for target in deployment.targets}
         legacy = (stormfile.DEFS / "follow_decision.star").read_text()
         label, layer = "//projects/firestorm/defs:supervision_v1.star", digest(legacy)
         bundle.manifest["modules"][label] = layer

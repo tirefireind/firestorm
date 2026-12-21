@@ -290,7 +290,7 @@ def test_current_conformance_rejects_unresolved_slots(stock_pins, tmp_path, faul
     # Work on a separate pin; neither live sources nor the positive pin are changed.
     directory = write(bundle, tmp_path)
     broken = read(directory)
-    [review] = broken.deployments[0]["flows"]
+    [review] = next(broken.iter_deployments()).targets
     if fault == "opaque":
         review["key"] = {"kind": "function", "label": "@firestorm//defs:review.star", "name": "review_key"}
     elif fault == "missing_slot":

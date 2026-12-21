@@ -31,9 +31,9 @@ def applied_directory(tmp_path_factory):
 @pytest.fixture(scope="module")
 def applied(applied_directory):
     bundle = read(applied_directory)
-    [flowset] = bundle.manifest["flowsets"]
+    [deployment] = bundle.iter_deployments()
     hooks = {}
-    for target in flowset["flows"]:
+    for target in deployment.targets:
         for name, reference in target["decisions"].items():
             # The three mend targets share an adapter and should point to the same hook.
             key = (target["adapter"], name)
@@ -267,8 +267,8 @@ def test_follow_graph_exposes_only_phase_local_handoffs(applied) -> None:
 
 def test_review_reactor_exposes_only_phase_local_handoffs(applied) -> None:
     bundle, _ = applied
-    [deployment] = bundle.manifest["flowsets"]
-    review = next(target for target in deployment["flows"] if target["adapter"] == "review")
+    [deployment] = bundle.iter_deployments()
+    review = next(target for target in deployment.targets if target["adapter"] == "review")
     reactor = RuleRuntime(bundle).graph(review["attr"]["reactor"])
     expected = {
         "before_collect": {"take_triggers", "sweep", "collect", "fire_wakes"},
@@ -416,8 +416,8 @@ storm.apply([storm.flowset(name = "local", flows = [watch], triggers = [
     directory = write(build_saved_fixture(stormfile), tmp_path / "bundle")
     evidence.write_text("def eligible(facts):\n    return False\n")
     bundle = read(directory)
-    [flowset] = bundle.manifest["flowsets"]
-    [watch] = flowset["flows"]
+    [deployment] = bundle.iter_deployments()
+    [watch] = deployment.targets
     hooks = watch["decisions"]
     rules = PinnedRules(bundle)
     chart = applied_chart(bundle, hooks["admission"])

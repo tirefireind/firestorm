@@ -180,9 +180,7 @@ def test_replay_cannot_read_findings_after_candidate_stops_publication(tmp_path,
     stock = build_stormfile(stormfile)
     if legacy_pin:
         legacy = build_stormfile(stormfile)
-        target = next(
-            flow for fs in legacy.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch.job_id
-        )
+        target = next(legacy.named_targets(watch.job_id))
         del target["attr"][PUBLICATION]
         install(legacy, tmp_path, environ=SECRETS, read_1password=lambda _: True)
     pr = _merge_pull(31)
@@ -265,7 +263,7 @@ def test_pinned_review_status_can_withhold_delivery_on_identical_facts(tmp_path)
     status_source = stormfile.with_name("_status.star")
     status_source.write_text(status_source.read_text().replace('ready = "pending"', 'ready = "pending", index = 99'))
     invalid = build_saved_fixture(stormfile)
-    target = next(flow for fs in old_gate.manifest["flowsets"] for flow in fs["flows"] if flow["name"] == watch.job_id)
+    target = next(old_gate.named_targets(watch.job_id))
     del target["decisions"][CONTINUATION]
     install(old_gate, tmp_path, environ=SECRETS, read_1password=lambda _: True)
     rig.tick(0, service=watch)

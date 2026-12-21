@@ -370,9 +370,13 @@ def test_failed_auditor_launch_retries_the_dossier_during_cooldown(tmp_path: Pat
 def test_historical_sampling_slots_keep_their_abi_and_missing_slots_use_installed_rules(tmp_path: Path) -> None:
     rig = Rig(tmp_path, visible_hold=True)
     [stock] = active_bundles(tmp_path)
-    manifest = deepcopy(stock.manifest)
+    bundle = replace(stock, manifest=deepcopy(stock.manifest))
+    manifest = bundle.manifest
     [auditor] = [
-        target for group in manifest["flowsets"] for target in group["flows"] if target["adapter"] == "watchdog"
+        target
+        for deployment in bundle.iter_deployments()
+        for target in deployment.targets
+        if target["adapter"] == "watchdog"
     ]
     label = auditor["decisions"]["score"]["label"]
     # Use the same label but pin a different layer with the historical positional ABI.
@@ -404,7 +408,7 @@ def initial_severity(alarms, has_auditor):
         name: {"kind": "function", "label": label, "name": name}
         for name in ("score", "wake", "cooldown_seconds", "initial_severity")
     }
-    bundle = replace(stock, manifest=manifest, layers=stock.layers | {key: historical, prompt_key: template})
+    bundle = replace(bundle, layers=stock.layers | {key: historical, prompt_key: template})
     install(
         bundle,
         tmp_path,

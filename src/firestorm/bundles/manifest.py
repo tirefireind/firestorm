@@ -353,13 +353,14 @@ def _build_current(
             read_prompt=read_prompt,
         )
         problems.extend(staged_problems)
-        for problem in _webhook_path_problems([*bundle.deployments, *staged_bundle.deployments]):
+        staged_deployments = tuple(staged_bundle.iter_deployments())
+        for problem in _webhook_path_problems([*bundle.iter_deployments(), *staged_deployments]):
             if problem not in problems:
                 problems.append(problem)
-        for deployment in staged_bundle.deployments:
+        for deployment in staged_deployments:
             problems.extend(_trigger_problems(deployment))
             problems.extend(_topology_problems([deployment]))
-            for target in deployment["flows"]:
+            for target in deployment.targets:
                 problems.extend(_auto_merge_problems(target))
                 problems.extend(_contract_problems(target, staged_bundle.layers))
         problems.extend(graph_problems(staged_bundle, unattached=evaluation.unattached_targets))
@@ -368,11 +369,11 @@ def _build_current(
     return bundle
 
 
-def _webhook_path_problems(deployments: list[dict[str, Any]]) -> list[str]:
+def _webhook_path_problems(deployments: Iterable[Deployment]) -> list[str]:
     paths = [
         source["path"]
         for deployment in deployments
-        for trigger in deployment["triggers"]
+        for trigger in deployment.triggers(required=True)
         if isinstance(source := trigger.get("source"), dict)
         and source.get("kind") == WEBHOOK_SOURCE_KIND
         and isinstance(source.get("path"), str)
@@ -383,18 +384,18 @@ def _webhook_path_problems(deployments: list[dict[str, Any]]) -> list[str]:
 def _current_problems(bundle: Bundle) -> list[str]:
     from firestorm.bundles.topology import graph_problems  # noqa: PLC0415 -- analyzes frozen declarations
 
-    deployments = bundle.deployments
+    deployments = tuple(bundle.iter_deployments())
     problems = _webhook_path_problems(deployments)
-    names = [deployment["name"] for deployment in deployments]
+    names = [deployment.name for deployment in deployments]
     if len(names) != len(set(names)):
         problems.append("deployment names must be unique across a bundle")
-    names = [target["name"] for deployment in deployments for target in deployment["flows"]]
+    names = [target["name"] for deployment in deployments for target in deployment.targets]
     if len(names) != len(set(names)):
         problems.append("flow target names must be unique across a bundle")
     problems.extend(_topology_problems(deployments))
     for deployment in deployments:
         problems.extend(_trigger_problems(deployment))
-        for target in deployment["flows"]:
+        for target in deployment.targets:
             problems.extend(_auto_merge_problems(target))
             problems.extend(_contract_problems(target, bundle.layers))
     problems.extend(graph_problems(bundle))
@@ -476,13 +477,13 @@ def _auto_merge_problems(target: Mapping[str, Any]) -> list[str]:
     return []
 
 
-def _trigger_problems(deployment: Mapping[str, Any]) -> list[str]:
+def _trigger_problems(deployment: Deployment) -> list[str]:
     from firestorm.bundles.binding import trigger_config  # noqa: PLC0415 -- reuse the dispatcher transport validation
     from firestorm.watch.timer import TimerSource, bind_timer  # noqa: PLC0415 -- same validation as the dispatcher
 
-    targets = {target["name"]: target for target in deployment["flows"]}
+    targets = deployment.target_index()
     problems, seen = [], set()
-    for trigger in deployment["triggers"]:
+    for trigger in deployment.triggers(required=True):
         name = trigger["target"]
         target, source = targets.get(name), trigger.get("source")
         if name in seen:
@@ -646,12 +647,12 @@ def actor_contracts(node: Any, path: str = "") -> Iterator[tuple[str, dict[str, 
                 yield from actor_contracts(value, f"{path}.{field}" if path else field)
 
 
-def _topology_problems(deployments: list[dict[str, Any]]) -> list[str]:
+def _topology_problems(deployments: Iterable[Deployment]) -> list[str]:
     """Directed edges require a named peer and explicit consent at both endpoints."""
     actors: dict[str, dict[str, Any]] = {}
     problems = []
     for deployment in deployments:
-        for target in deployment["flows"]:
+        for target in deployment.targets:
             for _, actor in actor_contracts(target["attr"]):
                 name = actor["name"]
                 # Reuse of the same actor bundle in several target contracts is normal.
@@ -779,9 +780,9 @@ def deployment_publications(bundle: Bundle) -> tuple[DeploymentPublication, ...]
     from firestorm.watch.timer import TimerSource  # noqa: PLC0415 -- use the dispatcher's source kind
 
     publications = []
-    for deployment in bundle.deployments:
-        targets = tuple(target["name"] for target in deployment["flows"])
-        routes = [(trigger["target"], trigger["source"]["kind"]) for trigger in deployment["triggers"]]
+    for deployment in bundle.iter_deployments():
+        targets = tuple(target["name"] for target in deployment.targets)
+        routes = [(trigger["target"], trigger["source"]["kind"]) for trigger in deployment.triggers(required=True)]
         # A webhook-only deployment is reached by the project snapshot. Mixed deployments
         # and untriggered targets (e.g. templates) still need global publication.
         needs_pointer = (
@@ -791,7 +792,7 @@ def deployment_publications(bundle: Bundle) -> tuple[DeploymentPublication, ...]
         )
         publications.append(
             DeploymentPublication(
-                name=deployment["name"],
+                name=deployment.name,
                 targets=targets,
                 standing_targets=tuple(
                     target for target, kind in routes if kind not in {TimerSource.kind, WEBHOOK_SOURCE_KIND}
@@ -818,10 +819,11 @@ def install(
     provisioned = provisioned_secrets(instance)
     # A webhook-only credential belongs to the web service. Reconciliation can
     # install its policy before provisioning; receive() still fails closed.
+    # Count the full wire records, not just targets and triggers; other fields may use the same marker.
     references = Counter(_strings(bundle.deployments))
     ingress = set()
-    for deployment in bundle.deployments:
-        for trigger in deployment["triggers"]:
+    for deployment in bundle.iter_deployments():
+        for trigger in deployment.triggers(required=True):
             source = trigger["source"]
             if source.get("kind") == WEBHOOK_SOURCE_KIND:
                 secret = source["secret_ref"]
@@ -840,8 +842,8 @@ def install(
     store = instance / "bundles"
     destination = write(bundle, store / bundle.manifest_id.removeprefix("sha256:"))
     at = (now or datetime.now(UTC)).isoformat()
-    for deployment in bundle.deployments:
-        name = deployment["name"]
+    for deployment in bundle.iter_deployments():
+        name = deployment.name
         if publish_deployments is None or name in publish_deployments:
             activate(instance, name, bundle.manifest_id, at)
     return destination

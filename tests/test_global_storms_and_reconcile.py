@@ -510,9 +510,9 @@ def test_stormfile_directory_reconciles_from_bare_mirror_and_retires_when_empty(
         bundle = read(bundle_dir)
         assert ".firestorm/defs/helper.star" in bundle.manifest["modules"]
         assert all(
-            flow["attr"]["repo"]["repo"] == "acme/widget"
-            for flowset in bundle.manifest["flowsets"]
-            for flow in flowset["flows"]
+            target["attr"]["repo"]["repo"] == "acme/widget"
+            for deployment in bundle.iter_deployments()
+            for target in deployment.targets
         )
         assert reconcile()["status"] == "unchanged"
         store.register_bundle_job(
