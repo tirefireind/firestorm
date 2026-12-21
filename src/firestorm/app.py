@@ -2623,7 +2623,7 @@ async def _session_pane(
     paused = session["status"] == "running" and runtime.session_paused(session_id, job_state=job["state"])
     if paused:
         activity = {**activity, "phase": "paused", "label": "Paused", "since": None}
-    tool_cancel_available = False
+    tool_cancel_available = None  # unknown until the runner says: the pane offers it unless it is known missing
     tool_timeouts = {}
     chat_model = runtime.store.latest_chat_model(session_id)
     configured = (

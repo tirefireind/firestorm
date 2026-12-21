@@ -640,8 +640,10 @@ function pendingToolRow(id,item){
  });
  line.append(fold);
  let button;
- if(toolCancelAvailable){
-   button=document.createElement('button');button.type='button';
+ // Its stop button, on the row's right. Shown unless the runner is known to lack cancellation: the page's look at
+ // the runner is brief, and the cancel route answers for itself.
+ if(toolCancelAvailable!==false){
+   button=document.createElement('button');button.type='button';button.className='live-call-stop';button.textContent='×';
    button.addEventListener('click',()=>cancelPendingTool(id));line.append(button);
  }
  Object.assign(item,{line,fold,label,button,liveOutput,output});
@@ -650,9 +652,12 @@ function renderToolActivity(){
  for(const [id,item] of pendingToolCalls){
    if(!item.line)pendingToolRow(id,item);
    if(item.button){
-     item.button.textContent=item.cancelError?'Cancellation uncertain':item.cancelling?'Cancelling…':'Cancel';
      item.button.disabled=!!(item.cancelError||item.cancelling);
-     item.button.title=item.cancelError||'Abort the current Pi turn; concurrent tools will also stop.';
+     item.button.classList.toggle('cancelling',!!item.cancelling);
+     item.button.classList.toggle('failed',!!item.cancelError);
+     const action=item.cancelError||(item.cancelling?`Stopping ${item.name}…`:`Stop ${item.name}`);
+     item.button.title=item.cancelError||`${action}: aborts the current Pi turn, and concurrent tools stop too.`;
+     item.button.setAttribute('aria-label',action);
    }
  }
  renderToolCount()
@@ -1007,6 +1012,16 @@ function showLiveTranscript(frames){
  else clearLiveBubble();
  liveTools.clear();
  for(const frame of frames)if(frame.key.startsWith('tool:'))liveTools.set(frame.key.slice(5),frame.text);
+ // A running call's arguments, before Pi commits the message that asked for it: its row shows what it runs.
+ for(const frame of frames){
+   if(!frame.key.startsWith('call:'))continue;
+   const id=frame.key.slice(5);
+   if(toolArgs.has(id))continue;
+   toolArgs.set(id,frame.text);
+   const pending=pendingToolCalls.get(id);
+   if(pending?.fold?.open)renderCommand(pending.output,pending.name,frame.text);
+   refreshCallRows(id,toolOutcomes.get(id));
+ }
  for(const [id,item] of pendingToolCalls)if(item.liveOutput){
    item.liveOutput.textContent=liveTools.get(id)||'';item.liveOutput.hidden=!item.liveOutput.textContent;
  }

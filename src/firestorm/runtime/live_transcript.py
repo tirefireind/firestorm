@@ -11,6 +11,9 @@ from typing import Any
 LIVE_BYTES = 256 << 10
 LIVE_FRAMES = 512
 _TEXT_CHARS = 16384
+# A running call's arguments, for the console to show what it runs before Pi commits the message that asked for it
+# (a long command can run for minutes first). Larger arguments wait for the commit.
+_CALL_CHARS = 65536
 
 
 def complete_offset(path: Path) -> int:
@@ -62,8 +65,14 @@ class LiveTranscript:
                 # Pi can emit message_end before appending. Keep the pinned frame so
                 # web can show it up to the commit, or until Pi moves on to tools.
                 self._assistant_base = None
-        elif kind == "tool_execution_start" and self._assistant_base is None:
-            self._discard("assistant")  # The completed assistant message precedes its tool calls.
+        elif kind == "tool_execution_start":
+            if self._assistant_base is None:
+                self._discard("assistant")  # The completed assistant message precedes its tool calls.
+            call, args = event.get("toolCallId"), event.get("args")
+            if isinstance(call, str) and isinstance(args, dict):
+                text = json.dumps(args, ensure_ascii=False, indent=2)
+                if len(text) <= _CALL_CHARS:
+                    self._append(f"call:{call}", self._base(path), text)
         elif kind in {"agent_settled", "pi_process_exited", "auto_retry_start"}:
             self._frames.clear()
             self._bytes = 0
