@@ -11,6 +11,7 @@ from typing import Any
 
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError
+from firestorm.watch.pull_checkout import fetch_pull, pull_merges_cleanly
 
 _PUBLICATION = re.compile(r"^<!-- firestorm-workflow:([a-f0-9]{32}|[a-f0-9]{64}) -->$", re.MULTILINE)
 _MAX_SLICE_ROWS = 32
@@ -166,7 +167,7 @@ def legacy_base_matches(pr: PullRequest, case: Any, checkout: Any, trusted_ref: 
 
 
 def _patch_base(pr: PullRequest, checkout: Any, trusted_ref: str) -> str:
-    fetched = checkout.local_pull(pr.head_sha, pr.base_sha) or checkout.fetch(pr.number, pr.base_ref, trusted_ref)
+    fetched = checkout.local_pull(pr.head_sha, pr.base_sha) or fetch_pull(checkout, pr, trusted_ref)
     if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
         raise CheckoutError("pull request moved while checking the review snapshot")
     return fetched.merge_base
@@ -220,7 +221,7 @@ def base_advance_matches(
         or checkout.merge_base(reviewed_base_sha, pr.base_sha) != reviewed_base_sha
     ):
         return False
-    return True if pr.mergeable else checkout.pull_merges_cleanly(pr, trusted_ref)
+    return True if pr.mergeable else pull_merges_cleanly(checkout, pr, trusted_ref)
 
 
 def _carried_approval_matches(

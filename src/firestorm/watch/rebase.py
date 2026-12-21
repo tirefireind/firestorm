@@ -30,6 +30,7 @@ from firestorm.plugins.git import CheckoutError, Fetched, GitRebase, legacy_refr
 from firestorm.watch.config import WatchConfig, human_gated_ref
 from firestorm.watch.mend_policy import REBASE, PendingRebase
 from firestorm.watch.policy import hold, scope
+from firestorm.watch.pull_checkout import fetch_pull, pull_merges_cleanly
 
 log = logging.getLogger(__name__)
 
@@ -782,7 +783,7 @@ class Rebasing:
         if fetched is None:
             config = self.mending.config
             try:
-                fetched = self.mending.checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
+                fetched = fetch_pull(self.mending.checkout, pr, config.trusted_ref)
             except CheckoutError:
                 return False
         if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
@@ -802,7 +803,7 @@ class Rebasing:
 
     def has_conflict(self, pr: PullRequest) -> bool:
         return (
-            not pr.mergeable and self.mending.checkout.pull_merges_cleanly(pr, self.mending.config.trusted_ref) is False
+            not pr.mergeable and pull_merges_cleanly(self.mending.checkout, pr, self.mending.config.trusted_ref) is False
         )
 
     def legacy_catch_up_restack(self, pr: PullRequest, now: datetime) -> bool:
@@ -997,7 +998,7 @@ class Rebasing:
         row = self.remember(span, pr, pr.base_sha, now)
         worktree = checkout.root / "unassigned-rebase"
         try:
-            fetched = checkout.fetch(pr.number, pr.base_ref, config.trusted_ref)
+            fetched = fetch_pull(checkout, pr, config.trusted_ref)
             if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
                 raise CheckoutError("head or base moved before restacking")
             fetched = self.with_fork(pr, fetched, now)

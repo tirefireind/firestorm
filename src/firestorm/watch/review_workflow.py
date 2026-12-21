@@ -27,6 +27,7 @@ from firestorm.plugins.git import CheckoutError
 from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.workflow_effects import SYNC_REPLAY_LIMIT, WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.pr_events import revision
+from firestorm.watch.pull_checkout import fetch_pull
 from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, review_roster
 from firestorm.watch.review_publication import PublicationPolicy, compatibility_policy
 from firestorm.watch.review_publication import bind as bind_publication
@@ -538,7 +539,7 @@ class ReviewWorkflow:
         review, watch_id = self.review, self.review.config.id
         bound = review.service.bound
         manifest_id, values = bound.manifest_id, bound.param_values
-        fetched = review.checkout.fetch(pr.number, pr.base_ref, review.config.trusted_ref)
+        fetched = fetch_pull(review.checkout, pr, review.config.trusted_ref)
         if (fetched.head_sha, fetched.base_sha) != (pr.head_sha, pr.base_sha):
             raise CheckoutError("pull request moved while snapshotting the review flow")
         error = None

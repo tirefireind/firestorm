@@ -71,6 +71,7 @@ from firestorm.watch.ledger_tracking import LedgerTracking
 from firestorm.watch.mend import Mending
 from firestorm.watch.policy import review_status, verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
+from firestorm.watch.pull_checkout import pull_merges_cleanly
 from firestorm.watch.rebase import AutoRebaseResult, ReplayPublicationDeferred, TaskCatchUp, shares_open_branch
 from firestorm.watch.review_snapshot import capture_task_plan, review_base_matches
 from firestorm.watch.scheduler import Request
@@ -1849,7 +1850,7 @@ class Supervising:
             mergeable = (
                 pr.mergeable
                 if state != "open" or pr.mergeable
-                else self.checkout.pull_merges_cleanly(pr, config.trusted_ref)
+                else pull_merges_cleanly(self.checkout, pr, config.trusted_ref)
             )
             reviews = self.forgejo.reviews(pr.number) if state == "open" else []
             ci_state = self.forgejo.ci(pr.head_sha)[0] if state == "open" else ""

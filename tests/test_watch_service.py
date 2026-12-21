@@ -502,7 +502,7 @@ def test_snapshot_reads_the_pinned_diff_and_trusted_docs_from_git(tmp_path: Path
     rig_root = tmp_path / "rig"
     rig_root.mkdir()
     rig = Rig(rig_root, [pull(10, head_sha=head, base_sha=base)])
-    rig.checkout.fetch = lambda *_args: Fetched(head, base, base, base)
+    rig.checkout.fetch = lambda *_args, **_kwargs: Fetched(head, base, base, base)
     rig.checkout.has_blob = checkout.has_blob
     rig.checkout.review_doc = checkout.review_doc
     rig.checkout.review_diff = checkout.review_diff
@@ -550,7 +550,7 @@ def test_snapshot_launches_critic_with_trusted_docs_and_bounded_diff(
     rig_root = tmp_path / "rig"
     rig_root.mkdir()
     rig = Rig(rig_root, [pull(42, head_sha=head, base_sha=base)])
-    rig.checkout.fetch = lambda *_args: Fetched(head, base, base, base)
+    rig.checkout.fetch = lambda *_args, **_kwargs: Fetched(head, base, base, base)
     rig.checkout.has_blob = checkout.has_blob
     rig.checkout.review_doc = checkout.review_doc
     rig.checkout.review_diff = checkout.review_diff
@@ -644,7 +644,7 @@ def test_snapshot_shows_the_incremental_diff_at_the_line_limit_or_falls_back(tmp
     rig_root = tmp_path / "rig"
     rig_root.mkdir()
     rig = Rig(rig_root, [pull(10, head_sha=head, base_sha=base)])
-    rig.checkout.fetch = lambda *_args: Fetched(head, base, base, base)
+    rig.checkout.fetch = lambda *_args, **_kwargs: Fetched(head, base, base, base)
     rig.checkout.review_diff = checkout.review_diff
     rig.forgejo.others[10] = [Review(1, OPTIONS["login"], "REQUEST_CHANGES", last, False, "Please fix", NOW, "")]
     [activation] = rig.tick()["sweep"]["dispatched"]
@@ -3838,9 +3838,9 @@ def step(phase, facts):
     if scenario == "base moves during fetch":
         fetch = rig.checkout.fetch
 
-        def fetch_after_base_move(number, base_ref, trusted_ref):
+        def fetch_after_base_move(number, base_ref, trusted_ref, **kwargs):
             rig.forgejo.pulls[number] = moved
-            return fetch(number, base_ref, trusted_ref)
+            return fetch(number, base_ref, trusted_ref, **kwargs)
 
         monkeypatch.setattr(rig.checkout, "fetch", fetch_after_base_move)
 
@@ -4873,8 +4873,8 @@ def test_pinned_review_sweep_reorders_live_probes_and_scheduler_offers(
         reads.append((head, "restack"))
         return local_pull(head, base)
 
-    def git(pr, _trusted):
-        reads.append((pr.head_sha, "git"))
+    def git(*_args, expected_head_sha, **_kwargs):
+        reads.append((expected_head_sha, "git"))
         return True
 
     monkeypatch.setattr(rig.checkout, "local_pull", restack)
@@ -5107,7 +5107,10 @@ def test_shadow_before_review_only_restores_git_it_requested(tmp_path: Path, mon
     scheduler = rig.service.scheduler
     scheduler.policy = replace(scheduler.policy, compute=0)
     probes = []
-    monkeypatch.setattr(rig.checkout, "pull_merges_cleanly", lambda pr, _: probes.append(pr.head_sha) or True)
+    monkeypatch.setattr(
+        rig.checkout, "pull_merges_cleanly",
+        lambda *_args, expected_head_sha, **_kwargs: probes.append(expected_head_sha) or True,
+    )
     assert rig.tick(400)["sweep"]["error"] is None
     assert ("cl-review", "pr:31") in scheduler.waiting and probes == [pr.head_sha]
 
@@ -5238,7 +5241,10 @@ def test_second_review_git_probe_is_refused_live_and_in_shadow(tmp_path: Path, m
         project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
     )
     probes = []
-    monkeypatch.setattr(rig.checkout, "pull_merges_cleanly", lambda pr, _ref: probes.append(pr.head_sha) or True)
+    monkeypatch.setattr(
+        rig.checkout, "pull_merges_cleanly",
+        lambda *_args, expected_head_sha, **_kwargs: probes.append(expected_head_sha) or True,
+    )
     rig.service.scheduler.policy = replace(rig.service.scheduler.policy, compute=0)
     assert rig.tick(400)["sweep"]["error"] is None and probes == [pr.head_sha]
 
