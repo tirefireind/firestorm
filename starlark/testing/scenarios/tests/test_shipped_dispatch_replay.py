@@ -16,9 +16,9 @@ import pytest
 from firestorm.testing.scenario_log import assert_effects
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
-from watch_rig import NOW, FakeCheckout, FakeForgejo, Runners, pull
+from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 
-from firestorm.bundles.manifest import build_stormfile, install, read_pin
+from firestorm.bundles.manifest import build_stormfile, digest, install, read_pin, validate_current
 from firestorm.bundles.reconcile import reconcile_project_stormfile
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.topology import analyze_bundle
@@ -26,7 +26,7 @@ from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError
 from firestorm.store import Store
-from firestorm.watch import commands
+from firestorm.watch import commands, supervise
 from firestorm.watch.rebase import GitRebase
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.service import WatchService
@@ -199,6 +199,261 @@ def test_source_capacity_overrides_bind_to_their_consumers(tmp_path, runfiles):
     tuned = settings(prime)
     assert (tuned.slots, tuned.policy.max_open_pull_requests) == (4, 8)
     assert tuned.allocation == defaults.allocation
+
+
+@pytest.fixture(params=["source", "full", "saved-without-offer-slots"])
+def prime_offers(request, tmp_path, runfiles, monkeypatch):
+    log = DispatchReplay(tmp_path)
+    if request.param == "full":
+        stormfile, template = "projects/firestorm/storms/full.Stormfile", "widget-prime"
+        project = {"forge": "https://forge.example.com", "name": "example/widget", "trusted_ref": "main"}
+    else:
+        stormfile, template = ".firestorm/Stormfile", "logic-audit-prime"
+        project = {"forge": "https://git.tirefireind.us", "name": "arrdem/source", "trusted_ref": "trunk"}
+    bundle = build_stormfile(runfiles / stormfile)
+    if request.param == "saved-without-offer-slots":
+        # Save a template with the old slot shape. With no module in its pin,
+        # the host must use the installed graphs rather than a pinned export.
+        [target] = bundle.named_targets(template)
+        for slot in ("head_offer", "task_offer"):
+            del target["attr"][slot]
+        layer = bundle.manifest["modules"].pop("@firestorm//defs:offers.star")
+        bundle.manifest["layers"].remove(layer)
+        del bundle.layers[layer]
+    else:
+        monkeypatch.setattr(supervise, "_default_offer_graph", lambda slot: pytest.fail(f"unpinned {slot}"))
+    decisions = {"head_offer": [], "task_offer": []}
+    evaluate = RuleGraph.evaluate
+
+    def evaluate_offer(graph, args, records, **kwargs):
+        result, path = evaluate(graph, args, records, **kwargs)
+        if graph.name in decisions:
+            decisions[graph.name].append((args, result))
+        return result, path
+
+    monkeypatch.setattr(RuleGraph, "evaluate", evaluate_offer)
+    install(bundle, tmp_path, environ=SECRETS, now=NOW)
+    log.forge.branches[project["trusted_ref"]] = BASE
+    prime = log.prime("offers", template, project)
+    log.tick(prime, 0)
+    assert prime.bound.manifest_id == bundle.manifest_id
+    return log, prime, decisions
+
+
+def test_prime_head_offer_dispatch(prime_offers):
+    log, prime, observed = prime_offers
+    decisions = observed["head_offer"]
+    [head] = log.runners.launched
+    origin = head["activation_id"]
+    assert_effects(decisions, [(["", False, False, ""], "offer")])
+    decisions.clear()
+    log.web.submit_watch_trigger(prime.job_id, source="scenario")
+    assert log.tick(prime, 1)["sweep"]["dispatched"] == []
+    assert not decisions  # Running heads are refused before policy evaluation.
+
+    timer = log.web.schedule_agent_wake(origin, "timer", 10, "Check back", now=NOW)
+    asyncio.run(prime.close(origin, "finished", NOW + timedelta(seconds=2), detail="waiting"))
+    log.web.set_job_state(prime.job_id, "done")
+    log.web.submit_watch_trigger(prime.job_id, source="scenario")
+    assert log.tick(prime, 9)["sweep"]["dispatched"] == []
+    assert_effects(decisions, [(["finished", False, False, ""], "settle")])
+    assert log.web.q.agent_wake(id=timer["wake_id"]).state == "pending"
+    decisions.clear()
+
+    sweep = log.tick(prime, 10)["sweep"]
+    assert sweep["reason"] == "scheduled_wake"
+    [receiver] = sweep["dispatched"]
+    assert receiver != origin
+    assert_effects(decisions, [(["finished", False, True, ""], "offer")])
+    assert log.tick(prime, 11)["agent_wakes_fired"] == 1
+    [message] = log.web.pending_session_messages(receiver)
+    assert message.message == "[Scheduled wake] Check back"
+    assert log.web.q.agent_wake(id=timer["wake_id"]).state == "fired"
+    assert log.web.claim_agent_wake_message(message.idempotency_key, receiver)
+    assert log.web.finish_session_message_delivery(message.idempotency_key, "accepted", session_id=receiver)
+    assert not log.tick(prime, 12).get("agent_wakes_fired")
+
+    asyncio.run(prime.close(receiver, "finished", NOW + timedelta(seconds=13), detail="done"))
+    log.web.set_job_state(prime.job_id, "done")
+    prime.work.records.event(prime.job_id, "An operator asked for more work", NOW + timedelta(seconds=14))
+    log.web.submit_watch_trigger(prime.job_id, source="scenario")
+    decisions.clear()
+    [receiver] = log.tick(prime, 15)["sweep"]["dispatched"]
+    assert_effects(decisions, [(["finished", False, False, "event"], "reopen")])
+    assert log.web.job(prime.job_id)["state"] == "running"
+
+    # A second exact wake cannot reuse the workspace while the retiring runner refuses to stop.
+    timer = log.web.schedule_agent_wake(receiver, "retiring", 20, "Wait for release", now=NOW)
+    log.runners.refuse_until_settled = True
+    asyncio.run(prime.close(receiver, "finished", NOW + timedelta(seconds=16), detail="retiring"))
+    assert receiver in prime.stopping
+    decisions.clear()
+    assert log.tick(prime, 20)["sweep"]["dispatched"] == []
+    assert not decisions
+    assert log.web.q.agent_wake(id=timer["wake_id"]).state == "pending"
+
+
+@pytest.mark.parametrize(
+    ("debt", "focus", "order", "rank"),
+    [
+        ({"alpha": ["1", "2"], "zeta": ["1"]}, ["alpha"], [2, 1], {"ledger": "zeta", "priority": -10}),
+        ({"alpha": ["1"], "zeta": ["1"]}, ["zeta"], [2, 1], {"ledger": "zeta", "priority": -10}),
+        ({"zeta": ["1"], "alpha": ["1"]}, [], [1, 2], {"ledger": "alpha", "priority": -10}),
+        ({"alpha": [], "zeta": []}, ["zeta"], [1, 2], None),
+    ],
+    ids=["smaller-before-focus", "focus-breaks-tie", "name-breaks-tie", "no-debt"],
+)
+def test_prime_task_offer_dispatch(prime_offers, monkeypatch, debt, focus, order, rank):
+    log, prime, observed = prime_offers
+    decisions = observed["task_offer"]
+    records = prime.work.records
+    base = f"{prime.config.policy.branch_prefix}working"
+    records.add_branch(prime.job_id, base, prime.config.trusted_ref, BASE, NOW)
+    log.forge.branches[base] = BASE
+    for name in ("alpha", "zeta"):
+        records.add_task(prime.job_id, title=f"Work on {name}", brief="Continue the burndown.", base=base, now=NOW)
+    records.put_goal_loop(prime.job_id, {"grade": "B", "summary": "Work remains", "focus_ledgers": focus}, NOW)
+    monkeypatch.setattr(prime.work.ledgers, "debt_rows", lambda *_: debt)
+    decisions.clear()
+    log.web.submit_watch_trigger(prime.job_id, source="scenario")
+    dispatched = log.tick(prime, 1)["sweep"]["dispatched"]
+    assert len(dispatched) == 2
+    assert_effects(
+        [(row["role"], row["task_ref"]) for row in log.runners.launched[1:]],
+        [("mender", f"span:{task}@{TRUNK}") for task in order],
+    )
+    assert_effects(decisions, [([{name: len(rows) for name, rows in debt.items()}, focus[0] if focus else ""], rank)])
+
+
+def _revised_source(runfiles, edits):
+    """Change pinned policy bytes without changing their slot references or the worker binding."""
+    revised = build_stormfile(runfiles / ".firestorm/Stormfile")
+    for module, substitutions in edits.items():
+        label = f"@firestorm//defs:{module}"
+        old = revised.manifest["modules"][label]
+        source = revised.layers.pop(old)
+        for before, after in substitutions.items():
+            assert source.count(before) == 1
+            source = source.replace(before, after)
+        new = digest(source)
+        revised.manifest["modules"][label] = new
+        revised.layers[new] = source
+    revised.manifest["layers"] = sorted(revised.layers)
+    validate_current(revised)
+    return revised
+
+
+@pytest.mark.parametrize("prime_offers", ["source", "saved-without-offer-slots"], indirect=True)
+def test_live_prime_offer_repin(prime_offers, runfiles, tmp_path, monkeypatch):
+    log, prime, observed = prime_offers
+    work, initial_bound = prime.work, prime.bound
+    [head] = log.runners.launched
+    origin = head["activation_id"]
+    base = f"{prime.config.policy.branch_prefix}working"
+    work.records.add_branch(prime.job_id, base, prime.config.trusted_ref, TRUNK, NOW)
+    log.forge.branches[base] = TRUNK
+    debt = {"alpha": ["1"], "zeta": ["1", "2"]}
+    monkeypatch.setattr(work.ledgers, "debt_rows", lambda *_: debt)
+    assert work.smallest_debt_ledger(debt) == "alpha"
+    current = f"{base} already contains {prime.config.trusted_ref} at {TRUNK[:10]}"
+    assert work.refreshes.request(base) == current
+
+    revised = _revised_source(
+        runfiles,
+        {
+            "offers.star": {
+                '    if conversation or state != "finished" or wake:': (
+                    '    if wake:\n        return "wait"\n    if conversation or state != "finished":'
+                ),
+                "key = (count,": "key = (-count,",
+            },
+            "trusted_ref_refresh.star": {'return "pending" if f.pending else "inspect"': 'return "wait"'},
+        },
+    )
+    assert revised.manifest_id != initial_bound.manifest_id
+
+    timer = log.web.schedule_agent_wake(origin, "repin", 10, "Use the new policy", now=NOW)
+    asyncio.run(prime.close(origin, "finished", NOW + timedelta(seconds=2), detail="waiting"))
+    log.web.set_job_state(prime.job_id, "done")
+    for name in ("alpha", "zeta"):
+        work.records.add_task(prime.job_id, title=f"Work on {name}", brief="Continue burndown.", base=base, now=NOW)
+    install(revised, tmp_path, environ=SECRETS, now=NOW + timedelta(seconds=10))
+    observed["head_offer"].clear()
+    dispatched = log.tick(prime, 10)["sweep"]["dispatched"]
+    assert prime.work is work and prime.bound is not initial_bound
+    assert prime.bound.manifest_id == revised.manifest_id
+    assert_effects(observed["head_offer"], [(["finished", False, True, ""], "wait")])
+    assert log.web.q.agent_wake(id=timer["wake_id"]).state == "pending"
+    assert_effects(
+        [(row["role"], row["task_ref"]) for row in log.runners.launched[1:]],
+        [("mender", f"span:{task}@{TRUNK}") for task in (2, 1)],
+    )
+    assert len(dispatched) == 2
+    assert work.smallest_debt_ledger(debt) == "zeta"
+    assert work.refreshes.request(base) == f"trusted-ref refresh deferred for {base}"
+
+    # Reapply the original pin: the same wake is now allowed, and absent slots
+    # (in the saved case) go back to the installed default rather than staying on B.
+    install(read_pin(tmp_path, initial_bound.manifest_id), tmp_path, environ=SECRETS, now=NOW + timedelta(seconds=11))
+    observed["head_offer"].clear()
+    [receiver] = log.tick(prime, 11)["sweep"]["dispatched"]
+    assert receiver != origin and prime.work is work
+    assert prime.bound.manifest_id == initial_bound.manifest_id
+    assert_effects(observed["head_offer"], [(["finished", False, True, ""], "offer")])
+    assert work.smallest_debt_ledger(debt) == "alpha"
+    assert work.refreshes.request(base) == current
+    assert log.tick(prime, 12)["agent_wakes_fired"] == 1
+
+
+@pytest.mark.parametrize("prime_offers", ["source"], indirect=True)
+def test_failed_prime_repin_sweep_withdraws_old_offers(prime_offers, runfiles, tmp_path, monkeypatch):
+    log, prime, _ = prime_offers
+    log.web.set_tunable_overrides(
+        prime.job_id, prime.bound.bundle.manifest["params"], {"task-slots": 1}, updated_by="operator", reason="One slot"
+    )
+    assert prime.refresh(NOW) is None and prime.config.slots == 1
+    work = prime.work
+    base = f"{prime.config.policy.branch_prefix}working"
+    work.records.add_branch(prime.job_id, base, prime.config.trusted_ref, TRUNK, NOW)
+    log.forge.branches[base] = TRUNK
+    monkeypatch.setattr(work.ledgers, "debt_rows", lambda *_: {"alpha": ["1"], "zeta": ["1", "2"]})
+
+    def add_task(name):
+        return work.records.add_task(prime.job_id, title=name, brief="Continue burndown.", base=base, now=NOW)
+
+    occupied = add_task("occupy the slot")
+    log.web.submit_watch_trigger(prime.job_id, source="scenario")
+    [blocker] = log.tick(prime, 1)["sweep"]["dispatched"]
+    alpha, zeta = add_task("alpha"), add_task("zeta")
+    log.web.submit_watch_trigger(prime.job_id, source="scenario")
+    assert log.tick(prime, 2)["sweep"]["dispatched"] == []
+    assert prime.free_slots() == []
+    assert {r.key: r.priority for r in prime.scheduler.waiting.values()} == {f"span:{alpha}": -10, f"span:{zeta}": 0}
+
+    revised = _revised_source(runfiles, {"offers.star": {"key = (count,": "key = (-count,"}})
+    now = NOW + timedelta(seconds=3)
+    install(revised, tmp_path, environ=SECRETS, now=now)
+    work.records.close_task(prime.job_id, occupied, "no_change", "slot freed", now)
+    asyncio.run(prime.close(blocker, "no_change", now, detail="slot freed"))
+    assert len(prime.free_slots()) == 1
+
+    def unavailable():
+        raise ForgejoError("forge temporarily unavailable", status=503)
+
+    with monkeypatch.context() as failed_poll:
+        failed_poll.setattr(work.forgejo, "open_pulls", unavailable)
+        result = asyncio.run(prime.run_once(now=now))
+    assert prime.work is work and prime.bound.manifest_id == revised.manifest_id
+    assert result["sweep"]["reason"] == "bundle_changed"
+    assert result["sweep"]["error"] == "forge temporarily unavailable"
+    assert result["sweep"]["dispatched"] == []
+    assert not prime.scheduler.waiting and len(prime.free_slots()) == 1
+
+    log.web.submit_watch_trigger(prime.job_id, source="scenario")
+    [started] = log.tick(prime, 4)["sweep"]["dispatched"]
+    assert log.runners.launched[-1]["activation_id"] == started
+    assert log.runners.launched[-1]["task_ref"] == f"span:{zeta}@{TRUNK}"
+    assert set(prime.scheduler.waiting) == {(prime.job_id, f"span:{alpha}")}
 
 
 @pytest.mark.parametrize(

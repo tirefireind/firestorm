@@ -39,6 +39,7 @@ from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SEARCH, SavedGraphBundle
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
+from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.agent import conversation_policy, profile_for, worktree_conversation_modes
 from firestorm.plugins.chit import ChitCli, ChitError
@@ -138,6 +139,7 @@ class Bound:
     rule_workflow: str | dict[str, Any] | None = None
     target: dict[str, Any] | None = None
     bundle: Any = None
+    rules: PinnedRules | None = None
     efficacy_policy: SamplingPolicy = field(default_factory=SamplingPolicy)
     turn_chart: StateChart | None = None
     turn_offer_chart: StateChart | None = None
@@ -162,6 +164,15 @@ class Bound:
     advisory_slots: tuple[str, int, int] | None = None
     #: The actions the job's head may take, written for its tool, where its Stormfile adds its own.
     actions_manifest: Path | None = None
+
+    def attr_graph(self, name: str) -> RuleGraph | None:
+        """Resolve an optional policy on this binding, never on a reused worker's old pin."""
+        ref = (self.target or {}).get("attr", {}).get(name)
+        if ref is None:
+            return None
+        if self.rules is None:
+            raise RuleError(f"cannot resolve {name!r} without pinned rules")
+        return self.rules.native.graph(ref)
 
 
 class WatchService:
@@ -533,6 +544,7 @@ class WatchService:
             rule_workflow=found["workflow"] if found else None,
             target=found["target"] if found else None,
             bundle=found["bundle"] if found else None,
+            rules=rules,
             efficacy_policy=SamplingPolicy(found["bundle"], found["efficacy_decisions"]) if found else SamplingPolicy(),
             turn_chart=turn_chart,
             turn_offer_chart=turn_offer_chart,
@@ -568,9 +580,12 @@ class WatchService:
         role = INTERACTIVE_IMPLEMENTER if config.interactive else (config.role or HEAD)
         declaration = (found or {}).get("roles", {}).get(role, {}).get("mailbox", {})
         self.store.mailbox.configure(config.id, {**declaration, "primary_role": role})
-        if isinstance(self.work, Reviewing):
-            # Only a sweep under the new binding may offer these reviews again.
+        reviewing = isinstance(self.work, Reviewing)
+        if reviewing:
             self._review_offers_invalidated |= self.backlog
+        if reviewing or (self.bound is not None and self.bound.manifest_id != bound.manifest_id):
+            # Queued callbacks belong to the old pin, even if the worker is reused.
+            # Withdraw before publishing the new binding: its first sweep can fail before offering.
             self.scheduler.withdraw(self.job_id)
         self.work, self.source, self.binding, self.bound = work, source, config.binding, bound
 

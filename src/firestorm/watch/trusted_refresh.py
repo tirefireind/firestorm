@@ -5,13 +5,10 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from firestorm import storms
-from firestorm.bundles.rule_graph import RuleGraph
-from firestorm.bundles.runtime import RuleRuntime
 from firestorm.plugins.forgejo import ForgejoError, PullRequest
 from firestorm.plugins.git import CheckoutError, GitRebase, legacy_refresh_branch
 
@@ -51,25 +48,20 @@ class TrustedRefreshes:
     def job(self) -> str:
         return self.work.config.id
 
-    @cached_property
-    def _policy(self) -> RuleGraph | None:
-        bound = getattr(self.service, "bound", None)
-        target = getattr(bound, "target", None) or {}
-        ref = target.get("attr", {}).get("trusted_ref_refresh")
-        return RuleRuntime(bound.bundle).graph(ref) if ref is not None else None
-
     def _choose(self, phase: str, facts: dict[str, Any], **safe: bool) -> str:
         """Accept a policy request only with host evidence; a handoff is not write authority."""
-        if self._policy is None:
+        bound = self.service.bound
+        policy = bound.attr_graph("trusted_ref_refresh") if bound is not None else None
+        if policy is None:
             # Older pins had no refresh slot. Keep their original transition order without repinning.
             return next((action for action, allowed in safe.items() if allowed), "wait")
-        action, path = self._policy.evaluate([phase, facts], [])
+        action, path = policy.evaluate([phase, facts], [])
         if action == "wait":
             return action
         if not safe.get(action):
             raise ValueError(f"trusted-ref refresh requested {action!r} without proof at {phase}")
         if effect := _HANDOFFS.get(phase, {}).get(action):
-            self._policy.resolve_handoff(path[-1], action, effect)
+            policy.resolve_handoff(path[-1], action, effect)
         return action
 
     def _rows(self) -> list[Any]:
