@@ -313,6 +313,16 @@ SELECT
     evidence_refs
 FROM consultation;
 
+-- name: parked-asker-handoff?
+-- The current head may revise or withdraw a parked asker's agent question only in its own lane.
+SELECT 1 AS found FROM agent_session AS asker
+JOIN agent_session AS head ON head.job_id = asker.job_id AND head.task_ref = asker.task_ref
+JOIN goal_session_routing_v1 AS prior ON prior.session_class = asker.session_class
+JOIN goal_session_routing_v1 AS current ON current.session_class = head.session_class AND current.lane = prior.lane
+WHERE asker.id = :asker_id AND head.id = :session_id AND asker.job_id = :job_id
+    AND asker.task_ref = 'goal:' || asker.job_id
+    AND asker.status = 'hibernated' AND head.status = 'running' AND prior.receiver AND current.receiver;
+
 -- name: active-consultation-owner-session?
 SELECT id FROM consultation_goal_receiver WHERE job_id = :job_id
 ORDER BY started_at DESC, session_order DESC LIMIT 1;
@@ -572,11 +582,12 @@ SELECT
     COALESCE(CASE WHEN json_valid(m.body) THEN json_extract(m.body, '$.message') END, r.message, '') AS message
 FROM consultation_message AS m INNER JOIN consultation AS c ON m.consultation_id = c.id
 INNER JOIN agent_session AS s ON c.session_id = s.id AND c.job_id = s.job_id
+INNER JOIN goal_session_routing_v1 AS route ON route.session_class = s.session_class
 LEFT JOIN reply AS r ON m.idempotency_key = r.idempotency_key AND c.id = r.consultation_id
 WHERE
     c.job_id = :job_id AND m.role = 'owner' AND m.revision = c.revision
     -- A task session cannot issue storm-wide guidance, even when it omits scope tags.
-    AND s.session_class = 'supervisor' AND s.task_ref = 'goal:' || c.job_id
+    AND route.storm_authority AND s.task_ref = 'goal:' || c.job_id
     AND COALESCE(TRIM(c.blocked_scope), '') = ''
     AND COALESCE(NULLIF(TRIM(c.affected_assignments), ''), '[]') = '[]'
     AND NOT EXISTS (

@@ -79,6 +79,30 @@ def admitted_session_classes(surface: str) -> tuple[str, ...]:
     return tuple(name for name, profile in PROFILES.items() if surface in profile.admission)
 
 
+@dataclass(frozen=True)
+class GoalSessionRouting:
+    receiver: bool = False
+    lane: str | None = None
+    storm_authority: bool = False
+
+
+def _goal_session_routing(key: str, profile: CapabilityProfile) -> GoalSessionRouting:
+    resident = profile.lifecycle == "conversation"
+    return GoalSessionRouting(
+        receiver=resident and "console" in profile.admission,
+        # Preserve per-class continuity even when two installed profiles have the same grants.
+        lane=key if resident else None,
+        storm_authority=profile.scope == "coordination" and profile.allows("directions"),
+    )
+
+
+GOAL_SESSION_ROUTING = MappingProxyType({key: _goal_session_routing(key, profile) for key, profile in PROFILES.items()})
+
+
+def goal_session_routing(session_class: str) -> GoalSessionRouting:
+    return GOAL_SESSION_ROUTING.get(session_class, GoalSessionRouting())
+
+
 def room_session_class(*, read_only: bool) -> str:
     """Select the unique installed runner for the room's checkout access."""
     if type(read_only) is not bool:

@@ -47,6 +47,7 @@ from firestorm.plugins.agent import (
     conversation_policy,
     delegated_answer_attribution,
     delegated_answer_job,
+    goal_session_routing,
 )
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.pr_events import location, revision
@@ -59,7 +60,13 @@ from firestorm.runtime.journal import (
     retired_command_outcomes,
 )
 from firestorm.runtime.paths import valid_pi_session_id
-from firestorm.schema import prepare, prepare_saved_revisions, prepare_session_classes, upgrade_repair_dispatch
+from firestorm.schema import (
+    prepare,
+    prepare_goal_session_routing,
+    prepare_saved_revisions,
+    prepare_session_classes,
+    upgrade_repair_dispatch,
+)
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.titles import compaction_title, normalize_job_title
 from firestorm.topics import TopicStore
@@ -250,6 +257,7 @@ class Store:
                 upgrade_repair_dispatch(self.q)
                 # Existing tables need the column, backfill and trigger in one transaction.
                 existing_sessions = prepare_session_classes(self.q, migrate=True)
+                prepare_goal_session_routing(self.q, migrate=True)
                 prepare(self.db, CONSOLE_SCHEMA, migrate=True, store="web")
                 if not existing_sessions:
                     prepare_session_classes(self.q, migrate=True)
@@ -260,6 +268,7 @@ class Store:
             prepare_saved_revisions(self.q, migrate=migrate)
             if not migrate:
                 prepare_session_classes(self.q, migrate=False)
+                prepare_goal_session_routing(self.q, migrate=False)
         except Exception:
             self.db.close()
             raise
@@ -279,6 +288,7 @@ class Store:
         try:
             prepare_saved_revisions(store.q, migrate=False)
             prepare_session_classes(store.q, migrate=False)
+            prepare_goal_session_routing(store.q, migrate=False)
         except Exception:
             store.db.close()
             raise
@@ -1044,7 +1054,8 @@ class Store:
 
     def _persist_head_chat_model(self, session: SessionRow, choice: Any) -> None:
         """Apply a verified model change in journal order, in the same transaction as its replay cursor."""
-        if session.session_class not in ("supervisor", INTERACTIVE_IMPLEMENTER):
+        route = goal_session_routing(session.session_class)
+        if not route.receiver:
             return  # A worker's model must not become the head's launch override.
         try:
             choice = validate_chat_model(choice)
@@ -1052,7 +1063,7 @@ class Store:
             return
         job_id = session.job_id
         if any(
-            row.session_class == session.session_class
+            goal_session_routing(row.session_class).lane == route.lane
             and row.task_ref == session.task_ref
             and (row.started_at, row.id) > (session.started_at, session.id)
             for row in self.q.job_sessions(job_id=job_id).fetchall()
@@ -1066,7 +1077,7 @@ class Store:
                 # The live dispatcher rebinds launch settings by revision, including on hibernation wake.
                 launch["revision"] += 1
                 self.q.update_conversation_launch(id=conversation["id"], launch=json.dumps(launch))
-        elif session.session_class == "supervisor" and (config := self.storm_configuration(job_id)):
+        elif route.storm_authority and (config := self.storm_configuration(job_id)):
             if config["options"].get("chat_model") != choice:
                 self.wq.revise_storm_configuration(
                     job_id=job_id,
@@ -1322,7 +1333,7 @@ class Store:
                 job_id=session.job_id, session_id=session_id, kind=event["type"], body=json.dumps(payload)
             )
             self.envelopes.observe(
-                session_id, event, resident=session.session_class in {"supervisor", INTERACTIVE_IMPLEMENTER}
+                session_id, event, resident=goal_session_routing(session.session_class).lane is not None
             )
             if event["type"] == "chat_model_changed":
                 self._persist_head_chat_model(session, event.get("chat_model"))
@@ -3153,15 +3164,7 @@ class Store:
         head = self.q.conversation_message_session(job_id=job_id)
         if not head or head.id != session_id:
             return False
-        asker, current = self.q.session(id=c["session_id"]), self.q.session(id=session_id)
-        return bool(
-            asker
-            and current
-            and asker.status == "hibernated"
-            and current.status == "running"
-            and asker.task_ref == current.task_ref == f"goal:{job_id}"
-            and asker.session_class == current.session_class
-        )
+        return self.q.parked_asker_handoff(job_id=job_id, asker_id=c["session_id"], session_id=session_id) is not None
 
     def unread_question_notification(self, consultation_id: str, revision: int) -> bool:
         return self.q.unread_question_notification(consultation_id=consultation_id, revision=revision) is not None
