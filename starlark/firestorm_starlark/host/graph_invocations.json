@@ -30,6 +30,17 @@
     }
   },
   "prime": {
+    "attr.trusted_ref_refresh": {
+      "inputs": ["string", "dict"],
+      "decision": true,
+      "calls": [
+        {"phase": "admit", "result": "string"},
+        {"phase": "request", "result": "string", "handoffs": {"queue": "refresh_queue"}},
+        {"phase": "observe", "result": "string", "handoffs": {"missing": "refresh_settle", "landed": "refresh_landed"}},
+        {"phase": "repinned", "result": "string", "handoffs": {"landed": "refresh_landed", "current": "refresh_settle", "unrelated": "refresh_settle", "queue": "refresh_queue"}},
+        {"phase": "advance", "result": "string", "handoffs": {"prepare": "refresh_prepare", "publish": "refresh_publish"}}
+      ]
+    },
     "decisions.follow": "mend:decisions.follow",
     "decisions.catch_up": {
       "inputs": ["dict"],

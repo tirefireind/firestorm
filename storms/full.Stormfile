@@ -120,6 +120,7 @@ watchdog = watchdog_minion(
 # The coordinator. A prime is a template: an operator starts a storm from it
 # with a goal, and the prime splits that goal into tasks for `tasks`.
 coordinator = prime(
+    trusted_ref_refresh = storm.graph_ref("@firestorm//defs:trusted_ref_refresh.star", "trusted_ref_refresh"),
     name = "widget-prime",
     repo = REPO,
     head = director,

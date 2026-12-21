@@ -5,15 +5,29 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from firestorm import storms
+from firestorm.bundles.rule_graph import RuleGraph
+from firestorm.bundles.runtime import RuleRuntime
 from firestorm.plugins.forgejo import ForgejoError, PullRequest
 from firestorm.plugins.git import CheckoutError, GitRebase, legacy_refresh_branch
 
 PENDING = frozenset({"queued", "prepared"})
 LEGACY_PENDING = frozenset({"prepare", "publish", "review", "policy"})
+_HANDOFFS = {
+    "request": {"queue": "refresh_queue"},
+    "observe": {"missing": "refresh_settle", "landed": "refresh_landed"},
+    "repinned": {
+        "landed": "refresh_landed",
+        "current": "refresh_settle",
+        "unrelated": "refresh_settle",
+        "queue": "refresh_queue",
+    },
+    "advance": {"prepare": "refresh_prepare", "publish": "refresh_publish"},
+}
 
 
 @dataclass(frozen=True)
@@ -36,6 +50,27 @@ class TrustedRefreshes:
     @property
     def job(self) -> str:
         return self.work.config.id
+
+    @cached_property
+    def _policy(self) -> RuleGraph | None:
+        bound = getattr(self.service, "bound", None)
+        target = getattr(bound, "target", None) or {}
+        ref = target.get("attr", {}).get("trusted_ref_refresh")
+        return RuleRuntime(bound.bundle).graph(ref) if ref is not None else None
+
+    def _choose(self, phase: str, facts: dict[str, Any], **safe: bool) -> str:
+        """Accept a policy request only with host evidence; a handoff is not write authority."""
+        if self._policy is None:
+            # Older pins had no refresh slot. Keep their original transition order without repinning.
+            return next((action for action, allowed in safe.items() if allowed), "wait")
+        action, path = self._policy.evaluate([phase, facts], [])
+        if action == "wait":
+            return action
+        if not safe.get(action):
+            raise ValueError(f"trusted-ref refresh requested {action!r} without proof at {phase}")
+        if effect := _HANDOFFS.get(phase, {}).get(action):
+            self._policy.resolve_handoff(path[-1], action, effect)
+        return action
 
     def _rows(self) -> list[Any]:
         return self.q.working_ref_rebases(watch_id=self.job).fetchall()
@@ -67,21 +102,39 @@ class TrustedRefreshes:
         base = self.checkout.fetch_tracked(target)
         return base, trusted
 
+    def _ancestry(self, base: str, trusted: str) -> str:
+        common = self.checkout.merge_base(base, trusted)
+        if common is None:
+            return "unrelated"
+        return "current" if common == trusted else "diverged"
+
     def request(self, target: str) -> str:
         config = self.work.config
         if not self._eligible_target(target):
             raise ValueError("a trusted-ref refresh needs an owned working branch")
         current = self.q.working_ref_rebase(watch_id=self.job, target=target)
-        if current and current.state in PENDING:
+        pending = bool(current and current.state in PENDING)
+        action = self._choose("admit", {"pending": pending}, pending=pending, inspect=not pending)
+        if action == "pending":
             return f"{target} already has a working-branch rebase in flight"
-        base, trusted = self._pin(target, config.trusted_ref)
-        common = self.checkout.merge_base(base, trusted)
-        if common == trusted:
-            return f"{target} already contains {config.trusted_ref} at {trusted[:10]}"
-        if common is None:
-            raise ValueError(f"{target} has no common history with {config.trusted_ref}")
-        self._queue(target, config.trusted_ref, base, trusted)
-        return f"queued rebase of {target} at {base[:10]} onto {config.trusted_ref} at {trusted[:10]}"
+        if action == "inspect":
+            base, trusted = self._pin(target, config.trusted_ref)
+            ancestry = self._ancestry(base, trusted)
+            action = self._choose(
+                "request",
+                {"ancestry": ancestry},
+                current=ancestry == "current",
+                unrelated=ancestry == "unrelated",
+                queue=ancestry == "diverged",
+            )
+            if action == "current":
+                return f"{target} already contains {config.trusted_ref} at {trusted[:10]}"
+            if action == "unrelated":
+                raise ValueError(f"{target} has no common history with {config.trusted_ref}")
+            if action == "queue":
+                self._queue(target, config.trusted_ref, base, trusted)
+                return f"queued rebase of {target} at {base[:10]} onto {config.trusted_ref} at {trusted[:10]}"
+        return f"trusted-ref refresh deferred for {target}"
 
     def _queue(self, target: str, trusted_ref: str, base: str, trusted: str) -> Any:
         with self.store.db:
@@ -181,32 +234,64 @@ class TrustedRefreshes:
             return False
         base = self.forge.branch_head(row.target)
         trusted = self.forge.branch_head(row.trusted_ref)
-        if not base or not trusted:
+        refs_present = bool(base and trusted)
+        candidate_is_head = refs_present and row.state == "prepared" and base == row.candidate
+        pins_match = (base, trusted) == (row.base_sha, row.trusted_sha)
+        action = self._choose(
+            "observe",
+            {"refs_present": refs_present, "candidate_is_head": candidate_is_head, "pins_match": pins_match},
+            missing=not refs_present,
+            landed=candidate_is_head,
+            repin=refs_present and not candidate_is_head and not pins_match,
+            pinned=refs_present and not candidate_is_head and pins_match,
+        )
+        if action == "missing":
             self._finish(row, "blocked", f"Rebase of {row.target} needs both working and trusted refs to exist.", now)
             return False
-        if row.state == "prepared" and base == row.candidate:
+        if action == "landed":
             # The exact pinned update may have succeeded before the dispatcher heard the response.
             self._observed_new_head(row, base, now)
             return True
-        if (base, trusted) != (row.base_sha, row.trusted_sha):
+        if action == "wait":
+            return False
+        if action == "repin":
             base, trusted = self._pin(row.target, row.trusted_ref)
-            if row.state == "prepared" and self.checkout.merge_base(row.candidate, base) == row.candidate:
+            candidate_in_head = (
+                row.state == "prepared"
+                and bool(row.candidate)
+                and self.checkout.merge_base(row.candidate, base) == row.candidate
+            )
+            ancestry = None if candidate_in_head else self._ancestry(base, trusted)
+            action = self._choose(
+                "repinned",
+                {"candidate_in_head": candidate_in_head, "ancestry": ancestry},
+                landed=candidate_in_head,
+                current=ancestry == "current",
+                unrelated=ancestry == "unrelated",
+                queue=ancestry == "diverged",
+            )
+            if action == "landed":
                 self._observed_new_head(row, base, now)
                 return True
-            common = self.checkout.merge_base(base, trusted)
-            if common == trusted:
+            if action == "current":
                 self._finish(
                     row, "contained", f"{row.target} already contains {row.trusted_ref} at {trusted[:10]}", now
                 )
                 return True
-            if common is None:
+            if action == "unrelated":
                 self._finish(row, "blocked", f"{row.target} has no common history with {row.trusted_ref}.", now)
                 return False
+            if action == "wait":
+                return False
             row = self._queue(row.target, row.trusted_ref, base, trusted)
-        if row.state == "queued":
+        action = self._advance_action(row)
+        if action == "prepare":
             row = self._prepare(row, now)
             if row is None:
                 return False
+            action = self._advance_action(row)
+        if action != "publish":
+            return False
         if (
             self.forge.branch_head(row.target) != row.base_sha
             or self.forge.branch_head(row.trusted_ref) != row.trusted_sha
@@ -221,6 +306,12 @@ class TrustedRefreshes:
         if self.forge.branch_head(row.target) == row.candidate:
             self._observed_new_head(row, row.candidate, now)
         return True
+
+    def _advance_action(self, row: Any) -> str:
+        queued = row.state == "queued"
+        return self._choose(
+            "advance", {"queued": queued}, prepare=queued, publish=row.state == "prepared" and bool(row.candidate)
+        )
 
     def waiting_for_base(self, pull: PullRequest) -> bool:
         row = self.q.working_ref_rebase(watch_id=self.job, target=pull.base_ref)

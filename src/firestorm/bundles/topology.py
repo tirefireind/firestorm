@@ -282,6 +282,7 @@ _POLICY_ATTRS = {
     "repair_step",
     "repair_arbitrator",
     "investigator",
+    "trusted_ref_refresh",
 }
 
 
