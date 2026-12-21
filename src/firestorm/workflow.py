@@ -6,13 +6,14 @@ import json
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from typing import Any
 
 import jinja2
 import starlark
 from jinja2 import meta
 
-from firestorm.bundles.personas import default_persona, validate_persona
+from firestorm.bundles.personas import ActorProfile, SavedGraphBundle, default_actor_profile, validate_actor_profile
 from firestorm.bundles.stormfile import STARLARK_DIALECT, STARLARK_GLOBALS, new_starlark_module
 from firestorm.watch.config import validate_source
 
@@ -58,23 +59,24 @@ class SavedGraph:
         self.edges: list[dict[str, str]] = []
         self.name: str | None = None
         self.objective: str | None = None
-        self.actors: dict[str, dict[str, Any]] = {}
-        self.templates: dict[str, str] = {}
+        self.actor_profiles: dict[str, ActorProfile] = {}
         self.inputs: dict[str, tuple[str, ...]] = {}
         self.resources: dict[str, dict[str, str]] = {}
         self.tool_timeouts: dict[str, dict[str, int]] = {}
         #: Where work comes from, by name: the declared kind, options and checked settings.
         self.sources: dict[str, dict[str, Any]] = {}
-        #: The roles this workflow binds personas for.
-        self.roles: tuple[str, ...] = ()
-        #: The packaged prompt each role's persona starts from, where not the role's own.
-        self.persona_templates: dict[str, str] = {}
         self._module = None
 
-    def load(self, *, source: str | None = None, personas: dict[str, dict[str, Any]] | None = None) -> None:
+    @classmethod
+    def from_bundle(cls, bundle: SavedGraphBundle) -> SavedGraph:
+        workflow = cls()
+        workflow.load(source=bundle.source, actor_profiles=bundle.actor_revisions)
+        return workflow
+
+    def load(self, *, source: str | None = None, actor_profiles: Mapping[str, ActorProfile] | None = None) -> None:
         previous = self.__dict__.copy()
         try:
-            self._load(source=source, personas=personas)
+            self._load(source=source, actor_profiles=actor_profiles)
         except Exception as exc:
             self.__dict__.clear()
             self.__dict__.update(previous)
@@ -82,7 +84,7 @@ class SavedGraph:
                 raise _complaint(exc) from exc
             raise
 
-    def _load(self, *, source: str | None = None, personas: dict[str, dict[str, Any]] | None = None) -> None:
+    def _load(self, *, source: str | None, actor_profiles: Mapping[str, ActorProfile] | None) -> None:
         self.nodes = []
         self.edges = []
         self.name = None
@@ -91,7 +93,7 @@ class SavedGraph:
         self.resources = {}
         self.tool_timeouts = {}
         self.sources = {}
-        self.persona_templates = {}
+        actor_templates: dict[str, str] = {}
         self._module = None
         if source is None:
             source = 'workflow("empty", "Empty")\nnode("n", "n", "work")\n'
@@ -155,12 +157,11 @@ class SavedGraph:
         )
 
         def persona_template(role: str, template: str) -> None:
-            """The packaged prompt this workflow's `role` persona starts from. Read when the
-            job is made; after that the persona's own revisions are what run."""
-            if role in self.persona_templates:
+            """Saved Starlark builtin: choose the packaged prompt for the initial actor profile."""
+            if role in actor_templates:
                 raise ValueError(f"persona_template for {role} is declared twice")
-            default_persona(role, template)
-            self.persona_templates[role] = template
+            default_actor_profile(role, template)
+            actor_templates[role] = template
 
         module.add_callable("persona_template", persona_template)
         starlark.eval(
@@ -170,29 +171,29 @@ class SavedGraph:
         )
         self._module = module.freeze()
         hooks = _hooks(self._module)
-        self.roles = tuple(sorted({role for entry in self.sources.values() for role in entry["settings"].roles}))
-        required = set(self.roles)
-        if personas is None:
-            personas = {
-                role: {"config": config, "template_source": template}
-                for role in self.roles
-                for config, template in [default_persona(role, self.persona_templates.get(role))]
+        required = {session_class for entry in self.sources.values() for session_class in entry["settings"].roles}
+        session_classes = sorted(required)
+        if actor_profiles is None:
+            actor_profiles = {
+                session_class: default_actor_profile(session_class, actor_templates.get(session_class))
+                for session_class in session_classes
             }
-        if set(personas) != set(self.roles):
+        if set(actor_profiles) != required:
             raise ValueError("workflow must point to one bundle for each persona")
-        self.actors = {
-            role: validate_persona(role, personas[role]["config"], personas[role]["template_source"])
-            for role in self.roles
-        }
-        self.templates = {role: personas[role]["template_source"] for role in self.roles}
+        self.actor_profiles = {}
+        for session_class in session_classes:
+            profile = actor_profiles[session_class]
+            self.actor_profiles[session_class] = validate_actor_profile(
+                session_class, profile.config, profile.template_source
+            )
         # A workflow whose sources start no agent has no role to give inputs or timeouts.
-        if self.roles and self.sources and not {"input_manifest", "tool_timeout_policy"} <= hooks:
+        if required and not {"input_manifest", "tool_timeout_policy"} <= hooks:
             raise ValueError("a workflow with a source declares input_manifest and tool_timeout_policy")
         if "input_manifest" in hooks:
             inputs = self._module.call("input_manifest")
             if (
                 not isinstance(inputs, dict)
-                or not required <= set(inputs) <= set(self.roles)
+                or set(inputs) != required
                 or any(
                     not isinstance(names, list)
                     or len(names) > 32
@@ -203,7 +204,9 @@ class SavedGraph:
             ):
                 raise ValueError("invalid workflow input manifest")
             for role, names in inputs.items():
-                referenced = meta.find_undeclared_variables(jinja2.Environment().parse(self.templates[role]))
+                referenced = meta.find_undeclared_variables(
+                    jinja2.Environment().parse(self.actor_profiles[role].template_source)
+                )
                 if not referenced <= set(names):
                     raise ValueError(
                         f"{role} template uses undeclared workflow inputs: {sorted(referenced - set(names))}"
@@ -213,7 +216,7 @@ class SavedGraph:
             resources = self._module.call("resource_manifest")
             if (
                 not isinstance(resources, dict)
-                or not required <= set(resources) <= set(self.roles)
+                or set(resources) != required
                 or any(
                     not isinstance(bindings, dict)
                     or len(bindings) > 8
@@ -245,7 +248,7 @@ class SavedGraph:
             policy = self._module.call("tool_timeout_policy")
             if (
                 not isinstance(policy, dict)
-                or not required <= set(policy) <= set(self.roles)
+                or set(policy) != required
                 or any(
                     not isinstance(values, dict)
                     or "default" not in values
