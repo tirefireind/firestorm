@@ -52,6 +52,7 @@ from firestorm.plugins.agent import (
     delegated_answer_attribution,
     delegated_answer_job,
     goal_session_routing,
+    session_allows,
 )
 from firestorm.plugins.forgejo import PullRequest
 from firestorm.plugins.saved import session_result_kind
@@ -755,7 +756,7 @@ class Store:
                     "refinement": requested.response(draft.pass_index),
                 }
             session = tx.session(id=activation_id)
-            if not session or session.session_class != "critic" or session.status != "running":
+            if not session or not session_allows(session.session_class, session.status, "review_result"):
                 raise ValueError("critic activation is not live")
             if session.task_ref != f"pr:{pr}@{head_sha}":
                 raise ValueError("verdict does not match the assigned pull request head")
@@ -946,7 +947,7 @@ class Store:
                     raise ValueError("repair command ID reused with different content")
                 return {"command_id": command_id, "outcome": prior.outcome, "duplicate": True}
             session = tx.session(id=activation_id)
-            if not session or session.session_class != "mender" or session.status != "running":
+            if not session or not session_allows(session.session_class, session.status, "repair_result"):
                 raise ValueError("mender activation is not live")
             task = session.task_ref or ""
             refresh = task.startswith(f"trusted-refresh:{span}@")
