@@ -20,8 +20,11 @@ from watch_rig import NOW, FakeCheckout, FakeForgejo, Runners, pull
 
 from firestorm.bundles.manifest import build_stormfile, install, read_pin
 from firestorm.bundles.reconcile import reconcile_project_stormfile
+from firestorm.bundles.rule_graph import RuleGraph
+from firestorm.bundles.topology import analyze_bundle
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.forgejo import ForgejoError
+from firestorm.plugins.git import CheckoutError
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.rebase import GitRebase
@@ -196,6 +199,196 @@ def test_source_capacity_overrides_bind_to_their_consumers(tmp_path, runfiles):
     tuned = settings(prime)
     assert (tuned.slots, tuned.policy.max_open_pull_requests) == (4, 8)
     assert tuned.allocation == defaults.allocation
+
+
+@pytest.mark.parametrize(
+    ("stormfile", "template", "forge", "repo", "trusted_ref"),
+    [
+        (".firestorm/Stormfile", "logic-audit-prime", "https://git.tirefireind.us", "arrdem/source", "trunk"),
+        (
+            "projects/firestorm/storms/full.Stormfile",
+            "widget-prime",
+            "https://forge.example.com",
+            "example/widget",
+            "main",
+        ),
+    ],
+    ids=["source", "full"],
+)
+def test_trusted_ref_refresh_dispatch(tmp_path, runfiles, monkeypatch, stormfile, template, forge, repo, trusted_ref):
+    log = DispatchReplay(tmp_path)
+    bundle = build_stormfile(runfiles / stormfile)
+    install(bundle, tmp_path, environ=SECRETS, now=NOW)
+    prime = log.prime("refresh", template, {"forge": forge, "name": repo, "trusted_ref": trusted_ref})
+    log.forge.branches[trusted_ref] = BASE
+    monkeypatch.setattr(log.checkout, "fetch_ref", log.checkout.fetch_tracked)
+    log.tick(prime, 0)
+    assert prime.bound.manifest_id == bundle.manifest_id
+    [head] = log.runners.launched
+    activation = head["activation_id"]
+
+    slot = next(
+        slot for slot in analyze_bundle(bundle).targets[template].slots if slot.path == ("attr", "trusted_ref_refresh")
+    )
+    assert (slot.label, slot.symbol, slot.kind) == (
+        "@firestorm//defs:trusted_ref_refresh.star",
+        "trusted_ref_refresh",
+        "graph_ref",
+    )
+    assert prime.bound.target["attr"]["trusted_ref_refresh"] == {
+        "kind": slot.kind,
+        "label": slot.label,
+        "name": slot.symbol,
+    }
+    assert prime.bound.bundle.manifest["modules"][slot.label] == slot.digest
+    exposed = {item.effect for item in slot.graph.analysis.handoffs}
+    assert exposed == {"refresh_queue", "refresh_settle", "refresh_landed", "refresh_prepare", "refresh_publish"}
+    publish = slot.graph.analysis.effects["refresh_publish"]
+    assert (publish.plugin, publish.signature.grant, publish.signature.lease, publish.signature.filesystems) == (
+        "git",
+        "publish_owned_branch",
+        "working_ref",
+        {"host_workspace"},
+    )
+
+    decisions = []
+    evaluate = RuleGraph.evaluate
+
+    def evaluate_refresh(graph, args, records, **kwargs):
+        result, path = evaluate(graph, args, records, **kwargs)
+        if graph.name == "trusted_ref_refresh":
+            decisions.append((args[0], result))
+        return result, path
+
+    monkeypatch.setattr(RuleGraph, "evaluate", evaluate_refresh)
+    working = f"{prime.config.policy.branch_prefix}working"
+    denied = f"{prime.config.policy.branch_prefix}not-owned"
+    log.forge.branches.update({working: BASE, denied: HEAD})
+    prime.work.records.add_branch(prime.job_id, working, trusted_ref, BASE, NOW)
+    candidate, second_candidate = "f" * 40, "1" * 40
+    conflict = False
+    move_during_prepare = {}
+    attempts, pushes = [], []
+
+    def replay(_git, trusted):
+        attempts.append(trusted)
+        if conflict:
+            raise CheckoutError("conflict")
+        log.forge.branches.update(move_during_prepare)
+        return candidate if trusted == BASE else second_candidate
+
+    def git_transport(_git, *args, **kwargs):
+        if args[0] == "push":
+            _, _, lease, url, refspec = args
+            branch = f"refs/heads/{working}"
+            expected_head = log.forge.branches[working]
+            assert lease == f"--force-with-lease={branch}:{expected_head}"
+            assert url == f"{forge}/{repo}.git"
+            assert kwargs["credentials"]["repo"] == repo
+            sha, destination = refspec.split(":", 1)
+            assert destination == branch
+            pushes.append((sha, expected_head, log.forge.branches[trusted_ref]))
+            log.forge.branches[working] = sha
+            raise CheckoutError("response lost after push")
+        assert args[0] in {"update-ref", "rev-list"}
+        return ""
+
+    checkout_at = log.checkout.checkout_at
+
+    def checkout(path, sha, *, skip_lfs):
+        assert skip_lfs
+        return checkout_at(path, sha)
+
+    monkeypatch.setattr(log.checkout, "checkout_at", checkout)
+    monkeypatch.setattr(GitRebase, "run", git_transport)
+    monkeypatch.setattr(GitRebase, "linear_candidate", replay)
+    monkeypatch.setattr(GitRebase, "paths", lambda *_: {"widget.py"})
+
+    def ask(id_, branch=working):
+        commands.submit(
+            log.web,
+            dispatch_path=tmp_path / "dispatch.sqlite3",
+            command_id=id_,
+            activation_id=activation,
+            action="refresh_trusted_ref",
+            payload={"branch": branch},
+        )
+
+    def row():
+        return log.dispatch.watches.q.working_ref_rebase(watch_id=prime.job_id, target=working)
+
+    ask("not-owned", denied)
+    ask("trusted-ref", trusted_ref)
+    ask("current")
+    log.tick(prime, 10)
+    assert row() is None
+    assert_effects(decisions, [("admit", "inspect"), ("request", "current")])
+
+    log.forge.branches[working] = HEAD
+    ask("unrelated")
+    log.tick(prime, 20)
+    assert row() is None
+    assert decisions[-1] == ("request", "unrelated")
+
+    decisions.clear()
+    # The fake reports a common ancestor, unless the working branch has been replaced with unrelated history.
+    unrelated_head = "2" * 40
+
+    def merge_base(left, right):
+        if left == right:
+            return left
+        return None if unrelated_head in (left, right) else FORK
+
+    monkeypatch.setattr(log.checkout, "merge_base", merge_base)
+    conflict = True
+    ask("diverged")
+    ask("already-pending")
+    log.tick(prime, 30)
+    assert (row().state, row().base_sha, row().trusted_sha) == ("blocked", HEAD, BASE)
+    assert "conflicts in widget.py" in row().detail
+    assert_effects(
+        decisions,
+        [
+            ("admit", "inspect"),
+            ("request", "queue"),
+            ("admit", "pending"),
+            ("observe", "pinned"),
+            ("advance", "prepare"),
+        ],
+    )
+    assert pushes == []
+
+    decisions.clear()
+    conflict = False
+    move_during_prepare[trusted_ref] = NEXT
+    ask("race-trusted-ref")
+    log.tick(prime, 40)
+    assert (row().state, row().trusted_sha, row().candidate) == ("prepared", BASE, candidate)
+    assert pushes == []  # The graph requested publish, but the final ref check vetoed it.
+    assert decisions[-1] == ("advance", "publish")
+    move_during_prepare.clear()
+    interval = prime.config.interval_seconds
+    assert interval > 0
+    log.tick(prime, 40 + interval)
+    assert (row().state, row().trusted_sha, row().candidate) == ("prepared", NEXT, second_candidate)
+    assert ("observe", "repin") in decisions and ("repinned", "queue") in decisions
+    assert_effects([attempts, pushes], [[BASE, BASE, NEXT], [(second_candidate, HEAD, NEXT)]])
+
+    log.tick(prime, 40 + 2 * interval)
+    assert row().state == "landed"
+    assert decisions[-1] == ("observe", "landed")
+    assert pushes == [(second_candidate, HEAD, NEXT)]
+
+    # A ref may also move to unrelated history; retain the verified pins in the blocked record.
+    log.forge.branches[working] = HEAD
+    move_during_prepare[working] = unrelated_head
+    ask("race-working-ref")
+    log.tick(prime, 50 + 2 * interval)
+    assert row().state == "prepared"
+    log.tick(prime, 50 + 3 * interval)
+    assert (row().state, row().base_sha, row().trusted_sha) == ("blocked", HEAD, NEXT)
+    assert decisions[-2:] == [("observe", "repin"), ("repinned", "unrelated")]
+    assert pushes == [(second_candidate, HEAD, NEXT)]
 
 
 @pytest.mark.parametrize("case", ["opted-in", "unlisted", "moved-head"])

@@ -131,6 +131,13 @@ def test_trigger_targets_and_graph_authority(pin):
             if name == "widget-tasks" and slot.path == ("decisions", "turn"):
                 # These are existing host operations made visible by the mend graph.
                 assert authority == MEND_TURN_CEILING
+            elif name == "widget-prime" and slot.path == ("attr", "trusted_ref_refresh"):
+                # Refresh exposes the existing working-ref lease; no other slot gains it.
+                assert authority == {
+                    ("watch", "write_watch_state", None),
+                    ("git", "prepare_checkout", None),
+                    ("git", "publish_owned_branch", "working_ref"),
+                }
             else:
                 assert authority <= ceilings[name], (name, slot.path, authority - ceilings[name])
 
