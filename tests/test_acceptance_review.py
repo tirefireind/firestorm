@@ -246,8 +246,8 @@ def _submit_acceptance_tool(rig, activation, pr, report):
         assert not validator.is_valid({**params, "report": incomplete})
 
     def agent_session(request, activation_id, grant):
-        session = rig.web.session(activation_id)
-        assert session_allows(session["persona"], session["status"], grant)
+        session = rig.web.console_session(activation_id)
+        assert session_allows(session["session_class"], session["status"], grant)
         assert request.headers["authorization"] == "Bearer test-token"
         return session, None
 

@@ -169,7 +169,7 @@ def test_activation_and_drawer_project_actor_label(console, session_class: str, 
     assert drawer.pop("display")["actor_label"] == label
     assert drawer == client.get(f"/api{url}", params=query).json()
     assert set(drawer["assignment"]) == {"session_id", "task_ref", "actor_config", "prompt", "result", "usage"}
-    assert runtime.store.session("old-session")["persona"] == session_class
+    assert runtime.store.console_session("old-session")["session_class"] == session_class
 
 
 def test_the_drawer_serves_the_selected_activations_launch_packet(console) -> None:

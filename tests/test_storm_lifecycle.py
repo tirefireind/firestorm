@@ -42,7 +42,7 @@ def test_a_storm_pauses_plays_stops_and_archives_and_its_agents_follow(tmp_path:
     for path in [*checkouts, ledgers]:
         path.mkdir(parents=True, exist_ok=True)
     # A session still running (its runner not yet gone) holds the storm out of the archive.
-    sessions = [session["id"] for session in rig.web.sessions("sv-netauth")]
+    sessions = [session["id"] for session in rig.web.console_sessions("sv-netauth")]
     for session in sessions:
         rig.web.set_session_status(session, "archived")
     rig.web.set_session_status(sessions[0], "running")
@@ -73,7 +73,7 @@ def test_pause_and_play_retain_a_running_workers_identity_and_lease(tmp_path: Pa
     rig.tick(70)
     rig.tick(80)
     assert rig.runners.suspended == {head, activation} and not rig.runners.stopped
-    assert rig.web.session(activation)["status"] == "running"
+    assert rig.web.console_session(activation)["status"] == "running"
     assert {rig.service.admission_phase(case) for case in rig.service.admission_cases()} == {"paused"}
     assert rig.dispatch.watches.q.held_resources(activation_id=activation).fetchall() == held
     assert scratch.read_text() == "Continue from here."
@@ -105,7 +105,7 @@ def test_stopping_a_streaming_apex_head_ends_its_turn_and_allows_archive(tmp_pat
     rig.tick(10)
     assert rig.runners.interrupted == [head]
     assert rig.runners.stopped == [head]
-    assert rig.web.session(head)["status"] == "archived"
+    assert rig.web.console_session(head)["status"] == "archived"
     assert storms.archive(rig.web, "sv-netauth", tmp_path) == "archived sv-netauth"
 
 

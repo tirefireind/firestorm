@@ -2171,10 +2171,10 @@ def test_last_owned_merge_closes_a_hibernated_implementer_without_waking_it(
     worker.idle_hibernate_seconds = 1
     _tick_detached_owner(rig, worker, 2, sweep=False)
     _tick_detached_owner(rig, worker, 3, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     if blocker != "hibernating":
         _tick_detached_owner(rig, worker, 4, sweep=False)
-        assert rig.web.session(sid)["status"] == "hibernated"
+        assert rig.web.console_session(sid)["status"] == "hibernated"
 
     if blocker == "input":
         rig.web.queue_director_message(owner, sid, "follow-up", "Check the results")
@@ -2218,7 +2218,7 @@ def test_hibernation_records_implementer_checkout_metadata_without_granting_owne
     rig.forgejo.pulls[pr.number] = pr
     assert not rig.tick(5, service=watch).get("fault")
     repo = watch.config.repo_key
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
     expected = initial if branch in {"HEAD", "trunk"} else branch
     assert rig.web.q.collected_worktree_branch(job_id=owner).workspace_branch == expected
     assert rig.web.q.pr_owner(repo=repo, pr_number=pr.number) is None
@@ -2253,7 +2253,7 @@ def test_registered_pr_finishing_before_the_custom_branch_parks_still_closes_its
     worker.idle_hibernate_seconds = 1
     for at in (3, 4, 5):
         _tick_detached_owner(rig, worker, at, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
     assert not rig.tick(6, service=watch).get("fault")
     assert rig.web.conversation(owner)["state"] == "done"
     [event] = _auto_close_events(rig, owner)
@@ -2284,7 +2284,7 @@ def test_inspecting_an_unassigned_pull_does_not_claim_it_or_close_the_conversati
     for at in (2, 3, 4):
         _tick_detached_owner(rig, worker, at, sweep=False)
 
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
     expected = pr.head_ref if stay_on_branch else initial
     assert rig.web.q.collected_worktree_branch(job_id=owner).workspace_branch == expected
     assert not rig.tick(5, service=watch).get("fault")
@@ -2320,7 +2320,7 @@ def test_hibernation_does_not_take_another_jobs_branch(tmp_path: Path, conflict:
     worker.idle_hibernate_seconds = 1
     for at in (2, 3, 4):
         _tick_detached_owner(rig, worker, at, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
     assert rig.web.q.collected_worktree_branch(job_id=owner).workspace_branch == f"arrdem/{owner}-work"
     if conflict != "open-pr":
         assert rig.dispatch.watches.branch_owner(rig.web, repo, PROJECT, branch) == other
@@ -3286,7 +3286,7 @@ def test_interactive_implementer_uses_the_project_actor_and_waits_for_the_direct
     rig.tick(700, service=service)
     rig.tick(800, service=service)
     assert rig.web.job(job)["state"] == "done"
-    assert rig.web.session(head)["status"] == "archived"
+    assert rig.web.console_session(head)["status"] == "archived"
     assert head not in rig.runners.summaries and len(rig.runners.launched) == 1
     assert launch["cwd"].is_dir()
 

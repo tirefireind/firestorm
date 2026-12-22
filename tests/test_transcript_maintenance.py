@@ -436,7 +436,7 @@ def test_native_slice_proves_each_delivery_before_reclaim(instance, second):
         with closing(dispatch.db):
             mailbox = dispatch.watches.mailbox
             MailboxHost(mailbox, store, root).replay()
-            assert mailbox.cursor(sid) == store.session(sid)["runner_cursor"] == tail
+            assert mailbox.cursor(sid) == store.console_session(sid)["runner_cursor"] == tail
             assert mailbox.cursor(f"file:{sid}") == journal.path.stat().st_size
 
     args = _applied(instance, "purge-db", "before.sqlite3", "--reclaim-journals")
@@ -516,7 +516,7 @@ def test_native_slice_matches_attachment_only_prompts(instance, kind, submitted,
         with closing(dispatch.db):
             mailbox = dispatch.watches.mailbox
             MailboxHost(mailbox, store, root).replay()
-            assert mailbox.cursor(sid) == store.session(sid)["runner_cursor"] == tail
+            assert mailbox.cursor(sid) == store.console_session(sid)["runner_cursor"] == tail
             assert mailbox.cursor(f"file:{sid}") == journal.path.stat().st_size
 
         args = _applied(instance, "purge-db", "before.sqlite3", "--reclaim-journals")

@@ -1599,7 +1599,7 @@ def test_web_restart_replays_legacy_journal_without_repersisting_spam(
     try:
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(live._tail_runner(sid, SimpleNamespace(tail=tail)))
-        assert live.store.session(sid)["runner_cursor"] == live_cursor
+        assert live.store.console_session(sid)["runner_cursor"] == live_cursor
         assert [event["runner_sequence"] for event in live.store.events(sid)] == [1, 2, 3, 4, 6]
     finally:
         live.store.db.close()
@@ -1632,7 +1632,7 @@ def test_web_restart_replays_legacy_journal_without_repersisting_spam(
     runtime = Runtime()
     try:
         runtime._replay_runner_journal(sid)
-        assert runtime.store.session(sid)["runner_cursor"] == journal.sequence
+        assert runtime.store.console_session(sid)["runner_cursor"] == journal.sequence
         records = runtime.store.events(sid)
         assert [(event["runner_sequence"], event["type"]) for event in records] == [
             (1, "command_intent"),
@@ -2138,7 +2138,7 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
                 assert image_artifact["mime_type"] == "image/png"
                 assert Path(image_artifact["path"]).read_bytes() == image_data
 
-            first_cursor = runtime.store.session("buer-001")["runner_cursor"]
+            first_cursor = runtime.store.console_session("buer-001")["runner_cursor"]
             pi_pid = host.rpc.process.pid
             await runtime.stop_runner_tails()
             runtime.store.db.close()
@@ -2147,7 +2147,7 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
             duplicate = await runtime.message("buer-001", message, "web-runner-command", uploads)
             assert duplicate == {"status": "accepted", "duplicate": True}
             await asyncio.sleep(0.05)
-            assert runtime.store.session("buer-001")["runner_cursor"] >= first_cursor
+            assert runtime.store.console_session("buer-001")["runner_cursor"] >= first_cursor
             assert sum(event.get("type") == "command_intent" for event in host.journal.iter_after(0)) == 1
             assert host.rpc.process.pid == pi_pid and host.rpc.process.returncode is None
         finally:

@@ -141,14 +141,14 @@ def test_runner_replay_drains_only_complete_records(rig):
     with path.open("ab") as stream:
         stream.write(json.dumps({"sequence": 3, "activation_id": ORIGIN, "type": "journal_test"}).encode())
     runtime._replay_runner_journal(ORIGIN)
-    assert runtime.store.session(ORIGIN)["runner_cursor"] == 2
+    assert runtime.store.console_session(ORIGIN)["runner_cursor"] == 2
     assert runtime.journal_stamps[ORIGIN][0] == 2
 
     # A valid JSON value isn't committed by the journal until its terminating newline arrives.
     with path.open("ab") as stream:
         stream.write(b"\n")
     runtime._replay_runner_journal(ORIGIN)
-    assert runtime.store.session(ORIGIN)["runner_cursor"] == 3
+    assert runtime.store.console_session(ORIGIN)["runner_cursor"] == 3
 
 
 @pytest.fixture
@@ -413,7 +413,7 @@ def test_authenticated_bridge_honors_revoked_grants(rig, monkeypatch, path, gran
     assert allowed.status_code == 200, allowed.text
 
     # Change only the installed host policy, keeping the registered session and its token.
-    session_class = runtime.store.session(activation)["persona"]
+    session_class = runtime.store.console_session(activation)["session_class"]
     profile = agent.PROFILES[session_class]
     monkeypatch.setattr(
         agent, "PROFILES", {**agent.PROFILES, session_class: replace(profile, grants=profile.grants - {grant})}
@@ -676,7 +676,7 @@ def test_notify_posts_once_to_the_bell_and_events_without_an_owner_wait(rig):
     assert signal(client, "notify", "notification", **params).json() == first.json()
     nid = first.json()["notification_id"]
     assert runtime.store.job(JOB)["state"] == "running"
-    assert runtime.store.session(ORIGIN)["status"] == "running"
+    assert runtime.store.console_session(ORIGIN)["status"] == "running"
     assert client.get(f"/api/conversations/{JOB}/wakes").json() == EMPTY
     [item] = runtime.store.needs_attention()
     assert (item["id"], item["title"], item["question"], item["severity"], item["state"]) == (

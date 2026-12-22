@@ -677,7 +677,7 @@ def test_a_queued_conversation_can_attach_detach_and_close_by_its_stable_id(cons
     assert code == 200 and started["kind"] == "conversation"
     cid = started["conversation_id"]
     assert started["url"] == f"/conversations/{cid}"
-    assert console.web.sessions(started["job_id"]) == []
+    assert console.web.console_sessions(started["job_id"]) == []
     assert cid not in {job["id"] for job in console.web.jobs()}
 
     storm = commands.create_supervisor(

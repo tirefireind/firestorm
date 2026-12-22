@@ -346,7 +346,7 @@ def test_watches_share_landings_and_keep_the_reviewing_watchs_history(console) -
 
 def test_the_page_and_its_json(console) -> None:
     runtime, client = console
-    assert runtime.store.pending_questions() == []
+    assert runtime.store.console_pending_questions() == []
     assert 'class="pending-questions"' not in client.get("/").text
 
     data = client.get("/api/scoreboard?window=24h").json()
@@ -569,7 +569,7 @@ def test_scoreboard_and_landing_keep_a_read_question_until_it_is_closed(
         with runtime.store.db:
             runtime.store.q.move_consultation(id=question, state=terminal_state)
     assert runtime.store.consultation_by_id(question)["state"] == terminal_state
-    assert runtime.store.pending_questions() == []
+    assert runtime.store.console_pending_questions() == []
     data = client.get("/api/scoreboard").json()
     live = {t["label"]: t["value"] for t in data["live"]}
     assert (live["Waiting on you"], live["Longest wait on you"]) == ("0", "—")

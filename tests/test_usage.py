@@ -85,7 +85,7 @@ def _events(store: Store) -> None:
 
 
 def _check(store: Store) -> None:
-    row = store.session("sv-1")
+    row = store.console_session("sv-1")
     assert (row["agent_name"], row["agent_id"]) == ("head:job-a", "head:job-a")
     [call] = store.db.execute("SELECT * FROM model_call").fetchall()
     assert (call["duration_ms"], call["stop_reason"], call["thinking_level"], call["api"]) == (
@@ -789,8 +789,8 @@ def test_recover_native_summaries_for_phase_two_acknowledgments(tmp_path, monkey
 
             asyncio.run(discover_twice())
             assert runtime._running_runners == {successor}
-            assert store.session(sid)["status"] == "archived"
-            assert store.session(successor)["runner_cursor"] == 1
+            assert store.console_session(sid)["status"] == "archived"
+            assert store.console_session(successor)["runner_cursor"] == 1
             [next_slice] = store.q.activation_transcript_slices(activation_id=successor).fetchall()
             assert (next_slice.start_offset, next_slice.end_offset) == (end, None)
             assert store.activation_usage(successor)["input"] == 0
@@ -831,7 +831,7 @@ def test_recover_native_summaries_for_phase_two_acknowledgments(tmp_path, monkey
             runtime.prepare_transcript([sid])
         if not handoff_during_rollback:
             runtime.prepare_transcript([sid])
-        assert store.session(sid)["runner_cursor"] == cursor
+        assert store.console_session(sid)["runner_cursor"] == cursor
         extra = int(mode == "first-upgrade")
         assert store.activation_usage(sid)["input"] == 1000 * (prior + 1 + extra)
         assert store.envelopes.usage(input_cause(sid, "during-rollback"))["model_calls"] == 1

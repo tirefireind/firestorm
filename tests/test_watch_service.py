@@ -251,8 +251,8 @@ def test_the_critic_is_launched_sandboxed_with_a_packet_naming_the_pinned_commit
         "prompt": prompt,
     }
     assert read_packet(tmp_path / "dispatch.sqlite3", "cr0000-1-0000000000-1") is None
-    session = rig.web.session(activation_id)
-    assert (session["persona"], session["job_id"], session["status"]) == ("critic", "cl-review", "running")
+    session = rig.web.console_session(activation_id)
+    assert (session["session_class"], session["job_id"], session["status"]) == ("critic", "cl-review", "running")
     rig.submit(activation_id)
     rig.tick(10)
     assert not forge_file.exists()
@@ -769,7 +769,7 @@ def test_the_verdict_is_posted_bound_to_the_reviewed_commit_and_the_runner_is_st
         "https://forge/reviews/1",
     )
     assert rig.runners.stopped == [activation_id]
-    assert rig.web.session(activation_id)["status"] == "archived"
+    assert rig.web.console_session(activation_id)["status"] == "archived"
     assert rig.tick(400)["sweep"]["dispatched"] == []
     assert rig.turns()[10] == ("author", "changes requested at head")
     assert len(rig.forgejo.posted) == 1
@@ -2127,7 +2127,7 @@ def step(phase, facts):
     return None if phase == "offer" else repair_step(phase, facts)
 """)
         rig.tick(60)
-        assert rig.web.session(session)["status"] == "running"
+        assert rig.web.console_session(session)["status"] == "running"
         assert not rig.web.q.outstanding_pr_repairs(repo=repo).fetchone()
         question = rig.web.consultation(owner)
         assert (question["session_id"], question["state"]) == (session, "awaiting_owner")
@@ -2161,7 +2161,7 @@ def step(phase, facts):
     transcript.write_text('{"type":"session"}\n')
     tick_owner(61)
     tick_owner(62)
-    assert rig.web.session(session)["status"] == "hibernated"
+    assert rig.web.console_session(session)["status"] == "hibernated"
     if outcome == "escalate":
         question = rig.web.consultation(owner)
         assert question["question"] == "The receiving activation refused the repair"
@@ -5998,9 +5998,9 @@ def test_startup_archives_a_stranded_finished_session_at_the_recorded_end(tmp_pa
         driver=rig.runners.driver,
     )
     assert asyncio.run(new.reap()) == [finished]
-    session = rig.web.session(finished)
+    session = rig.web.console_session(finished)
     assert session["status"] == "archived" and session["ended_at"] == (NOW + timedelta(seconds=10)).isoformat()
-    assert rig.web.session(active)["status"] == "running"
+    assert rig.web.console_session(active)["status"] == "running"
 
 
 @pytest.mark.parametrize("registration_fails", [False, True])

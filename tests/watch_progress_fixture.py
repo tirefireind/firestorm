@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.forgejo import parse_pull
 from firestorm.pr_events import location, revision
-from firestorm.store import Store
+from firestorm.store import Store, legacy_session_fields
 from firestorm.watch.briefings import BriefingQuery, read_briefing
 
 PROJECT = "arrdem/source"
@@ -138,11 +138,15 @@ def completion_frames(store: Store) -> dict:
         task_ref=f"goal:{JOB}",
         tasking="Watch fixture",
     )
+    def frame() -> dict:
+        # The Pi watcher receives WebSocket payloads, not internal console rows.
+        return {"sessions": [legacy_session_fields(row) for row in store.console_sessions_with_activity(JOB)]}
+
     store.append_runner_event(sid, {"activation_id": sid, "sequence": 1, "type": "agent_start"})
-    active = {"sessions": store.sessions_with_activity(JOB)}
+    active = frame()
     store.append_runner_event(sid, {"activation_id": sid, "sequence": 2, "type": "agent_settled"})
     store.record_hibernation(sid, reason="HEAD is detached")
-    return {"active": active, "blocked_idle": {"sessions": store.sessions_with_activity(JOB)}}
+    return {"active": active, "blocked_idle": frame()}
 
 
 def main() -> None:

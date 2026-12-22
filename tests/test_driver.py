@@ -183,7 +183,7 @@ def test_terminal_watch_drains_evicts_and_is_not_swept_again(tmp_path: Path, sta
                         rig.web.close_conversation(job)
                     else:
                         rig.web.set_job_state(job, state)
-                    assert rig.web.session(sid)["status"] != "archived"
+                    assert rig.web.console_session(sid)["status"] != "archived"
                 rig.dispatch.refresh()
                 assert rig.dispatch.workers[job] is old  # Cleanup has not run yet.
                 for tick in range(1, 4):
@@ -194,7 +194,7 @@ def test_terminal_watch_drains_evicts_and_is_not_swept_again(tmp_path: Path, sta
                 assert job not in rig.dispatch.workers
                 assert (job, "head") not in rig.scheduler.waiting
                 if state != "archived":
-                    assert rig.web.session(sid)["status"] == "archived"
+                    assert rig.web.console_session(sid)["status"] == "archived"
                 count = len(rig.calls)
                 rig.dispatch.refresh()
                 rig.dispatch.kick(NOW)

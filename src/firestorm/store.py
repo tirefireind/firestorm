@@ -251,7 +251,7 @@ def _session_record(row: Any) -> dict[str, Any]:
 
 
 def legacy_session_fields(row: dict[str, Any]) -> dict[str, Any]:
-    """Serialize the class under the existing Store and browser payload key."""
+    """Serialize the class under the existing HTML and WebSocket payload key."""
     return {"persona" if key == "session_class" else key: value for key, value in row.items()}
 
 
@@ -2353,9 +2353,6 @@ class Store:
             )
         return self.conversation(conversation_id)
 
-    def sessions(self, job_id: str) -> list[dict[str, Any]]:
-        return [legacy_session_fields(row) for row in self.console_sessions(job_id)]
-
     def console_sessions(self, job_id: str) -> list[dict[str, Any]]:
         return [_session_record(row) for row in self.q.job_sessions(job_id=job_id).fetchall()]
 
@@ -2618,9 +2615,6 @@ class Store:
         # created_at is SQLite's UTC "YYYY-MM-DD HH:MM:SS"; recorded_at is already ISO 8601.
         return at if "T" in at else at.replace(" ", "T") + "Z"
 
-    def sessions_with_activity(self, job_id: str) -> list[dict[str, Any]]:
-        return [legacy_session_fields(row) for row in self.console_sessions_with_activity(job_id)]
-
     def console_sessions_with_activity(self, job_id: str) -> list[dict[str, Any]]:
         """Return live session state and the timestamp of each last durable event."""
         sessions = []
@@ -2636,10 +2630,6 @@ class Store:
             activity = display_activity(activity, question_state=question_state)
             sessions.append({**row, "activity": activity, "question_wait_state": question_state})
         return sessions
-
-    def session(self, session_id: str) -> dict[str, Any] | None:
-        row = self.console_session(session_id)
-        return legacy_session_fields(row) if row else None
 
     def console_session(self, session_id: str) -> dict[str, Any] | None:
         row = self.q.session(id=session_id)
@@ -4886,9 +4876,6 @@ class Store:
                 consultation_id=consultation_id, decision_revision=decision_revision
             ).fetchall()
         ]
-
-    def pending_questions(self) -> list[dict[str, Any]]:
-        return [legacy_session_fields(row) for row in self.console_pending_questions()]
 
     def console_pending_questions(self) -> list[dict[str, Any]]:
         """Questions still awaiting the owner, regardless of notification read state."""

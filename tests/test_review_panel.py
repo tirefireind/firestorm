@@ -397,7 +397,7 @@ def test_opted_in_watch_pins_fresh_context_and_pi_report_contracts(tmp_path, mon
     runtime = SimpleNamespace(store=rig.web, emit=emit, driver_path=rig.dispatch_path)
 
     def route_for(activation_id):
-        routes = watch_routes(lambda: runtime, lambda *_: (rig.web.session(activation_id), None), None)
+        routes = watch_routes(lambda: runtime, lambda *_: (rig.web.console_session(activation_id), None), None)
         return next(route for route in routes if route.path == "/api/agent/pr-review")
 
     route = route_for(activation)

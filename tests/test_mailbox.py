@@ -728,7 +728,7 @@ def test_incompatible_resident_wait_uses_original_ttl_and_sender_first_recovery(
     assert host.mailbox.get(failure_id("wait-for-compatible"))["to_actor"] == "a"
     assert any(id == failure_id("wait-for-compatible") for id, _ in sends)
     assert not store.list_consultations()
-    assert store.session("b-runner")["status"] == "running"  # no forced rotation
+    assert store.console_session("b-runner")["status"] == "running"  # no forced rotation
     assert host.mailbox.q.delivery(host.mailbox.db, id="wait-for-compatible") is None
 
 
@@ -748,7 +748,7 @@ def test_retirement_journal_excludes_runner_before_session_is_archived(host_rig,
 
     asyncio.run(host.run_once(now=2))
 
-    assert store.session("b-runner")["status"] == "running"
+    assert store.console_session("b-runner")["status"] == "running"
     assert not host.target("b", "b-runner")
     assert [id for id, _ in sends] == ["fresh"]
     assert host.mailbox.q.delivery(host.mailbox.db, id="fresh")["session_id"] == "replacement"

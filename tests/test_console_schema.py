@@ -139,12 +139,13 @@ def test_session_classes_preserve_old_rows_and_mix_release_writes(tmp_path: Path
             first_running = current.first_running_session("job-a")
             assert (first_running["id"], first_running["session_class"]) == ("existing", "Unknown.Legacy-Class")
             assert "persona" not in first_running
-            assert {row["id"]: (row["persona"], row["status"]) for row in current.sessions("job-a")} == expected
-            for session in (current.session("existing"), *current.sessions_with_activity("job-a")):
-                assert session["persona"] == expected[session["id"]][0]
-                assert "session_class" not in session
-            assert current.session("existing")["runner_cursor"] == 24
-            assert current.session("from-previous")["tasking"] == "Original task"
+            sessions = current.console_sessions("job-a")
+            assert {row["id"]: (row["session_class"], row["status"]) for row in sessions} == expected
+            for session in (current.console_session("existing"), *current.console_sessions_with_activity("job-a")):
+                assert session["session_class"] == expected[session["id"]][0]
+                assert "persona" not in session
+            assert current.console_session("existing")["runner_cursor"] == 24
+            assert current.console_session("from-previous")["tasking"] == "Original task"
             assert current.events("existing") == [
                 {"seq": 31, "job_id": "job-a", "session_id": "existing", "type": "note", "message": "Previous history"}
             ]
@@ -163,8 +164,8 @@ def test_session_classes_preserve_old_rows_and_mix_release_writes(tmp_path: Path
             assert usage["Unknown.Legacy-Class"]["calls"] == 1
         reader = Store.open_read_only(path)
         with closing(reader.db):
-            assert reader.session("from-previous")["persona"] == "mender"
-            assert reader.session("existing")["runner_cursor"] == 25
+            assert reader.console_session("from-previous")["session_class"] == "mender"
+            assert reader.console_session("existing")["runner_cursor"] == 25
 
 
 def test_session_class_upgrade_rolls_back_column_backfill_and_bridge(tmp_path: Path, monkeypatch) -> None:
@@ -192,7 +193,7 @@ def test_session_class_upgrade_rolls_back_column_backfill_and_bridge(tmp_path: P
             previous.execute(PREVIOUS_REGISTER, ("after-failure", "critic", "running", "running"))
         store = Store(path)
         with closing(store.db):
-            assert {row["id"]: row["persona"] for row in store.sessions("job-a")} == {
+            assert {row["id"]: row["session_class"] for row in store.console_sessions("job-a")} == {
                 "before": "mender",
                 "after-failure": "critic",
             }
@@ -288,7 +289,7 @@ def test_goal_session_routing_upgrade_is_atomic_and_keeps_previous_readers(tmp_p
         ]
         reader = Store.open_read_only(path)
         with closing(reader.db):
-            assert reader.session("old-release-after-upgrade")["persona"] == "supervisor"
+            assert reader.console_session("old-release-after-upgrade")["session_class"] == "supervisor"
             assert reader.q.active_consultation_owner_session(job_id="job-a").id == "candidate"
 
 
@@ -449,12 +450,12 @@ def test_archived_session_duration_uses_its_first_finish_despite_late_updates(tm
     store.set_session_status("finished", "archived")
     store.register_activation(**session, status="archived")
     store.append("finished", "job-a", "message_end", {"role": "assistant", "message": "Late transcript"})
-    [row] = store.sessions_with_activity("job-a")
+    [row] = store.console_sessions_with_activity("job-a")
     assert row["ended_epoch"] - row["started_epoch"] == 90 * 60
     assert row["last_update_epoch"] > row["ended_epoch"]
 
     store.register_activation(**{**session, "activation_id": "already-archived"}, status="archived")
-    instant = next(row for row in store.sessions_with_activity("job-a") if row["id"] == "already-archived")
+    instant = next(row for row in store.console_sessions_with_activity("job-a") if row["id"] == "already-archived")
     assert instant["started_epoch"] == instant["ended_epoch"]
 
 
