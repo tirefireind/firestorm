@@ -4,6 +4,8 @@ no goal: a storm's goal is its own, restated on the storm, never in the bundle i
 
 from __future__ import annotations
 
+import copy
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,9 +15,10 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from firestorm import app as app_module
+from firestorm.bundles import editing
 from firestorm.bundles.binding import active_manifest, job_binding, resolve
-from firestorm.bundles.editing import applied, bundle, revise_actor, revise_capacity
-from firestorm.bundles.manifest import BundleError, build_stormfile, install
+from firestorm.bundles.editing import applied, applied_payload, bundle, revise_actor, revise_capacity
+from firestorm.bundles.manifest import Bundle, BundleError, activate, build_stormfile, digest, install
 from firestorm.watch.commands import create_supervisor
 
 STORMFILE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light" / "Stormfile"
@@ -48,6 +51,86 @@ def test_an_applied_group_shows_every_actor(instance: Path) -> None:
     assert "goals" not in summary
 
 
+def test_applied_payload_lists_duplicates_but_revision_uses_the_last_local_target(tmp_path: Path) -> None:
+    # Saved declarations can contain duplicates even though the compiler rejects new ones.
+    source = "Review {{ pr }}.\n"
+    key = digest(source)
+    actor = {
+        "role": "critic",
+        "model": {"provider": "openai", "model": "gpt-6.1-sol"},
+        "budget": {"seconds": 60},
+        "timeouts": {},
+        "template": {"path": "critic.md.j2", "digest": key},
+    }
+
+    def review(actor_name: str) -> dict:
+        return {
+            "name": "review",
+            "rule": "review_minion",
+            "inputs": {"critic": ["pr"]},
+            "attr": {"critic": {"kind": "actor_bundle", "name": actor_name, "env": {}, **actor}},
+        }
+
+    original = Bundle(
+        {
+            "layers": [key],
+            "modules": {},
+            "secrets": [],
+            "flowsets": [
+                {"name": "selected", "flows": [review("first"), review("last")], "triggers": []},
+                {"name": "sibling", "flows": [review("other")], "triggers": []},
+            ],
+        },
+        {key: source},
+    )
+    old_dir = install(original, tmp_path, environ={})
+    old_bytes = (old_dir / "manifest.json").read_bytes()
+
+    def summary(name: str, *names: str) -> dict:
+        return {
+            "flowset": name,
+            "manifest_id": original.manifest_id,
+            "actors": [
+                {
+                    "target": "review",
+                    "attr": "critic",
+                    "name": actor_name,
+                    **actor,
+                    "template": {"path": "critic.md.j2", "digest": key, "source": source},
+                }
+                for actor_name in names
+            ],
+            "revisions": [],
+        }
+
+    assert applied_payload(applied(tmp_path)) == {
+        "flowsets": [summary("selected", "first", "last"), summary("sibling", "other")]
+    }
+    now = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
+    revised = revise_actor(
+        tmp_path, group_name="selected", target="review", note=" Tune review ", thinking="high", now=now
+    )
+    expected = json.loads(old_bytes)
+    del expected["manifest_id"]
+    expected["flowsets"][0]["flows"][1]["attr"]["critic"]["model"]["thinking"] = "high"
+    expected["revisions"] = [
+        {
+            "at": now.isoformat(),
+            "parent": original.manifest_id,
+            "target": "review",
+            "attr": "critic",
+            "note": "Tune review",
+        }
+    ]
+    assert revised.manifest_id == Bundle(expected).manifest_id
+    revised_dir = tmp_path / "bundles" / revised.manifest_id.removeprefix("sha256:")
+    assert (revised_dir / "manifest.json").read_bytes() == (
+        json.dumps({"manifest_id": revised.manifest_id, **expected}, indent=1, sort_keys=True) + "\n"
+    ).encode()
+    assert (old_dir / "manifest.json").read_bytes() == old_bytes
+    assert applied_payload(applied(tmp_path))["flowsets"][1] == summary("sibling", "other")
+
+
 def test_capacity_revision_uses_prime_capability_for_a_renamed_template(instance: Path) -> None:
     active = applied(instance)["contact-light"]
     original = bundle(instance, active["manifest_id"])
@@ -74,6 +157,7 @@ def test_capacity_revision_uses_prime_capability_for_a_renamed_template(instance
 def test_a_revised_prompt_is_a_new_bundle_checked_against_its_rules_inputs(instance: Path) -> None:
     before = applied(instance)["contact-light"]["manifest_id"]
     source = critic(applied(instance)["contact-light"])["template"]["source"]
+    paths = {path: path.read_bytes() for path in (instance / "bundles").rglob("*") if path.is_file()}
     with pytest.raises(BundleError, match="uses head_plan, which review_minion does not pass its critic"):
         revise_actor(
             instance,
@@ -82,7 +166,7 @@ def test_a_revised_prompt_is_a_new_bundle_checked_against_its_rules_inputs(insta
             note="x",
             template_source=source + "\nThe plan: {{ head_plan }}\n",
         )
-    assert applied(instance)["contact-light"]["manifest_id"] == before  # a refused revision changes nothing
+    assert {path: path.read_bytes() for path in (instance / "bundles").rglob("*") if path.is_file()} == paths
     now = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
     revised = revise_actor(
         instance,
@@ -109,6 +193,49 @@ def test_a_revised_prompt_is_a_new_bundle_checked_against_its_rules_inputs(insta
     ]
     # The bundle it replaced is still there, as anything started on it read it.
     assert critic_source(bundle(instance, before)) == source
+
+
+@pytest.mark.parametrize("duplicate", ["deployment", "actor attr"])
+def test_edit_refuses_ambiguous_selection_before_writing(instance: Path, duplicate: str) -> None:
+    original = bundle(instance, applied(instance)["contact-light"]["manifest_id"])
+    if duplicate == "deployment":
+        original.deployments.append(copy.deepcopy(original.deployments[0]))
+        error, message = ValueError, "too many values to unpack"
+    else:
+        [deployment] = original.iter_deployments()
+        attrs = deployment.target_index()["cl-review"]["attr"]
+        attrs["extra_critic"] = copy.deepcopy(attrs["critic"])
+        error, message = BundleError, "cl-review has 2 actor_bundle attrs; name the one to revise"
+    install(original, instance, environ=SECRETS, read_1password=lambda _: True)
+    before = {path: path.read_bytes() for path in (instance / "bundles").rglob("*") if path.is_file()}
+    with pytest.raises(error, match=message):
+        revise_actor(instance, group_name="contact-light", target="cl-review", note="Tune", thinking="high")
+    assert {path: path.read_bytes() for path in (instance / "bundles").rglob("*") if path.is_file()} == before
+
+
+def test_revision_cas_preserves_a_concurrent_publisher(instance: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pin = applied(instance)["contact-light"]["manifest_id"]
+    replacement = bundle(instance, pin)
+    replacement.manifest["independent_change"] = True
+    at = "2026-12-19T12:00:00+00:00"
+    replacement_dir = editing.write(replacement, instance / "bundles" / replacement.manifest_id.removeprefix("sha256:"))
+
+    def race(root: Path, name: str, new_pin: str, now: str, *, expected: str) -> None:
+        assert expected == pin
+        activate(root, name, replacement.manifest_id, at)
+        activate(root, name, new_pin, now, expected=expected)
+
+    monkeypatch.setattr(editing, "activate", race)
+    with pytest.raises(BundleError, match="the applied bundle changed; read its current manifest before revising"):
+        revise_capacity(
+            instance, group_name="contact-light", target="cl-review", slots=2, note="Tune", expected_manifest_id=pin
+        )
+    assert json.loads((instance / "bundles" / "active" / "contact-light.json").read_text()) == {
+        "manifest_id": replacement.manifest_id,
+        "installed_at": at,
+    }
+    assert (replacement_dir / "manifest.json").exists()
+    assert bundle(instance, pin).manifest_id == pin
 
 
 def test_mid_flow_actor_mutation_reaches_job_binding_on_next_tick(instance: Path) -> None:
