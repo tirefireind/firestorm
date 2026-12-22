@@ -775,12 +775,12 @@ class DeploymentPublication:
     needs_active_pointer: bool
 
 
-def deployment_publications(bundle: Bundle) -> tuple[DeploymentPublication, ...]:
-    """Project reconcile's publication view, without changing the manifest or its pin."""
+def deployment_publications(deployments: Iterable[Deployment]) -> tuple[DeploymentPublication, ...]:
+    """Project reconcile's publication view of the supplied declarations, in order."""
     from firestorm.watch.timer import TimerSource  # noqa: PLC0415 -- use the dispatcher's source kind
 
     publications = []
-    for deployment in bundle.iter_deployments():
+    for deployment in deployments:
         targets = tuple(target["name"] for target in deployment.targets)
         routes = [(trigger["target"], trigger["source"]["kind"]) for trigger in deployment.triggers(required=True)]
         # A webhook-only deployment is reached by the project snapshot. Mixed deployments

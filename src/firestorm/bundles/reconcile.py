@@ -19,16 +19,16 @@ import re
 import signal
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
 from firestorm import storms
-from firestorm.bundles.binding import active_storms, bundle_targets, target_scope
+from firestorm.bundles.binding import active_storms, target_scope
 from firestorm.bundles.manifest import (
-    Bundle,
     BundleError,
+    Deployment,
     DeploymentPublication,
     build_stormfile,
     deactivate,
@@ -314,11 +314,15 @@ def _save_state(instance_root: Path, state: Mapping[str, ReconcileRecord]) -> No
     partial.replace(path)
 
 
-def _standing_job_scopes(bundle: Bundle) -> dict[str, tuple[str, str]]:
-    targets, _ = bundle_targets(bundle)
+def _standing_job_scopes(deployments: Sequence[Deployment]) -> dict[str, tuple[str, str]]:
+    # Resolve standing IDs across exactly this selection, with the last declaration
+    # winning. The prior pin supplies the whole bundle; each surviving pointer supplies one.
+    targets = {}
+    for deployment in deployments:
+        targets.update(deployment.target_index())
     return {
         name: scope
-        for publication in deployment_publications(bundle)
+        for publication in deployment_publications(deployments)
         for name in publication.standing_targets
         if (scope := target_scope(targets.get(name))) is not None
     }
@@ -332,7 +336,7 @@ def _retire_standing_jobs(web_store: Any, instance: Path, retired: set[str], *, 
         previous = read(instance / "bundles" / previous_pin.removeprefix("sha256:"), allow_missing_layers=True)
         if previous.manifest_id != previous_pin:
             raise BundleError(["manifest does not match the reconcile pin"])
-        prior_scopes = _standing_job_scopes(previous)
+        prior_scopes = _standing_job_scopes(tuple(previous.iter_deployments()))
     except (OSError, KeyError, TypeError, ValueError) as exc:
         _LOG.warning("Cannot verify standing jobs for retired bundle %s: %s", previous_pin, exc)
         return
@@ -340,8 +344,8 @@ def _retire_standing_jobs(web_store: Any, instance: Path, retired: set[str], *, 
     # deployment pointers, not sibling deployments carried incidentally by their bundles.
     live_bindings = {
         (job_id, scope)
-        for bundle, deployment in active_storms(instance, inspection=True)
-        for job_id, scope in _standing_job_scopes(bundle.deployment_view([deployment])).items()
+        for _, deployment in active_storms(instance, inspection=True)
+        for job_id, scope in _standing_job_scopes((deployment,)).items()
         if job_id in retired
     }
     for job_id in sorted(retired & prior_scopes.keys()):
@@ -448,7 +452,7 @@ def reconcile_project_stormfile(
                 if missing:
                     raise BundleError(["git archive omitted committed Stormfile entrypoints: " + ", ".join(missing)])
                 bundle = build_stormfile(source, current_repo=_project_repo_spec(project), repo_root=staged)
-                publications = deployment_publications(bundle)
+                publications = deployment_publications(bundle.iter_deployments())
                 published_deployments = {item.name for item in publications if item.needs_active_pointer}
                 install(
                     bundle,

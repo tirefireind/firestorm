@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,8 +44,20 @@ def bundle(instance: Path, manifest_id: str) -> Bundle:
 
 
 def _deployment(bundle: Bundle, group_name: str) -> Deployment:
+    # Editing requires exactly one matching declaration, unlike pointer inspection.
     [deployment] = bundle.iter_deployments(group_name)
     return deployment
+
+
+def _revision_draft(parent: Bundle, group_name: str) -> tuple[Bundle, Deployment]:
+    draft = Bundle(copy.deepcopy(parent.manifest), dict(parent.layers))
+    return draft, _deployment(draft, group_name)
+
+
+def _attrs_of_kind(target: dict[str, Any], kind: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    for field, value in target["attr"].items():
+        if isinstance(value, dict) and value.get("kind") == kind:
+            yield field, value
 
 
 def applied(instance: Path) -> dict[str, dict[str, Any]]:
@@ -54,25 +67,24 @@ def applied(instance: Path) -> dict[str, dict[str, Any]]:
         current = bundle(instance, manifest_id)
         actors = []
         for target_data in _deployment(current, name).targets:
-            for field, value in target_data["attr"].items():
-                if isinstance(value, dict) and value.get("kind") == "actor_bundle":
-                    template = value["template"]
-                    actors.append(
-                        {
-                            "target": target_data["name"],
-                            "attr": field,
-                            "name": value["name"],
-                            "role": value["role"],
-                            "model": value["model"],
-                            "budget": value["budget"],
-                            "timeouts": value["timeouts"],
-                            "template": {
-                                "path": template["path"],
-                                "digest": template.get("digest"),
-                                "source": current.layers.get(template.get("digest") or ""),
-                            },
-                        }
-                    )
+            for field, value in _attrs_of_kind(target_data, "actor_bundle"):
+                template = value["template"]
+                actors.append(
+                    {
+                        "target": target_data["name"],
+                        "attr": field,
+                        "name": value["name"],
+                        "role": value["role"],
+                        "model": value["model"],
+                        "budget": value["budget"],
+                        "timeouts": value["timeouts"],
+                        "template": {
+                            "path": template["path"],
+                            "digest": template.get("digest"),
+                            "source": current.layers.get(template.get("digest") or ""),
+                        },
+                    }
+                )
         found[name] = {
             "manifest_id": manifest_id,
             "actors": actors,
@@ -87,7 +99,13 @@ def applied_payload(groups: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 
 def _revise(
-    instance: Path, group_name: str, target: str, kind: str, change: Any, note: str, now: datetime | None
+    instance: Path,
+    group_name: str,
+    target: str,
+    kind: str,
+    change: Callable[[dict[str, Any], dict[str, Any], Callable[[str], str]], None],
+    note: str,
+    now: datetime | None,
 ) -> Bundle:
     """A new revision of the group's applied bundle, `change(target_data, value, layer)` applied to the
     target's attr of `kind` (there is one), checked and activated."""
@@ -95,50 +113,48 @@ def _revise(
     if group_name not in active:
         raise BundleError([f"no applied flowset {group_name}"])
     parent = bundle(instance, active[group_name])
-    manifest, layers = copy.deepcopy(parent.manifest), dict(parent.layers)
+    draft, deployment = _revision_draft(parent, group_name)
 
     def layer(text: str) -> str:
         key = digest(text)
-        layers[key] = text
+        draft.layers[key] = text
         return key
 
-    targets = _deployment(Bundle(manifest), group_name).target_index()
-    if target not in targets:
+    target_data = deployment.target_index().get(target)
+    if target_data is None:
         raise BundleError([f"flowset {group_name} has no target {target}"])
-    target_data = targets[target]
-    fields = [
-        field for field, value in target_data["attr"].items() if isinstance(value, dict) and value.get("kind") == kind
-    ]
+    fields = list(_attrs_of_kind(target_data, kind))
     if len(fields) != 1:
         raise BundleError([f"{target} has {len(fields)} {kind} attrs; name the one to revise"])
-    change(target_data, target_data["attr"][fields[0]], layer)
-    problems = _contract_problems(target_data, layers)
+    [(field, value)] = fields
+    change(target_data, value, layer)
+    problems = _contract_problems(target_data, draft.layers)
     if problems:
         raise BundleError(problems)
-    return _publish_revision(instance, group_name, parent, manifest, layers, target, fields[0], note, now)
+    return _publish_revision(instance, group_name, parent, draft, target, field, note, now)
 
 
 def _publish_revision(
     instance: Path,
     group_name: str,
     parent: Bundle,
-    manifest: dict[str, Any],
-    layers: dict[str, str],
+    draft: Bundle,
     target: str,
     attr: str,
     note: str,
     now: datetime | None,
 ) -> Bundle:
     at = (now or datetime.now(timezone.utc)).isoformat()
+    manifest = draft.manifest
     manifest["revisions"] = [
         *manifest.get("revisions", []),
         {"at": at, "parent": parent.manifest_id, "target": target, "attr": attr, "note": note.strip()[:500]},
     ]
-    manifest["layers"] = sorted(layers.keys() & _referenced(Bundle(manifest))) if layers else []
-    revised = Bundle(manifest=manifest, layers={key: layers[key] for key in manifest["layers"]})
-    write(revised, instance / "bundles" / revised.manifest_id.removeprefix("sha256:"))
-    activate(instance, group_name, revised.manifest_id, at, expected=parent.manifest_id)
-    return revised
+    manifest["layers"] = sorted(draft.layers.keys() & _referenced(draft)) if draft.layers else []
+    draft.layers = {key: draft.layers[key] for key in manifest["layers"]}
+    write(draft, instance / "bundles" / draft.manifest_id.removeprefix("sha256:"))
+    activate(instance, group_name, draft.manifest_id, at, expected=parent.manifest_id)
+    return draft
 
 
 def _param_fields(target_data: dict[str, Any]) -> set[str]:
@@ -174,8 +190,8 @@ def revise_capacity(
     if not capacity and allocation is None:
         raise BundleError(["capacity revision requires slots, max_open, or allocation"])
     parent = bundle(instance, manifest_id)
-    manifest = copy.deepcopy(parent.manifest)
-    targets = _deployment(Bundle(manifest), group_name).target_index()
+    draft, deployment = _revision_draft(parent, group_name)
+    targets = deployment.target_index()
     target_data = targets.get(target)
     capability = adapter(target_data) if target_data else None
     if capability in ("review", "mend"):
@@ -205,11 +221,11 @@ def revise_capacity(
             checked = supervisor_allocation(values, slots or 0)
             buckets = {"prime" if key == "supervisor" else key: value for key, value in checked.limits.items()}
             capacity["allocation"] = {"kind": "allocation", "tokens": checked.tokens, "buckets": buckets}
-        invocations = manifest.setdefault("invocations", {})
+        invocations = draft.manifest.setdefault("invocations", {})
         invocations[target] = {**invocations.get(target, {}), **capacity}
     else:
         raise BundleError([f"flowset {group_name} has no capacity for {target}"])
-    return _publish_revision(instance, group_name, parent, manifest, parent.layers, target, "capacity", note, now)
+    return _publish_revision(instance, group_name, parent, draft, target, "capacity", note, now)
 
 
 def _referenced(bundle: Bundle) -> set[str]:
@@ -261,7 +277,7 @@ def revise_actor(
             raise BundleError([f"timeout must be a non-negative duration, got {value!r}"])
         return {"kind": "duration", "seconds": int(seconds)}
 
-    def change(target_data: dict[str, Any], actor: dict[str, Any], layer: Any) -> None:
+    def change(target_data: dict[str, Any], actor: dict[str, Any], layer: Callable[[str], str]) -> None:
         if (model is not None or thinking is not None) and any(
             len(binding["path"]) == 2
             and binding["path"][1] == "model"
