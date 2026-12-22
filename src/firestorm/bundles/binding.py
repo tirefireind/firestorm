@@ -455,6 +455,11 @@ def available_templates(instance: Path, *, repository: tuple[str, str] | None = 
     return found
 
 
+def review_implementation_ref(target: dict[str, Any], *, pinned: bool) -> str | dict[str, Any] | None:
+    """Prefer the declared workflow; only live binding gates fallback on the saved adapter selector."""
+    return target["attr"].get("workflow") or (target.get("implementation") if pinned or not adapter(target) else None)
+
+
 def job_binding(
     instance: Path,
     job_id: str,
@@ -519,8 +524,7 @@ def job_binding(
         "bundle": found.bundle,
         "targets": found.targets,
         "efficacy_decisions": sampling_target.get("decisions", {}),
-        "workflow": attributes.get("workflow")
-        or (found.target.get("implementation") if not adapter(found.target) else None),
+        "workflow": review_implementation_ref(found.target, pinned=False),
         "roles": bound,
         "resolver_skills": _explicit_skills(rebase.get("resolver") or {}, rebase),
         "readable": [

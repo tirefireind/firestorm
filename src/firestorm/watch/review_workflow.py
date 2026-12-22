@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import jinja2
 
-from firestorm.bundles.binding import actor_settings, apply_param_values
+from firestorm.bundles.binding import actor_settings, apply_param_values, review_implementation_ref
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR, Bundle, BundleError, read_pin
 from firestorm.bundles.prompt_fragments import packaged_fragments
@@ -275,7 +275,7 @@ class ReviewWorkflow:
             raise RuleError(f"cannot load the pinned flow bundle {manifest_id}: {exc}") from exc
         name = self.review.config.id
         target = next(bundle.named_targets(name), None)
-        implementation = target and (target["attr"].get("workflow") or target.get("implementation"))
+        implementation = target and review_implementation_ref(target, pinned=True)
         if not implementation:
             raise RuleError(f"bundle {manifest_id} does not declare a pull flow for {name}")
         self._prepared = ReviewRule(bundle, target, PinnedRules(bundle, manifest_id), implementation)
