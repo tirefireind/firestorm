@@ -1154,8 +1154,8 @@ class Rebasing:
         actor = bound.actors.get("resolver") or {
             **bound.actors[role],
             "provider": "openai",
-            "model": "gpt-6.2-sol",
-            "thinking": "medium",
+            "model": "gpt-6.1-terra",
+            "thinking": "high",
             "parameters": {},
             "budget": {
                 "max_elapsed_seconds": 1200,

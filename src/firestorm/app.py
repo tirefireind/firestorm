@@ -1602,6 +1602,7 @@ async def revise_bundle_actor(request: Request) -> JSONResponse:
             group_name=body["flowset"],
             target=body["target"],
             note=str(body.get("note") or ""),
+            attr=body.get("attr"),
             template_source=body.get("template_source"),
             model=body.get("model"),
             thinking=body.get("thinking"),

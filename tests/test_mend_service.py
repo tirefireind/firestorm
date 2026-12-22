@@ -505,7 +505,8 @@ def test_automatic_rebase_hands_off_once_and_rechecks_base_before_publication(
     rig.tick()
     [launch] = rig.runners.launched
     aid = launch["activation_id"]
-    assert launch["model_config"]["model"] == "gpt-6.2-sol"
+    settings = launch["model_config"]
+    assert (settings["provider"], settings["model"], settings["thinking"]) == ("openai", "gpt-6.1-terra", "high")
     assert "worker_pi_session_id" not in launch
     assert launch["forge_file"] is None and "code.py" in rig.runners.prompts[aid]
     assert rig.dispatch.watches.status("cl-mend")["rebases"][0]["state"] == "running"
@@ -941,6 +942,45 @@ def opened(rig: Rig, *, transcript: bool = True) -> str:
     rig.submit(first, pr=1301)
     assert rig.tick(10)["collected"][0]["state"] == "opened"
     return first
+
+
+@pytest.mark.parametrize("has_finisher", [False, True])
+def test_repair_and_follow_up_route_to_their_bound_actors(tmp_path: Path, has_finisher: bool) -> None:
+    rig = Rig(tmp_path, [span(14, CLOCK)])
+    assert rig.service.refresh(NOW) is None
+    bound = rig.service.bound
+    mender = bound.actors["mender"]
+    skill = Path("docs/finish.md")
+    if has_finisher:
+        rig.service.bound = replace(
+            bound,
+            actors={**bound.actors, "finisher": {**mender, "model": "gpt-6.1-terra", "thinking": "high"}},
+            templates={**bound.templates, "finisher": bound.templates["mender"].environment.from_string(
+                "Finisher: {{ follow_up.pr }}"
+            )},
+            inputs={**bound.inputs, "finisher": bound.inputs["mender"]},
+            skills={**bound.skills, "finisher": (skill,)},
+        )
+    first = opened(rig)
+    first_launch = rig.runners.launched[0]
+    assert (rig.cases()[first]["kind"], first_launch["model_config"]["model"]) == ("repair", mender["model"])
+    assert first_launch["role"] == "mender"
+    assert first_launch.get("skill_paths") != (skill,)
+
+    head = rig.forgejo.pulls[1301].head_sha
+    rig.forgejo.review(1301, "arrdem", "REQUEST_CHANGES", head)
+    [follow_up] = rig.sweep(600)["sweep"]["dispatched"]
+    launch = rig.runners.launched[-1]
+    assert (rig.cases()[follow_up]["kind"], rig.cases()[follow_up]["pr"]) == ("follow_up", 1301)
+    assert launch["role"] == "mender"
+    assert launch["worker_session_root"] == first
+    if has_finisher:
+        assert (launch["model_config"]["model"], launch["model_config"]["thinking"]) == ("gpt-6.1-terra", "high")
+        assert rig.runners.prompts[follow_up] == "Finisher: 1301"
+        assert launch["skill_paths"] == (skill,)
+    else:
+        assert launch["model_config"] == first_launch["model_config"]
+        assert rig.runners.prompts[follow_up].startswith("This continues your earlier session")
 
 
 def push(rig: Rig, head: str) -> None:

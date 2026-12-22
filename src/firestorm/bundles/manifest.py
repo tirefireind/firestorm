@@ -598,7 +598,7 @@ def bundle_loader(bundle: Bundle, *, allow_missing_modules: bool = False) -> Any
 
 
 def _contract_problems(target: Mapping[str, Any], layers: Mapping[str, str]) -> list[str]:
-    """Every variable an actor's prompt uses is one its rule passes it."""
+    """An actor has a nonblank prompt using only variables its rule passes it."""
     problems = []
     inputs = target["inputs"]
     contracts = []
@@ -617,6 +617,9 @@ def _contract_problems(target: Mapping[str, Any], layers: Mapping[str, str]) -> 
         text = layers.get(template.get("digest") or "")
         if text is None:
             continue  # Already a problem: the template was not found.
+        if not text.strip():
+            problems.append(f"{target['name']}: {actor}'s template {template['path']} is blank")
+            continue
         try:
             used = meta.find_undeclared_variables(_JINJA.parse(text))
         except jinja2.TemplateError as exc:
