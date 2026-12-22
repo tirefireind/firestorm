@@ -29,6 +29,7 @@ from firestorm import storms
 from firestorm.app import Runtime
 from firestorm.driver import main as dispatch
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.runtime import activation as activation_module
 from firestorm.runtime import control_sandbox, runner_main
 from firestorm.runtime.activation import ActivationManager
 from firestorm.runtime.attachments import decode_text
@@ -1019,6 +1020,126 @@ def test_exact_pi_resume_verifies_the_id_and_file(tmp_path, monkeypatch, version
         assert (failure["activation_id"], failure["startup_error"]) == ("resumed", error)
     assert rpc_calls == ([(session_dir, ("--session", str(saved)))] if version == 3 else [])
     assert saved.read_text() == before
+
+
+@pytest.mark.parametrize("real_pi", [False, True], ids=["runner-wire", "system-pi"])
+def test_launch_opens_private_fork_at_canonical_cwd_with_child_model(tmp_path, monkeypatch, real_pi):
+    if real_pi:
+        if not Path("/usr/bin/pi").is_file() or not shutil.which("bwrap"):
+            pytest.skip("requires system Pi and bwrap")
+        probe = subprocess.run(
+            ["bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--", "/usr/bin/true"], capture_output=True, check=False
+        )
+        if probe.returncode:
+            pytest.skip("bubblewrap namespaces unavailable")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    checkout = tmp_path / "slots/42"
+    subprocess.run(["git", "init", "-q", str(tmp_path / "upstream")], check=True)
+    subprocess.run([
+        "git", "-C", str(tmp_path / "upstream"), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "base", "--allow-empty",
+    ], check=True)
+    subprocess.run(["git", "-C", str(tmp_path / "upstream"), "worktree", "add", "-q", "--detach", str(checkout)], check=True)
+    # Only the Pi CLI model/session logic is under test, not the extension's tools.
+    extension = tmp_path / "code/firestorm/pi/src/index.ts"
+    tattle = tmp_path / "code/tattle/pi/src/extension.ts"
+    for path in (extension, tattle):
+        path.parent.mkdir(parents=True)
+        path.write_text("export default function () {}\n")
+    monkeypatch.setattr(activation_module, "PI_EXTENSION", extension)
+    source = tmp_path / "parent.jsonl"
+    entries = [
+        {"type": "session", "version": 3, "id": "parent", "cwd": str(checkout)},
+        {"type": "model_change", "id": "m", "parentId": None, "provider": "anthropic", "modelId": "claude-sonnet-4-6"},
+        {"type": "thinking_level_change", "id": "t", "parentId": "m", "thinkingLevel": "low"},
+        {"type": "session_info", "id": "n", "parentId": "t", "name": "source agent"},
+        {"type": "message", "id": "u", "parentId": "n", "message": {"role": "user", "content": "Orient yourself."}},
+        {"type": "custom_message", "id": "notice", "parentId": "u", "customType": "notice",
+         "content": f"Open {checkout}/notes.", "display": False},
+        {"type": "message", "id": "failed", "parentId": "notice", "message": {
+            "role": "assistant", "api": "anthropic-messages", "provider": "anthropic", "model": "claude-sonnet-4-6",
+            "content": [], "stopReason": "error", "errorMessage": "retryable error",
+        }},
+        {"type": "context_edit", "id": "omit", "parentId": "failed", "targetId": "failed", "replacement": None},
+        {"type": "message", "id": "a", "parentId": "omit", "message": {
+            "role": "assistant", "api": "anthropic-messages", "provider": "anthropic", "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": f"I read {checkout}/notes."}], "stopReason": "stop",
+        }},
+    ]
+    source.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+    before = source.read_bytes()
+    manager = ActivationManager(instance_root=Path("i"), runner_command=["runner"])
+    spawn = Mock()
+    monkeypatch.setattr(manager.tmux, "launch", spawn)
+    options = dict(
+        activation_id="child", cwd=checkout, role="critic", bazel_cache_dir=tmp_path / "configured-cache",
+        canonical_workspace=True,
+        fork_from_session={"source_transcript": source, "rewrite_opening_user": "Read the notes.", "cut_turn": 2},
+        model_config={
+            "template": "test", "provider": "openai", "model": "gpt-5.4", "thinking": "high", "parameters": {}, "budget": {},
+        },
+    )
+    with pytest.raises(ValueError, match="cannot continue or recover"):
+        manager.launch(**options, worker_session_root="prior", worker_pi_session_id="parent")
+    spawn.assert_not_called()
+    activation = manager.launch(**options)
+    args = runner_main._parser().parse_args(spawn.call_args.kwargs["command"][1:])
+    assert args.canonical_workspace and args.resume_pi_session_id != "parent"
+    fork_file = (activation.runner_root / "pi-session" / f"fork_{args.resume_pi_session_id}.jsonl").resolve()
+    fork = [json.loads(line) for line in fork_file.read_text().splitlines()]
+    assert fork[0]["cwd"] == "/workspace"
+    assert fork[1:3] == entries[1:3]
+    assert fork[3] == {**entries[3], "name": ""}
+    assert fork[4]["message"]["content"] == "Read the notes."
+    assert fork[5] == {**entries[5], "content": "Open /workspace/notes."}
+    assert fork[6:8] == entries[6:8]
+    assert fork[8]["message"]["content"][0]["text"] == "I read /workspace/notes."
+    if not real_pi:
+        which = shutil.which
+        monkeypatch.setattr(shutil, "which", lambda name: "/unused/bwrap" if name == "bwrap" else which(name))
+        # Substitute only the RPC transport; run the real runner's option and transcript selection.
+        exited = asyncio.Event()
+        rpc = SimpleNamespace(
+            process=SimpleNamespace(wait=exited.wait, returncode=0), close=AsyncMock(side_effect=lambda **_: exited.set()),
+            command=AsyncMock(return_value={"success": True, "data": {
+                "sessionId": args.resume_pi_session_id, "sessionFile": str(fork_file),
+                "model": {"provider": "openai", "id": "gpt-5.4"}, "thinkingLevel": "high",
+            }}),
+        )
+        start = AsyncMock(return_value=rpc)
+        monkeypatch.setattr(PiRpcProcess, "start", start)
+
+    async def check(host):
+        try:
+            await host.start()
+            ready = next(event for event in host.journal.iter_after(0) if event["type"] == "runner_ready")
+            assert ready["pi"]["model"]["provider"] == "openai"
+            assert ready["pi"]["model"]["id"] == "gpt-5.4"
+            assert ready["pi"]["thinkingLevel"] == "high"
+            assert ready["transcript"]["path"] == str(fork_file)
+            assert host.driver_summary()["agent_name"] == "child"
+            if real_pi:
+                response = await host.rpc.command("get_messages")
+                assert response["success"]
+                messages = response["data"]["messages"]
+                assert [m["content"] for m in messages if m["role"] == "user"] == ["Read the notes."]
+                assert [m["content"] for m in messages if m["role"] == "custom"] == ["Open /workspace/notes."]
+                assert [m["stopReason"] for m in messages if m["role"] == "assistant"] == ["stop"]
+        finally:
+            await host.close()
+
+    monkeypatch.setattr(runner_main, "run_host", check)
+    asyncio.run(runner_main._run(args))
+    if not real_pi:
+        pi = start.call_args.kwargs
+        assert pi["cwd"] == checkout  # subprocess cwd is on the host; bwrap sets the guest cwd
+        assert pi["command_prefix"][-3:] == ("--chdir", "/workspace", "--")
+        assert pi["resume_in_cwd"] is None
+        assert pi["extra_args"][-2:] == ("--session", str(fork_file))
+        for flag, value in (("--provider", "openai"), ("--model", "gpt-5.4"), ("--thinking", "high")):
+            assert pi["extra_args"][pi["extra_args"].index(flag) + 1] == value
+    assert source.read_bytes() == before
 
 
 def test_a_restored_runner_waits_for_the_wake_message_without_a_model_turn(tmp_path: Path) -> None:

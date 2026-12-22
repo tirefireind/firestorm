@@ -138,6 +138,109 @@ def forge(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
+def canonical_workspaces(tmp_path, forge, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    slots = tmp_path / "slots"
+    slots.mkdir()
+    common = forge / ".git"
+
+    def prepare(slot, *, role="critic", readable_paths=()):
+        checkout = slots / str(slot)
+        if not checkout.exists():
+            git(forge, "worktree", "add", "--detach", str(checkout), "feature")
+            (checkout / "source.txt").write_text("dirty checkout\n")
+        activation = tmp_path / "activations" / str(slot)
+        sandbox = prepare_session_sandbox(
+            profile_for(role),
+            activation / "pi-session",
+            str(FAKE_PI),
+            worktree=checkout,
+            bazel_cache_dir=tmp_path / "watch" / "bazel-cache",
+            activation_cache_dir=activation / "bazel-cache",
+            artifact_dir=activation / "artifacts",
+            readable_paths=readable_paths,
+            canonical_workspace=True,
+        )
+        return checkout, common, Path(git(checkout, "rev-parse", "--absolute-git-dir")), sandbox
+
+    return prepare
+
+
+def test_canonical_workspace_mount_plan(canonical_workspaces, monkeypatch, tmp_path):
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: "/unused/bwrap" if name == "bwrap" else which(name))
+    for slot in (0, 1):
+        checkout, common, private, sandbox = canonical_workspaces(slot)
+        mounts = set(zip(sandbox.prefix, sandbox.prefix[1:], sandbox.prefix[2:]))
+        assert ("--ro-bind", str(checkout), "/workspace") in mounts
+        assert ("--ro-bind", str(common), str(common)) in mounts
+        assert ("--ro-bind", str(private), str(private)) in mounts
+        assert (
+            "--bind", str(tmp_path / "activations" / str(slot) / "bazel-cache"), str(tmp_path / "home/.cache/bazel")
+        ) in mounts
+        assert ("--tmpfs", "/tmp") in set(zip(sandbox.prefix, sandbox.prefix[1:]))
+        assert not any(target == str(checkout) for kind, _, target in mounts if kind in ("--bind", "--ro-bind"))
+        assert sandbox.prefix[-3:] == ("--chdir", "/workspace", "--")
+        assert sandbox.cwd == Path("/workspace")
+        assert sandbox.env["GIT_OPTIONAL_LOCKS"] == "0"
+    with pytest.raises(ValueError, match="canonical workspace overlaps"):
+        canonical_workspaces(0, readable_paths=(tmp_path / "slots",))
+    with pytest.raises(ValueError, match="read-only source worktree"):
+        canonical_workspaces(0, role="mender")
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires bubblewrap")
+def test_canonical_workspace_git_and_private_tmp(canonical_workspaces, tmp_path):
+    probe = subprocess.run(
+        ["bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--", "/usr/bin/true"], capture_output=True, check=False
+    )
+    if probe.returncode:
+        pytest.skip("bubblewrap namespaces unavailable")
+    script = r"""
+import errno, os, subprocess, sys
+from pathlib import Path
+
+assert os.getcwd() == '/workspace'
+print(f'<cwd>{os.getcwd()}</cwd>')
+checkout, common, private = map(Path, sys.argv[1:])
+assert not checkout.exists()
+assert not Path('/tmp/canonical-probe').exists()
+Path('/tmp/canonical-probe').touch()
+cache = Path.home() / '.cache/bazel/probe'
+assert not cache.exists()
+cache.touch()
+for root in (Path.cwd(), common, private):
+    try:
+        (root / 'canonical-probe').touch()
+    except OSError as exc:
+        assert exc.errno == errno.EROFS, exc
+    else:
+        raise AssertionError(f'wrote into {root}')
+
+def git(*args):
+    return subprocess.check_output(['git', *args], text=True)
+
+assert git('rev-parse', '--show-toplevel').strip() == '/workspace'
+assert '+dirty checkout' in git('diff')
+assert git('show', 'HEAD:source.txt') == 'changed\n'
+assert git('log', '-1', '--format=%s') == 'change\n'
+assert git('status', '--short') == ' M source.txt\n'
+"""
+    for slot in (0, 1):
+        checkout, common, private, sandbox = canonical_workspaces(slot)
+        index = private / "index"
+        before = index.read_bytes(), index.stat().st_mtime_ns
+        result = subprocess.run(
+            [*sandbox.prefix, "/usr/bin/python3", "-c", script, str(checkout), str(common), str(private)],
+            env=sandbox.env, check=True, capture_output=True, text=True,
+        )
+        assert result.stdout == "<cwd>/workspace</cwd>\n"
+        assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+        assert not (private / "index.lock").exists()
+        assert (tmp_path / "activations" / str(slot) / "bazel-cache/probe").is_file()
+
+
+@pytest.fixture
 def graphics_worker(tmp_path: Path, forge: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_RUNTIME_DIR", HOST_RUNTIME)

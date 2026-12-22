@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 
 ROOM_CONTEXT_FILE = "room-context.jsonl"
+ACTIVATION_BAZEL_CACHE_DIR = "bazel-cache"
+CANONICAL_WORKSPACE = Path("/workspace")
 
 # Pi's CLI session ID grammar, bounded to fit a filename component.
 _PI_SESSION_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?")

@@ -158,4 +158,30 @@ test("bazel on a sandbox's PATH is the guard, whatever runs it", t => {
 	const download = spawnSync(shim, ["build", "--remote_download_outputs=toplevel", "//a"], { env, encoding: "utf8" });
 	assert.equal(download.status, 0, download.stderr);
 	assert.equal(download.stdout.trim(), `real bazel: build ${BAKE} --remote_download_outputs=toplevel //a`);
+
+	// Simulate the kernel's W_OK failure for a read-only bind on any test runner, including root.
+	const preload = join(dir, "readonly.mjs");
+	writeFileSync(preload, `
+		import fs from 'node:fs';
+		import { syncBuiltinESMExports } from 'node:module';
+		const access = fs.accessSync;
+		fs.accessSync = (path, mode) => {
+			if (path === process.cwd() && mode === fs.constants.W_OK) throw new Error('read-only');
+			return access(path, mode);
+		};
+		syncBuiltinESMExports();
+	`);
+	const readonly = (args: string[]) => {
+		const result = spawnSync(shim, args, { env: { ...env, NODE_OPTIONS: `--import=${preload}` }, encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout.trim();
+	};
+	const flag = "--experimental_convenience_symlinks";
+	for (const [verb, tags] of [["build", ` ${BAKE}`], ["test", ` ${BAKE}`], ["run", ""]]) {
+		assert.equal(readonly([verb, "//a"]), `real bazel: ${verb} ${flag}=ignore${tags} //a`);
+	}
+	assert.equal(readonly(["test", `${flag}=log_only`, "//a"]), `real bazel: test ${BAKE} ${flag}=log_only //a`);
+	assert.equal(readonly(["build", flag, "log_only", "//a"]), `real bazel: build ${BAKE} ${flag} log_only //a`);
+	assert.equal(readonly(["run", "//a", "--", `${flag}=normal`]), `real bazel: run ${flag}=ignore //a -- ${flag}=normal`);
+	assert.equal(readonly(["query", "//a"]), "real bazel: query //a");
 });

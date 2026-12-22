@@ -689,13 +689,19 @@ def test_the_file_viewer_opens_an_attachment_only_in_its_own_session(console, tm
     assert view("buer-001", saved["id"]).status_code == 404, "another session's attachment"
     assert view("viewer-001", "0" * 64 + ".md").status_code == 404
 
-def test_the_file_viewer_reads_a_review_slot_only_while_the_ledger_shows_it_held(console, tmp_path: Path) -> None:
+@pytest.mark.parametrize("canonical", [False, True], ids=["same-path", "canonical"])
+def test_the_file_viewer_reads_a_review_slot_only_while_the_ledger_shows_it_held(
+    console, tmp_path: Path, canonical: bool
+) -> None:
     """A review slot is checked out afresh for the next review before that review's runner is seen: the last review's
     transcript must not show the new copy, at any point after it let the slot go."""
     app, runtime, _question = console
     slot = tmp_path / "checkout" / "slots" / "0"
     slot.mkdir(parents=True)
     (slot / "notes.md").write_text("# Review A's notes\n")
+    outside = slot.parent / "outside.md"
+    outside.write_text("outside the slot")
+    (slot / "outside-link.md").symlink_to(outside)
     runtime.driver_path = tmp_path / "dispatch.sqlite3"
     ledger = ResourceAudit(DispatchStore(runtime.driver_path).watches, "demo-job")
     now = datetime.now(UTC)
@@ -704,26 +710,38 @@ def test_the_file_viewer_reads_a_review_slot_only_while_the_ledger_shows_it_held
             activation_id=activation_id, job_id="demo-job", role="implementer", task_ref="pr:7@abc", tasking="Review"
         )
     ledger.record("review-a", WORKSPACE, str(slot), "acquire", now)
-    runtime.store.append("review-a", "demo-job", "runner_started", {"cwd": str(slot)})
+    start = {"cwd": str(slot), **({"pi_cwd": "/workspace"} if canonical else {})}
+    runtime.store.append("review-a", "demo-job", "runner_started", start)
 
     def view(session: str, path: str, route: Any = None):
         route = route or app.session_file
         url = f"/api/sessions/{session}/files" + ("/raw" if route is app.session_file_raw else "")
         return _get(route, url, {"path": path}, session_id=session)
 
-    assert json.loads(view("review-a", "notes.md").body)["text"] == "# Review A's notes\n", "while it holds the slot"
+    paths = ["notes.md", str(slot / "notes.md")]
+    if canonical:
+        paths += ["/workspace/notes.md", "//workspace/notes.md"]
+    for path in paths:
+        assert json.loads(view("review-a", path).body)["text"] == "# Review A's notes\n", "while it holds the slot"
+        assert view("review-a", path, app.session_file_raw).status_code == 200
+    for route in (app.session_file, app.session_file_raw):
+        assert view("review-a", "outside-link.md", route).status_code == 404
+        if canonical:
+            assert view("review-a", "/workspace/outside-link.md", route).status_code == 404
+            assert view("review-a", "/workspace/../outside.md", route).status_code == 404
     # Production order: A stops and lets the slot go, B's head is checked out, and only then is B's runner seen.
     ledger.record("review-a", WORKSPACE, str(slot), "release", now)
     (slot / "notes.md").write_text("# Review B's notes\n")
     for route in (app.session_file, app.session_file_raw):
-        for path in ("notes.md", str(slot / "notes.md")):
+        for path in paths:
             refused = view("review-a", path, route)
             assert refused.status_code == 404, (route.__name__, path)
             assert b"Review B" not in refused.body
     ledger.record("review-b", WORKSPACE, str(slot), "acquire", now)
-    runtime.store.append("review-b", "demo-job", "runner_started", {"cwd": str(slot)})
-    assert json.loads(view("review-b", "notes.md").body)["text"] == "# Review B's notes\n"
-    assert view("review-a", "notes.md").status_code == 404
+    runtime.store.append("review-b", "demo-job", "runner_started", start)
+    for path in paths:
+        assert json.loads(view("review-b", path).body)["text"] == "# Review B's notes\n"
+        assert view("review-a", path).status_code == 404
 
 
 def test_the_file_viewer_keeps_a_chats_worktree_until_another_storm_starts_there(console, tmp_path: Path) -> None:

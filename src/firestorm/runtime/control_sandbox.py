@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from firestorm.runtime.paths import ROOM_CONTEXT_FILE, control_cwd, session_files
+from firestorm.runtime.paths import CANONICAL_WORKSPACE, ROOM_CONTEXT_FILE, control_cwd, session_files
 
 if TYPE_CHECKING:
     from firestorm.plugins.agent import CapabilityProfile
@@ -76,6 +76,27 @@ def _compaction_reserves(settings: Path) -> dict:
     return {"compaction": {"modelOverrides": reserves}} if reserves else {}
 
 
+def _git_directory(worktree: Path, arg: str) -> Path:
+    try:
+        path = Path(
+            subprocess.check_output(
+                ["git", "-C", str(worktree), "rev-parse", "--path-format=absolute", arg],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            ).strip()
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"worktree has no usable Git directory ({arg})") from exc
+    if not path.is_absolute() or not path.is_dir():
+        raise RuntimeError("worktree Git directory is unavailable")
+    return path.resolve()
+
+
+def _overlap(path: Path, other: Path) -> bool:
+    return path.is_relative_to(other) or other.is_relative_to(path)
+
+
 def prepare_control_sandbox(
     session_dir: Path,
     executable: str,
@@ -91,8 +112,14 @@ def prepare_control_sandbox(
     ledger_home: Path | None = None,
     cache_root: Path | None = None,
     isolated_worktree: bool = False,
+    canonical_workspace: bool = False,
+    activation_cache_dir: Path | None = None,
 ) -> ControlSandbox:
     """Expose Pi, its session, and only the requested worktree access."""
+    if canonical_workspace and (readable_worktree is None or writable_worktree or isolated_worktree or ledger_home):
+        raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
+    if activation_cache_dir is not None and not canonical_workspace:
+        raise ValueError("activation cache override requires a canonical workspace")
     if isolated_worktree and (
         extra_readable or git_store_readonly or ledger_home or cache_root or bazel_cache_dir or artifact_dir
     ):
@@ -101,8 +128,8 @@ def prepare_control_sandbox(
         raise ValueError("a read-only Git store applies to a writable worktree")
     if readable_worktree is not None and writable_worktree is not None:
         raise ValueError("a Pi worktree cannot be both read-only and writable")
-    if not isolated_worktree and (writable_worktree is None) != (bazel_cache_dir is None):
-        raise ValueError("Bazel cache must be explicit for a writable worktree")
+    if not isolated_worktree and bool(writable_worktree or canonical_workspace) != (bazel_cache_dir is not None):
+        raise ValueError("Bazel cache must be explicit for a buildable worktree")
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError("control personas require bubblewrap for filesystem isolation")
@@ -117,7 +144,7 @@ def prepare_control_sandbox(
     session_dir = session_dir.resolve()
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     private_cwd = control_cwd(session_dir)
-    if writable_worktree is None and not isolated_worktree:
+    if writable_worktree is None and not isolated_worktree and not canonical_workspace:
         if private_cwd.is_symlink():
             raise RuntimeError("control working directory must not be a symlink")
         private_cwd.mkdir(mode=0o700, exist_ok=True)
@@ -185,7 +212,7 @@ def prepare_control_sandbox(
                 path = config / name
                 if path.is_file():
                     mounts.append((path, path, "--ro-bind"))
-        if writable_worktree is None:
+        if writable_worktree is None and not canonical_workspace:
             mounts.insert(0, (private_cwd, private_cwd, "--bind"))
     if snapshot is not None:
         mounts.append((snapshot, destination, "--ro-bind"))
@@ -195,8 +222,9 @@ def prepare_control_sandbox(
         readable_worktree = readable_worktree.resolve()
         if not readable_worktree.is_dir():
             raise RuntimeError("read-only worktree is unavailable")
-        mounts.append((readable_worktree, readable_worktree, "--ro-bind"))
-    if writable_worktree is None:
+        if not canonical_workspace:
+            mounts.append((readable_worktree, readable_worktree, "--ro-bind"))
+    if writable_worktree is None and not canonical_workspace:
         # A reading role's own paths beyond its worktree; a writing role's are checked below,
         # against the worktree and Git store it may write.
         for extra in extra_readable:
@@ -215,44 +243,30 @@ def prepare_control_sandbox(
             # Never consult the tank's writable .git to decide which host paths to mount.
             mounts.append((writable_worktree, writable_worktree, "--bind"))
             cwd = writable_worktree
-    if writable_worktree is not None and not isolated_worktree:
-        try:
-            common = Path(
-                subprocess.check_output(
-                    ["git", "-C", str(writable_worktree), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10,
-                ).strip()
-            ).resolve()
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError("worker worktree has no usable Git common directory") from exc
-        if not common.is_dir():
-            raise RuntimeError("worker Git common directory is unavailable")
+    build_worktree = readable_worktree if canonical_workspace else writable_worktree
+    if build_worktree is not None and not isolated_worktree:
+        common = _git_directory(build_worktree, "--git-common-dir")
         if local_only:
             assert bazel_cache_dir is not None
             expected = bazel_cache_dir.parent / "repo.git"
             if expected.is_symlink() or common != expected.resolve():
                 raise RuntimeError("a local-only fork must use its independent Git store")
-        mounts.append((writable_worktree, writable_worktree, "--bind"))
-        if git_store_readonly:
-            # A reviewer reads history and keeps its own index; it never moves a ref.
-            try:
-                private = Path(
-                    subprocess.check_output(
-                        ["git", "-C", str(writable_worktree), "rev-parse", "--absolute-git-dir"],
-                        text=True,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                    ).strip()
-                ).resolve()
-            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-                raise RuntimeError("critic worktree has no usable Git directory") from exc
-            if common.is_relative_to(writable_worktree) or private == common or not private.is_relative_to(common):
+        cwd = CANONICAL_WORKSPACE if canonical_workspace else build_worktree
+        mounts.append((build_worktree, cwd, "--ro-bind" if canonical_workspace else "--bind"))
+        if git_store_readonly or canonical_workspace:
+            private = _git_directory(build_worktree, "--absolute-git-dir")
+            if _overlap(common, build_worktree) or private == common or not private.is_relative_to(common):
                 raise RuntimeError("a read-only Git store needs a linked worktree")
+            if canonical_workspace:
+                gitfile = build_worktree / ".git"
+                # Relative or aliased Git paths would no longer resolve after relocation.
+                if gitfile.is_symlink() or gitfile.read_bytes().rstrip(b"\r\n") != b"gitdir: " + os.fsencode(private):
+                    raise ValueError("canonical workspace requires a stable absolute Git worktree pointer")
+            # The gitfile resolves the private directory at its original path. Git discovers
+            # the working tree from cwd, not from the private directory's gitdir backlink.
             mounts.append((common, common, "--ro-bind"))
-            mounts.append((private, private, "--bind"))
-        elif not common.is_relative_to(writable_worktree):
+            mounts.append((private, private, "--ro-bind" if canonical_workspace else "--bind"))
+        elif not common.is_relative_to(build_worktree):
             mounts.append((common, common, "--bind"))
         # A shared Bazel output root can reconnect to a host daemon outside this
         # mount namespace. Keep the server and its action cache activation-local.
@@ -260,42 +274,41 @@ def prepare_control_sandbox(
         # new activation. The previous activation's cache may be reclaimed as
         # soon as its runner stops; never mount that cache into the new Pi.
         assert bazel_cache_dir is not None
-        bazel_cache = bazel_cache_dir
+        bazel_cache = activation_cache_dir or bazel_cache_dir
         if bazel_cache.is_symlink():
             raise RuntimeError("worker Bazel cache must not be a symlink")
         bazel_cache = bazel_cache.resolve()
-        if bazel_cache.is_relative_to(writable_worktree) or bazel_cache.is_relative_to(common):
+        if bazel_cache.is_relative_to(build_worktree) or bazel_cache.is_relative_to(common):
             raise RuntimeError("worker Bazel cache must be outside the worktree and Git store")
         bazel_cache.mkdir(parents=True, mode=0o700, exist_ok=True)
         mounts.append((bazel_cache, home / ".cache/bazel", "--bind"))
         if cache_root is not None:
             for name, target, variable in (("dotslash", home / ".cache/dotslash", "DOTSLASH_CACHE"),):
                 shared = shared_tool_cache(cache_root, name)
-                if shared.is_relative_to(writable_worktree) or shared.is_relative_to(common):
+                if shared.is_relative_to(build_worktree) or shared.is_relative_to(common):
                     raise RuntimeError("shared tool caches must be outside the worktree and Git store")
                 mounts.append((shared, target, "--bind"))
                 cache_env[variable] = str(target)
         for path in (
             home / ".local",
-            *((home / ".gitconfig", home / ".config/git") if not local_only else ()),
-            *((common.parent.parent / "docs", common.parent.parent / "scratch") if not local_only else ()),
+            *((home / ".gitconfig", home / ".config/git") if not local_only and not canonical_workspace else ()),
+            *((common.parent.parent / "docs", common.parent.parent / "scratch") if not local_only and not canonical_workspace else ()),
         ):
             if path.exists() and not path.is_symlink():
                 mounts.append((path, path, "--ro-bind"))
         for extra in extra_readable:
             if (path := _extra_readable_source(extra)) is None:
                 continue
-            if path.is_relative_to(writable_worktree) or path.is_relative_to(common):
+            if path.is_relative_to(build_worktree) or path.is_relative_to(common):
                 raise RuntimeError("extra readable path overlaps the worktree or Git store")
             mounts.append((path, path, "--ro-bind"))
         if artifact_dir is None or artifact_dir.is_symlink():
             raise RuntimeError("worker activation artifact directory is unavailable")
         artifact_dir = artifact_dir.resolve()
-        if artifact_dir.is_relative_to(writable_worktree) or artifact_dir.is_relative_to(common):
+        if artifact_dir.is_relative_to(build_worktree) or artifact_dir.is_relative_to(common):
             raise RuntimeError("worker artifacts must be outside the worktree and Git store")
         artifact_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         mounts.append((artifact_dir, artifact_dir, "--bind"))
-        cwd = writable_worktree
         # libdrm follows sysfs links from DRM classes and device numbers to PCI devices.
         for name in ("/sys/class/drm", "/sys/dev/char", "/sys/devices", "/sys/bus/pci"):
             path = Path(name)
@@ -362,6 +375,21 @@ def prepare_control_sandbox(
         Path("/lib64"),
     }
     populated = covered - {Path("/tmp")}
+    if canonical_workspace:
+        assert readable_worktree is not None
+        # Reject aliases of the workspace and overlapping writable mounts of Git storage.
+        for source, target, kind in mounts:
+            if (source, target, kind) == (readable_worktree, cwd, "--ro-bind"):
+                continue
+            if (
+                _overlap(source, readable_worktree)
+                or _overlap(target, readable_worktree)
+                or _overlap(target, cwd)
+                or (kind == "--bind" and (_overlap(source, common) or _overlap(target, common)))
+            ):
+                raise ValueError("canonical workspace overlaps another sandbox mount")
+        if any(_overlap(readable_worktree, path) or _overlap(common, path) for path in populated):
+            raise ValueError("canonical workspace or Git store overlaps a system mount")
     for parent in sorted(parents, key=lambda path: (len(path.parts), str(path))):
         if parent not in covered and not any(parent.is_relative_to(root) for root in populated):
             args.extend(("--dir", str(parent)))
@@ -375,8 +403,8 @@ def prepare_control_sandbox(
     args.extend(("--setenv", "HOME", str(home), "--chdir", str(cwd), "--"))
     # An agent that builds finds Firestorm's guard as its bazel first, whatever process runs bazel.
     path = (
-        f"{extension / 'bin'}:{writable_worktree / 'bin'}:{home}/.local/bin:/usr/bin:/bin"
-        if writable_worktree is not None and not isolated_worktree
+        f"{extension / 'bin'}:{cwd / 'bin'}:{home}/.local/bin:/usr/bin:/bin"
+        if build_worktree is not None and not isolated_worktree
         else "/usr/bin:/bin"
     )
     env = {"PATH": path, "HOME": str(home), "LANG": os.environ.get("LANG", "C.UTF-8"), **cache_env}
@@ -384,8 +412,10 @@ def prepare_control_sandbox(
         env["XDG_RUNTIME_DIR"] = runtime_dir
     if isolated_worktree:
         env.update(PI_CODING_AGENT_DIR=str(tank_config), FIRESTORM_TANK_CONTEXT=str(session_dir / ROOM_CONTEXT_FILE))
-    if local_only:
+    if local_only or canonical_workspace:
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+    if canonical_workspace:
+        env["GIT_OPTIONAL_LOCKS"] = "0"
     if artifact_dir is not None:
         env["CL_SHOT_ARTIFACT_ROOT"] = str(artifact_dir)
     if ledger_home is not None:
@@ -406,9 +436,27 @@ def prepare_session_sandbox(
     ledger_home: Path | None = None,
     cache_root: Path | None = None,
     local_only: bool = False,
+    canonical_workspace: bool = False,
+    activation_cache_dir: Path | None = None,
 ) -> ControlSandbox:
     """Translate installed filesystem policy into the mounts for this session."""
     filesystem = profile.filesystem
+    if canonical_workspace:
+        if filesystem != "source_read_only":
+            raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
+        return prepare_control_sandbox(
+            session_dir,
+            executable,
+            readable_worktree=worktree,
+            bazel_cache_dir=bazel_cache_dir,
+            artifact_dir=artifact_dir,
+            extension_path=extension_path,
+            extra_readable=readable_paths,
+            cache_root=cache_root,
+            local_only=local_only,
+            canonical_workspace=True,
+            activation_cache_dir=activation_cache_dir,
+        )
     if filesystem in {"room_read_only", "room_writable"}:
         return prepare_control_sandbox(
             session_dir,

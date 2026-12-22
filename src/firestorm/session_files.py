@@ -4,7 +4,7 @@ The agent works in a directory its runner recorded when it started (runner_start
 runners); a relative path it names is relative to that. Only files under the session's own roots can be read: Pi's
 directory, its workspace while it still holds it, and the files kept beside its transcript (an activation's files
 directory, once there is one). Paths are resolved, symlinks and all, before that check, so neither "../" nor a link
-can reach past them.
+can reach past them. For a canonical mount, translate the guest path to the held host checkout before resolving it.
 
 A workspace can outlive the session's hold on it. A reusable review slot (a checkout's `slots/<n>`) is checked out
 afresh for the next review before that review's runner is seen, so a slot is read only while the driver's ledger
@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from firestorm import session_transcript
+from firestorm.runtime.paths import CANONICAL_WORKSPACE
 
 if TYPE_CHECKING:
     from firestorm.store import Store
@@ -71,12 +72,14 @@ def _reusable_slot(workspace: str) -> bool:
     return Path(workspace).parent.name == "slots"
 
 
-def session_roots(store: Store, session_id: str, holds: Holds | None = None) -> list[Path]:
-    """The session's working directory first (what relative paths are relative to), then its kept files."""
-    roots = []
+def _session_path(store: Store, session_id: str, named: Path, holds: Holds | None) -> tuple[Path, list[Path]]:
+    """Translate from the runner's namespace and return the host roots that may contain the path."""
     row = store.q.session_working_directory(session_id=session_id)
     workspace = row.cwd if row and isinstance(row.cwd, str) and row.cwd else None
     own = row.pi_cwd if row and isinstance(row.pi_cwd, str) and row.pi_cwd else workspace
+    canonical = own == str(CANONICAL_WORKSPACE) and own != workspace
+    if canonical:
+        own = workspace  # A guest cwd is never itself an authorized host root.
     session = store.console_session(session_id) or {}
     if workspace and (
         not (holds and holds(session_id, workspace))
@@ -87,21 +90,29 @@ def session_roots(store: Store, session_id: str, holds: Holds | None = None) -> 
         workspace = None
         if own and Path(own).resolve() == handed_on:
             own = None
-    roots.extend(Path(root) for root in dict.fromkeys(root for root in (own, workspace) if root))
+    if canonical and (not named.is_absolute() or named.is_relative_to(CANONICAL_WORKSPACE)):
+        if not workspace or not Path(workspace).is_dir():
+            raise FileRefused("this session has no workspace to read from")
+        root = Path(workspace).resolve()
+        relative = named.relative_to(CANONICAL_WORKSPACE) if named.is_absolute() else named
+        return root / relative, [root]
+
+    roots = [Path(root) for root in dict.fromkeys(root for root in (own, workspace) if root)]
     for slice_ in session_transcript.native_slices(store, [session_id])[-1:]:
         roots.append(Path(slice_.path).parent.parent / "files")
-    return [root.resolve() for root in roots if root.is_dir()]
+    roots = [root.resolve() for root in roots if root.is_dir()]
+    if not roots:
+        raise FileRefused("this session has no working directory to read from")
+    return (named if named.is_absolute() else roots[0] / named), roots
 
 
 def resolve(store: Store, session_id: str, path: str, holds: Holds | None = None) -> Path:
     """The file a path names, as the session's agent would have found it: refused unless under one of its roots."""
     if not isinstance(path, str) or not path or "\0" in path or len(path) > 4096:
         raise FileRefused("name a file by its path")
-    roots = session_roots(store, session_id, holds)
-    if not roots:
-        raise FileRefused("this session has no working directory to read from")
-    named = Path(path)
-    candidate = named if named.is_absolute() else roots[0] / named
+    # Linux treats multiple leading slashes like one, including in the guest.
+    named = Path("/" + path.lstrip("/") if path.startswith("/") else path)
+    candidate, roots = _session_path(store, session_id, named, holds)
     try:
         resolved = candidate.resolve(strict=True)
     except (OSError, RuntimeError) as exc:

@@ -40,6 +40,7 @@ from firestorm.runtime.runner_client import RunnerRejected, RunnerSuspended
 from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands, review_reactor
+from firestorm.watch import service as watch_service
 from firestorm.watch.audit import PULL_HOLD, pull_resource
 from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
@@ -5968,18 +5969,44 @@ def test_observations_keep_their_age_while_the_turn_is_unchanged(tmp_path: Path)
     assert store.status("w")["pulls"][0]["since"] == (NOW + timedelta(hours=4)).isoformat()
 
 
+@pytest.mark.parametrize("reclaim_fails", [False, True], ids=["read-only-build-output", "unreclaimable-cache"])
 def test_a_critic_runner_that_refuses_to_stop_while_it_finishes_its_turn_is_stopped_once_it_settles(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reclaim_fails: bool,
 ) -> None:
     rig = Rig(tmp_path, [pull(10)])
     rig.runners.refuse_until_settled = True
     activation_id = rig.tick()["sweep"]["dispatched"][0]
+    activation = rig.service.instance_root / "activations" / activation_id
+    cache = activation / "bazel-cache"
+    output = cache / "tree-artifact"
+    output.mkdir(parents=True)
+    (output / "result").write_text("build output")
+    output.chmod(0o555)
+
+    if reclaim_fails:
+        def fail(path):
+            assert path == cache and not rig.service.occupied_slots()
+            raise OSError("cache filesystem unavailable")
+
+        monkeypatch.setattr(watch_service, "remove_scratch_tree", fail)
+    session = activation / "pi-session"
+    session.mkdir(exist_ok=True)
+    saved = session / "retained.jsonl"
+    saved.write_text("transcript")
     rig.submit(activation_id)
     assert rig.tick(10)["collected"][0]["state"] == "posted"
     assert rig.runners.refused == [activation_id] and rig.runners.stopped == []
     assert "stopped" not in rig.tick(20)
+    assert (output / "result").is_file() and rig.service.occupied_slots()
     rig.runners.summaries[activation_id].update(agent_phase="settled", is_streaming=False)
     assert rig.tick(30)["stopped"] == [activation_id] and rig.runners.stopped == [activation_id]
+    assert not rig.service.occupied_slots()
+    assert not rig.dispatch.watches.q.held_resources(activation_id=activation_id).fetchall()
+    assert activation_id not in rig.service.unreleased
+    assert cache.exists() == reclaim_fails
+    if reclaim_fails:
+        output.chmod(0o755)  # Leave the deliberately uncollected fixture removable.
+    assert saved.read_text() == "transcript"
 
 
 def test_startup_archives_a_stranded_finished_session_at_the_recorded_end(tmp_path: Path) -> None:
