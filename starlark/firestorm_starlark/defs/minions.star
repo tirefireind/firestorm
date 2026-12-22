@@ -274,7 +274,7 @@ watchdog_minion = storm.rule(
         # What the auditor may do: report findings; also prune deadlocks; also re-drive a prime.
         "authority": attr.string(values = ["advise", "steer", "redrive"], default = "advise"),
     },
-    inputs = {"auditor": ["job", "dossier", "authority"]},
+    inputs = {"auditor": ["job", "dossier", "authority", "audit_operation_help"]},
     roles = {"watchdog": ["auditor"]},
     decisions = {
         "score": storm.graph_ref("@firestorm//defs:watchdog.star", "score"),
