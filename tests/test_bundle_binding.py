@@ -14,13 +14,14 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import jinja2
 import pytest
 from saved_fixture import build_saved_fixture, replay_saved_fixture
 from test_supervise import WORKING, Rig, _chat_journal, _opened, _saved_chat
 from watch_rig import NOW, TRUNK, pull, sha
 
 from firestorm import scoreboard
-from firestorm.bundles import editing, stormfile
+from firestorm.bundles import editing, prompt_fragments, stormfile
 from firestorm.bundles.actions import for_job
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.cli import main as bundle_main
@@ -28,6 +29,7 @@ from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.editing import revise_actor
 from firestorm.bundles.manifest import Bundle, BundleError, activate, build_stormfile, digest, install, read, write
 from firestorm.bundles.mirror import mirror, mirror_text, self_graph
+from firestorm.bundles.personas import default_actor_profile
 from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
@@ -182,6 +184,128 @@ def apply(
         environ=SECRETS,
         read_1password=lambda _: True,
     )
+
+
+def _repair_prompt_inputs(mode: str, *, populated: bool) -> dict:
+    head, base, fork = "a" * 40, "b" * 40, "c" * 40
+    return {
+        "repo": "o/r",
+        "span": 17,
+        "label": "//pkg:test",
+        "branch": "bot/repair-17",
+        "trusted_ref": "trunk",
+        "trusted_sha": base,
+        "judged_sha": fork,
+        "open_sha": fork,
+        "opened_at": "2026-12-18T09:00:00+00:00",
+        "opened_by": "ci",
+        "reason": "CI failure",
+        "absorbed": None,
+        "signal": None,
+        "midden_url": "https://midden/commits/17",
+        "ledger_path": "tools/tests.sinbin",
+        "item_url": "https://forge/o/r/src/branch/trunk/tools/tests.sinbin",
+        "goal": "Keep CI green.",
+        "brief": "Repair this test.",
+        "wip": "",
+        "attempts": [
+            {"kind": "attempt", "attempt": 1, "state": "failed", "pr": None, "detail": "Checkout failed"},
+            {"kind": "attempt", "attempt": 2, "state": "reported", "pr": 27, "detail": "Opened PR"},
+        ]
+        if populated
+        else [],
+        "skill": ".claude/skills/test-repair/SKILL.md",
+        "login": "bot",
+        "author_name": "Bot",
+        "author_email": "bot@example.org",
+        "push_url": "https://forge/o/r.git",
+        "hold_label": "wip",
+        "branch_sha": None,
+        "resumed": mode == "resume",
+        "follow_up": None
+        if mode == "initial"
+        else {
+            "pr": 27,
+            "url": "https://forge/o/r/pulls/27",
+            "title": "Repair //pkg:test",
+            "head_sha": head,
+            "base_sha": base,
+            "merge_base": fork,
+            "needs": ["brief", "conflict", "changes_requested", "ci_failing"] if populated else ["conflict"],
+            "rebase": {"detail": "One file conflicted."} if populated else None,
+            "ci_state": "failure" if populated else "pending",
+            "ci_contexts": [{"context": "ci/test", "status": "failure"}] if populated else [],
+            "reviews": [
+                {"user": "first", "state": "COMMENT", "commit_id": fork, "at_head": False, "body": "Earlier note."},
+                {
+                    "user": "second",
+                    "state": "REQUEST_CHANGES",
+                    "commit_id": head,
+                    "at_head": True,
+                    "body": "First line.\nSecond line.",
+                },
+            ]
+            if populated
+            else [],
+            **({"visible_hold": True} if populated else {}),
+        },
+    }
+
+
+def test_repair_prompt_bytes_on_current_and_pre_fragment_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exact stock actor layers from 490ce10b4, before they imported the shared fragment.
+    baseline = FIXTURE.parent / "repair_prompt_baseline"
+    shells = {name: (baseline / f"{name}.md.j2").read_text() for name in ("implementer", "isolated", "mender")}
+    jinja = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
+    historical = {name: jinja.from_string(source) for name, source in shells.items()}
+    snapshots = {
+        name: jinja.from_string(default_actor_profile("mender", f"prompts/{name}.md.j2").template_source)
+        for name in shells
+    }
+    cases = [
+        ("initial", False),
+        ("resume", False),
+        ("resume", True),
+        ("takeover", False),
+        ("takeover", True),
+    ]
+
+    rig = Rig(tmp_path)
+    project = tmp_path / "stormfile"
+    shutil.copytree(FIXTURE, project)
+    stormfile_path = project / "Stormfile"
+    current = build_stormfile(stormfile_path)
+    shutil.copytree(baseline, project / "prompts")
+    old = build_stormfile(stormfile_path)
+    key = old.manifest["prompt_fragments"].pop("repair_follow_up")
+    old.manifest["layers"].remove(key)
+    del old.layers[key]
+
+    # A host upgrade must not supply the shared macro text to either pin at render time.
+    installed = prompt_fragments.packaged_fragments()
+    monkeypatch.setattr(
+        prompt_fragments,
+        "packaged_fragments",
+        lambda: {**installed, "repair_follow_up": "Unexpected installed fragment."},
+    )
+    for bundle in (old, current):
+        install(bundle, tmp_path, environ=SECRETS, read_1password=lambda _: True)
+        _register_applied_jobs(rig.web, tmp_path)
+        for job, name in (("sv-netauth", "implementer"), ("cl-isolated", "isolated"), ("cl-mend", "mender")):
+            watch = rig.make(job)
+            watch.environ.update(SECRETS)
+            watch.midden = lambda *_: None  # Binding only; no source observations are read.
+            assert watch.refresh(NOW) is None
+            bound = watch.bound
+            assert bound.manifest_id == bundle.manifest_id
+            if bundle is old:
+                assert bound.template_sources["mender"] == shells[name]
+            for mode, populated in cases:
+                context = _repair_prompt_inputs(mode, populated=populated)
+                expected = historical[name].render(**context)
+                assert bound.render_prompt("mender", context) == expected, (name, mode, populated, bundle.manifest_id)
+                if bundle is current:
+                    assert snapshots[name].render(**context) == expected, (name, mode, populated)
 
 
 def test_a_prime_storm_is_the_template_invoked_as_itself(tmp_path: Path) -> None:
