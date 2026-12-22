@@ -502,6 +502,7 @@ def job_binding(
             ref = (holder["attr"].get(step) or {}).get("ref") if holder else None
             holder = found.targets.get(ref) if ref else None
         actor = holder["attr"].get(where[-1]) if holder else None
+        # Omitted optional actors stay unbound, even when the declaration has a path.
         if isinstance(actor, dict) and actor.get("kind") == "actor_bundle":
             bound[role] = {
                 **actor_settings(actor, found.bundle.layers),

@@ -837,6 +837,7 @@ class Mending:
             ),
             forge=self._forge_account(),
             role=self.role,
+            actor_binding="finisher" if "finisher" in self.service.bound.actors else None,
             prompt_prefix=self._implementation_instructions(context)
             + (
                 f"CI triage failed targets: {', '.join(triage.failed_targets[:8])}.\n\n"

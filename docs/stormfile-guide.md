@@ -129,6 +129,12 @@ engine = storm.param(
 - Inspect/edit via **Dynamic parameters** in job settings or `GET`/`PATCH`/`DELETE /api/jobs/{id}/params`. `PATCH` validates atomically (`{"values": {"review-slots": 5}, "reason": "..."}`, optional ISO-8601 `expires_at`); model overrides use `{"ref": "provider/model", "thinking": "high"}`.
 - Overrides persist in `state.sqlite3` per job and survive `trunk` reconciliation. If `trunk` tightens bounds, overrides are `clamped` (or marked `orphaned` if removed) without rewriting the saved override.
 
+## Actors for repairs and follow-ups
+
+A `mend_minion` uses its required `mender` for first drafts. Set `finisher` to use a different actor bundle for follow-ups on existing pull requests, including PR takeovers assigned by a `prime` via `minion_ref`. Both actor bundles use `role = "mender"` and receive the same prompt inputs. If `finisher` is omitted, follow-ups still use `mender`. Rebase conflicts use the rebase minion's separate `resolver` instead.
+
+To revise a target with both actors, pass the target and the actor's `attr` (`mender` or `finisher`) from the `firestorm_bundles` read result. Blank prompt sources are rejected before the applied bundle changes.
+
 ## Repo-scoped targets vs. global templates
 
 `prime`, `mend_minion`, `review_minion`, and `rebase_minion` accept an optional `repo` (`default = None`):

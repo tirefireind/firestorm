@@ -556,6 +556,7 @@ def watch_routes(
                     group_name=group_name,
                     target=body["target"],
                     note=str(body.get("note") or ""),
+                    attr=body.get("attr"),
                     template_source=body.get("template_source"),
                     model=body.get("model"),
                     tier=body.get("tier"),

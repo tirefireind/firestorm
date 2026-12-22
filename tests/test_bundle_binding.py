@@ -171,6 +171,7 @@ def apply(
     panel: bool = False,
     task_merge: str | None = None,
     landing_source: str | None = None,
+    finisher: str | None = None,
 ) -> None:
     """The Contact Light bundle applied to `instance`; with `implementer`, its tasks' prompt is the project's own;
     with `actions`, a library whose OWN actions its prime template declares."""
@@ -200,6 +201,21 @@ def apply(
     if implementer is not None:
         (project / "prompts").mkdir(exist_ok=True)
         (project / "prompts" / "implementer.md.j2").write_text(implementer)
+    if finisher is not None:
+        (project / "prompts" / "finisher.md.j2").write_text(finisher)
+        task_decl = 'cl_task_minion = mend_minion(\n    name = "cl-tasks",'
+        finisher_decl = """
+finisher = storm.actor(
+    name = "finisher",
+    role = "mender",
+    model = storm.model("openai/gpt-6.1-terra", thinking = "high", tier = "workhorse"),
+    template = storm.prompt("prompts/finisher.md.j2"),
+    skills = [storm.skill(REPO, "docs/finish.md")],
+)
+"""
+        stormfile.write_text(
+            stormfile.read_text().replace(task_decl, finisher_decl + task_decl + "\n    finisher = finisher,")
+        )
     if skills is not None:
         stormfile = project / "Stormfile"
         template = '    template = PromptRef("prompts/implementer.md.j2"),'
@@ -3116,6 +3132,49 @@ def test_a_live_storm_binds_its_agents_from_the_applied_bundle_and_its_revisions
     rig.tick(120)
     second = [launch for launch in rig.runners.launched if launch["role"] == "mender"][-1]
     assert rig.runners.prompts[second["activation_id"]].endswith("A revised implementer prompt.")
+
+
+def test_prime_takeover_uses_the_revised_finisher_bundle_but_fresh_work_does_not(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    head = rig.start()
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(5)
+    apply(tmp_path, tmp_path, implementer="First draft: {{ brief }}", finisher="Finish PR {{ follow_up.pr }}")
+    summary = editing.applied(tmp_path)["contact-light"]
+    assert {row["attr"] for row in summary["actors"] if row["target"] == "cl-tasks"} == {"mender", "finisher"}
+
+    revision = dict(group_name="contact-light", target="cl-tasks", note="Clarify the follow-up prompt.")
+    with pytest.raises(BundleError, match="name the one to revise with attr"):
+        revise_actor(tmp_path, **revision, template_source="Ambiguous prompt")
+    with pytest.raises(BundleError, match="has no actor_bundle attr"):
+        revise_actor(tmp_path, **revision, attr="resolver", template_source="Not an actor on cl-tasks")
+    with pytest.raises(BundleError, match="does not pass its finisher"):
+        revise_actor(tmp_path, **revision, attr="finisher", template_source="{{ not_a_mend_input }}")
+    assert editing.applied(tmp_path)["contact-light"]["manifest_id"] == summary["manifest_id"]
+    revised = revise_actor(tmp_path, **revision, attr="finisher", template_source="Revised finish PR {{ follow_up.pr }}")
+    for blank in ("", " \n\t"):
+        with pytest.raises(BundleError, match="finisher's template .* is blank"):
+            revise_actor(tmp_path, **revision, attr="finisher", template_source=blank)
+    assert editing.applied(tmp_path)["contact-light"]["manifest_id"] == revised.manifest_id
+
+    rig.ask(head, "spawn_task", title="Fresh change", brief="Initial implementation.", base=WORKING)
+    [draft] = rig.tick(10)["sweep"]["dispatched"]
+    assert rig.runners.launched[-1]["model_config"]["model"] == "gpt-6.1-sol"
+    assert rig.runners.prompts[draft].endswith("First draft: Initial implementation.")
+
+    repo = rig.service.config.repo
+    rig.forgejo.pulls[1401] = pull(
+        1401, head_ref="arrdem/existing-patch", base_ref=WORKING, head_repo=repo, base_repo=repo,
+    )
+    rig.forgejo.ci_states[sha(1401)] = "success"
+    rig.ask(head, "spawn_task", title="Finish", brief="Update the examples.", base=WORKING, pr=1401)
+    [follow_up] = rig.tick(20)["sweep"]["dispatched"]
+    launch = rig.runners.launched[-1]
+    settings = launch["model_config"]
+    assert (launch["role"], settings["model"], settings["thinking"]) == ("mender", "gpt-6.1-terra", "high")
+    assert launch["forge_file"].is_file()
+    assert launch["skill_paths"] == (Path("docs/finish.md"),)
+    assert rig.runners.prompts[follow_up].endswith("Revised finish PR 1401")
 
 
 @pytest.mark.parametrize("initially_open", [True, False])

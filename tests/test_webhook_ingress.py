@@ -257,6 +257,17 @@ def test_running_stormfile_declares_topology_without_inferring_ingress_authority
     assert doc[review]["unknown"] == "native review semantics unknown"
     assert any(slot["path"] == ["decisions", "turn"] and slot["graph"] for slot in doc[review]["slots"])
     if count > 1:
+        targets = {target["rule"]: target for group in bundle.iter_deployments() for target in group.targets}
+        tasks = targets["mend_minion"]
+        assert tasks["inputs"]["mender"] == tasks["inputs"]["finisher"]
+        assert targets["prime"]["roles"]["finisher"] == ["minion_ref", "finisher"]
+        mender, finisher = (tasks["attr"][key] for key in ("mender", "finisher"))
+        for actor, model in ((mender, "gpt-6.2-sol"), (finisher, "gpt-6.1-terra")):
+            settings = actor["model"]
+            assert (actor["role"], settings["provider"], settings["model"], settings["thinking"], settings["tier"]) == (
+                "mender", "openai", model, "high", "workhorse",
+            )
+        assert all(mender[key] == finisher[key] for key in ("template", "budget", "timeouts"))
         ingress = doc["forgejo-events"]
         assert ingress["triggers"][0]["source"]["kind"] == "ingress_webhook"
         assert "secret_ref" not in ingress["triggers"][0]["source"]

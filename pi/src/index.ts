@@ -746,6 +746,7 @@ export default function (pi: ExtensionAPI) {
 				action: { type: "string", enum: ["read", "revise_actor", "revise_capacity"] },
 				flowset: stringField("Stormfile group name, e.g. contact-light"),
 				target: stringField("Rule target or sv-<name> storm"),
+				attr: stringField("revise_actor: actor attribute from read (required for multi-actor targets)"),
 				note: stringField("Why this bundle revision was made"),
 				model: stringField("Model ref provider/model"),
 				tier: { type: "string", enum: ["classical", "fast", "workhorse", "apex"] },
