@@ -37,7 +37,7 @@ from firestorm.lookout import build_lookout
 from firestorm.mailbox_host import MailboxHost
 from firestorm.navigation import navigation
 from firestorm.projects import forge_of
-from firestorm.runtime.attachments import MAX_BATCH_BYTES, MAX_REQUEST_BYTES
+from firestorm.runtime.attachments import INLINE_TEXT_BYTES, MAX_BATCH_BYTES, MAX_REQUEST_BYTES
 from firestorm.runtime.boot_identity import write_birth_marker
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
@@ -864,13 +864,13 @@ def _batch(*sizes: int, start: int = 0) -> list[dict[str, str]]:
 def test_a_text_only_chat_is_refused_text_it_could_not_read_before_anything_is_queued(
     console, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Text over 512 KiB reaches the agent as a file to read, and a text-only chat has no tool to read one."""
+    """Text over INLINE_TEXT_BYTES reaches the agent as a file to read, and a text-only chat has no tool to read one."""
     app, runtime, _question = console
     runtime.store.add_project(path=str(_checkout(tmp_path / "text_only_repo", default="trunk")))
     monkeypatch.setattr(runtime.pi_models, "available", _async_value([{"provider": "openai", "model": "gpt-6.2-sol"}]))
     routes = {getattr(route, "path", None): getattr(route, "endpoint", None) for route in app.app.routes}
-    big, small = _batch(1 << 20), _batch(10 << 10, start=1)
-    unreadable = "text over 512 KiB is given to the agent as a file to read"
+    big, small = _batch(INLINE_TEXT_BYTES + 1), _batch(10 << 10, start=1)
+    unreadable = f"text over {INLINE_TEXT_BYTES >> 10} KiB is given to the agent as a file to read"
 
     def start(attachments: list[dict[str, str]]):
         body = {"task": "Summarize", "mode": TEXT_ONLY_MODE, "project": "arrdem/source", "attachments": attachments}

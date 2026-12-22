@@ -1324,13 +1324,12 @@ class RunnerHost:
             durable=True,
         )
 
-    def _attached_file_by_path(self, name: str, digest: str, data: bytes) -> str:
-        """A text attachment too large for the prompt: put where the agent can read it, and say where in the prompt.
+    def _keep_file(self, name: str, digest: str, data: bytes) -> Path:
+        """Keep an attachment beside the transcript, where the prompt that names it can always find it.
 
         Beside the transcript, not in this activation's artifacts: the prompt naming it outlives the activation (a
-        chat that wakes resumes it under a new one), and every sandbox policy mounts it (control_sandbox.py)."""
-        if not self._reads_files():
-            raise ValueError(UNREADABLE_TEXT_ERROR)
+        chat that wakes resumes it under a new one), every sandbox policy mounts it read-only (control_sandbox.py), and
+        a fork copies it. Named by content, so the same file sent twice is kept once."""
         folder = session_files(self.session_dir.resolve()) / "attachments"
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = folder / f"{digest[:12]}-{re.sub(r'[^A-Za-z0-9._-]', '_', name)[:120]}"
@@ -1339,10 +1338,36 @@ class RunnerHost:
             staging.write_bytes(data)
             os.chmod(staging, 0o600)
             os.replace(staging, path)
-        size = f"{len(data) / (1 << 20):.1f} MiB"
+        return path
+
+    def _attachment_block(self, name: str, digest: str, data: bytes, *, image: bool) -> str | None:
+        """How one attachment reads in the prompt: its path, and text small enough to include, included.
+
+        Every attachment is kept at a path the agent can open again (after compaction, or to hand to a tool). Text up
+        to INLINE_TEXT_BYTES is in the prompt too; larger text is only at its path. An image reaches the model inline
+        (Pi's images field), so its block only names where it is kept. A session with no tool to read a file gets no
+        paths: small text inline, images inline, and larger text refused."""
+        reads = self._reads_files()
+        if image:
+            if not reads:
+                return None
+            body = "Sent with this message as an image."
+        else:
+            text = decode_text(data)
+            if len(data) > INLINE_TEXT_BYTES:
+                if not reads:
+                    raise ValueError(UNREADABLE_TEXT_ERROR)
+                kib = len(data) / 1024
+                size = f"{kib / 1024:.1f} MiB" if kib >= 1024 else f"{kib:.1f} KiB"
+                body = f"Too large to include here ({size}): read it from its path with your tools."
+            elif not reads:
+                return f'<attached_file name="{escape(name)}">\n{text}{ATTACHED_FILE_END}'
+            else:
+                body = text
+        path = self._keep_file(name, digest, data)
         return (
             f'<attached_file name="{escape(name)}" path="{escape(str(path))}" bytes="{len(data)}">\n'
-            f"Too large to include here ({size}): read it from its path with your tools.{ATTACHED_FILE_END}"
+            f"{body}{ATTACHED_FILE_END}"
         )
 
     def _reads_files(self) -> bool:
@@ -1944,11 +1969,8 @@ class RunnerHost:
             if is_image:
                 image_total += len(data)
                 images.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime_type})
-            elif len(data) <= INLINE_TEXT_BYTES:
-                text_blocks.append(f'<attached_file name="{escape(name)}">\n{decode_text(data)}{ATTACHED_FILE_END}')
-            else:
-                decode_text(data)  # still text, and only text
-                text_blocks.append(self._attached_file_by_path(name, digest, data))
+            if (block := self._attachment_block(name, digest, data, image=is_image)) is not None:
+                text_blocks.append(block)
             reference = {
                 "id": artifact_id,
                 "name": name,
@@ -2062,11 +2084,13 @@ class RunnerHost:
             kind = "steer" if streaming else "prompt"
             fields: dict[str, Any] = {"message": message}
             if public_attachments:
-                if text_blocks:
-                    visible = message if message.strip() else ""
-                    expanded = "\n\n".join([visible or "Attached files:", *text_blocks])
+                if message.strip():
+                    visible = message
+                elif images and len(images) == len(public_attachments):
+                    visible = IMAGE_ONLY_PROMPT
                 else:
-                    visible = expanded = message if message.strip() else IMAGE_ONLY_PROMPT
+                    visible = ""
+                expanded = "\n\n".join([visible or "Attached files:", *text_blocks])
                 # The original files can differ from Pi's stored payload (e.g. resized images).
                 fields["message"] = prompt_with_attachment_refs(expanded, visible, public_attachments)
             if source == "notice":
