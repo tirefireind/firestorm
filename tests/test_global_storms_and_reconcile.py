@@ -24,7 +24,7 @@ from firestorm.bundles.cli import main as bundle_cli
 from firestorm.bundles.editing import revise_capacity
 from firestorm.bundles.manifest import Bundle, BundleError, build_stormfile, install, read
 from firestorm.bundles.personas import coordinator_actor_defaults
-from firestorm.bundles.reconcile import read_reconcile_state, reconcile_project_stormfile
+from firestorm.bundles.reconcile import _retire_standing_jobs, read_reconcile_state, reconcile_project_stormfile
 from firestorm.driver.main import _register_applied_jobs
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.agent import session_allows
@@ -633,6 +633,52 @@ def test_retirement_only_removes_the_previous_publishers_jobs_and_pointers(
         assert store.job("acme-review")["state"] == "running"
         # Retirement only removes the pointers; a live reader can still use its pinned bundle.
         assert read(instance / "bundles" / revised.manifest_id.removeprefix("sha256:")).manifest_id == revised.manifest_id
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize("live_matches", [False, True])
+def test_retirement_resolves_the_prior_pin_bundle_wide_but_surviving_pointers_locally(
+    tmp_path: Path, live_matches: bool
+) -> None:
+    forge = "https://git.example.com"
+    job_id = "shared-review"
+
+    def deployment(name: str, repo: str, *, standing: bool = True, declared: bool = False) -> dict:
+        target = {"name": job_id, "attr": {"repo": {"forge": f"{forge}/", "repo": repo}}}
+        if declared:
+            target["declared_scope"] = [forge, "acme/bound"]
+        trigger = {"target": job_id, "source": {"kind": "forgejo_pulls"}}
+        return {"name": name, "flows": [target], "triggers": [trigger] if standing else []}
+
+    # The last declaration in the historical pin supplies the scope even though only
+    # the first deployment has a standing trigger. Build rejects these duplicates today.
+    prior = Bundle(
+        {
+            "layers": [],
+            "secrets": [],
+            "flowsets": [
+                deployment("old", "acme/other"),
+                deployment("old-sibling", "acme/other", standing=False, declared=True),
+            ],
+        }
+    )
+    install(prior, tmp_path, environ={}, publish_deployments=set())
+    live_repo, sibling_repo = ("acme/bound", "acme/other") if live_matches else ("acme/other", "acme/bound")
+    surviving = Bundle(
+        {
+            "layers": [],
+            "secrets": [],
+            "flowsets": [deployment("live", live_repo), deployment("not-published", sibling_repo)],
+        }
+    )
+    install(surviving, tmp_path, environ={}, publish_deployments={"live"})
+    store = Store(tmp_path / "state.sqlite3")
+    try:
+        add_job(store, job_id, "Shared review", "forgejo:acme/bound", project="acme/bound", forge=forge)
+        store.set_job_state(job_id, "running")
+        _retire_standing_jobs(store, tmp_path, {job_id}, previous_pin=prior.manifest_id)
+        assert store.job(job_id)["state"] == ("running" if live_matches else "stopped")
     finally:
         store.db.close()
 
