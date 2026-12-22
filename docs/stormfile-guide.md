@@ -26,7 +26,7 @@ Set the project's **Stormfile path** to `.firestorm`:
 
 - Firestorm discovers top-level `*.star` files in filename order plus `Stormfile` if present, skipping `_*.star` and subdirectories.
 - Load local helpers explicitly (e.g. `load(".firestorm/defs/helper.star", "symbol")`) and Firestorm's packaged rules with `@firestorm//defs:<file>`.
-- Each entrypoint calls `storm.apply([...])` once; all entrypoints merge into one bundle. Flowset and target names cannot collide across files.
+- Each entrypoint calls `storm.apply([...])` once; all entrypoints merge into one bundle. Deployment and target names cannot collide across files.
 - If compilation fails, reconciliation keeps the previously applied bundle active. A missing directory or one with no entrypoints reconciles to zero storms. Keep entrypoints out of Git `export-ignore`.
 - Single-file paths (e.g. `Stormfile` or `.firestorm/review.star`) evaluate only that file; an empty path disables discovery.
 
@@ -71,9 +71,9 @@ critic = storm.actor(
 review = review_minion(name = "widget-review", repo = REPO, critic = critic, identity = REVIEWER, mounts = [DOCS])
 
 storm.apply([
-    storm.flowset(
+    storm.deployment(
         name = "widget",
-        flows = [review],
+        targets = [review],
         triggers = [
             storm.trigger(
                 target = review,
@@ -90,7 +90,7 @@ storm.apply([
 Evaluating a `Stormfile` performs zero side effects, opens no network connections, and resolves no secrets:
 
 1. **Check / build (`firestorm-bundle check|build`):** Evaluates Starlark in a deterministic sandbox, validates `attr.*` schemas, embeds `storm.prompt(...)` templates by SHA-256 digest while statically checking Jinja2 variables against declared `inputs`, and stores secrets (`storm.env_secret`, `storm.onepassword`) strictly as symbolic descriptors.
-2. **Apply (`firestorm-bundle apply`):** Resolves host secrets before writing `<instance>/bundles/<digest>` and advancing `<instance>/bundles/active/<flowset>.json`. Running activations keep the settings they launched with.
+2. **Apply (`firestorm-bundle apply`):** Resolves host secrets before writing `<instance>/bundles/<digest>` and advancing `<instance>/bundles/active/<deployment-name>.json`. Running activations keep the settings they launched with.
 
 ```sh
 bazel run //projects/firestorm:firestorm-bundle -- check "$PWD/.firestorm"
