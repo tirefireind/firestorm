@@ -40,9 +40,9 @@ review = review_minion(
 )
 
 storm.apply([
-    storm.flowset(
+    storm.deployment(
         name = "widget",
-        flows = [review],
+        targets = [review],
         triggers = [
             storm.trigger(
                 target = review,

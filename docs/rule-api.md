@@ -26,8 +26,10 @@ Reference for Firestorm's Starlark constructors, built-in rules, and declarative
 | `storm.timer` | `(every)` | Poll trigger firing at `duration.*` intervals. |
 | `storm.webhook` | `(repo, events)` | Forgejo webhook trigger matching `events`. |
 | `storm.view` | `(name, source, every, doc = "")` | Periodic read-only source projection (e.g. `chit_frontier`). |
-| `storm.flowset` | `(name, flows, triggers = [], views = [], pipeline = [])` | Group targets, triggers, and views; run `pipeline` transforms across targets. |
-| `storm.apply` | `(flowsets)` | Terminal declaration (called once per entrypoint; forbidden in `load()`ed libraries). |
+| `storm.deployment` | `(name, targets, triggers = [], views = [], pipeline = [])` | Group targets, triggers, and views; run `pipeline` transforms on each target in order before validating target names and references. |
+| `storm.apply` | `([deployment, ...])` | Terminal declaration (called once per entrypoint; forbidden in `load()`ed libraries). |
+
+`storm.flowset(name, flows = ...)` and the unqualified `flowset(...)` are deprecated aliases. They still accept the same `triggers`, `views`, and `pipeline` arguments. The `flowsets` keyword is deprecated for both `storm.apply(flowsets = ...)` and `apply(flowsets = ...)`; both forms remain supported. Pass the list positionally in new code. These are authoring changes only: serialized bundles still use `flowsets` and `flows`, and existing pins replay their saved sources.
 
 ## `duration.*`, `source.*`, and `attr.*`
 

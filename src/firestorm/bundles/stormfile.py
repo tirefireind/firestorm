@@ -295,6 +295,8 @@ def _namespaces(prelude: str) -> str:
         if "def _provider(" in prelude
         else ""
     )
+    # Saved preludes that predate this constructor keep their original namespace.
+    deployment = "deployment = _deployment, " if "def _deployment(" in prelude else ""
     if "def _rule(" not in prelude:
         policy = (
             "machine = _machine, machine_ref = MachineRef, rule = flow_rule, action = action, function = FunctionRef, "
@@ -312,7 +314,7 @@ def _namespaces(prelude: str) -> str:
         "actor = actor_bundle, record = _record, wrap = _wrap, "
         f"{graph}{policy}trigger = trigger, "
         "timer = timer, webhook = webhook, view = view, "
-        "flowset = flowset, apply = apply, env_secret = env_secret, onepassword = onepassword)\n"
+        f"{deployment}flowset = flowset, apply = apply, env_secret = env_secret, onepassword = onepassword)\n"
     )
 
 
@@ -488,7 +490,7 @@ def _evaluate_entry(
     module = make_module(apply)
     sl.eval(module, sl.parse(entry.name, text, dialect=STARLARK_DIALECT), STARLARK_GLOBALS, loader)
     if not applied:
-        raise StormfileError(f"{entry.name} applies nothing: end it with apply([flowset(...)])")
+        raise StormfileError(f"{entry.name} applies nothing: end it with storm.apply([storm.deployment(...)])")
     for deployment in applied[0]:
         check_references(deployment, loader)
     return applied[0], selected, module

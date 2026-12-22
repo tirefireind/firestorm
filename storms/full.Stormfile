@@ -144,9 +144,9 @@ coordinator = prime(
 forgejo_events = forgejo_receiver(name = "forgejo-events", repo = REPO, watch = "widget-review")
 
 storm.apply([
-    storm.flowset(
+    storm.deployment(
         name = "widget",
-        flows = [review, rebase, tasks, watchdog, coordinator, forgejo_events],
+        targets = [review, rebase, tasks, watchdog, coordinator, forgejo_events],
         triggers = [
             storm.trigger(
                 target = forgejo_events,
