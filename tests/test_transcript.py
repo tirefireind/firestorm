@@ -198,3 +198,12 @@ def test_user_projection_strips_delivery_wrapper_and_image_bytes_only_from_view(
     assert raw["message"]["content"][1]["data"] == image
     ordinary = '<attached_file name="literal.txt">\nquoted example\n</attached_file>'
     assert adapter.project(_message("user", None, ordinary, "user"))["message"]["content"] == ordinary
+    # A wrapper that says where its file is kept is still a wrapper.
+    kept = (
+        'Read these\n\n<attached_file name="notes.md" path="/x/files/attachments/0123456789ab-notes.md" bytes="5">'
+        "\nnotes\n</attached_file>\n<!-- firestorm-delivery: 1234567890abcdef1234567890abcdef -->"
+    )
+    projected = adapter.project(_message("user", None, [{"type": "text", "text": kept}], "user"))
+    assert projected["message"]["content"] == [{"type": "text", "text": "Read these"}]
+    assert projected["attachments"] == [{"name": "notes.md"}]
+    assert adapter.project(_message("user", None, ordinary, "user"))["message"]["content"] == ordinary

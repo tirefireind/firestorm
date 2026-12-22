@@ -22,16 +22,17 @@ MAX_TEXT_BYTES = MAX_ATTACHMENT_BYTES
 MAX_BATCH_BYTES = 16 << 20
 MAX_REQUEST_BYTES = 24 << 20
 MAX_IMAGE_TOTAL_BYTES = MAX_BATCH_BYTES  # sent to Pi inline, base64: its RPC line is sized for them (pi_rpc.py)
-# Text up to this size goes into the prompt itself. A larger file would swamp the model's context: it is put where the
-# agent can read it with its tools, and the prompt says where.
-INLINE_TEXT_BYTES = 512 << 10
+# Text up to this size goes into the prompt itself, as well as being kept at a path the prompt names. A larger file
+# would swamp the model's context: it is only kept, and the agent reads it from its path with its tools. Tunable, but
+# keep it small: a 32 KiB file is already some 8K tokens of every later turn's context.
+INLINE_TEXT_BYTES = 32 << 10
 IMAGE_ONLY_PROMPT = "See attached images."
 IMAGE_SIZE_ERROR = "images must be non-empty and at most 16 MiB each and together"
 TEXT_SIZE_ERROR = "text attachments must be at most 16 MiB each"
 BATCH_SIZE_ERROR = "one message's attachments must be at most 16 MiB together"
 UNREADABLE_TEXT_ERROR = (
-    "text over 512 KiB is given to the agent as a file to read, and this session has no tools to read one:"
-    " attach at most 512 KiB of text here"
+    f"text over {INLINE_TEXT_BYTES >> 10} KiB is given to the agent as a file to read, and this session has no tools"
+    f" to read one: attach at most {INLINE_TEXT_BYTES >> 10} KiB of text here"
 )
 # Control characters other than ordinary text whitespace (tab, newline, carriage return, form feed), and C1 controls.
 _BINARY = re.compile("[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")

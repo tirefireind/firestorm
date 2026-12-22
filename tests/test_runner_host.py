@@ -32,7 +32,7 @@ from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime import activation as activation_module
 from firestorm.runtime import control_sandbox, runner_main
 from firestorm.runtime.activation import ActivationManager
-from firestorm.runtime.attachments import decode_text
+from firestorm.runtime.attachments import INLINE_TEXT_BYTES, decode_text
 from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal, runner_journal_path
@@ -2249,12 +2249,22 @@ def test_web_runtime_restart_reconnects_to_live_runner_without_duplicate_prompt(
             result = await runtime.message("buer-001", message, "web-runner-command", uploads)
             assert result["status"] == "accepted"
             (fields,) = sent
+            # Every file is kept beside the transcript and named by path; small text is in the prompt as well.
+            kept = (activation_root / "files" / "attachments").resolve()
             if include_text:
                 prefix = message or "Attached files:"
+                notes_path = kept / f"{hashlib.sha256(notes.encode()).hexdigest()[:12]}-draft__notes_.md"
                 assert fields["message"].startswith(
-                    f'{prefix}\n\n<attached_file name="draft &quot;notes&quot;.md">\n{notes}\n</attached_file>'
+                    f'{prefix}\n\n<attached_file name="draft &quot;notes&quot;.md" path="{notes_path}"'
+                    f' bytes="{len(notes.encode())}">\n{notes}\n</attached_file>'
                 )
+                assert notes_path.read_text() == notes
             if include_image:
+                image_path = kept / f"{hashlib.sha256(image_data).hexdigest()[:12]}-proof.png"
+                block = f'<attached_file name="proof.png" path="{image_path}" bytes="{len(image_data)}">\n'
+                assert f"{block}Sent with this message as an image.\n</attached_file>" in fields["message"]
+                assert fields["message"].startswith(message or ("See attached images." if not include_text else ""))
+                assert image_path.read_bytes() == image_data
                 assert fields["images"] == [{"type": "image", "data": uploads[-1]["data"], "mimeType": "image/png"}]
             else:
                 assert "images" not in fields
@@ -3088,8 +3098,11 @@ def test_an_aborted_settlement_leaves_held_sends_held(tmp_path: Path) -> None:
     assert held == [["send-a", "send-b"], ["send-b"], []], "the settlement journals nothing; Pi's own update does"
 
 
-def test_a_text_attachment_too_large_for_the_prompt_is_read_from_its_path(tmp_path: Path) -> None:
-    """Text past INLINE_TEXT_BYTES would swamp the model's context: the agent gets its path, beside the transcript."""
+def test_every_attachment_is_kept_at_a_path_and_only_small_text_is_also_in_the_prompt(tmp_path: Path) -> None:
+    """Each file is kept beside the transcript and its path named; text up to INLINE_TEXT_BYTES is in the prompt too.
+
+    Larger text would swamp the model's context, so it is only at its path. A session with no tool to read a file is
+    given no paths: small text inline, images only as images, and larger text refused."""
 
     def host(activation_id: str, *extra_args: str) -> RunnerHost:
         return RunnerHost(
@@ -3103,21 +3116,92 @@ def test_a_text_attachment_too_large_for_the_prompt_is_read_from_its_path(tmp_pa
             extra_args=extra_args,
         )
 
-    data = b"line of a long log\n" * ((2 << 20) // 19)
-    digest = hashlib.sha256(data).hexdigest()
-    block = host("activation-large-text")._attached_file_by_path('ci "full".log', digest, data)
-    path = tmp_path.resolve() / "activations" / "root-1" / "files" / "attachments" / f"{digest[:12]}-ci__full_.log"
-    assert path.read_bytes() == data, "the file, whole, where every sandbox policy mounts it"
-    assert block == (
-        f'<attached_file name="ci &quot;full&quot;.log" path="{path}" bytes="{len(data)}">\n'
+    kept = tmp_path.resolve() / "activations" / "root-1" / "files" / "attachments"
+
+    def block(name: str, data: bytes, *, image: bool = False, on: RunnerHost | None = None) -> str | None:
+        return (on or host("activation-1"))._attachment_block(name, hashlib.sha256(data).hexdigest(), data, image=image)
+
+    def path(name: str, data: bytes) -> Path:
+        return kept / f"{hashlib.sha256(data).hexdigest()[:12]}-{name}"
+
+    small = b"x" * INLINE_TEXT_BYTES
+    assert block("notes.md", small) == (
+        f'<attached_file name="notes.md" path="{path("notes.md", small)}" bytes="{len(small)}">\n'
+        f"{small.decode()}\n</attached_file>"
+    )
+    assert path("notes.md", small).read_bytes() == small
+
+    large = b"line of a long log\n" * ((2 << 20) // 19)
+    expected = (
+        f'<attached_file name="ci &quot;full&quot;.log" path="{path("ci__full_.log", large)}" bytes="{len(large)}">\n'
         "Too large to include here (2.0 MiB): read it from its path with your tools.\n</attached_file>"
     )
+    assert block('ci "full".log', large) == expected
+    assert path("ci__full_.log", large).read_bytes() == large, "the file, whole, where every sandbox policy mounts it"
+    over = small + b"x"
+    assert f'bytes="{len(over)}">\nToo large to include here' in block("over.txt", over)
+
+    image = b"\x89PNG\r\n\x1a\nproof"
+    assert block("proof.png", image, image=True) == (
+        f'<attached_file name="proof.png" path="{path("proof.png", image)}" bytes="{len(image)}">\n'
+        "Sent with this message as an image.\n</attached_file>"
+    )
+    assert path("proof.png", image).read_bytes() == image
+
     # A chat that wakes resumes the transcript under a new activation: the path its prompt names is the same.
-    assert host("activation-woken")._attached_file_by_path('ci "full".log', digest, data) == block
-    assert host("narrowed", "--tools", "read,edit")._attached_file_by_path('ci "full".log', digest, data) == block
+    assert block('ci "full".log', large, on=host("activation-woken")) == expected
+    assert block('ci "full".log', large, on=host("narrowed", "--tools", "read,edit")) == expected
     for unread in (("--no-tools", "--no-context-files"), ("--tools", "firestorm_notify")):
+        text_only = host("text-only", *unread)
+        assert block("notes.md", small, on=text_only) == (
+            f'<attached_file name="notes.md">\n{small.decode()}\n</attached_file>'
+        )
+        assert block("proof.png", image, image=True, on=text_only) is None
         with pytest.raises(ValueError, match="no tools to read one"):
-            host("text-only", *unread)._attached_file_by_path('ci "full".log', digest, data)
+            block("over.txt", over, on=text_only)
+
+
+def test_text_up_to_32_kib_reaches_the_agent_in_its_prompt_and_larger_text_only_by_path(tmp_path: Path) -> None:
+    """The cutoff as an agent meets it, in fixed sizes: what Pi is sent, and what the path it names holds."""
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    # Distinct lines, so a file cut short, or any part of it left in the prompt, shows.
+    text = "".join(f"log line {n:06}\n" for n in range(4096))
+    sent: list[dict] = []
+
+    async def command(kind: str, **fields) -> dict:
+        sent.append({"kind": kind, **fields})
+        return {"success": True}
+
+    async def deliver(size: int) -> tuple[bytes, str]:
+        data = text.encode()[:size]
+        assert len(data) == size
+        artifact = f"{hashlib.sha256(data).hexdigest()}.log"
+        (artifacts / artifact).write_bytes(data)
+        host = RunnerHost(
+            activation_id=f"cutoff-{size}",
+            cwd=tmp_path,
+            session_dir=tmp_path / "activations" / "root-1" / "pi-session",
+            artifact_root=artifacts,
+            journal_path=tmp_path / str(size) / "events.jsonl",
+            control_socket=tmp_path / str(size) / "control.sock",
+            events_socket=tmp_path / str(size) / "events.sock",
+            executable=str(FAKE_PI),
+        )
+        host.rpc = SimpleNamespace(command=command, process=SimpleNamespace(returncode=None))
+        host._phase = "running"
+        reference = {"id": artifact, "name": "ci.log", "mime_type": "text/plain"}
+        await host.send_message({"command_id": "send", "message": "Read this", "attachments": [reference]})
+        prompt = next(fields for fields in reversed(sent) if fields["kind"] == "prompt")
+        return data, prompt["message"]
+
+    data, prompt = asyncio.run(deliver(32 * 1024))
+    assert data.decode() in prompt, "32 KiB is in the prompt, whole"
+    data, prompt = asyncio.run(deliver(32 * 1024 + 1))
+    assert "log line" not in prompt, "one byte more, and none of it is"
+    assert "Too large to include here (32.0 KiB)" in prompt
+    named = re.search(r'<attached_file name="ci.log" path="([^"]+)" bytes="32769">', prompt)
+    assert named and Path(named[1]).read_bytes() == data, "the path it gives holds the whole file"
 
 
 def test_text_attachments_up_to_16_mib_are_checked_quickly() -> None:
