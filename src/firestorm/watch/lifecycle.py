@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import shutil
 import stat
 import tempfile
@@ -36,11 +37,21 @@ def _safe_id(value: str) -> str:
     return value
 
 
-def _trash_tree(path: Path) -> None:
-    def writable(function: Any, name: str, _exc: BaseException) -> None:
-        parent = Path(name).parent
-        parent.chmod(parent.stat().st_mode | stat.S_IRWXU)
-        function(name)
+def remove_scratch_tree(path: Path) -> None:
+    """Remove disposable output, including Bazel's read-only directories."""
+    def writable(function: Any, name: str, exc: BaseException) -> None:
+        entry = Path(name)
+        parent = entry.parent
+        if not isinstance(exc, PermissionError) or function not in (os.unlink, os.rmdir) or not parent.is_relative_to(path):
+            raise exc
+        # Permission to unlink is on the containing directory. Do not chmod files
+        # (which may be hard-linked) or anything outside the scratch tree.
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, os.fstat(fd).st_mode | stat.S_IWUSR)
+            function(entry.name, dir_fd=fd)
+        finally:
+            os.close(fd)
 
     shutil.rmtree(path, onexc=writable)
 
@@ -146,7 +157,7 @@ async def collect_worktrees(
             log.warning("worktree GC for %s will retry: %s", job_id, exc)
     for trash in trash_root.glob("terminal-*"):
         try:
-            await asyncio.to_thread(_trash_tree, trash)
+            await asyncio.to_thread(remove_scratch_tree, trash)
         except OSError as exc:
             log.warning("could not empty worktree GC trash %s: %s", trash, exc)
     return collected
