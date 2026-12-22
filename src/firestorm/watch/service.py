@@ -477,7 +477,7 @@ class WatchService:
             job_binding(
                 self.instance_root,
                 self.job_id,
-                (*config.roles, "resolver", EFFICACY_AUDIT.session_class),
+                (*config.roles, "finisher", "resolver", EFFICACY_AUDIT.session_class),
                 title=job.get("title"),
                 minions=config.minions if invoke_binding else None,
                 interactive=config.interactive,
@@ -1290,6 +1290,7 @@ class WatchService:
         role: str | None = None,
         unsandboxed: bool = False,
         actor_override: dict[str, Any] | None = None,
+        actor_binding: str | None = None,
         model_override: dict[str, str] | None = None,
         compact_at_tokens: int | None = None,
         attachments: list[dict[str, Any]] | None = None,
@@ -1319,6 +1320,10 @@ class WatchService:
         coordination = _CoordinationContext(config, detached=bool(self.conversation))
         role = role or config.role
         profile = profile_for(role)
+        # A different actor bundle can run with the same session permissions and lifecycle.
+        if actor_binding is not None and actor_override is not None:
+            raise ValueError("choose a bound actor or an actor override, not both")
+        actor_key = role if actor_binding is None else actor_binding
         # Persisted forks must not inspect or inherit the project scratch/readable mounts.
         local_only = bool(self.web_store.fork_metadata(config.id))
         text_only = config.text_only
@@ -1343,9 +1348,9 @@ class WatchService:
         prompt = ""
         if not start_idle:
             prompt = prompt_prefix + (
-                prompt_override if prompt_override is not None else bound.render_prompt(role, context)
+                prompt_override if prompt_override is not None else bound.render_prompt(actor_key, context)
             )
-        actor = actor_override if actor_override is not None else bound.actors[role]
+        actor = actor_override if actor_override is not None else bound.actors[actor_key]
         if profile.default_elapsed_seconds is not None and "max_elapsed_seconds" not in actor["budget"]:
             actor = {**actor, "budget": {**actor["budget"], "max_elapsed_seconds": profile.default_elapsed_seconds}}
         if model_override is not None:
@@ -1357,14 +1362,14 @@ class WatchService:
                 "budget": {key: limit for key, limit in actor["budget"].items() if key != "max_elapsed_seconds"},
             }
         if skill_paths is None and profile.allows("explicit_skills"):
-            skill_paths = bound.skills.get(role)
+            skill_paths = bound.skills.get(actor_key)
         # Recorded before launch, with exactly what it is launched with: a crash from here
         # on leaves a case the next tick collects.
         # Launches without a saved profile run on overrides and record revision zero.
         packet_actor = {"manifest_id": bound.manifest_id, **actor} if bound.manifest_id else actor
         record(
             graph_revision=bound.graph_revision,
-            actor_profile_revision=bound.actor_profile_revisions.get(role, 0),
+            actor_profile_revision=bound.actor_profile_revisions.get(actor_key, 0),
             actor=packet_actor,
             prompt=prompt,
         )

@@ -776,6 +776,7 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
         expected_manifest_id: str | None = None,
         max_open: int | None = None,
         allocation: dict[str, int] | None = None,
+        attr: str | None = None,
     ) -> dict[str, Any]:
         """Revise an applied bundle's actor parameters/prompt/model tier or capacity and trigger a sweep."""
         revised = (
@@ -795,6 +796,7 @@ def build_control_server(runtime: Any, *, repository: str) -> FastMCP:
                 group_name=flowset,
                 target=target,
                 note=note,
+                attr=attr,
                 template_source=template_source,
                 model=model,
                 thinking=thinking,

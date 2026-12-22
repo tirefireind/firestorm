@@ -345,7 +345,10 @@ class Records:
 
 
 class TaskItems:
-    """A supervisor's open tasks, as the items the mending machinery works through."""
+    """A supervisor's open tasks, as the items the mending machinery works through.
+
+    Tasks with an existing PR enter Mend's follow-up path, including its actor selection.
+    """
 
     def __init__(self, owner: "Supervising") -> None:
         self.owner = owner
@@ -2676,7 +2679,7 @@ class Supervising:
             )
             self.searches.converted(task, payload["base"], payload["brief"], payload["title"])
             if handed is not None:
-                return f"task {task} takes over #{handed}; an implementer starts on it when a slot is free"
+                return f"task {task} takes over #{handed}; a finisher starts on it when a slot is free"
             return f"task {task} is queued against {payload['base']}; an implementer starts on it when a slot is free"
         if action == "stop_task":
             working = self._worked_pull(payload["task"])

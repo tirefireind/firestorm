@@ -35,6 +35,7 @@ REVIEWER = storm.identity(
 # 2. Actors: a prompt, a model and limits for each role.
 
 workhorse = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse")
+mender_model = storm.model("openai/gpt-6.1-terra", thinking = "high", tier = "workhorse")
 
 critic = storm.actor(
     name = "critic",
@@ -50,6 +51,14 @@ implementer = storm.actor(
     name = "implementer",
     role = "mender",
     model = workhorse,
+    template = storm.prompt("prompts/implementer.md.j2"),
+    budget = storm.budget(elapsed = duration.hours(4)),
+    timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
+)
+finisher = storm.actor(
+    name = "finisher",
+    role = "mender",
+    model = mender_model,
     template = storm.prompt("prompts/implementer.md.j2"),
     budget = storm.budget(elapsed = duration.hours(4)),
     timeouts = {"default": duration.minutes(30), "bash": duration.hours(1)},
@@ -96,6 +105,7 @@ tasks = mend_minion(
     name = "widget-tasks",
     repo = REPO,
     mender = implementer,
+    finisher = finisher,
     identity = AUTHOR,
     review_ref = review,
     rebase_ref = rebase,

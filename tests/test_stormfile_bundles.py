@@ -435,8 +435,12 @@ def test_the_contact_light_stormfile_builds_to_its_flows_as_data() -> None:
         "auto",
     )
     assert flows["cl-mend"]["attr"]["rebase_ref"] is None
-    assert flows["cl-rebase"]["attr"]["resolver"]["model"]["model"] == "gpt-6.2-sol"
-    assert flows["cl-rebase"]["attr"]["resolver"]["model"]["tier"] == "fast"
+    assert tasks["finisher"] is None
+    assert flows["cl-tasks"]["inputs"]["finisher"] == flows["cl-tasks"]["inputs"]["mender"]
+    resolver = flows["cl-rebase"]["attr"]["resolver"]["model"]
+    assert (resolver["provider"], resolver["model"], resolver["thinking"], resolver["tier"]) == (
+        "openai", "gpt-6.1-terra", "high", "fast",
+    )
     assert flows["cl-prime"]["attr"]["head"]["model"]["tier"] == "apex"
     assert flows["cl-review"]["attr"]["critic"]["model"]["tier"] == "workhorse"
     # A prime's allocation names its own bucket for primes under it.
@@ -887,6 +891,14 @@ def test_stormfile_cannot_name_the_landing_credential(tmp_path: Path) -> None:
         'template = PromptRef("prompts/critic.md.j2"), env = {"RENAMED": env_secret("FIRESTORM_LANDING_TOKEN")}',
     )
     assert "landing credential cannot be referenced" in check(_project(tmp_path, source))[0]
+
+
+@pytest.mark.parametrize("text", ["", " \n\t"])
+def test_blank_actor_prompt_fails_the_check(tmp_path: Path, text: str) -> None:
+    stormfile = _project(tmp_path, REVIEW_ONLY.format(extra=""))
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "critic.md.j2").write_text(text)
+    assert check(stormfile) == ["review: critic's template prompts/critic.md.j2 is blank"]
 
 
 def test_a_prompt_using_what_its_rule_does_not_pass_fails_the_check(tmp_path: Path) -> None:

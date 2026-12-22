@@ -106,6 +106,8 @@ def _revise(
     change: Callable[[dict[str, Any], dict[str, Any], Callable[[str], str]], None],
     note: str,
     now: datetime | None,
+    *,
+    attr: str | None = None,
 ) -> Bundle:
     """A new revision of the group's applied bundle, `change(target_data, value, layer)` applied to the
     target's attr of `kind` (there is one), checked and activated."""
@@ -123,15 +125,19 @@ def _revise(
     target_data = deployment.target_index().get(target)
     if target_data is None:
         raise BundleError([f"flowset {group_name} has no target {target}"])
-    fields = list(_attrs_of_kind(target_data, kind))
-    if len(fields) != 1:
-        raise BundleError([f"{target} has {len(fields)} {kind} attrs; name the one to revise"])
-    [(field, value)] = fields
+    fields = dict(_attrs_of_kind(target_data, kind))
+    if attr is None:
+        if len(fields) != 1:
+            raise BundleError([f"{target} has {len(fields)} {kind} attrs; name the one to revise with attr"])
+        [attr] = fields
+    if attr not in fields:
+        raise BundleError([f"{target} has no {kind} attr {attr!r}"])
+    value = fields[attr]
     change(target_data, value, layer)
     problems = _contract_problems(target_data, draft.layers)
     if problems:
         raise BundleError(problems)
-    return _publish_revision(instance, group_name, parent, draft, target, field, note, now)
+    return _publish_revision(instance, group_name, parent, draft, target, attr, note, now)
 
 
 def _publish_revision(
@@ -255,6 +261,7 @@ def revise_actor(
     group_name: str,
     target: str,
     note: str,
+    attr: str | None = None,
     template_source: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
@@ -308,4 +315,4 @@ def revise_actor(
         if timeouts is not None:
             actor["timeouts"] = {tool: _timeout_duration(value) for tool, value in timeouts.items()}
 
-    return _revise(instance, group_name, target, "actor_bundle", change, note, now)
+    return _revise(instance, group_name, target, "actor_bundle", change, note, now, attr=attr)

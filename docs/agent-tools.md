@@ -17,7 +17,7 @@ Pi activations receive a role-based tool allowlist enforced in `runtime/activati
 | `firestorm_submit_review` | `critic` | Standalone critics submit a PR verdict (`approve \| request_changes \| no_verdict`), body and summary without a `report`. Panel critics submit a structured `report` without a standalone verdict; acceptance's outer `no_verdict` is a transport marker only. |
 | `firestorm_submit_repair` | `mender`, `search` | Submit a repair outcome (`pr_opened \| updated \| no_fix \| no_change`), `pr`, `summary`, and `root_cause`. |
 | `firestorm_supervise` | `supervisor`, `implementer` | Execute schema-validated actions from `bundles/prime_actions.star` plus any custom `storm.action(...)` on the applied rule. Director-started Apex chats can act across storms. Delegated implementers can work on their own branches and pull requests, but cannot start other conversations or act on other storms. |
-| `firestorm_bundles` | `supervisor`, `implementer` | `read` applied bundles, `revise_actor` (`model`, `tier`, `thinking`, `budget_seconds`, `timeouts`, `template_source`), and `revise_capacity` (Apex). |
+| `firestorm_bundles` | `supervisor`, `implementer` | `read` applied bundles, `revise_actor` (`attr` to choose among actors on a target, `model`, `tier`, `thinking`, `budget_seconds`, `timeouts`, `template_source`), and `revise_capacity` (Apex). |
 | `firestorm_watchdog` | `watchdog` | Record efficacy findings, prune deadlocks, or re-drive stalled primes within configured `authority`. |
 
 ### `firestorm_supervise` action groups (`bundles/prime_actions.star`)

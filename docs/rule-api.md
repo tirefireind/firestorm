@@ -48,9 +48,9 @@ Reference for Firestorm's Starlark constructors, built-in rules, and declarative
 
 | Rule | Responsibility |
 | --- | --- |
-| `rebase_minion` | Attempts `$0` Git, Mergiraf, Gazelle, and ledger resolution before assigning residual conflicts to a `resolver` bounded by `resolve_within`. Publication checks the head lease. |
+| `rebase_minion` | Attempts `$0` Git, Mergiraf, Gazelle, and ledger resolution before assigning residual conflicts to a `resolver` bounded by `resolve_within` (default model: `openai/gpt-6.1-terra`, `high` thinking, `fast` tier). Publication checks the head lease. |
 | `review_minion` | Admits PRs via its applied turn policy, then runs a single `critic` or replays a Starlark review workflow / matrix panel. |
-| `mend_minion` | Assigns repair and follow-up turns to a `mender`, delegates conflicts to `rebase_ref`, and tracks burn-in clearance. Supports `merge = "auto" \| "director" \| "review-watch"`. |
+| `mend_minion` | Assigns first drafts to `mender` and existing PRs to optional `finisher` (defaults to `mender`), delegates conflicts to `rebase_ref`, and tracks burn-in clearance. Supports `merge = "auto" \| "director" \| "review-watch"`. |
 | `watchdog_minion` | Samples storm scorecards and starts an `auditor` within configured thresholds and authority. |
 | `prime` | Supplies the coordinator actor, allocation pool, branch prefix, and attached minion references for a goal-driven storm. |
 
