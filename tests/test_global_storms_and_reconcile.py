@@ -911,7 +911,7 @@ def _parent_state(parent):
             if path.is_file()
         ],
         parent.store.job(parent.cid),
-        parent.store.session(parent.activation),
+        parent.store.console_session(parent.activation),
         [asdict(row) for row in parent.records.heads(parent.cid)],
     )
 
@@ -959,7 +959,7 @@ def test_fork_live_head_copies_independent_context_ledgers_and_provenance(fork_p
     assert p.store.job(made["job_id"])["forked_from_seq"] == made["forked_from_seq"]
     assert p.store.storm_configuration(made["job_id"]) is None
     assert p.store.graph_bundle(made["job_id"]) is None
-    assert [row["status"] for row in p.store.sessions(made["job_id"])] == ["archived"]
+    assert [row["status"] for row in p.store.console_sessions(made["job_id"])] == ["archived"]
     assert p.records.heads(made["job_id"])[-1].state == "lost"
     # Reopening the DB preserves provenance and the nested-fork restriction.
     reopened = Store(p.instance / "web.sqlite3", migrate=False)
@@ -1672,7 +1672,7 @@ def test_fork_http_transactions_are_isolated_from_parent_runner_ingestion(
         response = asyncio.run(route.endpoint(request))
         assert len(writers) == 1 and writers[0].result(timeout=5) is True
     assert partial_visibility == [False]
-    assert p.store.session(p.activation)["runner_cursor"] == 1
+    assert p.store.console_session(p.activation)["runner_cursor"] == 1
     assert not p.store.db.in_transaction
     assert response.status_code == (409 if fail_publication else 201)
     assert len(staged) == 1
@@ -1824,7 +1824,7 @@ def test_fork_next_normal_implementer_activation_resumes_independent_snapshot(fo
     events.write_text(json.dumps({
         "type": "command_result", "command_id": f"initial:{result['activation_id']}", "status": "accepted",
     }) + "\n")
-    assert p.store.session(result["activation_id"])["job_id"] == fork_id
+    assert p.store.console_session(result["activation_id"])["job_id"] == fork_id
     assert launched["context"]["resumed"] is True
     assert launched["forge"] is None
     assert spawned[0]["forge_file"] is None
@@ -2044,7 +2044,7 @@ def test_detached_chat_promotes_to_storm_preserving_history_and_ledgers(tmp_path
         assert cfg["options"]["template"] == "standard-prime"
         assert "interactive" not in cfg["options"] and "minions" not in cfg["options"]
         # Prior chat transcript/activation history stays attached to the promoted storm.
-        assert [s["id"] for s in store.sessions(cid)] == ["chat-1"]
+        assert [s["id"] for s in store.console_sessions(cid)] == ["chat-1"]
 
         # Demote storm back to interactive chat ("Take over in chat"): autonomy pauses,
         # same job_id & history stay intact, and it can be re-promoted again.
@@ -2054,13 +2054,13 @@ def test_detached_chat_promotes_to_storm_preserving_history_and_ledgers(tmp_path
         assert conv is not None and conv["mode"] == "implementer"
         assert store.job(cid)["tracker"] == "conversation:acme/widget"
         assert commands.job_settings(store, cid).interactive and commands.job_settings(store, cid).apex
-        assert [s["id"] for s in store.sessions(cid)] == ["chat-1"]
+        assert [s["id"] for s in store.console_sessions(cid)] == ["chat-1"]
 
         # Re-promoting back to a storm preserves history and template cleanly.
         repromoted = commands.promote_conversation(store, cid, template="standard-prime", instance_root=instance)
         assert repromoted["url"] == f"/jobs/{cid}"
         assert store.conversation(cid) is None and store.job(cid)["tracker"] == "goal:acme/widget"
-        assert [s["id"] for s in store.sessions(cid)] == ["chat-1"]
+        assert [s["id"] for s in store.console_sessions(cid)] == ["chat-1"]
 
         # Demote, close, and reopen with a repair prompt (resurrection path for REQUEST_CHANGES).
         commands.demote_storm(store, cid, instance_root=instance)
@@ -2090,7 +2090,7 @@ def test_fork_rejects_pending_tool_at_pinned_cutoff(fork_parent, compact, collec
             {
                 "type": kind,
                 "activation_id": p.activation,
-                "sequence": p.store.session(p.activation)["runner_cursor"] + 1,
+                "sequence": p.store.console_session(p.activation)["runner_cursor"] + 1,
                 **body,
             },
         )

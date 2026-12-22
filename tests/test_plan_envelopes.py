@@ -85,7 +85,7 @@ def test_spend_and_journal_cursor_rollback_together(tmp_path, monkeypatch):
         patch.setattr(store.envelopes, "charge", fail)
         with pytest.raises(RuntimeError, match="lost write"):
             spend(store, "root", 1, "same-response", 0.75)
-    assert store.session("root")["runner_cursor"] == 0
+    assert store.console_session("root")["runner_cursor"] == 0
     assert not store.uq.model_calls_for_activation(activation_id="root").fetchall()
     assert store.envelopes.usage(root)["cost_usd"] == 0
     assert spend(store, "root", 1, "same-response", 0.75)

@@ -27,7 +27,7 @@ def store(tmp_path: Path):
 def _stale_snapshot(store: Store, path: Path, other_job: str) -> None:
     """The store's connection left reading an old snapshot, and another process writing since."""
     store.db.execute("BEGIN")
-    store.session("nobody")
+    store.console_session("nobody")
     other = sqlite3.connect(path, isolation_level=None)
     other.execute("INSERT INTO job(id, title, tracker, state) VALUES (?, 'Other', 'goal:o/r', 'running')", (other_job,))
     other.close()
@@ -36,10 +36,10 @@ def _stale_snapshot(store: Store, path: Path, other_job: str) -> None:
 def test_registering_an_activation_takes_the_write_lock_instead_of_upgrading_a_stale_read(store, tmp_path) -> None:
     _stale_snapshot(store, tmp_path / "state.sqlite3", "sv-one")
     store.register_activation(activation_id="mn-1", job_id="sv-x", role="mender", task_ref="span:1", tasking="t")
-    assert store.session("mn-1")["status"] == "running"
+    assert store.console_session("mn-1")["status"] == "running"
     _stale_snapshot(store, tmp_path / "state.sqlite3", "sv-two")
     store.set_session_status("mn-1", "archived")
-    assert store.session("mn-1")["status"] == "archived"
+    assert store.console_session("mn-1")["status"] == "archived"
 
 
 def test_busy_snapshot_is_reported_without_changing_the_error_or_transaction(store, tmp_path, caplog):

@@ -587,7 +587,7 @@ def test_the_auditor_ends_when_it_settles(tmp_path: Path, provider_failed: bool)
     rig.settle(auditor)
     rig.runners.summaries[auditor]["settled_model_error_sequence"] = 1 if provider_failed else None
     rig.tick(21 * 60)
-    assert rig.web.session(auditor)["status"] == "archived"
+    assert rig.web.console_session(auditor)["status"] == "archived"
     audit = rig.service.work.records.audit(auditor)
     assert (audit.state, audit.detail) == (
         ("failed", "model turn failed") if provider_failed else ("finished", "the audit settled")
