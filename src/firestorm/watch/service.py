@@ -56,9 +56,9 @@ from firestorm.plugins.midden import Midden, MiddenError
 from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.registry import PLUGINS
 from firestorm.plugins.saved import SEARCH
+from firestorm.runtime.activation import SessionFork, prepare_pi_fork
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.journal import runner_journal_path
-from firestorm.runtime.activation import SessionFork
 from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, driver_directory
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, settled_model_failure
 from firestorm.statechart import StateChart
@@ -1294,6 +1294,7 @@ class WatchService:
         compact_at_tokens: int | None = None,
         attachments: list[dict[str, Any]] | None = None,
         prompt_override: str | None = None,
+        unforked_prompt_override: str | None = None,
         system_prompt: str | None = None,
         review_report_contract: str | None = None,
         prompt_prefix: str = "",
@@ -1321,7 +1322,22 @@ class WatchService:
         # Persisted forks must not inspect or inherit the project scratch/readable mounts.
         local_only = bool(self.web_store.fork_metadata(config.id))
         text_only = config.text_only
-        readable_paths = () if local_only or text_only else self._launch_readable_paths(role, worktree)
+        readable_paths = () if local_only or text_only or canonical_workspace else self._launch_readable_paths(role, worktree)
+        prepared_pi_id = None
+        if unforked_prompt_override is not None:
+            if fork_from_session is None or resume is not None or start_idle or not canonical_workspace:
+                raise ValueError("an unforked prompt fallback requires a new canonical workspace fork")
+            # Resolve optional inheritance before recording a case or giving a runner a
+            # prompt. Refusing a transcript must not create a failed attempt or leave
+            # a second actor competing for the lens's slot.
+            try:
+                prepared_pi_id = prepare_pi_fork(
+                    self.instance_root / "activations" / activation_id, fork_from_session, worktree, canonical_workspace,
+                )
+            except (OSError, ValueError, RecursionError) as exc:
+                log.warning("could not fork Pi session for %s; launching without a fork: %s", activation_id, exc)
+                prompt_override = unforked_prompt_override
+            fork_from_session = None
         if "readable" in context:
             context = {**context, "readable": [str(path) for path in readable_paths]}
         prompt = ""
@@ -1473,6 +1489,7 @@ class WatchService:
                 **({"system_prompt": system_prompt} if system_prompt is not None else {}),
                 **({"review_report_contract": review_report_contract} if review_report_contract is not None else {}),
                 **({"worker_session_root": resume[0], "worker_pi_session_id": resume[1]} if resume else {}),
+                **({"prepared_fork_id": prepared_pi_id} if prepared_pi_id is not None else {}),
                 **({"fork_from_session": fork_from_session} if fork_from_session is not None else {}),
                 **({"canonical_workspace": True} if canonical_workspace else {}),
                 **({"start_idle": True} if start_idle else {}),
@@ -1728,6 +1745,14 @@ class WatchService:
                 # delivery decision and retain its lease until the case closes normally.
                 await self.stop(sid)
             return None
+        if self.work.workflows.is_prewalk(sid):
+            if budget_reached:
+                return await self.work.expire(case, now)
+            if not _never_started(summary) and summary.get("agent_phase") == "settled" and not (
+                summary.get("is_streaming") or summary.get("pending_messages")
+            ):
+                return await self.work.settle_prewalk(case, summary, now)
+            # Before settling, retain normal runner recovery for an undelivered start.
         if not budget_reached and settled_model_failure(summary):
             return await self.work.abandoned(case, now, f"model turn failed without submitting {self.work.owed}")
         action = None
