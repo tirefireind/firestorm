@@ -274,7 +274,8 @@ class SavedGraph:
             """Saved Starlark builtin: choose the packaged prompt for the initial actor profile."""
             if role in actor_templates:
                 raise ValueError(f"persona_template for {role} is declared twice")
-            default_actor_profile(role, template)
+            if actor_profiles is None:
+                default_actor_profile(role, template)
             actor_templates[role] = template
 
         module.add_callable("persona_template", persona_template)

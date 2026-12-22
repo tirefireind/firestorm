@@ -39,6 +39,7 @@ from firestorm.bundles.binding import (
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SavedGraphBundle
+from firestorm.bundles.prompt_fragments import actor_prompt_environment
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import RuleError
@@ -201,6 +202,10 @@ class Bound:
     advisory_slots: tuple[str, int, int] | None = None
     #: The actions the job's head may take, written for its tool, where its Stormfile adds its own.
     actions_manifest: Path | None = None
+
+    def render_prompt(self, role: str, context: dict[str, Any]) -> str:
+        # Only what the workflow's input manifest declares reaches the template.
+        return self.templates[role].render(**{name: context[name] for name in self.inputs[role]})
 
     def resolve_audit_activation(self, *, job: str, authority: str, dossier: str) -> tuple[dict[str, Any], str]:
         """Use the current binding for both model and prompt, with independent installed fallbacks."""
@@ -450,7 +455,6 @@ class WatchService:
             actors = dict(defaults["actors"])
             sources = dict(defaults["templates"])
             inputs = {role: tuple(names) for role, names in defaults["inputs"].items()}
-        environment = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
         job = self.web_store.job(self.job_id) or {}
         coordination = _CoordinationContext(config, detached=bool(self.conversation))
         repository = coordination.repository
@@ -489,11 +493,13 @@ class WatchService:
         )
         if config.template and found is None:
             raise ValueError(f"applied prime template {config.template} is unavailable")
+        pinned_sources = set()
         if found is not None:
             for role, bound in found["roles"].items():
                 if bound["template_source"]:
                     sources[role] = bound["template_source"]
                     inputs[role] = bound["inputs"]
+                    pinned_sources.add(role)
                 actors[role] = {
                     **actors.get(role, {}),
                     **bound["persona"],
@@ -585,6 +591,9 @@ class WatchService:
             # Reads the credentials and checks who they are before anything is started.
             work = WORK[config.kind](self, config)
             source = bind_event_source(config.kind, work)
+        bundle = found["bundle"] if found else None
+        pinned_environment = actor_prompt_environment(bundle)
+        snapshot_environment = actor_prompt_environment(None)
         bound = Bound(
             graph_revision=definition.revision if isinstance(definition, SavedGraphBundle) else definition["revision"],
             workflow=workflow,
@@ -592,12 +601,15 @@ class WatchService:
             inputs=inputs,
             actor_profile_revisions=actor_profile_revisions,
             template_sources=sources,
-            templates={role: environment.from_string(source) for role, source in sources.items()},
+            templates={
+                role: (pinned_environment if role in pinned_sources else snapshot_environment).from_string(source)
+                for role, source in sources.items()
+            },
             actors=actors,
             manifest_id=found["manifest_id"] if found else None,
             rule_workflow=found["workflow"] if found else None,
             target=found["target"] if found else None,
-            bundle=found["bundle"] if found else None,
+            bundle=bundle,
             rules=rules,
             efficacy_policy=SamplingPolicy(found["bundle"], found["efficacy_decisions"]) if found else SamplingPolicy(),
             turn_chart=turn_chart,
@@ -1308,13 +1320,10 @@ class WatchService:
         readable_paths = () if local_only or text_only else self._launch_readable_paths(role, worktree)
         if "readable" in context:
             context = {**context, "readable": [str(path) for path in readable_paths]}
-        # Only what the workflow's input manifest declares reaches the template.
         prompt = ""
         if not start_idle:
             prompt = prompt_prefix + (
-                prompt_override
-                if prompt_override is not None
-                else bound.templates[role].render(**{name: context[name] for name in bound.inputs[role]})
+                prompt_override if prompt_override is not None else bound.render_prompt(role, context)
             )
         actor = actor_override if actor_override is not None else bound.actors[role]
         if profile.default_elapsed_seconds is not None and "max_elapsed_seconds" not in actor["budget"]:

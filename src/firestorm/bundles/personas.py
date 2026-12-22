@@ -9,6 +9,7 @@ from typing import Any
 
 import jinja2
 
+from firestorm.bundles.prompt_fragments import snapshot_actor_prompt
 from firestorm.chat_models import PARAMETER_BOUNDS
 from firestorm.plugins.agent import admitted_session_classes, coordinator_actor_presets, fallback_actor_config
 
@@ -64,6 +65,7 @@ def default_actor_profile(session_class: str, template: str | None = None) -> Ac
         source = files("firestorm").joinpath("templates", config["template"]).read_text()
     except FileNotFoundError as exc:
         raise ValueError(f"no packaged persona template {config['template']}") from exc
+    source = snapshot_actor_prompt(source)
     _validate_template_source(source)
     return ActorProfile(config, source)
 
