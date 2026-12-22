@@ -253,6 +253,164 @@ _ADAPTER_QUESTION = {
 }
 
 
+@pytest.mark.parametrize("via_agent", [False, True], ids=["console", "activation-bridge"])
+@pytest.mark.parametrize("session_class", ["supervisor", "implementer", "mender"])
+def test_owner_question_plan_limit_at_both_admissions(runtime, tmp_path, via_agent, session_class):
+    add_job(runtime.store, "demo-job", "Demo Job", "goal:contact-light/source")
+    runtime.store.register_activation(
+        activation_id="asker", job_id="demo-job", role=session_class, task_ref="goal:demo-job", tasking="Demo"
+    )
+    runtime.runner_root = tmp_path / "runners"
+    activation_root = runtime.runner_root / "asker"
+    activation_root.mkdir(parents=True)
+    (activation_root / "activation.token").write_text("test-token")
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_module.app), base_url="http://console"
+        ) as client:
+            if via_agent:
+                path, identity = "/api/agent/consult", {"activation_id": "asker"}
+                client.headers["Authorization"] = "Bearer test-token"
+            else:
+                path, identity = "/api/question", {"job_id": "demo-job"}
+            payload = {
+                **identity,
+                **_ADAPTER_QUESTION,
+                "title": "Adapter",
+                "question": "Which scope?",
+                "idempotency_key": "plan-question",
+                "evidence_refs": [" plan:one ", "plan:two"],
+            }
+            result = await client.post(path, json=payload)
+            if via_agent and session_class == "mender":
+                assert result.status_code == 409
+                assert result.json() == {"error": "activation is not a live permitted agent session"}
+                assert runtime.store.needs_attention() == []
+                return
+            if session_class == "supervisor":
+                assert result.status_code == 409
+                assert result.json() == {
+                    "error": "Ask for one decision per consultation with at most one plan item reference."
+                }
+                assert runtime.store.needs_attention() == []
+                payload["evidence_refs"] = [" plan:one ", " docs/adapter.md "]
+                result = await client.post(path, json=payload)
+
+            assert result.status_code == 200, result.text
+            receipt = result.json()
+            cid = receipt["consultation_id"]
+            assert receipt["ok"] and cid in receipt["url"]
+            if via_agent:
+                assert (receipt["state"], receipt["revision"]) == ("awaiting_owner", 1)
+            item = runtime.store.consultation_by_id(cid)
+            assert json.loads(item["evidence_refs"]) == [ref.strip() for ref in payload["evidence_refs"]]
+            # An exact replay wins even when its new content and revision would be rejected.
+            assert (
+                await client.post(
+                    path,
+                    json={
+                        **payload,
+                        "evidence_refs": ["plan:one", "plan:two"],
+                        "expected_revision": False,
+                    },
+                )
+            ).json() == receipt
+            assert [row["kind"] for row in runtime.store.consultation_messages(cid)] == ["question"]
+            if session_class != "supervisor":
+                changed = await client.post(
+                    path,
+                    json={
+                        **payload,
+                        "idempotency_key": "new-ask",
+                        "decision_needed": "Choose another contract.",
+                    },
+                )
+                assert changed.status_code == 200 and changed.json()["consultation_id"] == cid
+                assert runtime.store.consultation_by_id(cid)["revision"] == 2
+
+    asyncio.run(exercise())
+
+
+def test_owner_question_decision_scope_survives_reopen(runtime):
+    store = runtime.store
+    add_job(store, "demo-job", "Demo Job", "goal:contact-light/source")
+    store.register_activation(
+        activation_id="asker", job_id="demo-job", role="supervisor", task_ref="goal:demo-job", tasking="Demo"
+    )
+    details = {**_ADAPTER_QUESTION, "blocked_scope": "adapter", "evidence_refs": ["plan:one", "docs/one"]}
+    cid = asyncio.run(runtime.question("demo-job", "Adapter", "Which scope?", details=details, idempotency_key="first"))
+    reopened = Runtime()
+
+    async def ask(key, changed=None, **revision):
+        return await reopened.question(
+            "demo-job",
+            "Updated title",
+            "More context?",
+            session_id="asker",
+            details=details | (changed or {}),
+            idempotency_key=key,
+            **revision,
+        )
+
+    async def exercise():
+        same = {
+            "evidence_refs": ["docs/two", " plan:one "],
+            "blocked_scope": " adapter ",
+            "decision_needed": f" {_ADAPTER_QUESTION['decision_needed']} ",
+        }
+        other = await ask("other-plan", {"evidence_refs": ["plan:two"]})
+        assert other != cid
+        assert await ask("retry", same) == cid  # Not simply the newest question for this session.
+        assert reopened.store.consultation_by_id(cid)["title"] == "Adapter"
+        assert [(r["kind"], r["revision"]) for r in reopened.store.consultation_messages(cid)] == [
+            ("question", 1),
+            ("question_retry", 1),
+        ]
+        assert len(reopened.store.needs_attention()) == 2
+        with pytest.raises(ValueError, match="current consultation for this same decision"):
+            await ask("revise", same, consultation_id=other, expected_revision=1)
+        assert await ask("revise", same, consultation_id=cid, expected_revision=1) == cid
+        assert reopened.store.consultation_by_id(cid)["revision"] == 2
+        assert await ask("retry", same, consultation_id=cid, expected_revision=1) == cid
+        with pytest.raises(ValueError, match="this agent's current consultation"):
+            await ask("stale", same, consultation_id=cid, expected_revision=1)
+        for key, change in [
+            ("different-text", {"decision_needed": "Choose another contract."}),
+            ("different-block", {"blocked_scope": "another component"}),
+            ("no-plan", {"evidence_refs": ["Plan:one", "docs/one"]}),
+        ]:
+            assert await ask(key, change) != cid
+
+        mailbox_id = reopened.store.mailbox_consultation(
+            {
+                "id": "dead-letter",
+                "from_actor": "demo-job",
+                "to_actor": "unavailable",
+                "dead_letter_reason": "unavailable",
+                "correlation_id": "mail-1",
+            }
+        )
+        mailbox = reopened.store.consultation_by_id(mailbox_id)
+        with pytest.raises(ValueError, match="this agent's current consultation"):
+            await ask(
+                "not-agent-owned",
+                {
+                    "decision_needed": mailbox["decision_needed"],
+                    "blocked_scope": mailbox["blocked_scope"],
+                    "evidence_refs": json.loads(mailbox["evidence_refs"]),
+                },
+                consultation_id=mailbox_id,
+                expected_revision=1,
+            )
+        assert reopened.store.consultation_by_id(mailbox_id) == mailbox
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        reopened.store.db.close()
+
+
 @pytest.mark.parametrize("claim_before_loss", [False, True])
 def test_sweep_retires_reply_to_archived_asker_without_replaying_it(runtime, claim_before_loss):
     store = runtime.store
