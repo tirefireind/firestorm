@@ -42,7 +42,7 @@ rebase_minion = storm.rule(
 )
 
 _LENS_INPUTS = [
-    "repo", "pr", "title", "author", "head_ref", "head_sha", "base_ref", "base_sha",
+    "repo", "pr", "title", "pr_title", "pr_body", "author", "head_ref", "head_sha", "base_ref", "base_sha",
     "merge_base", "trusted_ref", "trusted_sha", "labels", "ci_state", "ci_contexts",
     "last_reviewed_sha", "skill", "instruction_files", "forge_access", "body", "reviews", "requested_by",
     "request_note", "diff_stat", "diff_patch", "diff_patch_omitted", "diff_check", "trusted_docs", "trusted_docs_in_system", "ci_failure_tails",

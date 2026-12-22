@@ -91,6 +91,23 @@ def test_fragment_reports_round_trip_without_policy_or_identity(pi_schema):
     assert validate_report(report) == report
 
 
+@pytest.mark.parametrize("contract", ["fragments", "recheck"])
+def test_v2_incomplete_is_optional_and_boolean_in_both_wire_schemas(contract):
+    report = {"schema_version": 2, "findings": [], "limitations": ["Build not run."]}
+    if contract == "recheck":
+        report["rechecks"] = [{"finding_key": "f-prior", "disposition": "resolved", "evidence": "Read the patch."}]
+    assignment = {"pr": 31, "head_sha": "a" * 40}
+    tool = _pi_parameters({**assignment, "report": report}, reportContract=contract)
+    for candidate in (report, {**report, "incomplete": False}, {**report, "incomplete": True}):
+        tool.validate({**assignment, "report": candidate})
+        assert validate_report(candidate) == candidate
+
+    invalid = {**report, "incomplete": "true"}
+    assert not tool.is_valid({**assignment, "report": invalid})
+    with pytest.raises(ValueError, match="invalid review report at incomplete"):
+        validate_report(invalid)
+
+
 @pytest.mark.parametrize(
     "scope, field, value",
     [

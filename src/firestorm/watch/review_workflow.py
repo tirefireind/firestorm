@@ -946,6 +946,9 @@ class ReviewWorkflow:
             inputs.update(patch=patch, novelty={**patch, "full": True})
         if contract == "fragments":
             inputs["review_report_version"] = 2
+            if event.get("fresh_eyes"):
+                # Use admission-pinned author text, not a live forge read.
+                context = {**context, "pr_title": context["title"], "pr_body": context["body"][:4000]}
         if acceptance:
             clarification = event.get("acceptance_clarification") or {}
             # For older runs replay the text they pinned; never consult mutable owner messages here.
@@ -1107,7 +1110,8 @@ class ReviewWorkflow:
 
 def render_actor(template: str, context: dict[str, Any], inputs: dict[str, Any], report_protocol: str) -> str:
     try:
-        merged = {**inputs, **context}
+        # Older actors need not provide the optional PR-description variables.
+        merged = {"pr_title": "", "pr_body": "", **inputs, **context}
         render = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string
         instructions = render(report_protocol).render(**merged)
         return instructions + render(template).render(**merged)
