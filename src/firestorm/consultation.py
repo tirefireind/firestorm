@@ -1,11 +1,47 @@
-"""Effect-free consultation transitions; the caller owns authorization and persistence."""
+"""Effect-free consultation rules; the caller owns authorization and persistence."""
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass
 from functools import cache
 
 from firestorm.bundles.rule_graph import InvalidRuleSelector, Reachability, RuleGraph
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, library_loader
+from firestorm.plugins.agent import owner_question_plan_limit
+
+
+def _plan_refs(evidence_refs: Iterable[str]) -> frozenset[str]:
+    return frozenset(ref for ref in evidence_refs if ref.startswith("plan:"))
+
+
+@dataclass(frozen=True)
+class OwnerDecisionScope:
+    decision_needed: str
+    blocked_scope: str
+    plan_refs: frozenset[str]
+
+    @classmethod
+    def for_question(
+        cls, session_class: str, decision_needed: str, blocked_scope: str, evidence_refs: list[str]
+    ) -> OwnerDecisionScope | None:
+        """Use normalized, already-unique evidence; None retains session-only matching."""
+        limit = owner_question_plan_limit(session_class)
+        if limit is None:
+            return None
+        plan_refs = _plan_refs(evidence_refs)
+        if len(plan_refs) > limit:
+            raise ValueError("Ask for one decision per consultation with at most one plan item reference.")
+        return cls(decision_needed, blocked_scope, plan_refs)
+
+    def matches_stored(self, decision_needed: str, blocked_scope: str, evidence_refs_json: str) -> bool:
+        """Compare stored values as written; apply the plan limit only to incoming questions."""
+        return (
+            self.decision_needed == decision_needed
+            and self.blocked_scope == blocked_scope
+            and self.plan_refs == _plan_refs(json.loads(evidence_refs_json))
+        )
 
 _RESUME = "resume"
 _NEXT = "next:"
