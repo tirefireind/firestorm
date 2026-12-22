@@ -494,6 +494,43 @@ def test_a_bundle_is_content_addressed_and_holds_no_secret(tmp_path: Path) -> No
     assert build_stormfile(stormfile).manifest_id != first.manifest_id
 
 
+def test_deployment_authoring_preserves_the_legacy_payload(tmp_path: Path) -> None:
+    source = STORMFILE.read_text()
+    legacy_path = _project(tmp_path / "legacy", source.replace("storm.apply([", "storm.apply(flowsets = ["))
+    canonical_path = _project(
+        tmp_path / "canonical",
+        source.replace("storm.flowset(", "storm.deployment(").replace("    flows = [", "    targets = ["),
+    )
+    legacy, canonical = build_stormfile(legacy_path), build_stormfile(canonical_path)
+    assert canonical.deployments == legacy.deployments  # Includes targets, triggers, and views in order.
+    assert canonical.manifest_id != legacy.manifest_id  # The pinned Stormfile source did change.
+    validate_current(canonical)
+
+
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        'storm.apply(flowsets = [storm.flowset(name = _deployment("review"), flows = [review])])',
+        'apply(flowsets = [flowset(name = _deployment("review"), flows = [review])])',
+        'storm.apply([storm.deployment(name = _deployment("review"), targets = [review])])',
+    ],
+    ids=["namespaced-legacy", "unqualified-legacy", "canonical"],
+)
+def test_deployment_constructor_keeps_its_binding_when_a_stormfile_defines_a_helper(
+    tmp_path: Path, terminal: str
+) -> None:
+    declarations = REVIEW_ONLY.format(extra="").split("apply([flowset", 1)[0]
+    path = _project(
+        tmp_path,
+        declarations + 'def _deployment(component):\n    return "legacy-" + component\n' + terminal + "\n",
+    )
+    bundle = build_stormfile(path)
+    [deployment] = bundle.iter_deployments()
+    assert deployment.name == "legacy-review"
+    assert list(deployment.target_index()) == ["review"]
+    validate_current(bundle)
+
+
 def test_runtime_policies_are_pinned_with_the_watched_targets() -> None:
     bundle = build_stormfile(STORMFILE)
     flows = _flows(bundle)
@@ -757,7 +794,7 @@ apply([flowset(name = "custom", flows = [custom_pull], triggers = [
     assert check(stormfile) == [":flow.star run must be a graph_ref"]
 
 
-def test_flowset_pipeline_hooks_configure_the_applied_watch(tmp_path: Path) -> None:
+def test_deployment_pipeline_hooks_configure_the_applied_watch(tmp_path: Path) -> None:
     (tmp_path / "transforms.star").write_text("""
 def add_slot(target):
     attributes = target["attr"]
@@ -774,9 +811,9 @@ def double_slots(target):
         + declarations
         + """
 smoke = review_minion(name = "smoke", repo = REPO, critic = critic, identity = REVIEWER, slots = 1)
-apply([flowset(
+storm.apply([storm.deployment(
     name = "small",
-    flows = [review, smoke],
+    targets = [review, smoke],
     triggers = [
         storm.trigger(target, source.forgejo_pulls(REPO, REVIEWER), on = [storm.timer(duration.minutes(1))])
         for target in [review, smoke]

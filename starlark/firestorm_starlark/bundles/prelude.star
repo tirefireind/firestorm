@@ -435,24 +435,25 @@ def _rule(
 
     return instantiate
 
-def flowset(name, flows, triggers = [], views = [], pipeline = []):
+def _deployment(name, targets, triggers = [], views = [], pipeline = []):
     """The targets and routes in one deployment, after pipeline transforms."""
     built = []
-    for flow in flows:
+    for target in targets:
         for transform in pipeline:
-            flow = transform(flow)
-        built.append(flow)
-    names = [flow["name"] for flow in built]
-    if len({flow_name: True for flow_name in names}) != len(names):
+            target = transform(target)
+        built.append(target)
+    names = [target["name"] for target in built]
+    if len({target_name: True for target_name in names}) != len(names):
         fail("%s: flow target names must be unique" % name)
-    for flow in built:
-        for field, value in flow["attr"].items():
+    for target in built:
+        for field, value in target["attr"].items():
             for ref in (value if type(value) == "list" else [value]):
                 if type(ref) == "dict" and "ref" in ref and ref["ref"] not in names:
-                    fail("%s: %s refers to %s, which is not in bundle %s" % (flow["name"], field, ref["ref"], name))
+                    fail("%s: %s refers to %s, which is not in bundle %s" % (target["name"], field, ref["ref"], name))
     for trigger in triggers:
         if trigger["target"] not in names:
             fail("a trigger targets %s, which is not in bundle %s" % (trigger["target"], name))
+    # The serialized shape is part of the pinned bundle ABI, not the authoring API.
     result = {
         "kind": "flowset",
         "name": name,
@@ -463,8 +464,17 @@ def flowset(name, flows, triggers = [], views = [], pipeline = []):
     # The host tracks each declaration independently of its serialized value.
     return _register_deployment(result)
 
+def _bind_legacy_deployment(constructor):
+    # Capture the constructor before author code can define its own _deployment.
+    def legacy_deployment(name, flows, triggers = [], views = [], pipeline = []):
+        return constructor(name, flows, triggers, views, pipeline)
+    return legacy_deployment
+
+flowset = _bind_legacy_deployment(_deployment)
+
 def apply(flowsets):
     """What the instance runs: the Stormfile's one terminal declaration."""
+    # Keep the original keyword for legacy callers; new authoring passes the list positionally.
     _apply(flowsets)
 
 def _wrap(v):
