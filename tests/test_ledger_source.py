@@ -11,6 +11,7 @@ import pytest
 from job_fixtures import ledger_graph, seed_graph_job
 from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 
+from firestorm.bundles import prompt_fragments
 from firestorm.bundles.personas import default_actor_profile
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.plugins.ledger import LedgerItems, item_id, parse_ledger
@@ -201,6 +202,46 @@ def test_each_entry_is_repaired_by_one_pull_request_and_is_done_when_it_leaves_t
     del rig.checkout.files[LEDGER]
     assert rig.sweep(601)["sweep"] == {"reason": "trigger:test", "open": 0, "dispatched": [], "error": None}
     assert rig.turns() == {}
+
+
+def test_saved_ledger_actor_replays_after_the_installed_fragment_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    rig = Rig(tmp_path, [ROLL])
+    watch = rig.service
+    assert watch.refresh(NOW) is None
+    assert watch.bound.bundle is None
+    revision = watch.bound.actor_profile_revisions["mender"]
+    _, (item,) = watch.work.items.open_spans("trunk")
+    context = watch.work._context(
+        item,
+        "bot/ledger-repair",
+        TRUNK,
+        TRUNK,
+        follow_up={
+            "pr": 1401,
+            "url": "https://forge/o/r/pulls/1401",
+            "title": "Free the worker",
+            "head_sha": "a" * 40,
+            "base_sha": TRUNK,
+            "merge_base": TRUNK,
+            "needs": ["changes_requested"],
+            "ci_state": "success",
+            "ci_contexts": [],
+            "reviews": [],
+        },
+    )
+    before = watch.bound.render_prompt("mender", context)
+    installed = prompt_fragments.packaged_fragments()
+    updated = installed["repair_follow_up"].replace("CI at the head:", "New stock CI text:")
+    monkeypatch.setattr(prompt_fragments, "packaged_fragments", lambda: {**installed, "repair_follow_up": updated})
+    assert "New stock CI text:" in default_actor_profile("mender", "prompts/isolated.md.j2").template_source
+    monkeypatch.setattr(
+        prompt_fragments, "packaged_fragments", lambda: pytest.fail("saved actor replay consulted installed fragments")
+    )
+
+    watch.bound = None  # Rebind from SQLite as a new watcher would; do not reuse its compiled template.
+    assert watch.refresh(NOW) is None
+    assert watch.bound.actor_profile_revisions["mender"] == revision
+    assert watch.bound.render_prompt("mender", context) == before
 
 
 def test_a_reviewers_change_request_brings_the_same_session_back_with_this_workflows_prompt(tmp_path: Path):
