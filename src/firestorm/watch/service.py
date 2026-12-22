@@ -74,6 +74,7 @@ from firestorm.watch.audit import (
     ResourceAudit,
     pull_resource,
 )
+from firestorm.watch.audit_operations import audit_operation_help
 from firestorm.watch.cases import ADMISSION_FAILED, WatchStore
 from firestorm.watch.chit import Frontier
 from firestorm.watch.ci_diagnostics import RunnerDiagnostics
@@ -212,10 +213,13 @@ class Bound:
                 "budget": {**fallback["budget"], "max_elapsed_seconds": activation.elapsed_seconds},
             }
         template = self.templates.get(activation.session_class)
+        context = {"job": job, "authority": authority, "dossier": dossier}
+        if template is None or "audit_operation_help" in self.inputs.get(activation.session_class, ()):
+            context["audit_operation_help"] = audit_operation_help(authority)
         if template is None:
             source = files("firestorm").joinpath("templates", "prompts", activation.fallback_prompt).read_text()
             template = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(source)
-        return actor, template.render(job=job, authority=authority, dossier=dossier)
+        return actor, template.render(**context)
 
     def attr_graph(self, name: str) -> RuleGraph | None:
         """Resolve an optional policy on this binding, never on a reused worker's old pin."""

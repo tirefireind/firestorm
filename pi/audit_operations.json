@@ -1,0 +1,37 @@
+{
+  "queue_namespace": "watchdog",
+  "authorities": ["advise", "steer", "redrive"],
+  "operations": {
+    "report_finding": {
+      "minimum_authority": "advise",
+      "fields": {
+        "severity": {"type": "string", "enum": ["info", "warning", "needs_director"]},
+        "summary": {"type": "string", "description": "the finding, in one or two sentences"},
+        "evidence": {"type": "string", "description": "what in the dossier shows it"},
+        "recommendation": {"type": "string", "description": "what should be done"}
+      },
+      "pi_description": "a durable finding on the job; needs_director notifies the director",
+      "prompt_description": "a durable finding on the job. Severity `needs_director` notifies the director: use it only for what needs their judgment."
+    },
+    "prune_deadlock": {
+      "minimum_authority": "steer",
+      "fields": {
+        "stop_tasks": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "tasks to stop", "optional_in_signature": true},
+        "stop_primes": {"type": "array", "items": {"type": "string"}, "description": "primes under it to stop, by name", "optional_in_signature": true},
+        "release_plan_items": {"type": "array", "items": {"type": "string"}, "description": "plan items to release", "optional_in_signature": true},
+        "note": {"type": "string", "description": "why, as the prime and the plan will read it"}
+      },
+      "pi_description": "stop dead tasks and stuck primes under it, release thrashing plan items",
+      "prompt_description": "stop tasks nothing is running for, stop primes under it that are stuck, and release plan items churning without being integrated, freeing their tokens."
+    },
+    "redrive_prime": {
+      "minimum_authority": "redrive",
+      "fields": {
+        "amendment": {"type": "string", "description": "the direction appended to the prime's goal"},
+        "reason": {"type": "string", "description": "why the prime is re-driven"}
+      },
+      "pi_description": "append a compensating direction to the prime's goal and start it again on a fresh session",
+      "prompt_description": "append a compensating direction to the prime's goal. The prime starts again on a fresh session, its branches, pull requests, ledgers and plan kept. Use it when the run's own conversation has become the problem: rules it invented for itself, a plan that only churns, or \"PR dust\" (tiny micro-PRs or 1-row slicing). Never write an amendment that narrows a burndown prime into single-label or tiny micro-PRs; steer it toward substantive logical batches that retire whole cohorts or complete a target's functional outcome in one transactional PR (standalone refactors/setup PRs are justified only when substantial and split from a concrete logical change they enable)."
+    }
+  }
+}

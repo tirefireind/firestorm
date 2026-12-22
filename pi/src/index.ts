@@ -194,6 +194,35 @@ function superviseParameters(manifest: Record<string, ActionSpec>): Json {
 	}
 	return { type: "object", properties, required: ["action"], additionalProperties: false };
 }
+interface AuditOperation {
+	minimum_authority: string;
+	fields: Record<string, Json & { description?: string; enum?: string[]; optional_in_signature?: boolean }>;
+	pi_description: string;
+}
+
+function watchdogToolContract() {
+	// Installed audit metadata is separate from the per-job supervise manifest.
+	const text = readFileSync(fileURLToPath(new URL("../audit_operations.json", import.meta.url)), "utf8");
+	const { authorities, operations } = JSON.parse(text) as {
+		authorities: string[];
+		operations: Record<string, AuditOperation>;
+	};
+	const properties: Json = { action: { type: "string", enum: Object.keys(operations) } };
+	const descriptions = Object.entries(operations).map(([action, spec]) => {
+		const fields = Object.entries(spec.fields).map(([name, { description, optional_in_signature, ...schema }]) => {
+			properties[name] = description === undefined ? schema : { ...schema, description: `${action}: ${description}` };
+			return schema.enum ? `${name}: ${schema.enum.join("|")}` : optional_in_signature ? `${name}?` : name;
+		});
+		const tiers = authorities.slice(authorities.indexOf(spec.minimum_authority));
+		const authority = tiers.length === authorities.length ? "" : ` (${tiers.join(" or ")})`;
+		return `\`${action}\` {${fields.join(", ")}}${authority}: ${spec.pi_description}`;
+	});
+	return {
+		description: "Act on the prime whose efficacy you audit, as far as your authority goes. Firestorm queues it and carries it out on its next tick; what came of it reaches you in a message. Actions: " + descriptions.join("; ") + ".",
+		parameters: { type: "object", properties, required: ["action"], additionalProperties: false },
+	};
+}
+
 const stringList = (description: string) => ({ type: "array", description, items: { type: "string" } });
 
 // How long a call keeps retrying a bridge that refuses it or answers 5xx: as long as the web console takes to
@@ -745,26 +774,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "firestorm_watchdog",
 		label: "Act as a prime's efficacy watchdog",
-		description: "Act on the prime whose efficacy you audit, as far as your authority goes. Firestorm queues it and carries it out on its next tick; what came of it reaches you in a message. Actions: `report_finding` {severity: info|warning|needs_director, summary, evidence, recommendation}: a durable finding on the job; needs_director notifies the director; `prune_deadlock` {stop_tasks?, stop_primes?, release_plan_items?, note} (steer or redrive): stop dead tasks and stuck primes under it, release thrashing plan items; `redrive_prime` {amendment, reason} (redrive): append a compensating direction to the prime's goal and start it again on a fresh session.",
 		promptSnippet: "Report findings on a prime's efficacy, prune its deadlocks, or re-drive it",
-		parameters: {
-			type: "object",
-			properties: {
-				action: { type: "string", enum: ["report_finding", "prune_deadlock", "redrive_prime"] },
-				severity: { type: "string", enum: ["info", "warning", "needs_director"] },
-				summary: stringField("report_finding: the finding, in one or two sentences"),
-				evidence: stringField("report_finding: what in the dossier shows it"),
-				recommendation: stringField("report_finding: what should be done"),
-				stop_tasks: { type: "array", items: { type: "integer", minimum: 1 }, description: "prune_deadlock: tasks to stop" },
-				stop_primes: stringList("prune_deadlock: primes under it to stop, by name"),
-				release_plan_items: stringList("prune_deadlock: plan items to release"),
-				note: stringField("prune_deadlock: why, as the prime and the plan will read it"),
-				amendment: stringField("redrive_prime: the direction appended to the prime's goal"),
-				reason: stringField("redrive_prime: why the prime is re-driven"),
-			},
-			required: ["action"],
-			additionalProperties: false,
-		},
+		...watchdogToolContract(),
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		async execute(toolCallId: string, params: Json) {
 			const { activationId, token, baseUrl } = bridge();

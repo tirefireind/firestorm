@@ -5,6 +5,7 @@ authority allows."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -17,6 +18,7 @@ from test_supervise import GOAL, NOW, TRUNK, WORKING, Rig, pull
 from firestorm.bundles.binding import active_bundles
 from firestorm.bundles.manifest import digest, install
 from firestorm.watch import commands
+from firestorm.watch.audit_operations import AUDIT_OPERATIONS
 from firestorm.watch.cases import read_efficacy
 from firestorm.watch.efficacy import SamplingPolicy
 from firestorm.watch.watchdog import Watchdog
@@ -154,8 +156,9 @@ def test_the_auditor_acts_only_as_far_as_its_authority_goes(tmp_path: Path) -> N
         },
     ).startswith("recorded")
     assert "Efficacy watchdog finding" in [item["title"] for item in rig.web.needs_attention()]
-    # Steering frees a dead task's token.
-    act("steer", "prune_deadlock", {"stop_tasks": [2], "note": "dead for six hours"})
+    # Steering frees a dead task's token even if a later item in the command fails.
+    with pytest.raises(ValueError, match="invalid literal"):
+        act("steer", "prune_deadlock", {"stop_tasks": [2, "not a task"], "note": "dead for six hours"})
     assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=2).state == "stopped"
     with pytest.raises(ValueError, match="needs more than the steer authority"):
         act("steer", "redrive_prime", {"amendment": "x"})
@@ -379,6 +382,8 @@ def test_historical_sampling_slots_keep_their_abi_and_missing_slots_use_installe
         if target["adapter"] == "watchdog"
     ]
     label = auditor["decisions"]["score"]["label"]
+    # The saved prompt predates the generated help input.
+    auditor["inputs"]["auditor"] = ["job", "dossier", "authority"]
     # Use the same label but pin a different layer with the historical positional ABI.
     historical = """\
 def score(facts):
@@ -520,27 +525,27 @@ def test_a_watchdog_finding_is_recorded_without_waking_the_prime(tmp_path: Path,
 
 
 def test_the_auditor_acts_through_its_tool_only_as_far_as_its_authority_goes(tmp_path: Path) -> None:
+    assert AUDIT_OPERATIONS.keys() == Watchdog._handlers.keys()
 
     rig, head = dry_run(tmp_path, authority="steer")
     rig.ask(head, "spawn_task", title="Stuck", brief="b", base=WORKING)
     rig.tick(200)
     rig.tick(20 * 60)
     auditor = auditor_of(rig)[0]["activation_id"]
+    # Intake accepts the raw object: numeric strings and extra fields are not Pi-schema validated.
+    payload = {"stop_tasks": ["6"], "note": "dead for six hours", "extra": True}
+    request = {"command_id": "w1", "action": "prune_deadlock", "payload": payload}
+    assert not commands.submit_audit_command(rig.web, activation_id=auditor, **request)["duplicate"]
+    queued = rig.web.wq.job_command(id="w1")
+    assert queued.action == "watchdog.prune_deadlock" and json.loads(queued.payload) == payload
+    expected_digest = hashlib.sha256(json.dumps([queued.action, payload], sort_keys=True).encode()).hexdigest()
+    assert queued.payload_hash == expected_digest
+    reordered = {**request, "payload": dict(reversed(tuple(payload.items())))}
+    assert commands.submit_audit_command(rig.web, activation_id=auditor, **reordered)["duplicate"]
     with pytest.raises(ValueError, match="not a live watchdog"):
-        commands.submit_audit_command(
-            rig.web,
-            command_id="w0",
-            activation_id=head,
-            action="report_finding",
-            payload={"severity": "info", "summary": "s"},
-        )
-    commands.submit_audit_command(
-        rig.web,
-        command_id="w1",
-        activation_id=auditor,
-        action="prune_deadlock",
-        payload={"stop_tasks": [6], "note": "dead for six hours"},
-    )
+        commands.submit_audit_command(rig.web, activation_id=head, **request)
+    with pytest.raises(ValueError, match="the watchdog's actions are report_finding, prune_deadlock, redrive_prime"):
+        commands.submit_audit_command(rig.web, activation_id=auditor, **(request | {"action": "stop_task"}))
     commands.submit_audit_command(
         rig.web,
         command_id="w2",
@@ -548,12 +553,25 @@ def test_the_auditor_acts_through_its_tool_only_as_far_as_its_authority_goes(tmp
         action="redrive_prime",
         payload={"amendment": "x", "reason": "y"},
     )
+    # An old pending row with an unknown suffix still settles on the audit route.
+    with rig.web.db:
+        rig.web.wq.insert_job_command(
+            id="old",
+            job_id="sv-netauth",
+            activation_id=auditor,
+            action="watchdog.stop_task",
+            payload='{"task":6}',
+            payload_hash="old",
+        )
     rig.settle(head)
     rig.tick(21 * 60)
     assert rig.dispatch.watches.q.dispatch_task(watch_id="sv-netauth", task=6).state == "stopped"
     told = "\n".join(text for _key, text in rig.runners.messages.get(auditor, []))
     assert "prune_deadlock (w1): task 6 is stopped" in told
     assert "redrive_prime (w2): refused: redrive_prime needs more than the steer authority" in told
+    assert "stop_task (old): refused: stop_task needs more than the steer authority" in told
+    assert told.index("(w1)") < told.index("(w2)") < told.index("(old)")
+    assert rig.web.wq.job_command(id="old").taken_at is not None
     # Unlike a finding, a state-changing action qualifies to wake the prime.
     work = rig.service.work
     [echo] = [row for row in work.records.events(work.config.id) if "watchdog asked prune_deadlock" in row.text]
