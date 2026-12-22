@@ -16,6 +16,7 @@ from firestorm.watch.review_workflow import ReviewRule
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
 STORM = "fixture"
+PREWALK = "prewalk"
 LOGIC = "correctness_and_invariants"
 TESTS = "tests_and_boundaries"
 RECHECK = "p0_recheck"
@@ -123,8 +124,12 @@ def _settled(run, lens, findings=(), **report):
     }
 
 
+def _prewalk(run):
+    return {PREWALK: {"state": "completed", "activation_id": f"{run}-{PREWALK}"}}
+
+
 def _reports(run, left=(), right=()):
-    return {LOGIC: _settled(run, LOGIC, left), TESTS: _settled(run, TESTS, right)}
+    return {**_prewalk(run), LOGIC: _settled(run, LOGIC, left), TESTS: _settled(run, TESTS, right)}
 
 
 def _round(host, binding, run, *, blob="first"):
@@ -161,9 +166,9 @@ def test_fresh_eyes_routes_ui_changes_and_uses_mixed_models(tmp_path):
 
     def offers(*paths):
         patch["files"] = [{"path": path, "status": "M"} for path in paths]
-        return binding.plan(event, {})["actors"]
+        return binding.plan(event, _prewalk(event["run_id"]))["actors"]
 
-    assert set(offers("projects/firestorm/pi/src/index.ts")) == {LOGIC, TESTS}
+    assert set(offers("projects/firestorm/pi/src/index.ts")) == {PREWALK, LOGIC, TESTS}
     for path in (
         "templates/pane.j2", "web/static/js/pane.js", "web/static/pane.ts",
         "web/index.html", "web/meta.html.j2", "web/pane.tsx", "web/pane.jsx", "web/pane.css",
@@ -179,9 +184,11 @@ def test_fresh_eyes_routes_ui_changes_and_uses_mixed_models(tmp_path):
         "security_and_capabilities": "gpt-6.1-terra",
         "ui_and_live_state": "gpt-6-luna",
     }
-    assert set(roster) == set(expected_models)
+    assert set(roster) == {PREWALK, *expected_models}
     for lens, name in expected_models.items():
-        model = roster[lens]["actor"]["model"]
+        offer = roster[lens]
+        assert offer["fork_from"] == PREWALK
+        model = offer["actor"]["model"]
         assert (model["provider"], model["model"], model["thinking"], model["tier"]) == (
             "openai", name, "high", "workhorse",
         )
@@ -210,8 +217,11 @@ def test_fresh_rounds_merge_cosine_fall_back_expire_and_target_critical_rechecks
     )
     with MemoryHostEffects(embeddings=vectors) as host:
         first = _round(host, binding, "head1")
-        offered = first()["actors"]
-        assert list(offered) == [LOGIC, TESTS]
+        phase_zero = first()
+        assert list(phase_zero["actors"]) == [PREWALK] and phase_zero["suspended"]
+        offered = first(actor_results=_prewalk("head1"))["actors"]
+        assert list(offered) == [PREWALK, LOGIC, TESTS]
+        assert offered[PREWALK] == phase_zero["actors"][PREWALK]
         assert offered[LOGIC]["inputs"]["patch"] == _event("head1")["change"]["patch"]
         reports = _reports("head1", [DROP, CRITICAL], [COSINE])
         plan = first(actor_results=reports)
@@ -255,6 +265,7 @@ def test_fresh_rounds_merge_cosine_fall_back_expire_and_target_critical_rechecks
         assert waiting["suspended"]
         assert waiting["publications"] == []
         recheck = waiting["actors"][RECHECK]
+        assert "fork_from" not in recheck and "prewalk_forked" not in recheck["inputs"]
         assert recheck["actor"]["budget"]["elapsed"]["seconds"] < 600
         assert [c["finding_key"] for c in recheck["inputs"]["candidates"]] == [critical["finding_key"]]
         reports2[RECHECK] = _settled("head2", RECHECK, rechecks=[confirmation], limitations=["Build not run."])

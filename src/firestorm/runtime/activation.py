@@ -33,10 +33,16 @@ class SessionFork(TypedDict):
     redact_paths: NotRequired[tuple[tuple[str, str], ...]]
 
 
-def _materialize_pi_fork(session_dir: Path, options: SessionFork, cwd: Path, canonical_workspace: bool) -> str:
+def prepare_pi_fork(activation_root: Path, options: SessionFork, cwd: Path, canonical_workspace: bool) -> str:
+    """Materialize a private Pi session before dispatch, returning its new resume ID."""
+    session_dir = activation_root / "pi-session"
     if session_dir.is_symlink() or session_dir.parent.is_symlink():
         raise ValueError("Pi fork session path must not be a symlink")
+    activation_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     session_dir.mkdir(mode=0o700, exist_ok=True)
+    journal = runner_journal_path(activation_root)
+    if (journal.exists() and journal.stat().st_size) or any(session_dir.glob("*.jsonl")):
+        raise ValueError("a Pi session fork requires a fresh activation session")
     host_cwd = str(cwd.resolve())
     session_cwd = str(CANONICAL_WORKSPACE) if canonical_workspace else host_cwd
     paths = options.get("redact_paths", ())
@@ -290,6 +296,7 @@ class ActivationManager:
         worker_session_root: str | None = None,
         worker_pi_session_id: str | None = None,
         fork_from_session: SessionFork | None = None,
+        prepared_fork_id: str | None = None,
         canonical_workspace: bool = False,
         recover_only: bool = False,
         start_idle: bool = False,
@@ -339,8 +346,11 @@ class ActivationManager:
             raise ValueError("an appended system prompt is for a critic, supervisor, or interactive room")
         if canonical_workspace and (profile.filesystem != "source_read_only" or unsandboxed or text_only):
             raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
-        if fork_from_session is not None and (worker_session_root or worker_pi_session_id or recover_only):
+        new_fork = fork_from_session is not None or prepared_fork_id is not None
+        if new_fork and (worker_session_root is not None or worker_pi_session_id is not None or recover_only):
             raise ValueError("a Pi session fork cannot continue or recover an existing session")
+        if fork_from_session is not None and prepared_fork_id is not None:
+            raise ValueError("a Pi session fork must be requested or prepared, not both")
         if worker_session_root is not None:
             # A mender resumes the repair it opened a pull request for;
             # a supervisor's head, lost with its runner, resumes itself.
@@ -384,9 +394,21 @@ class ActivationManager:
             if worker_session_root
             else runner_root / "pi-session"
         )
-        if worker_pi_session_id is not None:
-            worker_pi_transcript(session_dir, worker_pi_session_id)
+        pi_session_id = worker_pi_session_id
+        if pi_session_id is not None:
+            worker_pi_transcript(session_dir, pi_session_id)
         journal = runner_journal_path(runner_root)
+        if new_fork and journal.exists() and journal.stat().st_size:
+            raise ValueError("a Pi session fork requires a fresh activation session")
+        if prepared_fork_id is not None:
+            # Preflight may have copied into this child's directory before recording the
+            # final prompt. It must never open a worker continuation or a historical run.
+            if runner_root.is_symlink() or session_dir.is_symlink():
+                raise ValueError("Pi fork session path must not be a symlink")
+            worker_pi_transcript(session_dir, prepared_fork_id)
+            if [path.name for path in session_dir.glob("*.jsonl")] != [f"fork_{prepared_fork_id}.jsonl"]:
+                raise ValueError("a prepared Pi fork must be the only saved session in the new activation")
+            pi_session_id = prepared_fork_id
         control = runner_root / "control.sock"
         events = runner_root / "events.sock"
         driver = driver_root / "driver.sock"
@@ -433,9 +455,7 @@ class ActivationManager:
                     raise ValueError("existing activation was not interrupted for runner recovery")
                 resume_runner = True
         if fork_from_session is not None:
-            if resume_runner or any(session_dir.glob("*.jsonl")):
-                raise ValueError("a Pi session fork requires a fresh activation session")
-            worker_pi_session_id = _materialize_pi_fork(session_dir, fork_from_session, cwd, canonical_workspace)
+            pi_session_id = prepare_pi_fork(runner_root, fork_from_session, cwd, canonical_workspace)
         if recover_only and (not resume_runner or not any(session_dir.glob("*.jsonl"))):
             raise ValueError("runner recovery requires a stopped runner and saved Pi session")
         command = [
@@ -585,8 +605,8 @@ class ActivationManager:
             if type(compact_at_tokens) is not int:
                 raise ValueError("a compaction threshold is a whole number of tokens")
             command.extend(["--compact-at-tokens", str(compact_at_tokens)])
-        if worker_pi_session_id is not None:
-            command.extend(["--resume-pi-session-id", worker_pi_session_id])
+        if pi_session_id is not None:
+            command.extend(["--resume-pi-session-id", pi_session_id])
         if review_report_contract is not None:
             command.extend(["--review-report-contract", review_report_contract])
         if system_prompt is not None:

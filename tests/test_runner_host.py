@@ -1142,6 +1142,32 @@ def test_launch_opens_private_fork_at_canonical_cwd_with_child_model(tmp_path, m
     assert source.read_bytes() == before
 
 
+def test_prepared_fork_cannot_continue_recover_or_open_another_activation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    manager = ActivationManager(instance_root=Path("i"), runner_command=["runner"])
+    spawn = Mock()
+    monkeypatch.setattr(manager.tmux, "launch", spawn)
+    options = {"activation_id": "child", "cwd": tmp_path, "role": "critic", "bazel_cache_dir": tmp_path / "cache"}
+    with pytest.raises(ValueError, match="needs a source activation"):
+        manager.launch(**options, worker_pi_session_id="prepared")
+    for conflict in ({"worker_session_root": "parent", "worker_pi_session_id": "prior"}, {"recover_only": True}):
+        with pytest.raises(ValueError, match="cannot continue or recover"):
+            manager.launch(**options, prepared_fork_id="prepared", **conflict)
+    root = Path("i/activations/child")
+    prior = root.with_name("parent") / "pi-session" / "fork_prepared.jsonl"
+    prior.parent.mkdir(parents=True)
+    prior.write_text('{"type":"session","version":3,"id":"prepared"}\n')
+    with pytest.raises(ValueError, match="transcript is unavailable"):
+        manager.launch(**options, prepared_fork_id="prepared")
+    local = root / "pi-session" / prior.name
+    local.parent.mkdir()
+    shutil.copyfile(prior, local)
+    runner_journal_path(root).write_text('{"type":"runner_stopped"}\n')
+    with pytest.raises(ValueError, match="requires a fresh activation session"):
+        manager.launch(**options, prepared_fork_id="prepared")
+    spawn.assert_not_called()
+
+
 def test_a_restored_runner_waits_for_the_wake_message_without_a_model_turn(tmp_path: Path) -> None:
     async def exercise() -> None:
         root = tmp_path / "resumed"

@@ -530,6 +530,7 @@ class RunnerHost:
             "model_error": False,
             "model_error_sequence": None,
             "settled_model_error_sequence": None,
+            "settled_aborted": False,
             "last_tool_activity_at": None,
             "outcome": None,
             "usage": {
@@ -631,6 +632,7 @@ class RunnerHost:
             elif kind == "agent_settled":
                 self._recovered_unsettled_turn = False
                 self._summary["settled_model_error_sequence"] = self._model_error_at_settlement(event)
+                self._summary["settled_aborted"] = bool(event.get("aborted"))
                 self._last_settled_sequence = event["sequence"]
                 self._summary["agent_phase"] = "settled"
             elif kind == "runner_stop_requested":
@@ -1434,6 +1436,7 @@ class RunnerHost:
             self._summary["agent_phase"] = "settled"
             failed_at = self._model_error_at_settlement(event)
             self._summary["settled_model_error_sequence"] = failed_at
+            self._summary["settled_aborted"] = bool(event.get("aborted"))
             if failed_at is not None:
                 event["model_error_sequence"] = failed_at
             # Pi's queues are not drained by settling: an aborted turn (a cancelled tool) can settle with steering

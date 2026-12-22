@@ -365,9 +365,128 @@ def _launched_review_tool(tmp_path, monkeypatch, launch, params):
     return Draft202012Validator(submitted["schema"]), submitted["body"]
 
 
+@pytest.mark.parametrize("outcome", ["forked", "missing", "corrupt", "aborted", "failed", "expired"])
+def test_fresh_panel_runs_prewalk_then_lenses(tmp_path, monkeypatch, outcome):
+    rig = Rig(tmp_path)
+    rig.checkout.files[".claude/CLAUDE.md"] = "Trusted instructions."
+    monkeypatch.setattr(rig.checkout, "tree_blobs", lambda *args: {}, raising=False)
+    watch, pr = _installed_review(rig, _bundle(tmp_path, options="version = 2"), _patch("README.md"))
+    launch_options, commands = [], {}
+    launch_service = watch.launch
+    launch_fake_runner = rig.runners.launch
+    manager = ActivationManager(instance_root=Path("."), runner_command=["runner"])
+
+    async def launch(**kwargs):
+        launch_options.append(kwargs)
+        return await launch_service(**kwargs)
+
+    def launch_runner(**kwargs):
+        with monkeypatch.context() as patch:
+            patch.chdir(tmp_path)  # Keep Unix socket names short.
+            manager.launch(**kwargs)
+        return launch_fake_runner(**kwargs)  # Fake the resulting worker's driver I/O.
+
+    monkeypatch.setattr(manager.tmux, "launch", lambda **kw: commands.update({kw["activation_id"]: kw["command"]}))
+    monkeypatch.setattr(rig.runners, "launch", launch_runner)
+    monkeypatch.setattr(watch, "launch", launch)
+    snapshot = rig.tick(0, watch)
+    assert snapshot["sweep"]["error"] is None, snapshot
+    [prewalk] = rig.runners.launched
+    sid = prewalk["activation_id"]
+    assert launch_options[0]["canonical_workspace"] is True
+    assert launch_options[0]["review_report_contract"] is None
+    prewalk_args = runner_main._parser().parse_args(commands[sid][1:])
+    assert prewalk_args.canonical_workspace and prewalk_args.review_report_contract is None
+    assert prewalk_args.forge_file is None
+    assert prewalk["model_config"]["model"] == "gpt-6.2-sol"
+    prompt = rig.runners.prompts[sid]
+    assert prompt.startswith("PREWALK RECONNAISSANCE ONLY")
+    assert "Orientation Map" in prompt and "firestorm_submit_review" not in prompt
+    assert f"git show {TRUNK}:.claude/CLAUDE.md" in prompt
+    runtime = SimpleNamespace(store=rig.web, driver_path=rig.dispatch_path)
+    routes = watch_routes(lambda: runtime, lambda *_: (rig.web.console_session(sid), None), None)
+    route = next(route for route in routes if route.path == "/api/agent/pr-review")
+    status, response = call(route, body={
+        "activation_id": sid, "pr": pr.number, "head_sha": pr.head_sha,
+        "idempotency_key": "prewalk-report", "report": _report("prewalk"),
+    })
+    assert status == 409 and "cannot submit" in response["error"]
+    assert not rig.web.pr_review_for_activation(sid)
+
+    rig.tick(1, watch)
+    assert len(rig.runners.launched) == 1 and not rig.forgejo.posted
+    source = tmp_path / "activations" / sid / "pi-session" / "saved_parent.jsonl"
+    if outcome in {"forked", "corrupt"}:
+        source.parent.mkdir(parents=True, exist_ok=True)
+        entries = [
+            {"type": "session", "version": 3, "id": "parent", "cwd": "/workspace"},
+            {"type": "message", "id": "u", "parentId": None,
+             "message": {"role": "user", "content": prompt}},
+            {"type": "message", "id": "a", "parentId": "u", "message": {
+                "role": "assistant", "provider": "openai", "model": "gpt-6.2-sol",
+                "content": [{"type": "text", "text": "Orientation Map: README.md"}], "stopReason": "stop",
+            }},
+        ]
+        source.write_text("".join(json.dumps(entry) + "\n" for entry in entries) + ("{\n" if outcome == "corrupt" else ""))
+        before = source.read_bytes()
+    if outcome != "expired":
+        rig.settle(sid)
+        if outcome == "aborted":
+            rig.runners.summaries[sid]["settled_aborted"] = True
+        if outcome == "failed":
+            rig.runners.summaries[sid]["settled_model_error_sequence"] = 1
+    when = 481 if outcome == "expired" else 2
+    snapshot = rig.tick(when, watch)
+    assert snapshot["sweep"]["error"] is None, snapshot
+    assert rig.dispatch.watches.case(sid).state == {
+        "aborted": "failed", "failed": "failed", "expired": "expired",
+    }.get(outcome, "completed")
+    followup = rig.tick(when + 1, watch)
+    assert len(rig.runners.launched) == 3 and not rig.forgejo.posted, (snapshot, followup)
+    lens_options = launch_options[1:]
+    forks = [options.get("fork_from_session") for options in lens_options]
+    if outcome in {"forked", "corrupt"}:
+        assert forks[0] == forks[1]
+        assert forks[0]["source_transcript"] == source
+        opening = forks[0]["rewrite_opening_user"]
+        assert opening.startswith(f"Orient on PR #{pr.number}") and pr.head_sha in opening
+        assert source.read_bytes() == before
+    else:
+        assert forks == [None, None]
+    assert all(options["canonical_workspace"] is True for options in lens_options)
+    assert [entry["model_config"]["model"] for entry in rig.runners.launched[1:]] == ["gpt-6.1-terra", "gpt-6-luna"]
+    child_sessions = set()
+    for lens in rig.runners.launched[1:]:
+        lens_id = lens["activation_id"]
+        assert lens["canonical_workspace"] is True and lens["review_report_contract"] == "fragments"
+        assert ("You already inspected the diff" in rig.runners.prompts[lens_id]) is (outcome == "forked")
+        args = runner_main._parser().parse_args(commands[lens_id][1:])
+        assert args.canonical_workspace and not args.resume_runner
+        assert args.session_dir == Path("activations") / lens_id / "pi-session"
+        assert args.pi_arg[args.pi_arg.index("--model") + 1] == lens["model_config"]["model"]
+        if outcome == "forked":
+            child_id = args.resume_pi_session_id
+            child_sessions.add(child_id)
+            child = source.parents[2] / lens_id / "pi-session" / f"fork_{child_id}.jsonl"
+            header, user_turn, answer = [json.loads(line) for line in child.read_text().splitlines()]
+            assert (header["cwd"], user_turn["message"]["content"], answer) == ("/workspace", opening, entries[-1])
+        else:
+            assert args.resume_pi_session_id is None
+        rig.web.record_pr_review(
+            command_id=f"report:{lens_id}", activation_id=lens_id, pr=pr.number, head_sha=pr.head_sha,
+            checks=[], verdict="no_verdict", body="Report.", summary="Report.",
+            report={"schema_version": 2, "findings": []}, expected_report_version=2,
+        )
+    if outcome == "forked":
+        assert len(child_sessions) == 2 and "parent" not in child_sessions
+    rig.tick(when + 2, watch)
+    [posted] = rig.forgejo.posted
+    assert posted["event"] == "APPROVED" and "prewalk" not in posted["body"]
+
+
 def test_fresh_lenses_render_bounded_untrusted_pr_description_without_review_history(tmp_path, monkeypatch):
     rig = Rig(tmp_path)
-    bundle = _bundle(tmp_path, options="version = 2")
+    bundle = _bundle(tmp_path, options="version = 2, prewalk = False")
     watch, pr = _installed_review(rig, bundle, _patch("worker.py"))
     prefix = "Expected behavior: keep the queue ordered. {{ reviews }}"
     body = prefix.ljust(4000, "x")
@@ -396,7 +515,7 @@ def test_opted_in_watch_pins_fresh_context_and_pi_report_contracts(tmp_path, mon
     rig = Rig(tmp_path)
     bundle = _bundle(
         tmp_path,
-        options='version = 2, lenses = [review_lens("logic", "Check logic", critic)], '
+        options='version = 2, prewalk = False, lenses = [review_lens("logic", "Check logic", critic)], '
         'dry_run = storm.param("dry-run", "bool", False)',
         local_prompt="{{ patch.from_sha }}..{{ patch.to_sha }} full={{ novelty.full }}\n"
                      "{{ reviews | default('no reviews') }}",
@@ -1381,7 +1500,7 @@ def test_review_publication_respects_pinned_and_live_dry_run(
     monkeypatch.setattr(rig.checkout, "tree_blobs", lambda *args: {}, raising=False)
     bundle = _bundle(
         tmp_path,
-        options=f'version = {version}, lenses = [review_lens("logic", "Check logic", critic)], '
+        options=f'version = {version}, prewalk = False, lenses = [review_lens("logic", "Check logic", critic)], '
         'dry_run = storm.param("dry-run", "bool", False)',
     )
     watch, candidate = _installed_review(rig, bundle, _patch("worker.py"))
