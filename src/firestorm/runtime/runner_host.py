@@ -418,7 +418,7 @@ class RunnerHost:
         # The launcher still sends the legacy role selector.
         session_class = role or RUNNER_HOST_DEFAULT_SESSION_CLASS
         profile = profile_for(session_class)
-        if unsandboxed and (not profile.allows("unsandboxed") or local_only):
+        if unsandboxed and not profile.allows_unsandboxed(local_only=local_only):
             raise ValueError("only a director's head can run unsandboxed")
         self.unsandboxed = unsandboxed
         if bazel_cache_dir is None:
