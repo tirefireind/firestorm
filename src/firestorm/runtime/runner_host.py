@@ -44,7 +44,7 @@ from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.control_sandbox import forge_environment, prepare_session_sandbox
 from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, durable_runner_event, is_assistant_delta
 from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
-from firestorm.runtime.paths import session_files, valid_pi_session_id, worker_pi_transcript
+from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, session_files, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.worker_checks import resolve_worker_checks, validate_test_policy
@@ -379,6 +379,7 @@ class RunnerHost:
         forge_file: Path | None = None,
         local_only: bool = False,
         unsandboxed: bool = False,
+        canonical_workspace: bool = False,
         ledger_home: Path | None = None,
         ci_diagnostics: bool = False,
         agent_id: str | None = None,
@@ -420,7 +421,11 @@ class RunnerHost:
         profile = profile_for(session_class)
         if unsandboxed and not profile.allows_unsandboxed(local_only=local_only):
             raise ValueError("only a director's head can run unsandboxed")
+        if canonical_workspace and (unsandboxed or profile.filesystem != "source_read_only"):
+            raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
         self.unsandboxed = unsandboxed
+        self.canonical_workspace = canonical_workspace
+        self.activation_cache_dir = journal_path.parent / ACTIVATION_BAZEL_CACHE_DIR if canonical_workspace else None
         if bazel_cache_dir is None:
             if role is not None:
                 raise ValueError(f"a {session_class} needs an explicit Bazel cache")
@@ -873,6 +878,10 @@ class RunnerHost:
                 ledger_home=self.ledger_home,
                 cache_root=self.cache_root,
                 local_only=self.local_only,
+                **(
+                    {"canonical_workspace": True, "activation_cache_dir": self.activation_cache_dir}
+                    if self.canonical_workspace else {}
+                ),
             )
         resume_session = self._ever_started and any(self.session_dir.glob("*.jsonl"))
         expected_id = self.resume_pi_session_id
@@ -913,7 +922,8 @@ class RunnerHost:
             if self.ledger_home is not None:
                 base_env["TATTLE_HOME"] = str(self.ledger_home.resolve())
         self.rpc = await PiRpcProcess.start(
-            cwd=pi_cwd,
+            # Bubblewrap sets the guest cwd; the mount point need not exist on the host.
+            cwd=self.cwd if self.canonical_workspace else pi_cwd,
             session_dir=self.session_dir.resolve() if sandbox else self.session_dir,
             on_event=self._on_pi_event,
             executable=sandbox.executable if sandbox else self.executable,

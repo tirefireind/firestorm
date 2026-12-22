@@ -13,17 +13,48 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import NotRequired, Sequence, TypedDict
 
 from firestorm.plugins.agent import PROFILES, RUNNER_DEFAULT_SESSION_CLASS, profile_for
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.journal import LIFECYCLE_LOG, last_complete_line, runner_journal_path
-from firestorm.runtime.paths import driver_directory, valid_pi_session_id, worker_pi_transcript
+from firestorm.runtime.paths import CANONICAL_WORKSPACE, driver_directory, valid_pi_session_id, worker_pi_transcript
+from firestorm.runtime.pi_session_fork import fork_pi_session
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
 from firestorm.runtime.suspension import resume_activation, suspend_activation
 from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
 from firestorm.runtime.worker_checks import resolve_worker_checks, validate_test_policy
+
+class SessionFork(TypedDict):
+    source_transcript: Path
+    cut_turn: NotRequired[int | None]
+    rewrite_opening_user: NotRequired[str | None]
+    redact_paths: NotRequired[tuple[tuple[str, str], ...]]
+
+
+def _materialize_pi_fork(session_dir: Path, options: SessionFork, cwd: Path, canonical_workspace: bool) -> str:
+    if session_dir.is_symlink() or session_dir.parent.is_symlink():
+        raise ValueError("Pi fork session path must not be a symlink")
+    session_dir.mkdir(mode=0o700, exist_ok=True)
+    host_cwd = str(cwd.resolve())
+    session_cwd = str(CANONICAL_WORKSPACE) if canonical_workspace else host_cwd
+    paths = options.get("redact_paths", ())
+    if canonical_workspace and not any(source == host_cwd for source, _ in paths):
+        paths = (*paths, (host_cwd, session_cwd))
+    with tempfile.TemporaryDirectory(dir=session_dir) as temporary:
+        staging = Path(temporary) / "fork.jsonl"
+        session_id = fork_pi_session(
+            options["source_transcript"],
+            staging,
+            cut_turn=options.get("cut_turn"),
+            rewrite_opening_user=options.get("rewrite_opening_user"),
+            canonical_cwd=session_cwd,
+            redact_paths=paths,
+        )
+        staging.rename(session_dir / f"fork_{session_id}.jsonl")
+    return session_id
+
 
 ORPHAN_STOP_GRACE_SECONDS = 15
 PI_EXTENSION = Path(__file__).resolve().parents[3] / "pi" / "src" / "index.ts"
@@ -258,6 +289,8 @@ class ActivationManager:
         model_config: dict | None = None,
         worker_session_root: str | None = None,
         worker_pi_session_id: str | None = None,
+        fork_from_session: SessionFork | None = None,
+        canonical_workspace: bool = False,
         recover_only: bool = False,
         start_idle: bool = False,
         bazel_cache_dir: Path | None = None,
@@ -304,6 +337,10 @@ class ActivationManager:
             raise ValueError("an actions manifest is for a supervisor or interactive chat")
         if system_prompt is not None and not profile.allows("system_prompt"):
             raise ValueError("an appended system prompt is for a critic, supervisor, or interactive room")
+        if canonical_workspace and (profile.filesystem != "source_read_only" or unsandboxed or text_only):
+            raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
+        if fork_from_session is not None and (worker_session_root or worker_pi_session_id or recover_only):
+            raise ValueError("a Pi session fork cannot continue or recover an existing session")
         if worker_session_root is not None:
             # A mender resumes the repair it opened a pull request for;
             # a supervisor's head, lost with its runner, resumes itself.
@@ -395,6 +432,10 @@ class ActivationManager:
                 ):
                     raise ValueError("existing activation was not interrupted for runner recovery")
                 resume_runner = True
+        if fork_from_session is not None:
+            if resume_runner or any(session_dir.glob("*.jsonl")):
+                raise ValueError("a Pi session fork requires a fresh activation session")
+            worker_pi_session_id = _materialize_pi_fork(session_dir, fork_from_session, cwd, canonical_workspace)
         if recover_only and (not resume_runner or not any(session_dir.glob("*.jsonl"))):
             raise ValueError("runner recovery requires a stopped runner and saved Pi session")
         command = [
@@ -494,6 +535,8 @@ class ActivationManager:
             command.append("--start-idle")
         if unsandboxed:
             command.append("--unsandboxed")
+        if canonical_workspace:
+            command.append("--canonical-workspace")
         if not text_only:
             tools = list(profile.tools)
             if unsandboxed and profile.allows("unsandboxed_shell"):

@@ -15,5 +15,14 @@ const real = (process.env.PATH ?? "").split(":").filter(Boolean).map(dir => join
 	try { accessSync(path, constants.X_OK); return realpathSync(dirname(path)) !== shimDir; } catch { return false; }
 });
 if (!real) { console.error("bazel: no bazel beyond Firestorm's guard on PATH"); process.exit(2); }
-const result = spawnSync(real, [argv[verbAt], ...checked.args], { stdio: "inherit" });
+const verb = argv[verbAt];
+let args = checked.args;
+const separator = args.indexOf("--");
+const options = separator < 0 ? args : args.slice(0, separator);
+const convenience = "--experimental_convenience_symlinks";
+if (["build", "test", "run"].includes(verb) && !options.some(arg => arg === convenience || arg.startsWith(convenience + "="))) {
+	try { accessSync(process.cwd(), constants.W_OK); }
+	catch { args = [convenience + "=ignore", ...args]; }
+}
+const result = spawnSync(real, [verb, ...args], { stdio: "inherit" });
 process.exit(result.status ?? 1);

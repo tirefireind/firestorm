@@ -88,6 +88,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--local-only", action="store_true", help="fork: no forge credentials or shared Git config")
     parser.add_argument("--unsandboxed", action="store_true", help="run the director's head directly on the host")
+    parser.add_argument("--canonical-workspace", action="store_true", help="mount the read-only source at /workspace")
     return parser
 
 
@@ -124,6 +125,7 @@ async def _run(args: argparse.Namespace) -> None:
         forge_file=args.forge_file,
         local_only=args.local_only,
         unsandboxed=args.unsandboxed,
+        canonical_workspace=args.canonical_workspace,
         ledger_home=args.ledger_home,
         ci_diagnostics=args.ci_diagnostics,
         review_report_contract=args.review_report_contract,

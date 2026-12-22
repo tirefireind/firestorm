@@ -58,7 +58,8 @@ from firestorm.plugins.registry import PLUGINS
 from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.journal import runner_journal_path
-from firestorm.runtime.paths import driver_directory
+from firestorm.runtime.activation import SessionFork
+from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, driver_directory
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, settled_model_failure
 from firestorm.statechart import StateChart
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
@@ -93,7 +94,7 @@ from firestorm.watch.config import (
 )
 from firestorm.watch.duty_records import observe_decision, project
 from firestorm.watch.efficacy import SamplingPolicy
-from firestorm.watch.lifecycle import seconds
+from firestorm.watch.lifecycle import remove_scratch_tree, seconds
 from firestorm.watch.mend import Mending
 from firestorm.watch.mend_policy import bind_mend_turn
 from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
@@ -1283,6 +1284,8 @@ class WatchService:
         forge: dict[str, str] | None,
         now: datetime,
         resume: tuple[str, str] | None = None,
+        fork_from_session: SessionFork | None = None,
+        canonical_workspace: bool = False,
         start_idle: bool = False,
         role: str | None = None,
         unsandboxed: bool = False,
@@ -1308,7 +1311,8 @@ class WatchService:
     ) -> str | None:
         """Start one activation of one of the source's roles, its first by default. Returns why it
         did not start, if it did not. `resume` is the activation whose Pi session this one
-        continues, and that session's id. `start_idle` continues a conversation without a new turn."""
+        continues, and that session's id. A `fork_from_session` instead copies a prefix to a new ID and
+        private file. `start_idle` opens the session without a new turn."""
         bound = self.bound
         config = self.config
         coordination = _CoordinationContext(config, detached=bool(self.conversation))
@@ -1469,6 +1473,8 @@ class WatchService:
                 **({"system_prompt": system_prompt} if system_prompt is not None else {}),
                 **({"review_report_contract": review_report_contract} if review_report_contract is not None else {}),
                 **({"worker_session_root": resume[0], "worker_pi_session_id": resume[1]} if resume else {}),
+                **({"fork_from_session": fork_from_session} if fork_from_session is not None else {}),
+                **({"canonical_workspace": True} if canonical_workspace else {}),
                 **({"start_idle": True} if start_idle else {}),
                 **({"compact_at_tokens": compact_at_tokens} if compact_at_tokens is not None else {}),
             )
@@ -2180,9 +2186,11 @@ class WatchService:
                 self._finished_sessions.pop(activation_id, None)
 
     def release_resources(self, activation_id: str) -> None:
-        """Once an activation's runner has stopped: its worktree goes, with the scratch in it,
-        and so does its Pi session's `tool-logs/` scratch. The session log stays: it holds what
-        the agent consumed, and is the record. Neither goes while another activation uses it."""
+        """Release the stopped activation's leases; reclaim its private build cache best-effort.
+
+        Session tool logs may still be shared by a live runner. The transcript stays: it holds
+        what the agent consumed and is the record.
+        """
         free = getattr(self.work, "free", None)
         now = datetime.now(timezone.utc)
         try:
@@ -2203,6 +2211,13 @@ class WatchService:
             return
         self.audit.release_all(activation_id, now, detail="runner stopped")
         self.unreleased.discard(activation_id)
+        cache = self.instance_root / "activations" / activation_id / ACTIVATION_BAZEL_CACHE_DIR
+        try:
+            remove_scratch_tree(cache)
+        except FileNotFoundError:
+            pass  # Most activations have no private cache.
+        except OSError as exc:
+            log.warning("could not reclaim private build cache for %s: %s", activation_id, exc)
         if self.conversation:
             return  # Retain conversation tool receipts alongside its saved transcript.
         root_of = getattr(self.work, "session_root_of", lambda _activation_id: None)
