@@ -69,6 +69,7 @@ from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.topics import TopicStore
 from firestorm.trackers.tattle import TattleError
 from firestorm.watch import commands, cross_storm
+from firestorm.watch.audit_operations import ADVISE, AUDIT_NAMESPACE, REPORT_FINDING, decode_audit_action
 from firestorm.watch.cases import with_assignment_reservations
 from firestorm.watch.config import AssignmentAllocation, WatchConfig
 from firestorm.watch.duty_records import observe_decision
@@ -1366,7 +1367,7 @@ class Supervising:
         config = self.config
         for command in self.service.web_store.take_job_commands(config.id):
             root = self.service.web_store.envelopes.cause(command_cause(command["id"]))
-            audited = command["action"].removeprefix(commands.AUDIT_COMMAND_PREFIX)
+            audited = decode_audit_action(command["action"])
             try:
                 if conversation := self.service.conversation:
                     action = command["action"]
@@ -1376,10 +1377,10 @@ class Supervising:
                         raise ValueError(f"{action} is unavailable in this conversation")
                     # Recheck commands that an older console may have admitted under wider permissions.
                     commands.require_control_authority(action, config)
-                if audited != command["action"]:
+                if audited is not None:
                     # The auditor's own action, only as far as the authority its prime's source gave it.
                     said = await Watchdog(self, thresholds=self.config.watchdog_thresholds).act(
-                        config.watchdog_authority or "advise", audited, command["payload"], now
+                        config.watchdog_authority or ADVISE, audited, command["payload"], now
                     )
                 else:
                     payload = command["payload"]
@@ -1398,7 +1399,7 @@ class Supervising:
                 said = f"WARNING: database busy; mailbox send not confirmed. Retry with message_id {payload['message_id']}"
             finally:
                 commands.settle(self.service.web_store, command["id"])
-            if audited == command["action"]:
+            if audited is None:
                 actor = "The director asked" if command["activation_id"] == commands.CONTROL_MCP_OWNER else "You asked"
                 self.records.event(
                     config.id,
@@ -1412,7 +1413,7 @@ class Supervising:
                 await self._send(
                     command["activation_id"],
                     f"You asked {audited} ({command['id']}): {said}",
-                    f"watchdog:{command['id']}",
+                    f"{AUDIT_NAMESPACE}:{command['id']}",
                 )
             except ValueError as exc:
                 log.warning("could not tell the auditor of %s: %s", config.id, exc)
@@ -2909,8 +2910,8 @@ class Supervising:
                     if alarm["name"] in ("priority_stall", "premature_victory_stall"):
                         self.records.event(self.config.id, f"{alarm['detail']} {alarm['recommendation']}", now)
                 await watchdog.act(
-                    "advise",
-                    "report_finding",
+                    ADVISE,
+                    REPORT_FINDING,
                     {
                         "severity": watchdog.initial_severity(sample.fresh, has_auditor),
                         "summary": "\n".join(f"{alarm['name']}: {alarm['detail']}" for alarm in sample.fresh),

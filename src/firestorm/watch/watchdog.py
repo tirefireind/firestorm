@@ -2,14 +2,7 @@
 schedule at no model cost, a forensic dossier when an alarm trips, and the bounded actions the
 watchdog's auditor may take, by the authority it was given.
 
-The auditor is woken once per distinct alarm. It acts only through `act`:
-
-- report_finding (advise and up): a durable finding on the job, and the director notified when
-  it needs their judgment;
-- prune_deadlock (steer and up): stop dead tasks and stuck child primes to free their tokens, and
-  release thrashing plan items with a note;
-- redrive_prime (redrive): append a compensating direction to the prime's goal, which re-drives
-  it on a fresh session with its branches, pull requests, ledgers and plan intact.
+The auditor is woken once per distinct alarm. It acts only through `act`.
 """
 
 from __future__ import annotations
@@ -23,15 +16,10 @@ from typing import Any, Callable
 from firestorm.bundles.mirror import mirror, mirror_text
 from firestorm.plugins.forgejo import GREEN
 from firestorm.trackers.tattle import packaged_tracker
+from firestorm.watch.audit_operations import AUDIT_OPERATIONS, REPORT_FINDING, SEVERITIES
 from firestorm.watch.efficacy import Activity, Held, PlanEvent, Scorecard, Thresholds, scorecard
 from firestorm.watch.mend_policy import MENDER
 
-AUTHORITY = {
-    "advise": ("report_finding",),
-    "steer": ("report_finding", "prune_deadlock"),
-    "redrive": ("report_finding", "prune_deadlock", "redrive_prime"),
-}
-SEVERITIES = ("info", "warning", "needs_director")
 #: How far back a scorecard looks when nothing has merged.
 WINDOW = timedelta(hours=24)
 REDUCTION_WINDOW = timedelta(hours=6)
@@ -383,9 +371,10 @@ class Watchdog:
     # -- what the auditor may do ---------------------------------------------------------------
 
     async def act(self, authority: str, action: str, payload: dict[str, Any], now: datetime) -> str:
-        if action not in AUTHORITY.get(authority, ()):
+        operation = AUDIT_OPERATIONS.get(action) if isinstance(action, str) else None
+        if operation is None or not operation.allows(authority):
             raise ValueError(f"refused: {action} needs more than the {authority} authority this watchdog has")
-        return await getattr(self, f"_{action}")(payload, now)
+        return await self._handlers[action](self, payload, now)
 
     async def _report_finding(self, payload: dict[str, Any], now: datetime) -> str:
         severity = payload.get("severity")
@@ -446,3 +435,9 @@ class Watchdog:
         )
         set_job_goal(web, job, amended, note=f"efficacy watchdog: {str(payload.get('reason') or 'redrive')[:180]}")
         return "amended the goal; the prime re-drives on a fresh session at its next sweep"
+
+    _handlers = {
+        REPORT_FINDING: _report_finding,
+        "prune_deadlock": _prune_deadlock,
+        "redrive_prime": _redrive_prime,
+    }

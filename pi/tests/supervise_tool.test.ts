@@ -5,11 +5,15 @@ import extension from "../src/index.ts";
 
 const manifest = JSON.parse(readFileSync(new URL("../actions.json", import.meta.url), "utf8"));
 
-function supervise(): any {
+function registeredTools() {
 	const tools = new Map<string, any>();
 	extension({ registerCommand() {}, registerTool(tool: any) { tools.set(tool.name, tool); }, on() {}, appendEntry() {},
 		sendMessage() {} } as any);
-	return tools.get("firestorm_supervise");
+	return tools;
+}
+
+function supervise(): any {
+	return registeredTools().get("firestorm_supervise");
 }
 
 test("the supervise tool is built from the actions declared in Starlark, never written twice", () => {
@@ -22,6 +26,21 @@ test("the supervise tool is built from the actions declared in Starlark, never w
 	assert.equal(tool.parameters.properties.consultation_id.type, "string");
 	assert.equal(tool.parameters.properties.pr.type, "integer");
 	assert.deepEqual(tool.parameters.properties.grade.enum, manifest.actions.grade_turn.args.grade.values);
+});
+
+test("efficacy operations have a separate tool with the same schema and tier help", () => {
+	const tools = registeredTools();
+	const audit = tools.get("firestorm_watchdog");
+	const actions = ["report_finding", "prune_deadlock", "redrive_prime"];
+	assert.deepEqual(audit.parameters.properties.action.enum, actions);
+	assert.ok(actions.every(action => !tools.get("firestorm_supervise").parameters.properties.action.enum.includes(action)));
+	assert.deepEqual(audit.parameters.required, ["action"]);
+	assert.equal(audit.parameters.additionalProperties, false);
+	assert.deepEqual(audit.parameters.properties.stop_tasks, {
+		type: "array", items: { type: "integer", minimum: 1 }, description: "prune_deadlock: tasks to stop",
+	});
+	assert.match(audit.description, /`prune_deadlock` \{stop_tasks\?, stop_primes\?, release_plan_items\?, note\} \(steer or redrive\):/);
+	assert.match(audit.description, /`redrive_prime` \{amendment, reason\} \(redrive\):/);
 });
 
 test("a job's own manifest, handed over whole by its runner, adds its custom actions to the tool", t => {

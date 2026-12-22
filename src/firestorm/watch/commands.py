@@ -57,6 +57,7 @@ from firestorm.runtime.attachments import attachment_refs
 from firestorm.runtime.paths import control_cwd, driver_directory, session_files
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.titles import normalize_job_title
+from firestorm.watch.audit_operations import AUDIT_NAMESPACE, encode_audit_action
 from firestorm.watch.cases import read_assignment_occupancy, with_assignment_reservations
 from firestorm.watch.config import (
     DIRECTOR_MCP_OWNER,
@@ -138,15 +139,9 @@ def _checked(action: str, payload: Any, actions: Any = None) -> dict[str, Any]:
     return payload
 
 
-#: Persisted discriminator for audit commands, including commands queued before a restart.
-AUDIT_COMMAND_PREFIX = "watchdog."
-AUDIT_ACTIONS = ("report_finding", "prune_deadlock", "redrive_prime")
-
-
 def submit_audit_command(store: Any, *, command_id: str, activation_id: str, action: str, payload: Any) -> dict[str, Any]:
     """Queue a live auditor's action for its prime's dispatcher."""
-    if action not in AUDIT_ACTIONS:
-        raise ValueError(f"the watchdog's actions are {', '.join(AUDIT_ACTIONS)}")
+    queued_action = encode_audit_action(action)
     if not isinstance(command_id, str) or not 1 <= len(command_id) <= 128:
         raise ValueError("a command needs a bounded command id")
     if not isinstance(payload, dict) or len(json.dumps(payload)) > 20000:
@@ -154,8 +149,7 @@ def submit_audit_command(store: Any, *, command_id: str, activation_id: str, act
     session = store.console_session(activation_id)
     if not session or not session_allows(session["session_class"], session["status"], AUDIT_REPORT_GRANT):
         raise ValueError("this is not a live watchdog activation")
-    action = AUDIT_COMMAND_PREFIX + action
-    digest = hashlib.sha256(json.dumps([action, payload], sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps([queued_action, payload], sort_keys=True).encode()).hexdigest()
     with store.q.transaction(mode="IMMEDIATE"):
         prior = store.wq.job_command(id=command_id)
         if prior:
@@ -166,11 +160,11 @@ def submit_audit_command(store: Any, *, command_id: str, activation_id: str, act
             id=command_id,
             job_id=session["job_id"],
             activation_id=activation_id,
-            action=action,
+            action=queued_action,
             payload=json.dumps(payload),
             payload_hash=digest,
         )
-    store.submit_watch_trigger(session["job_id"], source="watchdog", reason=action)
+    store.submit_watch_trigger(session["job_id"], source=AUDIT_NAMESPACE, reason=queued_action)
     return {"command_id": command_id, "duplicate": False}
 
 
