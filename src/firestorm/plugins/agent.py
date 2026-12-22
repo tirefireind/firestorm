@@ -168,6 +168,11 @@ def admitted_session_classes(surface: str) -> tuple[str, ...]:
     return tuple(name for name, profile in PROFILES.items() if surface in profile.admission)
 
 
+def owner_question_plan_limit(session_class: str) -> int | None:
+    """Return the limit for decision-scoped questions, or None for session-scoped questions."""
+    return _HOST["owner_question_plan_limits"].get(session_class)
+
+
 @dataclass(frozen=True)
 class AuditActivation:
     """An installed audit launch selection; it does not confer session grants."""

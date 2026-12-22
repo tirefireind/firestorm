@@ -434,6 +434,9 @@ def host_policy():
         "model_tiers": ["classical", "fast", "workhorse", "apex"],
         # The namespace is a persisted principal, not a grant or a display label.
         "consultation_author": {"namespace": "apex", "label": "Apex"},
+        # These classes group owner questions by decision scope rather than by session alone.
+        # Membership and the plan limit are independent of admission and grants.
+        "owner_question_plan_limits": {"supervisor": 1},
         # Display metadata for persisted sessions and conversations. These entries
         # do not define capabilities; even historical classes with no profile can appear here.
         "console": {

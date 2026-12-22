@@ -49,7 +49,7 @@ from firestorm.bundles.mirror import mirror
 from firestorm.bundles.reconcile import read_reconcile_state, reconcile_projects
 from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
 from firestorm.commands_catalog import Command, console_commands, slash_command
-from firestorm.consultation import advance_consultation, consultation_graph
+from firestorm.consultation import OwnerDecisionScope, advance_consultation, consultation_graph
 from firestorm.events_view import KINDS as EVENT_KINDS
 from firestorm.events_view import EventFilters, read_events
 from firestorm.flow_page import flow_summary, working_refs
@@ -718,11 +718,12 @@ class Runtime:
             session = self.store.first_running_session(job_id)
         if not session:
             raise ValueError("this job has no live agent session")
-        if (
-            session["session_class"] == "supervisor"
-            and sum(ref.startswith("plan:") for ref in normalized["evidence_refs"]) > 1
-        ):
-            raise ValueError("Ask for one decision per consultation with at most one plan item reference.")
+        decision_scope = OwnerDecisionScope.for_question(
+            session["session_class"],
+            normalized["decision_needed"],
+            normalized["blocked_scope"],
+            normalized["evidence_refs"],
+        )
         self.expire_owner_questions()
         self._replay_runner_journal(session["id"])
         content = dict(
@@ -757,24 +758,17 @@ class Runtime:
                     or not self.store.owns_agent_question(explicit, session["id"])
                 ):
                     raise ValueError("the revision must name this agent's current consultation")
-            if session["session_class"] == "supervisor":
-                plan = {ref for ref in normalized["evidence_refs"] if ref.startswith("plan:")}
-
-                def same_decision(row):
-                    return (
-                        row["decision_needed"] == content["decision_needed"]
-                        and row["blocked_scope"] == content["blocked_scope"]
-                        and {ref for ref in json.loads(row["evidence_refs"]) if ref.startswith("plan:")} == plan
-                    )
-
+            if decision_scope is not None:
                 if explicit:
-                    if not same_decision(explicit):
+                    if not decision_scope.matches_stored(
+                        explicit["decision_needed"], explicit["blocked_scope"], explicit["evidence_refs"]
+                    ):
                         raise ValueError("the revision must name the current consultation for this same decision")
                     open_item = explicit
                 elif matches := [
                     row
                     for row in self.store.q.active_session_consultations(session_id=session["id"])
-                    if same_decision(asdict(row))
+                    if decision_scope.matches_stored(row.decision_needed, row.blocked_scope, row.evidence_refs)
                 ]:
                     row = matches[0]
                     self.store.q.insert_consultation_message(
