@@ -35,6 +35,10 @@ class CapabilityProfile:
     def allows(self, grant: str) -> bool:
         return grant in self.grants
 
+    def allows_unsandboxed(self, *, local_only: bool) -> bool:
+        """Direct execution requires a host grant and is never allowed for local-only sessions."""
+        return self.allows("unsandboxed") and not local_only
+
 
 def _load_host_policy() -> dict[str, Any]:
     """Load only the installed policy, without Stormfile builtins or a module loader."""
