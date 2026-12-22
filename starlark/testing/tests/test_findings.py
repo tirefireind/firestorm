@@ -278,7 +278,7 @@ def test_reconciliation_vector_lookup_uses_medoids_and_only_missing_pairs_fall_b
 
 def test_expire_p1_to_p3_but_carry_prior_p0_until_rechecked():
     inputs = [
-        observation(category="security_or_trust", evidence_kind="executed_check", raw="P2"),
+        observation(category="security_or_trust", evidence_kind="executed_check", raw="P0"),
         observation(category="build_ci_or_config"),
         observation(category="test_coverage_gap", raw="P0"),
         observation(category="style_or_maintainability"),
@@ -318,7 +318,7 @@ def test_bounded_prior_read_preserves_all_live_keys_after_a_full_round_of_expiri
 def test_prior_read_keeps_pending_rechecks_ahead_of_closed_history_and_retains_recent_resolutions():
     pending, old, verified = scored(
         *merged(
-            fragment(observation(category="security_or_trust", evidence_kind="executed_check"), activation="a"),
+            fragment(observation(category="security_or_trust", evidence_kind="executed_check", raw="P0"), activation="a"),
             fragment(observation(path="retired.py"), activation="b"),
             fragment(observation(path="rechecked.py"), activation="c"),
         )
@@ -371,33 +371,39 @@ def test_current_evidence_reopens_resolved_identity(evidence_kind, same_blob):
 
 
 @pytest.mark.parametrize(
-    ("category", "evidence", "steps", "policy"),
+    ("category", "evidence", "steps", "raw", "lenses", "policy"),
     [
-        ("security_or_trust", "executed_check", 1, "P0"),
-        ("security_or_trust", "code_trace", 1, "P1"),
-        ("security_or_trust", "speculative", 1, "P3"),
-        ("bug_or_contract", "executed_check", 1, "P1"),
-        ("convergence_or_lifecycle", "code_trace", 1, "P1"),
-        ("requirement_drift", "code_trace", 1, "P1"),
-        ("requirement_drift", "code_trace", 3, "P2"),
-        ("build_ci_or_config", "executed_check", 1, "P1"),
-        ("test_integrity", "code_trace", 1, "P1"),
-        ("test_coverage_gap", "executed_check", 1, "P2"),
-        ("race_or_failure_edge", "code_trace", 1, "P1"),
-        ("race_or_failure_edge", "executed_check", 1, "P1"),
-        ("race_or_failure_edge", "speculative", 1, "P3"),
-        ("race_or_failure_edge", "code_trace", 2, "P2"),
-        ("bug_or_contract", "executed_check", 2, "P2"),
-        ("style_or_maintainability", "executed_check", 1, "P3"),
+        ("security_or_trust", "executed_check", 1, "P0", 1, "P0"),
+        ("security_or_trust", "executed_check", 1, "P1", 1, "P1"),
+        ("security_or_trust", "executed_check", 1, "P2", 1, "P2"),
+        ("security_or_trust", "code_trace", 1, "P0", 1, "P1"),
+        ("security_or_trust", "speculative", 1, "P0", 1, "P3"),
+        ("bug_or_contract", "executed_check", 1, "P3", 1, "P3"),
+        ("convergence_or_lifecycle", "code_trace", 1, "P0", 1, "P1"),
+        ("requirement_drift", "code_trace", 1, "P0", 1, "P1"),
+        ("requirement_drift", "executed_check", 3, "P0", 1, "P2"),
+        ("build_ci_or_config", "executed_check", 1, "P0", 1, "P1"),
+        ("test_integrity", "code_trace", 1, "P0", 1, "P1"),
+        ("test_coverage_gap", "executed_check", 2, "P0", 1, "P2"),
+        ("race_or_failure_edge", "code_trace", 1, "P0", 1, "P1"),
+        ("race_or_failure_edge", "code_trace", 2, "P0", 3, "P2"),
+        ("bug_or_contract", "executed_check", 2, "P0", 1, "P1"),
+        ("bug_or_contract", "executed_check", 2, "P2", 1, "P2"),
+        ("security_or_trust", "executed_check", 2, "P0", 1, "P1"),
+        ("security_or_trust", "code_trace", 2, "P0", 2, "P2"),
+        ("security_or_trust", "code_trace", 2, "P0", 3, "P1"),
+        ("security_or_trust", "code_trace", 2, "P3", 3, "P3"),
+        ("security_or_trust", "speculative", 2, "P0", 3, "P3"),
+        ("style_or_maintainability", "executed_check", 1, "P0", 1, "P3"),
     ],
 )
-def test_default_scores_observable_classification_not_raw_severity(category, evidence, steps, policy):
-    for raw in ("P0", "P3"):
-        [c] = merged(fragment(observation(category=category, evidence_kind=evidence, steps=steps, raw=raw)))
-        result = findings.default_scorer(c, {})
-        assert result["policy_severity"] == policy
-        assert result["blocking"] is (policy in {"P0", "P1"})
-        assert result["rationale"]
+def test_default_policy_checks_evidence_and_respects_raw_severity_ceiling(category, evidence, steps, raw, lenses, policy):
+    obs = observation(category=category, evidence_kind=evidence, steps=steps, raw=raw)
+    [composite] = merged(*(fragment(obs, activation=f"a{i}", lens=f"lens{i}") for i in range(lenses)))
+    result = findings.default_scorer(composite, {})
+    assert result["policy_severity"] == policy
+    assert result["blocking"] is (policy in {"P0", "P1"})
+    assert result["rationale"]
 
 
 def test_traced_lost_update_blocks_regardless_of_primary_runtime_category():
@@ -408,7 +414,7 @@ def test_traced_lost_update_blocks_regardless_of_primary_runtime_category():
             path="watch/retry.py",
             symbol="record_attempt",
             category=category,
-            raw="P2",
+            raw="P1",
         )
         obs["evidence"] = (
             "The SELECT and absolute UPDATE are separate transactions; both workers can read the old count."
@@ -469,14 +475,16 @@ def test_composite_policy_and_forgejo_render_for_real_finished_command_case():
     )
     active = findings.reconcile_prior(current, [])["composites"]
     scored_by_default = findings_fixture.score(active, "shadow")
-    blocker, note = scored_by_default
-    assert blocker["policy"]["score"] == pytest.approx(0.96)
-    assert blocker["policy"]["factors"]["extra_lens_bonus"] == 0.08
+    defect, note = scored_by_default
+    assert defect["policy"]["score"] == pytest.approx(0.96)
+    assert defect["policy"]["factors"]["extra_lens_bonus"] == 0.08
+    assert not defect["policy"]["blocking"] and defect["policy"]["policy_severity"] == "P2"
     assert not note["policy"]["blocking"] and note["shadow_policies"]["strict"]["blocking"]
     coverage = {"ui": "completed", "invariants": "completed", "tests": "timed_out"}
-    rendered = findings.render_review([note, blocker], coverage, "Checked the finished command display.")
+    rendered = findings.render_review([note, defect], coverage, "Checked the finished command display.")
     assert rendered == findings.render_review(scored_by_default, coverage, "Checked the finished command display.")
-    assert re.findall(r"\[fk:([\w.-]+)\]", rendered) == [blocker["finding_key"]]
+    assert not re.findall(r"(?<!\\)\[fk:([\w.-]+)\]", rendered)
+    assert "Reported impact caps severity at P2" in rendered
     assert rendered.count("Finished rows lose") == 1
     assert "### Non-blocking advisories" in rendered
     assert "Advisory despite reported P0: Missing test coverage" in rendered

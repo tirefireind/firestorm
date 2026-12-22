@@ -11,8 +11,10 @@ Each observation needs:
 - `title`, `claim`, and `evidence`; optionally `suggestion`. For `requirement_drift`, optional `acceptance`
   contains `required`, `actual`, and `acceptance_condition`.
 
-Distinguish a check you ran from a code trace. Use `limitations` if you could not complete the lens;
-do not substitute an empty completed report. Optional `summary` and `checks` describe the work.
+Distinguish a check you ran from a code trace. Use `limitations` for routine scope notes (such as
+unavailable forge metadata or unrun builds); routine `limitations` do not mark the review incomplete.
+Set `incomplete: true` only if you could not inspect the pinned diff or code required for this lens;
+never substitute an empty completed report when blocked. Optional `summary` and `checks` describe the work.
 Do not submit `rechecks`, `verdict`, or policy scores.{{ "\n\n" -}}
 {% else -%}
 You are the independent `{{ lens }}` lens in a Firestorm review panel. The panel, not you, publishes the PR review.

@@ -68,7 +68,8 @@ const fragmentReport = {
 		schema_version: { type: "integer", enum: [2] },
 		summary: fragmentText("One sentence describing the observation pass", 600),
 		checks: { type: "array", maxItems: 24, items: fragmentText("Check performed and its result") },
-		limitations: { type: "array", maxItems: 24, items: fragmentText("Evidence missing or scope not reviewed") },
+		limitations: { type: "array", maxItems: 24, items: fragmentText("Routine scope or verification notes") },
+		incomplete: { type: "boolean", default: false, description: "Set true only if the required pinned diff or code could not be inspected" },
 		findings: {
 			type: "array",
 			maxItems: 24,
