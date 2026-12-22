@@ -283,7 +283,7 @@ class ActivationManager:
     ) -> ManagedActivation:
         self.tmux.session_name(activation_id)  # validate before deriving any filesystem path
         profile = profile_for(role)
-        if unsandboxed and (not profile.allows("unsandboxed") or local_only or text_only):
+        if unsandboxed and (not profile.allows_unsandboxed(local_only=local_only) or text_only):
             raise ValueError("only a director's head can run unsandboxed")
         if text_only and (
             not profile.allows("text_only")

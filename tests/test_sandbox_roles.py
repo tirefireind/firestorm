@@ -411,6 +411,44 @@ def test_apex_runner_launch(tmp_path_factory, monkeypatch, role, apex) -> None:
     assert ("bash" in tools) == (apex or role != "supervisor")
 
 
+@pytest.mark.parametrize(
+    ("role", "local_only", "error"),
+    [
+        pytest.param("mender", False, "only a director's head can run unsandboxed", id="missing-grant"),
+        pytest.param("supervisor", True, "only a director's head can run unsandboxed", id="local-only"),
+        pytest.param("unknown", False, "invalid activation role", id="unknown-role"),
+    ],
+)
+def test_activation_and_direct_runner_independently_refuse_unsandboxed(tmp_path, role, local_only, error):
+    manager, launched = _manager(tmp_path)
+    with pytest.raises(ValueError, match=error):
+        manager.launch(
+            activation_id="act",
+            cwd=tmp_path,
+            role=role,
+            bazel_cache_dir=tmp_path / "cache",
+            unsandboxed=True,
+            local_only=local_only,
+        )
+    assert not launched
+    with pytest.raises(ValueError, match=error):
+        _host(tmp_path, "act", role, unsandboxed=True, local_only=local_only)
+
+
+def test_activation_refuses_unsandboxed_text_only_session(tmp_path):
+    manager, launched = _manager(tmp_path)
+    with pytest.raises(ValueError, match="only a director's head can run unsandboxed"):
+        manager.launch(
+            activation_id="act",
+            cwd=tmp_path,
+            role="supervisor",
+            bazel_cache_dir=tmp_path / "cache",
+            unsandboxed=True,
+            text_only=True,
+        )
+    assert not launched
+
+
 def test_a_primes_auditor_launches_as_its_watch_starts_it(tmp_path) -> None:
     manager, launched = _manager(tmp_path)
     manager.launch(
