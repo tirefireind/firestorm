@@ -106,7 +106,7 @@ def _post_job_notifications(store, job, session):
 
 def _assert_retired(store, job, session):
     assert not any(item["job_id"] == job for item in store.needs_attention())
-    [row] = store.sessions_with_activity(job)
+    [row] = store.console_sessions_with_activity(job)
     assert row["id"] == session and row["attention_count"] == 0
     for query in (
         "SELECT read_at FROM agent_notification WHERE job_id = ?",
@@ -128,7 +128,7 @@ def test_conversation_close_retires_notifications(runtime, auto_close):
         activation_id=session, job_id=job, role="supervisor", task_ref=f"goal:{job}", tasking="Head"
     )
     _post_job_notifications(store, job, session)
-    [row] = store.sessions_with_activity(job)
+    [row] = store.console_sessions_with_activity(job)
     assert row["attention_count"] == 1
 
     async def exercise():

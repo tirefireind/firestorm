@@ -636,8 +636,8 @@ def test_a_sweep_starts_one_mender_at_trunk_head_for_the_oldest_span_that_is_its
         "actor": actor,
         "prompt": prompt,
     }
-    session = rig.web.session(activation_id)
-    assert (session["persona"], session["job_id"], session["tasking"]) == (
+    session = rig.web.console_session(activation_id)
+    assert (session["session_class"], session["job_id"], session["tasking"]) == (
         "mender",
         "cl-mend",
         f"Repair {CLOCK} (flake span 14)",
@@ -669,7 +669,7 @@ def test_a_reported_pull_request_is_believed_once_the_forge_shows_it_and_the_spa
     assert [(row["state"], row["pr"], row["pr_url"]) for row in done["collected"]] == [
         ("opened", 1301, "https://forge/o/r/pulls/1301")
     ]
-    assert rig.runners.stopped == [first] and rig.web.session(first)["status"] == "archived"
+    assert rig.runners.stopped == [first] and rig.web.console_session(first)["status"] == "archived"
     assert not (tmp_path / "activations" / first / "forge.json").exists()
     # The slot it freed went to the next span at once, not at the next interval.
     assert done["sweep"]["reason"] == "slot_freed"

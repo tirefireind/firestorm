@@ -118,7 +118,7 @@ def test_wake_retries_with_full_context_when_compaction_finishes_during_admissio
         attempts.append((command, message, expected_compaction_sequence, compaction_context))
         if len(attempts) == 1:
             # The runner has finished compacting, but web transcript ingestion has not caught up.
-            rig.runners.summaries[head]["last_compaction_sequence"] = rig.web.session(head)["runner_cursor"] + 1
+            rig.runners.summaries[head]["last_compaction_sequence"] = rig.web.console_session(head)["runner_cursor"] + 1
         return await send_notice(
             self,
             command,

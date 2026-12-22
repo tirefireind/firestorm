@@ -210,7 +210,7 @@ def record_helper_exit(rig: Rig, sid: str) -> None:
         sid,
         {
             "activation_id": sid,
-            "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+            "sequence": rig.web.console_session(sid)["runner_cursor"] + 1,
             "type": "runner_stopped",
             "stop_command_id": f"hibernate:{sid}",
         },
@@ -285,7 +285,7 @@ def test_legacy_retirement_retains_implementation_and_transcript(tmp_path: Path,
         # make the runner ineligible for future sweeps.
         rig.tick(1, service, sweep=False)
         assert sid in rig.runners.stopped
-        assert rig.web.session(sid)["status"] == "archived"
+        assert rig.web.console_session(sid)["status"] == "archived"
         assert not rig.checkout.removed
     # Aged DONE implementers are ordinarily GC candidates, even without a worktree.
     assert not rig.web.q.worktree_gc_candidates(cutoff=10**12, job_id=job, worktree_modes='["implementer"]').fetchone()
@@ -545,7 +545,7 @@ def test_implementer_can_finish_only_its_own_conversation(tmp_path: Path) -> Non
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     assert rig.web.job(owner)["state"] == "running"
     record_helper_exit(rig, sid)
     rig.tick(2, service, sweep=False)
@@ -580,14 +580,14 @@ def test_apex_implementer_cannot_finish_even_with_a_legacy_receipt(tmp_path: Pat
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "running"  # No early handback on the stale receipt.
+    assert rig.web.console_session(sid)["status"] == "running"  # No early handback on the stale receipt.
 
     service.idle_hibernate_seconds = 0
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     record_helper_exit(rig, sid)
     rig.tick(3, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
     assert rig.web.q.conversation_finish_request(session_id=sid, parked=True)
     assert not rig.web.close_conversation(
         owner, idle_sessions=(), auto_close_at=NOW, finished_head=sid, has_pending_mail=lambda _: False,
@@ -612,7 +612,7 @@ def test_finish_checks_for_directly_published_prs_after_parking(tmp_path: Path, 
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     assert not rig.web.q.pr_owner(repo=service.config.repo_key, pr_number=pr.number)
     record_helper_exit(rig, sid)
 
@@ -649,7 +649,7 @@ def test_finish_refreshes_owned_pr_state_without_a_review_watch(tmp_path: Path, 
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     record_helper_exit(rig, sid)
 
     def unavailable(number):
@@ -870,7 +870,7 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
 
     rig.runners.summaries[sid].update(agent_phase="running", is_streaming=True)
     rig.web.append_runner_event(sid, {
-        "type": "agent_start", "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+        "type": "agent_start", "activation_id": sid, "sequence": rig.web.console_session(sid)["runner_cursor"] + 1,
         "recorded_at": (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
     })
     rig.ask(sid, "finish", summary="Audit complete; no PR needed.")
@@ -893,7 +893,7 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
                 {"type": "compaction_end", "willRetry": True},
                 {"type": "agent_start"}, failed, {"type": "agent_end"},
             ])
-        first = rig.web.session(sid)["runner_cursor"] + 1
+        first = rig.web.console_session(sid)["runner_cursor"] + 1
         error_sequence = first + max(i for i, event in enumerate(events) if event == failed)
         sequence = first + len(events)
         events.append({"type": "agent_settled", "model_error_sequence": error_sequence})
@@ -902,7 +902,7 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
             settled_sequence=sequence, settled_model_error_sequence=error_sequence,
         )
         rig.tick(4, service, sweep=False)
-        assert rig.web.session(sid)["status"] == "running"  # Wait for the finish turn journal.
+        assert rig.web.console_session(sid)["status"] == "running"  # Wait for the finish turn journal.
         for n, event in enumerate(events, start=first):
             rig.web.append_runner_event(sid, {
                 **event, "activation_id": sid, "sequence": n, "recorded_at": datetime.now(UTC).isoformat(),
@@ -912,11 +912,11 @@ def test_apex_bounded_helper_finishes_after_parking_and_reports_to_parent(tmp_pa
         rig.settle(sid)
         summary.update(phase="running", settled_sequence=summary["last_sequence"])
     rig.tick(5, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
 
     service = rig.make(job)  # Restart between the stop request and reading the exit receipt.
     rig.tick(6, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
     assert rig.web.job(job)["state"] == "running"  # Do not close ahead of journal replay.
     record_helper_exit(rig, sid)
     rig.tick(7, service, sweep=False)
@@ -961,7 +961,7 @@ def test_mcp_bounded_helper_reports_completion_to_running_storm(tmp_path: Path) 
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     record_helper_exit(rig, sid)
     rig.tick(3, service, sweep=False)
     rig.tick(4, service, sweep=False)  # Observing the finished helper again must not report twice.
@@ -1019,7 +1019,7 @@ def test_bounded_helper_finishes_despite_stale_automated_wakes(tmp_path: Path, d
                 {"type": "agent_settled"},
             ):
                 rig.web.append_runner_event(sid, {
-                    **event, "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+                    **event, "activation_id": sid, "sequence": rig.web.console_session(sid)["runner_cursor"] + 1,
                     "recorded_at": datetime.now(UTC).isoformat(),
                 })
         assert rig.web.finish_session_message_delivery(notice.idempotency_key, "accepted", session_id=sid)
@@ -1033,7 +1033,7 @@ def test_bounded_helper_finishes_despite_stale_automated_wakes(tmp_path: Path, d
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     records.event(job, "A delayed command receipt arrived during parking.", NOW)
     if delivery in {"uncertain", "lost_reply"}:
         journal = EventJournal(runner_journal_path(tmp_path / "activations" / sid), sid)
@@ -1069,7 +1069,7 @@ def test_command_trigger_drains_without_restarting_a_finishing_helper(tmp_path: 
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
 
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     assert rig.web.job(job)["title"] == "Adapter is fixed"
     assert rig.web.conversation_wake_pending(job) == directed_wake
     record_helper_exit(rig, sid)
@@ -1122,7 +1122,7 @@ def test_bounded_helper_stays_resident_for_an_applied_consultation_reply(tmp_pat
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "running"
+    assert rig.web.console_session(sid)["status"] == "running"
     assert not rig.runners.stopped
 
     class ReplyRunner:
@@ -1194,11 +1194,11 @@ def test_explicit_finish_retires_a_delivered_discussion(tmp_path, monkeypatch, b
         rig.settle(sid)
         rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
         rig.tick(1, service, sweep=False)
-        assert rig.web.session(sid)["status"] == "hibernating"
+        assert rig.web.console_session(sid)["status"] == "hibernating"
         rig.tick(2, service, sweep=False)
         record_helper_exit(rig, sid)
         rig.tick(3, service, sweep=False)
-        assert rig.web.session(sid)["status"] == "hibernated"
+        assert rig.web.console_session(sid)["status"] == "hibernated"
         assert rig.web.job(job)["state"] == "done"
         assert rig.web.consultation_by_id(cid)["state"] == "superseded"
         assert not rig.web.unread_question_notification(cid, 1)
@@ -1265,10 +1265,10 @@ def test_consultation_reply_reaches_only_the_correct_conversation_head(tmp_path,
             assert answer()["status"] == "queued"
         rig.tick(1, service, sweep=False)
         if timing == "before_stop":
-            assert rig.web.session(first)["status"] == "running"
+            assert rig.web.console_session(first)["status"] == "running"
             target = first
         else:
-            assert rig.web.session(first)["status"] == "hibernating"
+            assert rig.web.console_session(first)["status"] == "hibernating"
             assert rig.web.job(job)["state"] == "needs_owner"
             assert not rig.web.conversation_wake_pending(job)
             if timing == "during_stop":
@@ -1279,7 +1279,7 @@ def test_consultation_reply_reaches_only_the_correct_conversation_head(tmp_path,
             service = rig.make(job)
             service.own_scheduler = False
             rig.tick(2, service, sweep=False)
-            assert rig.web.session(first)["status"] == "hibernated"
+            assert rig.web.console_session(first)["status"] == "hibernated"
             service = rig.make(job)
             if timing == "parked":
                 rig.tick(3, service, sweep=False)
@@ -1332,7 +1332,7 @@ def test_consultation_reply_after_losing_replacement(tmp_path, monkeypatch, hand
         rig.runners.summaries[first].update(phase="running", settled_sequence=1)
         rig.tick(1, service, sweep=False)
         rig.tick(2, service, sweep=False)
-        assert rig.web.session(first)["status"] == "hibernated"
+        assert rig.web.console_session(first)["status"] == "hibernated"
         rig.web.answer_consultation_durable(
             job_id=job, consultation_id=cid, expected_revision=1, key=key, message=message
         )
@@ -1354,7 +1354,7 @@ def test_consultation_reply_after_losing_replacement(tmp_path, monkeypatch, hand
         del rig.runners.summaries[replacement]
         service.own_scheduler = False
         rig.tick(120, service, sweep=False)
-        assert rig.web.session(replacement)["status"] == "archived"
+        assert rig.web.console_session(replacement)["status"] == "archived"
         assert rig.web.conversation_wake_pending(job) == (handoff_status == "queued")
         runtime.store.settle_owner_waits()
         if handoff_status == "queued":
@@ -1423,7 +1423,7 @@ def test_pending_reply_to_another_session_blocks_close_but_not_head_parking(tmp_
         rig.settle(sid)
         rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
         rig.tick(1, service, sweep=False)
-        assert rig.web.session(sid)["status"] == "hibernating"
+        assert rig.web.console_session(sid)["status"] == "hibernating"
         rig.tick(2, service, sweep=False)
         record_helper_exit(rig, sid)
         rig.tick(3, service, sweep=False)
@@ -1456,7 +1456,7 @@ def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, b
     rig.settle(sid)
     rig.runners.summaries[sid].update(phase="running", settled_sequence=1)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     # Work raced the parking request, while there was still no exit receipt in the console.
     if blocker == "input":
         rig.web.queue_director_message(job, sid, "more-work", "Keep going.")
@@ -1495,7 +1495,7 @@ def test_conversation_finish_keeps_pending_work(tmp_path: Path, bounded: bool, b
     elif blocker == "later_turn":
         # Replayed late, but recorded after the request. A new run supersedes it.
         rig.web.append_runner_event(sid, {
-            "type": "agent_start", "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+            "type": "agent_start", "activation_id": sid, "sequence": rig.web.console_session(sid)["runner_cursor"] + 1,
             "recorded_at": datetime.now(UTC).isoformat(),
         })
         assert rig.web.q.conversation_finish_request(session_id=sid, parked=False) is None
@@ -1518,7 +1518,7 @@ def test_an_in_run_retry_does_not_shield_finish_against_later_work(tmp_path: Pat
 
     def record(kind, at=None, **body):
         rig.web.append_runner_event(sid, {
-            "type": kind, "activation_id": sid, "sequence": rig.web.session(sid)["runner_cursor"] + 1,
+            "type": kind, "activation_id": sid, "sequence": rig.web.console_session(sid)["runner_cursor"] + 1,
             "recorded_at": (at or datetime.now(UTC)).isoformat(), **body,
         })
 
@@ -1614,7 +1614,7 @@ def test_apex_cannot_close_an_idle_child_until_accepted_mail_settles(tmp_path: P
     rig.tick(6, service=service)
     assert rig.web.conversation(child)["state"] == "running"
 
-    sequence = rig.web.session(sid)["runner_cursor"]
+    sequence = rig.web.console_session(sid)["runner_cursor"]
     for offset, (kind, extra) in enumerate(
         [
             ("owner_message", {"command_id": pending["id"]}),

@@ -229,7 +229,7 @@ def _bridge(store, driver_path, dispatch, bundle, targets, checkout, base, head)
         assert operation == "review_result"
         if request.headers.get("authorization") != f"Bearer {activation_id}":
             return None, JSONResponse({"error": "wrong token"}, status_code=401)
-        return store.session(activation_id), None
+        return store.console_session(activation_id), None
 
     async def emit(activation_id, kind, **payload):
         emitted.append(kind)
@@ -360,10 +360,10 @@ def test_draft_replays_read_receipts_before_refining_an_active_turn(bridge, jour
                 }
             )
         )
-    assert bridge.store.session("critic")["runner_cursor"] == 0
+    assert bridge.store.console_session("critic")["runner_cursor"] == 0
     status, result = bridge.submit("approve", verdict="approve", body="Looks good.")
     assert status == 200 and result["verdict"] == "approve" and "refinement" not in result
-    assert bridge.store.session("critic")["runner_cursor"] == len(paths)
+    assert bridge.store.console_session("critic")["runner_cursor"] == len(paths)
     if journal_name == "lifecycle.jsonl":
         assert [event["read_path"] for event in host.journal.read_after(0)] == paths
         assert all("args" not in event for event in host.journal.read_after(0))

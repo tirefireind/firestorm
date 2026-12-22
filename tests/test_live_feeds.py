@@ -77,7 +77,7 @@ def test_runner_tail_projects_activity_without_writing_an_event(console: Store) 
         yield {"type": "turn_start", "activation_id": "s-1", "sequence": 1}
         yield {"type": "runner_activity", "after_sequence": 1, "activity": {"phase": "thinking", "label": "Thinking"}}
         assert console.session_activity("s-1", "running")["phase"] == "thinking"
-        assert console.session("s-1")["runner_cursor"] == 1
+        assert console.console_session("s-1")["runner_cursor"] == 1
         assert [event["type"] for event in console.events("s-1")] == ["turn_start"]
         yield {"type": "agent_settled", "activation_id": "s-1", "sequence": 2}
         assert console.session_activity("s-1", "running")["phase"] == "idle"

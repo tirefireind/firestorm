@@ -142,7 +142,7 @@ class Rig:
 
     def settle(self, activation_id: str) -> None:
         """The agent ends its turn, as a runner reports it: the point at which a worker is nudged."""
-        sequence = self.web.session(activation_id)["runner_cursor"] + 1
+        sequence = self.web.console_session(activation_id)["runner_cursor"] + 1
         self.web.append_runner_event(
             activation_id, {"activation_id": activation_id, "sequence": sequence, "type": "agent_settled"}
         )
@@ -481,7 +481,7 @@ def test_dispatch_recovers_a_claim_after_runner_loss_before_intent(tmp_path: Pat
     # Archival alone cannot establish absence of a durable intent while the old runner still accepts commands.
     rig.runners.refuse_until_settled = True
     asyncio.run(service.close(origin, "finished", NOW + timedelta(seconds=11), detail="waiting"))
-    assert rig.web.session(origin)["status"] == "archived"
+    assert rig.web.console_session(origin)["status"] == "archived"
     assert rig.web.q.session_message(idempotency_key=key).status == state
     rig.web.set_job_state(owner, "done")
     del rig.runners.summaries[origin]  # The runner is gone without having seen this command.
@@ -506,7 +506,7 @@ def test_loose_read_only_conversations_keep_their_runner_until_closed(tmp_path: 
     made = commands.create_agent(rig.web, mode=mode, task="Investigate the checkout.")
     owner = made["conversation_id"]
     service = rig.make(owner)
-    assert rig.web.sessions(owner) == []
+    assert rig.web.console_sessions(owner) == []
     assert rig.web.conversation(owner)["mode"] == mode
     rig.tick(0, service)
     [launch] = rig.runners.launched
@@ -526,7 +526,7 @@ def test_loose_read_only_conversations_keep_their_runner_until_closed(tmp_path: 
     rig.tick(610, service)
     rig.tick(680, service)
     assert rig.web.conversation(owner)["state"] == "done"
-    assert rig.web.session(head)["status"] == "archived"
+    assert rig.web.console_session(head)["status"] == "archived"
     assert len(rig.runners.launched) == 1
 
 
@@ -728,7 +728,7 @@ def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monk
         conversation = rig.web.conversation(job)
         assert (conversation["title"], conversation["mode"]) == ("Efficacy follow-up", mode)
         assert commands.job_settings(rig.web, job).apex is apex
-        assert rig.web.session(parked)["status"] == "hibernated"
+        assert rig.web.console_session(parked)["status"] == "hibernated"
         assert rig.web.pi_session_identity(parked) == "local_pi-123"
         activation_root = tmp_path / "activations" / parked
         [saved] = list((activation_root / "pi-session").glob("*.jsonl"))
@@ -844,7 +844,7 @@ def test_pi_import_rolls_back_staged_artifacts_if_publication_fails(tmp_path, mo
         )
     [(job, activation)] = attempted
     assert rig.web.job(job) is None
-    assert rig.web.session(activation) is None
+    assert rig.web.console_session(activation) is None
     assert rig.web.q.session_message(idempotency_key=f"{activation}:import:0") is None
     assert rig.dispatch.watches.q.dispatch_head(activation_id=activation) is None
     assert not (tmp_path / "activations" / activation).exists()
@@ -866,7 +866,7 @@ def test_chat_does_not_hibernate_after_a_terminal_model_error(tmp_path, legacy):
     rig.tick(10, service, sweep=False)
     rig.tick(30, service, sweep=False)
     assert not rig.runners.stopped
-    assert rig.web.session(sid)["status"] == "running"
+    assert rig.web.console_session(sid)["status"] == "running"
 
     summary.update(last_sequence=5, model_error=False)
     if not legacy:
@@ -908,13 +908,13 @@ def test_idle_chat_hibernates_and_resumes_without_an_extra_prompt(tmp_path, monk
     assert not rig.runners.stopped
     rig.tick(61, service, sweep=False)
     assert rig.runners.stopped == [first]
-    assert rig.web.session(first)["status"] == "hibernating"
+    assert rig.web.console_session(first)["status"] == "hibernating"
     # Restart the dispatcher between the accepted stop and the observation of its exit receipt.
     service = rig.make(job)
     if wake != "during_stop":
         rig.tick(62, service, sweep=False)
         rig.tick(1000, service, sweep=False)
-        assert rig.web.session(first)["status"] == "hibernated"
+        assert rig.web.console_session(first)["status"] == "hibernated"
     assert rig.web.job(job)["state"] == "running"
     assert len(rig.runners.launched) == 1
     assert transcript.is_file() and local_edit.read_text() == "keep this"
@@ -986,14 +986,14 @@ def test_chat_model_switch_survives_hibernation_with_the_same_dispatcher(tmp_pat
         control_socket=tmp_path / "control.sock", events_socket=tmp_path / "events.sock",
     )
     asyncio.run(host._on_pi_event({"type": "chat_model_changed", "chat_model": switched, "context_window": 200_000}))
-    [receipt] = host.journal.read_after(rig.web.session(first)["runner_cursor"])
+    [receipt] = host.journal.read_after(rig.web.console_session(first)["runner_cursor"])
     rig.web.append_runner_event(first, receipt)
     rig.runners.summaries[first]["phase"] = "running"
     rig.settle(first)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(first)["status"] == "hibernating"
+    assert rig.web.console_session(first)["status"] == "hibernating"
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(first)["status"] == "hibernated"
+    assert rig.web.console_session(first)["status"] == "hibernated"
 
     rig.web.queue_session_message(job, first, "wake-after-model-switch", "Continue with the adapter.", [])
     rig.tick(3, service, sweep=False)
@@ -1079,14 +1079,14 @@ def test_switched_chat_hibernates_and_wakes_only_on_its_retained_checkout(tmp_pa
     rig.runners.summaries[sid]["phase"] = "running"
     rig.settle(sid)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernating"
+    assert rig.web.console_session(sid)["status"] == "hibernating"
     parked = json.loads(rig.web.q.conversation_hibernation(session_id=sid).checkout)
     assert (parked["path"], parked["branch"], parked["sha"]) == (str(head), branch, tip)
 
     service = rig.make(job)  # Lose the dispatcher before it consumes the exit receipt.
     service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
     assert git(head, "for-each-ref") == refs
     if not lose_replacement:
         remote.rename(tmp_path / "offline")  # Wake must not fetch even the trusted branch.
@@ -1118,7 +1118,7 @@ def test_switched_chat_hibernates_and_wakes_only_on_its_retained_checkout(tmp_pa
             patch.setattr(Runners.Client, "summary", fail_after_ready)
             rig.tick(3, service, sweep=False)
         failed = rig.runners.launched[-1]["activation_id"]
-        assert rig.web.session(failed)["status"] == "archived"
+        assert rig.web.console_session(failed)["status"] == "archived"
         service = rig.make(job)
         service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
         result = rig.tick(4, service, sweep=False)
@@ -1149,7 +1149,7 @@ def test_switched_chat_hibernates_and_wakes_only_on_its_retained_checkout(tmp_pa
         del rig.runners.summaries[replacement]
         service.own_scheduler = False
         rig.tick(120, service, sweep=False)
-        assert rig.web.session(replacement)["status"] == "archived"
+        assert rig.web.console_session(replacement)["status"] == "archived"
         assert service.work.records.head(replacement).state == "lost"
         assert rig.web.conversation_wake_pending(job)
         service = rig.make(job)
@@ -1176,7 +1176,7 @@ def test_switched_chat_hibernates_and_wakes_only_on_its_retained_checkout(tmp_pa
     if scenario in {"changed_tip", "lost_after_input", "lost_changed_tip"}:
         assert len(rig.runners.launched) == (2 if lose_replacement else 1)
         assert not rig.web.active_conversation_sessions(job)
-        assert rig.web.session(sid)["status"] == "hibernated"
+        assert rig.web.console_session(sid)["status"] == "hibernated"
         assert rig.web.conversation_wake_pending(job)
         reason = "not on a recorded branch" if scenario == "lost_after_input" else "local commit changed"
         assert any(reason in item["reason"] for item in result["admission_failed"])
@@ -1210,7 +1210,7 @@ def test_failed_wake_hands_queued_messages_to_the_next_runner(tmp_path, monkeypa
     rig.runners.summaries[first].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
     rig.tick(1, service, sweep=False)
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(first)["status"] == "hibernated"
+    assert rig.web.console_session(first)["status"] == "hibernated"
 
     monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
     runtime = app_module.Runtime()
@@ -1238,7 +1238,7 @@ def test_failed_wake_hands_queued_messages_to_the_next_runner(tmp_path, monkeypa
         asyncio.run(runtime.message(first, "wake now", "first-wake", []))
         rig.tick(3, service, sweep=False)
         [failed_id] = failed
-        assert rig.web.session(failed_id)["status"] == "archived"
+        assert rig.web.console_session(failed_id)["status"] == "archived"
         assert rig.web.q.session_message(idempotency_key="during-start").status == "queued"
         service = rig.make(job)
         rig.tick(4, service, sweep=False)
@@ -1263,7 +1263,7 @@ def _park_chat(rig, tmp_path, job):
     rig.runners.summaries[first].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
     rig.tick(1, service, sweep=False)
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(first)["status"] == "hibernated"
+    assert rig.web.console_session(first)["status"] == "hibernated"
     return service, first
 
 
@@ -1289,7 +1289,7 @@ def test_a_wake_runner_is_registered_even_if_the_dispatcher_dies_during_spawn(tm
             with pytest.raises(DispatcherExited):
                 rig.tick(3, service, sweep=False)
         resumed = rig.runners.launched[-1]["activation_id"]
-        assert resumed != first and rig.web.session(resumed)["status"] == "running"
+        assert resumed != first and rig.web.console_session(resumed)["status"] == "running"
         assert resumed not in rig.runners.prompts
         service = rig.make(job)
         rig.tick(100, service, sweep=False)
@@ -1367,7 +1367,7 @@ def test_parked_chat_send_losing_promotion_returns_conflict(tmp_path, monkeypatc
             })
         assert response.status_code == 409 and response.json()["error"]
         assert rig.web.conversation(job) is None and rig.web.storm_configuration(job) is not None
-        assert rig.web.session(parked)["status"] == "hibernated"
+        assert rig.web.console_session(parked)["status"] == "hibernated"
         assert rig.web.q.session_message(idempotency_key="lost-race") is None
         assert rig.web.events(parked) == events_before and not rig.runners.messages
     finally:
@@ -1426,7 +1426,7 @@ def test_promoting_a_parked_chat_preserves_edits_through_a_pr_follow_up(tmp_path
     rig.tick(1, service, sweep=False)
     if parking_status == "hibernated":
         rig.tick(2, service, sweep=False)
-    assert rig.web.session(parked)["status"] == parking_status
+    assert rig.web.console_session(parked)["status"] == parking_status
 
     rig.web.promote_conversation(job)
     assert rig.web.conversation(job) is None
@@ -1434,9 +1434,9 @@ def test_promoting_a_parked_chat_preserves_edits_through_a_pr_follow_up(tmp_path
     rig.tick(3, service)
     _, launched = rig.runners.launched
     head = launched["activation_id"]
-    assert launched["role"] == "supervisor" and rig.web.session(head)["status"] == "running"
+    assert launched["role"] == "supervisor" and rig.web.console_session(head)["status"] == "running"
     assert goal in rig.runners.prompts[head] and "Your goal, as it stands now" in rig.runners.prompts[head]
-    assert rig.web.session(parked)["status"] == "hibernated"
+    assert rig.web.console_session(parked)["status"] == "hibernated"
 
     def assert_edits_survive(storm_checkout):
         assert git("branch", "--show-current", cwd=worktree) == branch
@@ -1520,12 +1520,12 @@ def test_promoting_a_taken_over_storm_keeps_its_saved_task_work(tmp_path):
     chat = rig.runners.launched[-1]
     sid = chat["activation_id"]
     assert takeover["sweep"]["dispatched"] == [sid]
-    assert rig.web.session(sid)["persona"] == "implementer"
+    assert rig.web.console_session(sid)["session_class"] == "implementer"
     _saved_chat(tmp_path, service.work.session_root_of(sid) or sid)
     rig.runners.summaries[sid].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
     rig.tick(5, service, sweep=False)
     rig.tick(6, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "hibernated"
+    assert rig.web.console_session(sid)["status"] == "hibernated"
 
     rig.web.promote_conversation(job)
     service = service_from_disk()
@@ -1554,7 +1554,7 @@ def test_reopen_prompt_is_delivered_once_even_across_restarts(tmp_path, monkeypa
     rig.settle(first)
     rig.web.close_conversation(job)
     rig.tick(1, service, sweep=False)
-    assert rig.web.session(first)["status"] == "archived"
+    assert rig.web.console_session(first)["status"] == "archived"
 
     opening = "Publish the release now."
     launch = rig.web.conversation_configuration(job)
@@ -1720,10 +1720,10 @@ def test_rejected_first_prompt_does_not_block_conversation_messages(tmp_path, mo
     try:
         rig.tick(0, service)
         [first] = rejected
-        assert rig.web.session(first)["status"] == "archived"
+        assert rig.web.console_session(first)["status"] == "archived"
         rig.tick(1, service, sweep=False)
         fresh = rig.runners.launched[-1]["activation_id"]
-        assert fresh != first and rig.web.session(fresh)["status"] == "running"
+        assert fresh != first and rig.web.console_session(fresh)["status"] == "running"
         assert asyncio.run(runtime.message(fresh, "now continue", "later", []))["status"] == "queued"
         asyncio.run(runtime._deliver_pending_session_messages(fresh, rig.runners.messenger(fresh)))
         assert rig.runners.messages == {fresh: [("early", "before launch finished"), ("later", "now continue")]}
@@ -1770,7 +1770,7 @@ def test_unsafe_checkout_keeps_the_chat_available_after_the_idle_timeout(tmp_pat
     rig.settle(sid)
     rig.tick(1, service, sweep=False)
     rig.tick(30, service, sweep=False)
-    assert rig.web.session(sid)["status"] == "running" and not rig.runners.stopped
+    assert rig.web.console_session(sid)["status"] == "running" and not rig.runners.stopped
     assert rig.web.session_activity(sid, "running") == {"phase": "idle", "label": "Idle", "hibernation_blocker": reason}
     [case] = service.work.running()
     assert service.admission_phase(case) == "idle"
@@ -1835,7 +1835,7 @@ def test_auto_closed_parked_chat_keeps_unpublished_work_until_archived(tmp_path,
     rig.runners.summaries[parked].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
     rig.tick(1, service, sweep=False)
     rig.tick(2, service, sweep=False)
-    assert rig.web.session(parked)["status"] == "hibernated"
+    assert rig.web.console_session(parked)["status"] == "hibernated"
     if bounded:
         assert not rig.web.close_conversation(job, idle_sessions=(), auto_close_at=NOW)
         rig.web.append_runner_event(
@@ -1909,7 +1909,7 @@ def test_terminal_worktree_gc_preserves_history_and_reopens_published_branch(tmp
         rig.runners.summaries[first].update(phase="running", agent_phase="settled", is_streaming=False, settled_sequence=1)
         rig.tick(2, service, sweep=False)
         rig.tick(3, service, sweep=False)
-        assert rig.web.session(first)["status"] == "hibernated"
+        assert rig.web.console_session(first)["status"] == "hibernated"
         assert rig.web.q.conversation_hibernation(session_id=first).checkout
     # A conversation demoted from a storm can also have a separate supervisor clone.
     storm = ReviewCheckout(root / "storm", str(remote))
@@ -1942,7 +1942,7 @@ def test_terminal_worktree_gc_preserves_history_and_reopens_published_branch(tmp
     assert gc(now + timedelta(days=1)) == []  # A live row or a runner still present.
     rig.tick(5, service)
     expected_status = "hibernated" if parked else "archived"
-    assert rig.web.session(first)["status"] == expected_status
+    assert rig.web.console_session(first)["status"] == expected_status
     if state == "archived":
         storms.archive(rig.web, job, tmp_path)
     assert (root / "head").exists() and (root / "repo.git").exists()
@@ -1955,7 +1955,7 @@ def test_terminal_worktree_gc_preserves_history_and_reopens_published_branch(tmp
     assert gc(at) == [job]
     assert all(not path.exists() for path in (root / "head", root / "storm", root / "repo.git", runtime, token))
     assert all(path.is_file() for path in (transcript, journal, artifact, ledger))
-    assert rig.web.session(first)["status"] == expected_status
+    assert rig.web.console_session(first)["status"] == expected_status
     assert rig.web.q.conversation_hibernation(session_id=first) is None
     assert [event["message"] for event in rig.web.events(first)] == ["durable"]
     assert rig.web.job(job)["worktree_collected_at"] == at.isoformat()
@@ -2050,7 +2050,7 @@ def test_close_reaps_a_missing_or_unresponsive_runner(tmp_path: Path, monkeypatc
     commands.close_conversation(rig.web, owner)
     rig.tick(10, service)
     assert orphaned == [head] and head not in service.stopping
-    assert rig.web.session(head)["status"] == "archived"
+    assert rig.web.console_session(head)["status"] == "archived"
 
 
 def test_demoting_a_running_head_requests_detach_compaction_once(tmp_path: Path, monkeypatch) -> None:
@@ -2505,7 +2505,7 @@ def test_conversation_rotation_delivers_queued_chat_and_notices_to_replacement(t
     assert task not in rig.told(new_head)
 
     # An ambiguous receipt cannot be replayed by a replacement or hold up promotion forever.
-    assert rig.web.session(head)["status"] == "archived"
+    assert rig.web.console_session(head)["status"] == "archived"
     assert rig.web.promote_conversation(owner)["job_id"] == owner
     receipt = rig.web.q.session_message(idempotency_key="unknown-chat")
     assert (receipt.session_id, receipt.status) == (head, "uncertain")
@@ -4145,7 +4145,7 @@ def test_scout_reports_a_bounded_outcome_and_releases_its_slot(tmp_path: Path, m
 
 def _search_result(rig: Rig, launch: dict, result: dict | str, *, aborted: bool = False) -> None:
     activation = launch["activation_id"]
-    sequence = rig.web.session(activation)["runner_cursor"] + 1
+    sequence = rig.web.console_session(activation)["runner_cursor"] + 1
     rig.web.append_runner_event(
         activation,
         {

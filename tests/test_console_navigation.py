@@ -182,8 +182,8 @@ def test_home_lists_pending_questions_across_projects_under_the_prompt(console, 
     assert questions.count('class="waiting-card"') == 2
     assert "Try the adapter · implementer" in questions
     assert "Demo Job · prime" in questions
-    pending_rows = store.pending_questions()
-    assert [(row["consultation_id"], row["persona"]) for row in pending_rows] == [
+    pending_rows = store.console_pending_questions()
+    assert [(row["consultation_id"], row["session_class"]) for row in pending_rows] == [
         (question, "implementer"),
         (storm_question, "supervisor"),
     ]
@@ -194,7 +194,7 @@ def test_home_lists_pending_questions_across_projects_under_the_prompt(console, 
         "title",
         "project",
         "job_title",
-        "persona",
+        "session_class",
         "decision_needed",
         "asked_at",
         "url",
@@ -2837,7 +2837,7 @@ def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_fe
         initial = json.loads(
             re.search(r'<script id="initial-sessions" type="application/json">(.*?)</script>', drawn)[1]
         )
-        stored = {row["id"]: row for row in store.sessions_with_activity(job)}
+        stored = {row["id"]: row for row in store.console_sessions_with_activity(job)}
         by_id = {row["id"]: row for row in initial}
         live = {row["id"]: row for row in packet["sessions"]}
         expected = {
@@ -2852,8 +2852,9 @@ def test_a_storm_drawn_before_its_prime_gains_the_prime_tab_from_the_sessions_fe
             } == expected
             assert all("session_class" not in row for row in rows.values())
         for sid, (session_class, _, _) in expected.items():
-            assert store.session(sid)["persona"] == stored[sid]["persona"] == session_class
-            assert "session_class" not in stored[sid] and "session_class" not in store.session(sid)
+            session = store.console_session(sid)
+            assert session["session_class"] == stored[sid]["session_class"] == session_class
+            assert "persona" not in stored[sid] and "persona" not in session
             assert by_id[sid]["display_name"] == live[sid]["display_name"] == stored[sid]["display_name"]
             assert live[sid]["display_name"] != live[sid]["daemon"]
         assert "orchestrator orchestrator " in drawn.lower()  # Search includes both the raw class and display label.
@@ -2946,7 +2947,7 @@ def test_standalone_consultation_orders_context_and_options_without_empty_legacy
         "consultation.html",
         consultation=consultation,
         job=runtime.store.job("demo-job"),
-        session=runtime.store.session("buer-001"),
+        session=runtime.store.console_session("buer-001"),
         pending_applications=0,
     ).body.decode()
     assert "data-markdown>**Context**\n\n- Verify &lt;the contract&gt;." in page
@@ -3154,7 +3155,7 @@ def test_startup_does_not_visit_archives_but_targeted_read_drains_legacy(console
     monkeypatch.setattr(runtime, "_replay_runner_journal", drain)
     asyncio.run(runtime._reconcile_runners())
     assert visited == ["buer-001"]
-    assert runtime.store.session(sid)["runner_cursor"] == 0
+    assert runtime.store.console_session(sid)["runner_cursor"] == 0
     page = _get(app.session_events, "/history", {}, session_id=sid)
     assert b"not yet drained" in page.body
     assert visited == ["buer-001", sid]
@@ -3182,7 +3183,7 @@ def test_archive_drains_observed_runner_through_exit(console, tmp_path, monkeypa
         runtime.store.db.execute("UPDATE agent_session SET status = 'archived' WHERE id = ?", (sid,))
     # There are no sockets to reconnect to, but the producer hasn't exited.
     asyncio.run(runtime._reconcile_runners())
-    assert runtime.store.session(sid)["runner_cursor"] == started["sequence"]
+    assert runtime.store.console_session(sid)["runner_cursor"] == started["sequence"]
     assert runtime._retiring_runners == {sid}
 
     reply = journal.append({"type": "message_end", "message": {"role": "assistant", "usage": {"output": 19}}})
@@ -3192,7 +3193,7 @@ def test_archive_drains_observed_runner_through_exit(console, tmp_path, monkeypa
         # Even on graceful shutdown the usage may arrive in a separate tick
         # from the stop record, without a pane or MCP consumer opening history.
         asyncio.run(runtime._reconcile_runners())
-        assert runtime.store.session(sid)["runner_cursor"] == reply["sequence"]
+        assert runtime.store.console_session(sid)["runner_cursor"] == reply["sequence"]
         assert runtime._retiring_runners == {sid}
         journal.append({"type": "runner_stopped"})
         asyncio.run(runtime._reconcile_runners())
@@ -3200,7 +3201,7 @@ def test_archive_drains_observed_runner_through_exit(console, tmp_path, monkeypa
     last_sequence = journal.sequence
     exited = True  # A killed orphan may never write runner_stopped.
     asyncio.run(runtime._reconcile_runners())
-    assert runtime.store.session(sid)["runner_cursor"] == last_sequence
+    assert runtime.store.console_session(sid)["runner_cursor"] == last_sequence
     assert not runtime._retiring_runners
     assert sid not in runtime.journal_stamps
     calls = runtime.store.uq.model_calls_for_activation(activation_id=sid).fetchall()
