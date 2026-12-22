@@ -59,6 +59,7 @@ _FRAGMENT_SCHEMA = Draft202012Validator(
             "summary": {**_FRAGMENT_TEXT, "maxLength": 600},
             "checks": {**_NOTES, "items": _FRAGMENT_TEXT},
             "limitations": {**_NOTES, "items": _FRAGMENT_TEXT},
+            "incomplete": {"type": "boolean", "default": False},
             "rechecks": {
                 "type": "array", "maxItems": 256,
                 "items": {

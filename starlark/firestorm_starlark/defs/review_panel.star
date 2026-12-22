@@ -20,11 +20,11 @@ def review_lens(name, focus, actor, paths = None, always = False, required = Tru
         retry = retry,
     )
 
-def _critic(name):
+def _critic(name, model = None):
     return storm.actor(
         name = name,
         role = "critic",
-        model = storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
+        model = model or storm.model("openai/gpt-6.2-sol", thinking = "high", tier = "workhorse"),
         template = storm.prompt("prompts/review_lens.md.j2"),
         budget = storm.budget(elapsed = duration.minutes(30)),
     )
@@ -68,24 +68,27 @@ DEFAULT_LENSES = [
     ),
 ]
 
-def _structured_lens(name, focus, paths = None):
-    return review_lens(name, focus, _critic(name), paths = paths)
+def _structured_lens(name, focus, paths = None, model = None):
+    return review_lens(name, focus, _critic(name, model = model), paths = paths)
+
+_SEMANTIC_MODEL = storm.model("openai/gpt-6.1-terra", thinking = "high", tier = "workhorse")
+_MECHANICAL_MODEL = storm.model("openai/gpt-6-luna", thinking = "high", tier = "workhorse")
 
 FRESH_EYES_LENSES = [
-    _structured_lens("correctness_and_invariants", "Behavior, contracts, and invariants."),
-    _structured_lens("tests_and_boundaries", "Test integrity, missing boundary cases, and verified behavior."),
+    _structured_lens("correctness_and_invariants", "Behavior, contracts, and invariants.", model = _SEMANTIC_MODEL),
+    _structured_lens("tests_and_boundaries", "Test integrity, missing boundary cases, and verified behavior.", model = _MECHANICAL_MODEL),
     _structured_lens("lifecycle_and_concurrency", "State transitions, concurrency, retries, and failure edges.", [
         "**/watch/**", "**/*worker*", "**/*scheduler*", "**/*lifecycle*", "**/*async*", "**/*.go", "**/*.rs",
-    ]),
+    ], model = _SEMANTIC_MODEL),
     _structured_lens("sql_and_transactions", "Transaction boundaries, locking, and migrations.", [
         "**/*.sql", "**/*store*", "**/cases.py", "**/*migration*",
-    ]),
+    ], model = _SEMANTIC_MODEL),
     _structured_lens("security_and_capabilities", "Trust boundaries, capabilities, and secret handling.", [
         "**/*.star", "**/*sandbox*", "**/*auth*", "**/*capabilit*", "**/activation.py",
-    ]),
+    ], model = _SEMANTIC_MODEL),
     _structured_lens("ui_and_live_state", "Client behavior and live-state synchronization.", [
-        "**/*.html", "**/*.html.j2", "**/*.js", "**/*.ts", "**/*.tsx", "**/*.jsx", "**/*.css",
-    ]),
+        "**/*.html", "**/*.html.j2", "**/*.css", "**/*.tsx", "**/*.jsx", "**/static/**/*.js", "**/static/**/*.ts", "**/templates/**",
+    ], model = _MECHANICAL_MODEL),
 ]
 
 _RECHECK_KEY = "p0_recheck"
@@ -376,7 +379,7 @@ def _collect(event, lenses, reports):
                 observations = _acceptance_observations(report)
             elif not is_acceptance and report.get("schema_version") == 2 and "rechecks" not in report:
                 observations = report["findings"]
-                state = "incomplete" if report.get("limitations") else "reported"
+                state = "incomplete" if report.get("incomplete") == True else "reported"
                 technical = technical or state == "reported"
             else:
                 state = "invalid report"
@@ -409,7 +412,7 @@ def _recheck_offer(actor, patch, candidates):
 def _checked(settled, candidates):
     report = settled.get("report") or {}
     results = report.get("rechecks", [])
-    if settled["state"] != "reported" or report.get("schema_version") != 2 or report.get("limitations") or report.get("findings"):
+    if settled["state"] != "reported" or report.get("schema_version") != 2 or report.get("incomplete") == True or report.get("findings"):
         return {}
     expected = {c["finding_key"]: True for c in candidates}
     by_key = {check["finding_key"]: check for check in results}

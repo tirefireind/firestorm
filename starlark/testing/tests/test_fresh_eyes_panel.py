@@ -154,6 +154,55 @@ def _published(plan, verdict, *, publish=True):
     return publication["result"]
 
 
+def test_fresh_eyes_routes_ui_changes_and_uses_mixed_models(tmp_path):
+    binding = _binding(tmp_path)
+    event = _event("head1")
+    patch = event["change"]["patch"]
+
+    def offers(*paths):
+        patch["files"] = [{"path": path, "status": "M"} for path in paths]
+        return binding.plan(event, {})["actors"]
+
+    assert set(offers("projects/firestorm/pi/src/index.ts")) == {LOGIC, TESTS}
+    for path in (
+        "templates/pane.j2", "web/static/js/pane.js", "web/static/pane.ts",
+        "web/index.html", "web/meta.html.j2", "web/pane.tsx", "web/pane.jsx", "web/pane.css",
+    ):
+        assert "ui_and_live_state" in offers(path), path
+
+    roster = offers("templates/pane.j2", "worker.go", "db/migration.sql", "rules.star")
+    expected_models = {
+        LOGIC: "gpt-6.1-terra",
+        TESTS: "gpt-6-luna",
+        "lifecycle_and_concurrency": "gpt-6.1-terra",
+        "sql_and_transactions": "gpt-6.1-terra",
+        "security_and_capabilities": "gpt-6.1-terra",
+        "ui_and_live_state": "gpt-6-luna",
+    }
+    assert set(roster) == set(expected_models)
+    for lens, name in expected_models.items():
+        model = roster[lens]["actor"]["model"]
+        assert (model["provider"], model["model"], model["thinking"], model["tier"]) == (
+            "openai", name, "high", "workhorse",
+        )
+
+
+@pytest.mark.parametrize("report_fields", [
+    {"limitations": ["Build not run."]},
+    {"limitations": ["Build not run."], "incomplete": False},
+    {"incomplete": True},
+])
+def test_required_lens_only_withholds_verdict_for_explicit_incompleteness(tmp_path, report_fields):
+    binding = _binding(tmp_path)
+    with MemoryHostEffects() as host:
+        replay = _round(host, binding, "head1")
+        reports = _reports("head1")
+        reports[LOGIC] = _settled("head1", LOGIC, **report_fields)
+        complete = not report_fields.get("incomplete")
+        result = _published(replay(actor_results=reports), "approve" if complete else "no_verdict", publish=complete)
+        assert result["coverage"][LOGIC] == ("reported" if complete else "incomplete")
+
+
 def test_fresh_rounds_merge_cosine_fall_back_expire_and_target_critical_rechecks(tmp_path):
     binding = _binding(tmp_path)
     vectors = FakeEmbeddings(
@@ -183,13 +232,22 @@ def test_fresh_rounds_merge_cosine_fall_back_expire_and_target_critical_rechecks
             "classification": {**CRITICAL["classification"], "evidence_kind": "speculative"},
             "evidence": "Could still happen; not verified on this head.",
         }
-        missing_check = _round(host, binding, "incomplete")
-        inconclusive = _published(
-            missing_check(actor_results={**_reports("incomplete", [speculative]), RECHECK: {"state": "expired"}}),
-            "no_verdict",
-            publish=False,
-        )
-        assert inconclusive["coverage"][RECHECK] == "incomplete"
+        confirmation = {
+            "finding_key": critical["finding_key"],
+            "disposition": "confirmed",
+            "evidence": "Still returned.",
+        }
+        for head, recheck in (
+            ("expired", {"state": "expired"}),
+            ("incomplete", _settled("incomplete", RECHECK, rechecks=[confirmation], incomplete=True)),
+        ):
+            attempt = _round(host, binding, head)
+            inconclusive = _published(
+                attempt(actor_results={**_reports(head, [speculative]), RECHECK: recheck}),
+                "no_verdict",
+                publish=False,
+            )
+            assert inconclusive["coverage"][RECHECK] == "incomplete"
 
         second = _round(host, binding, "head2")
         reports2 = _reports("head2", [speculative], [LEXICAL])
@@ -199,12 +257,7 @@ def test_fresh_rounds_merge_cosine_fall_back_expire_and_target_critical_rechecks
         recheck = waiting["actors"][RECHECK]
         assert recheck["actor"]["budget"]["elapsed"]["seconds"] < 600
         assert [c["finding_key"] for c in recheck["inputs"]["candidates"]] == [critical["finding_key"]]
-        confirmation = {
-            "finding_key": critical["finding_key"],
-            "disposition": "confirmed",
-            "evidence": "Still returned.",
-        }
-        reports2[RECHECK] = _settled("head2", RECHECK, rechecks=[confirmation])
+        reports2[RECHECK] = _settled("head2", RECHECK, rechecks=[confirmation], limitations=["Build not run."])
         persisted = _published(second(actor_results=reports2), "request_changes")
         active = {f["finding_key"]: f for f in persisted["findings"]}
         assert active[defect["finding_key"]]["status"] == "persisting"  # lexical across rounds

@@ -429,7 +429,7 @@ def reconcile_prior(composites, prior_composites, similarity_matrix = None, *, e
 
 
 def default_scorer(composite, ctx):
-    """Audit-calibrated policy; model-reported severity is not a blocking input."""
+    """Classify by evidence and fault steps, without promoting reported impact."""
     c = composite["classification"]
     category, fault_steps, evidence = c["category"], c["fault_steps"], c["evidence_kind"]
     bonus = 0.0
@@ -439,6 +439,11 @@ def default_scorer(composite, ctx):
         score, severity, reason = 0.20, "P3", "Style or maintainability feedback is advisory."
     elif fault_steps > 1:
         score, severity, reason = 0.40, "P2", "The finding requires multiple fault steps."
+        if fault_steps == 2 and (category in _BLOCKING_CATEGORIES or category == "security_or_trust"):
+            if evidence == "executed_check":
+                score, severity, reason = 0.88, "P1", "An executed check demonstrates a two-fault defect."
+            elif category == "security_or_trust" and composite["corroboration_count"] >= 3:
+                score, severity, reason = 0.80, "P1", "At least three lenses corroborate a two-fault trust or security failure."
     elif category == "test_coverage_gap":
         score, severity, reason = 0.40, "P2", "Missing test coverage alone does not establish a defect."
     elif category == "security_or_trust":
@@ -451,6 +456,10 @@ def default_scorer(composite, ctx):
             bonus = 0.08 * max(0, composite["corroboration_count"] - 1)
     else:
         score, severity, reason = 0.50, "P2", "This category does not block under the default policy."
+    raw_severity = c["raw_severity"]
+    if _SEVERITIES.index(severity) < _SEVERITIES.index(raw_severity):
+        reason = "Reported impact caps severity at %s (otherwise %s). %s" % (raw_severity, severity, reason)
+        severity = raw_severity
     return struct(
         scorer_id = "default-v1",
         score = min(1.0, score + bonus),
