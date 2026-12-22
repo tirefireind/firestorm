@@ -37,6 +37,8 @@ from firestorm.plugins.forgejo import (
 from firestorm.plugins.git import CheckoutError, Fetched
 from firestorm.plugins.protocol import HostAccess
 from firestorm.plugins.registry import PLUGINS
+from firestorm.runtime.activation import SessionFork
+from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.pr_events import location, revision
 from firestorm.pr_events import reason as event_reason
 from firestorm.statechart import DecisionTrace
@@ -195,6 +197,13 @@ class Reviewing(ReplayObservations):
 
     async def abandoned(self, case: Any, now: datetime, detail: str) -> dict[str, Any]:
         return await self.service.close(case.activation_id, "failed", now, detail=detail)
+
+    async def settle_prewalk(self, case: Any, summary: dict[str, Any], now: datetime) -> dict[str, Any]:
+        if self.workflows.expired(case.activation_id, now):
+            return await self.expire(case, now)
+        if summary.get("settled_aborted") or summary.get("interrupt") or settled_model_failure(summary):
+            return await self.abandoned(case, now, "prewalk did not complete cleanly")
+        return await self.service.close(case.activation_id, "completed", now, detail="prewalk completed")
 
     async def expire(self, case: Any, now: datetime) -> dict[str, Any]:
         return await self._preempt(case, now, reason="flow actor deadline elapsed", state="expired")
@@ -893,6 +902,8 @@ class Reviewing(ReplayObservations):
         template: str | None = None,
         report_protocol: str = "",
         review_report_contract: str | None = None,
+        canonical_workspace: bool = False,
+        fork_from_session: SessionFork | None = None,
         pinned_directions: str = "",
         pinned_context: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -988,6 +999,8 @@ class Reviewing(ReplayObservations):
                     template=template,
                     report_protocol=report_protocol,
                     review_report_contract=review_report_contract,
+                    canonical_workspace=canonical_workspace,
+                    fork_from_session=fork_from_session,
                     pinned_directions=pinned_directions,
                     pinned_context=pinned_context,
                     inputs=inputs,
@@ -1248,6 +1261,8 @@ class Reviewing(ReplayObservations):
         template: str | None = None,
         report_protocol: str = "",
         review_report_contract: str | None = None,
+        canonical_workspace: bool = False,
+        fork_from_session: SessionFork | None = None,
         pinned_directions: str = "",
         pinned_context: dict[str, Any] | None = None,
         inputs: dict[str, Any] | None = None,
@@ -1278,7 +1293,10 @@ class Reviewing(ReplayObservations):
             context = {**context, **self._instruction_hints(context["trusted_sha"])}
         if "authoritative_assignment" not in context:
             context = {**context, "authoritative_assignment": self._assignment(pr.number)}
-        context = {**context, **await self._review_snapshot(context)}
+        if canonical_workspace and review_report_contract is None:  # Reportless prewalk.
+            context = {**context, "rules": context["instruction_files"]}
+        else:
+            context = {**context, **await self._review_snapshot(context)}
         if self.repairs.pauses_review(replace(pr, base_sha=fetched.base_sha)):
             return {"activation_id": None, "reason": "review-repair circuit open"}
         # Older bound templates render trusted docs inline and cannot opt out of that copy.
@@ -1287,7 +1305,12 @@ class Reviewing(ReplayObservations):
             system_prompt = self._trusted_docs_system_prompt(context)
         if system_prompt:
             context = {**context, "trusted_docs_in_system": True}
-        prompt = render_actor(template, context, inputs or {}, report_protocol) if template is not None else None
+        prompt = unforked_prompt = None
+        if template is not None:
+            render_inputs = {**(inputs or {}), "prewalk_forked": fork_from_session is not None}
+            prompt = render_actor(template, context, render_inputs, report_protocol)
+            if fork_from_session is not None:
+                unforked_prompt = render_actor(template, context, {**render_inputs, "prewalk_forked": False}, report_protocol)
         workspace = self.service.workspace(slot, pr.head_sha)
         worktree = PLUGINS.effects["checkout_slot"].run(
             HostAccess(
@@ -1319,6 +1342,11 @@ class Reviewing(ReplayObservations):
             system_prompt=system_prompt,
             actor_override=actor,
             review_report_contract=review_report_contract,
+            **({"canonical_workspace": True} if canonical_workspace else {}),
+            **({
+                "fork_from_session": fork_from_session,
+                "unforked_prompt_override": unforked_prompt,
+            } if fork_from_session is not None else {}),
             record=lambda actor, **packet: self.cases.start_case(
                 activation_id=activation_id,
                 watch_id=config.id,
@@ -2523,6 +2551,8 @@ class Reviewing(ReplayObservations):
                 return await self.service.close(
                     case.activation_id, "expired", now, detail="flow actor deadline elapsed"
                 )
+            if self.workflows.is_prewalk(case.activation_id):
+                return await self.abandoned(case, now, "prewalk cannot submit a review report")
             report = review["report"]
             if report is not None and report.get("lens", future.future_key) != future.future_key:
                 return await self.service.close(

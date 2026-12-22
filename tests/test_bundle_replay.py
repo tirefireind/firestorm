@@ -27,6 +27,7 @@ from firestorm.statechart import DecisionTrace, StateChart
 from firestorm.watch.review_continuation import CONTINUATION
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
+from firestorm.watch.review_workflow import ReviewWorkflow
 
 NOW = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
 SINCE = "2026-12-14T12:00:00+00:00"
@@ -46,6 +47,65 @@ CANDIDATE = SOURCE.replace(
     'return step.wait(turn = "waiting", reason = prior.reason)',
     'return step.wait(turn = "waiting", reason = "candidate reason" if facts.item == "reason" else prior.reason)',
 )
+
+
+@pytest.mark.parametrize("state", ["completed", "failed", "expired", "unavailable", "no-activation", "old-pin"])
+def test_fresh_eyes_plan_replays_prewalk_receipts_from_the_pin(tmp_path, state):
+    stormfile = tmp_path / "Stormfile"
+    stormfile.write_text("""
+load("@firestorm//defs:review_panel.star", "review_panel")
+repo = storm.repo(name = "repo", forge = "https://forge.example", repo = "owner/repo",
+                  clone = "ssh://git@forge.example/owner/repo.git")
+identity = storm.identity(login = "reviewer", token = storm.env_secret("REVIEWER_TOKEN"))
+panel = review_panel(name = "panel", repo = repo, identity = identity, version = 2)
+trigger = storm.trigger(target = panel, source = source.forgejo_pulls(repo, identity),
+                        on = [storm.timer(every = duration.minutes(5))])
+storm.apply([storm.flowset(name = "reviews", flows = [panel], triggers = [trigger])])
+""")
+    bundle = manifest.build_stormfile(stormfile)
+    if state == "old-pin":
+        [target] = bundle.named_targets("panel")
+        del target["attr"]["panel"]["fields"]["prewalk_actor"]
+    manifest_id = bundle.manifest_id
+    manifest.write(bundle, tmp_path / "bundles" / manifest_id.removeprefix("sha256:"))
+    stormfile.unlink()
+    review = SimpleNamespace(service=SimpleNamespace(instance_root=tmp_path), config=SimpleNamespace(id="panel"))
+
+    def load_pin():
+        return ReviewWorkflow(review)._load(manifest_id)
+
+    event = {
+        "pr": {"number": 17}, "run_id": "replay-panel",
+        "change": {"base_sha": "base", "patch": {"from_sha": "from", "to_sha": "head", "files": []}},
+    }
+    technical = {"correctness_and_invariants", "tests_and_boundaries"}
+    settled = {}
+    first = load_pin().plan(event, settled)
+    if state == "old-pin":
+        assert set(first["actors"]) == technical
+    else:
+        assert list(first["actors"]) == ["prewalk"]
+        settled["prewalk"] = (
+            {"state": "completed"} if state == "no-activation" else {"state": state, "activation_id": "walk"}
+        )
+    plan = load_pin().plan(event, settled)
+    assert plan == load_pin().plan(event, settled)
+    assert set(plan["actors"]) == technical | settled.keys()
+    if settled:
+        assert plan["actors"]["prewalk"] == first["actors"]["prewalk"]
+    for lens in technical:
+        offer = plan["actors"][lens]
+        if state == "completed":
+            assert offer["fork_from"] == "prewalk" and offer["inputs"]["prewalk_forked"] is True
+            assert offer["rewrite_opening_user"].startswith("Orient on PR #17 (`from..head`, base `base`)")
+        else:
+            assert "fork_from" not in offer and "prewalk_forked" not in offer["inputs"]
+        settled[lens] = {"state": "reported", "activation_id": lens, "report": {"schema_version": 2, "findings": []}}
+    assert load_pin().plan(event, settled)["host_effects"]["panel-round"]["effect"] == "docs_get"
+    settled["panel-round"] = {"document": None}
+    [publication] = load_pin().plan(event, settled)["publications"]
+    assert publication["publish"] and publication["result"]["verdict"] == "approve"
+    assert set(publication["result"]["coverage"]) == technical
 
 
 @pytest.fixture

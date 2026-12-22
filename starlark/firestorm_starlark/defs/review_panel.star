@@ -91,6 +91,15 @@ FRESH_EYES_LENSES = [
     ], model = _MECHANICAL_MODEL),
 ]
 
+_PREWALK_KEY = "prewalk"
+_PREWALK_ACTOR = storm.actor(
+    name = _PREWALK_KEY,
+    role = "critic",
+    model = storm.model("openai/gpt-6.2-sol", thinking = "medium", tier = "workhorse"),
+    template = storm.prompt("prompts/review_prewalk.md.j2"),
+    budget = storm.budget(elapsed = duration.minutes(8)),
+)
+
 _RECHECK_KEY = "p0_recheck"
 _RECHECK_ACTOR = storm.actor(
     name = _RECHECK_KEY,
@@ -101,8 +110,10 @@ _RECHECK_ACTOR = storm.actor(
 )
 
 
-def review_panel(name, lenses = None, slots = 5, report_protocol = None, version = 1, workflow = None, **kwargs):
+def review_panel(name, lenses = None, slots = 5, report_protocol = None, version = 1, workflow = None, prewalk = True, prewalk_actor = None, **kwargs):
     """V1 is the default. V2 can bind a graph using local scorer callables."""
+    if type(prewalk) != "bool":
+        fail("review_panel prewalk must be a bool")
     if version == 1 and workflow == None:
         workflow = storm.graph_ref("@firestorm//defs:review_panel.star", "panel_workflow")
         options = dict(workflow_options = struct(reviewers = DEFAULT_LENSES if lenses == None else lenses))
@@ -113,6 +124,7 @@ def review_panel(name, lenses = None, slots = 5, report_protocol = None, version
             fresh_eyes = True,
             report_version = 2,
             recheck_actor = _RECHECK_ACTOR,
+            prewalk_actor = (prewalk_actor or _PREWALK_ACTOR) if prewalk else None,
         ))
     else:
         fail("review_panel requires version 1 or 2; workflow overrides require version 2")
@@ -396,6 +408,16 @@ def _collect(event, lenses, reports):
     return struct(fragments = fragments, coverage = coverage, missing = missing, acceptance = acceptance, technical = technical)
 
 
+def _prewalk_offer(actor, patch):
+    return dict(
+        key = _PREWALK_KEY,
+        actor = actor,
+        deadline = duration.minutes(8),
+        retry = None,
+        inputs = dict(patch = patch, mode = "prewalk"),
+    )
+
+
 def _recheck_offer(actor, patch, candidates):
     return dict(
         key = _RECHECK_KEY,
@@ -437,11 +459,31 @@ def _sort_document(document):
 
 def panel_workflow_v2(event, attrs, settled, scorer = findings.default_scorer, shadow_scorers = []):
     """Return the deterministic request prefix and, once settled, a publication."""
-    patch = event["change"]["patch"]
-    lenses = select_reviewers(attrs["panel"].reviewers, patch)
-    actors = [_lens_offer(lens, patch) for lens in lenses]
-    effects = {}
+    change = event["change"]
+    patch = change["patch"]
+    panel = attrs["panel"]
+    lenses = select_reviewers(panel.reviewers, patch)
+    actors, effects = [], {}
     plan = dict(actors = actors, host_effects = effects, publication = None)
+    prewalk = getattr(panel, "prewalk_actor", None)
+    rewrite = None
+    if prewalk != None and any([lens.actor["name"] != _ACCEPTANCE_ACTOR for lens in lenses]):
+        actors.append(_prewalk_offer(prewalk, patch))
+        if _PREWALK_KEY not in settled:
+            return plan
+        receipt = settled[_PREWALK_KEY]
+        if receipt["state"] == "completed" and type(receipt.get("activation_id")) == "string" and receipt["activation_id"]:
+            rewrite = "Orient on PR #%d (`%s..%s`, base `%s`): inspect the diff, touched symbols, direct callers, related tests, and applicable ratchets in this checkout." % (
+                event["pr"]["number"], patch["from_sha"], patch["to_sha"], change["base_sha"],
+            )
+    for lens in lenses:
+        offer = _lens_offer(lens, patch)
+        if rewrite != None and lens.actor["name"] != _ACCEPTANCE_ACTOR:
+            offer = dict(
+                offer, fork_from = _PREWALK_KEY, rewrite_opening_user = rewrite,
+                inputs = dict(offer["inputs"], prewalk_forked = True),
+            )
+        actors.append(offer)
     if any([lens.name not in settled for lens in lenses]):
         return plan
     collected = _collect(event, lenses, [settled[lens.name] for lens in lenses])

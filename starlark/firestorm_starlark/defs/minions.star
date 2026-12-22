@@ -47,7 +47,7 @@ _LENS_INPUTS = [
     "last_reviewed_sha", "skill", "instruction_files", "forge_access", "body", "reviews", "requested_by",
     "request_note", "diff_stat", "diff_patch", "diff_patch_omitted", "diff_check", "trusted_docs", "trusted_docs_in_system", "ci_failure_tails",
     "authoritative_assignment", "incremental_diff",
-    "patch", "novelty", "instructions", "lens", "original_assignment", "owner_clarification", "review_report_version",
+    "patch", "novelty", "instructions", "lens", "original_assignment", "owner_clarification", "review_report_version", "prewalk_forked",
 ]
 
 review_minion = storm.rule(
@@ -121,6 +121,7 @@ review_minion = storm.rule(
         ],
         "workflow_options.reviewers.actor": _LENS_INPUTS,
         "panel.reviewers.actor": _LENS_INPUTS,
+        "panel.prewalk_actor": ["pr", "repo", "trusted_sha", "patch", "pr_title", "pr_body", "skill", "rules"],
         "panel.recheck_actor": ["pr", "repo", "head_sha", "patch", "candidates"],
     },
     require_one_of = [["critic", "workflow"]],

@@ -23,7 +23,7 @@ from watch_rig import NOW, TRUNK, pull, sha
 from firestorm import scoreboard
 from firestorm.bundles import editing, prompt_fragments, stormfile
 from firestorm.bundles.actions import for_job
-from firestorm.bundles.binding import resolve
+from firestorm.bundles.binding import actor_settings, resolve
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.editing import revise_actor
@@ -50,6 +50,40 @@ SECRETS = {
     "FIRESTORM_MIDDEN_TOKEN": "m",
     "FIRESTORM_TEST_ACTOR_SECRET": "test-only",
 }
+
+
+@pytest.mark.parametrize("options", ["", "prewalk = False", "prewalk_actor = custom"])
+def test_v2_panel_pins_prewalk_actor_and_prompt(tmp_path, options):
+    (tmp_path / "custom.md.j2").write_text("Recon #{{ pr }} ({{ patch.to_sha }}) via {{ rules }}")
+    stormfile = tmp_path / "Stormfile"
+    stormfile.write_text(f"""
+load("@firestorm//defs:review_panel.star", "review_panel")
+repo = storm.repo(name = "cl", forge = "https://git.tirefireind.us", repo = "contact-light/source",
+                  clone = "ssh://forgejo@git.tirefireind.us/contact-light/source.git")
+identity = storm.identity(login = "claude", token = storm.env_secret("FIRESTORM_AUTHOR_TOKEN"))
+custom = storm.actor(name = "orient", role = "critic", model = storm.model("openai/gpt-6-luna"),
+                     template = storm.prompt("custom.md.j2"))
+review = review_panel(name = "panel", repo = repo, identity = identity, version = 2, {options})
+trigger = storm.trigger(target = review, source = source.forgejo_pulls(repo, identity),
+                        on = [storm.timer(every = duration.minutes(5))])
+storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [trigger])])
+""")
+    bundle = build_stormfile(stormfile)
+    [target] = bundle.named_targets("panel")
+    prewalk = target["attr"]["panel"]["fields"]["prewalk_actor"]
+    if options == "prewalk = False":
+        assert prewalk is None
+        return
+    settings = actor_settings(prewalk, bundle.layers)
+    if options == "":
+        assert prewalk["name"] == "prewalk"
+        assert settings["template_source"].startswith("PREWALK RECONNAISSANCE ONLY")
+        assert settings["persona"]["model"] == "gpt-6.2-sol"
+        assert settings["persona"]["budget"]["max_elapsed_seconds"] == 480
+    else:
+        assert prewalk["name"] == "orient"
+        assert settings["template_source"] == (tmp_path / "custom.md.j2").read_text()
+        assert settings["persona"]["model"] == "gpt-6-luna"
 
 
 def test_saved_review_targets_keep_consumer_specific_match_rules(tmp_path: Path) -> None:

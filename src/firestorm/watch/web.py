@@ -101,6 +101,8 @@ def watch_routes(
             command_id, pr, head_sha = body["idempotency_key"], body["pr"], body["head_sha"]
             report = body.get("report")
             contract = review_report_contract(host.driver_path, activation_id)
+            if contract == "prewalk":
+                raise ValueError("A reconnaissance prewalk cannot submit a review report or verdict.")
             if contract is not None:
                 if report is None or body.get("verdict", "no_verdict") != "no_verdict":
                     raise ValueError("This panel assignment needs a structured report, not a standalone verdict.")

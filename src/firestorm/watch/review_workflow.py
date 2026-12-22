@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from copy import deepcopy
@@ -29,6 +30,7 @@ from firestorm.plugins.protocol import MAX_COROUTINE_FUTURES, HostAccess
 from firestorm.plugins.values import valid_key
 from firestorm.plugins.workflow_effects import SYNC_REPLAY_LIMIT, WORKFLOW_HOST_GRANTS, WorkflowHostEffects
 from firestorm.pr_events import revision
+from firestorm.runtime.activation import SessionFork
 from firestorm.watch.pull_checkout import fetch_pull
 from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, PANEL_PLAN_HOST_EFFECTS, review_roster
 from firestorm.watch.review_publication import PublicationPolicy, compatibility_policy
@@ -39,6 +41,9 @@ from firestorm.watch.scheduler import Request
 _ACTIVE = ("running", "held")
 _REPLAY_BACKSTOP = timedelta(seconds=30)
 _FINDING_ROUNDS = "finding_rounds"
+_PREWALK = "prewalk"
+_FORK_FIELDS = {"fork_from", "rewrite_opening_user"}
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -174,7 +179,7 @@ class ReviewRule:
             output, path = self.rules.native.evaluate(ref, event, self.attrs, settled)
             if not isinstance(output, dict) or output.keys() != {"actors", "host_effects", "publication"}:
                 raise RuleError("a fresh-eyes panel must return actors, host_effects and publication")
-            actors = self._actor_plan(output["actors"], path[-1], effect_inputs)
+            actors = self._actor_plan(output["actors"], path[-1], effect_inputs, settled=settled)
             effects = output["host_effects"]
             if not isinstance(effects, dict) or len(effects) + len(actors) > MAX_COROUTINE_FUTURES:
                 raise RuleError(f"a fresh-eyes panel can declare at most {MAX_COROUTINE_FUTURES} futures")
@@ -224,20 +229,36 @@ class ReviewRule:
     @staticmethod
     def _actor_plan(
         offered: Any, node: str, effect_inputs: Callable[[str, str], set[str]],
+        *, settled: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(offered, list):
             raise RuleError("a pull workflow offer must return a list of actor requests")
-        actors = {}
+        actors, forks = {}, {}
         if offered:
             fields = effect_inputs(node, "spawn_actor")
             for request in offered:
-                if not isinstance(request, dict) or request.keys() != fields:
+                if not isinstance(request, dict) or (
+                    request.keys() != fields and (settled is None or request.keys() != fields | _FORK_FIELDS)
+                ):
                     raise RuleError("a pull workflow offer must match the spawn_actor signature")
                 key = request["key"]
                 if not isinstance(key, str) or key in actors:
                     raise RuleError(f"invalid or repeated actor future: {key!r}")
-                actors[key] = {name: value for name, value in request.items() if name != "key"}
-        return actor_requests(actors)
+                actors[key] = {name: request[name] for name in fields - {"key"}}
+                if "fork_from" in request:
+                    parent = (settled or {}).get(_PREWALK, {})
+                    rewrite = request["rewrite_opening_user"]
+                    if (
+                        request["fork_from"] != _PREWALK or key == _PREWALK
+                        or parent.get("state") != "completed" or not valid_key(parent.get("activation_id"))
+                        or not isinstance(rewrite, str) or not rewrite.strip() or len(rewrite) > 4000
+                    ):
+                        raise RuleError(f"actor future {key} must fork from a completed prewalk with an opening rewrite")
+                    forks[key] = {name: request[name] for name in _FORK_FIELDS}
+        normalized = actor_requests(actors)
+        for key, fork in forks.items():
+            normalized[key].update(fork)
+        return normalized
 
     @staticmethod
     def _publication_plan(
@@ -475,6 +496,14 @@ class ReviewWorkflow:
         effect = queries.review_run_effect(run_id=future.run_id, future_key=future.future_key)
         return effect is not None and _actor_expired(datetime.fromisoformat(effect.expires_at), now, received_at)
 
+    def is_prewalk(self, activation_id: str) -> bool:
+        queries = self.review.cases.q
+        future = queries.review_run_future(activation_id=activation_id)
+        if future is None or future.future_key != _PREWALK:
+            return False
+        run = queries.review_run_by_id(id=future.run_id)
+        return bool(run and json.loads(run.event_json).get("report_contracts", {}).get(_PREWALK) == _PREWALK)
+
     def current_reviews(self, pr: PullRequest, reviews: list[Review], *, for_merge: bool = False) -> list[Review]:
         """A forge verdict at this head survives base movement, even if the old run went stale."""
         result = []
@@ -644,6 +673,8 @@ class ReviewWorkflow:
                     if lens["fields"]["actor"]["name"] != ACCEPTANCE_ACTOR
                 }
                 report_contracts["p0_recheck"] = "recheck"
+                if options.get("prewalk_actor") is not None:
+                    report_contracts[_PREWALK] = _PREWALK
             pinned_directions = review._storm_instructions(pr, bundle=binding.bundle)
             if acceptance_required:
                 assignment = review.acceptance_assignment(pr)
@@ -782,6 +813,7 @@ class ReviewWorkflow:
         actor_keys = effects.keys() | latest.keys()
         settled: dict[str, Any] = {}
         declared_actors = {_digest(actor) for actor in _declared_actors(binding.attrs)}
+        contracts = event.get("report_contracts", {})
         for _ in range(SYNC_REPLAY_LIMIT):  # A progressing pass settles at least one bounded future.
             plan = binding.plan(event, settled)
             offers, timestamp, fingerprints = [], len(settled), {}
@@ -789,7 +821,17 @@ class ReviewWorkflow:
             for key, request in plan["actors"].items():
                 if _digest(request["actor"]) not in declared_actors:
                     raise RuleError(f"actor future {key} must select an actor bundle declared on the target")
-                if request["actor"]["name"] == ACCEPTANCE_ACTOR and not event.get("acceptance_assignment"):
+                contract = contracts.get(key)
+                prewalk = contract == _PREWALK
+                acceptance = request["actor"]["name"] == ACCEPTANCE_ACTOR
+                if prewalk and (
+                    acceptance or request["actor"] != binding.panel_options.get("prewalk_actor")
+                    or request["inputs"].get("mode") != _PREWALK or request["retry"]["attempts"] != 1
+                ):
+                    raise RuleError("the prewalk future must select the declared prewalk actor without retries")
+                if "fork_from" in request and (contract != "fragments" or acceptance):
+                    raise RuleError("only a technical lens can fork the prewalk")
+                if acceptance and not event.get("acceptance_assignment"):
                     # Nothing from the PR can substitute for an immutable task. Do not spend a slot guessing.
                     settled[key] = {
                         "state": "reported",
@@ -828,7 +870,11 @@ class ReviewWorkflow:
                 expires_at = datetime.fromisoformat(effect.expires_at)
                 if key in settled:
                     continue
-                if row and row.state == "reported":
+                if prewalk and row and row.state == "completed":
+                    # The collector fences completion against this future's deadline before closing it.
+                    settled[key] = {"state": "completed", "activation_id": row.activation_id}
+                    continue
+                if not prewalk and row and row.state == "reported":
                     submitted = review.result(row.activation_id)
                     if not submitted or not isinstance(submitted.get("report"), dict):
                         raise RuleError(f"settled actor future {key} has no structured report")
@@ -893,7 +939,7 @@ class ReviewWorkflow:
         return [
             WorkflowOffer(
                 replace(
-                    self._offer(run, key, request, expires_at, fingerprints[key], binding, args, event),
+                    self._offer(run, key, request, expires_at, fingerprints[key], binding, args, event, settled),
                     continuing=bool(event.get("report_contracts") and rows),
                 ),
                 (lambda key=key, expires_at=expires_at: self._start_effect(
@@ -927,6 +973,7 @@ class ReviewWorkflow:
         binding: ReviewRule,
         args: tuple[Any, ...],
         event: dict[str, Any],
+        settled: dict[str, Any],
     ) -> Request:
         settings = actor_settings(request["actor"], binding.bundle.layers)
         template = settings["template_source"]
@@ -944,11 +991,12 @@ class ReviewWorkflow:
             inputs = {name: value for name, value in inputs.items() if name not in hidden}
             patch = event["change"]["patch"]
             inputs.update(patch=patch, novelty={**patch, "full": True})
+        prewalk = contract == _PREWALK
         if contract == "fragments":
             inputs["review_report_version"] = 2
-            if event.get("fresh_eyes"):
-                # Use admission-pinned author text, not a live forge read.
-                context = {**context, "pr_title": context["title"], "pr_body": context["body"][:4000]}
+        if prewalk or (contract == "fragments" and event.get("fresh_eyes")):
+            # Use admission-pinned author text, not a live forge read.
+            context = {**context, "pr_title": context["title"], "pr_body": context["body"][:4000]}
         if acceptance:
             clarification = event.get("acceptance_clarification") or {}
             # For older runs replay the text they pinned; never consult mutable owner messages here.
@@ -960,18 +1008,37 @@ class ReviewWorkflow:
                 "original_assignment": event["acceptance_assignment"]["original_assignment"],
                 "owner_clarification": owner_clarification,
             }
+        fork = None
+        if parent := request.get("fork_from"):
+            fork = self._session_fork(settled[parent]["activation_id"], request["rewrite_opening_user"])
         return self.review._request(
             *args,
             future=(run.id, key, fingerprint),
             expires_at=expires_at,
             template=template,
-            report_protocol="" if acceptance or contract == "recheck" else binding.report_protocol,
-            review_report_contract=contract,
-            pinned_directions="" if acceptance else event.get("director_context", ""),
+            report_protocol="" if acceptance or prewalk or contract == "recheck" else binding.report_protocol,
+            review_report_contract=None if prewalk else contract,
+            canonical_workspace=contract is not None and not acceptance,
+            fork_from_session=fork,
+            pinned_directions="" if acceptance or prewalk else event.get("director_context", ""),
             pinned_context=context,
             inputs=inputs,
             actor=settings["persona"] | {"tool_timeouts": settings["tool_timeouts"], "manifest_id": run.manifest_id},
         )
+
+    def _session_fork(self, parent_id: str, opening: str) -> SessionFork | None:
+        # A prewalk starts a fresh session in its own activation directory. Refuse
+        # ambiguous or redirected history rather than guessing which file to inherit.
+        directory = self.review.service.instance_root / "activations" / parent_id / "pi-session"
+        try:
+            if not directory.is_symlink() and not directory.parent.is_symlink():
+                files = list(directory.glob("*.jsonl"))
+                if len(files) == 1 and not files[0].is_symlink() and files[0].is_file():
+                    return SessionFork(source_transcript=files[0], rewrite_opening_user=opening)
+        except OSError:
+            pass
+        log.warning("prewalk %s has no unique saved Pi transcript; launching lens without a fork", parent_id)
+        return None
 
     def _post(
         self,
@@ -1111,7 +1178,7 @@ class ReviewWorkflow:
 def render_actor(template: str, context: dict[str, Any], inputs: dict[str, Any], report_protocol: str) -> str:
     try:
         # Older actors need not provide the optional PR-description variables.
-        merged = {"pr_title": "", "pr_body": "", **inputs, **context}
+        merged = {"pr_title": "", "pr_body": "", "prewalk_forked": False, **inputs, **context}
         render = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string
         instructions = render(report_protocol).render(**merged)
         return instructions + render(template).render(**merged)

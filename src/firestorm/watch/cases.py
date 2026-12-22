@@ -526,7 +526,7 @@ class WatchStore:
         cancellation_reason: str | None = None,
         pr_detail: dict[str, Any] | None = None,
     ) -> bool:
-        if state not in CRITIC_SETTLEMENT_STATES | {"reported", "awaiting_ci", "expired"}:
+        if state not in CRITIC_SETTLEMENT_STATES | {"reported", "awaiting_ci", "expired", "completed"}:
             raise ValueError("invalid terminal case state")
         stamp = _stamp(now)
         with self.db:
