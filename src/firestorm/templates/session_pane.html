@@ -853,13 +853,13 @@ function ghostSend(label,status,key,text=label){
 }
 const promptedKeys=[];
 // Where the transcript ended as the page read Pi's queue (app.py transcript_boundary): a user message logged past it,
-// in the operational log or the native transcript's current segment, may be a held message's echo; one before it, as
-// a page opened at an earlier entry catches up, cannot be.
+// in the operational log or in this or a later native segment, may be a held message's echo; an older one cannot be.
 const heldAfter={{ session_pane.held_after|default({'seq': 0, 'segment': None, 'count': 0, 'runner_sequence': None})|tojson }};
 function loggedAfterHeld(e){
  if(typeof e?.seq==='number')return e.seq>heldAfter.seq;
  const native=/^pi:(.+):(\d+)$/.exec(typeof e?.seq==='string'?e.seq:'');
- return !!native&&native[1]===heldAfter.segment&&Number(native[2])>=heldAfter.count}
+ if(!native)return false;
+ return native[1]===heldAfter.segment?Number(native[2])>=heldAfter.count:!heldAfter.preceding_segments?.includes(native[1])}
 function settleGhost(text,e){
  // Pi's copy can carry attachment placeholders after the text, so match on the text it starts with.
  const logged=text.trim();
@@ -997,12 +997,24 @@ const atTop=()=>box.scrollTop<=threshold&&!loadEarlier.hidden&&!loadEarlier.disa
 box.addEventListener('scroll',()=>{const rising=box.scrollTop<lastTop;lastTop=box.scrollTop;if(rising&&atTop())loadEarlier.click()},{passive:true});
 box.addEventListener('wheel',event=>{if(event.deltaY<0&&atTop())loadEarlier.click()},{passive:true});
 // The operational and native cursors advance independently on the same socket.
-let last={{ session_pane.latest_seq }},lastNative={{ session_pane.latest_native|default(0) }};
+let last={{ session_pane.latest_seq }},lastNative={{ session_pane.latest_native|default(0)|tojson }};
+const drainedNativeSegments=new Set();
+// The server drains native segments in order. Row numbers are comparable
+// only within a segment; switching files can move from row 100 back to row 1.
+function advanceNative(cursor){
+ const next=/^pi:([^:]+):(\d+)$/.exec(cursor);
+ if(!next)return false;
+ const prev=/^pi:([^:]+):(\d+)$/.exec(lastNative);
+ if(drainedNativeSegments.has(next[1]))return false;
+ if(prev?.[1]===next[1]&&BigInt(next[2])<=BigInt(prev[2]))return false;
+ // The socket can overlap the archive fetch. Once either reader enters a
+ // successor, a late frame from its already-drained predecessor is stale.
+ if(prev&&prev[1]!==next[1])drainedNativeSegments.add(prev[1]);
+ lastNative=cursor;nativeActive=true;return true;
+}
 function appendNewEvent(event){
- if(typeof event.seq==='string'&&event.seq.startsWith('pi:')){
-   const seq=Number(event.seq.split(':').at(-1));
-   if(!Number.isSafeInteger(seq)||seq<=lastNative)return;
-   nativeActive=true;appendEvent(event);lastNative=seq;
+ if(typeof event.seq==='string'){
+   if(advanceNative(event.seq))appendEvent(event);
  }else if(Number.isInteger(event.seq)&&event.seq>last){
    observeToolEvent(event);appendEvent(event);last=event.seq;
  }
@@ -1028,7 +1040,8 @@ function showLiveTranscript(frames){
  }
 }
 {% if not archived %}
-const sessionFeed=liveFeed(()=>`/ws/sessions/{{ session_pane.session['id']|urlencode }}?after=${last}&native_after=${lastNative}`,{
+const nativeQuery=()=>`&native_cursor=segment&native_after=${encodeURIComponent(lastNative)}`;
+const sessionFeed=liveFeed(()=>`/ws/sessions/{{ session_pane.session['id']|urlencode }}?after=${last}${nativeQuery()}`,{
  state:name=>{
   feedConnected=name==='live';
   if(archived&&!feedConnected)sessionFeed?.close();
@@ -1036,7 +1049,7 @@ const sessionFeed=liveFeed(()=>`/ws/sessions/{{ session_pane.session['id']|urlen
   renderLiveState();
  },
  message:event=>{
-  if(event.type==='transcript_cursor'){nativeActive=true;lastNative=Math.max(lastNative,event.native_after);return}
+  if(event.type==='transcript_cursor'){advanceNative(event.native_after);return}
   if(event.type==='live_transcript'){if(!archived)withLogScroll(()=>showLiveTranscript(event.frames));return}
   withLogScroll(()=>appendNewEvent(event));
   if(!archived&&(event.type==='agent_settled'||event.type==='chat_model_changed'||event.type==='compaction_end'||event.type==='message_end'&&event.message?.role==='assistant'))setTimeout(refreshContextUsage,500);
@@ -1049,14 +1062,14 @@ async function catchUpArchivedTranscript(){
  retryCatchUp.hidden=true;
  archiveStatus.textContent='Archived session. Checking for final transcript events…';
  try{
-  // The socket might have missed the whole tail, or overlapped this read. Both use the same sequence cursor.
+  // Continue from the exact row the socket last showed, even across a native file change.
   let more;
   do{
-   const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events?after=${last}${nativeActive?`&native_after=${lastNative}`:''}`,{cache:'no-store'});
+   const response=await fetch(`/api/sessions/{{ session_pane.session['id']|urlencode }}/events?after=${last}${nativeActive?nativeQuery():''}`,{cache:'no-store'});
    if(!response.ok)throw new Error('transcript unavailable');
    const page=await response.json();
    withLogScroll(()=>{for(const event of page.items)appendNewEvent(event)});
-   if(Number.isSafeInteger(page.native_after))lastNative=Math.max(lastNative,page.native_after);
+   advanceNative(page.native_after);
    more=page.has_more;
   }while(more);
   archiveStatus.textContent='Archived session. This conversation is read-only.';

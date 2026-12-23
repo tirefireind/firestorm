@@ -11,7 +11,7 @@ from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.parse import quote, urlsplit
 
 from firestorm.labels import QUALITY_LABELS
-from firestorm.session_transcript import native_mcp_page, native_slices
+from firestorm.session_transcript import native_slices, native_stream_page
 from firestorm.store import Store
 from firestorm.watch.config import MAX_GOAL, TEXT_ONLY_MODE
 from firestorm.watch.review_subjects import review_subjects
@@ -94,16 +94,14 @@ def _proposals(text: str, expected: set[str]) -> dict[str, dict[str, str]]:
 def _wait(store: Store, owner: str, expected: set[str], timeout: float) -> tuple[dict, dict]:
     deadline = time.monotonic() + timeout
     cursors: dict[str, int] = {}
-    native_cursors: dict[tuple[str, str], int | str] = {}
+    native_cursors: dict[str, int | str] = {}
     while time.monotonic() < deadline:
         for session in store.console_sessions(owner):
             sid = session["id"]
             slices = native_slices(store, [sid])
             if slices:
-                slice_ = slices[0]
-                key = (sid, slice_.segment_id)
-                page = native_mcp_page(slice_, native_cursors.get(key, 0), 80)
-                native_cursors[key] = slice_.key(page["after"])
+                page = native_stream_page(slices, native_cursors.get(sid, 0), preview=False)
+                native_cursors[sid] = page["next_after"]
                 events = page["items"]
             else:
                 events = store.console_events_after(sid, cursors.get(sid, 0))

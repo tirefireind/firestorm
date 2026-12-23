@@ -3151,6 +3151,211 @@ def test_native_slices_fence_shared_transcript_and_preserve_legacy_reads(console
     assert mcp["next_after"] == key
 
 
+def test_numeric_console_reconnects_and_catches_up_after_a_web_upgrade(console, tmp_path, monkeypatch):
+    app, runtime, _ = console
+    sid = "buer-001"
+    native = tmp_path / "timestamp_pi-id.jsonl"
+    _native_line(native, {"type": "session", "version": 3, "id": "pi-id"})
+    _native_line(native, _native_message("committed before upgrade"))
+    runtime.store.append_runner_event(
+        sid,
+        {
+            "type": "runner_ready",
+            "activation_id": sid,
+            "sequence": 1,
+            "transcript": {"path": str(native), "native_session_id": "pi-id", "start_offset": 0},
+        },
+    )
+    after = runtime.store.console_events_after(sid, 0)[-1]["seq"]
+    last_native = 1  # The running trunk pane has already displayed this row.
+
+    async def accept():
+        pass
+
+    async def feed(_ws, poll):
+        nonlocal last_native
+        frames, more = await poll()
+        assert not more
+        (frame,) = frames
+        assert frame["type"] == "transcript_cursor"
+        assert type(frame["native_after"]) is int
+        # Trunk's Math.max would turn a pi:<segment>:<row> cursor into NaN.
+        last_native = max(last_native, frame["native_after"])
+        assert last_native == 1
+        assert await poll() == ([], False)
+
+    monkeypatch.setattr(app, "_serve_feed", feed)
+    monkeypatch.setattr(runtime, "runner_client", lambda _: None)
+    for _ in range(2):
+        ws = SimpleNamespace(
+            path_params={"session_id": sid},
+            scope={"query_string": f"after={after}&native_after={last_native}".encode()},
+            accept=accept,
+        )
+        asyncio.run(app.websocket(ws))
+
+    end = _native_line(native, _native_message("final reply after upgrade"))
+    runtime.store.append_runner_event(
+        sid, {"type": "runner_stopped", "activation_id": sid, "sequence": 2, "transcript_end_offset": end}
+    )
+    runtime.store.set_session_status(sid, "archived")
+    response = _get(
+        app.session_events,
+        f"/api/sessions/{sid}/events",
+        {"after": str(after), "native_after": str(last_native)},
+        session_id=sid,
+    )
+    assert response.status_code == 200
+    page = json.loads(response.body)
+    assert page["native_after"] == 2
+    assert [e["message"]["content"][0]["text"] for e in page["items"] if e["type"] == "message_end"] == [
+        "final reply after upgrade"
+    ]
+
+
+def test_forward_readers_drain_the_planner_before_an_unforked_executor(console, tmp_path, monkeypatch):
+    app, runtime, _ = console
+    store, sid = runtime.store, "buer-001"
+    planner = tmp_path / "planner_plan-id.jsonl"
+    executor = tmp_path / "executor_exec-id.jsonl"
+
+    def receipt(sequence, kind, **fields):
+        store.append_runner_event(sid, {"activation_id": sid, "sequence": sequence, "type": kind, **fields})
+
+    def ready(sequence, path, native_id):
+        _native_line(path, {"type": "session", "version": 3, "id": native_id})
+        receipt(
+            sequence, "runner_ready", transcript={"path": str(path), "native_session_id": native_id, "start_offset": 0}
+        )
+
+    def http(cursor, after=0, *, segmented=True):
+        query = {"after": str(after), "native_after": str(cursor)}
+        if segmented:
+            query["native_cursor"] = "segment"
+        return _get(app.session_events, f"/api/sessions/{sid}/events", query, session_id=sid)
+
+    def replies(items):
+        return [item["message"]["content"][0]["text"] for item in items if item["type"] == "message_end"]
+
+    ready(1, planner, "plan-id")
+    for i in range(12):
+        _native_line(planner, _native_message(f"first {i}"))
+    old = json.loads(http(0).body)
+    cursor = old["native_after"]
+    after = max((e["seq"] for e in old["items"] if isinstance(e["seq"], int)), default=0)
+    assert replies(old["items"]) == [f"first {i}" for i in range(12)]
+    lookout = build_lookout(lambda: runtime)
+
+    async def mcp(after, limit=30):
+        return await lookout._tool_manager.call_tool("transcript", {"session_id": sid, "after": after, "limit": limit})
+
+    old_mcp = asyncio.run(mcp(0))["next_after"]
+    expected = [*(f"last {i}" for i in range(82)), "executor's reply"]
+
+    async def live_snapshot():
+        if not executor.exists():
+            return {}
+        return {
+            "ok": True,
+            "path": str(executor),
+            "frames": [
+                {"key": "assistant", "base_committed_offset": executor.stat().st_size, "text": "live on the executor"},
+            ],
+        }
+
+    async def feed(_ws, poll):
+        # The session socket is already waiting on the planner when it closes.
+        frames, more = await poll()
+        assert not more and not replies(frames)
+        for i in range(82):
+            tail = _native_line(planner, _native_message(f"last {i}"))
+        receipt(2, "phase_handoff_started", transcript_end_offset=tail, native_session_id="plan-id")
+        _native_line(planner, _native_message("discarded after the cut"))
+        ready(3, executor, "exec-id")  # The fresh file starts at sequence zero again.
+        _native_line(executor, _native_message("executor's reply"))
+        actual = []
+        for _ in range(4):
+            frames, more = await poll()
+            actual.extend(replies(frames))
+            if not more:
+                assert frames[-1]["type"] == "live_transcript"
+                assert frames[-1]["frames"][0]["text"] == "live on the executor"
+                break
+            assert not any(frame["type"] == "live_transcript" for frame in frames)
+        assert actual == expected
+        frames, more = await poll()
+        assert not more and not replies(frames)
+
+    async def accept():
+        pass
+
+    monkeypatch.setattr(app, "_serve_feed", feed)
+    monkeypatch.setattr(runtime, "runner_client", lambda _: SimpleNamespace(live_transcript=live_snapshot))
+    ws = SimpleNamespace(
+        path_params={"session_id": sid},
+        scope={"query_string": f"after={after}&native_after={cursor}&native_cursor=segment".encode()},
+        accept=accept,
+    )
+    asyncio.run(app.websocket(ws))
+
+    actual = []
+    for _ in range(4):
+        page = json.loads(http(cursor, after).body)
+        actual.extend(replies(page["items"]))
+        cursor = page["native_after"]
+        after = max((e["seq"] for e in page["items"] if isinstance(e["seq"], int)), default=after)
+        if not page["has_more"]:
+            break
+    assert actual == expected
+    assert not replies(json.loads(http(cursor, after).body)["items"])
+    assert http(old["native_after"].rsplit(":", 1)[-1], after).status_code == 400  # Ambiguous bare sequence.
+    assert http(0, after, segmented=False).status_code == 400  # No numeric continuation across files.
+
+    async def read_mcp():
+        actual, cursor = [], old_mcp
+        for _ in range(5):
+            page = await mcp(cursor)
+            actual.extend(item["text"] for item in page["items"])
+            cursor = page["next_after"]
+            if not page["more"]:
+                break
+        assert actual == expected
+        assert not (await mcp(cursor))["items"]
+        latest = await mcp(None, limit=2)
+        assert [item["text"] for item in latest["items"]] == expected[-2:]
+
+    asyncio.run(read_mcp())
+
+
+def test_forward_reader_waits_on_a_prefix_only_fork(console, tmp_path):
+    app, runtime, _ = console
+    sid = "buer-001"
+    native = tmp_path / "executor_exec-id.jsonl"
+    _native_line(native, {"type": "session", "version": 3, "id": "exec-id"})
+    prefix = _native_line(native, _native_message("inherited reply"))
+    runtime.store.append_runner_event(
+        sid,
+        {
+            "type": "runner_ready",
+            "activation_id": sid,
+            "sequence": 1,
+            "transcript": {"path": str(native), "native_session_id": "exec-id", "start_offset": prefix},
+        },
+    )
+    after = runtime.store.console_events_after(sid, 0)[-1]["seq"]
+
+    def page(cursor):
+        query = {"after": str(after), "native_after": str(cursor), "native_cursor": "segment"}
+        return json.loads(_get(app.session_events, f"/api/sessions/{sid}/events", query, session_id=sid).body)
+
+    waiting = page(0)
+    assert not waiting["items"] and not waiting["has_more"]
+    assert waiting["committed_offset"] == prefix
+    _native_line(native, _native_message("executor reply"))
+    (reply,) = page(waiting["native_after"])["items"]
+    assert reply["message"]["content"][0]["text"] == "executor reply"
+
+
 def test_startup_does_not_visit_archives_but_targeted_read_drains_legacy(console, tmp_path, monkeypatch):
     app, runtime, _ = console
     roots = tmp_path / "activations"
@@ -3303,7 +3508,9 @@ def test_native_ws_restart_hands_off_racing_commit_without_replaying_live_frame(
 
     monkeypatch.setattr(app, "_serve_feed", one_poll)
     ws = SimpleNamespace(
-        path_params={"session_id": sid}, scope={"query_string": f"after={after}&native_after=1".encode()}, accept=accept
+        path_params={"session_id": sid},
+        scope={"query_string": f"after={after}&native_after=1&native_cursor=segment".encode()},
+        accept=accept,
     )
 
     async def exercise():
@@ -3323,7 +3530,7 @@ def test_native_ws_restart_hands_off_racing_commit_without_replaying_live_frame(
         await app.websocket(ws)
         assert [frame["type"] for frame in batches[-1]] == ["message_end", "transcript_cursor"]
         assert batches[-1][0]["message"] == completed["message"]
-        assert batches[-1][1]["native_after"] == 2
+        assert batches[-1][1]["native_after"] == batches[-1][0]["seq"]
 
         runner.commit = False
         if commit_before_final_delta:

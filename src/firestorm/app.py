@@ -2809,8 +2809,12 @@ def transcript_boundary(store: Store, session_id: str) -> dict[str, Any]:
         "runner_sequence": None,
     }
     if slices := session_transcript.native_slices(store, [session_id]):
-        tail = session_transcript.indexed_tail(slices[-1])
-        boundary.update(segment=slices[-1].segment_id, count=tail[1] if tail else 0)
+        tail = session_transcript.indexed_tail(slices[0])
+        boundary.update(
+            segment=slices[0].segment_id,
+            count=tail[1] if tail else 0,
+            preceding_segments=[slice_.segment_id for slice_ in slices[1:]],
+        )
     return boundary
 
 
@@ -2886,15 +2890,16 @@ async def session_events(request: Request) -> JSONResponse:
             return JSONResponse({"error": "use either before or after, not both"}, status_code=400)
         try:
             after = int(raw_after)
-            native_after = int(raw_native) if raw_native is not None else None
-            if not 0 <= after < 2**63 or (native_after is not None and not 0 <= native_after < 2**63):
-                raise ValueError
-        except ValueError:
-            return JSONResponse({"error": "after must be a nonnegative event sequence"}, status_code=400)
-        runtime.prepare_transcript([session_id])
-        page = await _read_in_worker(
-            lambda store, _: session_transcript.forward(store, session_id, after, native_after)
-        )
+            native_after = session_transcript.parse_native_after(raw_native) if raw_native is not None else None
+            if not 0 <= after < 2**63:
+                raise ValueError("after must be a nonnegative event sequence")
+            runtime.prepare_transcript([session_id])
+            segmented = request.query_params.get("native_cursor") == "segment"
+            page = await _read_in_worker(
+                lambda store, _: session_transcript.forward(store, session_id, after, native_after, segmented=segmented)
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         return JSONResponse(page)
     try:
         before = session_transcript.parse_before(raw_before)
@@ -3424,24 +3429,25 @@ async def websocket(ws: WebSocket) -> None:
     try:
         after = int(query.get("after", ["0"])[0])
         raw_native = query.get("native_after", [None])[0]
-        native_after = int(raw_native) if raw_native is not None else 0
-        if not (0 <= after < 2**63 and 0 <= native_after < 2**63):
+        native_after = session_transcript.parse_native_after(raw_native) if raw_native is not None else 0
+        if not 0 <= after < 2**63:
             raise ValueError
     except ValueError:
         await ws.close(code=4400)
         return
     await ws.accept()
 
-    old_client = raw_native is None
-    if not old_client:
+    journal_only = raw_native is None
+    segmented = query.get("native_cursor") == ["segment"]
+    if not journal_only:
         runtime.prepare_transcript([session_id])
     live_state: list[dict[str, Any]] = []
     committed_offset = 0
 
     async def poll() -> tuple[list[dict[str, Any]], bool]:
         nonlocal after, native_after, live_state, committed_offset
-        if old_client:
-            # The old pane and online restart probe speak the journal-only protocol.
+        if journal_only:
+            # Pre-native clients and the online restart probe speak the journal-only protocol.
             batch = runtime.store.console_events_after(session_id, after)
             if batch:
                 after = batch[-1]["seq"]
@@ -3449,15 +3455,18 @@ async def websocket(ws: WebSocket) -> None:
 
         # Pull one bounded snapshot, then read committed history. This order handles a
         # commit racing the ring request, and a blocked WS never queues more runner data.
-        slices = session_transcript.native_slices(runtime.store, [session_id])
         packet = {}
-        if slices and (client := runtime.runner_client(session_id)):
+        if session_transcript.native_slices(runtime.store, [session_id]) and (
+            client := runtime.runner_client(session_id)
+        ):
             try:
                 packet = await asyncio.wait_for(client.live_transcript(), timeout=1)
             except (OSError, RuntimeError, TimeoutError):
                 pass
         page = await _read_in_worker(
-            lambda store, _: session_transcript.forward(store, session_id, after, native_after)
+            lambda store, _: session_transcript.forward(
+                store, session_id, after, native_after, live_packet=packet, segmented=segmented
+            )
         )
         frames = page["items"]
         next_after = page.get("native_after", native_after)
@@ -3469,13 +3478,16 @@ async def websocket(ws: WebSocket) -> None:
                 {"type": "transcript_cursor", "native_after": native_after, "committed_offset": committed_offset}
             )
         if not page["has_more"]:
-            live = session_transcript.live_after_commit(packet, slices[0], committed_offset) if slices else []
+            live = page.get("live_frames", [])
             if live != live_state:
                 live_state = live
                 frames.append({"type": "live_transcript", "frames": live})
         return frames, page["has_more"]
 
-    await _serve_feed(ws, poll)
+    try:
+        await _serve_feed(ws, poll)
+    except ValueError:
+        await ws.close(code=4400)
 
 
 async def job_sessions_websocket(ws: WebSocket) -> None:

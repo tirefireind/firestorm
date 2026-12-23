@@ -36,6 +36,7 @@ from firestorm.plugins.agent import FEED_SESSION_PRESENTATION
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError, Fetched, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager
+from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.runtime.runner_client import RunnerRejected, RunnerSuspended
 from firestorm.statechart import StateChart
 from firestorm.store import Store
@@ -202,6 +203,40 @@ def test_reviews_fill_the_slots_and_a_finished_review_frees_one_at_once(tmp_path
     assert [row["task_ref"] for row in rig.runners.launched][-1] == f"pr:12@{sha(12)}"
     assert rig.runners.launched[-1]["cwd"].name == "0"
     assert rig.turns()[10] == ("director", "approved at head")
+
+
+def test_watch_threads_a_handoff_through_one_activation_launch(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [])
+    rig.tick()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    records = []
+    spec = PhaseHandoff("plan", "test-provider", "executor", None, "Continue.", phase1_tools=("read",))
+    launch = dict(
+        activation_id="one",
+        task_ref="task",
+        tasking="Task",
+        worktree=checkout,
+        context={},
+        record=lambda **packet: records.append(packet),
+        forge=None,
+        now=NOW,
+        phase_handoff=spec,
+        prompt_override="Plan first.",
+    )
+    for conflict in (
+        {"resume": ("old", "old")},
+        {"fork_from_session": {"source_transcript": checkout / "old.jsonl"}},
+        {"canonical_workspace": True},
+        {"start_idle": True},
+    ):
+        with pytest.raises(ValueError, match="phase handoff requires a fresh"):
+            asyncio.run(rig.service.launch(**launch, **conflict))
+    assert not records and not rig.runners.launched
+    assert asyncio.run(rig.service.launch(**launch)) is None
+    assert len(records) == len(rig.runners.launched) == 1
+    assert rig.runners.launched[0]["phase_handoff"] is spec
+    assert rig.runners.prompts == {"one": "Plan first."}
 
 
 def test_the_critic_is_launched_sandboxed_with_a_packet_naming_the_pinned_commits(tmp_path: Path) -> None:

@@ -18,6 +18,7 @@ from typing import NotRequired, Sequence, TypedDict
 from firestorm.plugins.agent import PROFILES, RUNNER_DEFAULT_SESSION_CLASS, profile_for
 from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
+from firestorm.runtime.handoff import PhaseHandoff, validate_handoff_tools
 from firestorm.runtime.journal import LIFECYCLE_LOG, last_complete_line, runner_journal_path
 from firestorm.runtime.paths import CANONICAL_WORKSPACE, driver_directory, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pi_session_fork import fork_pi_session
@@ -26,11 +27,24 @@ from firestorm.runtime.suspension import resume_activation, suspend_activation
 from firestorm.runtime.tmux_sessions import TmuxActivation, TmuxSessionManager
 from firestorm.runtime.worker_checks import resolve_worker_checks, validate_test_policy
 
+
 class SessionFork(TypedDict):
     source_transcript: Path
     cut_turn: NotRequired[int | None]
     rewrite_opening_user: NotRequired[str | None]
     redact_paths: NotRequired[tuple[tuple[str, str], ...]]
+
+
+def _write_private_launch_file(path: Path, content: str) -> None:
+    # The bootstrap packet can exceed tmux's packed command size limit.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        staging = Path(temporary.name)
+        try:
+            temporary.write(content.encode("utf-8"))
+            temporary.flush()
+            staging.replace(path)
+        finally:
+            staging.unlink(missing_ok=True)
 
 
 def prepare_pi_fork(activation_root: Path, options: SessionFork, cwd: Path, canonical_workspace: bool) -> str:
@@ -296,6 +310,7 @@ class ActivationManager:
         worker_session_root: str | None = None,
         worker_pi_session_id: str | None = None,
         fork_from_session: SessionFork | None = None,
+        phase_handoff: PhaseHandoff | None = None,
         prepared_fork_id: str | None = None,
         canonical_workspace: bool = False,
         recover_only: bool = False,
@@ -347,6 +362,17 @@ class ActivationManager:
         if canonical_workspace and (profile.filesystem != "source_read_only" or unsandboxed or text_only):
             raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
         new_fork = fork_from_session is not None or prepared_fork_id is not None
+        if phase_handoff is not None:
+            phase_handoff.validate_launch(
+                continuing=new_fork
+                or worker_session_root is not None
+                or worker_pi_session_id is not None
+                or recover_only,
+                start_idle=start_idle,
+                canonical_workspace=canonical_workspace,
+                unsandboxed=unsandboxed,
+                filesystem=profile.filesystem,
+            )
         if new_fork and (worker_session_root is not None or worker_pi_session_id is not None or recover_only):
             raise ValueError("a Pi session fork cannot continue or recover an existing session")
         if fork_from_session is not None and prepared_fork_id is not None:
@@ -398,6 +424,10 @@ class ActivationManager:
         if pi_session_id is not None:
             worker_pi_transcript(session_dir, pi_session_id)
         journal = runner_journal_path(runner_root)
+        if phase_handoff is not None and (
+            (journal.exists() and journal.stat().st_size) or any(session_dir.glob("*.jsonl"))
+        ):
+            raise ValueError("phase handoff requires a fresh activation session")
         if new_fork and journal.exists() and journal.stat().st_size:
             raise ValueError("a Pi session fork requires a fresh activation session")
         if prepared_fork_id is not None:
@@ -572,6 +602,13 @@ class ActivationManager:
             if profile.allows("notify"):
                 tools.append("firestorm_notify")
             command.extend(["--pi-arg=--tools", "--pi-arg=" + ",".join(tools)])
+        else:
+            tools = []
+        if phase_handoff is not None:
+            validate_handoff_tools(phase_handoff, set(tools))
+            spec_path = runner_root / "phase-handoff.json"
+            _write_private_launch_file(spec_path, phase_handoff.to_json())
+            command.extend(["--phase-handoff-file", str(spec_path.absolute())])
         command.extend(["--bazel-cache-dir", str(bazel_cache_dir)])
         for path in readable_paths:
             command.extend(["--readable-path", str(path)])
@@ -610,16 +647,8 @@ class ActivationManager:
         if review_report_contract is not None:
             command.extend(["--review-report-contract", review_report_contract])
         if system_prompt is not None:
-            # Repository instructions can exceed tmux's packed command size limit.
             prompt_file = runner_root / "system-prompt.txt"
-            with tempfile.NamedTemporaryFile(dir=runner_root, delete=False) as temporary:
-                staging = Path(temporary.name)
-                try:
-                    temporary.write(system_prompt.encode("utf-8"))
-                    temporary.flush()
-                    staging.replace(prompt_file)
-                finally:
-                    staging.unlink(missing_ok=True)
+            _write_private_launch_file(prompt_file, system_prompt)
             command.extend(["--system-prompt-file", str(prompt_file.absolute())])
         # The tmux server outlives broker and runner releases. Pass the current
         # service paths and compaction overrides (including "0"); the runner
