@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import NotRequired, Sequence, TypedDict
 
 from firestorm.plugins.agent import PROFILES, RUNNER_DEFAULT_SESSION_CLASS, profile_for
-from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker
+from firestorm.runtime.boot_identity import birth_marker_pid_absent, current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.handoff import PhaseHandoff, validate_handoff_tools
 from firestorm.runtime.journal import LIFECYCLE_LOG, last_complete_line, runner_journal_path
@@ -452,16 +452,11 @@ class ActivationManager:
         if recover_only and not journal.is_file():
             raise ValueError("runner recovery requires an existing journal")
         if journal.exists() and journal.stat().st_size:
-            marker = read_birth_marker(driver_root / "birth.json", activation_id)
+            birth = driver_root / "birth.json"
+            marker = read_birth_marker(birth, activation_id)
             if marker is None:
                 raise ValueError("existing activation lacks a valid runner birth marker")
-            try:
-                os.kill(marker["runner_pid"], 0)
-            except ProcessLookupError:
-                prior_running = False
-            else:
-                prior_running = True
-            if prior_running:
+            if marker["boot_id"] == current_boot_id() and not birth_marker_pid_absent(marker, birth_path=birth):
                 session = self.tmux.find(activation_id)
                 pane = session.active_window.active_pane if session and session.active_window else None
                 if (
