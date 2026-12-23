@@ -40,7 +40,7 @@ from firestorm.ops.legacy_transcript import (
     write_export,
 )
 from firestorm.ops.sqlite_maintenance import absolute_path, backup_database, space_for_vacuum, sync_path
-from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, runner_pid_absent
+from firestorm.runtime.boot_identity import birth_marker_pid_absent, current_boot_id, read_birth_marker
 from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.transcript import TranscriptStore
 
@@ -84,7 +84,7 @@ def _resident(paths: set[Path], sid: str) -> str | None:
             marker = read_birth_marker(birth, sid)
             if marker is None:
                 return f"unverifiable birth marker: {birth}"
-            if marker["boot_id"] == current_boot_id() and not runner_pid_absent(marker["runner_pid"]):
+            if marker["boot_id"] == current_boot_id() and not birth_marker_pid_absent(marker, birth_path=birth):
                 return f"possible live runner: {birth}"
         for name in ("control.sock", "events.sock", "driver.sock"):
             path = directory / name

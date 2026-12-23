@@ -32,6 +32,8 @@ systemctl --user show -p ActiveState -p MainPID \
 
 The tool takes exclusive locks for web, dispatch/mailbox and managed schema startup before any apply. Do not bypass these locks or launch runners by hand. The tool also refuses to act on a candidate with a listening runner socket or a birth marker that could still refer to a live process. Stop any separate web/dispatch processes or maintenance scripts not managed by these units. A dry run does not take owner locks; only the apply can establish their absence.
 
+A reused Linux PID is not by itself evidence of a live runner. New birth markers record the process start tick. For older markers, the tool can rule out a process whose command line lacks the activation ID or whose start time is more than ten seconds after the marker's modification time. Run on the original host with its original marker timestamps; the legacy timestamp check assumes the wall clock has not shifted beyond that margin. If the available evidence cannot rule out a live runner, the tool stops.
+
 ```sh
 # Append the same --archive-root options to *every* command, if used.
 firestorm transcript export-legacy --instance-root "$ROOT" --web-state "$STATE" \
