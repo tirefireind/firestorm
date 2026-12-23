@@ -12,12 +12,12 @@ from urllib.parse import quote
 from starlark import StarlarkError
 
 from firestorm import storms
-from firestorm.bundles.binding import active_manifest, resolve, target_scope
+from firestorm.bundles.binding import active_manifest, resolve, standing_target_for_job, target_scope
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeNeedsUpdate, ForgejoMergeRebaseConflict, ci_verdict
 from firestorm.plugins.git import CheckoutError
 from firestorm.watch import commands
-from firestorm.watch.config import LANDING_TOKEN_ENV, SUPERVISE
+from firestorm.watch.config import LANDING_TOKEN_ENV, LEDGER, MEND, SUPERVISE
 from firestorm.watch.policy import scope
 from firestorm.watch.pull_checkout import fetch_pull, fetch_pull_head
 from firestorm.watch.rebase import SHA, shares_open_branch
@@ -233,7 +233,7 @@ class ProtectedLanding:
         self._ancestry_pairs: dict[tuple[str, str, str], str] = {}
 
     def _delivery(self, owner: str) -> tuple[str, str]:
-        """Only the owner's applied task minion may delegate delivery to this standing reviewer."""
+        """Only an active owner's applied repair minion may delegate delivery to this standing reviewer."""
         watch = self.watch
         service = watch.service
         web = service.web_store
@@ -242,24 +242,38 @@ class ProtectedLanding:
             return "director", ""
         if web.job_repository(owner) != repo or web.conversation_for_job(owner):
             return "director", ""
-        settings = commands.job_settings(web, owner)
-        if (
-            settings.kind != SUPERVISE
-            or not settings.enabled
-            or not ATTACHMENT_POLICY.allows("managed_pull", settings.minions)
-        ):
+        try:
+            settings = commands.job_settings(web, owner, instance_root=service.instance_root)
+        except ValueError:
             return "director", ""
-        found = resolve(
-            service.instance_root,
-            owner,
-            repository=repo,
-            invoke=True,
-            template=settings.template,
-            minions=settings.minions,
-        )
-        if found is None or target_scope(found.target) != repo:
+        if not settings.enabled:
             return "director", ""
-        tasks = found.attachment("mend").get("attr", {})
+        if settings.kind == SUPERVISE:
+            if not ATTACHMENT_POLICY.allows("managed_pull", settings.minions):
+                return "director", ""
+            found = resolve(
+                service.instance_root,
+                owner,
+                repository=repo,
+                invoke=True,
+                template=settings.template,
+                minions=settings.minions,
+            )
+            if found is None or target_scope(found.target) != repo:
+                return "director", ""
+            tasks = found.attachment("mend").get("attr", {})
+        elif settings.kind in (MEND, LEDGER):
+            if settings.dry_run or not settings.trigger_bound:
+                return "director", ""
+            direct = standing_target_for_job(service.instance_root, owner, job)
+            if direct is None:
+                return "director", ""
+            _, found = direct
+            if target_scope(found.target) != repo:
+                return "director", ""
+            tasks = found.target.get("attr", {})
+        else:
+            return "director", ""
         delivery = tasks.get("merge") or "director"
         if delivery == "review-watch" and (
             (tasks.get("review_ref") or {}).get("ref") != service.job_id
