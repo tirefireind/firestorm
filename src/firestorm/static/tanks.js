@@ -20,7 +20,7 @@
       add.disabled = !models.length || count >= 5;
       submit.disabled = !models.length || !create.elements.project.value;
       [...fields.children].forEach((fish, i) => {
-        fish.querySelector('legend').textContent = `Fish ${i + 1}`;
+        fish.querySelector('legend').textContent = `Agent ${i + 1}`;
         fish.querySelector('.tank-remove').disabled = count <= 2;
       });
     };

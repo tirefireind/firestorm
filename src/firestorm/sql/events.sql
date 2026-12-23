@@ -101,6 +101,16 @@ FROM event
 WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds))
 ORDER BY seq DESC;
 
+-- name: latest-tool-start?
+-- The tool call a session started last, with enough of its command to tell what sort of work it is.
+SELECT
+    json_extract(body, '$.toolName') AS tool,
+    substr(COALESCE(json_extract(body, '$.args.command'), json_extract(body, '$.args.code')), 1, 4096) AS command,
+    COALESCE(json_extract(body, '$.recorded_at'), created_at) AS at
+FROM event
+WHERE session_id = :session_id AND kind = 'tool_execution_start'
+ORDER BY seq DESC LIMIT 1;
+
 -- name: working-since?
 -- When a session's current stretch of work began: its first agent_start since it last settled.
 SELECT COALESCE(json_extract(body, '$.recorded_at'), created_at) AS at FROM event

@@ -1336,6 +1336,13 @@ class RecentActivityEventsRow:
 
 
 @dataclass(slots=True)
+class LatestToolStartRow:
+    tool: Any
+    command: Any
+    at: str
+
+
+@dataclass(slots=True)
 class WorkingSinceRow:
     at: str
 
@@ -3093,6 +3100,12 @@ and auto-close retain the workspace until explicit archive."""
     def recent_activity_events(self, *, session_id: Any, kinds: Any) -> Result[RecentActivityEventsRow]:
         """A session's newest events of the kinds its activity is read from (a JSON list), newest first."""
         return Result(self._conn, "SELECT kind, json_extract(body, '$.message.role') AS role, json_extract(body, '$.assistantMessageEvent.type') AS delta_type, json_extract(body, '$.toolName') AS tool_name, json_extract(body, '$.willRetry') AS will_retry, json_extract(body, '$.model_error_sequence') AS model_error_sequence FROM event WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds)) ORDER BY seq DESC;", {"session_id": session_id, "kinds": kinds}, lambda _r: RecentActivityEventsRow(kind=_r["kind"], role=_r["role"], delta_type=_r["delta_type"], tool_name=_r["tool_name"], will_retry=_r["will_retry"], model_error_sequence=_r["model_error_sequence"]), ("kind", "role", "delta_type", "tool_name", "will_retry", "model_error_sequence", ), name="recent_activity_events")
+
+    def latest_tool_start(self, *, session_id: Any) -> LatestToolStartRow | None:
+        """The tool call a session started last, with enough of its command to tell what sort of work it is."""
+        _cur = self.__named_query(self._conn, "latest_tool_start", "execute", "SELECT json_extract(body, '$.toolName') AS tool, substr(COALESCE(json_extract(body, '$.args.command'), json_extract(body, '$.args.code')), 1, 4096) AS command, COALESCE(json_extract(body, '$.recorded_at'), created_at) AS at FROM event WHERE session_id = :session_id AND kind = 'tool_execution_start' ORDER BY seq DESC LIMIT 1;", {"session_id": session_id})
+        _row = _cur.fetchone()
+        return LatestToolStartRow(tool=_row["tool"], command=_row["command"], at=_row["at"]) if _row is not None else None
 
     def working_since(self, *, session_id: Any) -> WorkingSinceRow | None:
         """When a session's current stretch of work began: its first agent_start since it last settled."""
@@ -5022,6 +5035,12 @@ and auto-close retain the workspace until explicit archive."""
     def recent_activity_events(self, *, session_id: Any, kinds: Any) -> AsyncResult[RecentActivityEventsRow]:
         """A session's newest events of the kinds its activity is read from (a JSON list), newest first."""
         return AsyncResult(self._conn, "SELECT kind, json_extract(body, '$.message.role') AS role, json_extract(body, '$.assistantMessageEvent.type') AS delta_type, json_extract(body, '$.toolName') AS tool_name, json_extract(body, '$.willRetry') AS will_retry, json_extract(body, '$.model_error_sequence') AS model_error_sequence FROM event WHERE session_id = :session_id AND kind IN (SELECT value FROM json_each(:kinds)) ORDER BY seq DESC;", {"session_id": session_id, "kinds": kinds}, lambda _r: RecentActivityEventsRow(kind=_r["kind"], role=_r["role"], delta_type=_r["delta_type"], tool_name=_r["tool_name"], will_retry=_r["will_retry"], model_error_sequence=_r["model_error_sequence"]), ("kind", "role", "delta_type", "tool_name", "will_retry", "model_error_sequence", ))
+
+    async def latest_tool_start(self, *, session_id: Any) -> LatestToolStartRow | None:
+        """The tool call a session started last, with enough of its command to tell what sort of work it is."""
+        _cur = await self._conn.execute("SELECT json_extract(body, '$.toolName') AS tool, substr(COALESCE(json_extract(body, '$.args.command'), json_extract(body, '$.args.code')), 1, 4096) AS command, COALESCE(json_extract(body, '$.recorded_at'), created_at) AS at FROM event WHERE session_id = :session_id AND kind = 'tool_execution_start' ORDER BY seq DESC LIMIT 1;", {"session_id": session_id})
+        _row = await _cur.fetchone()
+        return LatestToolStartRow(tool=_row["tool"], command=_row["command"], at=_row["at"]) if _row is not None else None
 
     async def working_since(self, *, session_id: Any) -> WorkingSinceRow | None:
         """When a session's current stretch of work began: its first agent_start since it last settled."""

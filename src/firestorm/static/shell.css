@@ -1922,7 +1922,7 @@ select.composer-chip {
   .composer-reveal:hover { background: var(--tfi-white); color: var(--tfi-orange-dark); }
 }
 
-/* Fish tanks: separate console surface, with one stable color per roster position. */
+/* Rooms: separate console surface, with one stable color per roster position. */
 .tank-page { width: min(100%, 76rem); margin: 0 auto; padding: clamp(.75rem, 3vw, 2rem); box-sizing: border-box; overflow-wrap: anywhere; }
 .tank-page header { margin-bottom: 1.3rem; }
 .tank-page h1 { margin: .15rem 0 .35rem; }

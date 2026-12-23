@@ -1693,6 +1693,12 @@ class ScoreboardOpenRow:
 
 
 @dataclass(slots=True)
+class PullStayRow:
+    first_seen_at: str
+    left_at: Any
+
+
+@dataclass(slots=True)
 class ScoreboardReviewsRow:
     pr: Any
     id: Any
@@ -3119,6 +3125,12 @@ the board consolidates those facts before assigning the PR to a window."""
     def scoreboard_open(self, *, watch_id: Any) -> Result[ScoreboardOpenRow]:
         """The review watch's in-scope open pull requests: whose turn it is and since when."""
         return Result(self._conn, "SELECT o.pr, o.title, o.turn, o.reason, o.since, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = o.watch_id AND h.pr = o.pr) AS first_seen_at FROM watch_observation o WHERE o.watch_id = :watch_id AND o.turn NOT IN ('out_of_scope', 'merged');", {"watch_id": watch_id}, lambda _r: ScoreboardOpenRow(pr=_r["pr"], title=_r["title"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], first_seen_at=_r["first_seen_at"]), ("pr", "title", "turn", "reason", "since", "first_seen_at", ), name="scoreboard_open")
+
+    def pull_stay(self, *, watch_id: Any, pr: Any) -> PullStayRow | None:
+        """When a review watch first saw a pull request, and when it last stopped being in scope and open."""
+        _cur = self.__named_query(self._conn, "pull_stay", "execute", "SELECT MIN(h.first_seen_at) AS first_seen_at, (SELECT t.ended_at FROM state_transition_event t WHERE t.watch_id = :watch_id AND t.chart = 'review_turn' AND t.entity_key = 'pr:' || :pr AND t.to_state NOT IN ('out_of_scope', 'merged') ORDER BY t.id DESC LIMIT 1) AS left_at FROM watch_head h WHERE h.watch_id = :watch_id AND h.pr = :pr;", {"watch_id": watch_id, "pr": pr})
+        _row = _cur.fetchone()
+        return PullStayRow(first_seen_at=_row["first_seen_at"], left_at=_row["left_at"]) if _row is not None else None
 
     def scoreboard_reviews(self, *, watch_id: Any) -> Result[ScoreboardReviewsRow]:
         """Only published verdicts count: reviewer cases linked to a run are reports, not separate rounds.
@@ -4574,6 +4586,12 @@ the board consolidates those facts before assigning the PR to a window."""
     def scoreboard_open(self, *, watch_id: Any) -> AsyncResult[ScoreboardOpenRow]:
         """The review watch's in-scope open pull requests: whose turn it is and since when."""
         return AsyncResult(self._conn, "SELECT o.pr, o.title, o.turn, o.reason, o.since, (SELECT MIN(h.first_seen_at) FROM watch_head h WHERE h.watch_id = o.watch_id AND h.pr = o.pr) AS first_seen_at FROM watch_observation o WHERE o.watch_id = :watch_id AND o.turn NOT IN ('out_of_scope', 'merged');", {"watch_id": watch_id}, lambda _r: ScoreboardOpenRow(pr=_r["pr"], title=_r["title"], turn=_r["turn"], reason=_r["reason"], since=_r["since"], first_seen_at=_r["first_seen_at"]), ("pr", "title", "turn", "reason", "since", "first_seen_at", ))
+
+    async def pull_stay(self, *, watch_id: Any, pr: Any) -> PullStayRow | None:
+        """When a review watch first saw a pull request, and when it last stopped being in scope and open."""
+        _cur = await self._conn.execute("SELECT MIN(h.first_seen_at) AS first_seen_at, (SELECT t.ended_at FROM state_transition_event t WHERE t.watch_id = :watch_id AND t.chart = 'review_turn' AND t.entity_key = 'pr:' || :pr AND t.to_state NOT IN ('out_of_scope', 'merged') ORDER BY t.id DESC LIMIT 1) AS left_at FROM watch_head h WHERE h.watch_id = :watch_id AND h.pr = :pr;", {"watch_id": watch_id, "pr": pr})
+        _row = await _cur.fetchone()
+        return PullStayRow(first_seen_at=_row["first_seen_at"], left_at=_row["left_at"]) if _row is not None else None
 
     def scoreboard_reviews(self, *, watch_id: Any) -> AsyncResult[ScoreboardReviewsRow]:
         """Only published verdicts count: reviewer cases linked to a run are reports, not separate rounds.

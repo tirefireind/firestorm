@@ -1,30 +1,8 @@
 {% extends "shell.html" %}
 {% set sidebar_page = "Scoreboard" %}
-{% set window_names = {"24h": "24 hours", "7d": "7 days", "30d": "30 days"} %}
+{% import "scoreboard_parts.html" as parts %}
 {% block title %}Scoreboard · Firestorm{% endblock %}
 {% block heading %}Scoreboard{% endblock %}
-{%- macro spark(values) -%}
-{%- set top = values|max if values else 0 -%}
-{#- One bar alone reads as a stray mark, not a trend. -#}
-{%- if top > 0 and values|select|list|length > 1 -%}
-<svg class="tally-spark" viewBox="0 0 {{ values|length }} 10" preserveAspectRatio="none" aria-hidden="true">
-{%- for value in values %}{% set h = [10 * value / top, 0.6]|max if value > 0 else 0 %}<rect{% if loop.last %} class="now"{% endif %} x="{{ loop.index0 + 0.12 }}" y="{{ '%.2f'|format(10 - h) }}" width="0.76" height="{{ '%.2f'|format(h) }}"/>{% endfor -%}
-</svg>
-{%- endif -%}
-{%- endmacro -%}
-{%- macro tiles(items) -%}
-<div class="tfi-tally">
-{%- for t in items %}
-  <div class="tally"{% if t.trend %} data-trend="{{ t.trend }}"{% endif %}{% if t.tone %} data-tone="{{ t.tone }}"{% endif %}>
-    <span class="tally-label">{{ t.label }}</span>
-    <span class="tally-value">{{ t.value }}</span>
-    {%- if t.note %}<span class="tally-note">{{ t.note }}</span>{% endif %}
-    {%- if t.delta %}<span class="tally-delta">{{ t.delta }}</span>{% endif %}
-    {{ spark(t.spark) }}
-  </div>
-{%- endfor %}
-</div>
-{%- endmacro -%}
 {% block main %}
 <section class="scoreboard" aria-labelledby="scoreboard-title">
   <h1 id="scoreboard-title" class="visually-hidden">Scoreboard</h1>
@@ -38,7 +16,7 @@
   {% if not board.watches %}<p class="muted">The scoreboard reads pull requests from review watches. Start a storm that reviews a repository's pull requests and they appear here.</p>{% endif %}
 
   <h2 class="tfi-tally-caption">Now</h2>
-  {{ tiles(board.live) }}
+  {{ parts.tiles(board.live) }}
 
   {% if board.pending_questions %}
   <section class="scoreboard-questions" aria-labelledby="scoreboard-questions-title">
@@ -55,29 +33,12 @@
   </section>
   {% endif %}
 
-  <h2 class="tfi-tally-caption">Last {{ window_names[board.window] }}</h2>
-  {{ tiles(board.windowed) }}
+  <h2 class="tfi-tally-caption">Last {{ parts.window_names[board.window] }}</h2>
+  {{ parts.tiles(board.windowed) }}
 
   <section aria-labelledby="model-traffic-title">
     <h2 id="model-traffic-title">Model token traffic</h2>
-    {% if board.model_traffic %}
-    <p class="muted model-traffic-note">Cache hit rate = cache read ÷ tokens up. Tokens down include reasoning.</p>
-    <ul class="tfi-rows model-traffic">
-      {% for row in board.model_traffic %}
-      <li>
-        <div class="model-traffic-name"><span class="muted">{{ row.provider or "Unknown provider" }} /</span> {{ row.model or "Unknown model" }}</div>
-        <dl>
-          <div><dt>Tokens up</dt><dd>{{ '{:,}'.format(row.tokens_up) }}</dd></div>
-          <div><dt>Tokens down</dt><dd>{{ '{:,}'.format(row.tokens_down) }}</dd></div>
-          <div><dt>Cache read</dt><dd>{{ '{:,}'.format(row.cache_read_tokens) }}</dd></div>
-          <div><dt>Cache write</dt><dd>{{ '{:,}'.format(row.cache_write_tokens) }}</dd></div>
-          <div><dt>Cache hit rate</dt><dd>{{ '{:.1%}'.format(row.cache_hit_rate) if row.cache_hit_rate is not none else '—' }}</dd></div>
-          <div><dt>Reported reasoning</dt><dd>{{ '{:,}'.format(row.reasoning_tokens) }}</dd></div>
-        </dl>
-      </li>
-      {% endfor %}
-    </ul>
-    {% else %}<p class="muted">No model usage recorded in the last {{ window_names[board.window] }}.</p>{% endif %}
+    {{ parts.traffic(board) }}
   </section>
 
   <h2>Open pull requests</h2>
@@ -127,7 +88,7 @@
   {{ landed_rows(board.landed[8:]) }}
   </details>
   {% endif %}
-  {% else %}<p class="muted">Nothing landed in the last {{ window_names[board.window] }}.</p>{% endif %}
+  {% else %}<p class="muted">Nothing landed in the last {{ parts.window_names[board.window] }}.</p>{% endif %}
 
   {% if board.projects %}
   <h2>By project</h2>
@@ -143,25 +104,9 @@
   <p class="muted">A pull request's project is the scope in its title, as in <code>feat(firestorm): …</code>.{% if board.untitled %} {{ board.untitled }} landed before titles were recorded and aren't counted.{% endif %}</p>
   {% endif %}
 </section>
+{{ parts.style() }}
 <style>
-.scoreboard{max-width:64rem}
-.scoreboard-head{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem 1rem;margin:.25rem 0 .5rem}
-.scoreboard-head p{margin:0;font-size:.85rem}
-.scoreboard h2:not(.tfi-tally-caption){font-size:1rem;margin:1.25rem 0 .4rem}
 .scoreboard .row-more p{margin:.25rem 0}
-.model-traffic-note{font-size:.85rem;margin:0 0 .55rem}
-.model-traffic>li{padding:.6rem .75rem}
-.model-traffic-name{font-size:.9rem;font-weight:bold;overflow-wrap:anywhere}
-.model-traffic dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8.5rem),1fr));gap:.4rem .75rem;margin:.4rem 0 0;line-height:1.25}
-.model-traffic dt{color:var(--tfi-dark-grey);font-size:.75rem}
-.model-traffic dd{margin:0;font-size:.9rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .scoreboard-questions .row-title{white-space:normal;overflow-wrap:anywhere}
-.scoreboard-group{font-size:.9rem;font-weight:bold;margin:.75rem 0 .25rem}
-details.scoreboard-group>summary{display:flex;align-items:center;min-height:44px;cursor:pointer;color:var(--tfi-black)}
-details.scoreboard-group>summary::after{content:"▸";margin-left:.4rem;color:var(--tfi-dark-grey)}
-details.scoreboard-group[open]>summary::after{content:"▾"}
-details.scoreboard-group>summary::-webkit-details-marker{display:none}
-details.scoreboard-group>.tfi-rows{font-weight:normal;font-size:1rem}
-.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 </style>
 {% endblock %}

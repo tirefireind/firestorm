@@ -48,6 +48,12 @@ def _time(value: Any) -> datetime | None:
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
 
 
+def epoch(value: Any) -> int | None:
+    """A stored time (ISO, or SQLite's UTC text) as whole seconds."""
+    at = _time(value)
+    return int(at.timestamp()) if at else None
+
+
 def duration(seconds: float | None) -> str:
     """A span short enough for a tile: 42m, 4.2h, 3.1d."""
     if seconds is None:
@@ -274,7 +280,9 @@ def build(
             facts.append("approved" if verdict == "approve" else "changes requested")
         if row["reason"]:
             facts.append(row["reason"])
-        open_rows.append({**row, "facts": facts, "opened": ago(first_seen.get(url, (None, True))[0], now)})
+        open_rows.append(
+            {**row, "rounds": len(history), "facts": facts, "opened": ago(first_seen.get(url, (None, True))[0], now)}
+        )
     open_rows.sort(key=lambda row: (_TURN_ORDER.get(row["turn"], 9), -row["waited_s"], row["pr"], row["url"]))
 
     last_landed = max((item.landed_at for item in landed.values()), default=None)
@@ -438,6 +446,8 @@ def build(
                 "url": item.url,
                 "repo": item.repo,
                 "when": ago(item.landed_at, now),
+                "open_for": duration(item.lead_s) if item.lead_s is not None else "",
+                "rounds": item.rounds,
                 "facts": [
                     *([name] if (name := scope(item.title)) else []),
                     *([f"open {duration(item.lead_s)}"] if item.lead_s is not None else []),

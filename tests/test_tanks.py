@@ -384,7 +384,7 @@ def test_console_routes_and_websocket_replay(room_data, tmp_path, monkeypatch):
     monkeypatch.setattr(web, "runtime", SimpleNamespace(store=store, driver_path=driver), raising=False)
     client = TestClient(web.app)
     assert client.get("/tanks").status_code == 200
-    assert "Fish tanks" in client.get("/tanks").text
+    assert "Rooms" in client.get("/tanks").text
     assert client.get("/tanks/missing").status_code == 404
     assert client.post("/api/tanks", json=[]).status_code == 400
     response = client.post(

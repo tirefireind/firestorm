@@ -34,7 +34,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -52,6 +52,7 @@ from firestorm.commands_catalog import Command, console_commands, slash_command
 from firestorm.consultation import OwnerDecisionScope, advance_consultation, consultation_graph
 from firestorm.events_view import KINDS as EVENT_KINDS
 from firestorm.events_view import EventFilters, read_events
+from firestorm.fishtank import Floor, doing
 from firestorm.flow_page import flow_summary, working_refs
 from firestorm.goal_loop import goal_loop_ledgers, tracked_rows
 from firestorm.http_metrics import MeteredMount as Mount
@@ -75,6 +76,7 @@ from firestorm.plugins.agent import (
     session_allows,
     session_display,
 )
+from firestorm.public_board import public_board
 from firestorm.runtime.attachments import (
     BATCH_SIZE_ERROR,
     IMAGE_SIZE_ERROR,
@@ -97,7 +99,7 @@ from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.runtime.paths import driver_directory
 from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
 from firestorm.runtime.suspension import suspension_clock
-from firestorm.scoreboard import DEFAULT_WINDOW, read_scoreboard, waited
+from firestorm.scoreboard import DEFAULT_WINDOW, WINDOWS, read_scoreboard, review_watches, waited
 from firestorm.store import (
     AGENT_WAKE_MESSAGE_PREFIX,
     PR_REPAIR_MESSAGE_PREFIX,
@@ -1380,6 +1382,86 @@ async def scoreboard_view(request: Request) -> HTMLResponse:
     return render("scoreboard.html", nav=navigation(runtime.store), board=board)
 
 
+class _Shared:
+    """One answer for everyone who asks within `seconds`: a public page costs the same for one reader or a thousand."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self._kept: dict[str, tuple[float, Any]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def get(self, key: str, load: Callable[[], Awaitable[Any]]) -> Any:
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            kept = self._kept.get(key)
+            if kept is None or time.monotonic() - kept[0] >= self.seconds:
+                kept = self._kept[key] = (time.monotonic(), await load())
+            return kept[1]
+
+    def clear(self) -> None:
+        self._kept.clear()
+        self._locks.clear()
+
+
+_public_boards = _Shared(30)
+_public_floors = _Shared(2)
+_floor = Floor()
+
+
+def _public(response: Response, seconds: int) -> Response:
+    """Headers for a page anyone may load: it may be cached briefly, runs only its own files, and is not framed."""
+    response.headers["Cache-Control"] = f"public, max-age={seconds}"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+class _PublicFiles(StaticFiles):
+    """The public pages' own scripts. A module imports its neighbours by plain name, so a browser asks each time."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+
+async def public_scoreboard_view(request: Request) -> Response:
+    """The scoreboard's counts and timings for anyone: no titles, questions, links or money."""
+    window = request.query_params.get("window", DEFAULT_WINDOW)
+    window = window if window in WINDOWS else DEFAULT_WINDOW
+
+    def read(store: Store, path: Path | None) -> dict[str, Any]:
+        reviews = review_watches(store, path)
+        storms: dict[str, str] = {}
+        for storm_id, _repo, url in reviews:
+            storms.setdefault(url.rstrip("/"), storm_id)
+        return public_board(read_scoreboard(path, store, window=window, reviews=reviews), storms)
+
+    board = await _public_boards.get(window, lambda: _read_in_worker(read))
+    return _public(render("public_scoreboard.html", board=board), 30)
+
+
+async def fishtank_view(_request: Request) -> Response:
+    """The agents at work, live, for anyone. The page itself holds no data: it asks for the feed below."""
+    return _public(render("fishtank.html"), 60)
+
+
+async def fishtank_feed(_request: Request) -> Response:
+    async def load() -> bytes:
+        floor, live = await _read_in_worker(
+            lambda store, path: _floor.read(store, path, invocation=lambda s, job_id: _invocation(job_id, s))
+        )
+        for row, session_id in live:
+            row["doing"] = doing(runtime.store, session_id)
+        return json.dumps(floor, separators=(",", ":")).encode()
+
+    return _public(Response(await _public_floors.get("floor", load), media_type="application/json"), 2)
+
+
 async def archive_view(request: Request) -> HTMLResponse:
     """Storms and chats that have ended, which the sidebar leaves out, found by searching their names."""
     query = request.query_params.get("q", "")[:300]
@@ -2378,17 +2460,18 @@ def _revision_diff(before: str, after: str, prior: int, current: int) -> str:
     )
 
 
-def _invocation(job_id: str) -> dict[str, Any]:
+def _invocation(job_id: str, store: Store | None = None) -> dict[str, Any]:
     """What a storm brings to the template it is invoked from: its title, and the minions it has attached."""
-    job = runtime.store.job(job_id) or {}
+    store = store or runtime.store
+    job = store.job(job_id) or {}
     try:
-        minions = tuple(job_resources(runtime.store, job_id).get("minions") or ()) or None
+        minions = tuple(job_resources(store, job_id).get("minions") or ()) or None
     except ValueError:
         minions = None
     return {
         "title": job.get("title"),
         "minions": minions,
-        "template": job_template(runtime.store, job_id),
+        "template": job_template(store, job_id),
         "invoke": job.get("tracker", "").startswith("goal:"),
         "repository": (job["project_forge"], job["project"]) if job.get("project_forge") else None,
     }
@@ -3661,6 +3744,8 @@ async def notifications_websocket(ws: WebSocket) -> None:
 @asynccontextmanager
 async def lifespan(_: Starlette):
     global runtime
+    _public_boards.clear()
+    _public_floors.clear()
     state = _web_state_path()
     state.parent.mkdir(parents=True, exist_ok=True)
     with owner_lock(web_owner_path(state), shared=True):
@@ -3712,7 +3797,7 @@ async def tanks_view(_: Request) -> HTMLResponse:
     return render(
         "tanks.html",
         nav=navigation(runtime.store),
-        sidebar_page="Fish tanks",
+        sidebar_page="Rooms",
         tanks=runtime.store.tanks(),
         mounts=[project for project in runtime.store.projects() if not project.get("error")],
         effort_levels=EFFORT_LEVELS,
@@ -3723,7 +3808,7 @@ async def tank_view(request: Request) -> HTMLResponse:
     tank = runtime.store.tank(request.path_params["tank_id"])
     if not tank:
         return HTMLResponse("Tank not found", status_code=404)
-    return render("tank.html", nav=navigation(runtime.store), sidebar_page="Fish tanks", tank=tank)
+    return render("tank.html", nav=navigation(runtime.store), sidebar_page="Rooms", tank=tank)
 
 
 async def tanks_api(request: Request) -> JSONResponse:
@@ -3889,6 +3974,16 @@ app = Starlette(
         WebSocketRoute("/ws/sessions/{session_id}", websocket),
         WebSocketRoute("/ws/jobs/{job_id}/sessions", job_sessions_websocket),
         WebSocketRoute("/ws/notifications", notifications_websocket),
+        # The proxy serves everything under /public/ without a session. Nothing there may depend on a route outside it.
+        Route("/public/scoreboard", public_scoreboard_view),
+        Route("/public/fishtank", fishtank_view),
+        Route("/public/fishtank.json", fishtank_feed),
+        Mount("/public/livery", livery_statics, name="public-livery"),
+        Mount(
+            "/public/app",
+            _PublicFiles(directory=Path(__file__).parent / "static/world", follow_symlink=True),
+            name="public-static",
+        ),
         Mount("/static", livery_statics, name="static"),
         *watch_routes(lambda: runtime, _agent_session, render),
         Mount("/app", StaticFiles(directory=Path(__file__).parent / "static", follow_symlink=True), name="app-static"),
