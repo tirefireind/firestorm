@@ -157,7 +157,7 @@ PR outcomes from webhooks (`merged`, `closed`, `changes_requested`, `ci_failure`
 A PR into the repository's trusted ref is the director's to merge unless all three of these line up. A PR into `trunk` when `trunk` is not the trusted ref stays director-only:
 
 1. **A landing decision.** The review target's `landing` decision slot defaults to `director_landing`, which always answers `director`. Bind your own machine on the standing review target. It is called twice for each candidate PR on a sweep: on scope facts it must return `action = "observe"` to continue; on detailed facts it may return `action = "squash"` with `landing = squash_request(pr)`.
-2. **Delegated delivery.** The PR's owner must be a storm whose task minion sets `merge = "review-watch"` and names this watch in `review_ref`, or the grant's `owner` is `"*"` and the PR has no owner or is owned by a conversation.
+2. **Delegated delivery.** The PR's owner must be an active storm whose task minion, or an active standing `mend_minion` that, sets `merge = "review-watch"` and names this watch in `review_ref` within the same applied bundle, or the grant's `owner` is `"*"` and the PR has no owner or is owned by a conversation.
 3. **An operator grant** in the dispatcher's environment, `FIRESTORM_LANDING_GRANT`: one JSON object, or a list of which exactly one must match.
 
 ```starlark
@@ -200,7 +200,7 @@ Whatever the chart says, the host merges only a same-repo, open, mergeable, non-
 
 ### Prime merges
 
-A task minion's `merge` sets how a storm's PRs land. `auto` (the default) merges a PR into one of the storm's own branches when it is approved at its head, mergeable, unheld, not being restacked, and CI is `success` or `warning`; it never merges into the trusted ref. `director` leaves every merge to a human. `review-watch` delegates trusted-ref PRs to the review watch's protected landing.
+A repair minion's `merge` sets how its PRs land. `auto` (the default) lets a prime storm merge a PR into one of its own working branches when it is approved at its head, mergeable, unheld, not being restacked, and CI is `success` or `warning`; it never merges into the trusted ref. `director` leaves every merge to a human. `review-watch` delegates trusted-ref PRs — from either a prime's task minion or a standing `mend_minion` — to the review watch's protected landing.
 
 ## Rebase stages
 
