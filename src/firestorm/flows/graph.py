@@ -59,8 +59,10 @@ def _details(item: AppliedTarget) -> list[str]:
             f"mender: {_model(attr['mender'])}; branches {attr['branch_prefix'] or 'arrdem/<storm>-'}<item>-<slug>; "
             f"{hold} during follow-ups"
         )
-        if finisher := attr.get("finisher"):
-            lines.append(f"finisher: {_model(finisher)}")
+        lines.append(f"first draft: {attr.get('strategy', 'heavy')}")
+        for name in ("finisher", "planner"):
+            if actor := attr.get(name):
+                lines.append(f"{name}: {_model(actor)}")
     elif adapter(target) == "review":
         critic = attr.get("critic")
         method = _model(critic) if critic and not attr.get("workflow") else "Starlark review rule"

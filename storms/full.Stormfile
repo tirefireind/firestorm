@@ -106,6 +106,7 @@ tasks = mend_minion(
     repo = REPO,
     mender = implementer,
     finisher = finisher,
+    strategy = "prewalk_light",
     identity = AUTHOR,
     review_ref = review,
     rebase_ref = rebase,

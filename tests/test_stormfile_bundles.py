@@ -436,6 +436,8 @@ def test_the_contact_light_stormfile_builds_to_its_flows_as_data() -> None:
     )
     assert flows["cl-mend"]["attr"]["rebase_ref"] is None
     assert tasks["finisher"] is None
+    assert tasks["planner"] is None
+    assert tasks["strategy"] == "heavy"
     assert flows["cl-tasks"]["inputs"]["finisher"] == flows["cl-tasks"]["inputs"]["mender"]
     resolver = flows["cl-rebase"]["attr"]["resolver"]["model"]
     assert (resolver["provider"], resolver["model"], resolver["thinking"], resolver["tier"]) == (
@@ -967,6 +969,57 @@ def test_a_written_bundle_is_checked_against_its_digests_when_read(tmp_path: Pat
     layer.write_text("Something else entirely.")
     with pytest.raises(BundleError, match="does not match its digest"):
         read(written)
+
+
+@pytest.mark.parametrize("strategy", ["heavy", "prewalk_light", "plan_light", "unknown"])
+def test_mend_authoring_strategy_compiles_with_a_finisher(tmp_path: Path, strategy: str) -> None:
+    path = _project(
+        tmp_path,
+        STORMFILE.read_text().replace(
+            'name = "cl-tasks",',
+            f'name = "cl-tasks", strategy = "{strategy}", finisher = implementer_bundle,',
+        ),
+    )
+    if strategy == "unknown":
+        with pytest.raises(BundleError, match="strategy"):
+            build_stormfile(path)
+        bundle = build_stormfile(STORMFILE)
+        _flows(bundle)["cl-tasks"]["attr"]["strategy"] = strategy
+        with pytest.raises(BundleError, match="invalid mend strategy"):
+            read(write(bundle, tmp_path / "bundle"))
+        return
+    bundle = build_stormfile(path)
+    tasks = _flows(read(write(bundle, tmp_path / "bundle")))["cl-tasks"]
+    assert tasks["attr"]["strategy"] == strategy
+    assert tasks["attr"]["planner"] is None
+    assert tasks["inputs"]["planner"] == tasks["inputs"]["mender"]
+
+
+@pytest.mark.parametrize("strategy", ["prewalk_light", "plan_light"])
+def test_mend_light_strategy_requires_a_finisher_when_built_or_read(tmp_path: Path, strategy: str) -> None:
+    path = _project(
+        tmp_path, STORMFILE.read_text().replace('name = "cl-tasks",', f'name = "cl-tasks", strategy = "{strategy}",')
+    )
+    with pytest.raises(BundleError, match=rf"cl-tasks: strategy {strategy} requires finisher"):
+        build_stormfile(path)
+
+    bundle = build_stormfile(STORMFILE)
+    _flows(bundle)["cl-tasks"]["attr"]["strategy"] = strategy
+    with pytest.raises(BundleError, match=rf"cl-tasks: strategy {strategy} requires finisher"):
+        read(write(bundle, tmp_path / "bundle"))
+
+
+def test_mend_planner_must_be_an_actor_bundle(tmp_path: Path) -> None:
+    path = _project(
+        tmp_path, STORMFILE.read_text().replace('name = "cl-tasks",', 'name = "cl-tasks", planner = "not an actor",')
+    )
+    with pytest.raises(BundleError, match="planner.*actor_bundle"):
+        build_stormfile(path)
+
+    bundle = build_stormfile(STORMFILE)
+    _flows(bundle)["cl-tasks"]["attr"]["planner"] = "not an actor"
+    with pytest.raises(BundleError, match="planner.*actor_bundle"):
+        read(write(bundle, tmp_path / "bundle"))
 
 
 def test_the_cli_checks_builds_and_applies(tmp_path: Path, capsys, monkeypatch) -> None:

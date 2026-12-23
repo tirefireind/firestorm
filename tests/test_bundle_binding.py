@@ -172,6 +172,8 @@ def apply(
     task_merge: str | None = None,
     landing_source: str | None = None,
     finisher: str | None = None,
+    task_strategy: str | None = None,
+    planner: str | None = None,
 ) -> None:
     """The Contact Light bundle applied to `instance`; with `implementer`, its tasks' prompt is the project's own;
     with `actions`, a library whose OWN actions its prime template declares."""
@@ -201,9 +203,9 @@ def apply(
     if implementer is not None:
         (project / "prompts").mkdir(exist_ok=True)
         (project / "prompts" / "implementer.md.j2").write_text(implementer)
+    task_decl = 'cl_task_minion = mend_minion(\n    name = "cl-tasks",'
     if finisher is not None:
         (project / "prompts" / "finisher.md.j2").write_text(finisher)
-        task_decl = 'cl_task_minion = mend_minion(\n    name = "cl-tasks",'
         finisher_decl = """
 finisher = storm.actor(
     name = "finisher",
@@ -215,6 +217,21 @@ finisher = storm.actor(
 """
         stormfile.write_text(
             stormfile.read_text().replace(task_decl, finisher_decl + task_decl + "\n    finisher = finisher,")
+        )
+    if task_strategy is not None:
+        stormfile.write_text(stormfile.read_text().replace(task_decl, task_decl + f'\n    strategy = "{task_strategy}",'))
+    if planner is not None:
+        (project / "prompts" / "planner.md.j2").write_text(planner)
+        planner_decl = """
+planner = storm.actor(
+    name = "planner",
+    role = "mender",
+    model = storm.model("openai/gpt-6-luna"),
+    template = storm.prompt("prompts/planner.md.j2"),
+)
+"""
+        stormfile.write_text(
+            stormfile.read_text().replace(task_decl, planner_decl + task_decl + "\n    planner = planner,")
         )
     if skills is not None:
         stormfile = project / "Stormfile"
@@ -3175,6 +3192,42 @@ def test_prime_takeover_uses_the_revised_finisher_bundle_but_fresh_work_does_not
     assert launch["forge_file"].is_file()
     assert launch["skill_paths"] == (Path("docs/finish.md"),)
     assert rig.runners.prompts[follow_up].endswith("Revised finish PR 1401")
+
+
+@pytest.mark.parametrize("has_planner", [False, True])
+def test_prime_uses_the_current_planner_binding_for_plan_light(tmp_path: Path, has_planner: bool) -> None:
+    rig = Rig(tmp_path)
+    head = rig.start()
+    rig.ask(head, "create_branch", branch=WORKING)
+    rig.tick(5)
+    apply(
+        tmp_path,
+        tmp_path,
+        implementer="Draft {{ brief }}",
+        finisher="Finish {{ brief }}",
+        task_strategy="plan_light",
+        planner="Plan {{ brief }}" if has_planner else None,
+    )
+    summary = editing.applied(tmp_path)["contact-light"]
+    attrs = {row["attr"] for row in summary["actors"] if row["target"] == "cl-tasks"}
+    assert attrs == ({"mender", "finisher", "planner"} if has_planner else {"mender", "finisher"})
+    revision = dict(group_name="contact-light", target="cl-tasks", attr="planner", note="Clarify the plan.")
+    if has_planner:
+        revise_actor(tmp_path, **revision, model="openai/gpt-6.1-sol", template_source="Revised plan {{ brief }}")
+    else:
+        with pytest.raises(BundleError, match="has no actor_bundle attr 'planner'"):
+            revise_actor(tmp_path, **revision, template_source="There is no planner.")
+    rig.ask(head, "spawn_task", title="Fresh change", brief="Update the examples.", base=WORKING)
+    [draft] = rig.tick(10)["sweep"]["dispatched"]
+    launch = rig.runners.launched[-1]
+    handoff = launch["phase_handoff"]
+    assert handoff.mode == "plan"
+    assert handoff.target_model == "gpt-6.1-terra"
+    assert handoff.rewrite_opening_user.endswith(
+        "Revised plan Update the examples." if has_planner else "Draft Update the examples."
+    )
+    assert rig.runners.prompts[draft].endswith(handoff.rewrite_opening_user)
+    assert launch["model_config"]["model"] == "gpt-6.1-sol"
 
 
 @pytest.mark.parametrize("initially_open", [True, False])

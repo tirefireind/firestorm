@@ -18,6 +18,7 @@ from watch_rig import NOW, TRUNK, FakeCheckout, FakeForgejo, Runners, pull
 from firestorm.bundles.personas import default_actor_profile
 from firestorm.driver.main import _source_jobs
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.plugins.agent import profile_for
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.plugins.git import CheckoutError, Fetched, GitRebase, ReviewCheckout, merge_sinbin
 from firestorm.plugins.midden import MiddenError, Span
@@ -25,6 +26,7 @@ from firestorm.statechart import StateChart
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.cases import read_packet, read_watch_status
+from firestorm.watch.mend import PLAN_CONTINUATION_PROMPT, PLAN_PHASE_PREFIX, PREWALK_CONTINUATION_PROMPT
 from firestorm.watch.pull_checkout import pull_merges_cleanly
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
@@ -944,11 +946,24 @@ def opened(rig: Rig, *, transcript: bool = True) -> str:
     return first
 
 
-@pytest.mark.parametrize("has_finisher", [False, True])
-def test_repair_and_follow_up_route_to_their_bound_actors(tmp_path: Path, has_finisher: bool) -> None:
+@pytest.mark.parametrize(
+    "strategy, has_finisher, has_planner",
+    [
+        ("heavy", False, False),
+        ("heavy", True, False),
+        ("prewalk_light", True, False),
+        ("plan_light", True, False),
+        ("plan_light", True, True),
+    ],
+)
+def test_repair_and_follow_up_route_to_their_bound_actors(
+    tmp_path: Path, strategy: str, has_finisher: bool, has_planner: bool,
+) -> None:
     rig = Rig(tmp_path, [span(14, CLOCK)])
     assert rig.service.refresh(NOW) is None
     bound = rig.service.bound
+    if strategy != "heavy":
+        rig.service.bound = bound = replace(bound, mend_strategy=strategy)
     mender = bound.actors["mender"]
     skill = Path("docs/finish.md")
     if has_finisher:
@@ -961,17 +976,57 @@ def test_repair_and_follow_up_route_to_their_bound_actors(tmp_path: Path, has_fi
             inputs={**bound.inputs, "finisher": bound.inputs["mender"]},
             skills={**bound.skills, "finisher": (skill,)},
         )
+    if has_planner:
+        bound = rig.service.bound
+        rig.service.bound = replace(
+            bound,
+            actors={**bound.actors, "planner": {**mender, "model": "gpt-6-luna"}},
+            templates={
+                **bound.templates,
+                "planner": bound.templates["mender"].environment.from_string("Plan repair {{ span }}."),
+            },
+            inputs={**bound.inputs, "planner": bound.inputs["mender"]},
+        )
     first = opened(rig)
     first_launch = rig.runners.launched[0]
-    assert (rig.cases()[first]["kind"], first_launch["model_config"]["model"]) == ("repair", mender["model"])
+    assert rig.cases()[first]["kind"] == "repair"
+    assert first_launch["model_config"]["model"] == ("gpt-6-luna" if has_planner else mender["model"])
     assert first_launch["role"] == "mender"
     assert first_launch.get("skill_paths") != (skill,)
+    handoff = first_launch.get("phase_handoff")
+    if strategy == "heavy":
+        assert handoff is None
+    else:
+        finisher = rig.service.bound.actors["finisher"]
+        assert (handoff.target_provider, handoff.target_model, handoff.target_thinking) == (
+            finisher["provider"], finisher["model"], finisher["thinking"],
+        )
+        if strategy == "prewalk_light":
+            assert handoff.mode == "first_write"
+            assert handoff.continuation_prompt == PREWALK_CONTINUATION_PROMPT
+            assert handoff.phase1_tools is handoff.rewrite_opening_user is None
+            assert not handoff.phase1_readonly_workspace
+        else:
+            assert handoff.mode == "plan"
+            assert handoff.continuation_prompt == PLAN_CONTINUATION_PROMPT
+            assert handoff.phase1_readonly_workspace
+            assert handoff.phase1_tools == tuple(
+                tool for tool in profile_for("mender").tools if tool not in {"edit", "write"}
+            )
+            prompt = rig.runners.prompts[first]
+            assert prompt.startswith(PLAN_PHASE_PREFIX)
+            assert handoff.rewrite_opening_user == prompt.removeprefix(PLAN_PHASE_PREFIX)
+            if has_planner:
+                assert handoff.rewrite_opening_user.endswith("Plan repair 14.")
+            else:
+                assert CLOCK in handoff.rewrite_opening_user
 
     head = rig.forgejo.pulls[1301].head_sha
     rig.forgejo.review(1301, "arrdem", "REQUEST_CHANGES", head)
     [follow_up] = rig.sweep(600)["sweep"]["dispatched"]
     launch = rig.runners.launched[-1]
     assert (rig.cases()[follow_up]["kind"], rig.cases()[follow_up]["pr"]) == ("follow_up", 1301)
+    assert launch.get("phase_handoff") is None
     assert launch["role"] == "mender"
     assert launch["worker_session_root"] == first
     if has_finisher:

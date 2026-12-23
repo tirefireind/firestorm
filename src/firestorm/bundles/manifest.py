@@ -46,7 +46,7 @@ from firestorm.bundles.stormfile import (
 )
 from firestorm.plugins.agent import HOST_ONLY_ENV
 from firestorm.plugins.forgejo import ForgejoPulls
-from firestorm.plugins.saved import target_binding
+from firestorm.plugins.saved import adapter, target_binding
 
 #: Where a PromptRef that is not beside the Stormfile resolves: Firestorm's packaged prompts. A
 #: Traversable, as every packaged file is read: firestorm is a namespace package.
@@ -597,9 +597,29 @@ def bundle_loader(bundle: Bundle, *, allow_missing_modules: bool = False) -> Any
     )
 
 
-def _contract_problems(target: Mapping[str, Any], layers: Mapping[str, str]) -> list[str]:
-    """An actor has a nonblank prompt using only variables its rule passes it."""
+def _mend_strategy_problems(target: Mapping[str, Any]) -> list[str]:
+    if adapter(target) != "mend":
+        return []
+    # Catalog-only targets can name a mend adapter without carrying launch attributes.
+    attrs = target.get("attr", {})
+    strategy = attrs.get("strategy", "heavy")
+    name = target["name"]
     problems = []
+    if strategy not in ("heavy", "prewalk_light", "plan_light"):
+        problems.append(f"{name}: invalid mend strategy {strategy!r}")
+    if strategy in ("prewalk_light", "plan_light"):
+        finisher = attrs.get("finisher")
+        if not isinstance(finisher, dict) or finisher.get("kind") != "actor_bundle":
+            problems.append(f"{name}: strategy {strategy} requires finisher to be an actor_bundle")
+    planner = attrs.get("planner")
+    if planner is not None and (not isinstance(planner, dict) or planner.get("kind") != "actor_bundle"):
+        problems.append(f"{name}: planner must be an actor_bundle")
+    return problems
+
+
+def _contract_problems(target: Mapping[str, Any], layers: Mapping[str, str]) -> list[str]:
+    """Check the launch contract and each actor's nonblank prompt and declared inputs."""
+    problems = _mend_strategy_problems(target)
     inputs = target["inputs"]
     contracts = []
     host_secrets = {f"<SECRET:env:{key}>" for key in HOST_ONLY_ENV}
@@ -737,6 +757,11 @@ def read(directory: Path, *, allow_missing_layers: bool = False) -> Bundle:
     problems = [f"layer {key} does not match its digest" for key, text in bundle.layers.items() if digest(text) != key]
     if bundle.manifest_id != claimed:
         problems.append(f"the manifest is {bundle.manifest_id}, not the {claimed} it claims")
+    # Historical module-only pins may contain no deployment table.
+    if _DEPLOYMENTS_KEY in stored:
+        for deployment in bundle.iter_deployments():
+            for target in deployment.targets:
+                problems.extend(_mend_strategy_problems(target))
     if problems:
         raise BundleError(problems)
     return bundle
