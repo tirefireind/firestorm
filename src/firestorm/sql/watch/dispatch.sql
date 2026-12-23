@@ -2069,6 +2069,19 @@ SELECT
 FROM watch_observation o
 WHERE o.watch_id = :watch_id AND o.turn NOT IN ('out_of_scope', 'merged');
 
+-- name: pull-stay?
+-- When a review watch first saw a pull request, and when it last stopped being in scope and open.
+SELECT
+    MIN(h.first_seen_at) AS first_seen_at,
+    (
+        SELECT t.ended_at FROM state_transition_event t
+        WHERE t.watch_id = :watch_id AND t.chart = 'review_turn' AND t.entity_key = 'pr:' || :pr
+            AND t.to_state NOT IN ('out_of_scope', 'merged')
+        ORDER BY t.id DESC LIMIT 1
+    ) AS left_at
+FROM watch_head h
+WHERE h.watch_id = :watch_id AND h.pr = :pr;
+
 -- name: scoreboard-reviews
 -- Only published verdicts count: reviewer cases linked to a run are reports, not separate rounds.
 -- Older publications have no recorded timestamp; they still count as rounds.

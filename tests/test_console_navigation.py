@@ -488,7 +488,7 @@ def test_storm_pages_share_the_shell_and_tabs(console, route, tab, body_marker) 
         ("/jobs", "Storms", "Job instances"),
         ("/events", "Events", "Event stream"),
         ("/archive", "Archive", "Search ended storms and chats"),
-        ("/tanks", "Fish tanks", "Start a fish tank"),
+        ("/tanks", "Rooms", "Start a room"),
         ("/instance", "Instance", "Admission queue"),
     ],
 )
@@ -508,7 +508,8 @@ def test_global_pages_share_the_sidebar_footer(console, path, current, body_mark
         ("/jobs", "Storms"),
         ("/events", "Events"),
         ("/archive", "Archive"),
-        ("/tanks", "Fish tanks"),
+        ("/public/fishtank", "Fish tank"),
+        ("/tanks", "Rooms"),
         ("/instance", "Instance"),
     ]
     assert re.findall(r'aria-current="page">([^<]+)', footer) == [current]

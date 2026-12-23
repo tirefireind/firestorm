@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" data-tfi-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fish tank · Firestorm</title>
+<link rel="icon" type="image/svg+xml" href="/public/app/favicon.svg">
+<link rel="stylesheet" href="/public/livery/tfi.css?v={{ livery_css_version }}">
+<link rel="stylesheet" href="/public/app/fishtank/fishtank.css">
+<script type="module" src="/public/app/fishtank/main.js"></script>
+</head>
+<body class="fishtank">
+<header class="masthead">
+  <a class="masthead-brand" href="/public/fishtank" aria-current="page"><img src="/public/app/favicon.svg" alt=""> Firestorm</a>
+  <nav class="masthead-nav" aria-label="Pages"><a href="/public/scoreboard">Scoreboard</a></nav>
+</header>
+<main>
+  <h1 class="visually-hidden">Fish tank</h1>
+  <div id="stage">
+    <canvas id="cv" tabindex="0" role="application" aria-label="Small robots working on boxes that ride conveyor belts, laid out from each storm's own workflow. The list under Everything on the floor says the same in words."></canvas>
+    <svg id="lead" aria-hidden="true" style="display:none"><polyline/><circle r="5"/></svg>
+    <div id="card" role="status" hidden></div>
+    <div id="cam" role="group" aria-label="View">
+      {% for id, label, path in [
+        ("out", "Zoom out", "M4 10h12"),
+        ("in", "Zoom in", "M4 10h12M10 4v12"),
+        ("left", "Turn left", "M4 9a6.5 6.5 0 1 1 1.6 5.2M4 4v5h5"),
+        ("right", "Turn right", "M16 9a6.5 6.5 0 1 0-1.6 5.2M16 4v5h-5"),
+        ("fit", "Show the whole floor", "M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4"),
+      ] -%}
+      <button id="{{ id }}" type="button" aria-label="{{ label }}" title="{{ label }}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="{{ path }}"/></svg></button>
+      {% endfor -%}
+    </div>
+  </div>
+  <div class="bar">
+    <p id="say" role="status">Loading the floor…</p>
+    <div class="bar-controls">
+      <button id="live" type="button" aria-pressed="true">Live</button>
+      <button id="play" type="button">Replay</button>
+      <label>Speed <select id="rate"><option value="1">Real time</option><option value="30" selected>30×</option><option value="120">120×</option></select></label>
+      <label>Look at <select id="look"><option value="">the whole floor</option><option value="free" hidden>your own view</option></select></label>
+      <input id="scrub" type="range" step="0.05" aria-label="Time">
+      <output id="clock"></output>
+    </div>
+    <details id="list"><summary>Everything on the floor, as a list</summary><ul id="everything"></ul></details>
+  </div>
+</main>
+<noscript><p>The floor is drawn by a script. The <a href="/public/scoreboard">scoreboard</a> works without one.</p></noscript>
+</body>
+</html>

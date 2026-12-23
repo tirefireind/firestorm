@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="64" height="64" role="img" aria-label="firestorm">
+  <!-- Favicon: the logo's whirl cut to thick lanes and its touchdown L, no floor or
+       embers, so the red/orange/amber ramp survives at 16px. -->
+  <g fill="none" stroke-width="13" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#bb2d2e" d="M8,8 H90"/>
+    <path stroke="#ca4f1f" d="M30,29 H86"/>
+    <path stroke="#ca4f1f" d="M38,50 H70"/>
+    <path stroke="#eeb922" d="M52,71 H42 Q37,71 37,76 V91"/>
+  </g>
+</svg>

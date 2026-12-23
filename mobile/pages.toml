@@ -39,6 +39,17 @@ scroll = true
 notes = "Landed-PR scoreboard: now and windowed tallies, open pull requests by whose turn, landings."
 
 [[pages]]
+name = "public_scoreboard"
+path = "/public/scoreboard"
+scroll = true
+notes = "The scoreboard as anyone may see it: counts, timings and tokens, with no titles or money."
+
+[[pages]]
+name = "fishtank"
+path = "/public/fishtank"
+notes = "Agents at work, live. On a phone it opens on the busiest storm; the list under the floor says it in words."
+
+[[pages]]
 name = "projects"
 path = "/projects"
 scroll = true

@@ -1,6 +1,6 @@
 {% extends "shell.html" %}
-{% block title %}{{ tank.title }} · Fish tanks{% endblock %}
-{% block heading %}<a href="/tanks">Fish tanks</a> / {{ tank.title }}{% endblock %}
+{% block title %}{{ tank.title }} · Rooms{% endblock %}
+{% block heading %}<a href="/tanks">Rooms</a> / {{ tank.title }}{% endblock %}
 {% block main %}
 <section class="tank-page" id="tank-room" data-id="{{ tank.id }}" data-state="{{ tank.state }}" data-prompt="{{ tank.prompt_seq }}" data-round="{{ tank.round_num }}">
   <header><p class="tank-eyebrow">Experimental · Shared room</p><h1>{{ tank.title }}</h1>
@@ -18,14 +18,14 @@
         <li data-seq="{{ message.seq }}"><div class="tank-meta"><span class="tank-badge {% if speaker %}fish-{{ speaker.position }}{% endif %}">{{ message.sender }}{% if speaker %} · {{ speaker.model }}{% endif %}</span>{% if message.round_num %}<small>Round {{ message.round_num }}</small>{% endif %}</div><div class="tank-message-body">{{ message.body }}</div></li>
         {% endfor %}
       </ol>
-      <p id="tank-empty"{% if tank.messages %} hidden{% endif %}>Start with a question, or mention a fish by name to give it the floor.</p>
+      <p id="tank-empty"{% if tank.messages %} hidden{% endif %}>Start with a question, or mention an agent by name to give it the floor.</p>
       <form id="tank-compose" class="tank-form">
         <label for="tank-draft">Message the room</label><textarea rows="3" id="tank-draft" required maxlength="8000" placeholder="What should we try? Use @name to target one or more fish."></textarea>
         <div id="tank-mentions" class="tank-actions" aria-label="Insert a mention" hidden></div>
         <div class="tank-actions"><button type="submit" id="tank-send" disabled>Send</button><span class="tank-error" id="tank-error" role="status"></span></div>
       </form>
     </section>
-    <aside class="tank-panel" aria-label="Room roster"><h2>Fish in this tank</h2>
+    <aside class="tank-panel" aria-label="Room roster"><h2>Agents in this room</h2>
       <ul class="tank-roster">
         {% for fish in tank.members %}
         <li data-fish="{{ fish.name }}" data-model="{{ fish.model }}" data-position="{{ fish.position }}">
