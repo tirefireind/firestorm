@@ -163,7 +163,7 @@ def test_a_native_sessions_thinking_shows_as_the_feed_shows_it_and_ahead_of_its_
         {"toolCallId": "c1", "toolName": "write", "recorded_at": "2026-12-20T10:00:06+00:00"},
     )
 
-    live = forward(store, "sv1", 0, -1)["items"]
+    live = forward(store, "sv1", 0, 0)["items"]
     shown = [(item["type"], item.get("message", {}).get("role")) for item in live]
     assert shown == [
         ("message_end", "user"),
@@ -186,6 +186,6 @@ def test_a_native_turn_is_measured_as_the_utf8_the_console_is_sent(tmp_path: Pat
     turn = {"role": "assistant", "content": [write], "stopReason": "toolUse"}
     _native_slice(store, tmp_path / "pi.jsonl", "sv1", ("2026-12-20T10:00:00+00:00", turn))
 
-    (shown,) = forward(store, "sv1", 0, -1)["items"]
+    (shown,) = forward(store, "sv1", 0, 0)["items"]
     assert shown["type"] == "message_end"
     assert shown["message"] == turn

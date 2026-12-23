@@ -41,7 +41,7 @@ from firestorm.mailbox_view import snapshot as mailbox_snapshot
 from firestorm.mailbox_view import snapshots as mailbox_snapshots
 from firestorm.plugins.forgejo import Forgejo, ForgejoError
 from firestorm.plugins.saved import session_result_kind
-from firestorm.session_transcript import legacy_mcp_page, native_mcp_page, native_slices
+from firestorm.session_transcript import legacy_mcp_page, native_slices, native_stream_page
 from firestorm.statechart import StateChart
 from firestorm.store import watched
 from firestorm.watch import commands, duty_records
@@ -695,14 +695,13 @@ def build_lookout(runtime: Callable[[], Any]) -> FastMCP:
         slices = native_slices(store, [session_id])
         exported = bool(slices and slices[0].harness == "legacy")
         if slices and not exported:
-            slice_ = slices[0]
-            page = await asyncio.to_thread(native_mcp_page, slice_, after, limit)
+            page = await asyncio.to_thread(native_stream_page, slices, after, limit=limit, preview=False)
             items = [_native_transcript_item(event, max_chars) for event in page["items"]]
             return {
                 "session_id": session_id,
                 "items": items,
                 "more": page["more"],
-                "next_after": slice_.key(page["after"]),
+                "next_after": page["next_after"],
             }
         latest = after is None
         native_items = []

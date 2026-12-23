@@ -11,6 +11,8 @@ import math
 import os
 import re
 import signal
+import subprocess
+import tempfile
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -41,11 +43,18 @@ from firestorm.runtime.attachments import (
 )
 from firestorm.runtime.boot_identity import write_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
-from firestorm.runtime.control_sandbox import forge_environment, prepare_session_sandbox
+from firestorm.runtime.control_sandbox import (
+    PHASE_HANDOFF_EXTENSION,
+    ControlSandbox,
+    forge_environment,
+    prepare_session_sandbox,
+)
+from firestorm.runtime.handoff import PhaseHandoff, validate_handoff_tools
 from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, durable_runner_event, is_assistant_delta
 from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
 from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, session_files, valid_pi_session_id, worker_pi_transcript
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
+from firestorm.runtime.pi_session_fork import fork_pi_session
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.runtime.worker_checks import resolve_worker_checks, validate_test_policy
 from firestorm.transcript import TranscriptStore
@@ -347,8 +356,37 @@ def _queued_prompts(entries: list[QueueEntry]) -> list[dict[str, Any]]:
     return previews
 
 
+def _without_pi_options(args: tuple[str, ...], *, switches: set[str], values: set[str]) -> tuple[str, ...]:
+    remaining = []
+    iterator = iter(args)
+    for arg in iterator:
+        if arg in values:
+            next(iterator, None)
+        elif arg not in switches and arg.partition("=")[0] not in values:
+            remaining.append(arg)
+    return tuple(remaining)
+
+
+def _last_pi_option(args: tuple[str, ...], *names: str) -> str | None:
+    value = None
+    for index, arg in enumerate(args):
+        option, equal, attached = arg.partition("=")
+        if option in names:
+            value = attached if equal else args[index + 1] if index + 1 < len(args) else None
+    return value
+
+
+def _normal_tool_names(args: tuple[str, ...]) -> set[str]:
+    if any(arg in {"--no-tools", "-nt"} for arg in args):
+        return set()
+    # The managed launcher always sends an explicit allowlist. A direct
+    # runner with no allowlist cannot grant extra tools through a handoff.
+    tools = _last_pi_option(args, "--tools", "-t")
+    return set(tools.split(",")) if tools else set()
+
+
 class RunnerHost:
-    """Own one Pi child, journal its events, and expose separate local APIs."""
+    """Own one Pi child at a time, journal its events, and expose separate local APIs."""
 
     def __init__(
         self,
@@ -365,6 +403,7 @@ class RunnerHost:
         executable: str = "pi",
         extra_args: tuple[str, ...] = (),
         resume_pi_session_id: str | None = None,
+        phase_handoff: PhaseHandoff | None = None,
         request_parameters_json: str = "{}",
         budget_json: str = "{}",
         tool_timeouts_json: str = "{}",
@@ -423,9 +462,38 @@ class RunnerHost:
             raise ValueError("only a director's head can run unsandboxed")
         if canonical_workspace and (unsandboxed or profile.filesystem != "source_read_only"):
             raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
+        if phase_handoff is not None:
+            session_options = {"--session", "--session-dir", "--no-session", "--resume", "-r", "--continue", "-c"}
+            phase_handoff.validate_launch(
+                continuing=allow_restart
+                or resume_pi_session_id is not None
+                or any(arg.partition("=")[0] in session_options for arg in extra_args),
+                start_idle=start_idle,
+                canonical_workspace=canonical_workspace,
+                unsandboxed=unsandboxed,
+                filesystem=profile.filesystem,
+            )
+            if journal_path.exists() and journal_path.stat().st_size or any(session_dir.glob("*.jsonl")):
+                raise ValueError("phase handoff requires a fresh activation session")
+            validate_handoff_tools(phase_handoff, _normal_tool_names(extra_args))
+        self.phase_handoff = phase_handoff
+        self._phase1 = phase_handoff is not None
+        self._handoff_task: asyncio.Task[None] | None = None
+        self._retiring_pi = False
+        self._phase1_opening: dict[str, Any] | None = None
+        self._phase1_model_failure: str | None = None
+        self._turn_mutated = False
+        self._turn_ran_shell = False
+        self._handoff_end_offset: int | None = None
+        self._workspace_dirty: bool | None = None
+        self._unforked_before_prompt = False
         self.unsandboxed = unsandboxed
         self.canonical_workspace = canonical_workspace
-        self.activation_cache_dir = journal_path.parent / ACTIVATION_BAZEL_CACHE_DIR if canonical_workspace else None
+        self.activation_cache_dir = (
+            journal_path.parent / ACTIVATION_BAZEL_CACHE_DIR
+            if canonical_workspace or (phase_handoff and phase_handoff.phase1_readonly_workspace)
+            else None
+        )
         if bazel_cache_dir is None:
             if role is not None:
                 raise ValueError(f"a {session_class} needs an explicit Bazel cache")
@@ -512,6 +580,7 @@ class RunnerHost:
         self._live_activity: tuple[int, dict[str, str]] | None = None
         self._live_transcript = LiveTranscript()
         self._transcript_path: Path | None = None
+        self._pi_cwd: Path | None = None
         self._pending_native_anchor: dict[str, Any] | None = None
         self._first_output_at: str | None = None
         self._state: dict[str, Any] = {}
@@ -586,13 +655,17 @@ class RunnerHost:
         self._slash_lock = asyncio.Lock()
         self._compaction_shutdown = False
         self._recovered_unsettled_turn = False
+        self._recovered_handoff = False
         self._pending_causal_command: str | None = None
         self._prompt_shutdown = False
         self._ever_started = False
         self._recover_commands()
 
     def _recover_commands(self) -> None:
-        native: dict[str, Any] | None = None
+        native: dict[str, dict[str, Any]] = {}
+        handoff_target = None
+        handoff_started = False
+        latest_path = None
         for event in self.journal.iter_after(0):
             kind = event.get("type")
             self._summary["last_event_at"] = event.get("recorded_at")
@@ -602,8 +675,15 @@ class RunnerHost:
             elif kind == "runner_ready":
                 if event.get("start_idle") is True:
                     self.start_idle = True
-                if event.get("native_summaries") and native is None:
-                    native = event.get("transcript")
+                if event.get("native_summaries") and (transcript := event.get("transcript")):
+                    latest_path = transcript["path"]
+                    native.setdefault(latest_path, transcript)
+                if event.get("phase_handoff_target"):
+                    handoff_target = event.get("pi", {}).get("sessionId")
+            elif kind == "phase_handoff_started":
+                handoff_started = True
+                if latest_path is not None:
+                    native[latest_path]["end_offset"] = event.get("transcript_end_offset")
             elif kind == "agent_start":
                 self._recovered_unsettled_turn = True
             if kind == "activation_prompt" and event.get("command_id") == f"initial:{self.activation_id}":
@@ -658,12 +738,18 @@ class RunnerHost:
                     self._commands[command_id]["triggers_turn"] = True
                 elif kind in {"command_result", "command_uncertain"}:
                     self._commands[command_id].update({"status": event["status"], "result": event.get("result")})
-        if native is not None:
-            # This is same-activation crash recovery, not a history scan on a
-            # normal launch. Accumulate only this activation's original slice.
-            transcript = TranscriptStore(Path(native["path"]), pi_session_id=native["native_session_id"])
+        if self.allow_restart and handoff_started:
+            self._recovered_handoff = True
+            if not valid_pi_session_id(handoff_target):
+                raise ValueError("cannot recover an interrupted phase handoff without a target session")
+            if self.resume_pi_session_id not in (None, handoff_target):
+                raise ValueError("runner recovery must use the phase handoff target session")
+            self.resume_pi_session_id = handoff_target
+        for part in native.values():
+            # A fork's copied prefix predates its slice and must not be counted twice.
+            transcript = TranscriptStore(Path(part["path"]), pi_session_id=part["native_session_id"])
             try:
-                with transcript.snapshot(start_offset=native["start_offset"]) as view:
+                with transcript.snapshot(start_offset=part["start_offset"], end_offset=part.get("end_offset")) as view:
                     for entry in view.entries_from(view.start_offset):
                         message = entry.raw.get("message")
                         if isinstance(message, dict) and message.get("role") == "assistant":
@@ -749,10 +835,14 @@ class RunnerHost:
 
     async def _stop_for_budget(self) -> None:
         try:
-            for command in ("clear_queue", "abort"):
-                response = await self.rpc.command(command)
-                if not response.get("success"):
-                    raise RuntimeError(f"Pi rejected {command}: {response.get('error', 'unknown')}")
+            swapping = self._handoff_task is not None
+            if swapping:
+                await asyncio.shield(self._handoff_task)
+            if self.rpc is not None or not swapping:
+                for command in ("clear_queue", "abort"):
+                    response = await self.rpc.command(command)
+                    if not response.get("success"):
+                        raise RuntimeError(f"Pi rejected {command}: {response.get('error', 'unknown')}")
             self._summary["budget"]["state"] = "stopped"
             self.journal.append({"type": "budget_stop_confirmed"}, durable=True)
         except Exception as exc:
@@ -862,38 +952,48 @@ class RunnerHost:
                 await self.rpc.close(timeout=1)
                 self.rpc = None
             raise
-        self._process_monitor = asyncio.create_task(self._watch_pi_process())
+        self._monitor_pi()
+
+    def _monitor_pi(self) -> None:
+        if self.rpc is not None:
+            self._process_monitor = asyncio.create_task(self._watch_pi_process(self.rpc))
+
+    def _pi_sandbox(self, *, phase1: bool = False) -> ControlSandbox | None:
+        extension_path = firestorm_extension(self.extra_args)
+        if self.unsandboxed:
+            return None
+        readonly = phase1 and self.phase_handoff.phase1_readonly_workspace
+        return prepare_session_sandbox(
+            self.profile,
+            self.session_dir,
+            self.executable,
+            worktree=self.cwd,
+            bazel_cache_dir=self.bazel_cache_dir,
+            artifact_dir=self.agent_artifacts,
+            readable_paths=self.readable_paths,
+            extension_path=extension_path,
+            ledger_home=self.ledger_home,
+            cache_root=self.cache_root,
+            local_only=self.local_only,
+            **(
+                {"canonical_workspace": self.canonical_workspace, "activation_cache_dir": self.activation_cache_dir}
+                if self.canonical_workspace or readonly
+                else {}
+            ),
+            **({"readonly_workspace": True} if readonly else {}),
+            **({"turn_fence": True} if phase1 and self.phase_handoff.mode == "first_write" else {}),
+        )
 
     async def _start(self) -> None:
-        extension_path = firestorm_extension(self.extra_args)
-        sandbox = None
-        if not self.unsandboxed:
-            sandbox = prepare_session_sandbox(
-                self.profile,
-                self.session_dir,
-                self.executable,
-                worktree=self.cwd,
-                bazel_cache_dir=self.bazel_cache_dir,
-                artifact_dir=self.agent_artifacts,
-                readable_paths=self.readable_paths,
-                extension_path=extension_path,
-                ledger_home=self.ledger_home,
-                cache_root=self.cache_root,
-                local_only=self.local_only,
-                **(
-                    {"canonical_workspace": True, "activation_cache_dir": self.activation_cache_dir}
-                    if self.canonical_workspace else {}
-                ),
-            )
+        sandbox_failure = None
+        try:
+            sandbox = self._pi_sandbox(phase1=self._phase1)
+        except (OSError, RuntimeError) as exc:
+            if not self._phase1 or self.phase_handoff.mode != "plan":
+                raise
+            sandbox_failure = f"phase1_sandbox_{type(exc).__name__}"
+            sandbox = None
         resume_session = self._ever_started and any(self.session_dir.glob("*.jsonl"))
-        expected_id = self.resume_pi_session_id
-        # Pi's ID lookup is scoped to the transcript header's cwd. Pass an
-        # absolute file path, which also works inside the sandbox's same-path bind.
-        transcript = worker_pi_transcript(self.session_dir, expected_id) if expected_id is not None else None
-        # Capture the shared file boundary before Pi can append any entries for this activation.
-        start_offset = complete_offset(transcript) if transcript is not None else 0
-        # Pi's own directory, where a relative path it names starts: a read-only sandbox puts it in a private
-        # one, with the checkout mounted beside it. `cwd` stays the workspace, which forks find their source by.
         pi_cwd = sandbox.cwd if sandbox else self.cwd.resolve()
         started = self.journal.append(
             {"type": "runner_started", "cwd": str(self.cwd), "pi_cwd": str(pi_cwd)}, durable=True
@@ -905,84 +1005,26 @@ class RunnerHost:
             replace_stopped=self.allow_restart,
         )
         self._ever_started = True
-        resume_args = self.extra_args
-        resume_in_cwd = None
-        if transcript is not None and expected_id is not None:
-            saved_cwd = _saved_transcript_cwd(transcript, expected_id)
-            if saved_cwd and saved_cwd != str(pi_cwd):
-                resume_in_cwd = transcript
-            else:
-                resume_args = (*resume_args, "--session", str(transcript))
-        elif resume_session:
-            resume_args = ("--continue", *resume_args)
-        base_env = None
-        if sandbox is not None:
-            base_env = {**self.credential_env, **sandbox.env}
-        elif self.unsandboxed:
-            # Keep the runner's host environment and its activation-specific credentials.
-            base_env = {**os.environ, **self.credential_env}
-            if self.ledger_home is not None:
-                base_env["TATTLE_HOME"] = str(self.ledger_home.resolve())
-        self.rpc = await PiRpcProcess.start(
-            # Bubblewrap sets the guest cwd; the mount point need not exist on the host.
-            cwd=self.cwd if self.canonical_workspace else pi_cwd,
-            session_dir=self.session_dir.resolve() if sandbox else self.session_dir,
-            on_event=self._on_pi_event,
-            executable=sandbox.executable if sandbox else self.executable,
-            extra_args=resume_args,
-            command_prefix=sandbox.prefix if sandbox else (),
-            base_env=base_env,
-            env_overrides=self.pi_environment(),
-            resume_in_cwd=resume_in_cwd,
-        )
-        response = await self.rpc.command("get_state")
-        if not response.get("success"):
-            raise RuntimeError("Pi RPC get_state failed")
-        self._state = response.get("data", {})
-        if expected_id is not None and self._state.get("sessionId") != expected_id:
-            raise RuntimeError("Pi opened a different session ID")
-        opened = self._state.get("sessionFile")
-        if transcript is not None and (not isinstance(opened, str) or Path(opened).resolve() != transcript):
-            raise RuntimeError("Pi did not open the selected saved transcript")
-        self._phase = "running"
-        phase = (
-            "running" if self._state.get("isStreaming") else "settled" if self._last_settled_sequence else "idle"
-        )
-        self._summary.update(
-            {
-                "phase": "running",
-                "agent_phase": phase,
-                "pi_session_id": self._state.get("sessionId"),
-                "is_streaming": bool(self._state.get("isStreaming", False)),
-            }
-        )
-        ready = {"type": "runner_ready", "pi": self._state}
-        if self.journal.compact:
-            ready["native_summaries"] = True
-            ready["pi"] = {key: self._state.get(key) for key in ("sessionId", "sessionFile", "thinkingLevel")}
-            if isinstance(model := self._state.get("model"), dict):
-                ready["pi"]["model"] = {key: model.get(key) for key in ("provider", "id", "contextWindow")}
-        native_id = self._state.get("sessionId")
-        if isinstance(opened, str) and valid_pi_session_id(native_id):
-            path = Path(opened)
-            if (
-                path.is_absolute()
-                and path.parent.resolve() == self.session_dir.resolve()
-                and path.name.partition("_")[2] == f"{native_id}.jsonl"
-                and not path.is_symlink()
-            ):
-                self._transcript_path = path.resolve()
-                ready["transcript"] = {
-                    "path": str(self._transcript_path),
-                    "native_session_id": native_id,
-                    "start_offset": start_offset,
-                }
-        if self.start_idle:
-            ready["start_idle"] = True
-        ready_event = self.journal.append(ready, durable=True)
-        if self.start_idle and phase == "idle":
-            self._last_settled_sequence = ready_event["sequence"]
-        await self._name_agent()
+        phase1_args = self.extra_args
+        if self._phase1:
+            handoff = self.phase_handoff
+            if handoff.mode == "first_write":
+                if not PHASE_HANDOFF_EXTENSION.is_file():
+                    raise RuntimeError("Pi's phase handoff extension is unavailable")
+                phase1_args += ("--extension", str(PHASE_HANDOFF_EXTENSION))
+                self._workspace_dirty = await asyncio.to_thread(self._git_dirty)
+            elif handoff.phase1_tools is not None:
+                phase1_args = _without_pi_options(phase1_args, switches=set(), values={"--tools", "-t"})
+                phase1_args += ("--tools", ",".join(handoff.phase1_tools)) if handoff.phase1_tools else ("--no-tools",)
+        if sandbox_failure is not None:
+            await self._replace_pi(failure=sandbox_failure)
+        else:
+            try:
+                await self._launch_pi(sandbox, phase1_args, self.resume_pi_session_id, resume_session=resume_session)
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                if not self._phase1 or self.phase_handoff.mode != "plan":
+                    raise
+                await self._replace_pi(failure=f"phase1_startup_{type(exc).__name__}")
         if resume_session and self._recovered_unsettled_turn and not self._state.get("isStreaming"):
             # The previous runner stopped mid-turn. Pi has resumed idle, so
             # give the dispatcher a durable settlement to drive forward.
@@ -1006,6 +1048,125 @@ class RunnerHost:
         for path in (self.control_socket, self.events_socket, self.driver_socket):
             os.chmod(path, 0o600)
         self._arm_idle_compaction()
+
+    async def _launch_pi(
+        self,
+        sandbox: ControlSandbox | None,
+        args: tuple[str, ...],
+        expected_id: str | None,
+        *,
+        resume_session: bool = False,
+        phase2: bool = False,
+    ) -> None:
+        # Pi's ID lookup is scoped to the transcript header's cwd. Pass an
+        # absolute file path, which also works inside the sandbox's same-path bind.
+        transcript = worker_pi_transcript(self.session_dir, expected_id) if expected_id is not None else None
+        # Capture the shared file boundary before Pi can append any entries for this activation.
+        start_offset = complete_offset(transcript) if transcript is not None else 0
+        pi_cwd = sandbox.cwd if sandbox else self.cwd.resolve()
+        if phase2 and self._pi_cwd is not None and self._pi_cwd != pi_cwd:
+            raise RuntimeError("phase handoff cannot change Pi's working directory")
+        self._pi_cwd = pi_cwd
+        resume_args = args
+        resume_in_cwd = None
+        if transcript is not None and expected_id is not None:
+            saved_cwd = _saved_transcript_cwd(transcript, expected_id)
+            if saved_cwd and saved_cwd != str(pi_cwd):
+                if phase2:
+                    raise RuntimeError("phase handoff transcript has a different working directory")
+                resume_in_cwd = transcript
+            else:
+                resume_args = (*resume_args, "--session", str(transcript))
+        elif resume_session:
+            resume_args = ("--continue", *resume_args)
+        base_env = None
+        if sandbox is not None:
+            base_env = {**self.credential_env, **sandbox.env}
+        elif self.unsandboxed:
+            # Keep the runner's host environment and its activation-specific credentials.
+            base_env = {**os.environ, **self.credential_env}
+            if self.ledger_home is not None:
+                base_env["TATTLE_HOME"] = str(self.ledger_home.resolve())
+        env = self.pi_environment()
+        if phase2:
+            # Request overrides belong to the primary model, not the executor.
+            env["FIRESTORM_MODEL_PARAMETERS"] = "{}"
+        self.rpc = await PiRpcProcess.start(
+            # Bubblewrap sets the guest cwd; the mount point need not exist on the host.
+            cwd=self.cwd if self.canonical_workspace else pi_cwd,
+            session_dir=self.session_dir.resolve() if sandbox else self.session_dir,
+            on_event=self._on_pi_event,
+            executable=sandbox.executable if sandbox else self.executable,
+            extra_args=resume_args,
+            command_prefix=sandbox.prefix if sandbox else (),
+            base_env=base_env,
+            env_overrides=env,
+            resume_in_cwd=resume_in_cwd,
+        )
+        response = await self.rpc.command("get_state")
+        if not response.get("success"):
+            raise RuntimeError("Pi RPC get_state failed")
+        self._state = response.get("data", {})
+        if expected_id is not None and self._state.get("sessionId") != expected_id:
+            raise RuntimeError("Pi opened a different session ID")
+        opened = self._state.get("sessionFile")
+        if transcript is not None and (not isinstance(opened, str) or Path(opened).resolve() != transcript):
+            raise RuntimeError("Pi did not open the selected saved transcript")
+        if phase2:
+            model = self._state.get("model") or {}
+            if (model.get("provider"), model.get("id")) != (
+                self.phase_handoff.target_provider,
+                self.phase_handoff.target_model,
+            ):
+                raise RuntimeError("Pi did not select the phase handoff target model")
+        self._context_usage = None
+        self._phase = "running"
+        phase = (
+            "running"
+            if phase2 or self._state.get("isStreaming")
+            else "settled"
+            if self._last_settled_sequence
+            else "idle"
+        )
+        self._summary.update(
+            {
+                "phase": "running",
+                "agent_phase": phase,
+                "pi_session_id": self._state.get("sessionId"),
+                "is_streaming": bool(self._state.get("isStreaming", False)),
+            }
+        )
+        ready = {"type": "runner_ready", "pi": self._state}
+        if phase2:
+            ready["phase_handoff_target"] = True
+        if self.journal.compact:
+            ready["native_summaries"] = True
+            ready["pi"] = {key: self._state.get(key) for key in ("sessionId", "sessionFile", "thinkingLevel")}
+            if isinstance(model := self._state.get("model"), dict):
+                ready["pi"]["model"] = {key: model.get(key) for key in ("provider", "id", "contextWindow")}
+        native_id = self._state.get("sessionId")
+        if isinstance(opened, str) and valid_pi_session_id(native_id):
+            path = Path(opened)
+            if (
+                path.is_absolute()
+                and path.parent.resolve() == self.session_dir.resolve()
+                and path.name.partition("_")[2] == f"{native_id}.jsonl"
+                and not path.is_symlink()
+            ):
+                self._transcript_path = path.resolve()
+                ready["transcript"] = {
+                    "path": str(self._transcript_path),
+                    "native_session_id": native_id,
+                    "start_offset": start_offset,
+                }
+        if phase2 and self._transcript_path is None:
+            raise RuntimeError("Pi did not expose a private phase handoff transcript")
+        if self.start_idle:
+            ready["start_idle"] = True
+        ready_event = self.journal.append(ready, durable=True)
+        if self.start_idle and phase == "idle":
+            self._last_settled_sequence = ready_event["sequence"]
+        await self._name_agent()
 
     def _held(self, sends: Any) -> None:
         """Record the sends Pi holds now, when they change: a page settles a held send as its key leaves them."""
@@ -1105,14 +1266,18 @@ class RunnerHost:
     def _has_unsettled_input(self) -> bool:
         # Pi may acknowledge before agent_start. "handled" normally completes a slash command,
         # but notice commands schedule a turn even when Pi reports that the command was handled.
-        return bool(self._state.get("pendingMessageCount")) or any(
-            command["status"] == "uncertain"
-            or (
-                command["status"] == "accepted"
-                and command["intent_sequence"] > self._last_settled_sequence
-                and (command.get("triggers_turn") or (command.get("result") or {}).get("disposition") != "handled")
+        return (
+            self._handoff_task is not None
+            or bool(self._state.get("pendingMessageCount"))
+            or any(
+                command["status"] == "uncertain"
+                or (
+                    command["status"] == "accepted"
+                    and command["intent_sequence"] > self._last_settled_sequence
+                    and (command.get("triggers_turn") or (command.get("result") or {}).get("disposition") != "handled")
+                )
+                for command in self._commands.values()
             )
-            for command in self._commands.values()
         )
 
     def _model_error_at_settlement(self, event: dict[str, Any]) -> int | None:
@@ -1282,11 +1447,15 @@ class RunnerHost:
         finally:
             os.close(directory)
 
-    async def _watch_pi_process(self) -> None:
-        if not self.rpc:
+    async def _watch_pi_process(self, rpc: PiRpcProcess) -> None:
+        return_code = await rpc.process.wait()
+        # The last turn fence can already be in the pipe when wait() returns.
+        if self.phase_handoff is not None:
+            await rpc.drain_events(timeout=4)
+        if rpc is not self.rpc or self._retiring_pi or self._handoff_task is not None:
             return
-        process = self.rpc.process
-        return_code = await process.wait()
+        if self._phase1 and self.phase_handoff.mode == "plan" and self._begin_handoff("phase1_process_exit"):
+            return
         if self._phase not in {"stopping", "exited"}:
             self._phase = "unknown"
             self._summary["phase"] = "unknown"
@@ -1297,6 +1466,180 @@ class RunnerHost:
                 async with self._event_condition:
                     self._event_condition.notify_all()
                 self._stop_event.set()
+
+    def _git_dirty(self) -> bool | None:
+        try:
+            result = subprocess.run(
+                ["git", "-c", "core.fsmonitor=false", "status", "--porcelain"],
+                cwd=self.cwd,
+                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return bool(result.stdout) if result.returncode == 0 else None
+
+    async def _detect_shell_write(self) -> None:
+        if self._turn_ran_shell and not self._turn_mutated:
+            dirty = await asyncio.to_thread(self._git_dirty)
+            self._turn_mutated = self._workspace_dirty is False and dirty is True
+            self._workspace_dirty = dirty
+        self._turn_ran_shell = False
+
+    def _handoff_allowed(self) -> bool:
+        return (
+            self._phase1
+            and self._phase == "running"
+            and not self._stop_event.is_set()
+            and not self._interrupt
+            and self._summary["budget"]["state"] == "within"
+        )
+
+    def _capture_handoff_offset(self) -> None:
+        if self._handoff_end_offset is None and self._transcript_path is not None:
+            with suppress(OSError):
+                self._handoff_end_offset = complete_offset(self._transcript_path)
+
+    def _begin_handoff(self, failure: str | None = None) -> bool:
+        if not self._handoff_allowed() or self._handoff_task is not None:
+            return False
+        self._capture_handoff_offset()
+        self._retiring_pi = True  # Fence late events before yielding to the RPC reader.
+        self._handoff_task = asyncio.create_task(self._drive_handoff(failure))
+        return True
+
+    async def _drive_handoff(self, failure: str | None) -> None:
+        try:
+            await self._replace_pi(failure=failure)
+        except Exception as exc:  # noqa: BLE001 -- the supervisor must never abandon a fenced activation.
+            self._phase = "unknown"
+            self._stop_event.set()
+            self.journal.append({"type": "phase_handoff_failed", "reason": type(exc).__name__}, durable=True)
+            with suppress(OSError):
+                detail = str(exc).partition("\n")[0][:180] or type(exc).__name__
+                self._write_failure(startup_error=f"Phase handoff failed: {detail}")
+        finally:
+            self._handoff_task = None
+            if not self._stop_event.is_set() and self.rpc is not None:
+                self._monitor_pi()
+                self._arm_idle_compaction()
+            async with self._event_condition:
+                self._event_condition.notify_all()
+
+    async def _replace_pi(self, *, failure: str | None) -> None:
+        handoff = self.phase_handoff
+        old_model = pi_chat_model(self._state) or {}
+        provider = old_model.get("provider") or _last_pi_option(self.extra_args, "--provider")
+        model = old_model.get("model") or _last_pi_option(self.extra_args, "--model")
+        event_fields = {
+            "mode": handoff.mode,
+            "from_model": f"{provider}/{model}" if provider and model else None,
+            "to_model": f"{handoff.target_provider}/{handoff.target_model}",
+        }
+        self._retiring_pi = True
+        # A cancellation already admitted against the planner must finish
+        # inspecting that child, not accidentally abort or inspect its successor.
+        async with self._tool_cancel_lock:
+            if self.rpc is not None:
+                await self.rpc.close(timeout=2)
+            self.rpc = None
+        if self._stop_event.is_set():
+            return
+        old_path = self._transcript_path
+        end_offset = self._handoff_end_offset
+        boundary = (
+            {"transcript_end_offset": end_offset, "native_session_id": self._state.get("sessionId")}
+            if end_offset is not None
+            else {}
+        )
+        self._phase1 = False
+        for tool_call_id in tuple(self._active_tools):
+            self._finish_tool(tool_call_id)
+        self._live_transcript = LiveTranscript()
+        self._live_activity = None
+        self._pending_native_anchor = self._first_output_at = None
+        self._transcript_path = None
+        self._summary.update(
+            model_error=False,
+            model_error_sequence=None,
+            settled_model_error_sequence=None,
+            settled_aborted=False,
+            context_percent=None,
+            session_tokens=None,
+        )
+        forked_id = None
+        if failure is None:
+            try:
+                if old_path is None or not end_offset:
+                    raise ValueError("no committed private Phase 1 transcript")
+                rewrite = handoff.rewrite_opening_user
+                if rewrite is not None and self._phase1_opening is not None:
+                    rewrite = self._phase1_opening["message"]  # Preserve expanded attachment references.
+                forked_id = await asyncio.to_thread(self._fork_handoff_session, old_path, end_offset, rewrite)
+            except (OSError, ValueError, RecursionError) as exc:
+                failure = f"fork_{type(exc).__name__}"
+        self.journal.append(
+            {
+                "type": "phase_handoff_started",
+                **event_fields,
+                **boundary,
+                "forked_session_id": forked_id,
+            },
+            durable=True,
+        )
+        if failure is not None:
+            self.journal.append({"type": "phase_handoff_fallback", **event_fields, "reason": failure}, durable=True)
+        if self._stop_event.is_set():
+            return
+        if self._summary["budget"]["state"] != "within":
+            self._retiring_pi = False
+            await self._on_pi_event({"type": "agent_settled", "aborted": True, "source": "phase_handoff"})
+            return
+        args = _without_pi_options(self.extra_args, switches=set(), values={"--provider", "--model", "--thinking"})
+        args += ("--provider", handoff.target_provider, "--model", handoff.target_model)
+        if handoff.target_thinking is not None:
+            args += ("--thinking", handoff.target_thinking)
+        self._retiring_pi = False
+        await self._launch_pi(self._pi_sandbox(), args, forked_id, phase2=True)
+        fields = self._phase1_opening
+        self._phase1_opening = None
+        if fields is not None and not self._stop_event.is_set() and self._summary["budget"]["state"] == "within":
+            if forked_id is not None:
+                fields = {"message": handoff.continuation_prompt}
+            elif handoff.mode == "first_write":
+                fields = {
+                    **fields,
+                    "message": fields["message"]
+                    + "\n\n"
+                    + handoff.continuation_prompt
+                    + "\nThe previous phase edited this worktree. Inspect the existing changes (git status and git diff) before continuing.",
+                }
+            self._pending_causal_command = f"initial:{self.activation_id}"
+            response = await self.rpc.command("prompt", **fields)
+            if not response.get("success") or (response.get("data") or {}).get("disposition") == "handled":
+                raise RuntimeError("Pi did not accept the phase handoff prompt")
+        elif fields is not None and not self._stop_event.is_set():
+            await self._on_pi_event({"type": "agent_settled", "aborted": True, "source": "phase_handoff"})
+        elif fields is None:
+            # Phase 1 could not boot (or exited before the driver submitted input).
+            # The ordinary initial admission will now prompt the fresh target.
+            self._unforked_before_prompt = True
+        self.journal.append(
+            {"type": "phase_handoff_completed", **event_fields, "forked_session_id": forked_id}, durable=True
+        )
+
+    def _fork_handoff_session(self, source: Path, end_offset: int, rewrite: str | None) -> str:
+        if source.is_symlink():
+            raise ValueError("Pi handoff source must not be a symlink")
+        with tempfile.TemporaryDirectory(dir=self.session_dir) as temp:
+            staging = Path(temp) / "fork.jsonl"
+            session_id = fork_pi_session(source, staging, source_end_offset=end_offset, rewrite_opening_user=rewrite)
+            if _saved_transcript_cwd(staging, session_id) != str(self._pi_cwd):
+                raise ValueError("Pi handoff source changed its working directory")
+            staging.rename(self.session_dir / f"fork_{session_id}.jsonl")
+        return session_id
 
     async def _name_agent(self) -> None:
         """Keep the name the Pi session has; give it Firestorm's if it has none."""
@@ -1407,6 +1750,43 @@ class RunnerHost:
 
     async def _on_pi_event(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type", "unknown"))
+        if self._retiring_pi:
+            return
+        if (
+            self.phase_handoff is not None
+            and self.phase_handoff.mode == "first_write"
+            and event_type == "extension_ui_request"
+            and event.get("method") == "confirm"
+            and event.get("title") == "firestorm:phase-handoff"
+        ):
+            if self._phase1:
+                await self._detect_shell_write()
+            fence = self._turn_mutated and self._handoff_allowed()
+            if fence:
+                # Aborting Pi can append a synthetic aborted response. Freeze
+                # the complete tool batch, not that later, non-model turn.
+                self._capture_handoff_offset()
+            with suppress(ConnectionError):
+                await self.rpc.respond_to_confirmation(event["id"], fence)
+            return
+        if self._phase1 and self.phase_handoff.mode == "first_write":
+            tool = event.get("toolName")
+            if event_type == "tool_execution_start" and tool in ("bash", "codemode"):
+                self._turn_ran_shell = True
+            elif event_type == "tool_execution_end":
+                if tool in ("bash", "codemode"):
+                    self._turn_ran_shell = True
+                elif tool in ("edit", "write") and not event.get("isError"):
+                    self._turn_mutated = True
+        if event_type == "agent_settled" and self._phase1:
+            if self.phase_handoff.mode == "plan":
+                failure = "phase1_aborted" if event.get("aborted") else self._phase1_model_failure
+                if self._begin_handoff(failure):
+                    # The planner settled, not the activation. The handoff
+                    # receipt seals its native bytes without publishing idle.
+                    return
+            self._phase1 = False  # A no-write or interrupted run settles normally; never re-arm.
+            self._phase1_opening = None
         now = EventJournal._timestamp()
         self._summary["last_event_at"] = now
         if event_type.startswith("tool_execution_"):
@@ -1483,7 +1863,12 @@ class RunnerHost:
                 self._first_output_at = None
             self._summary["last_model_response_at"] = now
             self._accumulate_usage(event["message"])
-            self._summary["model_error"] = event["message"].get("stopReason") == "error"
+            stop_reason = event["message"].get("stopReason")
+            self._summary["model_error"] = stop_reason == "error"
+            if self._phase1:
+                self._phase1_model_failure = (
+                    f"phase1_model_{stop_reason}" if stop_reason in ("error", "length", "aborted") else None
+                )
         if event_type == "agent_start":
             self._state["isStreaming"] = True
         elif event_type == "agent_settled":
@@ -1515,7 +1900,12 @@ class RunnerHost:
                         self._event_condition.notify_all()
                     return
                 if lifecycle["type"] in _NATIVE_FENCES and self._transcript_path is not None:
-                    lifecycle["native_through"] = complete_offset(self._transcript_path)
+                    handoff_offset = self._handoff_end_offset if self._phase1 and event_type == "turn_end" else None
+                    lifecycle["native_through"] = (
+                        handoff_offset if handoff_offset is not None else complete_offset(self._transcript_path)
+                    )
+                    if self.phase_handoff is not None or self._recovered_handoff:
+                        lifecycle["native_session_id"] = self._state.get("sessionId")
                     if native_anchor is not None:
                         lifecycle["native_anchor"] = native_anchor
             else:
@@ -1541,10 +1931,12 @@ class RunnerHost:
                     self._watch_tool_timeout(tool_call_id, timeout)
                 )
         elif event_type == "tool_execution_end" and isinstance(tool_call_id, str):
-            self._active_tools.pop(tool_call_id, None)
-            watchdog = self._tool_watchdogs.pop(tool_call_id, None)
-            if watchdog:
-                watchdog.cancel()
+            self._finish_tool(tool_call_id)
+        if event_type == "turn_end" and self._phase1 and self.phase_handoff.mode == "first_write":
+            await self._detect_shell_write()
+            if self._turn_mutated and not self._active_tools:
+                self._begin_handoff()
+            self._turn_mutated = False
         if event_type == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
             self._summary["model_error_sequence"] = record["sequence"] if self._summary["model_error"] else None
         if event_type == "agent_settled":
@@ -1557,6 +1949,12 @@ class RunnerHost:
         self._summary["last_sequence"] = self.journal.sequence
         async with self._event_condition:
             self._event_condition.notify_all()
+
+    def _finish_tool(self, tool_call_id: str) -> None:
+        self._active_tools.pop(tool_call_id, None)
+        timeout = self._tool_watchdogs.pop(tool_call_id, None)
+        if timeout:
+            timeout.cancel()
 
     async def _watch_tool_timeout(self, tool_call_id: str, seconds: int) -> None:
         try:
@@ -1585,7 +1983,13 @@ class RunnerHost:
         ):
             raise ValueError("invalid tool cancellation request")
         async with self._tool_cancel_lock:
-            if not self.rpc or self._phase != "running" or self._interrupt or self._stop_command_id:
+            if (
+                not self.rpc
+                or self._phase != "running"
+                or self._interrupt
+                or self._stop_command_id
+                or self._handoff_task
+            ):
                 raise RuntimeError("activation is unavailable for tool cancellation")
             if tool_call_id not in self._active_tools:
                 return {"command_id": command_id, "status": "already_finished"}
@@ -1635,10 +2039,7 @@ class RunnerHost:
                     },
                     durable=True,
                 )
-                self._active_tools.pop(active_id, None)
-                watchdog = self._tool_watchdogs.pop(active_id, None)
-                if watchdog:
-                    watchdog.cancel()
+                self._finish_tool(active_id)
             self._summary["last_sequence"] = self.journal.sequence
             return {
                 "command_id": command_id,
@@ -1740,7 +2141,7 @@ class RunnerHost:
     async def run_slash(self, request: dict[str, Any]) -> dict[str, Any]:
         message = request["message"]
         command = slash_command(message)
-        if command is None or not self.rpc or self._phase != "running":
+        if command is None or not self.rpc or self._phase != "running" or self._phase1 or self._handoff_task:
             raise ValueError("Slash commands need a live Pi session")
         name, arguments = command
         async with self._slash_lock:
@@ -1857,6 +2258,8 @@ class RunnerHost:
         session."""
         if not self.rpc or self._phase != "running":
             raise RuntimeError("activation runner is not running")
+        if self._phase1 or self._handoff_task:
+            raise RuntimeError("wait for the phase handoff before changing Pi settings")
         if self.profile.scope == "room":
             raise ValueError("a tank's model is fixed")
         model, thinking = request.get("model"), request.get("thinking")
@@ -1902,6 +2305,8 @@ class RunnerHost:
     async def send_message(
         self, request: dict[str, Any], *, source: str = "owner", pi_slash: bool = False
     ) -> dict[str, Any]:
+        if self._handoff_task is not None and source == "driver" and self._phase1_opening is None:
+            await asyncio.shield(self._handoff_task)
         if not self._prompt_shutdown and (not self.rpc or self._phase != "running"):
             raise RuntimeError("activation runner is not running")
         if suspension_clock(self.journal.path.parent)[0]:
@@ -2028,6 +2433,8 @@ class RunnerHost:
             raise RuntimeError("storm execution is suspended")
         if prior := cached():
             return prior  # another handler may have admitted it while compaction ran
+        if self._handoff_task is not None or (self._phase1 and source != "driver"):
+            raise RuntimeError("phase handoff owns the initial turn; retry input when it settles")
         if self._interrupt:
             raise RuntimeError("activation runner is interrupted; no new Pi command accepted")
         if self._summary["budget"]["state"] != "within":
@@ -2083,9 +2490,16 @@ class RunnerHost:
         try:
             kind = "steer" if streaming else "prompt"
             fields: dict[str, Any] = {"message": message}
+            rewrite = (
+                self.phase_handoff.rewrite_opening_user
+                if source == "driver" and (self._phase1 or self._unforked_before_prompt)
+                else None
+            )
+            if self._unforked_before_prompt and rewrite is not None:
+                fields["message"] = rewrite
             if public_attachments:
-                if message.strip():
-                    visible = message
+                if fields["message"].strip():
+                    visible = fields["message"]
                 elif images and len(images) == len(public_attachments):
                     visible = IMAGE_ONLY_PROMPT
                 else:
@@ -2105,6 +2519,16 @@ class RunnerHost:
                 fields["images"] = images
             if source == "driver":
                 self._initial_in_flight = True
+                if self._phase1:
+                    self._phase1_opening = dict(fields)
+                    if rewrite is not None:
+                        self._phase1_opening["message"] = (
+                            prompt_with_attachment_refs(
+                                "\n\n".join([rewrite, *text_blocks]), rewrite, public_attachments
+                            )
+                            if public_attachments
+                            else rewrite
+                        )
             if kind == "steer":
                 # Pi holds a steer until the agent's next turn, by its text: its key is known by that text.
                 self._steered[command_id] = fields["message"]
@@ -2116,21 +2540,28 @@ class RunnerHost:
         except CommandExpired as exc:
             response = {"success": False, "error": str(exc)}
         except Exception as exc:
-            event = {"type": "command_uncertain", "command_id": command_id, "status": "uncertain", "error": str(exc)}
-            if self._pending_causal_command == command_id:
-                # Pi runs prompt preflight asynchronously. An idle get_state response
-                # cannot rule out a late start. Retire this runner rather than reuse
-                # that slot, and keep its attribution until Pi's event stream drains.
-                self._prompt_shutdown = True
-                self._phase = "stopping"
-                self._watchdog_exit = True
-                event["recovery"] = "stopping_runner"
-                self._stop_event.set()
-            self.journal.append(event, durable=True)
-            return {"command_id": command_id, "status": "uncertain"}
+            if (
+                source == "driver"
+                and self.phase_handoff
+                and self.phase_handoff.mode == "plan"
+                and (self._handoff_task is not None or self._begin_handoff("phase1_prompt_failed"))
+            ):
+                await asyncio.shield(self._handoff_task)
+                response = {"success": not self._stop_event.is_set()}
+            else:
+                return self._uncertain_prompt(command_id, exc)
         finally:
             if source == "driver":
                 self._initial_in_flight = False
+        if (
+            source == "driver"
+            and not response.get("success")
+            and self._phase1
+            and self.phase_handoff.mode == "plan"
+            and (self._handoff_task is not None or self._begin_handoff("phase1_prompt_rejected"))
+        ):
+            await asyncio.shield(self._handoff_task)
+            response = {"success": not self._stop_event.is_set()}
         disposition = (response.get("data") or {}).get("disposition")
         if disposition == "handled" and source != "notice" and self._pending_causal_command == command_id:
             self._pending_causal_command = None  # A Pi slash command need not start an agent turn.
@@ -2149,6 +2580,20 @@ class RunnerHost:
         self._arm_idle_compaction()
         return {"command_id": command_id, "status": status, "result": result}
 
+    def _uncertain_prompt(self, command_id: str, exc: Exception) -> dict[str, Any]:
+        event = {"type": "command_uncertain", "command_id": command_id, "status": "uncertain", "error": str(exc)}
+        if self._pending_causal_command == command_id:
+            # Pi runs prompt preflight asynchronously. An idle get_state response
+            # cannot rule out a late start. Retire this runner rather than reuse
+            # that slot, and keep its attribution until Pi's event stream drains.
+            self._prompt_shutdown = True
+            self._phase = "stopping"
+            self._watchdog_exit = True
+            event["recovery"] = "stopping_runner"
+            self._stop_event.set()
+        self.journal.append(event, durable=True)
+        return {"command_id": command_id, "status": "uncertain"}
+
     async def request_interrupt(self, command_id: str, outcome: str) -> dict[str, Any]:
         """Fence messages, clear Pi's queue, and confirm an owner checkpoint or cancellation."""
         if command_id != f"interrupt:{self.activation_id}" or outcome not in {"checkpoint", "cancelled"}:
@@ -2159,6 +2604,8 @@ class RunnerHost:
             return {"command_id": command_id, "status": self._interrupt["state"]}
         if not self.rpc or self._phase != "running" or self._stop_command_id:
             raise RuntimeError("activation runner is not available for interruption")
+        if self._handoff_task:
+            raise RuntimeError("wait for the phase handoff before interrupting")
         initial = self._commands.get(f"initial:{self.activation_id}")
         if not self.start_idle and (not initial or initial["status"] != "accepted"):
             raise RuntimeError("initial activation command is not accepted")
@@ -2380,6 +2827,9 @@ class RunnerHost:
         await self._stop_event.wait()
 
     async def close(self) -> None:
+        self._stop_event.set()
+        if self._handoff_task is not None:
+            await asyncio.gather(self._handoff_task, return_exceptions=True)
         self._phase = "stopping"
         if self._idle_timer is not None:
             self._idle_timer.cancel()
@@ -2417,6 +2867,8 @@ class RunnerHost:
                 exit_event["transcript_end_offset"] = complete_offset(self._transcript_path)
                 if self.journal.compact:
                     exit_event["native_through"] = exit_event["transcript_end_offset"]
+                    if self.phase_handoff is not None or self._recovered_handoff:
+                        exit_event["native_session_id"] = self._state.get("sessionId")
             except OSError:
                 pass  # The next activation can still close the slice at its starting boundary.
         stopped = self.journal.append(exit_event, durable=True)
