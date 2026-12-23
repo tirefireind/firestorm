@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +20,7 @@ from firestorm.mailbox_host import MailboxHost
 from firestorm.ops.legacy_transcript import legacy_id
 from firestorm.ops.transcript_cli import add_commands, run
 from firestorm.runtime.attachments import prompt_with_attachment_refs
-from firestorm.runtime.boot_identity import write_birth_marker
+from firestorm.runtime.boot_identity import current_boot_id, write_birth_marker
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.runtime.runner_host import _pi_lifecycle
@@ -380,6 +382,83 @@ def test_cannot_retain_unclosed_pi_with_unsafe_registration(instance, unsafe, er
         write_birth_marker(owner / "birth.json", activation_id="pi", runner_sequence=1)
     with pytest.raises(ValueError, match=f"activation pi:.*{error}"):
         run(_args(instance, "export-legacy"))
+
+
+@pytest.mark.parametrize("command", ["export-legacy", "purge-db"])
+@pytest.mark.parametrize(
+    ("identity", "resident"),
+    [
+        ("different-ticks", False),
+        ("matching-ticks", True),
+        ("versioned-unreadable", True),
+        ("legacy-newer-process", False),
+        ("legacy-clock-margin", True),
+        ("legacy-other-command", False),
+        ("legacy-matching-command", True),
+        ("legacy-empty-command", True),
+        ("legacy-permission-denied", True),
+    ],
+)
+def test_maintenance_checks_runner_identity_not_just_pid(instance, monkeypatch, command, identity, resident):
+    root, _ = instance
+    sid = "retired-runner"
+    store = Store(root / "state.sqlite3", migrate=False)
+    with closing(store.db):
+        _register(store, sid)
+        store.append(sid, "job", "message_end", _record("archived answer"))
+    if command == "purge-db":
+        run(_applied(instance, "export-legacy", "export.sqlite3"))
+
+    pid = os.getpid()  # A real live PID; only the procfs evidence is synthetic.
+    birth = root / "driver" / sid / "birth.json"
+    birth.parent.mkdir(parents=True)
+    mtimes = {"legacy-newer-process": 1089, "legacy-clock-margin": 1090}
+    mtime = mtimes.get(identity, 1101)
+    ticks = 100 * os.sysconf("SC_CLK_TCK")
+    marker = {"activation_id": sid, "boot_id": current_boot_id(), "runner_pid": pid, "runner_sequence": 1}
+    if identity in {"different-ticks", "matching-ticks", "versioned-unreadable"}:
+        marker["process_start_ticks"] = ticks - int(identity == "different-ticks")
+    birth.write_text(json.dumps(marker))
+    os.utime(birth, (mtime, mtime))
+
+    proc = Path(f"/proc/{pid}")
+    read_bytes = Path.read_bytes
+
+    def read_proc(path):
+        if path == Path("/proc/stat"):
+            return b"cpu  0 0 0\nbtime 1000\n"
+        if path == proc / "stat":
+            if identity in {"versioned-unreadable", "legacy-permission-denied"}:
+                raise PermissionError(path)
+            # Linux comm can have spaces and nested/unbalanced parentheses.
+            return f"{pid} (a tricky ) comm() S {'0 ' * 18}{ticks} 123\n".encode()
+        if path == proc / "cmdline":
+            if identity == "legacy-permission-denied":
+                raise PermissionError(path)
+            if identity == "legacy-empty-command":
+                return b""
+            if identity in {"legacy-other-command", "versioned-unreadable"}:
+                return b"/usr/bin/bazel\0build\0"
+            return f"runner\0--activation-id\0{sid}\0".encode()
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_proc)
+    if identity == "legacy-permission-denied":
+        kill = os.kill
+
+        def deny_probe(target, sig):
+            if (target, sig) == (pid, 0):
+                raise PermissionError(target)
+            return kill(target, sig)
+
+        monkeypatch.setattr(os, "kill", deny_probe)
+
+    args = _args(instance, command)
+    if resident:
+        with pytest.raises(ValueError, match=f"activation {sid}: possible live runner:"):
+            run(args)
+    else:
+        assert run(args).archived_checked == 1
 
 
 def test_legacy_export_with_unclosed_slice_is_rejected(instance):
