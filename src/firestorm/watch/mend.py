@@ -13,10 +13,12 @@ from typing import Any, Protocol
 from firestorm.bundles.binding import target_scope
 from firestorm.bundles.prompt_fragments import director_context, fragment
 from firestorm.envelopes import branch_cause, pull_cause
+from firestorm.plugins.agent import profile_for
 from firestorm.plugins.forgejo import ANNOTATIONS, ForgejoError, PullRequest, Review, failed_action_runs
 from firestorm.plugins.git import CheckoutError
 from firestorm.plugins.ledger import LedgerItems
 from firestorm.plugins.midden import Midden, MiddenError, Span, SpanReader
+from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.watch.ci_triage import (
     TriageResult,
     attribute_targets,
@@ -47,6 +49,30 @@ from firestorm.watch.rebase import Rebasing
 from firestorm.watch.review_snapshot import review_base_matches
 from firestorm.watch.scheduler import Request
 from firestorm.watch.sources import SnapshotPoll, read_snapshot
+
+PREWALK_CONTINUATION_PROMPT = """\
+Your initial exploration and first edit above are in place on this worktree. Continue implementing and verifying the rest of the task cleanly from your edits above:
+- Keep the diff tight and minimal: honor existing seams and mirrors, and do not invent unrequested flags, speculative defensive branches, or out-of-scope churn.
+- Match implementation complexity to call frequency: avoid premature caches or indirection on cold paths, and avoid avoidable I/O or quadratic work on hot paths (respecting any repository-specific performance rules).
+- Run focused verification for the touched behavior, then open the pull request and call the completion tool as instructed above."""
+
+PLAN_PHASE_PREFIX = """\
+PLANNING PHASE ONLY (read-only workspace): Do NOT edit files, push, or call completion tools yet.
+Explore the codebase and produce a concise, concrete Implementation Plan covering:
+1. Exact files to touch (including tests, schemas, Starlark/TypeScript/config mirrors, and docs) and the existing seams/contracts to reuse.
+2. Exact changes per file and edge cases/invariants to preserve.
+3. Scope & performance check: confirm no unrequested flags, speculative guards, or out-of-scope churn are included, and that complexity matches call frequency (avoiding premature abstractions on cold paths and avoidable overhead on hot paths, respecting any repository-specific performance rules).
+4. Focused verification commands to run after editing.
+Once your plan is complete, stop cleanly so the execution phase can begin.
+
+---
+
+"""
+
+PLAN_CONTINUATION_PROMPT = """\
+Your Implementation Plan above is approved and the workspace is now writable. Execute the plan cleanly and thoroughly:
+- Follow the planned edits closely without inventing unrequested flags, speculative defensive branches, or out-of-scope churn.
+- Run the focused verification commands, fix any failures cleanly, then open the pull request and call the completion tool as instructed above."""
 
 _NEW_TEST = re.compile(
     r"\b(?:add|write|create|include|introduce)\s+(?:(?:a|an|one|new|focused|targeted)\s+)*"
@@ -642,6 +668,32 @@ class Mending:
             for case in self.cases.for_span(config.id, task)
         ):
             return {"activation_id": None, "reason": "waiting for the earlier repair's workspace to be saved"}
+        bound = self.service.bound
+        strategy = bound.mend_strategy
+        actor_binding = self.role
+        phase_handoff = None
+        phase1_prompt_prefix = ""
+        if strategy != "heavy":
+            finisher = bound.actors.get("finisher")
+            if finisher is None:
+                return {"activation_id": None, "reason": f"strategy {strategy} requires a bound finisher"}
+            planning = strategy == "plan_light"
+            if planning:
+                if "planner" in bound.actors:
+                    actor_binding = "planner"
+                phase1_prompt_prefix = PLAN_PHASE_PREFIX
+            phase_handoff = PhaseHandoff(
+                mode="plan" if planning else "first_write",
+                target_provider=finisher["provider"],
+                target_model=finisher["model"],
+                target_thinking=finisher["thinking"],
+                continuation_prompt=PLAN_CONTINUATION_PROMPT if planning else PREWALK_CONTINUATION_PROMPT,
+                phase1_tools=(
+                    tuple(tool for tool in profile_for(self.role).tools if tool not in {"edit", "write"})
+                    if planning else None
+                ),
+                phase1_readonly_workspace=planning,
+            )
         # The head the mender starts from is the forge's, which may be ahead of the one midden judged.
         trunk_sha = self.checkout.fetch_ref(self.base(span))
         name = branch(span, policy)
@@ -678,8 +730,11 @@ class Mending:
             role=self.role,
             test_policy=context["test_policy"],
             test_base=trunk_sha,
+            actor_binding=actor_binding,
+            phase_handoff=phase_handoff,
+            phase1_prompt_prefix=phase1_prompt_prefix,
             prompt_prefix=self._implementation_instructions(context)
-            + ("" if "wip" in self.service.bound.inputs[self.role] else context["wip"]),
+            + ("" if "wip" in bound.inputs[actor_binding] else context["wip"]),
         )
         if reason:
             return {"activation_id": None, "reason": reason}

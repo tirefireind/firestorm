@@ -131,9 +131,15 @@ engine = storm.param(
 
 ## Actors for repairs and follow-ups
 
-A `mend_minion` uses its required `mender` for first drafts. Set `finisher` to use a different actor bundle for follow-ups on existing pull requests, including PR takeovers assigned by a `prime` via `minion_ref`. Both actor bundles use `role = "mender"` and receive the same prompt inputs. If `finisher` is omitted, follow-ups still use `mender`. Rebase conflicts use the rebase minion's separate `resolver` instead.
+A `mend_minion` chooses how to author fresh changes with `strategy`:
 
-To revise a target with both actors, pass the target and the actor's `attr` (`mender` or `finisher`) from the `firestorm_bundles` read result. Blank prompt sources are rejected before the applied bundle changes.
+- `heavy` (default): the required `mender` does the whole first draft.
+- `prewalk_light`: `mender` explores and makes the first write, then hands off to `finisher`.
+- `plan_light`: optional `planner` (otherwise `mender`) makes a plan in a read-only workspace, then hands off to `finisher`. The executor sees the task prompt without the planning-only instructions.
+
+Both light strategies require a configured `finisher`; the handoff switches provider, model, and thinking within the same activation. Follow-ups and PR takeovers still start directly with `finisher` if set, or `mender` otherwise. Rebase conflicts use the rebase minion's separate `resolver`. All three authoring actor bundles use `role = "mender"` and receive the same prompt inputs.
+
+To revise an actor on a target with multiple actors, pass the target and the actor's `attr` (`mender`, `finisher`, or `planner`) from the `firestorm_bundles` read result. Blank prompt sources are rejected before the applied bundle changes.
 
 ## Repo-scoped targets vs. global templates
 
