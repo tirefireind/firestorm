@@ -2,7 +2,7 @@
 
 Use the deployed release's `firestorm transcript export-legacy` and `firestorm transcript purge-db` on the instance host. These are maintenance commands, not part of service startup. They operate on **archived activations** only. Running, unknown, and hibernated activations are left intact; repeat after they archive. There is no force-delete option.
 
-An archive with multiple closed Pi slices (a phase handoff) is listed under `activations_retained`. Neither command verifies or purges its transcript rows or journal: a proof against one slice cannot cover the whole activation. The commands continue processing other archives.
+An archive with multiple closed Pi slices (a phase handoff) is listed under `activations_retained`: a proof against one slice cannot cover the whole activation. An archived activation with an unclosed local Pi slice, such as after abrupt runner termination, is also listed there. The commands still reject resident runners and missing or unsafe transcript files. For retained activations, neither command verifies the transcript contents or changes the slices, SQLite event rows, or journals. Both commands continue processing other archives.
 
 ## Prepare
 
@@ -51,7 +51,7 @@ firestorm transcript purge-db --instance-root "$ROOT" --web-state "$STATE" \
 
 ## Verify, resume or recover
 
-Inspect the JSON plan and final report. For ambiguities (partial or misidentified journals, conflicting copies, unresolved native records, missing or corrupt segments), both dry-run and apply stop at the first blocking activation and name it in the error. Apply does not commit DB changes or reclaim journals on a verification failure. For a narrower maintenance window, use `--activation ID` (repeatable) on both commands. If even a single scoped activation cannot be verified, keep its history in place and investigate the original files and replay state; don't substitute a file from a sibling activation. An unregistered staged export from an interruption may remain; a retry will adopt it only if the bytes agree. Don't delete any registered JSONL, even if its disposable index is damaged.
+Inspect the JSON plan and final report. For archives not covered by the `activations_retained` cases above, both dry-run and apply stop at the first verification failure (such as a partial or misidentified journal, conflicting copies, unresolved native records, or missing or corrupt segments) and name the blocking activation in the error. Apply does not commit DB changes or reclaim journals on a verification failure. For a narrower maintenance window, use `--activation ID` (repeatable) on both commands. If even a single scoped activation cannot be verified, keep its history in place and investigate the original files and replay state; don't substitute a file from a sibling activation. An unregistered staged export from an interruption may remain; a retry will adopt it only if the bytes agree. Don't delete any registered JSONL, even if its disposable index is damaged.
 
 After a successful apply, rerun the dry-run purge with the same scope and options. Already reclaimed copies should report zero further rows/bytes; investigate rather than manually removing any reported retained journals. Restart web and dispatch using the version that shipped these maintenance commands or later, and check the session/conversation history for an exported activation and both sides of a resumed Pi session, and keep the backups through the rollback window.
 

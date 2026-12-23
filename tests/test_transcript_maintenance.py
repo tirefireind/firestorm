@@ -18,6 +18,7 @@ from firestorm.mailbox_host import MailboxHost
 from firestorm.ops.legacy_transcript import legacy_id
 from firestorm.ops.transcript_cli import add_commands, run
 from firestorm.runtime.attachments import prompt_with_attachment_refs
+from firestorm.runtime.boot_identity import write_birth_marker
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.runtime.runner_host import _pi_lifecycle
@@ -182,14 +183,16 @@ def test_cli_dry_run_defaults_to_no_writes(instance, monkeypatch, capsys):
     assert not (root / "dispatch.lock").exists()
 
 
-def test_instance_maintenance_retains_a_handoff_but_processes_an_ordinary_archive(instance):
+@pytest.mark.parametrize("case", ["closed-handoff", "crashed-handoff", "crashed-single"])
+def test_instance_maintenance_retains_unverifiable_pi_but_processes_an_ordinary_archive(instance, case):
     root, archive = instance
     state = root / "state.sqlite3"
-    handoff = EventJournal(archive / "handoff" / "events.jsonl", "handoff")
+    pi = EventJournal(archive / "pi" / "events.jsonl", "pi")
     ordinary = EventJournal(archive / "ordinary" / "events.jsonl", "ordinary")
+    crashed = case != "closed-handoff"
 
     def write_pi(native_id, *texts):
-        path = handoff.path.with_name(f"time_{native_id}.jsonl")
+        path = pi.path.with_name(f"time_{native_id}.jsonl")
         lines = [{"type": "session", "id": native_id, "version": 3}]
         lines += [
             {"type": "message", "id": str(i), "message": _record(text)["message"]} for i, text in enumerate(texts)
@@ -197,47 +200,62 @@ def test_instance_maintenance_retains_a_handoff_but_processes_an_ordinary_archiv
         path.write_text("".join(json.dumps(line) + "\n" for line in lines))
         return path
 
+    def ready(path, native_id, start_offset=0):
+        return {
+            "type": "runner_ready",
+            "transcript": {"path": str(path), "native_session_id": native_id, "start_offset": start_offset},
+        }
+
     store = Store(state, migrate=False)
     with closing(store.db):
-        _register(store, "handoff")
+        _register(store, "pi")
         _register(store, "ordinary")
-        # The legacy archive would be fully reclaimable if visited alone.
         for event in (_record("ordinary body"), {"type": "runner_stopped"}):
             store.append_runner_event("ordinary", ordinary.append(event))
-        planner = write_pi("plan-id", "planner body")
-        prefix = write_pi("exec-id", "planner body").stat().st_size
-        executor = write_pi("exec-id", "planner body", "executor body")
-        for event in (
-            {
-                "type": "runner_ready",
-                "transcript": {"path": str(planner), "native_session_id": "plan-id", "start_offset": 0},
-            },
-            {
-                "type": "phase_handoff_started",
-                "transcript_end_offset": planner.stat().st_size,
-                "native_session_id": "plan-id",
-            },
-            {
-                "type": "runner_ready",
-                "transcript": {"path": str(executor), "native_session_id": "exec-id", "start_offset": prefix},
-            },
-            {"type": "runner_stopped", "transcript_end_offset": executor.stat().st_size},
-        ):
-            store.append_runner_event("handoff", handoff.append(event))
-        store.append("handoff", "job", "message_end", _record("executor body"))
-        store.append("handoff", "job", "message_update", {"delta": "retain this too"})
-        assert len(native_slices(store, ["handoff"])) == 2
-        before = store.events("handoff", after=0)
-    for journal in (handoff, ordinary):
+        if case == "crashed-single":
+            executor = write_pi("exec-id", "executor body")
+            transcripts = [executor]
+            events = [ready(executor, "exec-id")]
+        else:
+            planner = write_pi("plan-id", "planner body")
+            prefix = write_pi("exec-id", "planner body").stat().st_size
+            executor = write_pi("exec-id", "planner body", "executor body")
+            transcripts = [planner, executor]
+            events = [
+                ready(planner, "plan-id"),
+                {
+                    "type": "phase_handoff_started",
+                    "transcript_end_offset": planner.stat().st_size,
+                    "native_session_id": "plan-id",
+                },
+                ready(executor, "exec-id", start_offset=prefix),
+            ]
+        if not crashed:
+            events.append({"type": "runner_stopped", "transcript_end_offset": executor.stat().st_size})
+        for event in events:
+            store.append_runner_event("pi", pi.append(event))
+        store.append("pi", "job", "message_end", _record("executor body"))
+        store.append("pi", "job", "message_update", {"delta": "retain this too"})
+        slices = native_slices(store, ["pi"])
+        assert len(slices) == len(transcripts)
+        assert [s.native_session_id for s in slices if s.end_offset is None] == (["exec-id"] if crashed else [])
+        before = store.events("pi", after=0)
+    for journal in (pi, ordinary):
         _mailbox_at(root, journal, journal.sequence, byte_offset=journal.path.stat().st_size)
-    files = {path: path.read_bytes() for path in (handoff.path, planner, executor)}
+    if case == "crashed-handoff":
+        # An abrupt exit can also leave a partial tail; the journal is not read for verification.
+        with pi.path.open("ab") as journal_file:
+            journal_file.write(b'{"type": "tool_execution_update"')
+    files = {path: path.read_bytes() for path in (pi.path, *transcripts)}
 
     exported = run(_applied(instance, "export-legacy", "mixed-export.sqlite3"))
     purged = run(_applied(instance, "purge-db", "mixed-purge.sqlite3", "--reclaim-journals"))
     for report in (exported, purged):
         assert report.archived_checked == 1
         assert report.legacy_segments == 1
-        assert report.activations_retained.keys() == {"handoff"}
+        assert report.activations_retained.keys() == {"pi"}
+        expected = "unclosed Pi slice" if crashed else "multiple closed Pi slices"
+        assert expected in report.activations_retained["pi"]
         assert report.transcript_rows_to_slim == 1
         assert not report.spam_rows_to_delete
     assert purged.journals == [str(ordinary.path)]
@@ -245,9 +263,9 @@ def test_instance_maintenance_retains_a_handoff_but_processes_an_ordinary_archiv
     assert {path: path.read_bytes() for path in files} == files
     store = Store.open_read_only(state)
     with closing(store.db):
-        assert store.events("handoff", after=0) == before
+        assert store.events("pi", after=0) == before
         assert store.events("ordinary", after=0)[0]["message"] == {"role": "assistant"}
-        assert len(native_slices(store, ["handoff"])) == 2
+        assert native_slices(store, ["pi"]) == slices
 
 
 def test_shared_pi_log_is_verified_per_slice_not_reexported(instance):
@@ -297,7 +315,7 @@ def test_shared_pi_log_is_verified_per_slice_not_reexported(instance):
     assert not (root / "legacy-transcripts").exists()
 
 
-def _pi_slice(store, path, sid, *messages):
+def _pi_slice(store, path, sid, *messages, closed=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     original = b"".join(
         json.dumps(entry).encode() + b"\n"
@@ -311,10 +329,71 @@ def _pi_slice(store, path, sid, *messages):
         segment_id="pi", session_id=sid, harness="pi", native_session_id="pi-id", path=str(path)
     )
     store.q.insert_activation_transcript_slice(
-        activation_id=sid, segment_id="pi", start_offset=0, end_offset=len(original)
+        activation_id=sid, segment_id="pi", start_offset=0, end_offset=len(original) if closed else None
     )
     store.db.commit()
     return original
+
+
+@pytest.mark.parametrize(
+    ("unsafe", "error"),
+    [
+        ("missing", "No such file"),
+        ("symlink", "not an exact regular file"),
+        ("hardlink", "not an exact closed local slice"),
+        ("nonlocal", "not an exact closed local slice"),
+        ("resident", "possible live runner"),
+        ("zero-end-sibling", "not an exact closed local slice"),
+    ],
+)
+def test_cannot_retain_unclosed_pi_with_unsafe_registration(instance, unsafe, error):
+    root, archive = instance
+    source = archive / "pi" / "time_pi-id.jsonl"
+    store = Store(root / "state.sqlite3", migrate=False)
+    with closing(store.db):
+        _register(store, "pi")
+        _pi_slice(store, source, "pi", closed=False)
+        if unsafe == "nonlocal":
+            store.db.execute("UPDATE transcript_segment SET storage_tier = 'remote'")
+            store.db.commit()
+        elif unsafe == "zero-end-sibling":
+            sibling = source.with_name("time_plan-id.jsonl")
+            sibling.write_bytes(source.read_bytes())
+            store.q.insert_transcript_segment(
+                segment_id="plan", session_id="pi", harness="pi", native_session_id="plan-id", path=str(sibling)
+            )
+            store.q.insert_activation_transcript_slice(
+                activation_id="pi", segment_id="plan", start_offset=0, end_offset=0
+            )
+            store.db.commit()
+    other = source.with_name("other.jsonl")
+    if unsafe in {"missing", "resident"}:
+        source.unlink()  # A resident owner must be rejected before inspecting the file.
+    elif unsafe == "symlink":
+        source.rename(other)
+        source.symlink_to(other)
+    elif unsafe == "hardlink":
+        other.hardlink_to(source)
+    if unsafe == "resident":
+        owner = root / "driver" / "pi"
+        owner.mkdir(parents=True)
+        write_birth_marker(owner / "birth.json", activation_id="pi", runner_sequence=1)
+    with pytest.raises(ValueError, match=f"activation pi:.*{error}"):
+        run(_args(instance, "export-legacy"))
+
+
+def test_legacy_export_with_unclosed_slice_is_rejected(instance):
+    root, _ = instance
+    state = root / "state.sqlite3"
+    store = Store(state, migrate=False)
+    with closing(store.db):
+        _register(store, "legacy")
+        store.append("legacy", "job", "message_end", _record("keep me"))
+    run(_applied(instance, "export-legacy", "export.sqlite3"))
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("UPDATE activation_transcript_slice SET end_offset = NULL WHERE activation_id = 'legacy'")
+    with pytest.raises(ValueError, match="activation legacy: registered transcript is not an exact closed local slice"):
+        run(_args(instance, "purge-db"))
 
 
 @pytest.mark.parametrize("harness", ["pi", "legacy"])
