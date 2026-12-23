@@ -104,15 +104,18 @@ def _resident(paths: set[Path], sid: str) -> str | None:
     return None
 
 
-def _source_files(roots: list[Path], sid: str) -> tuple[set[Path], Journal | None]:
+def _activation_paths(roots: list[Path], sid: str) -> set[Path]:
     if not sid or sid in {".", ".."} or "/" in sid or "\x00" in sid:
         raise ValueError("unsafe activation ID")
-    paths = {root / sid for root in roots}
+    return {root / sid for root in roots}
+
+
+def _source_journal(paths: set[Path], sid: str) -> Journal | None:
     existing = [_dir(path) for path in sorted(paths) if _maybe(path)]
     journals = [path / "events.jsonl" for path in existing if _maybe(path / "events.jsonl")]
     if len(journals) > 1:
         raise ValueError("more than one exact journal for the activation")
-    return paths, Journal.read(journals[0], sid) if journals else None
+    return Journal.read(journals[0], sid) if journals else None
 
 
 def _has_pi_log(paths: set[Path]) -> bool:
@@ -210,17 +213,23 @@ def _export(q: Queries, args: argparse.Namespace, sid: str, started_at: str, sou
         )
 
 
-def _verify_slice(q: Queries, args: argparse.Namespace, sid: str, slice_: Any, sources: list[Source]) -> None:
+def _exact_slice_file(slice_: Any) -> tuple[Path, int]:
     path = Path(slice_.path)
     info = exact_file(path)
-    size = info.st_size
+    end = slice_.end_offset
     if (
         slice_.storage_tier != "local"
-        or slice_.end_offset is None
-        or not size
-        or not slice_.end_offset
+        or (end is None and slice_.harness != "pi")
+        or (end is not None and (end == 0 or info.st_size == 0))
         or (slice_.harness == "pi" and info.st_nlink != 1)
     ):
+        raise ValueError("registered transcript is not an exact closed local slice")
+    return path, info.st_size
+
+
+def _verify_slice(q: Queries, sid: str, slice_: Any, sources: list[Source]) -> None:
+    path, size = _exact_slice_file(slice_)
+    if slice_.end_offset is None:
         raise ValueError("registered transcript is not an exact closed local slice")
     if q.transcript_cleanup_overlap(
         segment_id=slice_.segment_id, activation_id=sid, start_offset=slice_.start_offset, end_offset=slice_.end_offset
@@ -302,25 +311,36 @@ def _process(
             continue
         sid = session.id
         try:
-            slices = q.native_transcript_slices(session_ids=json.dumps([sid])).fetchall()
-            if len(slices) > 1:
-                if not all(s.harness == "pi" and s.end_offset is not None for s in slices):
-                    raise ValueError("multiple registered slices are not all closed Pi slices")
-                # A handoff's SQLite and journal records cover both phases. The
-                # single-slice verifier is not a proof for those combined sources.
-                report.activations_retained[sid] = "multiple closed Pi slices; no verification across the handoff"
-                continue
-            paths, journal = _source_files(roots, sid)
+            paths = _activation_paths(roots, sid)
             owner_paths = paths | {args.instance_root / "driver" / sid}
+            slices = q.native_transcript_slices(session_ids=json.dumps([sid])).fetchall()
+            unclosed_pi = any(s.harness == "pi" and s.end_offset is None for s in slices)
+            if unclosed_pi or len(slices) > 1:
+                if reason := _resident(owner_paths, sid):
+                    raise ValueError(reason)
+                if not all(s.harness == "pi" for s in slices):
+                    raise ValueError("multiple registered slices are not all Pi slices")
+                for slice_ in slices:
+                    _exact_slice_file(slice_)
+                # Neither an unclosed slice nor a single phase of a handoff can
+                # prove the activation's SQLite and journal records redundant.
+                report.activations_retained[sid] = (
+                    "unclosed Pi slice; retained without verification"
+                    if unclosed_pi
+                    else "multiple closed Pi slices; no verification across the handoff"
+                )
+                continue
+            journal = _source_journal(paths, sid)
             database = _db_sources(q, sid)
             spam = q.transcript_cleanup_count_spam(session_id=sid).count
             has_lifecycle = any(_maybe(path / "lifecycle.jsonl") for path in paths)
-            if not (database.sources or journal is not None or slices or spam or database.native_receipt):
-                # A runner can write lifecycle.jsonl before Pi starts. Check for
-                # metadata-only transcript rows or a Pi log before treating it
-                # as an empty start. Never infer a slice from that Pi log.
-                if not has_lifecycle or not (database.has_transcript_rows or _has_pi_log(paths)):
-                    continue
+            # A runner can write lifecycle.jsonl before Pi starts. Check for
+            # metadata-only transcript rows or a Pi log before treating it
+            # as an empty start. Never infer a slice from that Pi log.
+            if not (database.sources or journal is not None or slices or spam or database.native_receipt) and (
+                not has_lifecycle or not (database.has_transcript_rows or _has_pi_log(paths))
+            ):
+                continue
             native_evidence = (
                 has_lifecycle or database.native_receipt or (journal is not None and journal.native_receipt)
             )
@@ -330,7 +350,7 @@ def _process(
             if (not slices or slices[0].harness == "legacy") and native_evidence:
                 raise ValueError("native Pi transcript evidence exists without a registered Pi slice")
             if slices:
-                _verify_slice(q, args, sid, slices[0], sources)
+                _verify_slice(q, sid, slices[0], sources)
                 report.pi_slices += slices[0].harness == "pi"
                 report.legacy_segments += slices[0].harness == "legacy"
             elif sources or journal or spam:
