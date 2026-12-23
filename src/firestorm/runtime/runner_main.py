@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from firestorm.plugins.agent import RUNNER_DEFAULT_SESSION_CLASS, admitted_session_classes
+from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.runtime.runner_host import IDLE_COMPACTION_SECONDS, MIN_COMPACTION_TOKENS, RunnerHost, run_host
 
 
@@ -29,6 +30,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pi-arg", action="append", default=[])
     parser.add_argument("--resume-pi-session-id", help="open the exact saved Pi transcript in --session-dir")
     parser.add_argument("--system-prompt-file", type=Path, help="activation-private UTF-8 system prompt addendum")
+    parser.add_argument("--phase-handoff-file", type=Path, help="activation-private JSON phase handoff specification")
     parser.add_argument("--request-parameters-json", default="{}")
     parser.add_argument("--budget-json", default="{}")
     parser.add_argument("--tool-timeouts-json", default="{}")
@@ -109,6 +111,7 @@ async def _run(args: argparse.Namespace) -> None:
         executable=args.executable,
         extra_args=extra_args,
         resume_pi_session_id=args.resume_pi_session_id,
+        phase_handoff=PhaseHandoff.from_json(args.phase_handoff_file.read_text()) if args.phase_handoff_file else None,
         request_parameters_json=args.request_parameters_json,
         budget_json=args.budget_json,
         tool_timeouts_json=args.tool_timeouts_json,

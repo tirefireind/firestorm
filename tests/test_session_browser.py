@@ -585,8 +585,9 @@ def test_native_conversation_pane_replaces_live_text_with_committed_message(brow
             artifact = client.get(requested)
             route.fulfill(status=artifact.status_code, headers=dict(artifact.headers), body=artifact.content)
         elif requested == f"/api/sessions/{sid}/events":
-            cursor = parse_qs(url.query)["native_after"][0]
-            catch_up.append(cursor)
+            query = parse_qs(url.query)
+            assert query["native_cursor"] == ["segment"]
+            catch_up.append(query["native_after"][0])
             if len(catch_up) > 2:
                 route.fulfill(status=409)
             else:
@@ -623,7 +624,9 @@ def test_native_conversation_pane_replaces_live_text_with_committed_message(brow
         expect(image).to_have_attribute("src", refs[1]["url"])
         expect(image).to_have_js_property("naturalWidth", 8)
         expect(page.locator("#live-state")).to_have_attribute("data-connected", "true", timeout=5000)
-        assert "native_after=1" in sockets[f"/ws/sessions/{sid}"].url
+        query = parse_qs(urlsplit(sockets[f"/ws/sessions/{sid}"].url).query)
+        assert query["native_cursor"] == ["segment"]
+        assert query["native_after"] == [prompt["seq"]]
         output = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
         if output:
             page.screenshot(path=Path(output) / "transcript-committed.png", animations="disabled")
@@ -666,5 +669,6 @@ def test_native_conversation_pane_replaces_live_text_with_committed_message(brow
         store.set_session_status(sid, "archived")
         page.evaluate("sessionPane.archive()")
         expect(page.get_by_text("Arrived while archiving.")).to_be_visible()
-        assert catch_up == ["2", "82"]
+        segment = prompt["seq"].rsplit(":", 1)[0]
+        assert catch_up == [f"{segment}:2", f"{segment}:82"]
         browser.close()

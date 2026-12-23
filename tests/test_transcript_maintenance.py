@@ -21,7 +21,7 @@ from firestorm.runtime.attachments import prompt_with_attachment_refs
 from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.runtime.runner_host import _pi_lifecycle
-from firestorm.session_transcript import history, native_mcp_page, native_point, native_slices
+from firestorm.session_transcript import history, native_forward, native_point, native_slices
 from firestorm.store import Store
 from firestorm.watch.commands import _fork_transcript
 from firestorm.watch.telemetry import _account, _tests
@@ -150,7 +150,7 @@ def test_export_and_purge_sqlite_and_archive_only_history(instance):
             slices = native_slices(store, [sid])
             entry, *tools = [
                 item
-                for item in native_mcp_page(slices[0], 0, 10)["items"]
+                for item in native_forward(slices[0], 0, limit=10, preview=False)["items"]
                 if item["type"] in {"message_end", "tool_execution_end"}
             ]
             point = native_point(slices, entry["seq"])
@@ -180,6 +180,74 @@ def test_cli_dry_run_defaults_to_no_writes(instance, monkeypatch, capsys):
     main()
     assert json.loads(capsys.readouterr().out)["mode"] == "dry-run"
     assert not (root / "dispatch.lock").exists()
+
+
+def test_instance_maintenance_retains_a_handoff_but_processes_an_ordinary_archive(instance):
+    root, archive = instance
+    state = root / "state.sqlite3"
+    handoff = EventJournal(archive / "handoff" / "events.jsonl", "handoff")
+    ordinary = EventJournal(archive / "ordinary" / "events.jsonl", "ordinary")
+
+    def write_pi(native_id, *texts):
+        path = handoff.path.with_name(f"time_{native_id}.jsonl")
+        lines = [{"type": "session", "id": native_id, "version": 3}]
+        lines += [
+            {"type": "message", "id": str(i), "message": _record(text)["message"]} for i, text in enumerate(texts)
+        ]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return path
+
+    store = Store(state, migrate=False)
+    with closing(store.db):
+        _register(store, "handoff")
+        _register(store, "ordinary")
+        # The legacy archive would be fully reclaimable if visited alone.
+        for event in (_record("ordinary body"), {"type": "runner_stopped"}):
+            store.append_runner_event("ordinary", ordinary.append(event))
+        planner = write_pi("plan-id", "planner body")
+        prefix = write_pi("exec-id", "planner body").stat().st_size
+        executor = write_pi("exec-id", "planner body", "executor body")
+        for event in (
+            {
+                "type": "runner_ready",
+                "transcript": {"path": str(planner), "native_session_id": "plan-id", "start_offset": 0},
+            },
+            {
+                "type": "phase_handoff_started",
+                "transcript_end_offset": planner.stat().st_size,
+                "native_session_id": "plan-id",
+            },
+            {
+                "type": "runner_ready",
+                "transcript": {"path": str(executor), "native_session_id": "exec-id", "start_offset": prefix},
+            },
+            {"type": "runner_stopped", "transcript_end_offset": executor.stat().st_size},
+        ):
+            store.append_runner_event("handoff", handoff.append(event))
+        store.append("handoff", "job", "message_end", _record("executor body"))
+        store.append("handoff", "job", "message_update", {"delta": "retain this too"})
+        assert len(native_slices(store, ["handoff"])) == 2
+        before = store.events("handoff", after=0)
+    for journal in (handoff, ordinary):
+        _mailbox_at(root, journal, journal.sequence, byte_offset=journal.path.stat().st_size)
+    files = {path: path.read_bytes() for path in (handoff.path, planner, executor)}
+
+    exported = run(_applied(instance, "export-legacy", "mixed-export.sqlite3"))
+    purged = run(_applied(instance, "purge-db", "mixed-purge.sqlite3", "--reclaim-journals"))
+    for report in (exported, purged):
+        assert report.archived_checked == 1
+        assert report.legacy_segments == 1
+        assert report.activations_retained.keys() == {"handoff"}
+        assert report.transcript_rows_to_slim == 1
+        assert not report.spam_rows_to_delete
+    assert purged.journals == [str(ordinary.path)]
+    assert not ordinary.path.exists()
+    assert {path: path.read_bytes() for path in files} == files
+    store = Store.open_read_only(state)
+    with closing(store.db):
+        assert store.events("handoff", after=0) == before
+        assert store.events("ordinary", after=0)[0]["message"] == {"role": "assistant"}
+        assert len(native_slices(store, ["handoff"])) == 2
 
 
 def test_shared_pi_log_is_verified_per_slice_not_reexported(instance):
@@ -280,7 +348,7 @@ def test_queue_updates_do_not_require_native_entries(instance, harness):
             assert not path.with_suffix(".idx").exists()
         else:
             slices = native_slices(store, [sid])
-            _, update = native_mcp_page(slices[0], 0, 10)["items"]
+            _, update = native_forward(slices[0], 0, limit=10, preview=False)["items"]
             replayed = native_point(slices, update["seq"])
             assert {key: replayed[key] for key in queue} == queue
     assert run(_args(instance, "purge-db")).spam_rows_to_delete == 0
@@ -679,7 +747,7 @@ def test_interrupted_update_is_exported_or_retained(instance, location):
         assert report.spam_rows_to_delete == (location == "sqlite")
         assert store.events(sid, after=0) == []
         slices = native_slices(store, [sid])
-        (record,) = native_mcp_page(slices[0], 0, 10)["items"]
+        (record,) = native_forward(slices[0], 0, limit=10, preview=False)["items"]
         assert native_point(slices, record["seq"])["assistantMessageEvent"] == draft["assistantMessageEvent"]
         if location == "archive":
             assert journal.path.exists() and str(journal.path) in report.journals_retained

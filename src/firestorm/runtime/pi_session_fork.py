@@ -6,9 +6,9 @@ import json
 import re
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
-
+from typing import BinaryIO
 
 _SUMMARY_ENTRIES = {"compaction", "branch_summary"}
 # Pi's provider adapter drops failed attempts, but can replay a truncated reply.
@@ -20,14 +20,27 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
-def _read_branch(source: Path) -> tuple[dict, list[dict]]:
+def _source_lines(stream: BinaryIO, end_offset: int | None) -> Iterator[bytes]:
+    if end_offset is None:
+        yield from stream
+        return
+    remaining = end_offset
+    while remaining:
+        line = stream.readline(remaining)
+        if not line.endswith(b"\n"):
+            raise ValueError("Pi fork boundary must be a committed JSONL offset")
+        remaining -= len(line)
+        yield line
+
+
+def _read_branch(source: Path, end_offset: int | None) -> tuple[dict, list[dict]]:
     header = None
     by_id: dict[str, dict] = {}
     leaf = None
     blank = False
     # Decode one line at a time, so even malformed UTF-8 has a useful line number.
     with source.open("rb") as stream:
-        for number, line in enumerate(stream, 1):
+        for number, line in enumerate(_source_lines(stream, end_offset), 1):
             if not line.strip():
                 blank = True
                 continue
@@ -267,6 +280,7 @@ def fork_pi_session(
     dest_jsonl: Path,
     *,
     cut_turn: int | None = None,
+    source_end_offset: int | None = None,
     rewrite_opening_user: str | None = None,
     canonical_cwd: str | None = None,
     redact_paths: tuple[tuple[str, str], ...] = (),
@@ -276,7 +290,8 @@ def fork_pi_session(
     Turns count assistant messages (including those that call tools) on the active
     branch, starting at one. Include all matching results for the selected turn;
     refuse an explicitly requested failed, truncated, interrupted or absent
-    turn. Without a cut, keep the last successful tool-complete turn. Honor
+    turn. Without a cut, keep the last successful tool-complete turn. An optional
+    committed source offset excludes any bytes appended beyond that fence. Honor
     retained omissions and Pi's provider replay rules when validating tool pairs;
     check opening visibility and reject
     replacement edits and opening rewrites that cross generated summaries.
@@ -287,7 +302,9 @@ def fork_pi_session(
         raise ValueError("Pi assistant turn must be a positive integer")
     if source_jsonl.resolve() == dest_jsonl.resolve():
         raise ValueError("Pi fork destination must differ from the source")
-    header, branch = _read_branch(source_jsonl)
+    if source_end_offset is not None and (type(source_end_offset) is not int or source_end_offset < 1):
+        raise ValueError("Pi fork boundary must be a positive committed JSONL offset")
+    header, branch = _read_branch(source_jsonl, source_end_offset)
     branch = _prefix(branch, cut_turn)
     context = _projected_entries(branch)
     if not context or context[-1] is not branch[-1]:

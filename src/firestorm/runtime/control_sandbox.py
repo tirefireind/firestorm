@@ -97,6 +97,9 @@ def _overlap(path: Path, other: Path) -> bool:
     return path.is_relative_to(other) or other.is_relative_to(path)
 
 
+PHASE_HANDOFF_EXTENSION = (Path(__file__).resolve().parents[3] / "pi/src/phase-handoff.ts").resolve()
+
+
 def prepare_control_sandbox(
     session_dir: Path,
     executable: str,
@@ -107,19 +110,23 @@ def prepare_control_sandbox(
     artifact_dir: Path | None = None,
     extension_path: Path | None = None,
     git_store_readonly: bool = False,
+    turn_fence: bool = False,
     local_only: bool = False,
     extra_readable: tuple[Path, ...] = (),
     ledger_home: Path | None = None,
     cache_root: Path | None = None,
     isolated_worktree: bool = False,
     canonical_workspace: bool = False,
+    readonly_workspace: bool = False,
     activation_cache_dir: Path | None = None,
 ) -> ControlSandbox:
     """Expose Pi, its session, and only the requested worktree access."""
     if canonical_workspace and (readable_worktree is None or writable_worktree or isolated_worktree or ledger_home):
         raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
-    if activation_cache_dir is not None and not canonical_workspace:
-        raise ValueError("activation cache override requires a canonical workspace")
+    if readonly_workspace and (writable_worktree is None or canonical_workspace or isolated_worktree):
+        raise ValueError("a same-path read-only workspace requires a source worktree")
+    if activation_cache_dir is not None and not (canonical_workspace or readonly_workspace):
+        raise ValueError("activation cache override requires a read-only workspace")
     if isolated_worktree and (
         extra_readable or git_store_readonly or ledger_home or cache_root or bazel_cache_dir or artifact_dir
     ):
@@ -214,6 +221,10 @@ def prepare_control_sandbox(
                     mounts.append((path, path, "--ro-bind"))
         if writable_worktree is None and not canonical_workspace:
             mounts.insert(0, (private_cwd, private_cwd, "--bind"))
+    if turn_fence:
+        if not PHASE_HANDOFF_EXTENSION.is_file():
+            raise RuntimeError("Pi's phase handoff extension is unavailable")
+        mounts.append((PHASE_HANDOFF_EXTENSION, PHASE_HANDOFF_EXTENSION, "--ro-bind"))
     if snapshot is not None:
         mounts.append((snapshot, destination, "--ro-bind"))
     if readable_worktree is not None:
@@ -252,8 +263,14 @@ def prepare_control_sandbox(
             if expected.is_symlink() or common != expected.resolve():
                 raise RuntimeError("a local-only fork must use its independent Git store")
         cwd = CANONICAL_WORKSPACE if canonical_workspace else build_worktree
-        mounts.append((build_worktree, cwd, "--ro-bind" if canonical_workspace else "--bind"))
-        if git_store_readonly or canonical_workspace:
+        mounts.append((build_worktree, cwd, "--ro-bind" if canonical_workspace or readonly_workspace else "--bind"))
+        if readonly_workspace:
+            private = _git_directory(build_worktree, "--absolute-git-dir")
+            for git_dir in dict.fromkeys((common, private)):
+                if build_worktree.is_relative_to(git_dir):
+                    raise ValueError("read-only workspace cannot be inside its Git storage")
+                mounts.append((git_dir, git_dir, "--ro-bind"))
+        elif git_store_readonly or canonical_workspace:
             private = _git_directory(build_worktree, "--absolute-git-dir")
             if _overlap(common, build_worktree) or private == common or not private.is_relative_to(common):
                 raise RuntimeError("a read-only Git store needs a linked worktree")
@@ -375,6 +392,14 @@ def prepare_control_sandbox(
         Path("/lib64"),
     }
     populated = covered - {Path("/tmp")}
+    if readonly_workspace:
+        assert build_worktree is not None
+        protected = (build_worktree, common, private)
+        if any(
+            kind == "--bind" and any(_overlap(source, path) or _overlap(target, path) for path in protected)
+            for source, target, kind in mounts
+        ) or any(_overlap(path, Path("/dev")) for path in protected):
+            raise ValueError("read-only workspace or Git storage overlaps a writable sandbox mount")
     if canonical_workspace:
         assert readable_worktree is not None
         # Reject aliases of the workspace and overlapping writable mounts of Git storage.
@@ -414,7 +439,7 @@ def prepare_control_sandbox(
         env.update(PI_CODING_AGENT_DIR=str(tank_config), FIRESTORM_TANK_CONTEXT=str(session_dir / ROOM_CONTEXT_FILE))
     if local_only or canonical_workspace:
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
-    if canonical_workspace:
+    if canonical_workspace or readonly_workspace:
         env["GIT_OPTIONAL_LOCKS"] = "0"
     if artifact_dir is not None:
         env["CL_SHOT_ARTIFACT_ROOT"] = str(artifact_dir)
@@ -432,15 +457,21 @@ def prepare_session_sandbox(
     bazel_cache_dir: Path | None = None,
     artifact_dir: Path | None = None,
     readable_paths: tuple[Path, ...] = (),
+    turn_fence: bool = False,
     extension_path: Path | None = None,
     ledger_home: Path | None = None,
     cache_root: Path | None = None,
     local_only: bool = False,
     canonical_workspace: bool = False,
+    readonly_workspace: bool = False,
     activation_cache_dir: Path | None = None,
 ) -> ControlSandbox:
     """Translate installed filesystem policy into the mounts for this session."""
     filesystem = profile.filesystem
+    if readonly_workspace and (canonical_workspace or filesystem not in {"source_read_only", "source_writable"}):
+        raise ValueError("a same-path read-only workspace requires a source worktree")
+    # Keep the normal profile's mount request unchanged when handoff is absent.
+    turn_mount = {"turn_fence": True} if turn_fence else {}
     if canonical_workspace:
         if filesystem != "source_read_only":
             raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
@@ -456,6 +487,7 @@ def prepare_session_sandbox(
             local_only=local_only,
             canonical_workspace=True,
             activation_cache_dir=activation_cache_dir,
+            **turn_mount,
         )
     if filesystem in {"room_read_only", "room_writable"}:
         return prepare_control_sandbox(
@@ -465,6 +497,7 @@ def prepare_session_sandbox(
             writable_worktree=worktree if filesystem == "room_writable" else None,
             extension_path=extension_path,
             isolated_worktree=True,
+            **turn_mount,
         )
     if filesystem == "host_read_only":
         return prepare_control_sandbox(
@@ -474,6 +507,7 @@ def prepare_session_sandbox(
             extension_path=extension_path,
             extra_readable=readable_paths,
             ledger_home=ledger_home,
+            **turn_mount,
         )
     if filesystem in {"source_read_only", "source_writable"}:
         # Both can build and test in the checkout. Only the writable policy can move Git refs.
@@ -489,6 +523,9 @@ def prepare_session_sandbox(
             extra_readable=readable_paths,
             ledger_home=ledger_home if filesystem == "source_writable" else None,
             cache_root=cache_root,
+            **({"readonly_workspace": True} if readonly_workspace else {}),
+            **({"activation_cache_dir": activation_cache_dir} if activation_cache_dir is not None else {}),
+            **turn_mount,
         )
     raise ValueError(f"unknown sandbox filesystem policy: {filesystem}")
 

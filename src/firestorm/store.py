@@ -1281,9 +1281,10 @@ class Store:
             session,
             through=through,
             anchor=event.get("native_anchor"),
+            native_session_id=event.get("native_session_id"),
             # A recovering host certifies the previous Pi has exited
             # before synthesizing its abandoned turn's settlement.
-            final=event["type"] == "runner_stopped"
+            final=event["type"] in {"runner_stopped", "phase_handoff_started"}
             or (event["type"] == "agent_settled" and event.get("source") == "runner_recovery"),
             root_id=root_id,
         )
@@ -1337,7 +1338,7 @@ class Store:
                 self._register_native_slice(
                     tx, session_id, event.get("transcript"), summaries=event.get("native_summaries") is True
                 )
-            elif event["type"] == "runner_stopped":
+            elif event["type"] in {"runner_stopped", "phase_handoff_started"}:
                 self._finish_native_slice(tx, session_id, event)
             # Run before settle/stop closes the attributed turn. The journal
             # sequence, byte checkpoint, and compact effects commit together.
@@ -1545,11 +1546,15 @@ class Store:
         anchor: object = None,
         final: bool = False,
         segment_id: str | None = None,
+        native_session_id: str | None = None,
     ) -> int | None:
         sid = session.id
         committed = None
         for cursor in tx.native_transcript_summary_cursors(activation_id=sid).fetchall():
-            if segment_id is not None and cursor.segment_id != segment_id:
+            # For a two-phase runner the byte fence is local to one Pi file.
+            if (segment_id is not None and cursor.segment_id != segment_id) or (
+                native_session_id is not None and cursor.native_session_id != native_session_id
+            ):
                 continue
             end = cursor.end_offset
             if end is not None and end < cursor.next_offset:

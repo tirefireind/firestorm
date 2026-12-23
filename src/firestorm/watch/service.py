@@ -58,6 +58,7 @@ from firestorm.plugins.registry import PLUGINS
 from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.activation import SessionFork, prepare_pi_fork
 from firestorm.runtime.control_sandbox import project_scratch_path
+from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.runtime.journal import runner_journal_path
 from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, driver_directory
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, settled_model_failure
@@ -1285,6 +1286,7 @@ class WatchService:
         now: datetime,
         resume: tuple[str, str] | None = None,
         fork_from_session: SessionFork | None = None,
+        phase_handoff: PhaseHandoff | None = None,
         canonical_workspace: bool = False,
         start_idle: bool = False,
         role: str | None = None,
@@ -1320,6 +1322,14 @@ class WatchService:
         coordination = _CoordinationContext(config, detached=bool(self.conversation))
         role = role or config.role
         profile = profile_for(role)
+        if phase_handoff is not None:
+            phase_handoff.validate_launch(
+                continuing=resume is not None or fork_from_session is not None,
+                start_idle=start_idle,
+                canonical_workspace=canonical_workspace,
+                unsandboxed=unsandboxed,
+                filesystem=profile.filesystem,
+            )
         # A different actor bundle can run with the same session permissions and lifecycle.
         if actor_binding is not None and actor_override is not None:
             raise ValueError("choose a bound actor or an actor override, not both")
@@ -1496,6 +1506,7 @@ class WatchService:
                 **({"worker_session_root": resume[0], "worker_pi_session_id": resume[1]} if resume else {}),
                 **({"prepared_fork_id": prepared_pi_id} if prepared_pi_id is not None else {}),
                 **({"fork_from_session": fork_from_session} if fork_from_session is not None else {}),
+                **({"phase_handoff": phase_handoff} if phase_handoff is not None else {}),
                 **({"canonical_workspace": True} if canonical_workspace else {}),
                 **({"start_idle": True} if start_idle else {}),
                 **({"compact_at_tokens": compact_at_tokens} if compact_at_tokens is not None else {}),

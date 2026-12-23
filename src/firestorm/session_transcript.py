@@ -7,6 +7,7 @@ unregistered legacy activations; neither cursor is a watermark for the other.
 from __future__ import annotations
 
 import json
+import re
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -134,7 +135,7 @@ def native_forward(slice_: NativeSlice, after: int, *, limit: int = PAGE_SIZE, p
             return {
                 "items": [item for row in rows if (item := _project(slice_, view, row, preview=preview)) is not None],
                 "after": cursor,
-                "more": cursor + 1 < view.entry_count,
+                "more": max(cursor + 1, view.start_seq) < view.entry_count,
                 "committed_offset": view.committed_bytes,
             }
     except FileNotFoundError:
@@ -158,7 +159,7 @@ def event_time(event: dict[str, Any]) -> datetime:
 
 def _native_history(
     slices: list[NativeSlice], before: str | None
-) -> tuple[list[tuple[str, dict[str, Any]]], str | None, dict[str, int]]:
+) -> tuple[list[tuple[str, dict[str, Any]]], str | None, dict[str, str]]:
     """Read one bounded reverse window, crossing activation boundaries without copying."""
     remaining = HISTORY_SIZE
     results = []
@@ -178,7 +179,9 @@ def _native_history(
                         next_before = prefix + str(view.entry_count)
                         break
                     continue
-                latest.setdefault(slice_.activation_id, max(0, view.entry_count - 1 if seq is None else seq - 1))
+                latest.setdefault(
+                    slice_.activation_id, slice_.key(max(0, view.entry_count - 1 if seq is None else seq - 1))
+                )
                 for row in reversed(rows):
                     if (item := _project(slice_, view, row)) is not None:
                         results.append((prefix + str(row.seq + 1), item))
@@ -289,51 +292,121 @@ def interleave(operations: list[dict[str, Any]], native: list[dict[str, Any]]) -
     return items
 
 
-def forward(store: Store, session_id: str, after: int, native_after: int | None) -> dict[str, Any]:
+def parse_native_after(raw: int | str) -> int | str:
+    """Accept a native row key or a legacy bare sequence; never compare rows across files."""
+    if isinstance(raw, str):
+        if re.fullmatch(r"[0-9]{1,19}", raw):
+            raw = int(raw)
+        elif (match := re.fullmatch(r"pi:[^:\s]{1,128}:([0-9]{1,19})", raw)) and int(match[1]) < 2**63:
+            return raw
+    if type(raw) is int and 0 <= raw < 2**63:
+        return raw
+    raise ValueError("invalid native transcript cursor")
+
+
+def _native_position(slices: list[NativeSlice], after: int | str) -> tuple[int, int]:
+    """Find the cursor in newest-first slices; zero starts in the oldest slice."""
+    after = parse_native_after(after)
+    if after == 0:
+        return len(slices) - 1, 0
+    if isinstance(after, int):
+        if len(slices) == 1:
+            return 0, after
+        raise ValueError("a multi-file transcript needs a segment-qualified cursor")
+    _, segment, row = after.split(":")
+    for index, slice_ in enumerate(slices):
+        if slice_.segment_id == segment:
+            return index, int(row)
+    raise ValueError("the native cursor does not belong to this session")
+
+
+def native_stream_page(
+    slices: list[NativeSlice],
+    after: int | str | None,
+    *,
+    limit: int = PAGE_SIZE,
+    preview: bool = True,
+) -> dict[str, Any]:
+    """Page a single activation's native slices in registration order, oldest first.
+
+    A page only advances to a successor after the cursor's slice is drained.
+    Its committed byte offset always belongs to the slice named in next_after.
+    """
+    if after is None:
+        # The latest window can straddle the handoff. Its forward position is
+        # still the newest slice, even if Pi hasn't written that file yet.
+        remaining, items, tail = limit, [], 0
+        for index, slice_ in enumerate(slices):
+            try:
+                with slice_.snapshot() as view:
+                    rows = [row for row in view.page(remaining) if row.seq != 0]  # File headers are not stream rows.
+                    if index == 0:
+                        tail = max(0, view.entry_count - 1)
+                    items.extend(
+                        item for row in reversed(rows) if (item := _project(slice_, view, row, preview=preview))
+                    )
+                    remaining -= len(rows)
+            except FileNotFoundError:
+                pass
+            if remaining == 0:
+                break
+        return {"items": items[::-1], "more": False, "next_after": slices[0].key(tail)}
+
+    index, row = _native_position(slices, after)
+    while True:
+        slice_ = slices[index]
+        page = native_forward(slice_, row, limit=limit, preview=preview)
+        successor = index > 0 and slice_.end_offset is not None
+        if not successor or page["more"] or page["after"] != row:
+            return {
+                "items": page["items"],
+                "committed_offset": page["committed_offset"],
+                "slice": slice_,
+                "next_after": slice_.key(page["after"]),
+                "more": page["more"] or successor,
+            }
+        # Inheritance may start partway through a forked file, or from zero
+        # after a fallback. The predecessor's numeric row means neither here.
+        index, row = index - 1, 0
+
+
+def forward(
+    store: Store,
+    session_id: str,
+    after: int,
+    native_after: int | str | None,
+    *,
+    live_packet: dict[str, Any] | None = None,
+    segmented: bool = False,
+) -> dict[str, Any]:
     slices = native_slices(store, [session_id]) if native_after is not None else []
     ops = store.console_events_after(session_id, after, limit=PAGE_SIZE + 1, native=bool(slices))
     items = ops[:PAGE_SIZE]
     more = len(ops) > PAGE_SIZE
     if not slices or native_after is None:
+        if isinstance(native_after, str):
+            raise ValueError("the native cursor does not belong to this session")
         return {"items": items, "has_more": more}
-    page = native_forward(slices[0], native_after)
-    return {
+    if segmented:
+        page = native_stream_page(slices, native_after)
+        slice_, cursor = page["slice"], page["next_after"]
+    else:
+        # A pane loaded before rollout still does arithmetic on this cursor.
+        # Do not change its type or interpret its row in a different file.
+        if len(slices) != 1 or not isinstance(native_after, int):
+            raise ValueError("segment cursors require native_cursor=segment")
+        slice_ = slices[0]
+        page = native_forward(slice_, native_after)
+        cursor = page["after"]
+    result = {
         "items": interleave(items, page["items"]),
         "has_more": more or page["more"],
-        "native_after": page["after"],
+        "native_after": cursor,
         "committed_offset": page["committed_offset"],
     }
-
-
-def native_mcp_page(slice_: NativeSlice, after: int | str | None, limit: int) -> dict[str, Any]:
-    if after is None:
-        try:
-            with slice_.snapshot() as view:
-                rows = view.page(limit)
-                return {
-                    "items": [item for row in rows if (item := _project(slice_, view, row, preview=False))],
-                    "after": rows[-1].seq if rows else 0,
-                    "more": False,
-                }
-        except FileNotFoundError:
-            return {"items": [], "after": 0, "more": False}
-    if after == 0:
-        return native_forward(slice_, 0, limit=limit, preview=False)
-    return native_forward(slice_, _mcp_slice_cursor(slice_, after), limit=limit, preview=False)
-
-
-def _mcp_slice_cursor(slice_: NativeSlice, after: int | str) -> int:
-    parts = str(after).split(":")
-    if (
-        len(parts) != 3
-        or parts[0] != "pi"
-        or parts[1] != slice_.segment_id
-        or not parts[2].isascii()
-        or not parts[2].isdigit()
-        or len(parts[2]) > 19
-    ):
-        raise ValueError("after must be a native cursor returned by this session (or 0 to start)")
-    return int(parts[2])
+    if live_packet is not None and not result["has_more"]:
+        result["live_frames"] = live_after_commit(live_packet, slice_, page["committed_offset"])
+    return result
 
 
 def legacy_mcp_page(
@@ -351,7 +424,7 @@ def legacy_mcp_page(
     with slice_.snapshot() as view:
         first, stop = max(1, view.start_seq), view.entry_count
         if isinstance(after, str):
-            seq = _mcp_slice_cursor(slice_, after)
+            _, seq = _native_position([slice_], after)
             entry = view.read(seq)
             if entry is None or seq < first:
                 raise ValueError("after is outside this legacy export")

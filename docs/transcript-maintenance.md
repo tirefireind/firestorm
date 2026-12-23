@@ -2,6 +2,8 @@
 
 Use the deployed release's `firestorm transcript export-legacy` and `firestorm transcript purge-db` on the instance host. These are maintenance commands, not part of service startup. They operate on **archived activations** only. Running, unknown, and hibernated activations are left intact; repeat after they archive. There is no force-delete option.
 
+An archive with multiple closed Pi slices (a phase handoff) is listed under `activations_retained`. Neither command verifies or purges its transcript rows or journal: a proof against one slice cannot cover the whole activation. The commands continue processing other archives.
+
 ## Prepare
 
 1. Finish any rolling upgrade. Use web, dispatch and maintenance binaries from this release or newer; in particular, old web binaries do not take the maintenance lock. Let web and dispatch replay to the end of old journals before the maintenance window. Do not stop active Pi/tmux runners just to reclaim archived journals.

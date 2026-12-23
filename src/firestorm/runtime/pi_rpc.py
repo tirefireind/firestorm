@@ -33,7 +33,7 @@ class CommandExpired(TimeoutError):
 
 
 class PiRpcProcess:
-    """One activation owns one Pi process; callers must keep reading its events."""
+    """One Pi child; callers must keep reading its events."""
 
     def __init__(self, process: asyncio.subprocess.Process, on_event: EventHandler) -> None:
         self.process = process
@@ -95,14 +95,24 @@ class PiRpcProcess:
         record = {"id": request_id, "type": kind, **fields}
         try:
             async with asyncio.timeout(timeout):
-                async with self._writer_lock:
-                    if expires_at is not None and time.time() >= expires_at:
-                        raise CommandExpired("message expired before Pi admission")
-                    self.process.stdin.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
-                    await self.process.stdin.drain()
+                await self._write(record, expires_at=expires_at)
                 return await future
         finally:
             self.pending.pop(request_id, None)
+
+    async def _write(self, record: dict[str, Any], *, expires_at: float | None = None) -> None:
+        async with self._writer_lock:
+            if expires_at is not None and time.time() >= expires_at:
+                raise CommandExpired("message expired before Pi admission")
+            self.process.stdin.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
+            await self.process.stdin.drain()
+
+    async def respond_to_confirmation(self, request_id: str, confirmed: bool) -> None:
+        # UI replies are notifications; Pi sends no RPC response to wait for.
+        await self._write({"type": "extension_ui_response", "id": request_id, "confirmed": confirmed})
+
+    async def drain_events(self, *, timeout: float) -> None:
+        await asyncio.wait((self._reader, self._stderr), timeout=timeout)
 
     async def send_owner_message(self, message: str, *, streaming: bool) -> dict[str, Any]:
         # Running agents receive an explicit steer; idle sessions get a prompt,

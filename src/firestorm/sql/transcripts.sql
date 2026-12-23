@@ -78,7 +78,8 @@ FROM activation_transcript_slice AS a
 INNER JOIN transcript_segment AS s ON a.segment_id = s.segment_id
 INNER JOIN agent_session AS r ON a.activation_id = r.id
 WHERE a.activation_id IN (SELECT value FROM json_each(:session_ids))
-ORDER BY r.started_at DESC, r.rowid DESC, a.start_offset DESC, s.segment_id DESC;
+-- Within one activation a new session's segment is registered after the prior one (including unforked fallbacks).
+ORDER BY r.started_at DESC, r.rowid DESC, s.rowid DESC;
 
 -- name: native-transcript-ready?
 SELECT body FROM event

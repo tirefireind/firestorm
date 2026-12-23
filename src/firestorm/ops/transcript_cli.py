@@ -56,6 +56,7 @@ class Report:
     journal_bytes_to_reclaim: int = 0
     journals: list[str] = field(default_factory=list)
     journals_retained: dict[str, str] = field(default_factory=dict)
+    activations_retained: dict[str, str] = field(default_factory=dict)
 
 
 def _maybe(path: Path) -> bool:
@@ -301,10 +302,17 @@ def _process(
             continue
         sid = session.id
         try:
+            slices = q.native_transcript_slices(session_ids=json.dumps([sid])).fetchall()
+            if len(slices) > 1:
+                if not all(s.harness == "pi" and s.end_offset is not None for s in slices):
+                    raise ValueError("multiple registered slices are not all closed Pi slices")
+                # A handoff's SQLite and journal records cover both phases. The
+                # single-slice verifier is not a proof for those combined sources.
+                report.activations_retained[sid] = "multiple closed Pi slices; no verification across the handoff"
+                continue
             paths, journal = _source_files(roots, sid)
             owner_paths = paths | {args.instance_root / "driver" / sid}
             database = _db_sources(q, sid)
-            slices = q.native_transcript_slices(session_ids=json.dumps([sid])).fetchall()
             spam = q.transcript_cleanup_count_spam(session_id=sid).count
             has_lifecycle = any(_maybe(path / "lifecycle.jsonl") for path in paths)
             if not (database.sources or journal is not None or slices or spam or database.native_receipt):
@@ -319,8 +327,6 @@ def _process(
             if reason := _resident(owner_paths, sid):
                 raise ValueError(reason)
             sources = merge_sources(database.sources, journal)
-            if len(slices) > 1:
-                raise ValueError("more than one registered slice for the activation")
             if (not slices or slices[0].harness == "legacy") and native_evidence:
                 raise ValueError("native Pi transcript evidence exists without a registered Pi slice")
             if slices:

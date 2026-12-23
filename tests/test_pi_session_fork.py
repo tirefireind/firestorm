@@ -58,6 +58,18 @@ def test_exact_turn_includes_all_matching_results(tmp_path, cut, entries):
     assert source.read_bytes() == before
 
 
+def test_fork_reads_only_the_certified_tool_complete_prefix(tmp_path):
+    source, dest = tmp_path / "source", tmp_path / "dest"
+    prefix = b"".join((json.dumps(entry) + "\n").encode() for entry in (HEADER, OPENING, CALLS, *RESULTS))
+    source.write_bytes(prefix + b"late bytes after the fence\n")
+    fork_pi_session(source, dest, source_end_offset=len(prefix))
+    assert read_transcript(dest)[1:] == [OPENING, CALLS, *RESULTS]
+    for offset in (len(prefix) - 1, len(source.read_bytes()) + 1):
+        with pytest.raises(ValueError, match="committed JSONL offset|invalid Pi JSON"):
+            fork_pi_session(source, dest, source_end_offset=offset)
+    assert read_transcript(dest)[1:] == [OPENING, CALLS, *RESULTS]
+
+
 def test_fork_uses_the_active_branch_and_rewrites_only_payloads(tmp_path):
     source, first, second = (tmp_path / name for name in ("source", "first", "second"))
     discarded = message("other", "u", "assistant", [{"type": "text", "text": "unrelated branch"}])

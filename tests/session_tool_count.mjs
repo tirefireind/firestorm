@@ -103,8 +103,8 @@ const composer = get('composer');
 const tray = get('attachment-tray');
 composer.append(tray, get('reply'));
 mode.value = html.match(/data-mode="([^"]+)" aria-pressed="true"/)[1];
-let receive;
-const liveFeed = (url, callbacks) => { if (typeof url === 'function') receive = callbacks.message; };
+let receive, feedPath;
+const liveFeed = (url, callbacks) => { if (typeof url === 'function') { feedPath = url; receive = callbacks.message; } };
 const document = {
   createElement: tag => new Element(tag),
   createTextNode: value => Object.assign(new Element(), {textContent: value}),
@@ -903,7 +903,7 @@ assert.equal(shownText(goodRow.querySelector('.call-command')), '$ ls projects',
 
 // A native session's running call: Pi commits the message that asked for it only as its turn ends, so a long command's
 // row takes what it runs from the runner's live frame for the call, rather than waiting minutes on the commit.
-receive({type: 'transcript_cursor', native_after: 0, committed_offset: 0});
+receive({type: 'transcript_cursor', native_after: 'pi:planner:0', committed_offset: 0});
 send({type: 'tool_execution_start', toolCallId: 'long-native', toolName: 'bash'});
 const [nativeFold, nativeStop] = liveRows().find(row => row.dataset.toolCallId === 'long-native').children;
 nativeFold.open = true;
@@ -913,3 +913,17 @@ const running = {command: 'bazel test //projects/firestorm/...'};
 receive({type: 'live_transcript', frames: [{key: 'call:long-native', base_committed_offset: 0, text: JSON.stringify(running, null, 2)}]});
 assert.equal(commandOf(nativeFold), '$ bazel test //projects/firestorm/...', 'what it runs, before the commit');
 assert.equal(nativeStop.textContent, '×');
+
+// The next child can start from row 1 of an unrelated transcript. A lower
+// row within that file is accepted once, and its full key drives reconnect.
+const plannerReply = {type: 'message_end', seq: 'pi:planner:12', message: {role: 'assistant', content: 'Planner output.'}};
+const executorReply = {type: 'message_end', seq: 'pi:executor:1', message: {role: 'assistant', content: 'Executor output.'}};
+const assistants = () => log.children.filter(el => el.classList.contains('msg-assistant')).length;
+const beforeHandoff = assistants();
+receive(plannerReply);
+receive({type: 'transcript_cursor', native_after: 'pi:planner:14', committed_offset: 4000});
+receive(executorReply);
+receive({type: 'transcript_cursor', native_after: 'pi:planner:14', committed_offset: 4000}); // an overlapping fetch
+receive(executorReply);
+assert.equal(assistants(), beforeHandoff + 2, 'show the lower executor row without replaying it');
+assert.equal(new URL(feedPath(), 'https://firestorm.test').searchParams.get('native_after'), executorReply.seq);
