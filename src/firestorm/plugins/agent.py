@@ -51,6 +51,8 @@ def _load_host_policy() -> dict[str, Any]:
 _HOST = _load_host_policy()
 AUDIT_REPORT_GRANT = _HOST["audit_report_grant"]
 DELEGATED_ANSWER_NAMESPACE = _HOST["consultation_author"]["namespace"]
+#: What policy calls a session that acts on every storm.
+CROSS_STORM_LABEL: str = _HOST["consultation_author"]["label"]
 SCHEDULER_RECOVERY_COMPUTE_FLOOR: int = _HOST["scheduler_recovery_compute_floor"]
 if type(SCHEDULER_RECOVERY_COMPUTE_FLOOR) is not int or SCHEDULER_RECOVERY_COMPUTE_FLOOR < 1:
     raise ValueError("installed scheduler charge policy needs a positive recovery compute floor")
@@ -160,7 +162,7 @@ def delegated_answer_job(principal: str) -> str | None:
 
 def delegated_answer_attribution(principal: str) -> str | None:
     job_id = delegated_answer_job(principal)
-    return f"{_HOST['consultation_author']['label']} ({job_id})" if job_id else None
+    return f"{CROSS_STORM_LABEL} ({job_id})" if job_id else None
 
 
 def admitted_session_classes(surface: str) -> tuple[str, ...]:

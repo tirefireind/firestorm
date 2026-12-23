@@ -1,4 +1,4 @@
-# Console Sessions & Fish Tanks
+# Console Sessions & Rooms
 
 The web console organizes work by registered project checkout: `/` (cross-project composer), `/projects` (checkout mounts), `/projects/{owner}/{repo}` (project home), `/conversations/{id}` (direct chat), `/jobs/{id}` (storm board, `/effectiveness`, `/workflow`), `/events`, `/scoreboard`, and `/instance`.
 
@@ -48,9 +48,9 @@ Use `/help` inside a running session to inspect the commands, skills, and templa
 - `/model [provider/model [effort]]` — inspects or switches an idle session's model and thinking effort. Verified selections persist as the launch override for that conversation or prime head (never mutating a storm's head from an individual worker).
 - `/compact` — asks idle Pi to compact context without starting a chat turn. Firestorm deliberately omits `/clear` (`new_session`) because changing Pi's session ID breaks resume tracking; start a new conversation instead.
 
-## Experimental fish tanks
+## Experimental rooms
 
-Open **Fish tanks** in the sidebar to run a shared-floor room with 2–5 named participants:
+Open **Rooms** in the sidebar to run a shared-floor chat with 2–5 named participants:
 
 - All participants share one room checkout of the mounted project's trusted branch (never linked to the host Git store; read-only by default; read-write mode allows file edits only — no shell commands, network, forge credentials, or storm controls).
 - A director prompt grants the floor to `@mentioned` names (case-insensitive) or the full roster if none are mentioned; unknown names are rejected.

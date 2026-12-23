@@ -1,20 +1,20 @@
 {% extends "shell.html" %}
-{% block title %}Fish tanks · Firestorm{% endblock %}
-{% block heading %}Fish tanks{% endblock %}
+{% block title %}Rooms · Firestorm{% endblock %}
+{% block heading %}Rooms{% endblock %}
 {% block main %}
 <section class="tank-page">
-  <header><p class="tank-eyebrow">Experimental · Opt-in rooms</p><h1>Fish tanks</h1>
+  <header><p class="tank-eyebrow">Experimental · Opt-in rooms</p><h1>Rooms</h1>
   <p>Put 2–5 agents in one checkout. They take turns in a shared chat and wait for you between bounded exchanges. Read-write rooms allow file edits, not shell commands.</p></header>
   <div class="tank-index">
     <section class="tank-panel"><h2>Your rooms</h2>
       <ul class="tank-list">
         {% for tank in tanks %}
         <li><a href="/tanks/{{ tank.id }}">{{ tank.title }}</a><span>{{ tank.project }} · {{ 'Read-only' if tank.read_only else 'Read-write' }} · {{ tank.state }}</span></li>
-        {% else %}<li>No fish tanks yet.</li>{% endfor %}
+        {% else %}<li>No rooms yet.</li>{% endfor %}
       </ul>
     </section>
     <form class="tank-panel tank-form" id="new-tank">
-      <h2>Start a fish tank</h2>
+      <h2>Start a room</h2>
       <label>Room name <input name="title" required maxlength="120" placeholder="Design review"></label>
       <label>Project <select name="project" required>
         <option value="">Choose a mounted project</option>
@@ -26,13 +26,13 @@
         <label>Rounds per prompt <input name="rounds" type="number" min="1" max="10" value="2" required></label>
       </div>
       <div id="fish-fields" class="tank-form"></div>
-      <div class="tank-actions"><button type="button" id="add-fish">+ Add fish</button><button type="submit" id="create-tank" disabled>Create tank</button></div>
+      <div class="tank-actions"><button type="button" id="add-fish">+ Add agent</button><button type="submit" id="create-tank" disabled>Create room</button></div>
       <p id="tank-error" class="tank-error" role="status"></p>
     </form>
   </div>
 </section>
 <template id="fish-fields-template">
-  <fieldset class="tank-fish-fields"><legend>Fish</legend>
+  <fieldset class="tank-fish-fields"><legend>Agent</legend>
     <div class="tank-form-row">
       <label>Name <input name="name" required pattern="[a-zA-Z][a-zA-Z0-9_\-]{0,23}" maxlength="24" placeholder="Scout"></label>
       <label>Model <select name="model" required></select></label>

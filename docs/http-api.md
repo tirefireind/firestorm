@@ -41,6 +41,22 @@ See [Pull Request Events](pr-events.md) for payload contracts and `/api/watch-br
 - **`pending_questions` ("Waiting on you"):** Unanswered owner consultations with links and ages measured from each question's first notification. Reading a notification does not answer it.
 - **`open` / `open_groups` ("Open pull requests"):** Dispatch workflow rows based on local records (not live Forgejo mergeability). The legacy `turn` value `"you"` maps to **Director turn** in the UI.
 
+## Public pages (`/public/`)
+
+Everything a public page needs is under `/public/`, so one prefix can be allowed through without a session. Each response is built field by field from an allowlist in `public_board.py` or `fishtank.py`; a field added to the console later stays private until it is added there.
+
+| Route | What it shows |
+| --- | --- |
+| `/public/scoreboard` | The scoreboard's counts and timings, pull request numbers by turn, and tokens by model. |
+| `/public/fishtank` | The floor: every storm's workflow, the agents at work on it, and four hours to replay. |
+| `/public/fishtank.json` | The feed behind the fish tank, read at most once every two seconds however many ask. |
+
+- **Published:** storm IDs, pull request and task numbers, timings, whose turn, review verdicts, model names, role names, and what sort of work a running agent is doing (`read`, `search`, `edit`, `test`, `build`, `send`, `shell`).
+- **Kept for replay:** a pull request reviewed in the last four hours stays in the feed after it closes, marked with when it left. Live, it is not counted as open.
+- **Not published:** titles, repository names, forge links, session IDs, commands, tool names, reasons, errors, owner questions, and money.
+
+The deployed proxy serves `/public/` to anyone, read-only and with every identity header and cookie removed. Anything the console serves under that prefix is open to the world.
+
 ## Continuing a local Pi session (`import-session`)
 
 Upload a local Pi `.jsonl` transcript (copies transcript only — not local checkout, credentials, or Pi config; starts no model turn until woken):

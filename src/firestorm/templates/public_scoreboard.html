@@ -1,0 +1,82 @@
+{% import "scoreboard_parts.html" as parts %}
+<!doctype html>
+<html lang="en" data-tfi-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Scoreboard · Firestorm</title>
+<link rel="icon" type="image/svg+xml" href="/public/app/favicon.svg">
+<link rel="stylesheet" href="/public/livery/tfi.css?v={{ livery_css_version }}">
+{{ parts.style() }}
+</head>
+<body>
+<header class="masthead">
+  <a class="masthead-brand" href="/public/scoreboard" aria-current="page"><img src="/public/app/favicon.svg" alt=""> Firestorm</a>
+  <nav class="masthead-nav" aria-label="Pages"><a href="/public/fishtank">Fish tank</a></nav>
+</header>
+{%- macro facts(row, waited) -%}
+<span class="row-facts">
+  {%- if row.storm %}<span>{{ row.storm }}</span>{% endif %}
+  {%- if waited %}<span>open {{ waited }}</span>{% endif %}
+  {%- if row.rounds %}<span>{{ row.rounds }} review{{ "" if row.rounds == 1 else "s" }}</span>{% endif -%}
+</span>
+{%- endmacro %}
+<main class="scoreboard">
+  <h1 class="visually-hidden">Scoreboard</h1>
+  <div class="scoreboard-head">
+    <nav class="tfi-window" aria-label="Window">
+      {%- for w in board.windows %}<a href="?window={{ w }}"{% if w == board.window %} aria-current="page"{% endif %}>{{ w }}</a>{% endfor -%}
+    </nav>
+    <p class="muted">{{ board.storms|join(", ") or "No storm is reviewing pull requests" }}{% if board.last_landed %} · last landed {{ board.last_landed }}{% endif %}</p>
+  </div>
+
+  <h2 class="tfi-tally-caption">Now</h2>
+  {{ parts.tiles(board.live) }}
+
+  <h2 class="tfi-tally-caption">Last {{ parts.window_names[board.window] }}</h2>
+  {{ parts.tiles(board.windowed) }}
+
+  <section aria-labelledby="model-traffic-title">
+    <h2 id="model-traffic-title">Model token traffic</h2>
+    {{ parts.traffic(board) }}
+  </section>
+
+  <h2>Open pull requests</h2>
+  {% for group in board.open_groups %}
+  <details class="scoreboard-group"><summary>{{ group.label }} · {{ group.rows|length }}</summary>
+  <ul class="tfi-rows">
+    {% for row in group.rows %}
+    <li><div class="row">
+      <span class="row-title">#{{ row.pr }}</span>
+      {% if row.waited %}<span class="row-figure">{{ row.waited }}</span>{% endif %}
+      {{ facts(row, "") }}
+    </div></li>
+    {% endfor %}
+  </ul>
+  </details>
+  {% else %}<p class="muted">No pull requests are open.</p>{% endfor %}
+
+  <h2>Landed</h2>
+  {%- macro landed_rows(rows) %}
+  <ul class="tfi-rows">
+    {% for row in rows %}
+    <li><div class="row">
+      <span class="row-title">#{{ row.pr }}</span>
+      <span class="row-figure">{{ row.when }}</span>
+      {{ facts(row, row.open_for) }}
+    </div></li>
+    {% endfor %}
+  </ul>
+  {%- endmacro %}
+  {% if board.landed %}
+  {{ landed_rows(board.landed[:8]) }}
+  {% if board.landed|length > 8 %}
+  <details class="scoreboard-group"><summary>{{ board.landed|length - 8 }} more</summary>
+  {{ landed_rows(board.landed[8:]) }}
+  </details>
+  {% endif %}
+  {% else %}<p class="muted">Nothing landed in the last {{ parts.window_names[board.window] }}.</p>{% endif %}
+</main>
+</body>
+</html>

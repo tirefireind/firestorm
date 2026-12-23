@@ -45,7 +45,7 @@ Start at the **[Documentation Index](docs/index.md)**, or jump straight to a top
 | Writing and applying `Stormfile`s | [`docs/stormfile-guide.md`](docs/stormfile-guide.md) · [`storms/README.md`](storms/README.md) |
 | Starlark rules, constructors & state machines | [`docs/rule-api.md`](docs/rule-api.md) |
 | Standing watches, holds & protected landing | [`docs/watches.md`](docs/watches.md) · [`docs/review-workflows.md`](docs/review-workflows.md) |
-| Interactive chat, hibernation & fish tanks | [`docs/console-sessions.md`](docs/console-sessions.md) |
+| Interactive chat, hibernation & rooms | [`docs/console-sessions.md`](docs/console-sessions.md) |
 | Pi tools, MCP servers & HTTP JSON API | [`docs/agent-tools.md`](docs/agent-tools.md) · [`docs/http-api.md`](docs/http-api.md) |
 | Deployment, online restarts & operations | [`docs/operator-guide.md`](docs/operator-guide.md) · [`docs/isolation.md`](docs/isolation.md) |
 | Testing Starlark policies & `$0` replay | [`starlark/testing/README.md`](starlark/testing/README.md) · [`docs/replay-and-forks.md`](docs/replay-and-forks.md) |

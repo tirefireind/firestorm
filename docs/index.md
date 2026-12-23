@@ -19,9 +19,9 @@ Use this index as the entrypoint to Firestorm's documentation. Each page covers 
 
 ## Console, Agents & Control-Plane Interfaces
 
-- **[Console Sessions & Fish Tanks](console-sessions.md)** — Detached chat conversations, idle hibernation, workspace retention, live slash commands, and multi-participant fish tanks.
+- **[Console Sessions & Rooms](console-sessions.md)** — Detached chat conversations, idle hibernation, workspace retention, live slash commands, and multi-participant rooms.
 - **[Agent Tools & MCP Surfaces](agent-tools.md)** — In-session Pi extension tools, `firestorm_supervise` actions, Director/Apex MCP (`firestorm-mcp`), and Lookout MCP (`/mcp`).
-- **[HTTP API, Events, Scoreboard & Finding Eval](http-api.md)** — Console & bridge HTTP routes, `/api/events` inspector, `/api/scoreboard`, session import, repeat-finding oscillation detection, and offline finding quality evaluation.
+- **[HTTP API, Events, Scoreboard & Finding Eval](http-api.md)** — Console & bridge HTTP routes, `/api/events` inspector, `/api/scoreboard`, the public pages, session import, repeat-finding oscillation detection, and offline finding quality evaluation.
 - **[Pull Request Event Feed & Watch Briefings](pr-events.md)** — Structured `/api/events` payload contracts and `/api/watch-briefings` notification modes.
 
 ## Operations, Isolation & Subsystems
