@@ -170,6 +170,7 @@ def apply(
     review_settings: str = "",
     panel: bool = False,
     task_merge: str | None = None,
+    mend_merge: str | None = None,
     landing_source: str | None = None,
     finisher: str | None = None,
     task_strategy: str | None = None,
@@ -191,6 +192,9 @@ def apply(
         review_settings += '\n    decisions = {"landing": storm.machine_ref(":_landing.star", "ktf_landing")},'
     if task_merge is not None:
         text = stormfile.read_text().replace('merge = "auto",', f'merge = "{task_merge}",')
+        stormfile.write_text(text)
+    if mend_merge is not None:
+        text = stormfile.read_text().replace('merge = "director",', f'merge = "{mend_merge}",')
         stormfile.write_text(text)
     if review_settings:
         text = stormfile.read_text().replace('    name = "cl-review",', '    name = "cl-review",\n' + review_settings)
@@ -408,7 +412,7 @@ PROJECT = "contact-light/source"
 
 def _merge_watch(
     tmp_path: Path, *, dry_run: bool = False, auto_rebase: bool = False, panel: bool = False,
-    task_merge: str | None = None, landing_source: str | None = None,
+    task_merge: str | None = None, mend_merge: str | None = None, landing_source: str | None = None,
 ) -> tuple[Rig, WatchService]:
     rig = Rig(tmp_path)
     rebase = f'\n    auto_rebase_bases = ["{INTEGRATION}"],' if auto_rebase else ""
@@ -418,6 +422,7 @@ def _merge_watch(
         review_settings=f'    auto_merge_bases = ["{INTEGRATION}"],\n    dry_run = {dry_run},' + rebase,
         panel=panel,
         task_merge=task_merge,
+        mend_merge=mend_merge,
         landing_source=landing_source,
     )
     if panel:

@@ -28,6 +28,7 @@ from firestorm.plugins.forgejo import (
 from firestorm.plugins.git import ReviewCheckout
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
+from firestorm.watch import landing as landing_mod
 from firestorm.watch.config import LANDING_TOKEN_ENV, resolve_credential
 from firestorm.watch.landing import GRANT_ENV, LandingGrant, ProtectedLanding, _retire_targets, _stack_parents
 from firestorm.watch.review_continuation import CONTINUATION, VERDICTS, MergeOutcome
@@ -1378,6 +1379,171 @@ def test_landing_without_acknowledged_merge_never_retires_prs(tmp_path, monkeypa
     assert landing_outcome(tmp_path, watch, pr) == [expected]
     assert merger.pulls[target.number] == target
     assert not merger.comments
+
+
+STANDING_LANDING = """
+load("@firestorm//defs:landing.star", "Landing", "landing_blocker", "squash_request")
+
+def campaign(pr):
+    if pr.delivery != "review-watch" or not pr.head_ref.startswith("arrdem/"):
+        return step.done(turn = "director", action = "director", reason = "Not delegated")
+    if not pr.detailed:
+        return step.classical(turn = "landing", action = "observe", reason = "Read live facts")
+    return readiness
+
+def readiness(pr):
+    reason = landing_blocker(pr, ["Bazel Test / Test (pull_request)"])
+    if reason != None:
+        return step.wait(turn = "landing", action = "wait", reason = reason)
+    return step.classical(turn = "landing", action = "squash", landing = squash_request(pr), reason = "Ready")
+
+ktf_landing = storm.machine(name = "ktf_landing", entry = campaign, args = [Landing], decision = True)
+"""
+
+
+def _standing_mend_setup(
+    tmp_path,
+    *,
+    owner="cl-mend",
+    head_ref="arrdem/flake-42-fix",
+    mend_merge="review-watch",
+    grant_owner="*",
+    policy="standing",
+    register_owner=True,
+):
+    sources = {
+        "example": EXAMPLE.read_text(),
+        "standing": STANDING_LANDING,
+        "affirmative": AFFIRMATIVE,
+        "default": None,
+    }
+    rig, watch = _merge_watch(
+        tmp_path,
+        auto_rebase=True,
+        task_merge="review-watch",
+        mend_merge=mend_merge,
+        landing_source=sources[policy],
+    )
+    reviewer = rig.forgejo
+    read_ci = reviewer.ci
+
+    def ci(head):
+        state, rows = read_ci(head)
+        return state, [dict(row, context=CHECK) if row["context"] == "test" else row for row in rows]
+
+    reviewer.ci = ci
+    merger = FakeForgejo([])
+    merger.login = RULE["landing_login"]
+    merger.pulls = reviewer.pulls
+    rule = RULE | {"owner": grant_owner, "head_prefixes": ["arrdem/flake-", "arrdem/isolated-"]}
+    watch.environ[GRANT_ENV] = json.dumps(rule)
+    watch.environ[LANDING_TOKEN_ENV] = "landing-only"
+    clients = {watch.environ["FIRESTORM_REVIEWER_TOKEN"]: reviewer, watch.environ[LANDING_TOKEN_ENV]: merger}
+    watch.forge = lambda _config, token: clients[token]
+    pr = _merge_pull(42, base_ref="trunk", head_ref=head_ref)
+    reviewer.branches[pr.head_ref] = pr.head_sha
+    reviewer.branches[pr.base_ref] = pr.base_sha
+    if register_owner:
+        rig.web.register_pr_ownership(RULE["repo"], pr, owner)
+    reviewer.pulls[pr.number] = pr
+    approve(reviewer, pr)
+    return rig, watch, pr, merger
+
+
+@pytest.mark.parametrize(
+    "owner,head_ref,grant_owner",
+    [
+        ("cl-mend", "arrdem/flake-42-fix", "*"),
+        ("cl-mend", "arrdem/flake-42-fix", "cl-mend"),
+        ("cl-isolated", "arrdem/isolated-42-fix", "*"),
+    ],
+)
+def test_standing_mend_delegates_protected_landing_to_review_watch(tmp_path, owner, head_ref, grant_owner):
+    rig, watch, pr, merger = _standing_mend_setup(
+        tmp_path, owner=owner, head_ref=head_ref, mend_merge="review-watch", grant_owner=grant_owner
+    )
+    sweep(rig, watch)
+    trace = traces(watch, pr, phase="settled")
+    assert trace["facts"]["owner"] == owner
+    assert trace["facts"]["delivery"] == "review-watch"
+    assert trace["facts"]["owner_policy"] == watch.bound.manifest_id
+    assert trace["outcome"]["action"] == "squash"
+    assert merger.merged == [(pr.number, pr.head_sha)]
+
+
+@pytest.mark.parametrize("mode", ["director", "auto"])
+def test_standing_mend_non_delegated_merge_mode_cannot_auto_land(tmp_path, mode):
+    rig, watch, pr, merger = _standing_mend_setup(tmp_path, mend_merge=mode, policy="affirmative")
+    sweep(rig, watch)
+    trace = traces(watch, pr, phase="settled")
+    assert trace["facts"]["delivery"] == mode
+    assert not merger.merged
+
+
+def test_standing_mend_held_job_revokes_delegation(tmp_path):
+    rig, watch, pr, merger = _standing_mend_setup(tmp_path, mend_merge="review-watch", policy="affirmative")
+    rig.web.set_job_state("cl-mend", "paused")
+    sweep(rig, watch)
+    trace = traces(watch, pr, phase="settled")
+    assert trace["facts"]["delivery"] == "director"
+    assert not merger.merged
+
+
+def test_standing_mend_manifest_mismatch_revokes_delegation(tmp_path, monkeypatch):
+    rig, watch, pr, merger = _standing_mend_setup(tmp_path, mend_merge="review-watch", policy="affirmative")
+    real = landing_mod.standing_target_for_job
+
+    def stale_manifest(instance, job_id, job, **kw):
+        direct = real(instance, job_id, job, **kw)
+        if direct is None:
+            return None
+        applied, found = direct
+        return applied, replace(found, manifest_id="sha256:stale-manifest")
+
+    monkeypatch.setattr(landing_mod, "standing_target_for_job", stale_manifest)
+    sweep(rig, watch)
+    trace = traces(watch, pr, phase="settled")
+    assert trace["facts"]["delivery"] == "director"
+    assert trace["facts"]["owner_policy"] == "sha256:stale-manifest"
+    assert not merger.merged
+
+
+def test_standing_mend_review_ref_mismatch_revokes_delegation(tmp_path, monkeypatch):
+    rig, watch, pr, merger = _standing_mend_setup(tmp_path, mend_merge="review-watch", policy="affirmative")
+    real = landing_mod.standing_target_for_job
+
+    def other_reviewer(instance, job_id, job, **kw):
+        direct = real(instance, job_id, job, **kw)
+        if direct is None:
+            return None
+        applied, found = direct
+        target = dict(found.target, attr={**found.target["attr"], "review_ref": {"ref": "other-review"}})
+        return applied, replace(found, target=target)
+
+    monkeypatch.setattr(landing_mod, "standing_target_for_job", other_reviewer)
+    sweep(rig, watch)
+    trace = traces(watch, pr, phase="settled")
+    assert trace["facts"]["delivery"] == "director"
+    assert not merger.merged
+
+
+def test_untriggered_mend_minion_cannot_delegate_as_standing_owner(tmp_path):
+    rig, watch, pr, merger = _standing_mend_setup(
+        tmp_path,
+        owner="cl-tasks",
+        head_ref="arrdem/flake-42-fix",
+        mend_merge="review-watch",
+        policy="affirmative",
+        register_owner=False,
+    )
+    rig.web.register_bundle_job(
+        "cl-tasks", "Tasks", f"midden:{PROJECT}", project=PROJECT, forge="https://git.tirefireind.us"
+    )
+    rig.web.register_pr_ownership(RULE["repo"], pr, "cl-tasks")
+    sweep(rig, watch)
+    trace = traces(watch, pr, phase="settled")
+    assert trace["facts"]["delivery"] == "director"
+    assert not merger.merged
 
 
 def test_squash_wire_request_pins_head_and_leaves_branch(monkeypatch):
