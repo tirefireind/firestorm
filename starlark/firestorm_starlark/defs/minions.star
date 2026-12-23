@@ -184,6 +184,8 @@ mend_minion = storm.rule(
         "repo": attr.repo(default = None),
         "mender": attr.actor_bundle(mandatory = True),
         "finisher": attr.actor_bundle(default = None),
+        "planner": attr.actor_bundle(default = None),
+        "strategy": attr.string(values = ["heavy", "prewalk_light", "plan_light"], default = "heavy"),
         "identity": attr.identity(mandatory = True),
         "review_ref": attr.ref(rule = "review_minion", mandatory = True),
         "rebase_ref": attr.ref(rule = "rebase_minion", default = None),
@@ -202,8 +204,13 @@ mend_minion = storm.rule(
         # Omit to inherit the supervisor's merge mode.
         "merge": attr.string(values = ["auto", "director", "review-watch"], default = None),
     },
-    inputs = {"mender": _MEND_INPUTS, "finisher": _MEND_INPUTS},
-    roles = {"mender": ["mender"], "finisher": ["finisher"], "resolver": ["rebase_ref", "resolver"]},
+    inputs = {"mender": _MEND_INPUTS, "finisher": _MEND_INPUTS, "planner": _MEND_INPUTS},
+    roles = {
+        "mender": ["mender"],
+        "finisher": ["finisher"],
+        "planner": ["planner"],
+        "resolver": ["rebase_ref", "resolver"],
+    },
     decisions = {
         "turn": storm.graph_ref("@firestorm//defs:mend_turn.star", "mend_turn"),
         "follow": storm.graph_ref("@firestorm//defs:supervision.star", "follow"),
@@ -252,6 +259,7 @@ prime = storm.rule(
         "supervisor": ["head"],
         "mender": ["minion_ref", "mender"],
         "finisher": ["minion_ref", "finisher"],
+        "planner": ["minion_ref", "planner"],
         "resolver": ["rebase_ref", "resolver"],
         "watchdog": ["watchdog_ref", "auditor"],
     },

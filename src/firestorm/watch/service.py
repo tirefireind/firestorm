@@ -178,6 +178,7 @@ class Bound:
     manifest_id: str | None = None
     rule_workflow: str | dict[str, Any] | None = None
     target: dict[str, Any] | None = None
+    mend_strategy: str = "heavy"
     bundle: Any = None
     rules: PinnedRules | None = None
     efficacy_policy: SamplingPolicy = field(default_factory=SamplingPolicy)
@@ -478,7 +479,7 @@ class WatchService:
             job_binding(
                 self.instance_root,
                 self.job_id,
-                (*config.roles, "finisher", "resolver", EFFICACY_AUDIT.session_class),
+                (*config.roles, "finisher", "planner", "resolver", EFFICACY_AUDIT.session_class),
                 title=job.get("title"),
                 minions=config.minions if invoke_binding else None,
                 interactive=config.interactive,
@@ -611,6 +612,7 @@ class WatchService:
             manifest_id=found["manifest_id"] if found else None,
             rule_workflow=found["workflow"] if found else None,
             target=found["target"] if found else None,
+            mend_strategy=policy_target.get("attr", {}).get("strategy", "heavy"),
             bundle=bundle,
             rules=rules,
             efficacy_policy=SamplingPolicy(found["bundle"], found["efficacy_decisions"]) if found else SamplingPolicy(),
@@ -1287,6 +1289,7 @@ class WatchService:
         resume: tuple[str, str] | None = None,
         fork_from_session: SessionFork | None = None,
         phase_handoff: PhaseHandoff | None = None,
+        phase1_prompt_prefix: str = "",
         canonical_workspace: bool = False,
         start_idle: bool = False,
         role: str | None = None,
@@ -1316,12 +1319,16 @@ class WatchService:
         """Start one activation of one of the source's roles, its first by default. Returns why it
         did not start, if it did not. `resume` is the activation whose Pi session this one
         continues, and that session's id. A `fork_from_session` instead copies a prefix to a new ID and
-        private file. `start_idle` opens the session without a new turn."""
+        private file. `start_idle` opens the session without a new turn. A plan with a\n        `phase1_prompt_prefix` restores the unprefixed launch prompt after the handoff."""
         bound = self.bound
         config = self.config
         coordination = _CoordinationContext(config, detached=bool(self.conversation))
         role = role or config.role
         profile = profile_for(role)
+        if phase1_prompt_prefix and (
+            phase_handoff is None or phase_handoff.mode != "plan" or phase_handoff.rewrite_opening_user is not None
+        ):
+            raise ValueError("a phase-one prompt prefix requires a plan handoff without an explicit opening rewrite")
         if phase_handoff is not None:
             phase_handoff.validate_launch(
                 continuing=resume is not None or fork_from_session is not None,
@@ -1360,6 +1367,9 @@ class WatchService:
             prompt = prompt_prefix + (
                 prompt_override if prompt_override is not None else bound.render_prompt(actor_key, context)
             )
+        if phase_handoff is not None and phase1_prompt_prefix:
+            phase_handoff = replace(phase_handoff, rewrite_opening_user=prompt)
+            prompt = phase1_prompt_prefix + prompt
         actor = actor_override if actor_override is not None else bound.actors[actor_key]
         if profile.default_elapsed_seconds is not None and "max_elapsed_seconds" not in actor["budget"]:
             actor = {**actor, "budget": {**actor["budget"], "max_elapsed_seconds": profile.default_elapsed_seconds}}
