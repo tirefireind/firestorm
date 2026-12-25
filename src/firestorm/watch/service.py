@@ -31,7 +31,6 @@ from firestorm.bundles.binding import (
     credential_reference,
     job_binding,
     resolve,
-    review_turn_slot,
     standing_job_settings,
     standing_target_for_job,
     target_scope,
@@ -104,6 +103,7 @@ from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
 from firestorm.watch.review_continuation import ContinuationPolicy
 from firestorm.watch.review_reactor import REACTOR, ReactorDecision, ReactorError, ReviewReactor
 from firestorm.watch.review_sweep import SWEEP, ReviewSweep
+from firestorm.watch.review_turn import ReviewTurnBinding, ReviewTurns, TurnSlot
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
@@ -182,6 +182,7 @@ class Bound:
     bundle: Any = None
     rules: PinnedRules | None = None
     efficacy_policy: SamplingPolicy = field(default_factory=SamplingPolicy)
+    review_turns: ReviewTurns | None = None
     turn_chart: StateChart | None = None
     turn_offer_chart: StateChart | None = None
     turn_baseline_chart: StateChart | None = None
@@ -532,27 +533,24 @@ class WatchService:
         else:
             policy_target = found["target"] if found else {}
         rules = PinnedRules(found["bundle"]) if found else None
-        turn = policy_target.get("decisions", {}).get("turn")
-        turn_chart = rules.decision(turn) if turn else None
+        decisions = policy_target.get("decisions", {})
+        review_decisions = decisions if config.kind == REVIEW else {}
+        review_turns = ReviewTurnBinding(review_decisions, rules).resolved() if config.kind == REVIEW else None
+        if review_turns is not None:
+            turn_chart = review_turns.scope_chart
+            turn_baseline_chart = review_turns.chart(TurnSlot.BASELINE)
+            turn_offer_chart = (
+                review_turns.chart(TurnSlot.TURN)
+                if review_turns.scope_slot is TurnSlot.BASELINE and review_turns.turn is not review_turns.baseline
+                else None
+            )
+            turn_compat_chart = review_turns.chart(TurnSlot.COMPAT)
+        else:
+            turn = decisions.get("turn")
+            turn_chart = rules.decision(turn) if turn else None
+            turn_baseline_chart = turn_offer_chart = turn_compat_chart = None
         if config.kind in {MEND, LEDGER, SUPERVISE}:
             turn_chart = bind_mend_turn(turn_chart)
-        baseline = policy_target.get("decisions", {}).get("turn_baseline") if config.kind == REVIEW else None
-        turn_baseline_chart = (
-            rules.decision(baseline)
-            if baseline and baseline != turn
-            else (turn_chart if baseline else None)
-        )
-        turn_offer_chart = None
-        if config.kind == REVIEW and review_turn_slot("scope", turn_chart, turn_baseline_chart) == "turn_baseline":
-            if turn_chart.arity != 3 or turn_baseline_chart is None:
-                raise ValueError("an offer-only review turn requires the v2 ABI and a pinned turn_baseline")
-            if turn_chart is not turn_baseline_chart:
-                turn_offer_chart, turn_chart = turn_chart, turn_baseline_chart
-            if turn_chart.arity != 3 or "observe_review" not in turn_chart.entries:
-                raise ValueError("the pinned review turn_baseline must support v2 observations")
-        review_decisions = policy_target.get("decisions", {}) if config.kind == REVIEW else {}
-        compat = review_decisions.get("turn_compat")
-        turn_compat_chart = rules.decision(compat) if compat else None
         sweep = review_decisions.get(SWEEP)
         review_sweep = ReviewSweep(found["bundle"], sweep) if sweep else None
         replay = review_decisions.get("auto_rebase")
@@ -616,6 +614,7 @@ class WatchService:
             bundle=bundle,
             rules=rules,
             efficacy_policy=SamplingPolicy(found["bundle"], found["efficacy_decisions"]) if found else SamplingPolicy(),
+            review_turns=review_turns,
             turn_chart=turn_chart,
             turn_offer_chart=turn_offer_chart,
             turn_baseline_chart=turn_baseline_chart,

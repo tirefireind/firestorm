@@ -3238,6 +3238,7 @@ def test_prime_uses_the_current_planner_binding_for_plan_light(tmp_path: Path, h
 @pytest.mark.parametrize("initially_open", [True, False])
 def test_live_review_scope_gate_is_recorded_and_replayed(tmp_path, initially_open):
     from firestorm.statechart import StateChart
+    from firestorm.watch.review_turn import ReviewTurns, TurnPin
 
     source = """
 def observe(facts, prior):
@@ -3260,14 +3261,22 @@ policy = storm.machine(name = "policy", entry = observe, args = [dict, dict], de
         driver=rig.runners.driver, messenger=rig.runners.messenger, runner_ready_timeout=1,
     )
     assert watch.refresh(NOW) is None
+    # This fixture injects a synthetic legacy chart, so its resolved turn pair
+    # must be replaced alongside the chart used by the live review runner.
+    turn = StateChart.from_source(source.replace("GATE", opened if initially_open else closed), "policy")
+    ref = {"kind": "machine_ref", "label": ":policy.star", "name": "policy"}
     watch.bound = replace(watch.bound,
         target={**watch.bound.target, "invoked_from": "watch", "declared_scope": None},
-        turn_chart=StateChart.from_source(source.replace("GATE", opened if initially_open else closed), "policy"),
+        turn_chart=turn,
+        review_turns=ReviewTurns(turn=TurnPin(ref, turn), compat=watch.bound.review_turns.compat),
         landing_chart=None)
     result = rig.tick(0, watch)
     assert result["sweep"]["error"] is None, result
     rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
-    assert sum(row.phase == "scope" for row in rows) == 1
+    [scope] = [row for row in rows if row.phase == "scope"]
+    observation = json.loads(scope.observation_json)
+    assert observation["decision_slot"] == "turn"
+    assert observation["policy"]["ref"] == ref
     assert any(launch["role"] == "critic" for launch in rig.runners.launched) is initially_open
     candidate = tmp_path / "candidate"
     candidate.mkdir()

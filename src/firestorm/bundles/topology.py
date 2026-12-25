@@ -7,7 +7,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from functools import cache
 from importlib.resources import files
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from starlark import StarlarkError
 
@@ -16,6 +16,9 @@ from firestorm.bundles.manifest import Bundle, authoring_loader, bundle_loader
 from firestorm.bundles.rule_graph import Invocation, RuleGraph, check_invocations
 from firestorm.bundles.stormfile import WEBHOOK_SOURCE_KIND, function_parts, reference_slots
 from firestorm.plugins.forgejo import ForgejoPulls
+
+if TYPE_CHECKING:
+    from firestorm.watch.review_turn import ReviewTurnBinding
 
 SlotPath = tuple[str | int, ...]
 
@@ -208,7 +211,7 @@ def _check_slot(
     target: dict[str, Any],
     path: SlotPath,
     graph: RuleGraph,
-    rules: PinnedRules,
+    review_turns: ReviewTurnBinding,
     sources: set[str],
 ) -> None:
     from firestorm.bundles.webhooks import WEBHOOK_HANDOFFS, check_webhook_graph  # noqa: PLC0415 -- ingress ABI
@@ -233,12 +236,12 @@ def _check_slot(
         elif sources == {ForgejoPulls.kind}:
             if target["attr"].get("workflow"):
                 raise ValueError("a pull graph implementation cannot also bind attr.workflow")
-            check_review_slot(target, path, graph, rules)
+            check_review_slot(target, path, graph, review_turns)
             return
         else:
             raise ValueError("a graph implementation requires source.forgejo_pulls, source.webhook or source.timer")
     elif (adapter == "review" or (adapter is None and sources == {ForgejoPulls.kind})) and check_review_slot(
-        target, path, graph, rules
+        target, path, graph, review_turns
     ):
         return
     else:
@@ -348,10 +351,13 @@ def graph_problems(bundle: Bundle, *, unattached: Iterable[dict[str, Any]] = ())
                 yield f"{where}: {exc}"
 
         def host_problems(source_kinds: set[str]) -> list[str]:
+            from firestorm.watch.review_turn import ReviewTurnBinding  # noqa: PLC0415 -- review ABI
+
+            review_turns = ReviewTurnBinding(target.get("decisions", {}), rules, offer_abi="three arguments")
             refused = []
             for path, graph, where in graphs:
                 try:
-                    _check_slot(target, path, graph, rules, source_kinds)
+                    _check_slot(target, path, graph, review_turns, source_kinds)
                 except (KeyError, TypeError, ValueError, PermissionError, SyntaxError, StarlarkError) as exc:
                     refused.append(f"{where}: {exc}")
             return refused

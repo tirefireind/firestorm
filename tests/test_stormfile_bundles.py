@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 from textwrap import dedent
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,11 +40,12 @@ from firestorm.bundles.prompt_fragments import fragment
 from firestorm.bundles.repair import RepairPolicy, choose_offer, decide_repair, step
 from firestorm.bundles.runtime import RuleError, RuleRuntime, record
 from firestorm.bundles.stormfile import StormfileError, evaluate
-from firestorm.bundles.topology import analyze_graph_export
+from firestorm.bundles.topology import analyze_graph_export, graph_problems
 from firestorm.statechart import StateChart
 from firestorm.watch.config import WatchConfig
 from firestorm.watch.review_reactor import ReactorError, ReviewReactor
 from firestorm.watch.review_sweep import ReviewSweep
+from firestorm.watch.review_turn import ReviewTurnBinding, TurnSlot
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light"
 STORMFILE = FIXTURE / "Stormfile"
@@ -1633,7 +1635,7 @@ override = storm.rule(name = "override", arguments = [storm.provider("dict")],
         ('"unregistered"', "unregistered: no review host invocation"),
     ],
 )
-def test_offer_only_turn_allows_a_known_optional_baseline_entry(tmp_path, optional, expected):
+def test_offer_only_turn_allows_a_known_optional_baseline_entry(tmp_path, optional, expected, monkeypatch):
     (tmp_path / "split.star").write_text(f"""
 load("@firestorm//defs:review_turn.star", stock = "review_turn")
 
@@ -1655,7 +1657,49 @@ baseline = storm.rule(name = "baseline", arguments = stock.arguments, decision =
     if expected:
         assert expected in "\n".join(check(path))
     else:
-        validate_current(build_stormfile(path))
+        bundle = build_stormfile(path)
+        validate_current(bundle)
+        calls = []
+        decision = PinnedRules.decision
+
+        def count(rules, ref):
+            calls.append((ref["label"], ref["name"]))
+            return decision(rules, ref)
+
+        monkeypatch.setattr(PinnedRules, "decision", count)
+        assert list(graph_problems(bundle)) == []
+        split = [name for label, name in calls if label.endswith(":split.star")]
+        assert split == ["turn", "baseline"]
+        assert sum(name == "review_admission" for _, name in calls) == 1
+
+
+def test_review_turn_binding_resolves_alias_once_and_keeps_compat_diagnostics_independent():
+    ref = {"kind": "graph_ref", "label": ":turn.star", "name": "turn"}
+    compat = {"kind": "graph_ref", "label": ":compat.star", "name": "compat"}
+    chart = SimpleNamespace(arity=3, entries=("scope", "observe_review"), name="turn", digest="digest")
+
+    class Rules:
+        def __init__(self):
+            self.calls = []
+
+        def decision(self, reference):
+            self.calls.append(reference)
+            return chart
+
+    rules = Rules()
+    binding = ReviewTurnBinding({"turn": ref, "turn_baseline": ref, "turn_compat": compat}, rules)
+    pair = binding.resolved()
+    assert pair.turn is pair.baseline and pair.scope_slot is TurnSlot.BASELINE
+    assert binding.resolved().compat is binding.compat
+    assert rules.calls == [ref, compat]
+
+    chart.arity, chart.entries = 2, ("admit_offer",)
+    rules = Rules()
+    binding = ReviewTurnBinding({"turn": ref, "turn_compat": compat}, rules, offer_abi="three arguments")
+    assert binding.compat is not None
+    with pytest.raises(ValueError, match="offer-only review turn requires three arguments"):
+        _ = binding.pair
+    assert rules.calls == [compat, ref]
 
 
 @pytest.mark.parametrize(

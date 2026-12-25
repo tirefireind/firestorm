@@ -47,6 +47,7 @@ from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_repair import ReviewRepairDelivery, decide_repair
+from firestorm.watch.review_turn import TurnSlot
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records
 
@@ -3441,7 +3442,11 @@ def step(phase, facts):
     selection_revision = rig.service.bound.manifest_id
     [row] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
     route = rig.web.q.repair_decision(repo=repo, publication=row.publication)
-    assert json.loads(route.facts)["conflict_selection"]["revision"] == selection_revision
+    selection = json.loads(route.facts)["conflict_selection"]
+    pair = rig.service.bound.review_turns
+    assert selection["revision"] == selection_revision
+    assert selection["scope_reference"] == pair.reference(pair.scope_slot)
+    assert selection["compat_reference"] == pair.reference(TurnSlot.COMPAT)
 
     apply_standing_review(tmp_path, integration_base=base)
     rig.forgejo.review(pr.number, rig.forgejo.login, "REQUEST_CHANGES", pr.head_sha)
@@ -4511,6 +4516,7 @@ compat = review_admission
     compat_calls = [json.loads(row.observation_json) for row in rows if row.chart == "compat"]
     assert {call["start"] for call in compat_calls} == {None, "observe_review", "admit_offer"}
     assert {call["decision_slot"] for call in compat_calls} == {"turn_compat"}
+    assert all(call["policy"]["ref"] == bound.target["decisions"]["turn_compat"] for call in compat_calls)
     assert any(row.chart == "turn" and json.loads(row.observation_json)["decision_slot"] == "turn" for row in rows)
     [admit] = [row for row in rows if row.phase == "review_offer_grant"]
     observation = json.loads(admit.observation_json)
@@ -4561,6 +4567,18 @@ turn = storm.rule(name = "turn", arguments = stock.arguments[:{arity}], decision
     assert rig.service.bound.turn_offer_chart.entries == ("admit_offer",)
     assert rig.turns()[11] == ("author", "offer declined by separate chart")
     assert rig.runners.launched == []
+    rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
+    calls = [
+        call for row in rows if row.chart in {"turn", "baseline"}
+        if (call := json.loads(row.observation_json)).get("policy")
+    ]
+    assert {call["decision_slot"] for call in calls} == {"turn", "turn_baseline"}
+    for call in calls:
+        assert call["policy"]["ref"] == rig.service.bound.target["decisions"][call["decision_slot"]]
+    [settled] = [row for row in rows if row.phase == "settled" and row.chart == "baseline"]
+    observation = json.loads(settled.observation_json)
+    assert observation["decision_slot"] == "turn_baseline"
+    assert observation["policy"]["ref"] == rig.service.bound.target["decisions"]["turn_baseline"]
 
 
 @pytest.mark.parametrize(
@@ -4611,6 +4629,11 @@ def test_pinned_review_offer_on_same_named_ci_evidence(tmp_path, monkeypatch, fl
         result = rig.tick(400)["sweep"]
         assert result["error"] is None, result
         assert rig.service.bound.landing_chart.name == "ktf_landing"
+        if flow == "custom" and managed == "no" and not gate:
+            pair = rig.service.bound.review_turns
+            assert pair.turn is pair.baseline
+            assert pair.scope_slot == "turn_baseline"
+            assert pair.reference(pair.scope_slot) == rig.service.bound.target["decisions"]["turn_baseline"]
         expected = [] if managed == "wait" else ([33, 34] if gate else [31, 32, 33, 34])
         assert {key.split(":")[1].split("@")[0] for key in offered} == {str(n) for n in expected}
         # The scheduler, not the turn policy, limits how many requests start.
@@ -5403,6 +5426,7 @@ def test_pre_admission_applied_turn_still_uses_the_strict_v1_schema(tmp_path: Pa
         assert chart.decide(call["facts"], call["prior_state"], start=call["start"]) == call["outcome"]
     fallback = [json.loads(row.observation_json) for row in rows if row.chart == "review_admission"]
     assert fallback and all(not (call["facts"].keys() & child_fields) for call in fallback)
+    assert all("ref" not in call["policy"] for call in fallback)
     replay = replay_bundle(rig.service.bound.bundle, tmp_path, since=NOW.isoformat())
     assert not replay["unmatched"] and not replay["unavailable"]
 

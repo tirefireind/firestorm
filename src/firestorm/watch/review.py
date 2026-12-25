@@ -100,6 +100,7 @@ from firestorm.watch.review_snapshot import (
     reviewed_patch_changed,
 )
 from firestorm.watch.review_sweep import REVIEW_SWEEP_RECEIPT_VERSION, SELECT, SWEEP, review_sweep_observation
+from firestorm.watch.review_turn import TurnSlot
 from firestorm.watch.review_workflow import ReviewWorkflow, render_actor
 from firestorm.watch.scheduler import Request
 from firestorm.watch.sources import SnapshotPoll, read_snapshot
@@ -323,11 +324,23 @@ class Reviewing(ReplayObservations):
 
     def _turn_slot(self, phase: str) -> str:
         bound = self.service.bound
+        pair = getattr(bound, "review_turns", None)
+        if pair is not None:
+            return TurnSlot.TURN if phase in {"review_offer", "review_offer_grant"} else pair.scope_slot
         return review_turn_slot(
             phase,
             getattr(bound, "turn_offer_chart", None) or bound.turn_chart,
             getattr(bound, "turn_baseline_chart", None),
         )
+
+    def _turn_evidence(self, trace: DecisionTrace, slot: str) -> DecisionTrace:
+        bound = self.service.bound
+        pair = getattr(bound, "review_turns", None)
+        reference = pair.reference(TurnSlot(slot)) if pair is not None and slot in TurnSlot else None
+        policy = {"manifest_id": getattr(bound, "manifest_id", None), "chart_digest": trace.digest}
+        if reference is not None:
+            policy["ref"] = reference
+        return trace.with_evidence(policy=policy)
 
     @staticmethod
     def _capture_selection_turn(
@@ -345,7 +358,6 @@ class Reviewing(ReplayObservations):
         selection_turns: list[dict] | None = None,
     ) -> TurnObserver:
         target = self.service.bound.target or {}
-        manifest_id = getattr(self.service.bound, "manifest_id", None)
 
         def record(trace: DecisionTrace, slot: str | None = None, /) -> None:
             if selection_turns is not None:
@@ -357,7 +369,7 @@ class Reviewing(ReplayObservations):
                 self.config.id,
                 f"pr:{pr.number}" if pr else "review:queue",
                 pr.head_sha if pr else "",
-                trace.with_evidence(policy={"manifest_id": manifest_id, "chart_digest": trace.digest}),
+                self._turn_evidence(trace, slot),
                 now,
                 phase=phase,
                 decision_slot=slot,
@@ -686,6 +698,8 @@ class Reviewing(ReplayObservations):
             )
             if acceptance_turn == "offer_acceptance":
                 decision = Decision("reviewer", "technical approval is awaiting acceptance", dispatch=True)
+            slot = decision.slot or self._turn_slot("turn")
+            trace = decision.trace if gate is None else None
             observations.append(
                 {
                     "pr": pr.number,
@@ -693,8 +707,8 @@ class Reviewing(ReplayObservations):
                     "head_sha": pr.head_sha,
                     "turn": decision.turn,
                     "reason": decision.reason,
-                    "trace": None if gate is not None else decision.trace,
-                    "decision_slot": decision.slot or self._turn_slot("turn"),
+                    "trace": self._turn_evidence(trace, slot) if trace is not None else None,
+                    "decision_slot": slot,
                     "invoked_from": (getattr(self.service.bound, "target", None) or {}).get("invoked_from"),
                     "target_scope": target_scope(getattr(self.service.bound, "target", None)),
                 }
