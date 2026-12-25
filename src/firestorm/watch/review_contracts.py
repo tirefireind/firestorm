@@ -9,8 +9,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from firestorm.bundles.binding import review_turn_slot
-from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR
 from firestorm.bundles.repair import _HANDOFFS as REPAIR_HANDOFFS  # same phase ceilings as RepairPolicy
 from firestorm.bundles.rule_graph import Invocation, RuleGraph, check_invocations
@@ -18,6 +16,7 @@ from firestorm.bundles.runtime import pack_records
 from firestorm.watch.review_call import AGGREGATE_PHASE, OFFER_PHASE, PANEL_PLAN_HANDOFFS, review_roster
 from firestorm.watch.review_reactor import REACTOR_ACTIONS, reactor_effect
 from firestorm.watch.review_sweep import ORDER, SELECT, SWEEP_HANDOFFS
+from firestorm.watch.review_turn import ReviewTurnBinding, TurnSlot
 
 # Plain calls through PinnedRules.policy (except refinement, which calls the graph directly).
 _VALUE_DECISIONS = {
@@ -35,27 +34,17 @@ _TURN_V2 = ("dict", "dict", "dict")
 def _turn_calls(
     graph: RuleGraph,
     slot: str,
-    decisions: Mapping[str, Any],
-    rules: PinnedRules,
+    binding: ReviewTurnBinding,
 ) -> tuple[tuple[str, ...] | None, list[Invocation]]:
     primary = Invocation(graph.entry, "dict")
     observation, admission = Invocation("observe_review", "dict"), Invocation("admit_offer", "dict")
     if slot == "turn_compat":
+        _ = binding.compat  # Bind only this slot before checking its providers.
         return _TURN_V2, [primary, observation, admission]
 
-    # Resolve the pair as the watch does. An exact alias stays a single chart,
-    # even when scope/observation receipts are attributed to turn_baseline.
-    turn_ref, baseline_ref = decisions.get("turn"), decisions.get("turn_baseline")
-    turn = rules.decision(turn_ref) if turn_ref else None
-    baseline = (
-        rules.decision(baseline_ref) if baseline_ref and baseline_ref != turn_ref else (turn if baseline_ref else None)
-    )
-    if turn is not None and review_turn_slot("scope", turn, baseline) == "turn_baseline":
-        if turn.arity != 3 or baseline is None:
-            raise ValueError("an offer-only review turn requires three arguments and a pinned turn_baseline")
-        if baseline.arity != 3 or "observe_review" not in baseline.entries:
-            raise ValueError("the pinned review turn_baseline must support v2 observations")
-        if turn is not baseline:
+    pair = binding.pair
+    if pair.scope_slot is TurnSlot.BASELINE:
+        if pair.turn is not pair.baseline:
             if slot == "turn":
                 return _TURN_V2, [admission]
             # A separate baseline can be observation-only or reuse a complete
@@ -165,7 +154,7 @@ def check_review_slot(
     target: Mapping[str, Any],
     path: tuple[str | int, ...],
     graph: RuleGraph,
-    rules: PinnedRules,
+    binding: ReviewTurnBinding,
 ) -> bool:
     """Check a known review slot on a current target, without reading or rewriting saved pins."""
     if path == ("key",):
@@ -180,7 +169,7 @@ def check_review_slot(
         if slot in _TURN_SLOTS:
             if not graph.decision:
                 raise ValueError("the host requires a decision graph")
-            inputs, calls = _turn_calls(graph, slot, target["decisions"], rules)
+            inputs, calls = _turn_calls(graph, slot, binding)
         else:
             contract = _decision_calls(graph, slot)
             if contract is None:

@@ -33,6 +33,7 @@ from firestorm.watch.rebase import (
     supervisor_rebase_allowed,
 )
 from firestorm.watch.review_repair import CONFLICT_SELECTING_CHART, conflict_approval
+from firestorm.watch.review_turn import TurnSlot
 
 if TYPE_CHECKING:
     from firestorm.store import Store
@@ -540,12 +541,18 @@ class ReplaySweep:
         decisions = target.get("decisions", {})
         if not (bound.manifest_id and decisions.get(SLOT)):
             return False  # Never queue consent that dispatch cannot reconstruct.
+        pair = getattr(bound, "review_turns", None)
+        scope_reference = (
+            pair.reference(pair.scope_slot) if pair is not None
+            else decisions.get(review_turn_slot("scope", bound.turn_chart, bound.turn_baseline_chart))
+        )
+        compat_reference = pair.reference(TurnSlot.COMPAT) if pair is not None else decisions.get("turn_compat")
         selection = {
             "kind": CONFLICT_SELECTING_CHART,
             "revision": bound.manifest_id,
             "reference": decisions[SLOT],
-            "scope_reference": decisions.get(review_turn_slot("scope", bound.turn_chart, bound.turn_baseline_chart)),
-            "compat_reference": decisions.get("turn_compat"),
+            "scope_reference": scope_reference,
+            "compat_reference": compat_reference,
             "phase": phase,
             "prior_attempt": prior,
             "invoked_from": target.get("invoked_from"),
