@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from job_fixtures import (
+    frontier_graph,
     ledger_graph,
     mend_graph,
     review_graph,
@@ -18,6 +19,7 @@ from job_fixtures import (
 
 from firestorm.bundles.personas import ActorProfile
 from firestorm.driver.main import _config, _source_jobs
+from firestorm.plugins.saved import source_kinds
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch import config as watch_config
@@ -96,6 +98,49 @@ def test_saved_graph_resource_hooks_round_trip_the_checkout_lease(
         expected["branch"] = branch
     assert lease == expected
     assert workflow.resource_exit(role, "workspace", lease) == {"kind": kind, "slot": 2}
+
+
+@pytest.mark.parametrize(
+    ("kind", "options", "graph"),
+    [
+        ("forgejo_pull_requests", OPTIONS, review_graph),
+        ("midden_flake_spans", MENDING, mend_graph),
+        ("sinbin_ledger", LEDGER, ledger_graph),
+        ("chit_frontier", FRONTIER, frontier_graph),
+        ("supervisor", COORDINATOR, None),
+    ],
+)
+def test_saved_source_decoder_parity(kind: str, options: dict, graph) -> None:
+    source_id = "goal" if graph is None else "src"
+    text = supervisor_graph("job", options) if graph is None else graph(source_call(source_id, kind, "Source", options))
+    saved = load(text).sources[source_id]
+    direct = validate_source(source_id, kind, options)
+    assert set(watch_config._SOURCE_SHAPES) == set(source_kinds())
+    assert saved["options"] == options  # No defaults materialized into the saved declaration.
+    assert saved["settings"] == direct
+    assert saved["settings"].binding == direct.binding
+    assert saved["settings"].roles == direct.roles
+
+
+@pytest.mark.parametrize(
+    ("kind", "base", "graph", "extra"),
+    [
+        ("forgejo_pull_requests", OPTIONS, review_graph, {"ledger": "x.sinbin"}),
+        ("midden_flake_spans", MENDING, mend_graph, {"ledger": "x.sinbin"}),
+        ("sinbin_ledger", LEDGER, ledger_graph, {"midden_forge": "other"}),
+        ("chit_frontier", FRONTIER, frontier_graph, {"midden": "https://midden"}),
+        ("supervisor", COORDINATOR, None, {"ledger": "x.sinbin"}),
+    ],
+)
+def test_cross_kind_settings_are_refused_in_direct_and_saved_sources(kind, base, graph, extra) -> None:
+    options = {**base, **extra}
+    source_id = "goal" if graph is None else "src"
+    with pytest.raises(ValueError, match="unknown settings") as direct:
+        validate_source(source_id, kind, options)
+    text = supervisor_graph("job", options) if graph is None else graph(source_call(source_id, kind, "Source", options))
+    with pytest.raises(ValueError, match="unknown settings") as saved:
+        load(text)
+    assert str(direct.value) in str(saved.value)
 
 
 def test_a_workflow_rejects_invalid_source_declarations() -> None:

@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import re
 import subprocess
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, TypedDict
 
 from firestorm.chat_models import validate_chat_model
 from firestorm.plugins.agent import ASSIGNMENT_POLICY
@@ -76,6 +77,7 @@ class _SourceShape:
     required: tuple[str, ...]
     optional: Mapping[str, Any]
     groups: Mapping[str, Mapping[str, Any]]
+    decode: Callable[[_SourceInput], WatchConfig]
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,16 @@ class _SourceOptions:
 
     def whole(self, key: str, *, low: int = 0) -> int | None:
         return _whole(self.raw, key, self.defaults[key], low=low, where=self.where)
+
+
+@dataclass(frozen=True)
+class _SourceInput:
+    name: str
+    kind: str
+    sessions: tuple[str, ...]
+    source: _SourceOptions
+    groups: Mapping[str, _SourceOptions]
+    readable_paths: tuple[Path, ...]
 
 
 _FORGE_REQUIRED = ("forge", "repo", "clone", "login", "credential", "role")
@@ -126,64 +138,7 @@ _REPAIR_GROUPS = {
 _REBASE_GROUP = {"rebase": {"automatic": True, "sinbin_ledgers": []}}
 _REPAIR_OPTIONS = {**_AGENT_OPTIONS, "skill": ".claude/skills/test-repair/SKILL.md"}
 
-_SOURCE_SHAPES = {
-    REVIEW: _SourceShape(
-        _FORGE_REQUIRED,
-        {**_AGENT_OPTIONS, "slots": 2, "skill": ".claude/skills/pr-review/SKILL.md"},
-        {
-            "scope": {
-                "active_within_hours": None,
-                "max_age_hours": None,
-                "min_pr": 0,
-                "only_pulls": [],
-                "exclude_labels": [],
-            },
-            "hold": {"labels": [], "expires_hours": 12},
-            "ready": {"quiet_seconds": 300},
-            "verdict": {"max_change_requests": 3, "sign": True, "dry_run": False},
-            "retry": {**_RETRY, "attempts": 4},
-        },
-    ),
-    MEND: _SourceShape(
-        (*_FORGE_REQUIRED, "midden", "midden_credential"),
-        {**_REPAIR_OPTIONS, "midden_forge": "tirefire"},
-        {"scope": {**_REPAIR_SCOPE, "min_age_hours": 0}, **_REPAIR_GROUPS, **_REBASE_GROUP},
-    ),
-    LEDGER: _SourceShape(
-        (*_FORGE_REQUIRED, "ledger"),
-        _REPAIR_OPTIONS,
-        {"scope": _REPAIR_SCOPE, **_REPAIR_GROUPS, **_REBASE_GROUP},
-    ),
-    # A source that starts no agent has nothing to give one: no slots, skill, credential or paths.
-    CHIT: _SourceShape(("repo", "root"), _POLL_OPTIONS, {"scope": {"milestones": []}}),
-    SUPERVISE: _SourceShape(
-        (*_FORGE_REQUIRED, "goal"),
-        {
-            **_AGENT_OPTIONS,
-            # A supervisor may name the supervisor it answers to, and a title for its job.
-            "parent": "",
-            "title": "",
-            "minions": None,  # None asks the attachment policy for the effective list.
-            "subgoals": [],
-            "apex": False,
-            "interactive": False,
-            "template": None,
-            "chat_model": None,
-            "compact_at_tokens": None,
-            "attachments": [],
-            "initial_prompt": None,
-            "text_only": False,
-        },
-        {
-            **_REPAIR_GROUPS,
-            # The allocation decoder derives tokens from slots and bucket limits from policy.
-            "allocation": dict.fromkeys(("tokens", *ASSIGNMENT_POLICY.keys), _DELEGATED),
-            # A prime whose source names a watchdog has a model auditor woken on each new efficacy alarm.
-            "watchdog": {"authority": "advise"},
-            **_REBASE_GROUP,
-        },
-    ),
-}
+_REVIEW_OPTIONS = {**_AGENT_OPTIONS, "slots": 2, "skill": ".claude/skills/pr-review/SKILL.md"}
 
 #: Machine callers can submit untrusted text without granting model tools.
 TEXT_ONLY_MODE = "text-only"
@@ -259,9 +214,9 @@ class WatchConfig:
     policy: Policy | MendPolicy | FrontierPolicy = field(default_factory=lambda: Policy(reviewer_login=""))
     enabled: bool = True
     trusted_ref: str = "trunk"
-    skill: str = _SOURCE_SHAPES[REVIEW].optional["skill"]
+    skill: str = _REVIEW_OPTIONS["skill"]
     interval_seconds: int = _POLL_OPTIONS["every_seconds"]
-    slots: int = _SOURCE_SHAPES[REVIEW].optional["slots"]
+    slots: int = _REVIEW_OPTIONS["slots"]
     max_nudges: int = 2
     dry_run: bool = False
     sign_reviews: bool = True
@@ -468,17 +423,21 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
     for flag in ("agent_credential", "enabled"):
         if flag in shape.optional and type(source.get(flag)) is not bool:
             raise ValueError(f"{where}{flag} must be True or False")
-    if kind == CHIT:
-        return _frontier(name, where, source, groups["scope"])
+    return shape.decode(_SourceInput(name, kind, sessions, source, groups, paths))
+
+
+def _agent_settings(admitted: _SourceInput) -> tuple[dict[str, Any], dict[str, int]]:
+    source, groups, sessions = admitted.source, admitted.groups, admitted.sessions
+    options, where = source.raw, source.where
     retry = groups["retry"]
     common = dict(
-        id=name,
+        id=admitted.name,
         forgejo_url=options["forge"],
         repo=options["repo"],
         clone_url=options["clone"],
         credential=options["credential"],
-        kind=kind,
-        role=primary_role,
+        kind=admitted.kind,
+        role=sessions[0],
         other_roles=sessions[1:],
         enabled=source.get("enabled"),
         trusted_ref=str(source.get("trusted_ref")),
@@ -487,7 +446,7 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
         slots=source.whole("slots", low=1),
         max_nudges=retry.whole("nudges"),
         agent_token=source.get("agent_credential"),
-        readable_paths=paths,
+        readable_paths=admitted.readable_paths,
         runner_secrets=_runner_secrets(source.get("runner_secrets"), sessions, where),
     )
     if "rebase" in options:
@@ -496,35 +455,59 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
         redispatch_after_seconds=retry.whole("after_seconds", low=1),
         redispatch_backoff_cap_seconds=retry.whole("cap_seconds", low=1),
     )
-    if kind == SUPERVISE:
-        common["minions"] = _minions(source, where)
-        subgoals = source.get("subgoals")
-        if (
-            not isinstance(subgoals, list)
-            or len(subgoals) > MAX_SUBGOALS
-            or any(
-                not isinstance(subgoal, str) or not re.fullmatch(rf"[^\n]{{1,{MAX_SUBGOAL}}}", subgoal.strip())
-                for subgoal in subgoals
-            )
-        ):
-            raise ValueError(f"{where}subgoals is a list of at most {MAX_SUBGOALS} one-line criteria")
-        common["subgoals"] = tuple(subgoal.strip() for subgoal in subgoals)
-        if "watchdog" in options:
-            authority = groups["watchdog"].get("authority")
-            if authority not in WATCHDOG_AUTHORITIES:
-                raise ValueError(f"{where}watchdog.authority is one of {', '.join(WATCHDOG_AUTHORITIES)}")
-            common["watchdog_authority"] = authority
-        if "rebase" not in common["minions"]:
-            common.pop("rebase", None)
-        elif "rebase" not in common:
-            common["rebase"] = _rebase(groups["rebase"], where)
-        return WatchConfig(
-            **common,
-            **_repair_settings(where, kind, source, groups, backoff),
-            **_supervise(where, source, groups["allocation"].raw, common["slots"]),
+    return common, backoff
+
+
+def _decode_goal(admitted: _SourceInput) -> WatchConfig:
+    source, groups = admitted.source, admitted.groups
+    options, where = source.raw, source.where
+    common, backoff = _agent_settings(admitted)
+    common["minions"] = _minions(source, where)
+    subgoals = source.get("subgoals")
+    if (
+        not isinstance(subgoals, list)
+        or len(subgoals) > MAX_SUBGOALS
+        or any(
+            not isinstance(subgoal, str) or not re.fullmatch(rf"[^\n]{{1,{MAX_SUBGOAL}}}", subgoal.strip())
+            for subgoal in subgoals
         )
-    if kind in REPAIRING:
-        return WatchConfig(**common, **_repair_settings(where, kind, source, groups, backoff))
+    ):
+        raise ValueError(f"{where}subgoals is a list of at most {MAX_SUBGOALS} one-line criteria")
+    common["subgoals"] = tuple(subgoal.strip() for subgoal in subgoals)
+    if "watchdog" in options:
+        authority = groups["watchdog"].get("authority")
+        if authority not in WATCHDOG_AUTHORITIES:
+            raise ValueError(f"{where}watchdog.authority is one of {', '.join(WATCHDOG_AUTHORITIES)}")
+        common["watchdog_authority"] = authority
+    if "rebase" not in common["minions"]:
+        common.pop("rebase", None)
+    elif "rebase" not in common:
+        common["rebase"] = _rebase(groups["rebase"], where)
+    return WatchConfig(
+        **common,
+        **_repair_settings(admitted, backoff),
+        **_supervise(where, source, groups["allocation"].raw, common["slots"]),
+    )
+
+
+def _decode_midden(admitted: _SourceInput) -> WatchConfig:
+    common, backoff = _agent_settings(admitted)
+    return WatchConfig(
+        **common, **_repair_settings(admitted, backoff, credential=_repair_credential, midden=_midden_binding)
+    )
+
+
+def _decode_ledger(admitted: _SourceInput) -> WatchConfig:
+    common, backoff = _agent_settings(admitted)
+    return WatchConfig(
+        **common, **_repair_settings(admitted, backoff, credential=_repair_credential, ledger=_ledger_path)
+    )
+
+
+def _decode_review(admitted: _SourceInput) -> WatchConfig:
+    source, groups = admitted.source, admitted.groups
+    where, retry = source.where, groups["retry"]
+    common, backoff = _agent_settings(admitted)
     scope, hold, ready, verdict = (groups[group] for group in ("scope", "hold", "ready", "verdict"))
     exclude = _strings(scope.get("exclude_labels"), f"{where}scope.exclude_labels")
     held = _strings(hold.get("labels"), f"{where}hold.labels")
@@ -540,7 +523,7 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
         if type(verdict.get(flag)) is not bool:
             raise ValueError(f"{where}{flag} must be True or False")
     policy = Policy(
-        reviewer_login=options["login"],
+        reviewer_login=source.raw["login"],
         min_pr=scope.whole("min_pr"),
         only_pulls=only,
         max_age_seconds=age * 3600 if age is not None else None,
@@ -556,14 +539,22 @@ def validate_source(name: str, kind: str, options: Mapping[str, Any]) -> WatchCo
     return WatchConfig(**common, policy=policy, dry_run=verdict.get("dry_run"), sign_reviews=verdict.get("sign"))
 
 
+class _MiddenBinding(TypedDict):
+    midden_url: str
+    midden_forge: str
+    midden_credential: str
+
+
 def _repair_settings(
-    where: str,
-    kind: str,
-    source: _SourceOptions,
-    groups: Mapping[str, _SourceOptions],
+    admitted: _SourceInput,
     backoff: Mapping[str, int],
+    *,
+    credential: Callable[[_SourceOptions], None] | None = None,
+    midden: Callable[[_SourceOptions], _MiddenBinding] | None = None,
+    ledger: Callable[[_SourceOptions], str] | None = None,
 ) -> dict[str, Any]:
-    options = source.raw
+    source, groups = admitted.source, admitted.groups
+    options, where = source.raw, source.where
     scope = groups.get("scope", _SourceOptions({}, _REPAIR_SCOPE, f"{where}scope."))
     repair, retry, later = groups["repair"], groups["retry"], groups["follow_up"]
     hold = later.get("hold_label")
@@ -586,15 +577,16 @@ def _repair_settings(
         or not re.fullmatch(r"[^<>\s@]+@[^<>\s@]+", email)
     ):
         raise ValueError(f"{where}repair.author_name and repair.author_email must name a commit author")
-    if source.get("agent_credential") is False and kind != SUPERVISE:
-        raise ValueError(f"{where}a mender opens its own pull request, so it holds the forge credential")
-    forge = _midden_forge(source.get("midden_forge"), where) if kind == MEND else ""
+    if credential is not None:
+        credential(source)
+    # The forge name is validated before scope; the ledger path is validated after the policy.
+    midden_binding = midden(source) if midden is not None else None
     policy = MendPolicy(
         author_login=login,
         labels=_strings(scope.get("labels"), f"{where}scope.labels", "label patterns"),
         exclude_labels=_strings(scope.get("exclude_labels"), f"{where}scope.exclude_labels", "label patterns"),
         only_spans=_numbers(scope.get("only_spans"), f"{where}scope.only_spans", "span ids"),
-        min_age_seconds=scope.whole("min_age_hours") * 3600 if kind == MEND else 0,
+        min_age_seconds=scope.whole("min_age_hours") * 3600 if midden is not None else 0,
         branch_prefix=prefix,
         max_pull_requests=repair.whole("max_pull_requests", low=1),
         max_open_pull_requests=repair.whole("max_open", low=1),
@@ -607,25 +599,32 @@ def _repair_settings(
         **backoff,
     )
     settings: dict[str, Any] = {"policy": policy, "author_name": name, "author_email": email}
-    if kind == LEDGER:
-        settings["ledger_path"] = _ledger_path(options["ledger"], where)
-    elif kind == MEND:
-        settings.update(
-            midden_url=options["midden"], midden_forge=forge, midden_credential=options["midden_credential"]
-        )
+    if midden_binding is not None:
+        settings.update(midden_binding)
+    if ledger is not None:
+        settings["ledger_path"] = ledger(source)
     return settings
 
 
-def _midden_forge(forge: object, where: str) -> str:
+def _repair_credential(source: _SourceOptions) -> None:
+    if source.get("agent_credential") is False:
+        raise ValueError(f"{source.where}a mender opens its own pull request, so it holds the forge credential")
+
+
+def _midden_binding(source: _SourceOptions) -> _MiddenBinding:
+    forge = source.get("midden_forge")
     if not isinstance(forge, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", forge):
-        raise ValueError(f"{where}midden_forge is the midden's name for the forge")
-    return forge
+        raise ValueError(f"{source.where}midden_forge is the midden's name for the forge")
+    return _MiddenBinding(
+        midden_url=source.raw["midden"], midden_forge=forge, midden_credential=source.raw["midden_credential"]
+    )
 
 
-def _ledger_path(path: str, where: str) -> str:
+def _ledger_path(source: _SourceOptions) -> str:
     # A path in the repository, read at the trusted branch's head: never absolute, never up.
+    path = source.raw["ledger"]
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.sinbin", path) or ".." in path.split("/"):
-        raise ValueError(f"{where}ledger must be a repository path to a .sinbin ledger")
+        raise ValueError(f"{source.where}ledger must be a repository path to a .sinbin ledger")
     return path
 
 
@@ -695,7 +694,9 @@ def supervisor_allocation(values: Mapping[str, Any], slots: int, *, where: str =
     return AssignmentAllocation(tokens, limits)
 
 
-def _frontier(name: str, where: str, source: _SourceOptions, scope: _SourceOptions) -> WatchConfig:
+def _decode_frontier(admitted: _SourceInput) -> WatchConfig:
+    source, scope = admitted.source, admitted.groups["scope"]
+    where = source.where
     root = Path(source.raw["root"]).expanduser()
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError(f"{where}root is the shared chit tree's absolute path")
@@ -705,12 +706,12 @@ def _frontier(name: str, where: str, source: _SourceOptions, scope: _SourceOptio
     ):
         raise ValueError(f"{where}scope.milestones must be a list of milestone ids")
     return WatchConfig(
-        id=name,
+        id=admitted.name,
         forgejo_url="",
         repo=source.raw["repo"],
         clone_url="",
         credential="",
-        kind=CHIT,
+        kind=admitted.kind,
         role=None,
         policy=FrontierPolicy(milestones=tuple(dict.fromkeys(milestones))),
         enabled=source.get("enabled"),
@@ -720,6 +721,72 @@ def _frontier(name: str, where: str, source: _SourceOptions, scope: _SourceOptio
         slots=1,
         agent_token=False,
     )
+
+
+_SOURCE_SHAPES: Mapping[str, _SourceShape] = {
+    REVIEW: _SourceShape(
+        _FORGE_REQUIRED,
+        _REVIEW_OPTIONS,
+        {
+            "scope": {
+                "active_within_hours": None,
+                "max_age_hours": None,
+                "min_pr": 0,
+                "only_pulls": [],
+                "exclude_labels": [],
+            },
+            "hold": {"labels": [], "expires_hours": 12},
+            "ready": {"quiet_seconds": 300},
+            "verdict": {"max_change_requests": 3, "sign": True, "dry_run": False},
+            "retry": {**_RETRY, "attempts": 4},
+        },
+        decode=_decode_review,
+    ),
+    MEND: _SourceShape(
+        (*_FORGE_REQUIRED, "midden", "midden_credential"),
+        {**_REPAIR_OPTIONS, "midden_forge": "tirefire"},
+        {"scope": {**_REPAIR_SCOPE, "min_age_hours": 0}, **_REPAIR_GROUPS, **_REBASE_GROUP},
+        decode=_decode_midden,
+    ),
+    LEDGER: _SourceShape(
+        (*_FORGE_REQUIRED, "ledger"),
+        _REPAIR_OPTIONS,
+        {"scope": _REPAIR_SCOPE, **_REPAIR_GROUPS, **_REBASE_GROUP},
+        decode=_decode_ledger,
+    ),
+    # A source that starts no agent has nothing to give one: no slots, skill, credential or paths.
+    CHIT: _SourceShape(("repo", "root"), _POLL_OPTIONS, {"scope": {"milestones": []}}, decode=_decode_frontier),
+    SUPERVISE: _SourceShape(
+        (*_FORGE_REQUIRED, "goal"),
+        {
+            **_AGENT_OPTIONS,
+            # A supervisor may name the supervisor it answers to, and a title for its job.
+            "parent": "",
+            "title": "",
+            "minions": None,  # None asks the attachment policy for the effective list.
+            "subgoals": [],
+            "apex": False,
+            "interactive": False,
+            "template": None,
+            "chat_model": None,
+            "compact_at_tokens": None,
+            "attachments": [],
+            "initial_prompt": None,
+            "text_only": False,
+        },
+        {
+            **_REPAIR_GROUPS,
+            # The allocation decoder derives tokens from slots and bucket limits from policy.
+            "allocation": dict.fromkeys(("tokens", *ASSIGNMENT_POLICY.keys), _DELEGATED),
+            # A prime whose source names a watchdog has a model auditor woken on each new efficacy alarm.
+            "watchdog": {"authority": "advise"},
+            **_REBASE_GROUP,
+        },
+        decode=_decode_goal,
+    ),
+}
+if _SOURCE_SHAPES.keys() != set(source_kinds()):
+    raise RuntimeError("saved source kinds and host admission shapes disagree")
 
 
 def resolve_credential(reference: str, environ: Mapping[str, str]) -> str:

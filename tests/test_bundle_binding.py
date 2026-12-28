@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import jinja2
 import pytest
+from job_fixtures import ledger_graph, mend_graph, review_graph, source_call, supervisor_graph
 from saved_fixture import build_saved_fixture, replay_saved_fixture
 from test_supervise import WORKING, Rig, _chat_journal, _opened, _saved_chat
 from watch_rig import NOW, TRUNK, pull, sha
@@ -23,7 +24,13 @@ from watch_rig import NOW, TRUNK, pull, sha
 from firestorm import scoreboard
 from firestorm.bundles import editing, prompt_fragments, stormfile
 from firestorm.bundles.actions import for_job
-from firestorm.bundles.binding import actor_settings, resolve
+from firestorm.bundles.binding import (
+    actor_settings,
+    applied_job_settings,
+    resolve,
+    standing_job_settings,
+    standing_targets,
+)
 from firestorm.bundles.cli import main as bundle_main
 from firestorm.bundles.continuation_replay import replay_review_continuation
 from firestorm.bundles.editing import revise_actor
@@ -38,10 +45,12 @@ from firestorm.plugins.git import CheckoutError, GitRebase
 from firestorm.plugins.midden import Span
 from firestorm.store import Store
 from firestorm.watch import commands, review_retention
+from firestorm.watch.config import validate_source
 from firestorm.watch.rebase import AutoRebaseResult, TaskCatchUp
 from firestorm.watch.review_repair import ReviewRepairDelivery, ReviewRepairs
 from firestorm.watch.service import WatchService
 from firestorm.watch.supervise import Records
+from firestorm.workflow import SavedGraph
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stormfile" / "contact_light"
 SECRETS = {
@@ -255,6 +264,106 @@ planner = storm.actor(
         environ=SECRETS,
         read_1password=lambda _: True,
     )
+
+
+def test_saved_admission_matches_direct_through_applied_overlays(tmp_path: Path) -> None:
+    # Use the installed standing targets and invocation template, not fabricated configurations.
+    apply(tmp_path, tmp_path)
+    installed = standing_targets(tmp_path)
+    common = {
+        "forge": "https://git.tirefireind.us",
+        "repo": "contact-light/source",
+        "clone": "ssh://saved/clone.git",
+        "login": "saved-user",
+        "credential": "env:SAVED_TOKEN",
+        "enabled": False,
+        "runner_secrets": {"mender": {"RUNNER_KEY": "saved-secret"}},
+    }
+    repairs = {
+        **common,
+        "role": "mender",
+        "repair": {"branch_prefix": "saved/repair-"},
+        "scope": {"labels": ["saved-*"], "only_spans": [7]},
+        "retry": {"attempts": 5, "nudges": 0},
+    }
+    review = {
+        **common,
+        "role": "critic",
+        "runner_secrets": {"critic": {"RUNNER_KEY": "saved-secret"}},
+        "scope": {"only_pulls": [17], "exclude_labels": ["saved-exclude"]},
+        "retry": {"attempts": 5, "nudges": 0},
+    }
+    for job, kind, options, graph in (
+        ("cl-review", "forgejo_pull_requests", review, review_graph),
+        (
+            "cl-mend",
+            "midden_flake_spans",
+            {**repairs, "midden": "https://saved", "midden_credential": "env:SAVED_MIDDEN"},
+            mend_graph,
+        ),
+        ("cl-isolated", "sinbin_ledger", {**repairs, "ledger": "saved/tests.sinbin"}, ledger_graph),
+    ):
+        text = graph(source_call("src", kind, "Source", options))
+        workflow = SavedGraph()
+        workflow.load(source=text)
+        saved = workflow.sources["src"]
+        direct = validate_source("src", kind, options)
+        assert saved["options"] == options
+        assert saved["settings"] == direct
+        applied, _ = installed[job]
+        merged = standing_job_settings(installed[job], saved)
+        assert merged == standing_job_settings(installed[job], {"kind": kind, "options": options})
+        assert (merged.forgejo_url, merged.clone_url, merged.credential) == (
+            applied.forgejo_url,
+            applied.clone_url,
+            applied.credential,
+        )
+        assert merged.credential != direct.credential
+        assert (merged.enabled, merged.max_nudges, merged.runner_secrets) == (False, 0, direct.runner_secrets)
+        assert merged.slots == applied.slots
+        assert merged.policy.max_attempts == 5
+        if kind == "forgejo_pull_requests":
+            assert merged.policy.only_pulls == (17,)
+            assert merged.policy.exclude_labels == (*applied.policy.exclude_labels, "saved-exclude")
+            assert merged.policy.hold_labels == applied.policy.hold_labels
+        else:
+            assert merged.policy.branch_prefix == applied.policy.branch_prefix != direct.policy.branch_prefix
+            assert (merged.policy.labels, merged.policy.only_spans) == (("saved-*",), (7,))
+            assert (merged.midden_url, merged.ledger_path) == (applied.midden_url, applied.ledger_path)
+        assert standing_job_settings(installed[job], {"kind": "different", "options": {}}) == applied
+
+    digest = "ab" * 32
+    attachment = {"id": f"{digest}.png", "name": "screen.png", "mime_type": "image/png", "size": 9, "sha256": digest}
+    for minions in (["mend", "rebase"], ["mend"]):
+        options = {
+            **common,
+            "role": "supervisor",
+            "goal": "Saved goal",
+            "slots": 2,
+            "minions": minions,
+            "repair": {"branch_prefix": "saved/repair-"},
+            "allocation": {"tokens": 2, "implementer": 1, "finisher": 1, "supervisor": 1},
+            "attachments": [attachment],
+            "template": "cl-prime",
+        }
+        text = supervisor_graph("sv-admit", options)
+        workflow = SavedGraph()
+        workflow.load(source=text)
+        saved = workflow.sources["goal"]
+        direct = validate_source("goal", "supervisor", options)
+        assert saved["options"] == options
+        assert saved["settings"] == direct
+        from_saved = applied_job_settings(tmp_path, replace(saved["settings"], id="sv-admit"))
+        from_direct = applied_job_settings(tmp_path, replace(direct, id="sv-admit"))
+        assert from_saved == from_direct
+        assert from_saved.policy.branch_prefix == "arrdem/sv-admit-"
+        assert from_saved.slots == 6
+        assert from_saved.allocation.tokens == 16 != direct.allocation.tokens
+        assert from_saved.allocation.limits == {"implementer": 8, "finisher": 8, "supervisor": 1}
+        assert from_saved.minions == tuple(minions)
+        assert from_saved.attachments == direct.attachments == (attachment,)
+        assert (from_saved.rebase is not None) == ("rebase" in minions)
+        assert from_saved.credential == direct.credential == "env:SAVED_TOKEN"
 
 
 def _repair_prompt_inputs(mode: str, *, populated: bool) -> dict:
