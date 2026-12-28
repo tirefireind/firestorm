@@ -666,6 +666,11 @@ def test_a_span_the_detector_has_not_measured_is_still_repaired(tmp_path: Path) 
 def test_a_reported_pull_request_is_believed_once_the_forge_shows_it_and_the_span_moves_on(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [span(14, CLOCK), span(41, DOCK)])
     [first] = rig.tick()["sweep"]["dispatched"]
+    source = rig.service.work.repair_source
+    item = rig.midden.spans[14]
+    assert source.items is rig.midden and source.test_policy(item) == "open"
+    assert not source.wake_on_director_turn and source.assignment_of(item.id).origin_task is None
+    assert source.new_offer_limit(replace(rig.service.config.policy, max_open_pull_requests=1)) == 1
     rig.open_pull(1301, "bot/flake-14-repository-wall-clock-gate")
     assert rig.submit(first, pr=1301) == {"command_id": f"tool-{first}", "outcome": "pull_request", "duplicate": False}
     done = rig.tick(10)

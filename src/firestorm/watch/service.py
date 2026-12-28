@@ -102,15 +102,24 @@ from firestorm.watch.mend import Mending
 from firestorm.watch.mend_policy import bind_mend_turn
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
-from firestorm.watch.review_reactor import REACTOR, ReactorDecision, ReactorError, ReviewReactor
 from firestorm.watch.review_binding import ReviewBinding
+from firestorm.watch.review_reactor import REACTOR, ReactorDecision, ReactorError, ReviewReactor
 from firestorm.watch.scheduler import Request, Scheduler
+from firestorm.watch.source_binding import STANDING_BY_KIND
 from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
 from firestorm.workflow import SavedGraph
 
+
+def _standing_repairs(service: WatchService, config: WatchConfig) -> Mending:
+    factory = STANDING_BY_KIND[config.kind].repair_source
+    if factory is None:
+        raise ValueError(f"source {config.kind!r} does not bind repairs")
+    return Mending(service, config, source=partial(factory, service, config))
+
+
 #: What drives each kind of source.
-WORK = {REVIEW: Reviewing, MEND: Mending, LEDGER: Mending, CHIT: Frontier, SUPERVISE: Supervising}
+WORK = {REVIEW: Reviewing, MEND: _standing_repairs, LEDGER: _standing_repairs, CHIT: Frontier, SUPERVISE: Supervising}
 #: A runner may take this long to open its sockets before its absence means it is gone.
 STARTUP_GRACE = timedelta(seconds=90)
 _RUNNER_INPUT_EVENTS = {"activation_prompt", "owner_message", "firestorm_notice"}

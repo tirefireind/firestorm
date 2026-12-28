@@ -5385,6 +5385,12 @@ def test_implementer_launch_and_follow_up_receive_latest_director_overrides(tmp_
     )
     rig.tick(60)
     [first] = [launch["activation_id"] for launch in rig.runners.launched if launch["role"] == "mender"]
+    source = rig.service.work.tasks.repair_source
+    _, (item,) = source.items.open_spans("trunk")
+    assert source.test_policy(item) == ("open" if allow_new_tests else "existing_first")
+    assert source.wake_on_director_turn
+    assert source.new_offer_limit(replace(rig.service.config.policy, max_open_pull_requests=1)) is None
+    assert (source.assignment_of(1).origin_task, source.assignment_of(1).base_ref) == (1, WORKING)
     assert "Keep existing tests only." in rig.runners.prompts[first]
     assert "Keep the explicit adapter exception." in rig.runners.prompts[first]
     repo = rig.service.config.repo
@@ -5402,7 +5408,9 @@ def test_implementer_launch_and_follow_up_receive_latest_director_overrides(tmp_
         root_cause="Port contracts",
         evidence=[],
     )
-    rig.tick(90, sweep=False)
+    result = rig.tick(90, sweep=False)
+    assert [(row["state"], row["pr"]) for row in result["collected"]] == [("opened", 1401)]
+    assert source.pr_of(1) == 1401
     direct("follow-up-direction", "For #1401, the exception still stands.")
     rig.forgejo.review(1401, "claude-reviewer", "REQUEST_CHANGES", pr.head_sha, "P1: Revert the exception.")
     rig.tick(120)

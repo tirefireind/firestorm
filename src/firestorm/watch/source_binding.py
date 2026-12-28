@@ -1,21 +1,113 @@
 """Bind installed event sources to standing settings and the clients owned by a watch job."""
 
+from __future__ import annotations
+
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from firestorm.plugins.chit import ChitFrontier
 from firestorm.plugins.forgejo import ForgejoPulls
-from firestorm.plugins.ledger import SinbinEntries
-from firestorm.plugins.midden import MiddenFlakes
+from firestorm.plugins.git import ReviewCheckout
+from firestorm.plugins.ledger import LedgerItems, SinbinEntries
+from firestorm.plugins.midden import MiddenError, MiddenFlakes, Span, SpanReader
 from firestorm.plugins.protocol import Effect, HostAccess
 from firestorm.plugins.registry import PLUGINS
 from firestorm.plugins.saved import source_sessions
-from firestorm.watch.config import CHIT, LEDGER, MEND, REVIEW, WatchConfig, validate_source
+from firestorm.watch.ci_triage import CiSample
+from firestorm.watch.config import CHIT, LEDGER, MEND, REVIEW, WatchConfig, resolve_credential, validate_source
 from firestorm.watch.mend_policy import MEND_BRANCH_PREFIX, MendPolicy
 from firestorm.watch.policy import Policy
 from firestorm.watch.sources import EventRecord, EventSource
+
+if TYPE_CHECKING:
+    from firestorm.watch.service import WatchService
+
+
+@dataclass(frozen=True)
+class RepairAssignment:
+    """Durable launch and collection facts for a repair item."""
+
+    root_id: str | None
+    origin_task: int | None
+    base_ref: str | None
+
+
+class RepairItems(SpanReader, Protocol):
+    def signal(self, sha: str, label: str, /) -> dict[str, Any] | None: ...
+
+    def commit_url(self, sha: str, /) -> str: ...
+
+
+_NEW_TEST = re.compile(
+    r"\b(?:add|write|create|include|introduce)\s+(?:(?:a|an|one|new|focused|targeted)\s+)*"
+    r"(?:regression|unit)\s+tests?\b",
+    re.IGNORECASE,
+)
+_RESTRICT_TEST = re.compile(r"\b(?:no|not|never|avoid|without|don['’]t)\b", re.IGNORECASE)
+
+
+def _requests_new_test(brief: str) -> bool:
+    for sentence in re.split(r"[.;!?\n]", brief):
+        if (request := _NEW_TEST.search(sentence)) and not _RESTRICT_TEST.search(sentence[: request.start()]):
+            return True
+    return False
+
+
+TestPolicy = Literal["open", "existing_first"]
+CiSamples = Callable[[str, tuple[str, ...]], set[CiSample]]
+_UNASSIGNED = RepairAssignment(root_id=None, origin_task=None, base_ref=None)
+
+
+@dataclass(frozen=True)
+class RepairSource:
+    """Host-side inputs to the common repair lifecycle, not launch or publication authority."""
+
+    items: RepairItems
+    default_test_policy: TestPolicy
+    limit_new_offers: bool
+    wake_on_director_turn: bool = False
+    assignment_of: Callable[[int], RepairAssignment] = lambda _span: _UNASSIGNED
+    pr_of: Callable[[int], int | None] = lambda _span: None
+    director_directives: Callable[[str], list[dict[str, str]]] = lambda _job: []
+    prompt_prefix: Callable[[dict[str, Any]], str] = lambda _context: ""
+    ci_samples: CiSamples | None = None
+
+    def new_offer_limit(self, policy: MendPolicy) -> int | None:
+        # Read the live policy; a limit-only edit does not rebuild the reader.
+        return policy.max_open_pull_requests if self.limit_new_offers else None
+
+    def test_policy(self, span: Span) -> TestPolicy:
+        if self.default_test_policy == "open" or span.allow_new_tests or _requests_new_test(span.reason):
+            return "open"
+        return "existing_first"
+
+    def signal(self, sha: str, label: str) -> dict[str, Any] | None:
+        try:
+            return self.items.signal(sha, label)
+        except MiddenError:
+            return None  # Missing detector evidence is no reason not to start.
+
+
+def _midden_repairs(service: WatchService, config: WatchConfig, _checkout: ReviewCheckout) -> RepairSource:
+    items = service.midden(config, resolve_credential(config.midden_credential, service.environ))
+
+    def ci_samples(sha: str, labels: tuple[str, ...]) -> set[CiSample]:
+        # Some read-only clients provide no historical measurements.
+        samples = getattr(items, "ci_samples", None)
+        return samples(sha, labels) if samples is not None else set()
+
+    return RepairSource(items, "open", limit_new_offers=True, ci_samples=ci_samples)
+
+
+def _sinbin_repairs(_service: WatchService, config: WatchConfig, checkout: ReviewCheckout) -> RepairSource:
+    return RepairSource(
+        LedgerItems(checkout, config.ledger_path, config.forgejo_url, config.repo),
+        "existing_first",
+        limit_new_offers=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -52,6 +144,7 @@ class StandingSourceBinding(SourceBinding):
     trigger_options: Callable[[Mapping[str, Any]], dict[str, Any]]
     trigger_settings: Callable[[WatchConfig, Mapping[str, Any], Mapping[str, Any]], WatchConfig]
     merge_scope: Callable[[WatchConfig, WatchConfig, Mapping[str, Any]], Policy | MendPolicy]
+    repair_source: Callable[[WatchService, WatchConfig, ReviewCheckout], RepairSource] | None = None
 
     def from_trigger(
         self,
@@ -168,21 +261,23 @@ SOURCE_BY_TRIGGER = {
     ),
     MiddenFlakes.kind: StandingSourceBinding(
         MEND,
-        lambda work: MiddenFlakes(work.items, lambda: work.config.trusted_ref),
+        lambda work: MiddenFlakes(work.repair_source.items, lambda: work.config.trusted_ref),
         "observe_flakes",
         "read_flakes",
         trigger_options=_midden_options,
         trigger_settings=_author_settings,
         merge_scope=_repair_scope,
+        repair_source=_midden_repairs,
     ),
     SinbinEntries.kind: StandingSourceBinding(
         LEDGER,
-        lambda work: SinbinEntries(work.items, lambda: work.config.trusted_ref),
+        lambda work: SinbinEntries(work.repair_source.items, lambda: work.config.trusted_ref),
         "observe_entries",
         "read_entries",
         trigger_options=_ledger_options,
         trigger_settings=_author_settings,
         merge_scope=_repair_scope,
+        repair_source=_sinbin_repairs,
     ),
 }
 STANDING_BY_KIND = {source.source_kind: source for source in SOURCE_BY_TRIGGER.values()}

@@ -43,7 +43,7 @@ from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
 from firestorm.bundles.binding import CATCH_UP_V2, applied_chart, target_scope
 from firestorm.bundles.follow import AMBIENT
 from firestorm.bundles.mirror import mirror, mirror_text
-from firestorm.bundles.prompt_fragments import fragment
+from firestorm.bundles.prompt_fragments import director_context, fragment
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, library_loader
 from firestorm.burndown_list import hotspots as list_hotspots
@@ -63,7 +63,7 @@ from firestorm.plugins.agent import (
 )
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
-from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_branch
+from firestorm.plugins.git import CheckoutError, ResumeCheckout, ReviewCheckout, legacy_refresh_branch
 from firestorm.plugins.midden import Span
 from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.activation import prime_harness_digests
@@ -87,13 +87,14 @@ from firestorm.watch.duty_records import observe_decision
 from firestorm.watch.incidents import ExternalIncidents
 from firestorm.watch.investigator import Investigators
 from firestorm.watch.ledger_tracking import LedgerTracking
-from firestorm.watch.mend import Mending, RepairAssignment
+from firestorm.watch.mend import Mending
 from firestorm.watch.policy import review_status, verdicts_at_head
 from firestorm.watch.pr_outcomes import record_host_merge
 from firestorm.watch.pull_checkout import pull_merges_cleanly
 from firestorm.watch.rebase import AutoRebaseResult, ReplayPublicationDeferred, TaskCatchUp, shares_open_branch
 from firestorm.watch.review_snapshot import capture_task_plan, review_base_matches
 from firestorm.watch.scheduler import Request
+from firestorm.watch.source_binding import RepairAssignment, RepairSource
 from firestorm.watch.spare_search import SpareSearches
 from firestorm.watch.trusted_refresh import TrustedRefreshes
 from firestorm.watch.watchdog import Watchdog
@@ -455,9 +456,33 @@ class Supervising:
             else self.root
         )
         self.investigators = Investigators(self)
+        items = TaskItems(self)
+
+        def assigned_source(_checkout: ReviewCheckout) -> RepairSource:
+            def prompt_prefix(context: dict[str, Any]) -> str:
+                bundle = self.service.bound.bundle
+                return director_context(bundle, context["director_directives"], context["subgoals"]) + fragment(
+                    "implementer", bundle, test_policy=context["test_policy"]
+                )
+
+            return RepairSource(
+                items,
+                "existing_first",
+                limit_new_offers=False,
+                wake_on_director_turn=True,
+                assignment_of=items.assignment_of,
+                pr_of=items.pr_of,
+                director_directives=service.web_store.director_directives,
+                prompt_prefix=prompt_prefix,
+                ci_samples=lambda sha, labels: self.investigators.ci_midden().ci_samples(sha, labels),
+            )
+
         self.tasks = Mending(
-            service, config, items=TaskItems(self), role=IMPLEMENTER, checkout_root=self.storm_root,
-            ci_midden=self.investigators.ci_midden,
+            service,
+            config,
+            source=assigned_source,
+            role=IMPLEMENTER,
+            checkout_root=self.storm_root,
         )
         self.tasks.rebases.report = lambda text, now: self.records.event(self.config.id, text, now, ambient=True)
         self.forgejo, self.checkout = self.tasks.forgejo, self.tasks.checkout
@@ -625,7 +650,7 @@ class Supervising:
         what = "a follow-up" if getattr(case, "kind", "") == "follow_up" else "its implementer"
         pr = f" #{result['pr']} ({result.get('pr_url')})" if result.get("pr") else ""
         said = f"Task {case.span} ({case.label}): {what} finished {state}{pr}. "
-        if case.kind == "repair" and state == "no_fix" and not self.tasks.items.pr_of(case.span):
+        if case.kind == "repair" and state == "no_fix" and not self.tasks.repair_source.pr_of(case.span):
             # Nothing is left to follow up: the task is over, and its token is the head's again.
             self.records.close_task(self.config.id, case.span, "no_fix", result.get("detail", ""), now)
             said += "The task is closed and its token is free. "

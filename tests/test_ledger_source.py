@@ -164,10 +164,19 @@ class Rig:
 
 
 def test_each_entry_is_repaired_by_one_pull_request_and_is_done_when_it_leaves_the_ledger(tmp_path: Path):
-    rig = Rig(tmp_path, [ROLL, DOCK], slots=1)
+    rig = Rig(tmp_path, [ROLL, DOCK], slots=1, repair={"branch_prefix": "bot/ledger-", "max_open": 1})
     # The job's mender was seeded from the workflow's own prompt.
     assert rig.web.actor_revision("cl-isolated", "mender").config["template"] == "prompts/isolated.md.j2"
     [first] = rig.sweep(0)["sweep"]["dispatched"]
+    source = rig.service.work.repair_source
+    _, items = source.items.open_spans("trunk")
+    item = items[0]
+    assert source.test_policy(item) == "existing_first"
+    assert source.test_policy(replace(item, allow_new_tests=True)) == "open"
+    assert source.test_policy(replace(item, reason="Add a regression test.")) == "open"
+    assert source.test_policy(replace(item, reason="Do not add a regression test.")) == "existing_first"
+    assert source.new_offer_limit(replace(rig.service.config.policy, max_open_pull_requests=1)) == 1
+    assert not source.wake_on_director_turn and source.assignment_of(item.id).origin_task is None
     launch = rig.runners.launched[0]
     label = DOCK if launch["task_ref"] == f"span:{item_id(DOCK)}@{TRUNK}" else ROLL
     branch = f"bot/ledger-{item_id(label)}-{label.rpartition(':')[2].replace('_', '-')}"
@@ -191,9 +200,10 @@ def test_each_entry_is_repaired_by_one_pull_request_and_is_done_when_it_leaves_t
         root_cause="watchdog",
         evidence=["20/20"],
     )
-    assert [
-        row["state"] for row in asyncio.run(rig.service.run_once(now=NOW + timedelta(seconds=10)))["collected"]
-    ] == ["opened"]
+    result = asyncio.run(rig.service.run_once(now=NOW + timedelta(seconds=10)))
+    assert [row["state"] for row in result["collected"]] == ["opened"]
+    assert result["sweep"]["dispatched"] == []
+    assert "held: 1 repair pull requests are open" in rig.turns()[other][1]
     rig.forgejo.pulls[1401] = replace(rig.forgejo.pulls[1401], state="closed", merged=True, closed_at=NOW)
     rig.checkout.files[LEDGER] = ledger(other)
     rig.sweep(600)
@@ -210,7 +220,7 @@ def test_saved_ledger_actor_replays_after_the_installed_fragment_changes(tmp_pat
     assert watch.refresh(NOW) is None
     assert watch.bound.bundle is None
     revision = watch.bound.actor_profile_revisions["mender"]
-    _, (item,) = watch.work.items.open_spans("trunk")
+    _, (item,) = watch.work.repair_source.items.open_spans("trunk")
     context = watch.work._context(
         item,
         "bot/ledger-repair",

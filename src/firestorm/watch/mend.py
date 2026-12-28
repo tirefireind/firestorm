@@ -5,19 +5,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from firestorm.bundles.binding import target_scope
-from firestorm.bundles.prompt_fragments import director_context, fragment
 from firestorm.envelopes import branch_cause, pull_cause
 from firestorm.plugins.agent import profile_for
 from firestorm.plugins.forgejo import ANNOTATIONS, ForgejoError, PullRequest, Review, failed_action_runs
-from firestorm.plugins.git import CheckoutError
-from firestorm.plugins.ledger import LedgerItems
-from firestorm.plugins.midden import Midden, MiddenError, Span, SpanReader
+from firestorm.plugins.git import CheckoutError, ReviewCheckout
+from firestorm.plugins.midden import MiddenError, Span
 from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.watch.ci_triage import (
     TriageResult,
@@ -26,7 +24,7 @@ from firestorm.watch.ci_triage import (
     classify_ci_failure,
     compare_ci_samples,
 )
-from firestorm.watch.config import MEND, SUPERVISE, WatchConfig, resolve_credential
+from firestorm.watch.config import WatchConfig, resolve_credential
 from firestorm.watch.mend_policy import (
     DIRECTOR,
     FAILING,
@@ -48,6 +46,7 @@ from firestorm.watch.pull_checkout import fetch_pull
 from firestorm.watch.rebase import Rebasing
 from firestorm.watch.review_snapshot import review_base_matches
 from firestorm.watch.scheduler import Request
+from firestorm.watch.source_binding import RepairAssignment, RepairSource
 from firestorm.watch.sources import SnapshotPoll, read_snapshot
 
 PREWALK_CONTINUATION_PROMPT = """\
@@ -74,36 +73,6 @@ Your Implementation Plan above is approved and the workspace is now writable. Ex
 - Follow the planned edits closely without inventing unrequested flags, speculative defensive branches, or out-of-scope churn.
 - Run the focused verification commands, fix any failures cleanly, then open the pull request and call the completion tool as instructed above."""
 
-_NEW_TEST = re.compile(
-    r"\b(?:add|write|create|include|introduce)\s+(?:(?:a|an|one|new|focused|targeted)\s+)*"
-    r"(?:regression|unit)\s+tests?\b",
-    re.IGNORECASE,
-)
-_RESTRICT_TEST = re.compile(r"\b(?:no|not|never|avoid|without|don['’]t)\b", re.IGNORECASE)
-
-
-def _requests_new_test(brief: str) -> bool:
-    for sentence in re.split(r"[.;!?\n]", brief):
-        if (request := _NEW_TEST.search(sentence)) and not _RESTRICT_TEST.search(sentence[: request.start()]):
-            return True
-    return False
-
-
-@dataclass(frozen=True)
-class RepairAssignment:
-    """Durable launch and collection facts supplied by an assigned repair's item source."""
-
-    root_id: str | None
-    origin_task: int | None
-    base_ref: str | None
-
-
-class AssignedRepairItems(SpanReader, Protocol):
-    def assignment_of(self, span: int, /) -> RepairAssignment: ...
-
-    def signal(self, sha: str, label: str, /) -> dict[str, Any] | None: ...
-
-    def commit_url(self, sha: str, /) -> str: ...
 
 
 class Mending:
@@ -114,10 +83,9 @@ class Mending:
         service: Any,
         config: WatchConfig,
         *,
-        items: AssignedRepairItems | None = None,
+        source: Callable[[ReviewCheckout], RepairSource],
         role: str | None = None,
         checkout_root: Path | None = None,
-        ci_midden: Callable[[], Midden] | None = None,
     ) -> None:
         self.service = service
         #: The role repairs are activations of: the source's first unless it starts several.
@@ -132,17 +100,7 @@ class Mending:
             raise ValueError(f"the credential authenticates as {login!r}, not {config.login!r}")
         root = checkout_root or service.instance_root / "watch" / service.job_id
         self.checkout = service.checkout_for(config, root)
-        # Where the items come from: midden's flake spans, a sinbin ledger in the repository,
-        # or what the source that owns this machinery hands it.
-        self.items = (
-            items
-            if items is not None
-            else service.midden(config, resolve_credential(config.midden_credential, service.environ))
-            if config.kind == MEND
-            else LedgerItems(self.checkout, config.ledger_path, config.forgejo_url, config.repo)
-        )
-        self._read_assignment = items.assignment_of if items is not None else None
-        self.ci_midden = ci_midden
+        self.repair_source = source(self.checkout)
         self.cases = service.store.mends
         self.rebases = Rebasing(self)
         self._failed_ci: dict[tuple[int, str], tuple[PullRequest, list[dict[str, str]], list[int]]] = {}
@@ -194,7 +152,7 @@ class Mending:
             return
         slot = self.checkout.slot(case.slot)
         if case.kind == "repair":
-            published = case.pr or getattr(self.items, "pr_of", lambda _span: None)(case.span)
+            published = case.pr or self.repair_source.pr_of(case.span)
             if published:
                 self.clear_wip(case.span)
             else:
@@ -209,9 +167,7 @@ class Mending:
     # -- sweeping -----------------------------------------------------------
 
     def _assignment_of(self, span: int) -> RepairAssignment:
-        if self._read_assignment is not None:
-            return self._read_assignment(span)
-        return RepairAssignment(root_id=None, origin_task=None, base_ref=None)
+        return self.repair_source.assignment_of(span)
 
     def _is_managed(self, span: int) -> bool:
         # Origin survives a missing task row; its root and base need not be available.
@@ -340,8 +296,7 @@ class Mending:
         if not labels or not any(run for _, _, run in triage.failed_invocations):
             return triage
         try:
-            client = self.ci_midden() if self.ci_midden else self.items
-            samples = getattr(client, "ci_samples", None)
+            samples = self.repair_source.ci_samples
             if samples is None:
                 return triage
             head_samples = samples(pr.head_sha, labels)
@@ -476,7 +431,7 @@ class Mending:
         self._failed_ci.clear()
         self._ci_triage.clear()
         # Supervising still reads its own task list in-process.
-        trunk_sha, spans = self.items.open_spans(config.trusted_ref) if poll is None else read_snapshot(poll)
+        trunk_sha, spans = self.repair_source.items.open_spans(config.trusted_ref) if poll is None else read_snapshot(poll)
         summary["open"] = len(spans)
         bases = {self.base(span) for span in spans} | {config.trusted_ref}
         opened = [
@@ -527,8 +482,8 @@ class Mending:
                 ready.append((span, decision, observations[-1]))
         # Autonomous repair sources cap open pull requests. AssignmentAllocation
         # admits supervisor tasks before this sweep, using its own assignment tokens.
-        limit = policy.max_open_pull_requests
-        if config.kind != SUPERVISE and limit is not None and len(opened) >= limit:
+        limit = self.repair_source.new_offer_limit(policy)
+        if limit is not None and len(opened) >= limit:
             for _span, decision, observation in ready:
                 if decision.pr is None:
                     observation["reason"] = (
@@ -536,7 +491,7 @@ class Mending:
                         f"open, and new repairs wait below {limit}"
                     )
             ready = [item for item in ready if item[1].pr is not None]
-        self.cases.replace_observations(config.id, observations, now, wake_on_director_turn=config.kind == SUPERVISE)
+        self.cases.replace_observations(config.id, observations, now, wake_on_director_turn=self.repair_source.wake_on_director_turn)
         self.offer([self._request(span, decision, trunk_sha) for span, decision, _ in ready], now)
 
     def request_class(self, case: Any) -> str:
@@ -573,10 +528,7 @@ class Mending:
     def _signal(self, sha: str, label: str) -> dict[str, Any] | None:
         """What the detector measured about how this test fails. Evidence for the mender,
         so its absence is no reason not to start."""
-        try:
-            return self.items.signal(sha, label)
-        except MiddenError:
-            return None
+        return self.repair_source.signal(sha, label)
 
     def _context(self, span: Span, name: str, trunk_sha: str, judged_sha: str, **mode: Any) -> dict[str, Any]:
         config = self.config
@@ -595,11 +547,7 @@ class Mending:
             if wip_sha
             else ""
         )
-        test_policy = (
-            "open"
-            if config.kind == MEND or span.allow_new_tests or _requests_new_test(span.reason)
-            else "existing_first"
-        )
+        test_policy = self.repair_source.test_policy(span)
         return dict(
             test_policy=test_policy,
             repo=config.repo,
@@ -614,17 +562,15 @@ class Mending:
             wip=wip,
             goal=config.goal,
             subgoals=config.subgoals,
-            director_directives=self.service.web_store.director_directives(config.id)
-            if config.kind == SUPERVISE
-            else [],
+            director_directives=self.repair_source.director_directives(config.id),
             open_sha=span.open_sha,
             opened_at=span.opened_at.isoformat() if span.opened_at else "",
             opened_by=span.opened_by,
             reason=span.reason,
             absorbed=span.absorbed,
             signal=self._signal(judged_sha, span.label),
-            midden_url=self.items.commit_url(judged_sha),
-            item_url=self.items.commit_url(judged_sha),
+            midden_url=self.repair_source.items.commit_url(judged_sha),
+            item_url=self.repair_source.items.commit_url(judged_sha),
             ledger_path=config.ledger_path,
             attempts=[
                 {"attempt": case.attempt, "kind": case.kind, "state": case.state, "pr": case.pr, "detail": case.detail}
@@ -638,14 +584,6 @@ class Mending:
             push_url=f"{config.forgejo_url.rstrip('/')}/{config.repo}.git",
             hold_label=config.policy.hold_label,
             **{"branch_sha": None, "follow_up": None, "resumed": False, **mode},
-        )
-
-    def _implementation_instructions(self, context: dict[str, Any]) -> str:
-        if self.config.kind != SUPERVISE:
-            return ""
-        bundle = self.service.bound.bundle
-        return director_context(bundle, context["director_directives"], context["subgoals"]) + fragment(
-            "implementer", bundle, test_policy=context["test_policy"]
         )
 
     def _forge_account(self) -> dict[str, str]:
@@ -733,7 +671,7 @@ class Mending:
             actor_binding=actor_binding,
             phase_handoff=phase_handoff,
             phase1_prompt_prefix=phase1_prompt_prefix,
-            prompt_prefix=self._implementation_instructions(context)
+            prompt_prefix=self.repair_source.prompt_prefix(context)
             + ("" if "wip" in bound.inputs[actor_binding] else context["wip"]),
         )
         if reason:
@@ -812,7 +750,7 @@ class Mending:
         if effect.visible_hold and pr.wip:
             # The execution pin, not the config default, owns the actual hold intent.
             reason = self._draft_reason(pr.number)
-            self.cases.park_draft(config.id, span.id, pr.number, reason, now, wake=config.kind == SUPERVISE)
+            self.cases.park_draft(config.id, span.id, pr.number, reason, now, wake=self.repair_source.wake_on_director_turn)
             return {"activation_id": None, "reason": reason}
         if self.service.store.pull_held(config.repo_key, pr.number):
             return {"activation_id": None, "reason": "pull request held by another activation"}
@@ -893,7 +831,7 @@ class Mending:
             forge=self._forge_account(),
             role=self.role,
             actor_binding="finisher" if "finisher" in self.service.bound.actors else None,
-            prompt_prefix=self._implementation_instructions(context)
+            prompt_prefix=self.repair_source.prompt_prefix(context)
             + (
                 f"CI triage failed targets: {', '.join(triage.failed_targets[:8])}.\n\n"
                 if triage and triage.failed_targets
